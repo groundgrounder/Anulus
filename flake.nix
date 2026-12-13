@@ -55,7 +55,7 @@
           '';
           checkPhase = ''
             runHook preCheck
-            ./tools/test-linux.sh --exec cargo test --offline --locked -p anulus-gtk
+            bash ./tools/test-linux.sh --exec cargo test --offline --locked -p anulus-gtk
             runHook postCheck
           '';
           gappsWrapperArgs = [
