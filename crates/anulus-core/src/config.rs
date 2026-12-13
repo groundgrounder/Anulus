@@ -3,13 +3,14 @@
 mod approval;
 pub mod proxy;
 
-pub use approval::{ApprovalDecision, ApprovalMode, ApprovalPolicy, evaluate_approval_command};
+pub use approval::ApprovalConfig;
 pub use proxy::{
     ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile, ProxyRule, apply_proxy_to_command,
     resolve_proxy_plan,
 };
 
 use crate::{
+    engines::EngineAdapter,
     guardrails::BriefVersion,
     paths::{expand_home, identifier, resolve_absolute, resolve_under, workspace_id},
     routing::{FamilyRule, Profiles},
@@ -48,6 +49,14 @@ fn path_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> ConfigErr
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeMode {
+    #[default]
+    Isolated,
+    Native,
+}
+
 #[derive(Debug)]
 pub struct Config {
     pub level1: Workspace,
@@ -56,8 +65,9 @@ pub struct Config {
     pub engines: BTreeMap<String, EngineConfig>,
     pub profiles: Profiles,
     pub family_rules: Vec<FamilyRule>,
-    pub approval: ApprovalPolicy,
+    pub approval: ApprovalConfig,
     pub proxy: ProxyConfig,
+    pub home_mode: HomeMode,
     pub confirm_before_dispatch: bool,
     pub external_editor: Option<Vec<String>>,
     pub interactive_retry_limit: u32,
@@ -78,8 +88,9 @@ struct RawConfig {
     engines: BTreeMap<String, EngineConfig>,
     profiles: Profiles,
     family_rules: Vec<FamilyRule>,
-    approval: ApprovalPolicy,
+    approval: ApprovalConfig,
     proxy: ProxyConfig,
+    home_mode: HomeMode,
     confirm_before_dispatch: bool,
     external_editor: Option<Vec<String>>,
     interactive_retry_limit: u32,
@@ -99,8 +110,9 @@ impl Default for RawConfig {
             engines: BTreeMap::new(),
             profiles: BTreeMap::new(),
             family_rules: Vec::new(),
-            approval: ApprovalPolicy::default(),
+            approval: ApprovalConfig::default(),
             proxy: ProxyConfig::default(),
+            home_mode: HomeMode::Isolated,
             confirm_before_dispatch: false,
             external_editor: None,
             interactive_retry_limit: 20,
@@ -145,10 +157,19 @@ struct RawExecutionWorkspace {
 pub struct EngineConfig {
     pub program: String,
     #[serde(default)]
+    pub adapter: Option<EngineAdapter>,
+    #[serde(default)]
+    pub home_mode: Option<HomeMode>,
+    #[serde(default)]
     pub tui_args: Vec<String>,
     #[serde(default)]
     pub exec_args: Vec<String>,
+    #[serde(default)]
+    pub read_only_args: Vec<String>,
+    #[serde(default)]
+    pub enforce_landlock: Option<bool>,
     pub model_arg: Option<String>,
+    pub initial_prompt_arg: Option<String>,
     pub default_family: Option<String>,
     #[serde(default)]
     pub pty_inject: PtyInject,
@@ -206,7 +227,7 @@ pub struct TaskPaths {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RuntimeSettings {
     pub confirm_before_dispatch: bool,
-    pub approval: ApprovalPolicy,
+    pub approval: ApprovalConfig,
     pub proxy: ProxyConfig,
     pub external_editor: Option<Vec<String>>,
 }
@@ -294,6 +315,10 @@ impl Config {
                     .as_deref()
                     .is_some_and(|arg| !nonblank(arg))
                 || engine
+                    .initial_prompt_arg
+                    .as_deref()
+                    .is_some_and(|arg| !nonblank(arg))
+                || engine
                     .default_family
                     .as_deref()
                     .is_some_and(|family| !nonblank(family))
@@ -301,6 +326,7 @@ impl Config {
                     .tui_args
                     .iter()
                     .chain(&engine.exec_args)
+                    .chain(&engine.read_only_args)
                     .any(|arg| arg.contains('\0'))
             {
                 return Err(ConfigError::Invalid(format!(
@@ -348,6 +374,7 @@ impl Config {
             family_rules: raw.family_rules,
             approval: raw.approval,
             proxy: raw.proxy,
+            home_mode: raw.home_mode,
             confirm_before_dispatch: raw.confirm_before_dispatch,
             external_editor: raw.external_editor,
             interactive_retry_limit: raw.interactive_retry_limit,
@@ -368,10 +395,32 @@ impl Config {
         &self.home_dir
     }
 
+    pub fn effective_home_mode(&self, engine_id: &str) -> HomeMode {
+        self.engines
+            .get(engine_id)
+            .and_then(|engine| engine.home_mode)
+            .unwrap_or(self.home_mode)
+    }
+
+    pub fn effective_adapter(&self, engine_id: &str) -> EngineAdapter {
+        self.engines
+            .get(engine_id)
+            .map(|engine| EngineAdapter::resolve(engine_id, &engine.program, engine.adapter))
+            .unwrap_or_else(|| EngineAdapter::for_engine(engine_id))
+    }
+
+    pub fn should_enforce_landlock(&self, engine_id: &str) -> bool {
+        let mode = self.effective_home_mode(engine_id);
+        self.engines
+            .get(engine_id)
+            .and_then(|engine| engine.enforce_landlock)
+            .unwrap_or(mode == HomeMode::Isolated)
+    }
+
     pub fn runtime_settings(&self) -> RuntimeSettings {
         RuntimeSettings {
             confirm_before_dispatch: self.confirm_before_dispatch,
-            approval: self.approval.clone(),
+            approval: self.approval,
             proxy: self.proxy.clone(),
             external_editor: self.external_editor.clone(),
         }

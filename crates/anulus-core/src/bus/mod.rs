@@ -134,6 +134,7 @@ pub fn invoke(
     tool: Tool,
     arguments: Value,
 ) -> io::Result<Value> {
+    let address = address.trim();
     if credentials.token.is_empty() || address.is_empty() {
         return Ok(unauthorized());
     }

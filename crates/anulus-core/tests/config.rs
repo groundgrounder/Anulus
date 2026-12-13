@@ -1,11 +1,8 @@
 use anulus_core::{
-    BriefVersion,
-    config::{
-        ApprovalDecision, ApprovalMode, ApprovalPolicy, Config, EXAMPLE_TOML,
-        evaluate_approval_command,
-    },
+    BriefVersion, EngineAdapter,
+    config::{ApprovalConfig, Config, EXAMPLE_TOML, HomeMode},
 };
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::{fs, os::unix::fs::symlink};
 
 #[test]
 fn loads_complete_config_from_file_and_resolves_paths() {
@@ -28,14 +25,8 @@ fn loads_complete_config_from_file_and_resolves_paths() {
     assert_eq!(config.engines.len(), 2);
     assert_eq!(config.engines["engine-a"].exec_args, ["exec"]);
     assert_eq!(config.engines["engine-a"].tui_args, ["interactive"]);
-    assert_eq!(
-        config.approval.allowlist_patterns().collect::<Vec<_>>(),
-        ["^git status$"]
-    );
-    assert_eq!(
-        config.approval.denylist_patterns().collect::<Vec<_>>(),
-        ["^git status --ignored$"]
-    );
+    assert_eq!(config.home_mode, HomeMode::Isolated);
+    assert_eq!(config.approval, ApprovalConfig { indicator: true });
     let task = config
         .resolve_task_paths("app/core", "TASK-1", BriefVersion::FIRST)
         .unwrap();
@@ -68,7 +59,8 @@ fn uses_documented_defaults_and_config_relative_topology() {
     let config = Config::parse(source, root.path(), root.path()).unwrap();
     assert_eq!(config.level1.path, root.path().join("work"));
     assert!(!config.confirm_before_dispatch);
-    assert_eq!(config.approval.mode, ApprovalMode::Manual);
+    assert_eq!(config.home_mode, HomeMode::Isolated);
+    assert_eq!(config.approval, ApprovalConfig { indicator: true });
     assert_eq!(config.interactive_retry_limit, 20);
     assert_eq!(config.handoff_retry_limit, 2);
     assert_eq!(config.trial_min_samples, 5);
@@ -108,7 +100,16 @@ fn rejects_invalid_schema_and_dangerous_paths() {
             "submit_byte = 0x0a",
             "LF is forbidden",
         ),
-        ("'^git status --ignored$'", "'['", "regex parse error"),
+        (
+            "indicator = true",
+            "mode = 'denylist'",
+            "unknown field `mode`",
+        ),
+        (
+            "home_mode = \"isolated\"",
+            "home_mode = \"invalid\"",
+            "unknown variant",
+        ),
         (
             "{workspace}/{task_id}-{brief_version}",
             "../outside/{task_id}",
@@ -172,80 +173,74 @@ fn expands_absolute_home_template_inside_trusted_evidence_root() {
 }
 
 #[test]
-fn approval_modes_and_unconditional_manual_review() {
-    use ApprovalDecision::{Approve, RequireManual};
+fn resolves_home_mode_adapter_and_landlock_defaults_with_per_engine_overrides() {
     let root = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    symlink(outside.path(), root.path().join("escape")).unwrap();
-    let deny =
-        ApprovalPolicy::new(ApprovalMode::Denylist, &[".*"], &["^git status --ignored$"]).unwrap();
-    let broad = ApprovalPolicy::new(
-        ApprovalMode::Allowlist,
-        &[".*"],
-        &["^git status --ignored$"],
-    )
-    .unwrap();
-    let allow = ApprovalPolicy::new(
-        ApprovalMode::Allowlist,
-        &["^git status$"],
-        &["^git status --ignored$"],
-    )
-    .unwrap();
-    let decide =
-        |command, policy: &ApprovalPolicy| evaluate_approval_command(command, root.path(), policy);
+    let source = r#"
+home_mode = "native"
+
+[level1]
+id = "root"
+path = "work"
+
+[engines.custom-codex]
+program = "wrapper-bin"
+adapter = "codex"
+read_only_args = ["-s", "read-only"]
+initial_prompt_arg = "--prompt"
+
+[engines.by-basename]
+program = "/usr/local/bin/agy"
+home_mode = "isolated"
+
+[engines.forced-landlock]
+program = "omp"
+enforce_landlock = true
+
+[engines.explicit-generic]
+program = "codex"
+adapter = "generic"
+
+[approval]
+indicator = false
+"#;
+    let config = Config::parse(source, root.path(), root.path()).unwrap();
+    assert_eq!(config.home_mode, HomeMode::Native);
+    assert!(!config.approval.indicator);
+
     assert_eq!(
-        decide("git status", &ApprovalPolicy::default()),
-        RequireManual
+        config.effective_adapter("custom-codex"),
+        EngineAdapter::Codex
     );
-    assert_eq!(decide("git status", &allow), Approve);
-    assert_eq!(decide("ls -la", &allow), RequireManual);
-    for command in [
-        "git status --short",
-        "echo 'hello world'",
-        "ls -la",
-        "mkdir 'local folder'",
-        "touch local.txt",
-    ] {
-        assert_eq!(decide(command, &deny), Approve, "{command}");
-    }
-    for command in [
-        "",
-        "  ",
-        "sudo id",
-        "rm -rf path",
-        "rm -fr path",
-        "rm --force --recursive path",
-        "git push",
-        "git reset --hard",
-        "git -C . push",
-        "touch /etc/settings",
-        "touch ~/.ssh/key",
-        "touch .ssh/key",
-        "touch .git/config",
-        "touch ../escape",
-        "touch escape/key",
-        "git status --ignored",
-        "'git' status --ignored",
-        "echo hello; git push",
-        "echo hello\nls",
-        "echo hello && ls",
-        "echo hello | ls",
-        "echo hello >/etc/settings",
-        "echo $(date)",
-        "echo 'unfinished",
-        "bash -c 'echo hello'",
-        "env git push",
-        "find . -delete",
-    ] {
-        assert_eq!(decide(command, &deny), RequireManual, "{command}");
-        assert_eq!(decide(command, &broad), RequireManual, "{command}");
-    }
+    assert_eq!(config.effective_home_mode("custom-codex"), HomeMode::Native);
+    assert!(!config.should_enforce_landlock("custom-codex"));
     assert_eq!(
-        evaluate_approval_command("touch /etc/settings", Path::new("/"), &deny),
-        RequireManual
+        config.engines["custom-codex"].read_only_args,
+        ["-s", "read-only"]
     );
     assert_eq!(
-        evaluate_approval_command("git status", Path::new("."), &deny),
-        RequireManual
+        config.engines["custom-codex"].initial_prompt_arg.as_deref(),
+        Some("--prompt")
+    );
+
+    assert_eq!(config.effective_adapter("by-basename"), EngineAdapter::Agy);
+    assert_eq!(
+        config.effective_home_mode("by-basename"),
+        HomeMode::Isolated
+    );
+    assert!(config.should_enforce_landlock("by-basename"));
+
+    assert_eq!(
+        config.effective_adapter("forced-landlock"),
+        EngineAdapter::Omp
+    );
+    assert_eq!(
+        config.effective_home_mode("forced-landlock"),
+        HomeMode::Native
+    );
+    assert!(config.should_enforce_landlock("forced-landlock"));
+
+    assert_eq!(
+        config.effective_adapter("explicit-generic"),
+        EngineAdapter::Configured
     );
 }

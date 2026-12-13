@@ -14,7 +14,7 @@ use crate::{
     Config, GuardrailError, Role,
     bus::{Bus, Credentials, Identity, Registry, random_hex, unauthorized},
     config::{ProxyOverride, TaskPaths, resolve_proxy_plan},
-    engines::{EngineAdapter, EngineLaunchPlan, Observability},
+    engines::{EngineLaunchPlan, LaunchOptions, Observability},
     guardrails::{
         BriefVersion, DispatchKind, OutcomeStatus, Tool, WorkspaceLockTable, check_permission,
     },
@@ -23,7 +23,7 @@ use crate::{
     routing::{
         LaunchMode, SelectedStack, StackCandidate, classify_model_family, select_l3_candidate,
     },
-    runtime::{PtyPool, PtySession, PtySnapshot},
+    runtime::{PtyInputHandle, PtyPool, PtySession, PtySnapshot},
 };
 use chrono::{DateTime, Utc};
 use portable_pty::PtySize;
@@ -31,7 +31,7 @@ use protocol::{Dispatch, NotifyMode, Outcome, Record, Reply, Status};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -45,6 +45,7 @@ use std::{
 const TICK: Duration = Duration::from_millis(25);
 const EXIT_ATTEMPTS: u8 = 3;
 const RETIRE_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const MAX_EXITED_SESSIONS: usize = 64;
 
 #[derive(Clone)]
 pub struct HostOptions {
@@ -79,6 +80,7 @@ pub struct SessionRequest {
     pub stack_override: Vec<StackCandidate>,
     pub model_override: Option<String>,
     pub proxy_override: ProxyOverride,
+    pub label: Option<String>,
 }
 
 impl SessionRequest {
@@ -91,6 +93,7 @@ impl SessionRequest {
             stack_override: Vec::new(),
             model_override: None,
             proxy_override: ProxyOverride::FollowRules,
+            label: None,
         }
     }
 }
@@ -138,6 +141,7 @@ type Result<T> = std::result::Result<T, HostError>;
 pub struct AnulusHost {
     bus: Option<Bus>,
     state: Arc<Mutex<State>>,
+    writers: Arc<Mutex<BTreeMap<String, PtyInputHandle>>>,
     stopping: Arc<AtomicBool>,
     supervisor: Option<JoinHandle<()>>,
 }
@@ -155,20 +159,24 @@ impl AnulusHost {
             ));
         }
         let registry = Arc::new(Registry::default());
+        let writers = Arc::new(Mutex::new(BTreeMap::new()));
         let state = Arc::new(Mutex::new(State {
             config,
             options,
             registry: registry.clone(),
+            writers: writers.clone(),
             bus_address: String::new(),
             locks: WorkspaceLockTable::default(),
             pool: PtyPool::default(),
             sessions: BTreeMap::new(),
             exited: BTreeMap::new(),
+            exited_order: VecDeque::new(),
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             batches: BTreeMap::new(),
             retired: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
+            ledger_cache: Mutex::new(status::LedgerCache::default()),
         }));
         let weak = Arc::downgrade(&state);
         let bus = Bus::start(registry, move |identity, tool, args| {
@@ -193,6 +201,7 @@ impl AnulusHost {
         Ok(Self {
             bus: Some(bus),
             state,
+            writers,
             stopping,
             supervisor: Some(supervisor),
         })
@@ -240,6 +249,7 @@ impl AnulusHost {
         .map_err(HostError::operation)?;
         let id = new_id("sess")?;
         let chain = vec![request.workspace.clone()];
+        let label = normalize_label(request.label);
         state.spawn(SessionLaunch {
             id: &id,
             role: request.role,
@@ -250,6 +260,7 @@ impl AnulusHost {
             proxy_override: &request.proxy_override,
             chain: &chain,
             job: None,
+            label: label.as_deref(),
         })?;
         Ok(id)
     }
@@ -259,12 +270,17 @@ impl AnulusHost {
     }
 
     pub fn session_snapshot(&self, id: &str) -> Option<PtySnapshot> {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        let indicator = state.config.approval.indicator;
+        state
             .pool
             .get(id)
-            .map(PtySession::snapshot)
+            .map(|session| session.snapshot_with_indicator(indicator))
+    }
+
+    pub fn session_observability(&self, id: &str) -> Option<Observability> {
+        let state = self.state.lock().unwrap();
+        state.pool.get(id).map(|pty| state.observe_session(id, pty))
     }
 
     pub fn terminal_output(&self, id: &str) -> Option<Vec<u8>> {
@@ -306,9 +322,18 @@ impl AnulusHost {
     }
 
     pub fn write_user(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        self.with_session(id, |session| {
-            session.write_user(bytes).map_err(HostError::operation)
-        })
+        let handle = self
+            .writers
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| HostError::invalid("unknown live session"))?;
+        handle.write_user(bytes).map_err(HostError::operation)
+    }
+
+    pub fn input_handle(&self, id: &str) -> Option<PtyInputHandle> {
+        self.writers.lock().unwrap().get(id).cloned()
     }
 
     pub fn kill_session(&self, id: &str) -> Result<()> {
@@ -364,6 +389,7 @@ struct Session {
     cwd: PathBuf,
     engine: String,
     requested_model: Option<String>,
+    label: Option<String>,
     role: Role,
     workspace: String,
     chain: Vec<String>,
@@ -380,6 +406,7 @@ struct SessionLaunch<'a> {
     proxy_override: &'a ProxyOverride,
     chain: &'a [String],
     job: Option<&'a Job>,
+    label: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -462,16 +489,19 @@ struct State {
     config: Config,
     options: HostOptions,
     registry: Arc<Registry>,
+    writers: Arc<Mutex<BTreeMap<String, PtyInputHandle>>>,
     bus_address: String,
     locks: WorkspaceLockTable,
     pool: PtyPool,
     sessions: BTreeMap<String, Session>,
     exited: BTreeMap<String, (SessionOverview, Vec<u8>)>,
+    exited_order: VecDeque<String>,
     exit_retries: BTreeMap<String, (u8, Instant)>,
     jobs: BTreeMap<String, Job>,
     batches: BTreeMap<(String, String), Batch>,
     retired: BTreeMap<String, Instant>,
     diagnostics: BTreeMap<String, String>,
+    ledger_cache: Mutex<status::LedgerCache>,
 }
 
 impl State {
@@ -504,6 +534,7 @@ impl State {
             proxy_override,
             chain,
             job,
+            label,
         } = launch;
         let engine = &self.config.engines[&stack.engine];
         let credentials = Credentials::issue(id, role, workspace).map_err(HostError::operation)?;
@@ -551,20 +582,17 @@ impl State {
                 value.map(path_value).transpose()?.unwrap_or_default(),
             );
         }
+        let is_read_only =
+            job.is_some_and(|job| job.access == AccessMode::ReadOnly) || role == Role::Verify;
         env.insert(
             "ANULUS_ACCESS_MODE".into(),
-            if job.is_some_and(|job| job.access == AccessMode::ReadOnly) || role == Role::Verify {
-                "read_only"
-            } else {
-                "write"
-            }
-            .into(),
+            if is_read_only { "read_only" } else { "write" }.into(),
         );
         if let Some(job) = job {
             fs::create_dir_all(&job.paths.evidence).map_err(HostError::operation)?;
         }
         let spec = stack
-            .launch_spec(&self.config, mode)
+            .launch_spec_for_access(&self.config, mode, is_read_only)
             .map_err(HostError::operation)?;
         let proxy = resolve_proxy_plan(
             &self.config.proxy,
@@ -575,16 +603,26 @@ impl State {
             proxy_override,
         )
         .map_err(HostError::operation)?;
-        let mut plan = EngineLaunchPlan::prepare(
-            EngineAdapter::for_engine(&stack.engine),
+        let adapter = self.config.effective_adapter(&stack.engine);
+        let home_mode = self.config.effective_home_mode(&stack.engine);
+        let prompt = job.map(|_| EngineLaunchPlan::build_session_prompt(role, cwd, &env));
+        let mut plan = EngineLaunchPlan::prepare_with_options(
+            adapter,
             spec,
             cwd,
             &self.options.mcp_program,
             env,
             &proxy,
+            LaunchOptions {
+                home_mode,
+                launch_mode: mode,
+                initial_prompt: prompt.as_deref(),
+                initial_prompt_arg: engine.initial_prompt_arg.as_deref(),
+                observe_home: Some(self.config.home_dir()),
+            },
         )
         .map_err(HostError::operation)?;
-        if job.is_some_and(|job| job.access == AccessMode::ReadOnly) || role == Role::Verify {
+        if is_read_only && self.config.should_enforce_landlock(&stack.engine) {
             let writable = job.map(|job| {
                 let report = dispatch::result_path(role, &job.paths);
                 [
@@ -602,21 +640,27 @@ impl State {
             )
             .map_err(HostError::operation)?;
         }
-        let prompt = job.map(|_| plan.session_prompt(role));
+        let prompt_via_cli = plan.prompt_delivered_via_cli;
         self.registry.register(credentials);
-        let attempt = (|| {
+        let attempt: Result<()> = (|| {
             let mut session =
                 PtySession::spawn(plan, self.options.pty_size, engine.pty_inject.clone(), None)
                     .map_err(HostError::operation)?;
-            if let Some(prompt) = prompt {
+            if let Some(prompt) = prompt
+                && !prompt_via_cli
+            {
                 session.enqueue(prompt).map_err(HostError::operation)?;
             }
+            let handle = session.input_handle();
             self.pool
                 .insert(id.into(), session)
-                .map_err(HostError::operation)
+                .map_err(HostError::operation)?;
+            self.writers.lock().unwrap().insert(id.into(), handle);
+            Ok(())
         })();
         if attempt.is_err() {
             self.registry.revoke(id);
+            self.writers.lock().unwrap().remove(id);
         }
         attempt?;
         self.sessions.insert(
@@ -625,6 +669,7 @@ impl State {
                 cwd: cwd.into(),
                 engine: stack.engine.clone(),
                 requested_model: stack.model.clone(),
+                label: label.map(str::to_owned),
                 role,
                 workspace: workspace.into(),
                 chain: chain.to_vec(),
@@ -652,7 +697,7 @@ impl State {
                     self.finish_exit(&id, exit);
                 }
                 Ok(None) if !self.retired.contains_key(&id) => {
-                    if let Err(error) = session.schedule_input(&self.config.approval) {
+                    if let Err(error) = session.schedule_input(self.config.approval) {
                         self.diagnostics.insert(id, error.to_string());
                     }
                 }
@@ -687,14 +732,30 @@ impl State {
             );
             self.finish_unlogged_exit(id, exit);
         }
+        self.writers.lock().unwrap().remove(id);
         if let Some(pty) = self.pool.remove(id)
             && let Some(session) = self.sessions.remove(id)
         {
             let overview = self.session_overview(id, &session, &pty);
-            self.exited.insert(id.into(), (overview, pty.output_tail()));
+            self.record_exited(id.into(), overview, pty.output_tail());
         }
         self.exit_retries.remove(id);
         self.retired.remove(id);
+    }
+
+    fn record_exited(&mut self, id: String, overview: SessionOverview, tail: Vec<u8>) {
+        if self.exited.contains_key(&id) {
+            self.exited_order.retain(|existing| existing != &id);
+        }
+        self.exited.insert(id.clone(), (overview, tail));
+        self.exited_order.push_back(id);
+        while self.exited.len() > MAX_EXITED_SESSIONS {
+            if let Some(oldest) = self.exited_order.pop_front() {
+                self.exited.remove(&oldest);
+            } else {
+                break;
+            }
+        }
     }
 
     fn governance(&self, identity: &Identity) -> Result<&str> {
@@ -724,7 +785,9 @@ impl State {
             .config
             .resolve_ledger_path(workspace, &self.options.host)
             .map_err(HostError::operation)?;
-        crate::ledger::append_event(&path, event).map_err(HostError::operation)
+        crate::ledger::append_event(&path, event).map_err(HostError::operation)?;
+        self.ledger_cache.lock().unwrap().invalidate(&path);
+        Ok(())
     }
 
     fn make_event(&self, task: &str, role: Role, kind: EventKind) -> Result<Event> {
@@ -807,12 +870,48 @@ impl State {
         )
     }
 
+    pub(super) fn claimed_engine_session_ids(&self, exclude_session: &str) -> BTreeSet<String> {
+        let mut claimed = BTreeSet::new();
+        for id in self.pool.ids() {
+            if id != exclude_session
+                && let Some(engine_id) = self
+                    .pool
+                    .get(id)
+                    .and_then(PtySession::cached_engine_session_id)
+            {
+                claimed.insert(engine_id);
+            }
+        }
+        for job in self.jobs.values() {
+            if job.session_id != exclude_session
+                && let Some(engine_id) = job
+                    .result
+                    .as_ref()
+                    .and_then(|result| result.observed.engine_session_id.as_ref())
+            {
+                claimed.insert(engine_id.clone());
+            }
+        }
+        claimed
+    }
+
+    pub(super) fn observe_session(&self, session_id: &str, pty: &PtySession) -> Observability {
+        let claimed = self.claimed_engine_session_ids(session_id);
+        pty.observe_excluding(&claimed)
+    }
+
     fn observed(&self, job: &Job) -> Observability {
         self.pool
             .get(&job.session_id)
-            .map(PtySession::observe)
+            .map(|pty| self.observe_session(&job.session_id, pty))
             .unwrap_or_default()
     }
+}
+
+fn normalize_label(label: Option<String>) -> Option<String> {
+    label
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn new_id(prefix: &str) -> Result<String> {

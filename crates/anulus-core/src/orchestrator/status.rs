@@ -1,20 +1,119 @@
 use super::*;
 use crate::{
     ledger::{
-        ActiveJob, LedgerDirectory, Plan, ScopedEvent, derive_task_state, read_workspace_ledgers,
+        ActiveJob, LedgerDirectory, LedgerFile, Plan, ScopedEvent, derive_task_state, event_order,
+        read_ledgers, read_workspace_ledgers,
     },
     stats::{StatsFilter, aggregate},
 };
+use std::collections::BTreeSet;
+
+struct CachedLedgerFile {
+    modified: SystemTime,
+    len: u64,
+    events: Vec<Event>,
+}
+
+#[derive(Default)]
+pub(super) struct LedgerCache {
+    files: BTreeMap<PathBuf, CachedLedgerFile>,
+    pub(super) reads: usize,
+}
+
+impl LedgerCache {
+    pub(super) fn invalidate(&mut self, path: &Path) {
+        self.files.remove(path);
+    }
+
+    fn read_directories(&mut self, sources: &[LedgerDirectory<'_>]) -> Result<Vec<ScopedEvent>> {
+        let mut discovered = Vec::new();
+        for source in sources {
+            let entries = match fs::read_dir(source.directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(HostError::operation(error)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(HostError::operation)?;
+                let path = entry.path();
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")
+                {
+                    let kind = entry.file_type().map_err(HostError::operation)?;
+                    if kind.is_file() || (kind.is_symlink() && path.is_file()) {
+                        discovered.push((source.workspace.to_owned(), path));
+                    }
+                }
+            }
+        }
+        discovered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut seen = BTreeSet::new();
+        let mut events = Vec::new();
+        for (workspace, path) in discovered {
+            let meta = fs::metadata(&path).map_err(HostError::operation)?;
+            let modified = meta.modified().map_err(HostError::operation)?;
+            let len = meta.len();
+            let hit = self
+                .files
+                .get(&path)
+                .is_some_and(|entry| entry.modified == modified && entry.len == len);
+            if !hit {
+                let loaded = read_ledgers(&[LedgerFile {
+                    workspace: &workspace,
+                    path: &path,
+                }])
+                .map_err(HostError::operation)?;
+                self.reads += 1;
+                self.files.insert(
+                    path.clone(),
+                    CachedLedgerFile {
+                        modified,
+                        len,
+                        events: loaded.into_iter().map(|row| row.event).collect(),
+                    },
+                );
+            }
+            if let Some(cached) = self.files.get(&path) {
+                for event in &cached.events {
+                    if seen.insert(event.event_id.clone()) {
+                        events.push(ScopedEvent {
+                            workspace: workspace.clone(),
+                            event: event.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        events.sort_by(|a, b| event_order(&a.event, &b.event));
+        Ok(events)
+    }
+}
 
 /// Read the ledgers from the configured planning workspaces, without a host or PTY.
 pub fn read_configured_ledgers(
     config: &Config,
     workspace: Option<&str>,
 ) -> Result<Vec<ScopedEvent>> {
+    let paths = ledger_directories(config, workspace)?;
+    let directories = paths
+        .iter()
+        .map(|(workspace, directory)| LedgerDirectory {
+            workspace,
+            directory,
+        })
+        .collect::<Vec<_>>();
+    read_workspace_ledgers(&directories).map_err(HostError::operation)
+}
+
+fn ledger_directories<'a>(
+    config: &'a Config,
+    workspace: Option<&str>,
+) -> Result<Vec<(&'a str, PathBuf)>> {
     if let Some(id) = workspace {
         config.project(id).map_err(HostError::operation)?;
     }
-    let paths = std::iter::once(&config.level1)
+    std::iter::once(&config.level1)
         .chain(&config.level2)
         .filter(|project| workspace.is_none_or(|id| id == project.id))
         .map(|project| {
@@ -26,20 +125,23 @@ pub fn read_configured_ledgers(
                 .ok_or_else(|| HostError::invalid("ledger requires a parent directory"))?;
             Ok((project.id.as_str(), parent.to_owned()))
         })
-        .collect::<Result<Vec<_>>>()?;
-    let directories = paths
-        .iter()
-        .map(|(workspace, directory)| LedgerDirectory {
-            workspace,
-            directory,
-        })
-        .collect::<Vec<_>>();
-    read_workspace_ledgers(&directories).map_err(HostError::operation)
+        .collect()
 }
 
 impl State {
     pub(super) fn read_events(&self, workspace: Option<&str>) -> Result<Vec<ScopedEvent>> {
-        read_configured_ledgers(&self.config, workspace)
+        let paths = ledger_directories(&self.config, workspace)?;
+        let directories = paths
+            .iter()
+            .map(|(workspace, directory)| LedgerDirectory {
+                workspace,
+                directory,
+            })
+            .collect::<Vec<_>>();
+        self.ledger_cache
+            .lock()
+            .unwrap()
+            .read_directories(&directories)
     }
 
     pub(super) fn status(&self, identity: &Identity, request: Status) -> Result<Value> {
@@ -111,26 +213,29 @@ impl State {
                 job_id: &job.id,
                 brief_version: job.version,
                 awaiting_approval: job.phase == Phase::AwaitingApproval
-                    || self
-                        .pool
-                        .get(&job.session_id)
-                        .is_some_and(|session| session.snapshot().awaiting_approval),
+                    || self.pool.get(&job.session_id).is_some_and(|session| {
+                        session
+                            .snapshot_with_indicator(self.config.approval.indicator)
+                            .awaiting_approval
+                    }),
             })
             .collect();
+        let indicator = self.config.approval.indicator;
         let snapshots: Vec<_> = jobs.iter().map(|job| {
             let live = self.pool.get(&job.session_id);
             let recorded = job.result.as_ref().map(|result| result.observed.clone());
             let observed = if job.phase == Phase::Complete { recorded.unwrap_or_default() } else {
-                live.map(PtySession::observe).or(recorded).unwrap_or_default()
+                live.map(|pty| self.observe_session(&job.session_id, pty)).or(recorded).unwrap_or_default()
             };
+            let pty_snapshot = live.map(|pty| pty.snapshot_with_indicator(indicator));
             json!({
                 "job_id":job.id, "task_id":job.task, "workspace":job.workspace, "target_workspace":job.target,
                 "role":job.role, "status":job.phase.as_str(), "brief_version":job.version,
                 "batch_id":job.batch, "parent_job_id":job.parent, "access_mode":job.access,
                 "session_id":job.session_id,"engine_session_id":observed.engine_session_id,
                 "engine":job.stack.engine,"model":observed.model, "requested_model":job.stack.model,
-                "call_chain":job.chain, "pty":live.map(PtySession::snapshot),
-                "awaiting_approval":job.phase == Phase::AwaitingApproval || live.is_some_and(|pty| pty.snapshot().awaiting_approval),
+                "call_chain":job.chain, "pty":pty_snapshot,
+                "awaiting_approval":job.phase == Phase::AwaitingApproval || pty_snapshot.as_ref().is_some_and(|pty| pty.awaiting_approval),
                 "outcome":job.result.as_ref().map(|result| json!({
                     "status":result.wire_status(),"reason_code":result.reason,"summary":result.summary,"report_path":result.report,
                     "l3_report":result.l3_report, "verify_report":result.verify_report,
@@ -179,10 +284,11 @@ impl State {
             })
             .filter_map(|(id, session)| {
                 let live = self.pool.get(id)?;
+                let observed = self.observe_session(id, live);
                 Some(
-                    json!({"session_id":id, "role":session.role, "workspace":session.workspace,
-                "job_id":session.job_id, "call_chain":session.chain, "pty":live.snapshot(),
-                "engine_session_id":live.observe().engine_session_id}),
+                    json!({"session_id":id, "label":session.label, "role":session.role, "workspace":session.workspace,
+                "job_id":session.job_id, "call_chain":session.chain, "pty":live.snapshot_with_indicator(indicator),
+                "engine_session_id":observed.engine_session_id, "model":observed.model, "usage":observed.usage}),
                 )
             })
             .collect();

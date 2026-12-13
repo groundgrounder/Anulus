@@ -1,4 +1,6 @@
 confirm_before_dispatch = false
+# Use "native" on a real desktop to inherit the user's HOME and CLI logins directly.
+home_mode = "isolated"
 interactive_retry_limit = 20
 handoff_retry_limit = 2
 trial_min_samples = 5
@@ -20,9 +22,19 @@ level2 = "app/core"
 
 [engines.engine-a]
 program = "engine-a"
+# Optional explicit protocol adapter: "agy", "codex", "omp", or "generic".
+# adapter = "generic"
+# Optional per-engine override: "isolated" or "native".
+# home_mode = "native"
 tui_args = ["interactive"]
 exec_args = ["exec"]
+# Optional extra flags applied to VERIFY and read_only jobs.
+# read_only_args = ["--read-only"]
+# Optional Landlock override (defaults to true in isolated mode, false in native mode).
+# enforce_landlock = false
 model_arg = "--model"
+# Optional CLI flag for delivering the initial dispatched prompt.
+# initial_prompt_arg = "-i"
 default_family = "family-a"
 
 [engines.engine-a.pty_inject]
@@ -44,9 +56,7 @@ prefix = "family-a-"
 family = "family-a"
 
 [approval]
-mode = "manual"
-allowlist_patterns = ['^git status$']
-denylist_patterns = ['^git status --ignored$']
+indicator = true
 
 # Optional process-local proxy. Unmatched sessions inherit the environment.
 # [proxy]

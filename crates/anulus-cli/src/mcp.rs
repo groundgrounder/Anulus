@@ -68,7 +68,13 @@ fn handle(request: &Value) -> Option<Value> {
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":schema::tools()}),
+        "tools/list" => {
+            if bus_address().is_some() {
+                json!({"tools":schema::tools()})
+            } else {
+                json!({"tools":[]})
+            }
+        }
         "tools/call" => {
             let Ok(tool) = serde_json::from_value::<Tool>(params["name"].clone()) else {
                 return Some(error(id, -32602, "Unknown Anulus tool"));
@@ -77,8 +83,8 @@ fn handle(request: &Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result = invoke(&env::var("ANULUS_BUS_ADDR").unwrap_or_default(),
-                Credentials::from_env(), tool, arguments)
+            let address = bus_address().unwrap_or_default();
+            let result = invoke(&address, Credentials::from_env(), tool, arguments)
                 .unwrap_or_else(|_| json!({"ok":false,"error_code":"ERR_BUS_UNAVAILABLE","message":"Anulus local bus is unavailable"}));
             json!({
                 "content":[{"type":"text","text":result.to_string()}],
@@ -88,6 +94,13 @@ fn handle(request: &Value) -> Option<Value> {
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+fn bus_address() -> Option<String> {
+    env::var("ANULUS_BUS_ADDR")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn error(id: Value, code: i32, message: &str) -> Value {

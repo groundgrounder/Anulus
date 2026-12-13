@@ -616,3 +616,125 @@ fn a8_cli_protocol_configuration_and_deterministic_statistics() {
         assert_eq!(result.stdout, command().stdout);
     }
 }
+
+#[test]
+fn a3_mcp_external_silent_mode_returns_empty_tools_and_rejects_calls() {
+    for env in [
+        BTreeMap::new(),
+        BTreeMap::from([("ANULUS_BUS_ADDR".into(), "   ".into())]),
+    ] {
+        let response = rpc(
+            &env,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"anulus_status","arguments":{}}}),
+            ],
+        );
+        assert_eq!(response.len(), 4);
+        assert_eq!(response[0]["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(response[1]["result"], json!({}));
+        assert_eq!(response[2]["result"]["tools"], json!([]));
+        assert_eq!(response[3]["result"]["isError"], true);
+        let payload: Value = serde_json::from_str(
+            response[3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload["error_code"], "ERR_UNAUTHORIZED");
+    }
+}
+
+#[test]
+fn a3_native_read_only_skips_landlock_while_passing_read_only_args() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for path in [
+        "root",
+        "workspace/prompts",
+        "workspace/reports",
+        "checkout",
+        "skills",
+    ] {
+        fs::create_dir_all(root.join(path)).unwrap();
+    }
+    let mock = root.join("mock_engine.py");
+    let credentials = root.join("workspace/reports");
+    fs::write(&mock, MOCK).unwrap();
+    fs::write(
+        root.join("workspace/prompts/RO-v1.md"),
+        "# Native read only\n",
+    )
+    .unwrap();
+    let config_path = root.join("config.toml");
+    let source = format!(
+        r#"
+home_mode = "native"
+
+[level1]
+id = "global"
+path = "root"
+
+[[level2]]
+id = "workspace"
+path = "workspace"
+
+[[level3]]
+id = "workspace/checkout"
+path = "checkout"
+level2 = "workspace"
+
+[engines.native-ro]
+program = "python3"
+adapter = "generic"
+tui_args = ["-u", {mock:?}, {credentials:?}, "family-a-pro"]
+read_only_args = ["--read-only-marker"]
+default_family = "family-a"
+
+[profiles]
+general = [{{engine = "native-ro"}}]
+"#
+    );
+    fs::write(&config_path, source).unwrap();
+    let config = Config::load(&config_path, root).unwrap();
+    let host = AnulusHost::new(
+        config,
+        HostOptions::new("host-native", PathBuf::from(BIN), root.join("skills")),
+    )
+    .unwrap();
+    let l2 = host
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            "workspace",
+            "general",
+        ))
+        .unwrap();
+    let cred_path = root.join(format!("workspace/reports/{l2}.cred"));
+    wait(|| cred_path.is_file());
+    let l2_cred: BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(&cred_path).unwrap()).unwrap();
+    let receipt = call(
+        &l2_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "RO",
+            "brief_version": "v1",
+            "tier": "standard",
+            "access_mode": "read_only",
+            "auto_verify": false,
+            "execution_cwd": root.join("checkout"),
+            "summary": "native read only test"
+        }),
+    );
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    let session = receipt["session_id"].as_str().unwrap().to_owned();
+    // Without Landlock in native mode, the mock script sees CHECKOUT WRITABLE instead of Landlock EACCES.
+    wait(|| {
+        host.terminal_output(&session)
+            .is_some_and(|out| String::from_utf8_lossy(&out).contains("CHECKOUT WRITABLE"))
+    });
+    assert!(root.join("checkout/unexpected-write").exists());
+}

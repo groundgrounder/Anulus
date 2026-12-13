@@ -34,8 +34,9 @@ pub struct FamilyRule {
     pub family: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LaunchMode {
+    #[default]
     Tui,
     Exec,
 }
@@ -240,11 +241,24 @@ impl SelectedStack {
         config: &Config,
         mode: LaunchMode,
     ) -> Result<LaunchSpec, RoutingError> {
+        self.launch_spec_for_access(config, mode, false)
+    }
+
+    pub fn launch_spec_for_access(
+        &self,
+        config: &Config,
+        mode: LaunchMode,
+        read_only: bool,
+    ) -> Result<LaunchSpec, RoutingError> {
         let engine = get_engine(config, &self.engine)?;
         let mut args = match mode {
             LaunchMode::Tui => engine.tui_args.clone(),
             LaunchMode::Exec => engine.exec_args.clone(),
         };
+        if read_only && !engine.read_only_args.is_empty() {
+            strip_overridden_flags(&mut args, &engine.read_only_args);
+            args.extend(engine.read_only_args.iter().cloned());
+        }
         if let Some(model) = &self.model {
             let flag = engine
                 .model_arg
@@ -261,6 +275,57 @@ impl SelectedStack {
             args,
         })
     }
+}
+
+fn flag_family(arg: &str) -> Option<(&'static str, bool)> {
+    const FAMILIES: [(&str, &[&str]); 5] = [
+        ("sandbox", &["-s", "--sandbox"]),
+        ("approval", &["-a", "--ask-for-approval"]),
+        ("mode", &["--mode"]),
+        ("omp-approval", &["--approval-mode"]),
+        ("tools", &["--tools"]),
+    ];
+    for (family, names) in FAMILIES {
+        for name in names {
+            if arg == *name {
+                return Some((family, true));
+            }
+            if arg
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('='))
+            {
+                return Some((family, false));
+            }
+        }
+    }
+    None
+}
+
+fn strip_overridden_flags(args: &mut Vec<String>, overrides: &[String]) {
+    let mut families = Vec::new();
+    for arg in overrides {
+        if let Some((family, _)) = flag_family(arg)
+            && !families.contains(&family)
+        {
+            families.push(family);
+        }
+    }
+    if families.is_empty() {
+        return;
+    }
+    let mut kept = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        if let Some((family, takes_next)) = flag_family(&args[index])
+            && families.contains(&family)
+        {
+            index += if takes_next { 2 } else { 1 };
+            continue;
+        }
+        kept.push(args[index].clone());
+        index += 1;
+    }
+    *args = kept;
 }
 
 fn get_engine<'a>(config: &'a Config, id: &str) -> Result<&'a EngineConfig, RoutingError> {

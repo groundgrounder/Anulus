@@ -2,71 +2,82 @@ mod common;
 
 use anulus_core::{
     BriefVersion, Config, ErrorCode, EventKind, ReasonCode, Role,
-    config::{ApprovalDecision, ApprovalMode, ApprovalPolicy, evaluate_approval_command},
     guardrails::validate_call_chain,
     ledger::{
         HeaderKind, LedgerDirectory, LightHeader, Plan, ScopedEvent, append_event,
         ensure_light_header, read_workspace_ledgers,
     },
-    routing::select_verify_candidate,
+    routing::{LaunchMode, select_l3_candidate, select_verify_candidate},
     stats::{aggregate, export_markdown},
 };
 use std::{fs, os::unix::fs::symlink};
 
 #[test]
-fn development_commands_respect_manual_and_hard_boundaries() {
+fn read_only_args_replace_conflicting_flags_and_preserve_others() {
     let root = tempfile::tempdir().unwrap();
-    let policy =
-        ApprovalPolicy::new(ApprovalMode::Denylist, &[] as &[&str], &["git show"]).unwrap();
-    for cmd in [
-        "cargo test",
-        "cargo check",
-        "cargo fmt --check",
-        "cargo clippy",
-        "git diff",
-        "git log",
-        "git branch --show-current",
-        "rg spelling src",
-        "pytest -q",
-        "mkdir -p example/child",
-        "head -n 5 README.md",
-        "tail -n 2 README.md",
-    ] {
-        assert_eq!(
-            evaluate_approval_command(cmd, root.path(), &policy),
-            ApprovalDecision::Approve,
-            "{cmd}"
-        );
-    }
-    symlink("/", root.path().join("alias")).unwrap();
-    for cmd in [
-        "cat",
-        "head",
-        "tail",
-        "wc",
-        "stat",
-        "git show",
-        "git push",
-        "git reset --hard",
-        "sudo touch x",
-        "rm -rf x",
-        "cargo run",
-        "pytest --override-ini",
-        "rg --pre x .",
-        "cat ../outside",
-        "cat alias/etc/passwd",
-        "cat .ssh/id",
-        "cat .env",
-        "mkdir -p .git/hooks",
-        "echo x; true",
-        "echo x\nwhoami",
-    ] {
-        assert_eq!(
-            evaluate_approval_command(cmd, root.path(), &policy),
-            ApprovalDecision::RequireManual,
-            "{cmd}"
-        );
-    }
+    let source = r#"
+[level1]
+id = "root"
+path = "work"
+
+[engines.custom-codex]
+program = "wrapper"
+adapter = "codex"
+tui_args = ["--no-daemon", "-a", "on-request", "-s", "workspace-write"]
+read_only_args = ["-s", "read-only"]
+model_arg = "--model"
+
+[engines.custom-agy]
+program = "agy"
+tui_args = ["--mode", "accept-edits", "--sandbox"]
+read_only_args = ["--mode", "plan"]
+model_arg = "--model"
+
+[profiles]
+general = [{ engine = "custom-codex", model = "sample-model" }]
+plan = [{ engine = "custom-agy", model = "sample-model" }]
+"#;
+    let config = Config::parse(source, root.path(), root.path()).unwrap();
+    let codex_stack = select_l3_candidate(&config, "general", None, None).unwrap();
+    let write_spec = codex_stack
+        .launch_spec_for_access(&config, LaunchMode::Tui, false)
+        .unwrap();
+    assert_eq!(
+        write_spec.args,
+        [
+            "--no-daemon",
+            "-a",
+            "on-request",
+            "-s",
+            "workspace-write",
+            "--model",
+            "sample-model"
+        ]
+    );
+    let ro_spec = codex_stack
+        .launch_spec_for_access(&config, LaunchMode::Tui, true)
+        .unwrap();
+    assert_eq!(
+        ro_spec.args,
+        [
+            "--no-daemon",
+            "-a",
+            "on-request",
+            "-s",
+            "read-only",
+            "--model",
+            "sample-model"
+        ]
+    );
+
+    let agy_stack = select_l3_candidate(&config, "plan", None, None).unwrap();
+    let agy_ro = agy_stack
+        .launch_spec_for_access(&config, LaunchMode::Tui, true)
+        .unwrap();
+    assert_eq!(
+        agy_ro.args,
+        ["--sandbox", "--mode", "plan", "--model", "sample-model"]
+    );
 }
 
 #[test]

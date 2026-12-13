@@ -1,29 +1,42 @@
 use anulus_core::{
-    config::ProxyPlan,
-    engines::{EngineAdapter, EngineLaunchPlan, ObservationInput, extract_observability},
-    routing::LaunchSpec,
+    config::{HomeMode, ProxyPlan},
+    engines::{
+        EngineAdapter, EngineLaunchPlan, LaunchOptions, ObservationInput, extract_observability,
+    },
+    routing::{LaunchMode, LaunchSpec},
 };
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
+use chrono::{DateTime, Utc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::SystemTime,
+};
 
-#[test]
-fn three_engines_get_private_configuration_and_distinct_launch_contexts() {
-    let root = tempfile::tempdir().unwrap();
-    let original = root.path().join("original");
-    fs::create_dir(&original).unwrap();
-    let marker = original.join(".mcp.json");
-    fs::write(&marker, "existing project configuration").unwrap();
-    let env = BTreeMap::from([
+fn sample_env() -> BTreeMap<String, String> {
+    BTreeMap::from([
         ("ANULUS_BUS_ADDR".into(), "unix:///tmp/example.sock".into()),
         ("ANULUS_SESSION_ID".into(), "session-example".into()),
         ("ANULUS_ROLE".into(), "L3".into()),
         ("ANULUS_WORKSPACE".into(), "workspace/example".into()),
         ("ANULUS_SESSION_TOKEN".into(), "a".repeat(64)),
         ("ANULUS_JOB_ID".into(), "job-example".into()),
-    ]);
+    ])
+}
+
+#[test]
+fn three_engines_get_private_configuration_real_cwd_and_zero_secret_files() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().join("original");
+    fs::create_dir(&original).unwrap();
+    let marker = original.join(".mcp.json");
+    fs::write(&marker, "existing project configuration").unwrap();
+    let env = sample_env();
     for (adapter, suffix) in [
         (EngineAdapter::Agy, ".gemini/config/mcp_config.json"),
         (EngineAdapter::Codex, ".codex/config.toml"),
-        (EngineAdapter::Omp, ".mcp.json"),
+        (EngineAdapter::Omp, "omp-plugin/mcp.json"),
     ] {
         let executable = root.path().join("anulus with spaces");
         let plan = EngineLaunchPlan::prepare(
@@ -38,6 +51,7 @@ fn three_engines_get_private_configuration_and_distinct_launch_contexts() {
             &ProxyPlan::Inherit,
         )
         .unwrap();
+        assert_eq!(plan.configured_cwd, original);
         assert_eq!(
             plan.directory().metadata().unwrap().permissions().mode() & 0o777,
             0o700
@@ -46,26 +60,31 @@ fn three_engines_get_private_configuration_and_distinct_launch_contexts() {
         assert!(path.starts_with(plan.directory()) && path.ends_with(suffix));
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let source = fs::read_to_string(path).unwrap();
+        assert!(!source.contains(&env["ANULUS_SESSION_TOKEN"]));
         if adapter == EngineAdapter::Codex {
             let cfg: toml::Value = toml::from_str(&source).unwrap();
             let entry = &cfg["mcp_servers"]["anulus"];
             assert_eq!(entry["command"].as_str(), executable.to_str());
             assert_eq!(entry["required"].as_bool(), Some(true));
             assert_eq!(entry["args"][0].as_str(), Some("mcp"));
-            assert!(!source.contains(&env["ANULUS_SESSION_TOKEN"]));
-        } else {
+        } else if adapter == EngineAdapter::Agy {
             let cfg: serde_json::Value = serde_json::from_str(&source).unwrap();
             let entry = &cfg["mcpServers"]["anulus"];
             assert_eq!(entry["command"].as_str(), executable.to_str());
             assert_eq!(entry["args"][0], "mcp");
-            assert_eq!(
-                entry["env"]["ANULUS_SESSION_TOKEN"],
-                env["ANULUS_SESSION_TOKEN"]
-            );
+        } else {
+            let cfg: serde_json::Value = serde_json::from_str(&source).unwrap();
+            let entry = &cfg["mcpServers"]["anulus"];
+            assert_eq!(entry["type"], "stdio");
+            assert_eq!(entry["command"], "./anulus-mcp.sh");
         }
         assert_eq!(
             plan.environment_value("ANULUS_JOB_ID").unwrap(),
             "job-example"
+        );
+        assert_eq!(
+            plan.environment_value("ANULUS_SESSION_TOKEN").unwrap(),
+            env["ANULUS_SESSION_TOKEN"].as_str()
         );
         let directory = plan.directory().to_owned();
         drop(plan);
@@ -74,6 +93,152 @@ fn three_engines_get_private_configuration_and_distinct_launch_contexts() {
     assert_eq!(
         fs::read_to_string(marker).unwrap(),
         "existing project configuration"
+    );
+}
+
+#[test]
+fn native_mode_preserves_host_env_real_cwd_and_delivers_initial_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let executable = root.path().join("anulus");
+    let env = sample_env();
+    let prompt = "[ANULUS START] role=L3 execution_cwd=\"/tmp/project\"";
+    let baseline = portable_pty::CommandBuilder::new("true");
+
+    for adapter in [EngineAdapter::Agy, EngineAdapter::Codex, EngineAdapter::Omp] {
+        let plan = EngineLaunchPlan::prepare_with_options(
+            adapter,
+            LaunchSpec {
+                program: "custom-wrapper".into(),
+                args: vec!["--model".into(), "family-a-pro".into()],
+            },
+            &project,
+            &executable,
+            env.clone(),
+            &ProxyPlan::Inherit,
+            LaunchOptions {
+                home_mode: HomeMode::Native,
+                launch_mode: LaunchMode::Tui,
+                initial_prompt: Some(prompt),
+                initial_prompt_arg: None,
+                observe_home: Some(root.path()),
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.home_mode, HomeMode::Native);
+        assert_eq!(plan.configured_cwd, project);
+        assert!(plan.prompt_delivered_via_cli);
+        for key in [
+            "HOME",
+            "CODEX_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "TMPDIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            assert_eq!(
+                plan.environment_value(key),
+                baseline.get_env(key),
+                "{adapter:?} modified {key}"
+            );
+        }
+        let argv: Vec<String> = plan
+            .argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        match adapter {
+            EngineAdapter::Codex => {
+                assert!(plan.config_file.is_none());
+                assert!(
+                    argv.iter()
+                        .any(|arg| arg.starts_with("mcp_servers.anulus.command="))
+                );
+                assert!(
+                    argv.iter()
+                        .any(|arg| arg
+                            == "mcp_servers.anulus.default_tools_approval_mode=\"approve\"")
+                );
+                assert_eq!(argv.last().map(String::as_str), Some(prompt));
+            }
+            EngineAdapter::Agy => {
+                let path = plan.config_file.as_ref().unwrap();
+                assert!(path.ends_with(".agents/plugins/anulus/mcp_config.json"));
+                assert!(
+                    !fs::read_to_string(path)
+                        .unwrap()
+                        .contains(&env["ANULUS_SESSION_TOKEN"])
+                );
+                assert!(argv.iter().any(|arg| arg == "--add-dir"));
+                assert!(argv.iter().any(|arg| arg == "--settings"));
+                assert_eq!(argv[argv.len() - 2], "-i");
+                assert_eq!(argv[argv.len() - 1], prompt);
+            }
+            EngineAdapter::Omp => {
+                let path = plan.config_file.as_ref().unwrap();
+                assert!(path.ends_with("omp-plugin/mcp.json"));
+                assert!(
+                    !fs::read_to_string(path)
+                        .unwrap()
+                        .contains(&env["ANULUS_SESSION_TOKEN"])
+                );
+                assert!(argv.iter().any(|arg| arg == "--plugin-dir"));
+                assert!(argv.iter().any(|arg| arg.starts_with("--config=")));
+                assert!(argv.iter().any(|arg| arg == "--only-mcp=anulus:anulus"));
+                assert!(argv.iter().any(|arg| arg.starts_with("--session-id=")));
+                assert_eq!(argv.last().map(String::as_str), Some(prompt));
+            }
+            EngineAdapter::Configured => unreachable!(),
+        }
+    }
+
+    let generic = EngineLaunchPlan::prepare_with_options(
+        EngineAdapter::Configured,
+        LaunchSpec {
+            program: "mock-cli".into(),
+            args: Vec::new(),
+        },
+        &project,
+        &executable,
+        env.clone(),
+        &ProxyPlan::Inherit,
+        LaunchOptions {
+            home_mode: HomeMode::Native,
+            launch_mode: LaunchMode::Tui,
+            initial_prompt: Some(prompt),
+            initial_prompt_arg: None,
+            observe_home: Some(root.path()),
+        },
+    )
+    .unwrap();
+    assert!(!generic.prompt_delivered_via_cli);
+
+    let custom_arg = EngineLaunchPlan::prepare_with_options(
+        EngineAdapter::Configured,
+        LaunchSpec {
+            program: "mock-cli".into(),
+            args: Vec::new(),
+        },
+        &project,
+        &executable,
+        env,
+        &ProxyPlan::Inherit,
+        LaunchOptions {
+            home_mode: HomeMode::Native,
+            launch_mode: LaunchMode::Tui,
+            initial_prompt: Some(prompt),
+            initial_prompt_arg: Some("--prompt="),
+            observe_home: Some(root.path()),
+        },
+    )
+    .unwrap();
+    assert!(custom_arg.prompt_delivered_via_cli);
+    assert_eq!(
+        custom_arg.argv().last().unwrap().to_string_lossy(),
+        format!("--prompt={prompt}")
     );
 }
 
@@ -91,13 +256,13 @@ fn structured_observations_never_infer_missing_fields() {
     let agy = extract(
         EngineAdapter::Agy,
         r#"
-{"type":"init","conversation_id":"agy-example"}
-{"type":"result","conversation_id":"agy-example","usage":{"input_tokens":7,"output_tokens":3,"thinking_tokens":2,"cache_read_tokens":1}}
+{"event":"init","init":{"conversation_id":"agy-event-session"}}
+{"event":"result","result":{"conversation_id":"agy-event-session","usage":{"input_tokens":7,"output_tokens":3,"thinking_tokens":2,"cache_read_tokens":1}}}
 "#,
-        r#"{"type":"PLANNER_RESPONSE","model":"family-a-pro"}"#,
+        r#"{"type":"PLANNER_RESPONSE","model":"family-a-pro","input_tokens":100,"output_tokens":50}"#,
     );
     assert_eq!(agy.model.as_deref(), Some("family-a-pro"));
-    assert_eq!(agy.engine_session_id.as_deref(), Some("agy-example"));
+    assert_eq!(agy.engine_session_id.as_deref(), Some("agy-event-session"));
     let usage = agy.usage.unwrap();
     assert_eq!(
         (
@@ -109,6 +274,27 @@ fn structured_observations_never_infer_missing_fields() {
         (Some(7), Some(3), Some(1), Some(2))
     );
     assert_eq!(usage.cost_usd, None);
+
+    // Agy TUI mode has non-JSON PTY output and sums PLANNER_RESPONSE usage from transcript_full.jsonl.
+    let agy_tui = extract(
+        EngineAdapter::Agy,
+        "\x1b[2Jinteractive terminal text\r\n",
+        r#"
+{"type":"PLANNER_RESPONSE","model":"family-a-pro","input_tokens":10,"output_tokens":4,"cache_read_tokens":2,"thinking_tokens":1}
+{"type":"PLANNER_RESPONSE","model":"family-a-pro","input_tokens":20,"output_tokens":6,"cache_read_tokens":8}
+"#,
+    );
+    assert_eq!(agy_tui.model.as_deref(), Some("family-a-pro"));
+    let tui_usage = agy_tui.usage.unwrap();
+    assert_eq!(
+        (
+            tui_usage.input_tokens,
+            tui_usage.output_tokens,
+            tui_usage.cache_read_tokens,
+            tui_usage.reasoning_tokens
+        ),
+        (Some(30), Some(10), Some(10), Some(1))
+    );
 
     let codex = extract(
         EngineAdapter::Codex,
@@ -132,30 +318,25 @@ fn structured_observations_never_infer_missing_fields() {
     );
     assert_eq!(usage.cost_usd, None);
 
-    let omp = extract(
+    // OMP TUI mode has non-empty PTY bytes and must still fall back to session_records.
+    let omp_tui = extract(
         EngineAdapter::Omp,
+        "\x1b[?2004hOMP TUI banner\r\nWorking...\r\n",
         r#"
-{"type":"session","id":"omp-example"}
-{"type":"message_end","message":{"role":"assistant","model":"family-b-mini","usage":{"input":4,"output":2,"cacheRead":5,"reasoningTokens":1,"cost":{"total":0.25}}}}
-{"type":"message_end","message":{"role":"user","model":"ignored","usage":{"input":800}}}
-{"type":"message_end","message":{"role":"assistant","model":"family-b-mini","usage":{"input":7,"output":3,"cacheRead":6,"cost":{"total":0.5}}}}
+{"type":"session","id":"omp-tui-id","cwd":"/tmp/work"}
+{"type":"message","message":{"role":"assistant","model":"family-b-mini","usage":{"input":15,"output":5,"cacheRead":3,"cost":{"total":0.12}}}}
 "#,
-        "",
     );
-    assert_eq!(omp.model.as_deref(), Some("family-b-mini"));
-    assert_eq!(omp.engine_session_id.as_deref(), Some("omp-example"));
-    let usage = omp.usage.unwrap();
+    assert_eq!(omp_tui.engine_session_id.as_deref(), Some("omp-tui-id"));
+    assert_eq!(omp_tui.model.as_deref(), Some("family-b-mini"));
+    let omp_usage = omp_tui.usage.unwrap();
     assert_eq!(
-        (
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.reasoning_tokens
-        ),
-        (Some(11), Some(5), Some(11), Some(1))
+        (omp_usage.input_tokens, omp_usage.output_tokens),
+        (Some(15), Some(5))
     );
-    assert_eq!(usage.cost_usd, Some(0.75));
-    assert!(usage.cost_estimated);
+    assert_eq!(omp_usage.cost_usd, Some(0.12));
+    assert!(omp_usage.cost_estimated);
+
     for adapter in [
         EngineAdapter::Agy,
         EngineAdapter::Codex,
@@ -171,4 +352,72 @@ fn structured_observations_never_infer_missing_fields() {
             Default::default()
         );
     }
+}
+
+#[test]
+fn native_observation_avoids_historical_and_claimed_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let fake_home = root.path().join("home");
+    let project = root.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let old_dir = fake_home.join(".gemini/antigravity-cli/brain/old-conv/.system_generated/logs");
+    let claimed_dir =
+        fake_home.join(".gemini/antigravity-cli/brain/claimed-conv/.system_generated/logs");
+    let fresh_dir =
+        fake_home.join(".gemini/antigravity-cli/brain/fresh-conv/.system_generated/logs");
+    for dir in [&old_dir, &claimed_dir, &fresh_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let now = DateTime::<Utc>::from(SystemTime::now()).to_rfc3339();
+    fs::write(
+        old_dir.join("transcript_full.jsonl"),
+        "{\"type\":\"USER_INPUT\",\"created_at\":\"2020-01-01T00:00:00Z\"}\n{\"type\":\"PLANNER_RESPONSE\",\"model\":\"old-model\",\"input_tokens\":999}\n",
+    )
+    .unwrap();
+    fs::write(
+        claimed_dir.join("transcript_full.jsonl"),
+        format!(
+            "{{\"type\":\"USER_INPUT\",\"created_at\":\"{now}\"}}\n{{\"type\":\"PLANNER_RESPONSE\",\"model\":\"other-model\",\"input_tokens\":50}}\n"
+        ),
+    )
+    .unwrap();
+
+    let plan = EngineLaunchPlan::prepare_with_options(
+        EngineAdapter::Agy,
+        LaunchSpec {
+            program: "agy".into(),
+            args: Vec::new(),
+        },
+        &project,
+        Path::new("/bin/true"),
+        sample_env(),
+        &ProxyPlan::Inherit,
+        LaunchOptions {
+            home_mode: HomeMode::Native,
+            launch_mode: LaunchMode::Tui,
+            initial_prompt: None,
+            initial_prompt_arg: None,
+            observe_home: Some(&fake_home),
+        },
+    )
+    .unwrap();
+
+    let claimed = BTreeSet::from(["claimed-conv".to_owned()]);
+    // Before our conversation exists, observe must NOT steal old-conv or claimed-conv.
+    assert_eq!(
+        plan.observe_excluding("interactive text", &claimed),
+        Default::default()
+    );
+
+    fs::write(
+        fresh_dir.join("transcript_full.jsonl"),
+        format!(
+            "{{\"type\":\"USER_INPUT\",\"created_at\":\"{now}\",\"content\":\"session-example\"}}\n{{\"type\":\"PLANNER_RESPONSE\",\"model\":\"fresh-model\",\"input_tokens\":12,\"output_tokens\":3}}\n"
+        ),
+    )
+    .unwrap();
+    let observed = plan.observe_excluding("interactive text", &claimed);
+    assert_eq!(observed.engine_session_id.as_deref(), Some("fresh-conv"));
+    assert_eq!(observed.model.as_deref(), Some("fresh-model"));
+    assert_eq!(observed.usage.unwrap().input_tokens, Some(12));
 }

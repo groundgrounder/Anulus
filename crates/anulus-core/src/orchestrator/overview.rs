@@ -37,6 +37,7 @@ pub struct TaskOverview {
 #[derive(Clone, Debug)]
 pub struct SessionOverview {
     pub session_id: String,
+    pub label: Option<String>,
     pub role: Role,
     pub workspace: String,
     pub cwd: PathBuf,
@@ -159,9 +160,10 @@ impl State {
         let observed = job
             .and_then(|job| job.result.as_ref())
             .map(|result| result.observed.clone())
-            .unwrap_or_else(|| pty.observe());
+            .unwrap_or_else(|| self.observe_session(id, pty));
         SessionOverview {
             session_id: id.into(),
+            label: session.label.clone(),
             role: session.role,
             workspace: session.workspace.clone(),
             cwd: session.cwd.clone(),
@@ -175,7 +177,7 @@ impl State {
             parent_job_id: job.and_then(|job| job.parent.clone()),
             batch_id: job.and_then(|job| job.batch.clone()),
             waiting_reply: job.is_some_and(|job| job.phase == Phase::GapBlocked),
-            pty: pty.snapshot(),
+            pty: pty.snapshot_with_indicator(self.config.approval.indicator),
         }
     }
 
@@ -199,10 +201,10 @@ impl State {
                 job_id: &job.id,
                 brief_version: job.version,
                 awaiting_approval: job.phase == Phase::AwaitingApproval
-                    || self
-                        .pool
-                        .get(&job.session_id)
-                        .is_some_and(|pty| pty.snapshot().awaiting_approval),
+                    || self.pool.get(&job.session_id).is_some_and(|pty| {
+                        pty.snapshot_with_indicator(self.config.approval.indicator)
+                            .awaiting_approval
+                    }),
             })
             .collect::<Vec<_>>();
         for (workspace, role) in projects {

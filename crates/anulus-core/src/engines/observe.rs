@@ -1,14 +1,18 @@
 use super::{EngineAdapter, EngineLaunchPlan};
-use crate::Usage;
+use crate::{Usage, config::HomeMode};
+use chrono::DateTime;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     fs,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 const TAIL_LIMIT: u64 = 2 * 1024 * 1024;
+const TIME_SKEW_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Observability {
@@ -29,50 +33,99 @@ pub fn extract_observability(
 ) -> Observability {
     let mut observation = Observability::default();
     let mut usage = Usage::default();
+    let mut stream_has_agy_usage = false;
+    let mut stream_has_omp_messages = false;
+
     for value in rows(source.stream) {
-        match (adapter, value["type"].as_str().unwrap_or_default()) {
-            (EngineAdapter::Agy, "init" | "result") => {
-                update_string(
-                    &mut observation.engine_session_id,
-                    &value["conversation_id"],
-                );
-                merge_usage(&mut usage, &value["usage"], AGY, false);
-            }
-            (EngineAdapter::Codex, "thread.started") => {
-                update_string(&mut observation.engine_session_id, &value["thread_id"]);
-            }
-            (EngineAdapter::Codex, "turn.completed") => {
-                merge_usage(&mut usage, &value["usage"], CODEX, true);
-            }
-            (EngineAdapter::Omp, "session") => {
-                update_string(&mut observation.engine_session_id, &value["id"]);
-            }
-            (EngineAdapter::Omp, "message_end") if value["message"]["role"] == "assistant" => {
-                omp_message(&mut observation, &mut usage, &value["message"]);
-            }
-            (EngineAdapter::Configured, "anulus_observability") => {
-                update_string(
-                    &mut observation.engine_session_id,
-                    &value["engine_session_id"],
-                );
-                update_string(&mut observation.model, &value["model"]);
-                merge_usage(&mut usage, &value["usage"], GENERIC, false);
-                if let Some(cost) = cost(&value["usage"]["cost_usd"]) {
-                    usage.cost_usd = Some(cost);
-                    usage.cost_estimated =
-                        value["usage"]["cost_estimated"].as_bool().unwrap_or(false);
+        match adapter {
+            EngineAdapter::Agy => match value["type"].as_str() {
+                Some("init" | "result") => {
+                    update_string(
+                        &mut observation.engine_session_id,
+                        &value["conversation_id"],
+                    );
+                    if merge_usage(&mut usage, &value["usage"], AGY, false) {
+                        stream_has_agy_usage = true;
+                    }
+                }
+                _ => match value["event"].as_str() {
+                    Some("init") => {
+                        update_string(
+                            &mut observation.engine_session_id,
+                            &value["init"]["conversation_id"],
+                        );
+                    }
+                    Some("step_update") => {
+                        update_string(
+                            &mut observation.engine_session_id,
+                            &value["step_update"]["conversation_id"],
+                        );
+                    }
+                    Some("result") => {
+                        let result = &value["result"];
+                        update_string(
+                            &mut observation.engine_session_id,
+                            &result["conversation_id"],
+                        );
+                        if merge_usage(&mut usage, &result["usage"], AGY, false) {
+                            stream_has_agy_usage = true;
+                        }
+                    }
+                    _ => {}
+                },
+            },
+            EngineAdapter::Codex => match value["type"].as_str().unwrap_or_default() {
+                "thread.started" => {
+                    update_string(&mut observation.engine_session_id, &value["thread_id"]);
+                }
+                "turn.completed" => {
+                    merge_usage(&mut usage, &value["usage"], CODEX, true);
+                }
+                _ => {}
+            },
+            EngineAdapter::Omp => match value["type"].as_str().unwrap_or_default() {
+                "session" => {
+                    update_string(&mut observation.engine_session_id, &value["id"]);
+                }
+                "message_end" if value["message"]["role"] == "assistant" => {
+                    stream_has_omp_messages = true;
+                    omp_message(&mut observation, &mut usage, &value["message"]);
+                }
+                _ => {}
+            },
+            EngineAdapter::Configured => {
+                if value["type"].as_str() == Some("anulus_observability") {
+                    update_string(
+                        &mut observation.engine_session_id,
+                        &value["engine_session_id"],
+                    );
+                    update_string(&mut observation.model, &value["model"]);
+                    merge_usage(&mut usage, &value["usage"], GENERIC, false);
+                    if let Some(cost) = cost(&value["usage"]["cost_usd"]) {
+                        usage.cost_usd = Some(cost);
+                        usage.cost_estimated =
+                            value["usage"]["cost_estimated"].as_bool().unwrap_or(false);
+                    }
                 }
             }
-            _ => {}
         }
     }
+
     for value in rows(source.session_records) {
         match (adapter, value["type"].as_str().unwrap_or_default()) {
             (EngineAdapter::Agy, "PLANNER_RESPONSE") => {
-                update_string(&mut observation.model, &value["model"])
+                update_string(&mut observation.model, &value["model"]);
+                if !stream_has_agy_usage {
+                    let source = if value["usage"].is_object() {
+                        &value["usage"]
+                    } else {
+                        &value
+                    };
+                    merge_usage(&mut usage, source, AGY, true);
+                }
             }
             (EngineAdapter::Codex, "turn_context") => {
-                update_string(&mut observation.model, &value["payload"]["model"])
+                update_string(&mut observation.model, &value["payload"]["model"]);
             }
             (EngineAdapter::Codex, "session_meta") => {
                 update_string(&mut observation.engine_session_id, &value["payload"]["id"]);
@@ -81,7 +134,7 @@ pub fn extract_observability(
                 update_string(&mut observation.engine_session_id, &value["id"]);
             }
             (EngineAdapter::Omp, "message")
-                if source.stream.is_empty() && value["message"]["role"] == "assistant" =>
+                if !stream_has_omp_messages && value["message"]["role"] == "assistant" =>
             {
                 omp_message(&mut observation, &mut usage, &value["message"]);
             }
@@ -124,7 +177,7 @@ const GENERIC: [&str; 4] = [
     "reasoning_tokens",
 ];
 
-fn rows(source: &str) -> impl Iterator<Item = Value> {
+fn rows(source: &str) -> impl Iterator<Item = Value> + '_ {
     source
         .lines()
         .filter_map(|line| serde_json::from_str(line.trim()).ok())
@@ -136,7 +189,8 @@ fn update_string(target: &mut Option<String>, value: &Value) {
     }
 }
 
-fn merge_usage(usage: &mut Usage, object: &Value, keys: [&str; 4], sum: bool) {
+fn merge_usage(usage: &mut Usage, object: &Value, keys: [&str; 4], sum: bool) -> bool {
+    let mut updated = false;
     for (target, key) in [
         &mut usage.input_tokens,
         &mut usage.output_tokens,
@@ -147,6 +201,7 @@ fn merge_usage(usage: &mut Usage, object: &Value, keys: [&str; 4], sum: bool) {
     .zip(keys)
     {
         if let Some(value) = object[key].as_u64() {
+            updated = true;
             *target = Some(if sum {
                 target.unwrap_or(0).saturating_add(value)
             } else {
@@ -154,6 +209,7 @@ fn merge_usage(usage: &mut Usage, object: &Value, keys: [&str; 4], sum: bool) {
             });
         }
     }
+    updated
 }
 
 fn cost(value: &Value) -> Option<f64> {
@@ -173,7 +229,11 @@ fn omp_message(observation: &mut Observability, usage: &mut Usage, message: &Val
 }
 
 impl EngineLaunchPlan {
-    pub(crate) fn observe(&self, stream: &str) -> Observability {
+    pub fn observe(&self, stream: &str) -> Observability {
+        self.observe_excluding(stream, &BTreeSet::new())
+    }
+
+    pub fn observe_excluding(&self, stream: &str, claimed_ids: &BTreeSet<String>) -> Observability {
         let stream_observation = extract_observability(
             self.adapter,
             ObservationInput {
@@ -181,42 +241,317 @@ impl EngineLaunchPlan {
                 session_records: "",
             },
         );
-        let mut records = Vec::new();
-        let home = self.directory().join("home");
-        let (root, prefix, suffix) = match self.adapter {
-            EngineAdapter::Agy => (
-                home.join(".gemini/antigravity-cli/brain"),
-                "transcript_full",
-                ".jsonl",
+        let cutoff = self
+            .started_at
+            .checked_sub(TIME_SKEW_GRACE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let chosen = match self.adapter {
+            EngineAdapter::Agy => self.find_agy_record(
+                stream_observation.engine_session_id.as_deref(),
+                cutoff,
+                claimed_ids,
             ),
-            EngineAdapter::Codex => (home.join(".codex/sessions"), "rollout-", ".jsonl"),
-            EngineAdapter::Omp => (home, "", ".jsonl"),
+            EngineAdapter::Codex => self.find_codex_record(
+                stream_observation.engine_session_id.as_deref(),
+                cutoff,
+                claimed_ids,
+            ),
+            EngineAdapter::Omp => self.find_omp_record(
+                stream_observation.engine_session_id.as_deref(),
+                cutoff,
+                claimed_ids,
+            ),
             EngineAdapter::Configured => return stream_observation,
         };
-        find_records(&root, prefix, suffix, 0, &mut records);
-        if let Some(id) = stream_observation.engine_session_id.as_deref() {
-            records.retain(|path| {
-                path.to_string_lossy().contains(id)
-                    || (self.adapter == EngineAdapter::Omp
-                        && read_tail(path).lines().any(|line| line.contains(id)))
-            });
-        }
-        let Some(path) = records.into_iter().max_by_key(|path| {
-            (
-                fs::metadata(path).and_then(|info| info.modified()).ok(),
-                path.clone(),
-            )
-        }) else {
+        let Some((path, inferred_id)) = chosen else {
             return stream_observation;
         };
         let session_records = read_tail(&path);
-        extract_observability(
+        let mut observed = extract_observability(
             self.adapter,
             ObservationInput {
                 stream,
                 session_records: &session_records,
             },
-        )
+        );
+        if observed.engine_session_id.is_none() {
+            observed.engine_session_id = inferred_id;
+        }
+        observed
+    }
+
+    fn find_agy_record(
+        &self,
+        stream_id: Option<&str>,
+        cutoff: SystemTime,
+        claimed_ids: &BTreeSet<String>,
+    ) -> Option<(PathBuf, Option<String>)> {
+        let root = self.observe_home.join(".gemini/antigravity-cli/brain");
+        if let Some(id) = stream_id {
+            let direct = root
+                .join(id)
+                .join(".system_generated/logs/transcript_full.jsonl");
+            if direct.is_file() {
+                return Some((direct, Some(id.to_owned())));
+            }
+        }
+        let entries = fs::read_dir(&root).ok()?;
+        let cwd_text = self.execution_cwd.to_string_lossy();
+        let mut best: Option<(u8, SystemTime, PathBuf, Option<String>)> = None;
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let conv_id = entry.file_name().to_string_lossy().into_owned();
+            if claimed_ids.contains(&conv_id) {
+                continue;
+            }
+            let transcript = entry
+                .path()
+                .join(".system_generated/logs/transcript_full.jsonl");
+            let Ok(meta) = fs::metadata(&transcript) else {
+                continue;
+            };
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if self.home_mode == HomeMode::Native && modified < cutoff {
+                continue;
+            }
+            if self.home_mode == HomeMode::Native {
+                let first = read_first_line(&transcript);
+                let created_ok = serde_json::from_str::<Value>(&first)
+                    .ok()
+                    .and_then(|value| value["created_at"].as_str().map(str::to_owned))
+                    .and_then(|ts| parse_system_time(&ts))
+                    .is_some_and(|created| created >= cutoff);
+                if !created_ok {
+                    continue;
+                }
+            }
+            let mut score = 1u8;
+            if !self.session_markers.is_empty() || !cwd_text.is_empty() {
+                let content = read_tail(&transcript);
+                if self
+                    .session_markers
+                    .iter()
+                    .any(|marker| content.contains(marker))
+                {
+                    score = score.saturating_add(100);
+                }
+                if content.contains(cwd_text.as_ref()) {
+                    score = score.saturating_add(25);
+                }
+            }
+            if best.as_ref().is_none_or(|(best_score, best_time, _, _)| {
+                (score, modified) > (*best_score, *best_time)
+            }) {
+                best = Some((score, modified, transcript, Some(conv_id)));
+            }
+        }
+        if let Some((_, _, path, id)) = best {
+            return Some((path, id));
+        }
+        if self.home_mode == HomeMode::Isolated {
+            let mut records = Vec::new();
+            find_records(&root, "transcript_full", ".jsonl", 0, None, &mut records);
+            return records
+                .into_iter()
+                .max_by_key(|path| {
+                    (
+                        fs::metadata(path).and_then(|info| info.modified()).ok(),
+                        path.clone(),
+                    )
+                })
+                .map(|path| (path, None));
+        }
+        None
+    }
+
+    fn find_codex_record(
+        &self,
+        stream_id: Option<&str>,
+        cutoff: SystemTime,
+        claimed_ids: &BTreeSet<String>,
+    ) -> Option<(PathBuf, Option<String>)> {
+        let root = self
+            .codex_home
+            .as_deref()
+            .map(|dir| dir.join("sessions"))
+            .unwrap_or_else(|| self.observe_home.join(".codex/sessions"));
+        let min_time =
+            (self.home_mode == HomeMode::Native && stream_id.is_none()).then_some(cutoff);
+        let mut records = Vec::new();
+        find_records(&root, "rollout-", ".jsonl", 0, min_time, &mut records);
+        if let Some(id) = stream_id {
+            records.retain(|path| path.to_string_lossy().contains(id));
+            return records
+                .into_iter()
+                .max_by_key(|path| {
+                    (
+                        fs::metadata(path).and_then(|info| info.modified()).ok(),
+                        path.clone(),
+                    )
+                })
+                .map(|path| (path, Some(id.to_owned())));
+        }
+        let target_cwd =
+            fs::canonicalize(&self.execution_cwd).unwrap_or_else(|_| self.execution_cwd.clone());
+        let mut best: Option<(u8, SystemTime, PathBuf, Option<String>)> = None;
+        for path in records {
+            let modified = fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let first = read_first_line(&path);
+            let meta = serde_json::from_str::<Value>(&first).ok();
+            let session_id = meta
+                .as_ref()
+                .filter(|value| value["type"] == "session_meta")
+                .and_then(|value| value["payload"]["id"].as_str())
+                .map(str::to_owned);
+            if session_id
+                .as_deref()
+                .is_some_and(|id| claimed_ids.contains(id))
+            {
+                continue;
+            }
+            let mut score = 1u8;
+            if self.home_mode == HomeMode::Native {
+                let Some(meta) = meta
+                    .as_ref()
+                    .filter(|value| value["type"] == "session_meta")
+                else {
+                    continue;
+                };
+                if let Some(ts) = meta["payload"]["timestamp"]
+                    .as_str()
+                    .and_then(parse_system_time)
+                    && ts < cutoff
+                {
+                    continue;
+                }
+                let Some(cwd_str) = meta["payload"]["cwd"].as_str() else {
+                    continue;
+                };
+                let candidate_cwd =
+                    fs::canonicalize(cwd_str).unwrap_or_else(|_| PathBuf::from(cwd_str));
+                if candidate_cwd != target_cwd {
+                    continue;
+                }
+                score = score.saturating_add(25);
+            }
+            if !self.session_markers.is_empty() {
+                let content = read_tail(&path);
+                if self
+                    .session_markers
+                    .iter()
+                    .any(|marker| content.contains(marker))
+                {
+                    score = score.saturating_add(100);
+                }
+            }
+            if best.as_ref().is_none_or(|(best_score, best_time, _, _)| {
+                (score, modified) > (*best_score, *best_time)
+            }) {
+                best = Some((score, modified, path, session_id));
+            }
+        }
+        best.map(|(_, _, path, id)| (path, id))
+    }
+
+    fn find_omp_record(
+        &self,
+        stream_id: Option<&str>,
+        cutoff: SystemTime,
+        claimed_ids: &BTreeSet<String>,
+    ) -> Option<(PathBuf, Option<String>)> {
+        let root = if self.home_mode == HomeMode::Native {
+            self.omp_agent_dir
+                .as_deref()
+                .map(|dir| dir.join("sessions"))
+                .unwrap_or_else(|| self.observe_home.join(".omp/agent/sessions"))
+        } else {
+            self.observe_home.clone()
+        };
+        let target_id = stream_id.or(self.expected_engine_session_id.as_deref());
+        let min_time =
+            (self.home_mode == HomeMode::Native && target_id.is_none()).then_some(cutoff);
+        let mut records = Vec::new();
+        find_records(&root, "", ".jsonl", 0, min_time, &mut records);
+        if let Some(id) = target_id {
+            let direct: Vec<_> = records
+                .iter()
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(std::ffi::OsStr::to_str)
+                        .is_some_and(|name| name.contains(id))
+                })
+                .cloned()
+                .collect();
+            let candidates = if !direct.is_empty() {
+                direct
+            } else {
+                records
+                    .into_iter()
+                    .filter(|path| read_tail(path).lines().any(|line| line.contains(id)))
+                    .collect()
+            };
+            return candidates
+                .into_iter()
+                .max_by_key(|path| {
+                    (
+                        fs::metadata(path).and_then(|info| info.modified()).ok(),
+                        path.clone(),
+                    )
+                })
+                .map(|path| (path, Some(id.to_owned())));
+        }
+        let target_cwd =
+            fs::canonicalize(&self.execution_cwd).unwrap_or_else(|_| self.execution_cwd.clone());
+        let mut best: Option<(SystemTime, PathBuf, Option<String>)> = None;
+        for path in records {
+            let modified = fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let content = read_tail(&path);
+            let session_row = rows(&content).find(|value| value["type"] == "session");
+            let session_id = session_row
+                .as_ref()
+                .and_then(|value| value["id"].as_str())
+                .map(str::to_owned);
+            if session_id
+                .as_deref()
+                .is_some_and(|id| claimed_ids.contains(id))
+            {
+                continue;
+            }
+            if self.home_mode == HomeMode::Native {
+                let Some(row) = session_row.as_ref() else {
+                    continue;
+                };
+                if let Some(ts) = row["timestamp"].as_str().and_then(parse_system_time)
+                    && ts < cutoff
+                {
+                    continue;
+                }
+                let Some(cwd_str) = row["cwd"].as_str() else {
+                    continue;
+                };
+                let candidate_cwd =
+                    fs::canonicalize(cwd_str).unwrap_or_else(|_| PathBuf::from(cwd_str));
+                if candidate_cwd != target_cwd {
+                    continue;
+                }
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(best_time, _, _)| modified > *best_time)
+            {
+                best = Some((modified, path, session_id));
+            }
+        }
+        best.map(|(_, path, id)| (path, id))
     }
 }
 
@@ -225,9 +560,10 @@ fn find_records(
     prefix: &str,
     suffix: &str,
     depth: usize,
-    output: &mut Vec<std::path::PathBuf>,
+    min_modified: Option<SystemTime>,
+    output: &mut Vec<PathBuf>,
 ) {
-    if depth >= 10 || output.len() >= 256 {
+    if depth >= 10 {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {
@@ -237,20 +573,42 @@ fn find_records(
         let Ok(kind) = entry.file_type() else {
             continue;
         };
+        let path = entry.path();
         if kind.is_dir() {
-            find_records(&entry.path(), prefix, suffix, depth + 1, output);
+            find_records(&path, prefix, suffix, depth + 1, min_modified, output);
         } else if kind.is_file()
             && entry
                 .file_name()
                 .to_str()
                 .is_some_and(|name| name.starts_with(prefix) && name.ends_with(suffix))
         {
-            output.push(entry.path());
-        }
-        if output.len() >= 256 {
-            break;
+            if let Some(cutoff) = min_modified {
+                let ok = fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|modified| modified >= cutoff);
+                if !ok {
+                    continue;
+                }
+            }
+            output.push(path);
         }
     }
+}
+
+fn parse_system_time(value: &str) -> Option<SystemTime> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(SystemTime::from)
+}
+
+fn read_first_line(path: &Path) -> String {
+    let Ok(file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line);
+    line
 }
 
 fn read_tail(path: &Path) -> String {

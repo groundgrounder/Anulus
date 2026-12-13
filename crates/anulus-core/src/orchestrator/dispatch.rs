@@ -323,6 +323,7 @@ impl State {
                 proxy_override: &job.proxy,
                 chain: &job.chain,
                 job: Some(job),
+                label: None,
             })?;
             let kind = if job.role == Role::Verify {
                 EventKind::VerifyStarted
@@ -340,6 +341,7 @@ impl State {
         })();
         if result.is_err() {
             self.registry.revoke(&job.session_id);
+            self.writers.lock().unwrap().remove(&job.session_id);
             self.pool.remove(&job.session_id);
             self.sessions.remove(&job.session_id);
             self.locks.release(&job.id);

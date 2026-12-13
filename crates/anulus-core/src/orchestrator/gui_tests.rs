@@ -338,3 +338,101 @@ fn gui_settings_round_trip_and_invalid_edits_leave_file_in_place() {
             .is_none()
     );
 }
+
+#[test]
+fn gui_write_user_bypasses_state_lock_and_ledger_cache_tracks_changes() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let mut labeled_req = SessionRequest::new(Role::L1, "root", "general");
+    labeled_req.label = Some("  主控会话  ".into());
+    let labeled_id = host.open_session(labeled_req).unwrap();
+    let overview = host.overview_status().unwrap();
+    let labeled = overview
+        .sessions
+        .iter()
+        .find(|session| session.session_id == labeled_id)
+        .unwrap();
+    assert_eq!(labeled.label.as_deref(), Some("主控会话"));
+
+    // Hold the main State mutex while another thread sends interactive keystrokes.
+    let state_guard = host.state.lock().unwrap();
+    let handle = host.input_handle(&fixture.parent).unwrap();
+    let writer = thread::spawn(move || {
+        handle.write_user(b"ping-lock-free\r").unwrap();
+    });
+    writer.join().unwrap();
+    drop(state_guard);
+    wait(|| {
+        host.terminal_output(&fixture.parent)
+            .is_some_and(|tail| String::from_utf8_lossy(&tail).contains("RX ping-lock-free"))
+    });
+
+    // Record an event, verify cache reads once and reuses cached parse when file is unchanged.
+    host.record_human_event(
+        "area",
+        "CACHE",
+        EventKind::HumanSignedOff,
+        None,
+        None,
+        "initial",
+    )
+    .unwrap();
+    let _ = host.overview_status().unwrap();
+    let after_first = host
+        .state
+        .lock()
+        .unwrap()
+        .ledger_cache
+        .lock()
+        .unwrap()
+        .reads;
+    assert_eq!(after_first, 1);
+    let _ = host.overview_status().unwrap();
+    let after_second = host
+        .state
+        .lock()
+        .unwrap()
+        .ledger_cache
+        .lock()
+        .unwrap()
+        .reads;
+    assert_eq!(after_second, 1);
+    host.record_human_event(
+        "area",
+        "CACHE2",
+        EventKind::ManualOverride,
+        None,
+        None,
+        "second",
+    )
+    .unwrap();
+    let _ = host.overview_status().unwrap();
+    let after_third = host
+        .state
+        .lock()
+        .unwrap()
+        .ledger_cache
+        .lock()
+        .unwrap()
+        .reads;
+    assert_eq!(after_third, 2);
+
+    // Verify exited session retention is capped at MAX_EXITED_SESSIONS.
+    {
+        let mut state = host.state.lock().unwrap();
+        let template = overview.sessions[0].clone();
+        for index in 0..(MAX_EXITED_SESSIONS + 12) {
+            let mut item = template.clone();
+            let id = format!("exited_{index:03}");
+            item.session_id = id.clone();
+            state.record_exited(id, item, Vec::new());
+        }
+        assert_eq!(state.exited.len(), MAX_EXITED_SESSIONS);
+        assert!(!state.exited.contains_key("exited_000"));
+        assert!(
+            state
+                .exited
+                .contains_key(&format!("exited_{:03}", MAX_EXITED_SESSIONS + 11))
+        );
+    }
+}

@@ -1,5 +1,5 @@
 use anulus_core::{
-    config::{ApprovalMode, ApprovalPolicy, PtyInject},
+    config::{ApprovalConfig, PtyInject},
     engines::EngineAdapter,
     runtime::{
         PtyPool, PtySession,
@@ -179,7 +179,7 @@ while True:
         EngineAdapter::Configured,
         root.path(),
     );
-    let policy = ApprovalPolicy::default();
+    let policy = ApprovalConfig::default();
     wait(|| !session.output_tail().is_empty());
     assert!(session.enqueue("invalid\nline".into()).is_err());
     assert!(session.enqueue("invalid\x1b".into()).is_err());
@@ -197,28 +197,28 @@ while True:
     session.set_interaction(true, true, Some(true));
     session.enqueue("第一".into()).unwrap();
     session.enqueue("second".into()).unwrap();
-    session.schedule_input(&policy).unwrap();
+    session.schedule_input(policy).unwrap();
     assert_eq!(session.snapshot().pending_inbox_count, 2);
     assert!(!String::from_utf8_lossy(&session.output_tail()).contains("BYTE"));
     session.write_user(b"x").unwrap();
     session.set_interaction(true, true, Some(false));
-    session.schedule_input(&policy).unwrap();
+    session.schedule_input(policy).unwrap();
     assert!(!String::from_utf8_lossy(&session.output_tail()).contains("BYTE 1b"));
     wait(|| {
-        session.schedule_input(&policy).unwrap();
+        session.schedule_input(policy).unwrap();
         String::from_utf8_lossy(&session.output_tail()).contains("BYTE 1b")
     });
     session.set_interaction(false, false, Some(false));
     thread::sleep(Duration::from_millis(100));
-    session.schedule_input(&policy).unwrap();
+    session.schedule_input(policy).unwrap();
     assert!(session.snapshot().needs_manual_submit);
     assert!(!String::from_utf8_lossy(&session.output_tail()).contains("BYTE 0d"));
     session.set_interaction(false, true, Some(false));
     session.injection.force_next();
-    session.schedule_input(&policy).unwrap();
+    session.schedule_input(policy).unwrap();
     session.injection.force_next();
     wait(|| {
-        session.schedule_input(&policy).unwrap();
+        session.schedule_input(policy).unwrap();
         session.snapshot().pending_inbox_count == 0
     });
     wait(|| {
@@ -255,45 +255,38 @@ while True:
 }
 
 #[test]
-fn approval_policy_sends_only_single_use_key_and_blocks_hazardous_or_stale_frames() {
+fn approval_indicator_is_read_only_and_never_sends_approval_keys() {
     let root = tempfile::tempdir().unwrap();
-    let allow =
-        ApprovalPolicy::new(ApprovalMode::Allowlist, &["^echo current$"], &[] as &[&str]).unwrap();
-    let deny = ApprovalPolicy::new(ApprovalMode::Denylist, &[] as &[&str], &[] as &[&str]).unwrap();
-    let manual = ApprovalPolicy::default();
-    for (frame, policy, expected) in [
-        (CODEX.to_owned(), &manual, false),
-        (CODEX.to_owned(), &allow, true),
-        (CODEX.to_owned(), &deny, true),
-        (CODEX.replace("echo current", "rm -rf x"), &deny, false),
-        (
-            CODEX.replace("› 1.", "  1.").replace("  2.", "› 2."),
-            &deny,
-            false,
-        ),
-        (
-            CODEX.replace("Press enter to confirm or esc to cancel", ""),
-            &deny,
-            false,
-        ),
+    let enabled = ApprovalConfig { indicator: true };
+    let disabled = ApprovalConfig { indicator: false };
+    for (adapter, frame) in [
+        (EngineAdapter::Agy, AGY),
+        (EngineAdapter::Codex, CODEX),
+        (EngineAdapter::Omp, OMP),
     ] {
         let mut session = raw_session(
             "import os, sys, tty\ntty.setraw(0)\nprint(sys.argv[1], end='', flush=True)\nprint('KEY '+os.read(0,1).hex(), flush=True)",
-            &[&frame],
+            &[frame],
             PtyInject::default(),
-            EngineAdapter::Codex,
+            adapter,
             root.path(),
         );
-        wait(|| session.snapshot().awaiting_approval);
+        wait(|| session.snapshot_with_indicator(true).awaiting_approval);
+        assert!(!session.snapshot_with_indicator(false).awaiting_approval);
+        assert_eq!(
+            session.snapshot_with_indicator(false).approval,
+            ApprovalFrame::None
+        );
         session.enqueue("blocked notice".into()).unwrap();
         thread::sleep(Duration::from_millis(130));
-        session.schedule_input(policy).unwrap();
-        if expected {
-            wait(|| String::from_utf8_lossy(&session.output_tail()).contains("KEY 79"));
-        } else {
-            thread::sleep(Duration::from_millis(50));
-            assert!(!String::from_utf8_lossy(&session.output_tail()).contains("KEY "));
-        }
-        assert_eq!(session.snapshot().pending_inbox_count, 1);
+        session.schedule_input(enabled).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(!String::from_utf8_lossy(&session.output_tail()).contains("KEY "));
+        assert_eq!(session.snapshot_with_indicator(true).pending_inbox_count, 1);
+        // Even with indicator turned off, no approval keystroke is generated on behalf of the user.
+        session.set_interaction(false, true, Some(true));
+        session.schedule_input(disabled).unwrap();
+        thread::sleep(Duration::from_millis(40));
+        assert!(!String::from_utf8_lossy(&session.output_tail()).contains("KEY "));
     }
 }

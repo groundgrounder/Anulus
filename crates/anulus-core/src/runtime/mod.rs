@@ -5,12 +5,10 @@ mod injection;
 pub use injection::InjectionQueue;
 
 use crate::{
-    config::{
-        ApprovalDecision, ApprovalMode, ApprovalPolicy, PtyInject, evaluate_approval_command,
-    },
+    config::{ApprovalConfig, PtyInject},
     engines::{EngineAdapter, EngineLaunchPlan, Observability},
 };
-use approval_detector::{ApprovalFrame, ApprovalTarget};
+use approval_detector::ApprovalFrame;
 use injection::Pasted;
 use nix::{
     errno::Errno,
@@ -20,11 +18,11 @@ use nix::{
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -115,33 +113,66 @@ struct Capture {
     done: bool,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Editor {
+    Empty,
+    Text,
+    Unknown,
+}
+
+struct PtyInput {
+    writer: Box<dyn Write + Send>,
+    last_user_input_at: Option<Instant>,
+    input_revision: u64,
+    editor: Editor,
+    input_focused: bool,
+}
+
+/// Independent writer handle so interactive keystrokes bypass host state locks.
+#[derive(Clone)]
+pub struct PtyInputHandle(Arc<Mutex<PtyInput>>);
+
+impl PtyInputHandle {
+    pub fn write_user(&self, input: &[u8]) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.writer.write_all(input)?;
+        state.writer.flush()?;
+        state.last_user_input_at = Some(Instant::now());
+        state.input_revision = state.input_revision.wrapping_add(1);
+        for &byte in input {
+            state.editor = match byte {
+                b'\r' | b'\n' | 0x03 | 0x15 => Editor::Empty,
+                0x08 | 0x7f => Editor::Unknown,
+                0x00..=0x1f => Editor::Unknown,
+                _ if state.editor == Editor::Unknown => Editor::Unknown,
+                _ => Editor::Text,
+            };
+        }
+        Ok(())
+    }
+
+    fn write_raw(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.writer.write_all(bytes)?;
+        state.writer.flush()
+    }
+}
+
 pub struct PtySession {
     child: Box<dyn Child + Send + Sync>,
     group: Option<Pid>,
-    writer: Box<dyn Write + Send>,
+    input: PtyInputHandle,
     master: Box<dyn MasterPty + Send>,
     capture: Arc<Mutex<Capture>>,
     reader: Option<JoinHandle<()>>,
     pub injection: InjectionQueue,
     settings: PtyInject,
     adapter: EngineAdapter,
-    workspace: PathBuf,
     launch: Option<EngineLaunchPlan>,
+    observed_id: Mutex<Option<String>>,
     exit: Option<PtyExit>,
     exit_detected: Option<Instant>,
-    last_user_input_at: Option<Instant>,
-    input_revision: u64,
-    editor: Editor,
     busy_override: Option<bool>,
-    input_focused: bool,
-    last_approval: Option<ApprovalTarget>,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Editor {
-    Empty,
-    Text,
-    Unknown,
 }
 
 impl PtySession {
@@ -172,7 +203,7 @@ impl PtySession {
         size: PtySize,
         settings: PtyInject,
         adapter: EngineAdapter,
-        workspace: &Path,
+        _workspace: &Path,
         log: Option<&Path>,
         token: Option<&str>,
     ) -> Result<Self, RuntimeError> {
@@ -243,24 +274,29 @@ impl PtySession {
         Ok(Self {
             child,
             group,
-            writer,
+            input: PtyInputHandle(Arc::new(Mutex::new(PtyInput {
+                writer,
+                last_user_input_at: None,
+                input_revision: 0,
+                editor: Editor::Empty,
+                input_focused: true,
+            }))),
             master: pair.master,
             capture,
             reader: Some(reader),
             injection: InjectionQueue::default(),
             settings,
             adapter,
-            workspace: workspace.to_owned(),
             launch: None,
+            observed_id: Mutex::new(None),
             exit: None,
             exit_detected: None,
-            last_user_input_at: None,
-            input_revision: 0,
-            editor: Editor::Empty,
             busy_override: None,
-            input_focused: true,
-            last_approval: None,
         })
+    }
+
+    pub fn input_handle(&self) -> PtyInputHandle {
+        self.input.clone()
     }
 
     pub fn resize(&mut self, size: PtySize) -> Result<(), RuntimeError> {
@@ -278,33 +314,23 @@ impl PtySession {
     }
 
     pub fn write_user(&mut self, input: &[u8]) -> io::Result<()> {
-        self.write(input)?;
-        self.last_user_input_at = Some(Instant::now());
-        self.input_revision = self.input_revision.wrapping_add(1);
-        for &byte in input {
-            self.editor = match byte {
-                b'\r' | b'\n' | 0x03 | 0x15 => Editor::Empty,
-                0x08 | 0x7f => Editor::Unknown,
-                0x00..=0x1f => Editor::Unknown,
-                _ if self.editor == Editor::Unknown => Editor::Unknown,
-                _ => Editor::Text,
-            };
-        }
-        Ok(())
+        self.input.write_user(input)
     }
 
     /// The terminal frontend can provide composer and focus information
     /// that cannot be recovered from arbitrary ANSI application output.
     pub fn set_interaction(&mut self, editor_empty: bool, input_focused: bool, busy: Option<bool>) {
-        if self.input_focused != input_focused {
-            self.input_revision = self.input_revision.wrapping_add(1);
+        let mut input = self.input.0.lock().unwrap();
+        if input.input_focused != input_focused {
+            input.input_revision = input.input_revision.wrapping_add(1);
         }
-        self.editor = if editor_empty {
+        input.editor = if editor_empty {
             Editor::Empty
         } else {
             Editor::Text
         };
-        self.input_focused = input_focused;
+        input.input_focused = input_focused;
+        drop(input);
         self.busy_override = busy;
     }
 
@@ -313,7 +339,7 @@ impl PtySession {
     }
 
     pub fn last_user_input_at(&self) -> Option<Instant> {
-        self.last_user_input_at
+        self.input.0.lock().unwrap().last_user_input_at
     }
 
     pub fn subscribe_output(&self) -> mpsc::Receiver<Vec<u8>> {
@@ -336,7 +362,7 @@ impl PtySession {
 
     pub(crate) fn force_delivery(&mut self) {
         self.busy_override = None;
-        self.input_focused = true;
+        self.input.0.lock().unwrap().input_focused = true;
         self.injection.force_next();
     }
 
@@ -357,9 +383,22 @@ impl PtySession {
     }
 
     pub fn snapshot(&self) -> PtySnapshot {
+        self.snapshot_with_indicator(true)
+    }
+
+    pub fn snapshot_with_indicator(&self, indicator: bool) -> PtySnapshot {
         let capture = self.capture.lock().unwrap();
         let screen = capture.parser.screen();
-        let approval = approval_detector::detect(self.adapter, screen);
+        let approval = if indicator {
+            approval_detector::detect(self.adapter, screen)
+        } else {
+            ApprovalFrame::None
+        };
+        let busy = self.busy_override.unwrap_or_else(|| {
+            capture.last_output_at.elapsed() < OUTPUT_GUARD || screen_busy(screen)
+        });
+        drop(capture);
+        let editor_empty = self.input.0.lock().unwrap().editor == Editor::Empty;
         PtySnapshot {
             awaiting_approval: approval != ApprovalFrame::None,
             approval,
@@ -369,17 +408,17 @@ impl PtySession {
                 .pasted
                 .as_ref()
                 .is_some_and(|pasted| pasted.paused),
-            editor_empty: self.editor == Editor::Empty,
-            busy: self.busy_override.unwrap_or_else(|| {
-                capture.last_output_at.elapsed() < OUTPUT_GUARD || screen_busy(screen)
-            }),
+            editor_empty,
+            busy,
             exit: self.exit.clone(),
         }
     }
 
-    pub fn schedule_input(&mut self, policy: &ApprovalPolicy) -> io::Result<()> {
+    /// Schedule queued host envelopes while strictly avoiding user input and
+    /// active approval modals. Never emits approval keystrokes to the PTY.
+    pub fn schedule_input(&mut self, approval: ApprovalConfig) -> io::Result<()> {
         let now = Instant::now();
-        let snapshot = self.snapshot();
+        let snapshot = self.snapshot_with_indicator(approval.indicator);
         if self.exit.is_some() || self.exit_detected.is_some() {
             return Ok(());
         }
@@ -387,28 +426,35 @@ impl PtySession {
             if let Some(pasted) = &mut self.injection.pasted {
                 pasted.paused = true;
             }
-            return self.handle_approval(snapshot.approval, policy);
+            return Ok(());
         }
-        self.last_approval = None;
+        let (input_focused, input_revision, last_user_input_at) = {
+            let input = self.input.0.lock().unwrap();
+            (
+                input.input_focused,
+                input.input_revision,
+                input.last_user_input_at,
+            )
+        };
         if let Some(pasted) = &mut self.injection.pasted {
-            if !self.input_focused
-                || pasted.input_revision != self.input_revision
+            if !input_focused
+                || pasted.input_revision != input_revision
                 || self.busy_override == Some(true)
             {
                 pasted.paused = true;
             }
-            if self.input_focused
+            if input_focused
                 && now >= pasted.submit_after
                 && (!pasted.paused || self.injection.manual)
             {
-                self.submit_if_focused()?;
+                self.submit_if_focused(approval.indicator)?;
             }
             return Ok(());
         }
-        let user_idle = self.last_user_input_at.is_none_or(|last| {
+        let user_idle = last_user_input_at.is_none_or(|last| {
             now.duration_since(last) >= Duration::from_millis(self.settings.idle_grace_ms)
         });
-        if !self.input_focused
+        if !input_focused
             || (!self.injection.manual && (snapshot.busy || !snapshot.editor_empty || !user_idle))
         {
             return Ok(());
@@ -421,69 +467,37 @@ impl PtySession {
         } else {
             envelope.as_bytes().to_vec()
         };
-        self.write(&bytes)?;
+        self.input.write_raw(&bytes)?;
         self.injection.manual = false;
         self.injection.pasted = Some(Pasted {
             submit_after: Instant::now()
                 + Duration::from_millis(self.settings.paste_submit_delay_ms),
-            input_revision: self.input_revision,
+            input_revision,
             paused: false,
         });
         Ok(())
     }
 
-    fn submit_if_focused(&mut self) -> io::Result<()> {
+    fn submit_if_focused(&mut self, indicator: bool) -> io::Result<()> {
         let capture = self.capture.lock().unwrap();
-        if approval_detector::detect(self.adapter, capture.parser.screen()) != ApprovalFrame::None {
+        if indicator
+            && approval_detector::detect(self.adapter, capture.parser.screen())
+                != ApprovalFrame::None
+        {
             if let Some(pasted) = &mut self.injection.pasted {
                 pasted.paused = true;
             }
             return Ok(());
         }
-        self.writer.write_all(&[self.settings.submit_byte])?;
-        self.writer.flush()?;
+        {
+            let mut input = self.input.0.lock().unwrap();
+            input.writer.write_all(&[self.settings.submit_byte])?;
+            input.writer.flush()?;
+            input.editor = Editor::Empty;
+        }
         drop(capture);
         self.injection.submitted();
-        self.editor = Editor::Empty;
         Ok(())
-    }
-
-    fn handle_approval(&mut self, frame: ApprovalFrame, policy: &ApprovalPolicy) -> io::Result<()> {
-        let ApprovalFrame::Active {
-            target,
-            single_selected: true,
-            confirm,
-            ..
-        } = &frame
-        else {
-            return Ok(());
-        };
-        if self.last_approval.as_ref() == Some(target) || self.injection.pasted.is_some() {
-            return Ok(());
-        }
-        let approved = match target {
-            ApprovalTarget::Command(command) => {
-                evaluate_approval_command(command, &self.workspace, policy)
-                    == ApprovalDecision::Approve
-            }
-            ApprovalTarget::Tool(tool) => allowed_tool(tool, policy),
-        };
-        if approved {
-            let capture = self.capture.lock().unwrap();
-            if capture.last_output_at.elapsed() >= OUTPUT_GUARD
-                && approval_detector::detect(self.adapter, capture.parser.screen()) == frame
-            {
-                self.writer.write_all(&[*confirm])?;
-                self.writer.flush()?;
-                self.last_approval = Some(target.clone());
-            }
-        }
-        Ok(())
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes)?;
-        self.writer.flush()
     }
 
     pub fn poll_exit(&mut self) -> io::Result<Option<PtyExit>> {
@@ -520,11 +534,41 @@ impl PtySession {
         Ok(())
     }
 
+    pub fn cached_engine_session_id(&self) -> Option<String> {
+        self.observed_id.lock().unwrap().clone()
+    }
+
     pub fn observe(&self) -> Observability {
+        self.observe_excluding(&BTreeSet::new())
+    }
+
+    pub fn observe_excluding(&self, claimed_ids: &BTreeSet<String>) -> Observability {
         let bytes = self.output_tail();
         let stream = String::from_utf8_lossy(&bytes);
+        let cached = self.observed_id.lock().unwrap().clone();
         let mut observed = if let Some(launch) = &self.launch {
-            launch.observe(&stream)
+            if let Some(id) = cached.as_deref() {
+                let mut filtered = claimed_ids.clone();
+                filtered.remove(id);
+                let probe = match self.adapter {
+                    EngineAdapter::Agy => format!(
+                        "{stream}\n{{\"type\":\"init\",\"conversation_id\":{}}}\n",
+                        serde_json::json!(id)
+                    ),
+                    EngineAdapter::Codex => format!(
+                        "{stream}\n{{\"type\":\"thread.started\",\"thread_id\":{}}}\n",
+                        serde_json::json!(id)
+                    ),
+                    EngineAdapter::Omp => format!(
+                        "{stream}\n{{\"type\":\"session\",\"id\":{}}}\n",
+                        serde_json::json!(id)
+                    ),
+                    EngineAdapter::Configured => stream.into_owned(),
+                };
+                launch.observe_excluding(&probe, &filtered)
+            } else {
+                launch.observe_excluding(&stream, claimed_ids)
+            }
         } else {
             crate::engines::extract_observability(
                 self.adapter,
@@ -546,6 +590,9 @@ impl PtySession {
                     *value = None;
                 }
             }
+        }
+        if let Some(id) = &observed.engine_session_id {
+            *self.observed_id.lock().unwrap() = Some(id.clone());
         }
         observed
     }
@@ -574,27 +621,6 @@ fn kill_child(child: &mut Box<dyn Child + Send + Sync>, group: Option<Pid>) -> i
         }
     }
     child.kill()
-}
-
-fn allowed_tool(tool: &str, policy: &ApprovalPolicy) -> bool {
-    let Some(name) = tool
-        .strip_prefix("anulus/")
-        .or_else(|| tool.strip_prefix("mcp__anulus__"))
-    else {
-        return false;
-    };
-    let forbidden = policy
-        .denylist_patterns()
-        .any(|pattern| regex::Regex::new(pattern).is_ok_and(|pattern| pattern.is_match(tool)));
-    !forbidden
-        && name == "anulus_status"
-        && match policy.mode {
-            ApprovalMode::Manual => false,
-            ApprovalMode::Denylist => true,
-            ApprovalMode::Allowlist => policy.allowlist_patterns().any(|pattern| {
-                regex::Regex::new(pattern).is_ok_and(|pattern| pattern.is_match(tool))
-            }),
-        }
 }
 
 fn screen_busy(screen: &vt100::Screen) -> bool {

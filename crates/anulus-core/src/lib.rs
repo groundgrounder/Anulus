@@ -13,7 +13,8 @@ pub mod routing;
 pub mod runtime;
 pub mod stats;
 
-pub use config::{ApprovalDecision, ApprovalMode, ApprovalPolicy, Config, RuntimeSettings};
+pub use config::{ApprovalConfig, Config, HomeMode, RuntimeSettings};
+pub use engines::EngineAdapter;
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
 pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
 pub use orchestrator::{
