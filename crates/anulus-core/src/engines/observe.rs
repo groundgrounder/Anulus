@@ -380,8 +380,7 @@ impl EngineLaunchPlan {
             .as_deref()
             .map(|dir| dir.join("sessions"))
             .unwrap_or_else(|| self.observe_home.join(".codex/sessions"));
-        let min_time =
-            (self.home_mode == HomeMode::Native && stream_id.is_none()).then_some(cutoff);
+        let min_time = (self.home_mode == HomeMode::Native).then_some(cutoff);
         let mut records = Vec::new();
         find_records(&root, "rollout-", ".jsonl", 0, min_time, &mut records);
         if let Some(id) = stream_id {
@@ -475,8 +474,7 @@ impl EngineLaunchPlan {
             self.observe_home.clone()
         };
         let target_id = stream_id.or(self.expected_engine_session_id.as_deref());
-        let min_time =
-            (self.home_mode == HomeMode::Native && target_id.is_none()).then_some(cutoff);
+        let min_time = (self.home_mode == HomeMode::Native).then_some(cutoff);
         let mut records = Vec::new();
         find_records(&root, "", ".jsonl", 0, min_time, &mut records);
         if let Some(id) = target_id {

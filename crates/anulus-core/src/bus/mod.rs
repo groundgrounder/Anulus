@@ -24,7 +24,7 @@ use std::{
 use subtle::ConstantTimeEq;
 
 const LIMIT: u64 = 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT: Duration = Duration::from_secs(10);
 pub const IDENTITY_ENV: [&str; 5] = [
     "ANULUS_BUS_ADDR",
     "ANULUS_SESSION_ID",

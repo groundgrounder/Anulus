@@ -128,7 +128,13 @@ fn native_mode_preserves_host_env_real_cwd_and_delivers_initial_prompt() {
         .unwrap();
         assert_eq!(plan.home_mode, HomeMode::Native);
         assert_eq!(plan.configured_cwd, project);
-        assert!(plan.prompt_delivered_via_cli);
+        if adapter == EngineAdapter::Agy {
+            assert!(plan.agy_mcp_warmup);
+            assert!(!plan.prompt_delivered_via_cli);
+        } else {
+            assert!(!plan.agy_mcp_warmup);
+            assert!(plan.prompt_delivered_via_cli);
+        }
         for key in [
             "HOME",
             "CODEX_HOME",
@@ -174,8 +180,7 @@ fn native_mode_preserves_host_env_real_cwd_and_delivers_initial_prompt() {
                 );
                 assert!(argv.iter().any(|arg| arg == "--add-dir"));
                 assert!(argv.iter().any(|arg| arg == "--settings"));
-                assert_eq!(argv[argv.len() - 2], "-i");
-                assert_eq!(argv[argv.len() - 1], prompt);
+                assert!(!argv.iter().any(|arg| arg == "-i"));
             }
             EngineAdapter::Omp => {
                 let path = plan.config_file.as_ref().unwrap();

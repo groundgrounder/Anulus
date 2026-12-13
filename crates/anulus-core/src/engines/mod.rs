@@ -73,6 +73,7 @@ pub struct EngineLaunchPlan {
     pub configured_cwd: PathBuf,
     pub config_file: Option<PathBuf>,
     pub prompt_delivered_via_cli: bool,
+    pub agy_mcp_warmup: bool,
     pub(crate) command: CommandBuilder,
     pub(crate) expected_engine_session_id: Option<String>,
     pub(crate) started_at: SystemTime,
@@ -250,6 +251,9 @@ impl EngineLaunchPlan {
             }
         };
 
+        let agy_mcp_warmup = adapter == EngineAdapter::Agy
+            && options.home_mode == HomeMode::Native
+            && options.launch_mode == LaunchMode::Tui;
         let mut prompt_delivered_via_cli = false;
         if let Some(prompt) = options.initial_prompt {
             if let Some(flag) = options.initial_prompt_arg {
@@ -263,13 +267,15 @@ impl EngineLaunchPlan {
             } else {
                 match adapter {
                     EngineAdapter::Agy => {
-                        let flag = match options.launch_mode {
-                            LaunchMode::Tui => "-i",
-                            LaunchMode::Exec => "-p",
-                        };
-                        args.push(flag.into());
-                        args.push(prompt.to_owned());
-                        prompt_delivered_via_cli = true;
+                        if !agy_mcp_warmup {
+                            let flag = match options.launch_mode {
+                                LaunchMode::Tui => "-i",
+                                LaunchMode::Exec => "-p",
+                            };
+                            args.push(flag.into());
+                            args.push(prompt.to_owned());
+                            prompt_delivered_via_cli = true;
+                        }
                     }
                     EngineAdapter::Codex | EngineAdapter::Omp => {
                         args.push(prompt.to_owned());
@@ -314,6 +320,7 @@ impl EngineLaunchPlan {
             configured_cwd,
             config_file,
             prompt_delivered_via_cli,
+            agy_mcp_warmup,
             command,
             expected_engine_session_id,
             started_at: SystemTime::now(),
@@ -495,7 +502,24 @@ fn configure_agy_settings(root: &Path, args: &mut Vec<String>) -> io::Result<()>
         *allow = json!([]);
     }
     let rules = allow.as_array_mut().expect("allow array");
-    for rule in ["mcp(anulus_anulus)", "mcp(anulus)"] {
+    for rule in [
+        "mcp(anulus_anulus)",
+        "mcp(anulus_anulus/*)",
+        "mcp(anulus_anulus/anulus_dispatch)",
+        "mcp(anulus_anulus/anulus_reply)",
+        "mcp(anulus_anulus/anulus_report_outcome)",
+        "mcp(anulus_anulus/anulus_record_event)",
+        "mcp(anulus_anulus/anulus_status)",
+        "mcp(anulus_anulus/anulus_handoff)",
+        "mcp(anulus)",
+        "mcp(anulus/*)",
+        "mcp(anulus/anulus_dispatch)",
+        "mcp(anulus/anulus_reply)",
+        "mcp(anulus/anulus_report_outcome)",
+        "mcp(anulus/anulus_record_event)",
+        "mcp(anulus/anulus_status)",
+        "mcp(anulus/anulus_handoff)",
+    ] {
         if !rules.iter().any(|item| item.as_str() == Some(rule)) {
             rules.push(Value::String(rule.into()));
         }

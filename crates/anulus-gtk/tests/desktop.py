@@ -469,6 +469,7 @@ def run(desktop, scheme):
                          report_path=str(report), artifact_version="fixture-1", summary="one member completed")
     assert result["ok"], result
     wait(lambda: desktop.rpc(parent, "status")["batches"][0]["complete"] == 1, "batch never reached 1/2")
+    desktop.pause()
     click(43, 361)
     desktop.capture(f"test-batch-{scheme}.png")
 

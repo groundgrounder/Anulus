@@ -120,6 +120,24 @@ enum Editor {
     Unknown,
 }
 
+enum AgyMcpWarmup {
+    Disabled,
+    WaitBanner {
+        started_at: Instant,
+        seen_at: Option<Instant>,
+    },
+    WaitSlash {
+        typed_at: Instant,
+    },
+    WaitOverlay {
+        sent_at: Instant,
+    },
+    Settle {
+        closed_at: Instant,
+    },
+    Done,
+}
+
 struct PtyInput {
     writer: Box<dyn Write + Send>,
     last_user_input_at: Option<Instant>,
@@ -169,6 +187,7 @@ pub struct PtySession {
     settings: PtyInject,
     adapter: EngineAdapter,
     launch: Option<EngineLaunchPlan>,
+    agy_warmup: AgyMcpWarmup,
     observed_id: Mutex<Option<String>>,
     exit: Option<PtyExit>,
     exit_detected: Option<Instant>,
@@ -194,6 +213,12 @@ impl PtySession {
             log,
             token,
         )?;
+        if plan.agy_mcp_warmup {
+            session.agy_warmup = AgyMcpWarmup::WaitBanner {
+                started_at: Instant::now(),
+                seen_at: None,
+            };
+        }
         session.launch = Some(plan);
         Ok(session)
     }
@@ -288,6 +313,7 @@ impl PtySession {
             settings,
             adapter,
             launch: None,
+            agy_warmup: AgyMcpWarmup::Disabled,
             observed_id: Mutex::new(None),
             exit: None,
             exit_detected: None,
@@ -428,6 +454,9 @@ impl PtySession {
             }
             return Ok(());
         }
+        if self.advance_agy_warmup(now, snapshot.awaiting_approval)? {
+            return Ok(());
+        }
         let (input_focused, input_revision, last_user_input_at) = {
             let input = self.input.0.lock().unwrap();
             (
@@ -476,6 +505,75 @@ impl PtySession {
             paused: false,
         });
         Ok(())
+    }
+
+    fn advance_agy_warmup(&mut self, now: Instant, awaiting_approval: bool) -> io::Result<bool> {
+        if matches!(self.agy_warmup, AgyMcpWarmup::Disabled | AgyMcpWarmup::Done) {
+            return Ok(false);
+        }
+        if self.input.0.lock().unwrap().input_revision > 0 {
+            self.agy_warmup = AgyMcpWarmup::Done;
+            return Ok(false);
+        }
+        let screen_text = {
+            let capture = self.capture.lock().unwrap();
+            let screen = capture.parser.screen();
+            let (_, columns) = screen.size();
+            screen.rows(0, columns).collect::<Vec<_>>().join("\n")
+        };
+        match &mut self.agy_warmup {
+            AgyMcpWarmup::Disabled | AgyMcpWarmup::Done => Ok(false),
+            AgyMcpWarmup::WaitBanner {
+                started_at,
+                seen_at,
+            } => {
+                if screen_text.contains("Antigravity CLI")
+                    && screen_text.contains("? for shortcuts")
+                {
+                    let first = *seen_at.get_or_insert(now);
+                    if !awaiting_approval
+                        && now.duration_since(first) >= Duration::from_millis(1400)
+                    {
+                        self.input.write_raw(b"/mcp")?;
+                        self.agy_warmup = AgyMcpWarmup::WaitSlash { typed_at: now };
+                    }
+                    Ok(true)
+                } else if now.duration_since(*started_at) >= Duration::from_secs(5) {
+                    self.agy_warmup = AgyMcpWarmup::Done;
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            }
+            AgyMcpWarmup::WaitSlash { typed_at } => {
+                if now.duration_since(*typed_at) >= Duration::from_millis(250) {
+                    self.input.write_raw(b"\r")?;
+                    self.agy_warmup = AgyMcpWarmup::WaitOverlay { sent_at: now };
+                }
+                Ok(true)
+            }
+            AgyMcpWarmup::WaitOverlay { sent_at } => {
+                let elapsed = now.duration_since(*sent_at);
+                let ready = screen_text.contains("anulus_anulus")
+                    || screen_text.contains("anulus_status")
+                    || (screen_text.contains("MCP Servers")
+                        && elapsed >= Duration::from_millis(600))
+                    || elapsed >= Duration::from_secs(3);
+                if ready {
+                    self.input.write_raw(b"\x1b")?;
+                    self.agy_warmup = AgyMcpWarmup::Settle { closed_at: now };
+                }
+                Ok(true)
+            }
+            AgyMcpWarmup::Settle { closed_at } => {
+                if now.duration_since(*closed_at) >= Duration::from_millis(450) {
+                    self.agy_warmup = AgyMcpWarmup::Done;
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            }
+        }
     }
 
     fn submit_if_focused(&mut self, indicator: bool) -> io::Result<()> {
