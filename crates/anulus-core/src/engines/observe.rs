@@ -309,6 +309,14 @@ impl EngineLaunchPlan {
             if claimed_ids.contains(&conv_id) {
                 continue;
             }
+            if self.home_mode == HomeMode::Native
+                && entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|dir_modified| dir_modified < cutoff)
+            {
+                continue;
+            }
             let transcript = entry
                 .path()
                 .join(".system_generated/logs/transcript_full.jsonl");
