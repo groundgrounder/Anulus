@@ -26,6 +26,18 @@ pub struct StatsReport {
     pub by_profile: Vec<GroupStats>,
     pub by_workspace: Vec<GroupStats>,
     pub runs: Vec<Run>,
+    pub l3_attributed_quality: Vec<AttributedQuality>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AttributedQuality {
+    pub model_family: String,
+    pub model: Option<String>,
+    pub verify_passed: usize,
+    pub verify_rework: usize,
+    pub tech_bug: usize,
+    pub rework_rate: f64,
+    pub tech_bug_rework_rate: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -152,6 +164,7 @@ pub fn aggregate(
             })
         })
         .collect::<Result<_, StatsError>>()?;
+    let l3_attributed_quality = attributed_quality(events, &runs);
     Ok(StatsReport {
         overall,
         by_model_family,
@@ -160,7 +173,81 @@ pub fn aggregate(
         by_profile,
         by_workspace,
         runs,
+        l3_attributed_quality,
     })
+}
+
+fn attributed_quality(events: &[ScopedEvent], runs: &[Run]) -> Vec<AttributedQuality> {
+    use crate::Role;
+    let by_event: BTreeMap<_, _> = events
+        .iter()
+        .map(|row| (row.event.event_id.as_str(), &row.event))
+        .collect();
+    let mut deliveries = BTreeMap::new();
+    for row in events {
+        let event = &row.event;
+        if event.role == Role::L3
+            && event.event == EventKind::Delivered
+            && let Some(job) = event.job_id.as_deref()
+        {
+            let current = deliveries
+                .entry((row.workspace.as_str(), job))
+                .or_insert(event);
+            if event_order(current, event).is_lt() {
+                *current = event;
+            }
+        }
+    }
+    let mut counts = BTreeMap::<_, (usize, usize, usize)>::new();
+    for run in runs {
+        let Some(event) = by_event.get(run.event_id.as_str()) else {
+            continue;
+        };
+        if event.role != Role::Verify
+            || !matches!(
+                event.event,
+                EventKind::VerifyPassed | EventKind::VerifyRework
+            )
+        {
+            continue;
+        }
+        let Some(parent) = event
+            .parent_job_id
+            .as_deref()
+            .and_then(|id| deliveries.get(&(run.workspace.as_str(), id)))
+            .filter(|parent| {
+                parent.task_id == event.task_id && parent.brief_version == event.brief_version
+            })
+        else {
+            continue;
+        };
+        let family = parent
+            .model_family
+            .as_deref()
+            .unwrap_or(crate::routing::UNKNOWN_FAMILY);
+        let (passed, rework, bugs) = counts.entry((family, parent.model.as_deref())).or_default();
+        if event.event == EventKind::VerifyPassed {
+            *passed += 1;
+        } else {
+            *rework += 1;
+            *bugs += usize::from(event.reason_code == Some(ReasonCode::TechBug));
+        }
+    }
+    counts
+        .into_iter()
+        .map(|((family, model), (passed, rework, bugs))| {
+            let decided = (passed + rework) as f64;
+            AttributedQuality {
+                model_family: family.into(),
+                model: model.map(str::to_owned),
+                verify_passed: passed,
+                verify_rework: rework,
+                tech_bug: bugs,
+                rework_rate: rework as f64 / decided,
+                tech_bug_rework_rate: bugs as f64 / decided,
+            }
+        })
+        .collect()
 }
 
 fn collect_runs(events: &[ScopedEvent], filter: StatsFilter<'_>) -> Vec<Run> {

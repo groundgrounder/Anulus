@@ -1,0 +1,509 @@
+use super::*;
+use crate::{
+    guardrails::{
+        DispatchRecord, DispatchRequest, check_retry_limit, validate_brief_version,
+        validate_call_chain,
+    },
+    ledger::{HeaderKind, LightHeader, ScopedEvent, ensure_light_header},
+    routing::{UNKNOWN_FAMILY, select_verify_candidate},
+};
+
+impl State {
+    pub(super) fn dispatch(&mut self, identity: &Identity, request: Dispatch) -> Result<Value> {
+        let workspace = self.governance(identity)?.to_owned();
+        let expected_kind = if request.role == Role::Verify {
+            DispatchKind::Verify
+        } else {
+            DispatchKind::Initial
+        };
+        let kind = request.kind.unwrap_or(expected_kind);
+        if !matches!(
+            (request.role, kind),
+            (Role::L3, DispatchKind::Initial | DispatchKind::Rework)
+                | (Role::Verify, DispatchKind::Verify)
+        ) {
+            return Err(denied("dispatch role and kind are incompatible"));
+        }
+        if !identifier(&request.task_id)
+            || request
+                .batch_id
+                .as_deref()
+                .is_some_and(|id| !identifier(id))
+            || request.tier == Tier::Light
+        {
+            return Err(HostError::invalid("invalid task ID, batch ID or task tier"));
+        }
+        let root = self
+            .config
+            .project(&workspace)
+            .map_err(HostError::operation)?
+            .path
+            .clone();
+        let execution = root
+            .join(&request.execution_cwd)
+            .canonicalize()
+            .map_err(HostError::operation)?;
+        let target =
+            self.target_workspace(&workspace, request.target_workspace.as_deref(), &execution)?;
+        let mut chain = self.sessions[&identity.session_id].chain.clone();
+        validate_call_chain(identity.role, &chain, &target)?;
+        chain.push(target.clone());
+        let past = self.read_events(Some(&workspace))?;
+        let version = request.brief_version.parse::<BriefVersion>();
+        let events: Vec<&Event> = past
+            .iter()
+            .map(|row| &row.event)
+            .filter(|event| event.task_id == request.task_id)
+            .collect();
+        let verify_parent = if kind == DispatchKind::Verify {
+            self.verification_parent(&events, request.parent_job_id.as_deref(), version.ok())
+        } else {
+            None
+        };
+        let mut paths = self
+            .config
+            .resolve_task_paths(
+                &workspace,
+                &request.task_id,
+                version.unwrap_or(BriefVersion::FIRST),
+            )
+            .map_err(HostError::operation)?;
+        if let Some(path) = &request.brief_path {
+            paths.brief = self.artifact_path(&workspace, path, &paths.brief)?;
+        }
+        if let Some(path) = &request.report_path {
+            if request.role == Role::Verify {
+                paths.verify_report = self.artifact_path(&workspace, path, &paths.verify_report)?;
+            } else {
+                paths.report = self.artifact_path(&workspace, path, &paths.report)?;
+                let stem = paths
+                    .report
+                    .file_stem()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .ok_or_else(|| HostError::invalid("invalid report filename"))?;
+                paths.verify_report = self.artifact_path(
+                    &workspace,
+                    &paths.report.with_file_name(format!("{stem}-verify.md")),
+                    &paths.verify_report,
+                )?;
+            }
+        }
+        if let Some(parent) = verify_parent
+            && let Some(report) = &parent.report_path
+        {
+            paths.report = self.artifact_path(&workspace, report, &paths.report)?;
+        }
+        let report = result_path(request.role, &paths);
+        if paths.report == paths.verify_report || report == paths.brief {
+            return Err(HostError::invalid(
+                "the task brief and reports require distinct paths",
+            ));
+        }
+        let history = self.history(&workspace, &request.task_id, &past);
+        let version = validate_brief_version(
+            DispatchRequest {
+                kind,
+                version: &request.brief_version,
+                batch_id: request.batch_id.as_deref(),
+                report_path: report,
+            },
+            &history,
+            verify_parent.and_then(|parent| parent.brief_version),
+            &root,
+        )?;
+        if self.jobs.values().any(|job| {
+            job.workspace == workspace
+                && result_path(job.role, &job.paths) == report
+                && job.task != request.task_id
+        }) {
+            return Err(HostError::invalid(
+                "report path is already reserved by another task",
+            ));
+        }
+        if kind == DispatchKind::Rework {
+            let retries = history
+                .iter()
+                .filter(|record| record.kind == DispatchKind::Rework)
+                .map(|record| record.version)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            if !history.iter().any(|record| {
+                record.kind == kind
+                    && record.version == version
+                    && record.batch_id == request.batch_id.as_deref()
+            }) {
+                check_retry_limit(
+                    identity.role,
+                    u32::try_from(retries).unwrap_or(u32::MAX),
+                    self.config.interactive_retry_limit,
+                    self.config.handoff_retry_limit,
+                )?;
+            }
+        }
+        let batch_key = request
+            .batch_id
+            .as_ref()
+            .map(|batch| (identity.session_id.clone(), batch.clone()));
+        if let Some(batch) = batch_key.as_ref().and_then(|key| self.batches.get(key))
+            && (batch.sealed
+                || batch.task != request.task_id
+                || batch.version != version
+                || batch.workspace != workspace
+                || batch.mode != request.notify_mode)
+        {
+            return Err(HostError::invalid(
+                "batch is closed or disagrees with the original dispatch",
+            ));
+        }
+        let profile = request.profile.unwrap_or_else(|| match request.role {
+            Role::Verify => verify_profile(request.tier).into(),
+            _ => "general".into(),
+        });
+        let stack = match verify_parent {
+            Some(parent) => {
+                let mut overrides = request.stack_override.unwrap_or_default();
+                if let Some(model) = request.model_override.as_ref() {
+                    // Do the heterogeneity check after applying the override.
+                    if overrides.is_empty() {
+                        overrides = self
+                            .config
+                            .profiles
+                            .get(&profile)
+                            .or_else(|| {
+                                matches!(profile.as_str(), "verify_standard" | "verify_strict")
+                                    .then(|| self.config.profiles.get("verify_cross"))
+                                    .flatten()
+                            })
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                    if overrides.is_empty() {
+                        return Err(HostError::invalid(
+                            "verification model override requires a configured route",
+                        ));
+                    }
+                    for candidate in &mut overrides {
+                        if candidate.model.as_ref() != Some(model) {
+                            candidate.model_family = None;
+                        }
+                        candidate.model = Some(model.clone());
+                    }
+                }
+                select_verify_candidate(
+                    &self.config,
+                    &profile,
+                    parent.engine.as_deref().unwrap_or_default(),
+                    parent.model_family.as_deref().unwrap_or(UNKNOWN_FAMILY),
+                    Some(&overrides),
+                )
+            }
+            None => select_l3_candidate(
+                &self.config,
+                &profile,
+                request.stack_override.as_deref(),
+                request.model_override.as_deref(),
+            ),
+        }
+        .map_err(HostError::operation)?;
+        let access = if request.role == Role::Verify {
+            AccessMode::ReadOnly
+        } else {
+            request.access_mode.unwrap_or(AccessMode::Write)
+        };
+        let mut job = Job {
+            id: new_id("job")?,
+            session_id: new_id("sess")?,
+            caller_session: identity.session_id.clone(),
+            workspace: workspace.clone(),
+            target,
+            role: request.role,
+            task: request.task_id,
+            version,
+            tier: request.tier,
+            kind,
+            access,
+            cwd: execution,
+            paths,
+            chain,
+            stack,
+            profile,
+            proxy: request.proxy_override,
+            batch: request.batch_id,
+            parent: verify_parent.and_then(|parent| parent.job_id.clone()),
+            auto_verify: request.role == Role::L3
+                && request.auto_verify.unwrap_or(access == AccessMode::Write),
+            verify_profile: request.verify_profile,
+            phase: Phase::AwaitingApproval,
+            started: None,
+            summary: request.summary,
+            result: None,
+            gap_replies: 0,
+        };
+        if self.config.confirm_before_dispatch {
+            if !job.paths.brief.is_file() {
+                return Err(HostError::invalid("task brief must be an existing file"));
+            }
+        } else {
+            self.start_job(&mut job)?;
+        }
+        if let Some(key) = batch_key {
+            self.batches
+                .entry(key)
+                .or_insert_with(|| Batch {
+                    task: job.task.clone(),
+                    workspace,
+                    version,
+                    mode: request.notify_mode,
+                    members: Vec::new(),
+                    sealed: false,
+                    notified: false,
+                })
+                .members
+                .push(job.id.clone());
+        }
+        let response = dispatch_receipt(&job);
+        self.jobs.insert(job.id.clone(), job);
+        Ok(response)
+    }
+
+    pub(super) fn confirm(&mut self, job_id: &str, allow: bool) -> Result<Value> {
+        let mut job = self
+            .jobs
+            .get(job_id)
+            .filter(|job| job.phase == Phase::AwaitingApproval)
+            .cloned()
+            .ok_or_else(|| HostError::invalid("job is not awaiting dispatch approval"))?;
+        if allow {
+            if !self.registry.contains(&job.caller_session) {
+                return Err(HostError::invalid("the dispatching session has ended"));
+            }
+            self.start_job(&mut job)?;
+            let receipt = dispatch_receipt(&job);
+            self.jobs.insert(job.id.clone(), job);
+            return Ok(receipt);
+        }
+        let mut event = self.job_event(&job, EventKind::Aborted, None)?;
+        event.reason_code = Some(ReasonCode::HumanGate);
+        event.summary = Some("dispatch declined".into());
+        event.brief_version = None;
+        self.append(&job.workspace, &event)?;
+        let mut result = JobResult::internal(ReasonCode::HumanGate, "dispatch declined");
+        result.aborted = true;
+        self.finish(job_id, result);
+        Ok(json!({"ok":true,"job_id":job_id,"status":"rejected"}))
+    }
+
+    pub(super) fn start_job(&mut self, job: &mut Job) -> Result<()> {
+        job.access = self
+            .locks
+            .acquire(&job.cwd, &job.id, job.role, job.access)?;
+        let result = (|| {
+            let tier = match job.tier {
+                Tier::Strict => "strict",
+                Tier::Standard => "standard",
+                Tier::Light => "light",
+            };
+            ensure_light_header(
+                &job.paths.brief,
+                LightHeader {
+                    task_id: &job.task,
+                    brief_version: job.version,
+                    date: current_date(),
+                    kind: HeaderKind::Brief { tier },
+                },
+            )
+            .map_err(HostError::operation)?;
+            self.spawn(SessionLaunch {
+                id: &job.session_id,
+                role: job.role,
+                workspace: &job.target,
+                cwd: &job.cwd,
+                stack: &job.stack,
+                mode: LaunchMode::Tui,
+                proxy_override: &job.proxy,
+                chain: &job.chain,
+                job: Some(job),
+            })?;
+            let kind = if job.role == Role::Verify {
+                EventKind::VerifyStarted
+            } else {
+                EventKind::Dispatched
+            };
+            let mut event = self.job_event(job, kind, None)?;
+            event.summary.clone_from(&job.summary);
+            // Reserve the path in the ledger so a later host restart can enforce version history.
+            event.report_path = Some(result_path(job.role, &job.paths).to_owned());
+            self.append(&job.workspace, &event)?;
+            job.started = Some(Instant::now());
+            job.phase = Phase::Running;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.registry.revoke(&job.session_id);
+            self.pool.remove(&job.session_id);
+            self.sessions.remove(&job.session_id);
+            self.locks.release(&job.id);
+        }
+        result
+    }
+
+    fn target_workspace(
+        &self,
+        workspace: &str,
+        target: Option<&str>,
+        cwd: &Path,
+    ) -> Result<String> {
+        let mut candidates = self
+            .config
+            .level3
+            .iter()
+            .filter(|entry| {
+                entry.level2 == workspace
+                    && target.is_none_or(|target| entry.workspace.id == target)
+                    && (cwd.starts_with(&entry.workspace.path)
+                        || linked_worktree(cwd, &entry.workspace.path))
+            })
+            .collect::<Vec<_>>();
+        candidates
+            .sort_by_key(|entry| std::cmp::Reverse(entry.workspace.path.components().count()));
+        candidates
+            .first()
+            .map(|entry| entry.workspace.id.clone())
+            .ok_or_else(|| denied("execution directory is outside the caller's level3 workspace"))
+    }
+
+    fn verification_parent<'a>(
+        &self,
+        events: &[&'a Event],
+        parent_job_id: Option<&str>,
+        version: Option<BriefVersion>,
+    ) -> Option<&'a Event> {
+        let mut candidates = events.iter().rev().copied().filter(|event| {
+            event.role == Role::L3
+                && event.event == EventKind::Delivered
+                && event.brief_version == version
+                && event
+                    .job_id
+                    .as_deref()
+                    .is_some_and(|id| parent_job_id.is_none_or(|parent| id == parent))
+        });
+        let result = candidates.next()?;
+        (parent_job_id.is_some() || candidates.next().is_none()).then_some(result)
+    }
+
+    fn history<'a>(
+        &'a self,
+        workspace: &str,
+        task: &str,
+        past: &'a [ScopedEvent],
+    ) -> Vec<DispatchRecord<'a>> {
+        let mut history = Vec::new();
+        for row in past
+            .iter()
+            .filter(|row| row.workspace == workspace && row.event.task_id == task)
+        {
+            let event = &row.event;
+            if let (Some(version), Some(path)) = (event.brief_version, event.report_path.as_deref())
+            {
+                let kind = match event.event {
+                    EventKind::VerifyStarted => DispatchKind::Verify,
+                    EventKind::Dispatched if version == BriefVersion::FIRST => {
+                        DispatchKind::Initial
+                    }
+                    EventKind::Dispatched => DispatchKind::Rework,
+                    _ => continue,
+                };
+                if !history
+                    .iter()
+                    .any(|row: &DispatchRecord<'_>| row.report_path == path)
+                {
+                    history.push(DispatchRecord {
+                        kind,
+                        version,
+                        batch_id: event.batch_id.as_deref(),
+                        report_path: path,
+                    });
+                }
+            }
+        }
+        for job in self.jobs.values().filter(|job| {
+            job.workspace == workspace
+                && job.task == task
+                && (job.started.is_some() || job.phase == Phase::AwaitingApproval)
+        }) {
+            let report_path = result_path(job.role, &job.paths);
+            if !history.iter().any(|row| row.report_path == report_path) {
+                history.push(DispatchRecord {
+                    kind: job.kind,
+                    version: job.version,
+                    batch_id: job.batch.as_deref(),
+                    report_path,
+                });
+            }
+        }
+        history
+    }
+
+    pub(super) fn artifact_path(
+        &self,
+        workspace: &str,
+        path: &Path,
+        template: &Path,
+    ) -> Result<PathBuf> {
+        let path = self.child_path(workspace, path)?;
+        if path.parent() != template.parent()
+            || path.extension().and_then(std::ffi::OsStr::to_str)
+                != template.extension().and_then(std::ffi::OsStr::to_str)
+        {
+            return Err(HostError::invalid(
+                "artifact must use the configured directory and file extension",
+            ));
+        }
+        Ok(path)
+    }
+}
+
+pub(super) fn result_path(role: Role, paths: &TaskPaths) -> &Path {
+    if role == Role::Verify {
+        &paths.verify_report
+    } else {
+        &paths.report
+    }
+}
+
+pub(super) fn verify_profile(tier: Tier) -> &'static str {
+    if tier == Tier::Strict {
+        "verify_strict"
+    } else {
+        "verify_standard"
+    }
+}
+
+fn dispatch_receipt(job: &Job) -> Value {
+    json!({
+        "ok":true,"job_id":job.id,"batch_id":job.batch,"status":job.phase.as_str(),
+        "engine":job.stack.engine,"model":job.stack.model,"session_id":job.session_id,"engine_session_id":null
+    })
+}
+
+fn linked_worktree(cwd: &Path, project: &Path) -> bool {
+    // Git stores backlink files beneath the registered project's worktrees directory.
+    let Ok(git) = project.join(".git/worktrees").canonicalize() else {
+        return false;
+    };
+    cwd.ancestors().any(|root| {
+        let marker = root.join(".git");
+        let Ok(pointer) = fs::read_to_string(&marker) else {
+            return false;
+        };
+        let Some(path) = pointer.trim().strip_prefix("gitdir: ") else {
+            return false;
+        };
+        let Ok(admin) = root.join(path).canonicalize() else {
+            return false;
+        };
+        admin.parent() == Some(git.as_path())
+            && fs::read_to_string(admin.join("gitdir"))
+                .is_ok_and(|backlink| Path::new(backlink.trim()) == marker)
+    })
+}

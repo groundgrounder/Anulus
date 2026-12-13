@@ -127,22 +127,51 @@ fn recognized_command(program: &str, args: &[String], root: &Path) -> bool {
             root,
             &["-l", "-a", "-la", "-al", "-h", "-lah", "-lh", "--all"],
         ),
-        "cat" | "head" | "tail" | "wc" | "stat" => paths_with_flags(args, root, &[]),
-        "touch" | "mkdir" => {
-            !args.is_empty()
-                && args.iter().all(|arg| {
-                    !arg.starts_with('-')
-                        && resolve_under(root, Path::new(arg)).is_ok_and(|path| {
-                            ![
-                                "/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/usr", "/run",
-                            ]
-                            .iter()
-                            .any(|restricted| path.starts_with(restricted))
-                                && !path.iter().any(|part| {
-                                    matches!(part.to_str(), Some(".ssh" | ".gnupg" | ".git"))
-                                })
-                        })
+        "cat" | "wc" | "stat" => nonempty_paths(args, root),
+        "head" | "tail" => match args {
+            [flag, count, paths @ ..] if flag == "-n" && count.parse::<u32>().is_ok() => {
+                nonempty_paths(paths, root)
+            }
+            paths => nonempty_paths(paths, root),
+        },
+        "mkdir" => nonempty_paths(args.strip_prefix(&["-p".to_owned()]).unwrap_or(args), root),
+        "touch" => nonempty_paths(args, root),
+        "cargo" => match args {
+            [verb, options @ ..] if matches!(verb.as_str(), "test" | "check" | "clippy") => {
+                options.iter().all(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "--workspace"
+                            | "--all-targets"
+                            | "--locked"
+                            | "--offline"
+                            | "--all-features"
+                            | "--no-default-features"
+                            | "--lib"
+                            | "--tests"
+                            | "--no-run"
+                    )
                 })
+            }
+            [verb, option] => verb == "fmt" && option == "--check",
+            [verb, all, check] => verb == "fmt" && all == "--all" && check == "--check",
+            _ => false,
+        },
+        "pytest" => paths_with_flags(args, root, &["-q", "-v", "-vv", "-x", "--collect-only"]),
+        "rg" => {
+            let allowed = ["-n", "-i", "-F", "-l", "-c", "--no-heading"];
+            let rest = args
+                .iter()
+                .position(|arg| !allowed.contains(&arg.as_str()))
+                .map(|start| &args[start..])
+                .unwrap_or_default();
+            let rest = rest.strip_prefix(&["--".to_owned()]).unwrap_or(rest);
+            rest.split_first().is_some_and(|(pattern, paths)| {
+                !pattern.starts_with('-')
+                    && !pattern.starts_with('/')
+                    && !pattern.starts_with("../")
+                    && paths.iter().all(|path| safe_path(path, root))
+            })
         }
         "git" => match args.split_first() {
             Some((verb, flags)) if verb == "status" => flags.iter().all(|flag| {
@@ -151,10 +180,62 @@ fn recognized_command(program: &str, args: &[String], root: &Path) -> bool {
                     "--short" | "-s" | "--branch" | "-b" | "--porcelain" | "--ignored"
                 )
             }),
+            Some((verb, flags)) if verb == "branch" => flags == ["--show-current"],
+            Some((verb, args)) if matches!(verb.as_str(), "diff" | "log" | "show") => {
+                git_read_args(args, root)
+            }
             _ => false,
         },
         _ => false,
     }
+}
+
+fn git_read_args(args: &[String], root: &Path) -> bool {
+    let (options, paths) = match args.iter().position(|arg| arg == "--") {
+        Some(index) => (&args[..index], &args[index + 1..]),
+        None => (args, &[][..]),
+    };
+    options.iter().all(|arg| {
+        matches!(
+            arg.as_str(),
+            "--stat"
+                | "--shortstat"
+                | "--name-only"
+                | "--name-status"
+                | "--oneline"
+                | "--cached"
+                | "--staged"
+                | "--no-ext-diff"
+                | "--no-textconv"
+                | "-p"
+                | "-s"
+        ) || arg
+            .strip_prefix('-')
+            .is_some_and(|count| count.parse::<u32>().is_ok())
+            || (!arg.starts_with('-') && !arg.contains(':') && safe_path(arg, root))
+    }) && paths.iter().all(|path| safe_path(path, root))
+}
+
+fn nonempty_paths(args: &[String], root: &Path) -> bool {
+    let args = args.strip_prefix(&["--".to_owned()]).unwrap_or(args);
+    !args.is_empty() && args.iter().all(|arg| safe_path(arg, root))
+}
+
+fn safe_path(arg: &str, root: &Path) -> bool {
+    !arg.starts_with('-')
+        && resolve_under(root, Path::new(arg)).is_ok_and(|path| {
+            ![
+                "/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/usr", "/run",
+            ]
+            .iter()
+            .any(|restricted| path.starts_with(restricted))
+                && path.iter().all(|part| {
+                    !matches!(
+                        part.to_str(),
+                        Some(".ssh" | ".gnupg" | ".git" | ".env" | ".aws" | ".netrc")
+                    ) && !part.to_str().is_some_and(|part| part.starts_with(".env."))
+                })
+        })
 }
 
 fn paths_with_flags(args: &[String], root: &Path, flags: &[&str]) -> bool {
@@ -166,7 +247,7 @@ fn paths_with_flags(args: &[String], root: &Path, flags: &[&str]) -> bool {
             if !flags.contains(&arg.as_str()) {
                 return false;
             }
-        } else if resolve_under(root, Path::new(arg)).is_err() {
+        } else if !safe_path(arg, root) {
             return false;
         }
     }

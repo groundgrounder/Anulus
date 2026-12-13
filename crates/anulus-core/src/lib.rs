@@ -1,17 +1,22 @@
-//! Deterministic configuration, routing, ledger, statistics, and guards for the Anulus host.
+//! Runtime, configuration, routing, ledger, statistics, and guards for the Anulus host.
 
 #![forbid(unsafe_code)]
 
+pub mod bus;
 pub mod config;
+pub mod engines;
 pub mod guardrails;
 pub mod ledger;
+pub mod orchestrator;
 mod paths;
 pub mod routing;
+pub mod runtime;
 pub mod stats;
 
 pub use config::{ApprovalDecision, ApprovalMode, ApprovalPolicy, Config};
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
 pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
+pub use orchestrator::AnulusHost;
 pub use routing::StackCandidate;
 pub use stats::{StatsFilter, StatsReport};
 

@@ -1,0 +1,286 @@
+use super::*;
+use crate::{
+    ledger::{
+        ActiveJob, LedgerDirectory, Plan, ScopedEvent, derive_task_state, read_workspace_ledgers,
+    },
+    stats::{StatsFilter, aggregate},
+};
+
+/// Read the ledgers from the configured planning workspaces, without a host or PTY.
+pub fn read_configured_ledgers(
+    config: &Config,
+    workspace: Option<&str>,
+) -> Result<Vec<ScopedEvent>> {
+    if let Some(id) = workspace {
+        config.project(id).map_err(HostError::operation)?;
+    }
+    let paths = std::iter::once(&config.level1)
+        .chain(&config.level2)
+        .filter(|project| workspace.is_none_or(|id| id == project.id))
+        .map(|project| {
+            let path = config
+                .resolve_ledger_path(&project.id, "host")
+                .map_err(HostError::operation)?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| HostError::invalid("ledger requires a parent directory"))?;
+            Ok((project.id.as_str(), parent.to_owned()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let directories = paths
+        .iter()
+        .map(|(workspace, directory)| LedgerDirectory {
+            workspace,
+            directory,
+        })
+        .collect::<Vec<_>>();
+    read_workspace_ledgers(&directories).map_err(HostError::operation)
+}
+
+impl State {
+    pub(super) fn read_events(&self, workspace: Option<&str>) -> Result<Vec<ScopedEvent>> {
+        read_configured_ledgers(&self.config, workspace)
+    }
+
+    pub(super) fn status(&self, identity: &Identity, request: Status) -> Result<Value> {
+        let own = self.governance(identity)?;
+        let own_job = self.sessions[&identity.session_id].job_id.as_deref();
+        let leaf = matches!(identity.role, Role::L3 | Role::Verify);
+        let global = identity.role == Role::L1;
+        let own_project = if leaf {
+            self.config
+                .level3
+                .iter()
+                .find(|entry| entry.workspace.id == own)
+                .map(|entry| entry.level2.as_str())
+                .unwrap_or(own)
+        } else {
+            own
+        };
+        if !global
+            && request
+                .workspace
+                .as_deref()
+                .is_some_and(|id| id != own_project && id != own)
+        {
+            return Err(denied("status is restricted to the caller's workspace"));
+        }
+        if leaf
+            && (request.batch_id.is_some()
+                || request
+                    .job_id
+                    .as_deref()
+                    .is_some_and(|id| Some(id) != own_job))
+        {
+            return Err(denied("status is restricted to the caller's job"));
+        }
+        let scope = if global {
+            request.workspace.as_deref()
+        } else {
+            Some(own_project)
+        };
+        let mut events = self.read_events(scope)?;
+        if leaf {
+            events.retain(|row| own_job.is_some() && row.event.job_id.as_deref() == own_job);
+        }
+        let matches_job = |job: &&Job| {
+            scope.is_none_or(|id| id == job.workspace)
+                && (!leaf || own_job == Some(&job.id))
+                && request.job_id.as_ref().is_none_or(|id| *id == job.id)
+                && request
+                    .batch_id
+                    .as_ref()
+                    .is_none_or(|id| job.batch.as_ref() == Some(id))
+                && request
+                    .task_id
+                    .as_ref()
+                    .is_none_or(|task| *task == job.task)
+        };
+        let jobs: Vec<_> = self.jobs.values().filter(matches_job).collect();
+        let active: Vec<_> = jobs
+            .iter()
+            .filter(|job| {
+                matches!(
+                    job.phase,
+                    Phase::AwaitingApproval | Phase::Running | Phase::GapBlocked
+                )
+            })
+            .map(|job| ActiveJob {
+                workspace: &job.workspace,
+                task_id: &job.task,
+                job_id: &job.id,
+                brief_version: job.version,
+                awaiting_approval: job.phase == Phase::AwaitingApproval
+                    || self
+                        .pool
+                        .get(&job.session_id)
+                        .is_some_and(|session| session.snapshot().awaiting_approval),
+            })
+            .collect();
+        let snapshots: Vec<_> = jobs.iter().map(|job| {
+            let live = self.pool.get(&job.session_id);
+            let recorded = job.result.as_ref().map(|result| result.observed.clone());
+            let observed = if job.phase == Phase::Complete { recorded.unwrap_or_default() } else {
+                live.map(PtySession::observe).or(recorded).unwrap_or_default()
+            };
+            json!({
+                "job_id":job.id, "task_id":job.task, "workspace":job.workspace, "target_workspace":job.target,
+                "role":job.role, "status":job.phase.as_str(), "brief_version":job.version,
+                "batch_id":job.batch, "parent_job_id":job.parent, "access_mode":job.access,
+                "session_id":job.session_id,"engine_session_id":observed.engine_session_id,
+                "engine":job.stack.engine,"model":observed.model, "requested_model":job.stack.model,
+                "call_chain":job.chain, "pty":live.map(PtySession::snapshot),
+                "awaiting_approval":job.phase == Phase::AwaitingApproval || live.is_some_and(|pty| pty.snapshot().awaiting_approval),
+                "outcome":job.result.as_ref().map(|result| json!({
+                    "status":result.wire_status(),"reason_code":result.reason,"summary":result.summary,"report_path":result.report,
+                    "l3_report":result.l3_report, "verify_report":result.verify_report,
+                })),
+                "diagnostic":self.diagnostics.get(&job.id).or_else(|| self.diagnostics.get(&job.session_id)),
+            })
+        }).collect();
+        let batches: Vec<_> = if leaf {
+            Vec::new()
+        } else {
+            self.batches.iter().filter(|((_, id), batch)| {
+                scope.is_none_or(|workspace| batch.workspace == workspace)
+                    && request.batch_id.as_ref().is_none_or(|requested| requested == id)
+            }).map(|((_, id), batch)| json!({
+                "batch_id":id, "task_id":batch.task, "workspace":batch.workspace, "brief_version":batch.version,
+                "total":batch.members.len(), "complete":batch.members.iter().filter(|id| self.jobs[*id].phase == Phase::Complete).count(),
+                "notified":batch.notified,
+            })).collect()
+        };
+        let mut locks = self.locks.snapshot();
+        if !global {
+            locks.retain(|lock| {
+                self.jobs.get(&lock.job_id).is_some_and(|job| {
+                    job.workspace == own_project && (!leaf || Some(job.id.as_str()) == own_job)
+                })
+            });
+        }
+        let projects = if leaf {
+            Vec::new()
+        } else {
+            self.plan_status(scope, &request, &events, &active)?
+        };
+        let sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|(id, session)| {
+                if leaf {
+                    *id == &identity.session_id
+                } else {
+                    scope.is_none_or(|workspace| workspace == session.workspace)
+                        || session
+                            .job_id
+                            .as_ref()
+                            .is_some_and(|id| jobs.iter().any(|job| job.id == *id))
+                }
+            })
+            .filter_map(|(id, session)| {
+                let live = self.pool.get(id)?;
+                Some(
+                    json!({"session_id":id, "role":session.role, "workspace":session.workspace,
+                "job_id":session.job_id, "call_chain":session.chain, "pty":live.snapshot(),
+                "engine_session_id":live.observe().engine_session_id}),
+                )
+            })
+            .collect();
+        let filtered_events: Vec<_> = events
+            .iter()
+            .filter(|row| {
+                let event = &row.event;
+                request
+                    .job_id
+                    .as_deref()
+                    .is_none_or(|id| event.job_id.as_deref() == Some(id))
+                    && request
+                        .batch_id
+                        .as_deref()
+                        .is_none_or(|id| event.batch_id.as_deref() == Some(id))
+                    && request
+                        .task_id
+                        .as_deref()
+                        .is_none_or(|id| id == event.task_id)
+            })
+            .collect();
+        let next_brief_version = jobs
+            .iter()
+            .filter(|job| job.started.is_some() || job.phase == Phase::AwaitingApproval)
+            .map(|job| job.version)
+            .chain(
+                filtered_events
+                    .iter()
+                    .filter_map(|row| row.event.brief_version),
+            )
+            .max()
+            .map_or(Some(BriefVersion::FIRST), BriefVersion::next);
+        let mut response = json!({
+            "ok":true, "workspace":scope,"sessions":sessions,"jobs":snapshots,"batches":batches,
+            "locks":locks,"projects":projects,"next_brief_version":next_brief_version,
+            "events":filtered_events,
+        });
+        if global {
+            response["unauthorized_requests"] = json!(self.registry.denied());
+        }
+        if !leaf {
+            response["available_stacks"] = json!(self.config.profiles);
+            response["available_engines"] = json!(self.config.engines.keys().collect::<Vec<_>>());
+        }
+        if request.stats || request.group_by.is_some() {
+            let selected = filtered_events.into_iter().cloned().collect::<Vec<_>>();
+            let report = aggregate(
+                &selected,
+                StatsFilter {
+                    host: request.host.as_deref(),
+                    ..StatsFilter::default()
+                },
+                self.config.trial_min_samples,
+            )
+            .map_err(HostError::operation)?;
+            let report = json!(report);
+            if let Some(view) = request.group_by {
+                if !matches!(
+                    view.as_str(),
+                    "model_family" | "model" | "engine" | "profile" | "workspace"
+                ) {
+                    return Err(HostError::invalid("unknown statistics group"));
+                }
+                response["group"] = report[format!("by_{view}")].clone();
+            }
+            response["stats"] = report;
+        }
+        Ok(response)
+    }
+
+    fn plan_status(
+        &self,
+        scope: Option<&str>,
+        request: &Status,
+        events: &[ScopedEvent],
+        active: &[ActiveJob<'_>],
+    ) -> Result<Vec<Value>> {
+        let mut projects = Vec::new();
+        for project in std::iter::once(&self.config.level1)
+            .chain(&self.config.level2)
+            .filter(|project| scope.is_none_or(|id| id == project.id))
+        {
+            let path = project.path.join("plan.yaml");
+            if !path.exists() {
+                continue;
+            }
+            let plan = Plan::load(&path).map_err(HostError::operation)?;
+            let tasks: Vec<_> = plan.tasks.iter().filter(|task| request.task_id.as_ref().is_none_or(|id| *id == task.id))
+                .map(|task| json!({
+                    "id":task.id, "title":task.title, "phase":task.phase,"disposition":task.disposition(),
+                    "due":task.due, "notes":task.notes, "depends_on":task.depends_on,
+                    "derived":derive_task_state(&project.id, task, events, active),
+                })).collect();
+            projects.push(json!({
+                "workspace":project.id, "meta":plan.meta, "open_questions":plan.open_questions,
+                "issues":plan.issues, "decision_log":plan.decision_log, "tasks":tasks,
+            }));
+        }
+        Ok(projects)
+    }
+}

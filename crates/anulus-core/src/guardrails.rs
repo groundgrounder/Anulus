@@ -369,6 +369,12 @@ pub fn validate_call_chain(
             "caller cannot extend the dispatch chain",
         ));
     }
+    if target_workspace.trim().is_empty() {
+        return Err(GuardrailError::new(
+            ErrorCode::ErrCycleDetected,
+            "target workspace is empty",
+        ));
+    }
     let mut seen = std::collections::BTreeSet::new();
     if chain.iter().any(|hop| !seen.insert(hop.as_ref())) || seen.contains(target_workspace) {
         return Err(GuardrailError::new(

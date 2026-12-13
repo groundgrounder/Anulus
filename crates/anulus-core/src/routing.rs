@@ -151,7 +151,8 @@ pub fn select_verify_candidate(
 ) -> Result<SelectedStack, RoutingError> {
     let candidates = chain(config, verify_profile, stack_override, true)?;
     let l3_family = l3_family.trim();
-    if l3_engine.trim().is_empty() {
+    let l3_engine = l3_engine.trim();
+    if l3_engine.is_empty() {
         return Err(RoutingError::NoHeterogeneousCandidate(
             verify_profile.into(),
         ));

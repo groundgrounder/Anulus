@@ -1,0 +1,465 @@
+use super::dispatch::{result_path, verify_profile};
+use super::protocol::ReplyAction;
+use super::*;
+use crate::{
+    guardrails::{check_retry_limit, validate_outcome},
+    ledger::{HeaderKind, LightHeader, ensure_light_header},
+    routing::{UNKNOWN_FAMILY, select_verify_candidate},
+    runtime::PtyExit,
+};
+
+impl State {
+    pub(super) fn outcome(&mut self, identity: &Identity, request: Outcome) -> Result<Value> {
+        validate_outcome(identity.role, request.status, Some(request.reason_code))?;
+        let job = self
+            .jobs
+            .get(&request.job_id)
+            .filter(|job| {
+                job.session_id == identity.session_id
+                    && job.role == identity.role
+                    && job.target == identity.workspace
+            })
+            .cloned()
+            .ok_or_else(|| denied("outcome must belong to the calling session"))?;
+        if job.phase != Phase::Running {
+            return Err(HostError::invalid("job is not currently running"));
+        }
+        let kind = outcome_event(job.role, request.status);
+        let required = matches!(
+            request.status,
+            OutcomeStatus::Delivered | OutcomeStatus::Passed | OutcomeStatus::Rework
+        );
+        let reserved = result_path(job.role, &job.paths);
+        let report = match request.report_path {
+            Some(path) => {
+                let path = self.child_path(&job.workspace, &path)?;
+                if path != reserved {
+                    return Err(HostError::invalid(
+                        "outcome report must match the reserved report path",
+                    ));
+                }
+                Some(path)
+            }
+            None if required => Some(reserved.to_owned()),
+            None => None,
+        };
+        if let Some(path) = &report {
+            let artifact = request
+                .artifact_version
+                .as_deref()
+                .ok_or_else(|| HostError::invalid("a report requires artifact_version"))?;
+            add_report_header(path, &job, artifact, request.status)?;
+        }
+        let observed = self.observed(&job);
+        let mut event = self.job_event(&job, kind, Some(observed.clone()))?;
+        event.report_path.clone_from(&report);
+        event.artifact_version.clone_from(&request.artifact_version);
+        event.reason_code = Some(request.reason_code);
+        event.summary = Some(request.summary.clone());
+        self.append(&job.workspace, &event)?;
+
+        let mut result = JobResult {
+            status: request.status,
+            aborted: false,
+            reason: request.reason_code,
+            report,
+            artifact: request.artifact_version,
+            summary: request.summary,
+            observed,
+            details: request.details,
+            l3_report: None,
+            verify_report: None,
+            passed: matches!(
+                request.status,
+                OutcomeStatus::Delivered | OutcomeStatus::Passed
+            ),
+        };
+        if request.status == OutcomeStatus::GapBlocked {
+            if let Some(live) = self.jobs.get_mut(&job.id) {
+                live.phase = Phase::GapBlocked;
+                live.result = Some(result.clone());
+            }
+            self.notify(&job.caller_session, outcome_envelope(&job, &result));
+        } else if request.status == OutcomeStatus::Delivered && job.auto_verify {
+            self.retire(&job);
+            match self.auto_verify(&job, &result) {
+                Ok(()) => {
+                    let live = self.jobs.get_mut(&job.id).expect("parent job exists");
+                    live.phase = Phase::Verifying;
+                    live.result = Some(result);
+                }
+                Err(error) => {
+                    self.diagnostics.insert(job.id.clone(), error.to_string());
+                    result.passed = false;
+                    result.summary =
+                        format!("{} | Verification launch failed: {error}", result.summary);
+                    self.finish(&job.id, result);
+                }
+            }
+        } else {
+            self.finish(&job.id, result);
+        }
+        Ok(json!({"ok":true,"job_id":job.id,"status":request.status}))
+    }
+
+    pub(super) fn reply(&mut self, identity: &Identity, request: Reply) -> Result<Value> {
+        let workspace = self.governance(identity)?;
+        let job = self
+            .jobs
+            .get(&request.job_id)
+            .filter(|job| {
+                job.workspace == workspace
+                    && job.caller_session == identity.session_id
+                    && job.role == Role::L3
+                    && job.phase == Phase::GapBlocked
+            })
+            .cloned()
+            .ok_or_else(|| denied("only the dispatching session can answer a blocked L3 job"))?;
+        match request.action {
+            ReplyAction::Resume => {
+                check_retry_limit(
+                    identity.role,
+                    job.gap_replies,
+                    self.config.interactive_retry_limit,
+                    self.config.handoff_retry_limit,
+                )?;
+                for path in &request.whitelist_additions {
+                    let path = resolve_under(&job.cwd, path).map_err(HostError::operation)?;
+                    if path == job.cwd {
+                        return Err(HostError::invalid(
+                            "whitelist addition must name a child path",
+                        ));
+                    }
+                }
+                let envelope = format!(
+                    "[ANULUS CLARIFICATION] job={} brief={} whitelist_additions={} | {}",
+                    job.id,
+                    job.version,
+                    json!(request.whitelist_additions),
+                    line_text(&request.message)
+                );
+                self.pool
+                    .get(&job.session_id)
+                    .ok_or_else(|| HostError::invalid("blocked PTY is no longer available"))?
+                    .validate_envelope(&envelope)
+                    .map_err(HostError::operation)?;
+                let mut event = self.job_event(&job, EventKind::Replied, None)?;
+                event.summary = Some(request.message);
+                self.append(&job.workspace, &event)?;
+                self.pool
+                    .get_mut(&job.session_id)
+                    .expect("validated PTY")
+                    .enqueue(envelope)
+                    .map_err(HostError::operation)?;
+                let live = self.jobs.get_mut(&job.id).expect("job exists");
+                live.phase = Phase::Running;
+                live.result = None;
+                live.gap_replies += 1;
+                Ok(
+                    json!({"ok":true,"job_id":job.id,"session_id":job.session_id,"status":"running"}),
+                )
+            }
+            ReplyAction::Abort => {
+                let mut event =
+                    self.job_event(&job, EventKind::Aborted, Some(self.observed(&job)))?;
+                event.summary = Some(request.message.clone());
+                event.reason_code = Some(ReasonCode::HumanGate);
+                if let Some(session) = self.pool.get_mut(&job.session_id) {
+                    session.kill().map_err(HostError::operation)?;
+                }
+                self.registry.revoke(&job.session_id);
+                let recorded = self.append(&job.workspace, &event);
+                let mut result = JobResult::internal(ReasonCode::HumanGate, &request.message);
+                result.aborted = true;
+                self.finish(&job.id, result);
+                recorded?;
+                Ok(json!({"ok":true,"job_id":job.id,"status":"aborted"}))
+            }
+        }
+    }
+
+    pub(super) fn on_exit(&mut self, id: &str, exit: PtyExit) -> Result<()> {
+        let Some(job) = self
+            .sessions
+            .get(id)
+            .and_then(|session| session.job_id.as_ref())
+            .and_then(|job_id| self.jobs.get(job_id))
+            .filter(|job| matches!(job.phase, Phase::Running | Phase::GapBlocked))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let observed = self.observed(&job);
+        let summary = "PTY exited without a valid terminal outcome";
+        let mut event = self.job_event(&job, EventKind::Failed, Some(observed.clone()))?;
+        event.exit_code = exit.exit_code;
+        event.signal = exit.signal_number();
+        event.reason_code = Some(ReasonCode::EnvIssue);
+        event.summary = Some(match exit.signal {
+            Some(signal) => format!("{summary} ({signal})"),
+            None => summary.into(),
+        });
+        self.append(&job.workspace, &event)?;
+        let mut result = JobResult::internal(ReasonCode::EnvIssue, summary);
+        result.observed = observed;
+        result.details = json!({"exit_code":event.exit_code,"signal":event.signal});
+        self.finish(&job.id, result);
+        Ok(())
+    }
+
+    fn auto_verify(&mut self, parent: &Job, delivery: &JobResult) -> Result<()> {
+        let profile = parent
+            .verify_profile
+            .as_deref()
+            .unwrap_or_else(|| verify_profile(parent.tier));
+        let family = delivery
+            .observed
+            .model
+            .as_deref()
+            .map(|model| self.observed_family(parent, model));
+        let stack = select_verify_candidate(
+            &self.config,
+            profile,
+            &parent.stack.engine,
+            family.as_deref().unwrap_or(UNKNOWN_FAMILY),
+            None,
+        )
+        .map_err(HostError::operation)?;
+        let mut job = Job {
+            id: new_id("job")?,
+            session_id: new_id("sess")?,
+            caller_session: parent.caller_session.clone(),
+            workspace: parent.workspace.clone(),
+            target: parent.target.clone(),
+            role: Role::Verify,
+            task: parent.task.clone(),
+            version: parent.version,
+            tier: parent.tier,
+            kind: DispatchKind::Verify,
+            access: AccessMode::ReadOnly,
+            cwd: parent.cwd.clone(),
+            paths: parent.paths.clone(),
+            chain: parent.chain.clone(),
+            stack,
+            profile: profile.into(),
+            proxy: ProxyOverride::FollowRules,
+            batch: parent.batch.clone(),
+            parent: Some(parent.id.clone()),
+            auto_verify: false,
+            verify_profile: None,
+            phase: Phase::AwaitingApproval,
+            started: None,
+            summary: Some("Independent verification of the delivered artifact".into()),
+            result: None,
+            gap_replies: 0,
+        };
+        self.start_job(&mut job)?;
+        self.jobs.insert(job.id.clone(), job);
+        Ok(())
+    }
+
+    fn retire(&mut self, job: &Job) {
+        self.registry.revoke(&job.session_id);
+        self.locks.release(&job.id);
+        if self.pool.get(&job.session_id).is_some() {
+            self.retired
+                .insert(job.session_id.clone(), Instant::now() + RETIRE_GRACE);
+        }
+    }
+
+    pub(super) fn finish(&mut self, id: &str, mut result: JobResult) {
+        let job = self.jobs[id].clone();
+        self.retire(&job);
+        let parent = job
+            .parent
+            .as_ref()
+            .and_then(|parent| self.jobs.get(parent))
+            .cloned();
+        if let Some(parent) = &parent {
+            result.l3_report = parent
+                .result
+                .as_ref()
+                .and_then(|result| result.report.clone());
+            result.verify_report.clone_from(&result.report);
+            if parent.phase == Phase::Verifying {
+                let stored = self.jobs.get_mut(&parent.id).expect("parent job exists");
+                let mut parent_result = result.clone();
+                parent_result.observed = stored
+                    .result
+                    .as_ref()
+                    .map(|delivery| delivery.observed.clone())
+                    .unwrap_or_default();
+                stored.phase = Phase::Complete;
+                stored.result = Some(parent_result);
+            }
+        }
+        let stored = self.jobs.get_mut(id).expect("job exists");
+        stored.phase = Phase::Complete;
+        stored.result = Some(result.clone());
+
+        let mut batch_message = None;
+        if let Some(batch_id) = &job.batch
+            && let Some(batch) = self
+                .batches
+                .get_mut(&(job.caller_session.clone(), batch_id.clone()))
+        {
+            let listed = batch
+                .members
+                .iter()
+                .any(|member| member == id || job.parent.as_ref() == Some(member));
+            if listed && batch.mode == NotifyMode::OnBatchComplete {
+                if !batch.notified
+                    && batch
+                        .members
+                        .iter()
+                        .all(|member| self.jobs[member].phase == Phase::Complete)
+                {
+                    batch.sealed = true;
+                    batch.notified = true;
+                    let results: Vec<_> = batch
+                        .members
+                        .iter()
+                        .filter_map(|member| self.jobs[member].result.as_ref())
+                        .collect();
+                    let reports = results
+                        .iter()
+                        .flat_map(|result| {
+                            [&result.l3_report, &result.verify_report, &result.report]
+                                .into_iter()
+                                .flatten()
+                        })
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let passed = results.iter().filter(|result| result.passed).count();
+                    batch_message = Some(format!(
+                        "[ANULUS BATCH OUTCOME] batch={batch_id} task={} total={} passed={} failed={} reports={}",
+                        batch.task,
+                        results.len(),
+                        passed,
+                        results.len() - passed,
+                        json!(reports)
+                    ));
+                }
+                if batch_message.is_none() {
+                    return;
+                }
+            }
+        }
+        self.notify(
+            &job.caller_session,
+            batch_message.unwrap_or_else(|| outcome_envelope(&job, &result)),
+        );
+    }
+
+    fn notify(&mut self, session_id: &str, envelope: String) {
+        if let Some(session) = self.pool.get_mut(session_id)
+            && let Err(error) = session.enqueue(envelope)
+        {
+            self.diagnostics
+                .insert(session_id.into(), error.to_string());
+        }
+    }
+
+    pub(super) fn record(&mut self, identity: &Identity, request: Record) -> Result<Value> {
+        let workspace = self.governance(identity)?.to_owned();
+        if !identifier(&request.task_id)
+            || !matches!(
+                request.event,
+                EventKind::LightDone | EventKind::HumanSignedOff | EventKind::ManualOverride
+            )
+        {
+            return Err(HostError::invalid(
+                "unsupported manual event or invalid task ID",
+            ));
+        }
+        let mut event = self.make_event(&request.task_id, identity.role, request.event)?;
+        event.session_id = Some(identity.session_id.clone());
+        event.report_path = request
+            .report_path
+            .as_deref()
+            .map(|path| self.child_path(&workspace, path))
+            .transpose()?;
+        event.artifact_version = request.artifact_version;
+        event.summary = request.summary;
+        self.append(&workspace, &event)?;
+        Ok(json!({"ok":true,"event_id":event.event_id}))
+    }
+}
+
+impl JobResult {
+    pub(super) fn wire_status(&self) -> Value {
+        if self.aborted {
+            json!("aborted")
+        } else {
+            json!(self.status)
+        }
+    }
+
+    pub(super) fn internal(reason: ReasonCode, summary: &str) -> Self {
+        Self {
+            status: OutcomeStatus::Failed,
+            aborted: false,
+            reason,
+            report: None,
+            artifact: None,
+            summary: summary.into(),
+            observed: Observability::default(),
+            details: Value::Null,
+            l3_report: None,
+            verify_report: None,
+            passed: false,
+        }
+    }
+}
+
+fn add_report_header(path: &Path, job: &Job, artifact: &str, status: OutcomeStatus) -> Result<()> {
+    let status = json!(status);
+    ensure_light_header(
+        path,
+        LightHeader {
+            task_id: &job.task,
+            brief_version: job.version,
+            date: current_date(),
+            kind: HeaderKind::Report {
+                artifact_version: artifact,
+                status: status.as_str().expect("string status"),
+            },
+        },
+    )
+    .map_err(HostError::operation)?;
+    Ok(())
+}
+
+fn outcome_event(role: Role, status: OutcomeStatus) -> EventKind {
+    use OutcomeStatus::*;
+    match status {
+        Delivered if role == Role::L2Handoff => EventKind::HandoffDelivered,
+        Delivered => EventKind::Delivered,
+        GapBlocked => EventKind::GapBlocked,
+        ExternalBlocked => EventKind::ExternalBlocked,
+        Passed => EventKind::VerifyPassed,
+        Rework => EventKind::VerifyRework,
+        NeedsHuman => EventKind::NeedsHuman,
+        Escalated => EventKind::HandoffEscalated,
+        Failed => EventKind::Failed,
+    }
+}
+
+fn outcome_envelope(job: &Job, result: &JobResult) -> String {
+    format!(
+        "[ANULUS OUTCOME] job={} role={} task={} brief={} status={} reason={} engine={} model={} report={} artifact={} l3_report={} verify_report={} details={} | 摘要：{}",
+        job.id,
+        job.role,
+        job.task,
+        job.version,
+        result.wire_status().as_str().unwrap_or("failed"),
+        result.reason.as_str(),
+        job.stack.engine,
+        json!(result.observed.model),
+        json!(result.report),
+        json!(result.artifact),
+        json!(result.l3_report),
+        json!(result.verify_report),
+        line_text(&result.details.to_string()),
+        line_text(&result.summary),
+    )
+}

@@ -1,8 +1,13 @@
 //! Local TOML configuration and paths rooted in the configured workspace topology.
 
 mod approval;
+pub mod proxy;
 
 pub use approval::{ApprovalDecision, ApprovalMode, ApprovalPolicy, evaluate_approval_command};
+pub use proxy::{
+    ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile, ProxyRule, apply_proxy_to_command,
+    resolve_proxy_plan,
+};
 
 use crate::{
     guardrails::BriefVersion,
@@ -49,6 +54,7 @@ pub struct Config {
     pub profiles: Profiles,
     pub family_rules: Vec<FamilyRule>,
     pub approval: ApprovalPolicy,
+    pub proxy: ProxyConfig,
     pub confirm_before_dispatch: bool,
     pub interactive_retry_limit: u32,
     pub handoff_retry_limit: u32,
@@ -69,6 +75,7 @@ struct RawConfig {
     profiles: Profiles,
     family_rules: Vec<FamilyRule>,
     approval: ApprovalPolicy,
+    proxy: ProxyConfig,
     confirm_before_dispatch: bool,
     interactive_retry_limit: u32,
     handoff_retry_limit: u32,
@@ -88,6 +95,7 @@ impl Default for RawConfig {
             profiles: BTreeMap::new(),
             family_rules: Vec::new(),
             approval: ApprovalPolicy::default(),
+            proxy: ProxyConfig::default(),
             confirm_before_dispatch: false,
             interactive_retry_limit: 20,
             handoff_retry_limit: 2,
@@ -294,6 +302,7 @@ impl Config {
             ));
         }
         let evidence_root = raw.evidence_root.as_deref().map(resolve_root).transpose()?;
+        raw.proxy.validate(&raw.engines)?;
         let config = Self {
             level1,
             level2,
@@ -304,6 +313,7 @@ impl Config {
             profiles: raw.profiles,
             family_rules: raw.family_rules,
             approval: raw.approval,
+            proxy: raw.proxy,
             confirm_before_dispatch: raw.confirm_before_dispatch,
             interactive_retry_limit: raw.interactive_retry_limit,
             handoff_retry_limit: raw.handoff_retry_limit,
@@ -375,7 +385,7 @@ impl Config {
         )
     }
 
-    fn project(&self, id: &str) -> Result<&Workspace, ConfigError> {
+    pub(crate) fn project(&self, id: &str) -> Result<&Workspace, ConfigError> {
         self.level2
             .iter()
             .chain(std::iter::once(&self.level1))

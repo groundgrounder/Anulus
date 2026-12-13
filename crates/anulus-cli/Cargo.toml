@@ -1,0 +1,17 @@
+[package]
+name = "anulus-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "anulus"
+path = "src/main.rs"
+
+[dependencies]
+anulus-core = { path = "../anulus-core" }
+landlock.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

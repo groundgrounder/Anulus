@@ -47,3 +47,13 @@ family = "family-a"
 mode = "manual"
 allowlist_patterns = ['^git status$']
 denylist_patterns = ['^git status --ignored$']
+
+# Optional process-local proxy. Unmatched sessions inherit the environment.
+# [proxy]
+# default_profile = "local"
+# [proxy.profiles.local.env]
+# HTTPS_PROXY = "http://127.0.0.1:8181"
+# [[proxy.rules]]
+# engines = ["engine-a"]
+# [[proxy.rules]]
+# models = ["family-a-pro*"]

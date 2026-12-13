@@ -127,6 +127,23 @@ pub fn export_markdown(report: &StatsReport) -> String {
                 .filter(|row| row.view == "family_model" && row.family == family.name),
         );
     }
+    if !report.l3_attributed_quality.is_empty() {
+        output.push_str("\n## 按 L3 模型归因的验收质量\n\n| 家族 | 真实模型 | 通过 | 返工 | 技术返工 | 返工率 | 技术返工率 |\n| --- | --- | ---: | ---: | ---: | ---: | ---: |\n");
+        for quality in &report.l3_attributed_quality {
+            writeln!(
+                output,
+                "| {} | {} | {} | {} | {} | {:.1}% | {:.1}% |",
+                markdown_text(&quality.model_family),
+                markdown_text(quality.model.as_deref().unwrap_or("—")),
+                quality.verify_passed,
+                quality.verify_rework,
+                quality.tech_bug,
+                quality.rework_rate * 100.0,
+                quality.tech_bug_rework_rate * 100.0,
+            )
+            .expect("write to String");
+        }
+    }
     output
 }
 

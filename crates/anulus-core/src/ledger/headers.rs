@@ -77,8 +77,14 @@ pub fn ensure_light_header(path: &Path, header: LightHeader<'_>) -> io::Result<b
             return Ok(false);
         }
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        let body = if let Some(text) = text.strip_prefix('\u{feff}') {
+            temporary.write_all("\u{feff}".as_bytes())?;
+            text.as_bytes()
+        } else {
+            &body
+        };
         temporary.write_all(line.as_bytes())?;
-        temporary.write_all(&body)?;
+        temporary.write_all(body)?;
         temporary
             .as_file()
             .set_permissions(metadata.permissions())?;

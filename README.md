@@ -1,7 +1,7 @@
 # Anulus
 
 Anulus is a Linux host for terminal-based agents. This workspace includes
-the `anulus-core` library, a local MCP and PTY diagnostic tool, and the
+the `anulus-core` runtime, the `anulus` CLI, a local MCP and PTY diagnostic tool, and the
 [bundled workflow specification](workflow/README.md).
 
 `anulus-core` exposes shared roles, configuration, model routing, the execution
@@ -11,7 +11,9 @@ within those roots.
 
 ## Develop
 
-Use `nix develop` on x86-64 Linux.
+Use `nix develop` on x86-64 Linux. Read-only jobs use Linux Landlock
+ABI 3 or newer. Keep governance report and evidence directories outside the
+execution checkout.
 
 ```sh
 cargo fmt --all --check
@@ -20,6 +22,23 @@ cargo test --workspace --locked
 cargo build --workspace --locked
 python3 -B tools/check-public-tree.py
 ```
+
+## Use the CLI
+
+Build with `cargo build -p anulus-cli --locked`. From a host-managed
+engine, `anulus mcp` uses the session environment to connect the engine's
+stdio JSON-RPC stream to its private host socket. Two commands work with
+a local configuration file directly.
+
+```sh
+anulus check-config config.toml
+anulus stats config.toml --format markdown --workspace app/core
+```
+
+The example configuration includes optional process-local proxy rules.
+Engine adapters use an isolated configuration directory for each session.
+The OMP adapter starts in a private directory containing its MCP file and
+adds the execution checkout as an accessible workspace directory.
 
 ## Test a local MCP connection
 

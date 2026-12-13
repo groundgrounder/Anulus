@@ -127,13 +127,13 @@ fn deserialize_timestamp<'de, D: Deserializer<'de>>(
 pub struct Plan {
     #[serde(default)]
     pub meta: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_list")]
     pub tasks: Vec<PlanTask>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_list")]
     pub open_questions: Vec<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_list")]
     pub issues: Vec<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_list")]
     pub decision_log: Vec<serde_json::Value>,
 }
 
@@ -176,6 +176,14 @@ impl PlanTask {
     pub fn disposition(&self) -> &str {
         self.disposition.as_deref().unwrap_or("继续")
     }
+}
+
+fn deserialize_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn deserialize_dependencies<'de, D: Deserializer<'de>>(
@@ -317,9 +325,11 @@ pub fn read_workspace_ledgers(
             if path
                 .extension()
                 .is_some_and(|extension| extension == "jsonl")
-                && entry.file_type().map_err(io_at(&path))?.is_file()
             {
-                discovered.push((source.workspace, path));
+                let kind = entry.file_type().map_err(io_at(&path))?;
+                if kind.is_file() || (kind.is_symlink() && path.is_file()) {
+                    discovered.push((source.workspace, path));
+                }
             }
         }
     }
