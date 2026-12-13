@@ -128,12 +128,7 @@ fn workspace_rows(
             {
                 detail.append(&session_row(window, child, true));
             }
-            let caption = format!(
-                "{}  {}/{}",
-                text(Key::BatchLabel),
-                batch.completed,
-                batch.total
-            );
+            let caption = batch_caption(batch.completed, batch.total);
             let expander = gtk4::Expander::new(Some(&caption));
             expander.add_css_class("batch-row");
             expander.set_child(Some(&detail));
@@ -226,17 +221,7 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
     lamp.add_css_class("lamp");
     lamp.add_css_class(class);
     content.append(&lamp);
-    let name = match &session.task_id {
-        Some(task) if session.role == Role::Verify => {
-            format!("{} · {}", text(Key::VerifyLabel), task)
-        }
-        Some(task) if child => session.cwd.file_name().map_or_else(
-            || task.clone(),
-            |name| format!("{task} · {}", name.to_string_lossy()),
-        ),
-        Some(task) => task.clone(),
-        None => session.engine.clone(),
-    };
+    let name = session_display_name(session, child);
     let name_label = label(&name);
     content.append(&name_label);
     let state = gtk4::Label::new(Some(text(state)));
@@ -257,4 +242,30 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
         move |_| window.select(&id)
     ));
     row
+}
+
+pub fn session_display_name(session: &SessionOverview, child: bool) -> String {
+    if let Some(custom) = session
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return custom.to_owned();
+    }
+    match &session.task_id {
+        Some(task) if session.role == Role::Verify => {
+            format!("{} · {}", text(Key::VerifyLabel), task)
+        }
+        Some(task) if child => session.cwd.file_name().map_or_else(
+            || task.clone(),
+            |name| format!("{task} · {}", name.to_string_lossy()),
+        ),
+        Some(task) => task.clone(),
+        None => session.engine.clone(),
+    }
+}
+
+pub fn batch_caption(completed: usize, total: usize) -> String {
+    format!("{} {completed}/{total}", text(Key::BatchLabel))
 }

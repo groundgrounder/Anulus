@@ -341,29 +341,41 @@ def main():
             desktop.close()
 
 
-def launch_override(desktop, role, force, engine, expected):
+def launch_override(desktop, role, force, engine, expected, label=None):
     before = {info["ANULUS_SESSION_ID"] for info in desktop.creds(role)}
     desktop.click(255, 152)
+    if label:
+        desktop.click(640, 313)
+        desktop.type(label)
     if engine:
-        desktop.click(743, 397)
+        desktop.click(743, 423)
         desktop.key(*(["Down"] * engine), "Return")
-    desktop.click(743, 508)
+    desktop.click(743, 533)
     desktop.key(*(["Down"] * force), "Return")
-    desktop.click(706, 577)
+    desktop.click(705, 603)
     child = wait(lambda: next((info for info in desktop.creds(role)
                               if info["ANULUS_SESSION_ID"] not in before), None), "override session did not open")
     result = wait(lambda: desktop.ready(child), "override session did not become ready")
     assert result["proxy"] == expected, result
+    if label:
+        status = desktop.rpc(child, "status")
+        matched = [row for row in status["sessions"] if row["session_id"] == child["ANULUS_SESSION_ID"]]
+        assert matched and matched[0]["label"] == label, matched
 
 
 def run(desktop, scheme):
     # Coordinates refer to the 1280 × 800 private X11 client area with the pinned theme.
     click, key = desktop.click, desktop.key
     click(256, 294)
-    click(706, 577)
+    click(640, 313)
+    desktop.type("custom-l2")
+    click(705, 603)
     parent = wait(lambda: next(desktop.creds("L2_INTERACTIVE"), None), "session did not open")
     process = wait(lambda: desktop.ready(parent), "session did not become ready")
     assert process["proxy"] is None
+    status = desktop.rpc(parent, "status")
+    matched = [row for row in status["sessions"] if row["session_id"] == parent["ANULUS_SESSION_ID"]]
+    assert matched and matched[0]["label"] == "custom-l2", matched
     source = desktop.root / "area/src.rs"
     original = source.read_text()
 
@@ -472,16 +484,15 @@ def run(desktop, scheme):
     if scheme == "light":
         click(42, 775)
         desktop.capture("settings.png")
-        click(917, 242)
-        click(926, 353)
-        key("Down", "Return")
-        click(917, 579)
-        click(346, 137)
+        click(902, 231)
+        click(902, 343)
+        click(902, 455)
+        click(356, 127)
         wait(lambda: not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"], "settings not saved")
         settings = tomllib.loads(desktop.config.read_text())
-        assert settings["approval"]["mode"] == "allowlist", settings["approval"]
+        assert settings["approval"]["indicator"] is False, settings["approval"]
         assert settings["proxy"]["strict_direct"] is False
-        print("light: dispatch confirmation, approval mode and direct mode saved atomically", flush=True)
+        print("light: dispatch confirmation, approval indicator and direct mode saved atomically", flush=True)
         click(113, 775)
         desktop.capture("stats.png")
         click(992, 400)
@@ -504,8 +515,8 @@ def run(desktop, scheme):
         click(816, 72)
         wait(lambda: (desktop.reports / "receipt").exists(), "manual inbox delivery did not reach the parent PTY")
         print("light: deferred receipt delivered to the original session", flush=True)
-        launch_override(desktop, "L1", force=1, engine=0, expected="http://127.0.0.1:9")
-        launch_override(desktop, "L1", force=2, engine=1, expected=None)
+        launch_override(desktop, "L1", force=1, engine=0, expected="http://127.0.0.1:9", label="proxy-on")
+        launch_override(desktop, "L1", force=2, engine=1, expected=None, label="proxy-off")
         print("light: follow rules, force proxy on, force proxy off", flush=True)
         hot = desktop.rpc(parent, "dispatch", role="L3", task_id="REVIEW", brief_version="v1",
                           tier="strict", execution_cwd=str(desktop.root / "checkout/a"), auto_verify=False)

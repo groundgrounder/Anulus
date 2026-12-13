@@ -368,7 +368,7 @@ impl Window {
 
     fn shutdown(&self, app: &adw::Application) {
         self.worker.call(
-            |state| drop(state.host.take()),
+            |state| state.clear_host(),
             glib::clone!(
                 #[weak]
                 app,
@@ -443,6 +443,7 @@ impl Window {
             .map(|session| {
                 (
                     &session.session_id,
+                    &session.label,
                     sidebar::session_state(session),
                     session.pty.pending_inbox_count,
                 )
@@ -470,16 +471,7 @@ impl Window {
         let Some(current) = current else {
             return;
         };
-        let model = current.model.as_ref().or(current.requested_model.as_ref());
-        let mut label = format!(
-            "{} · {} · {}",
-            i18n::role(current.role),
-            current.workspace,
-            current.engine
-        );
-        if let Some(model) = model {
-            label.push_str(&format!(" · {model}"));
-        }
+        let label = context_label(&current);
         self.context.set_text(&label);
         self.context.set_tooltip_text(Some(&label));
         self.parent.set_visible(current.parent_session_id.is_some());
@@ -696,6 +688,10 @@ impl Window {
         let engines = choices.engines.clone();
         let dialog = adw::AlertDialog::new(Some(text(Key::NewSessionBtn)), Some(&workspace.id));
         let content = adw::PreferencesGroup::new();
+        let session_name = adw::EntryRow::builder()
+            .title(text(Key::SessionNameLabel))
+            .build();
+        content.add(&session_name);
         let profile_labels = profiles.iter().map(String::as_str).collect::<Vec<_>>();
         let profile = combo(&content, Key::ProfileLabel, &profile_labels);
         if let Some(index) = profiles.iter().position(|value| value == "general") {
@@ -738,6 +734,10 @@ impl Window {
                             .map(String::as_str)
                             .unwrap_or("general"),
                     );
+                    let custom_name = session_name.text();
+                    if !custom_name.trim().is_empty() {
+                        request.label = Some(custom_name.trim().to_owned());
+                    }
                     let input = model.text();
                     if !input.trim().is_empty() {
                         request.model_override = Some(input.trim().to_owned());
@@ -777,6 +777,34 @@ impl Window {
         );
         dialog.present(Some(&self.widget));
     }
+}
+
+pub fn context_label(current: &anulus_core::SessionOverview) -> String {
+    let model = current.model.as_ref().or(current.requested_model.as_ref());
+    let mut label = if let Some(custom) = current
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        format!(
+            "{custom} · {} · {} · {}",
+            i18n::role(current.role),
+            current.workspace,
+            current.engine
+        )
+    } else {
+        format!(
+            "{} · {} · {}",
+            i18n::role(current.role),
+            current.workspace,
+            current.engine
+        )
+    };
+    if let Some(model) = model {
+        label.push_str(&format!(" · {model}"));
+    }
+    label
 }
 
 fn combo(group: &adw::PreferencesGroup, name: Key, items: &[&str]) -> adw::ComboRow {

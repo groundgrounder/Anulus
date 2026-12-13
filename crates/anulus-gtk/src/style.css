@@ -44,6 +44,9 @@
 .child-session {
   margin-left: 27px;
 }
+.batch-row .child-session {
+  margin-left: 12px;
+}
 .selected-session {
   background: alpha(@accent_bg_color, 0.17);
 }

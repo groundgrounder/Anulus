@@ -72,6 +72,20 @@ pub fn spans(path: &Path, source: &str) -> Vec<(Token, usize, usize)> {
                 } else if !symbol.is_empty() && remaining.starts_with(&symbol) {
                     at = chars.len();
                     Some(Token::Comment)
+                } else if extension == "rs" && ch == '\'' {
+                    if let Some(end) = rust_char_literal_end(&chars, at) {
+                        at = end;
+                        Some(Token::String)
+                    } else {
+                        at += 1;
+                        while chars
+                            .get(at)
+                            .is_some_and(|ch| ch.is_alphanumeric() || *ch == '_')
+                        {
+                            at += 1;
+                        }
+                        None
+                    }
                 } else if matches!(ch, '"' | '\'' | '`') && (!markdown || ch == '`') {
                     at += 1;
                     while at < chars.len() {
@@ -123,4 +137,27 @@ pub fn spans(path: &Path, source: &str) -> Vec<(Token, usize, usize)> {
         offset += chars.len();
     }
     spans
+}
+
+fn rust_char_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    let next = *chars.get(start + 1)?;
+    if next == '\'' || next == '\n' {
+        return None;
+    }
+    if next != '\\' {
+        return (chars.get(start + 2) == Some(&'\'')).then_some(start + 3);
+    }
+    let escaped = *chars.get(start + 2)?;
+    match escaped {
+        'x' => (chars.get(start + 5) == Some(&'\'')).then_some(start + 6),
+        'u' if chars.get(start + 3) == Some(&'{') => {
+            let mut cursor = start + 4;
+            while cursor < chars.len() && chars[cursor] != '}' && chars[cursor] != '\n' {
+                cursor += 1;
+            }
+            (chars.get(cursor) == Some(&'}') && chars.get(cursor + 1) == Some(&'\''))
+                .then_some(cursor + 2)
+        }
+        _ => (chars.get(start + 3) == Some(&'\'')).then_some(start + 4),
+    }
 }

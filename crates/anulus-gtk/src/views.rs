@@ -5,7 +5,7 @@ use crate::{
     worker::{Outcome, problem},
 };
 use anulus_core::{
-    ApprovalMode, ApprovalPolicy, RuntimeSettings, StatsFilter, StatsReport,
+    ApprovalConfig, RuntimeSettings, StatsFilter, StatsReport,
     config::ProxyConfig,
     stats::{Metrics, export_csv, export_json, export_markdown},
 };
@@ -94,7 +94,7 @@ fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
         alert(&window.widget, Key::SettingsError, None);
         return;
     };
-    let dialog = dialog(Key::SettingsTitle, 660, 570);
+    let dialog = dialog(Key::SettingsTitle, 640, 590);
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
     page.add_css_class("dialog-page");
     let header = toolbar(&dialog, &scroll(&page));
@@ -108,45 +108,11 @@ fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
         Key::DispatchConfirmLabel,
         settings.confirm_before_dispatch,
     );
-    let approval = section(&page, Key::ApprovalModeLabel);
-    let modes = gtk4::StringList::new(&[
-        text(Key::ManualLabel),
-        text(Key::AllowlistLabel),
-        text(Key::DenylistLabel),
-    ]);
-    let mode = libadwaita::ComboRow::builder()
-        .title(text(Key::ModeLabel))
-        .model(&modes)
-        .selected(match settings.approval.mode {
-            ApprovalMode::Manual => 0,
-            ApprovalMode::Allowlist => 1,
-            ApprovalMode::Denylist => 2,
-        })
-        .build();
-    approval.add(&mode);
-    let allow = settings
-        .approval
-        .allowlist_patterns()
-        .collect::<Vec<_>>()
-        .join("\n");
-    let deny = settings
-        .approval
-        .denylist_patterns()
-        .collect::<Vec<_>>()
-        .join("\n");
-    let allow = text_editor(
+    let approval = section(&page, Key::ApprovalLabel);
+    let indicator = switch(
         &approval,
-        Key::AllowPatternsLabel,
-        Some(Key::PatternHint),
-        &allow,
-        98,
-    );
-    let deny = text_editor(
-        &approval,
-        Key::DenyPatternsLabel,
-        Some(Key::PatternHint),
-        &deny,
-        98,
+        Key::ApprovalIndicatorLabel,
+        settings.approval.indicator,
     );
 
     let network = section(&page, Key::ProxyLabel);
@@ -169,9 +135,7 @@ fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
     }
     let fields = SettingsFields {
         confirm,
-        mode,
-        allow,
-        deny,
+        indicator,
         direct,
         proxy,
         external,
@@ -228,9 +192,7 @@ fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
 
 struct SettingsFields {
     confirm: libadwaita::SwitchRow,
-    mode: libadwaita::ComboRow,
-    allow: gtk4::TextBuffer,
-    deny: gtk4::TextBuffer,
+    indicator: libadwaita::SwitchRow,
     direct: libadwaita::SwitchRow,
     proxy: gtk4::TextBuffer,
     external: libadwaita::EntryRow,
@@ -238,9 +200,7 @@ struct SettingsFields {
 
 struct SettingsInput {
     confirm: bool,
-    mode: ApprovalMode,
-    allow: String,
-    deny: String,
+    indicator: bool,
     direct: bool,
     proxy: String,
     external: String,
@@ -255,13 +215,7 @@ impl SettingsFields {
         };
         SettingsInput {
             confirm: self.confirm.is_active(),
-            mode: match self.mode.selected() {
-                1 => ApprovalMode::Allowlist,
-                2 => ApprovalMode::Denylist,
-                _ => ApprovalMode::Manual,
-            },
-            allow: content(&self.allow),
-            deny: content(&self.deny),
+            indicator: self.indicator.is_active(),
             direct: self.direct.is_active(),
             proxy: content(&self.proxy),
             external: self.external.text().into(),
@@ -279,22 +233,14 @@ impl SettingsInput {
                     .map_err(|error| (Key::EditorError, problem(error)))?,
             )
         };
-        let rules = |input: &str| {
-            input
-                .lines()
-                .map(str::trim)
-                .filter(|rule| !rule.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-        let approval = ApprovalPolicy::new(self.mode, &rules(&self.allow), &rules(&self.deny))
-            .map_err(|error| (Key::PatternError, problem(error)))?;
         let mut proxy = toml::from_str::<ProxyConfig>(&self.proxy)
             .map_err(|error| (Key::ProxyError, problem(error)))?;
         proxy.strict_direct = self.direct;
         Ok(RuntimeSettings {
             confirm_before_dispatch: self.confirm,
-            approval,
+            approval: ApprovalConfig {
+                indicator: self.indicator,
+            },
             proxy,
             external_editor,
         })
@@ -584,9 +530,7 @@ mod tests {
     fn input() -> SettingsInput {
         SettingsInput {
             confirm: true,
-            mode: ApprovalMode::Denylist,
-            allow: "^git status$".into(),
-            deny: "^git log$".into(),
+            indicator: false,
             direct: true,
             proxy: r#"
 [profiles.local.env]
@@ -608,11 +552,7 @@ profile = "local"
         assert!(settings.proxy.strict_direct);
         assert_eq!(settings.proxy.rules[0].engines, ["sample"]);
         assert_eq!(settings.proxy.rules[0].models, ["mini*"]);
-        assert_eq!(settings.approval.mode, ApprovalMode::Denylist);
-        assert_eq!(
-            settings.approval.denylist_patterns().next(),
-            Some("^git log$")
-        );
+        assert!(!settings.approval.indicator);
         assert_eq!(
             settings.external_editor.unwrap(),
             ["editor", "--wait", "one argument"]
@@ -621,9 +561,6 @@ profile = "local"
         let mut invalid = input();
         invalid.proxy.push_str("\n[[");
         assert_eq!(invalid.validate().unwrap_err().0, Key::ProxyError);
-        let mut invalid = input();
-        invalid.allow.push_str("\n[");
-        assert_eq!(invalid.validate().unwrap_err().0, Key::PatternError);
         let mut invalid = input();
         invalid.external.push('"');
         assert_eq!(invalid.validate().unwrap_err().0, Key::EditorError);

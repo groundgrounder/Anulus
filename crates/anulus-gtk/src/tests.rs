@@ -93,11 +93,16 @@ fn copy_rules(glossary: &Value, key: &str, value: &str) -> [bool; 4] {
             && (han(group[0]) && group[3].is_ascii_alphanumeric()
                 || han(group[3]) && group[0].is_ascii_alphanumeric())
     });
+    let short_phrase = value.chars().count() <= 16
+        && !value
+            .strip_suffix('。')
+            .unwrap_or(value)
+            .contains(['。', '？', '！']);
     let punct = !value.contains(['“', '”', '磅'])
         && !["……", "...", "KiB", "MiB", "ＫＢ", "ＭＢ"]
             .iter()
             .any(|part| value.contains(part))
-        && (!named_label || !value.ends_with('。'))
+        && (!(named_label || short_phrase) || !value.ends_with('。'))
         && spaces;
     let direction = !contains_any(value, &glossary["forbidden_directions"])
         && (!key.ends_with("Menu") || !value.contains("Ctrl+") && !value.contains("Alt+"));
@@ -132,6 +137,8 @@ fn copy_lint_checks_terms_labels_punctuation_and_layout_with_negative_cases() {
         (2, "Message", "读取2 KiB..."),
         (2, "Message", "“文件”"),
         (2, "Label", "保存。"),
+        (2, "FileEmpty", "此文件夹为空。"),
+        (2, "NoStats", "暂无记录。"),
         (2, "Message", "模型  GPT"),
         (3, "Message", "请从右上角选择文件。"),
         (3, "Menu", "保存（Ctrl+S）"),
@@ -377,6 +384,88 @@ fn paths_colors_syntax_and_external_editing() {
     ] {
         assert!(!syntax::spans(Path::new(file), value).is_empty(), "{file}");
     }
+    let rust_lifetimes =
+        "impl<'a> Demo<'a> {\n    fn show<'b>(&'a self, text: &'b str) -> char { 'x' }\n}\n";
+    let rust_spans = syntax::spans(Path::new("life.rs"), rust_lifetimes);
+    let strings: Vec<_> = rust_spans
+        .iter()
+        .filter(|(token, _, _)| *token == syntax::Token::String)
+        .map(|(_, start, end)| rust_lifetimes[*start..*end].to_owned())
+        .collect();
+    assert_eq!(strings, vec!["'x'"]);
+    assert!(
+        rust_spans
+            .iter()
+            .any(|(token, start, end)| *token == syntax::Token::Keyword
+                && &rust_lifetimes[*start..*end] == "fn")
+    );
+    let escaped_chars = "let a = '\\n'; let b = '\\u{41}'; let c: &'static str = \"ok\";\n";
+    let escaped_strings: Vec<_> = syntax::spans(Path::new("chars.rs"), escaped_chars)
+        .into_iter()
+        .filter(|(token, _, _)| *token == syntax::Token::String)
+        .map(|(_, start, end)| escaped_chars[start..end].to_owned())
+        .collect();
+    assert_eq!(escaped_strings, vec!["'\\n'", "'\\u{41}'", "\"ok\""]);
+
+    assert_eq!(sidebar::batch_caption(1, 2), "并行批次 1/2");
+    assert!(!sidebar::batch_caption(1, 2).contains("  "));
+
+    let session_base = anulus_core::SessionOverview {
+        session_id: "sess_1".into(),
+        label: Some("  前端审校  ".into()),
+        role: anulus_core::Role::L2Interactive,
+        workspace: "area".into(),
+        cwd: root.to_path_buf(),
+        engine: "custom-cli".into(),
+        model: Some("model-v1".into()),
+        requested_model: None,
+        job_id: None,
+        task_id: None,
+        governance_workspace: None,
+        parent_session_id: None,
+        parent_job_id: None,
+        batch_id: None,
+        waiting_reply: false,
+        pty: anulus_core::runtime::PtySnapshot {
+            awaiting_approval: false,
+            approval: anulus_core::runtime::approval_detector::ApprovalFrame::None,
+            pending_inbox_count: 0,
+            needs_manual_submit: false,
+            editor_empty: true,
+            busy: false,
+            exit: None,
+        },
+    };
+    assert_eq!(
+        sidebar::session_display_name(&session_base, false),
+        "前端审校"
+    );
+    assert!(window::context_label(&session_base).starts_with("前端审校 · "));
+    let mut unlabeled = session_base;
+    unlabeled.label = Some("   ".into());
+    assert_eq!(
+        sidebar::session_display_name(&unlabeled, false),
+        "custom-cli"
+    );
+    assert!(!window::context_label(&unlabeled).starts_with(" · "));
+
+    let real_file = root.join("demo.rs");
+    fs::write(&real_file, "fn main() {}\n").unwrap();
+    let dotted = root.join("./demo.rs");
+    let link = root.join("demo-link.rs");
+    std::os::unix::fs::symlink(&real_file, &link).unwrap();
+    assert_eq!(
+        editor::normalize_path(&dotted),
+        editor::normalize_path(&real_file)
+    );
+    assert_eq!(
+        editor::normalize_path(&link),
+        editor::normalize_path(&real_file)
+    );
+    assert_eq!(
+        editor::normalize_path(&root.join("missing/./sub/../file.rs")),
+        root.join("missing/file.rs")
+    );
     fs::write(&path, "initial").unwrap();
     assert_eq!(
         editor::write_if_current(&path, "old", "edit").unwrap(),

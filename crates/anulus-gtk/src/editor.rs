@@ -430,11 +430,12 @@ impl Editor {
     }
 
     pub fn open(self: &Rc<Self>, location: Location) {
+        let normalized = normalize_path(&location.path);
         if self
             .document
             .borrow()
             .as_ref()
-            .is_some_and(|doc| doc.path == location.path)
+            .is_some_and(|doc| doc.path == normalized)
         {
             self.locate(location.line, location.col);
             return;
@@ -713,6 +714,25 @@ impl Editor {
             ),
         );
     }
+}
+
+pub fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn read_directory(dir: &Path) -> io::Result<Vec<Entry>> {

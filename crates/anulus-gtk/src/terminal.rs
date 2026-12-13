@@ -185,13 +185,7 @@ pub fn create(
         let worker = worker.clone();
         let session = session.to_owned();
         move |_, data, _| {
-            let data = data.as_bytes().to_vec();
-            let session = session.clone();
-            worker.post(move |state| {
-                if let Some(host) = &state.host {
-                    let _ = host.write_user(&session, &data);
-                }
-            });
+            worker.write_input(session.clone(), data.as_bytes().to_vec());
         }
     });
     bind_size(&terminal, worker, session);
