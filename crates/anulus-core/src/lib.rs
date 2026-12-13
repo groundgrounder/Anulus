@@ -1,8 +1,25 @@
-//! Shared identity types for the Anulus host and its adapters.
+//! Deterministic configuration, routing, ledger, statistics, and guards for the Anulus host.
 
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod guardrails;
+pub mod ledger;
+mod paths;
+pub mod routing;
+pub mod stats;
+
+pub use config::{ApprovalDecision, ApprovalMode, ApprovalPolicy, Config};
+pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
+pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
+pub use routing::StackCandidate;
+pub use stats::{StatsFilter, StatsReport};
+
+use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Role {
     L1,
     L2Interactive,

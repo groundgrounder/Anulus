@@ -1,0 +1,49 @@
+confirm_before_dispatch = false
+interactive_retry_limit = 20
+handoff_retry_limit = 2
+trial_min_samples = 5
+evidence_root = "~/artifacts"
+evidence_dir_template = "{workspace}/{task_id}-{brief_version}"
+
+[level1]
+id = "root"
+path = "~/work"
+
+[[level2]]
+id = "app/core"
+path = "~/work/app"
+
+[[level3]]
+id = "app/core/worker"
+path = "~/code/app-worker"
+level2 = "app/core"
+
+[engines.engine-a]
+program = "engine-a"
+tui_args = ["interactive"]
+exec_args = ["exec"]
+model_arg = "--model"
+default_family = "family-a"
+
+[engines.engine-a.pty_inject]
+bracketed_paste = true
+paste_submit_delay_ms = 120
+submit_byte = 0x0d
+idle_grace_ms = 3000
+
+[engines.engine-b]
+program = "engine-b"
+default_family = "family-b"
+
+[profiles]
+general = [{ engine = "engine-a", model = "family-a-2" }]
+verify_cross = [{ engine = "engine-a" }, { engine = "engine-b" }]
+
+[[family_rules]]
+prefix = "family-a-"
+family = "family-a"
+
+[approval]
+mode = "manual"
+allowlist_patterns = ['^git status$']
+denylist_patterns = ['^git status --ignored$']

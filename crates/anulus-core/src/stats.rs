@@ -1,0 +1,386 @@
+//! Per-run statistics derived from the merged execution ledger.
+
+mod export;
+
+pub use export::{export_csv, export_json, export_markdown};
+
+use crate::ledger::{EventKind, ReasonCode, ScopedEvent, Timestamp, Usage, event_order};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Times filter the latest event of each run, inclusive at start and exclusive at end.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatsFilter<'a> {
+    pub workspace: Option<&'a str>,
+    pub host: Option<&'a str>,
+    pub start: Option<Timestamp>,
+    pub end: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StatsReport {
+    pub overall: Metrics,
+    pub by_model_family: Vec<FamilyStats>,
+    pub by_model: Vec<ModelStats>,
+    pub by_engine: Vec<GroupStats>,
+    pub by_profile: Vec<GroupStats>,
+    pub by_workspace: Vec<GroupStats>,
+    pub runs: Vec<Run>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FamilyStats {
+    pub name: String,
+    #[serde(flatten)]
+    pub metrics: Metrics,
+    pub models: Vec<ModelStats>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ModelStats {
+    pub name: Option<String>,
+    pub is_trial: bool,
+    #[serde(flatten)]
+    pub metrics: Metrics,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GroupStats {
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub metrics: Metrics,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Metrics {
+    pub total_runs: usize,
+    pub deliveries: usize,
+    pub verify_passed: usize,
+    pub verify_rework: usize,
+    /// Reworks divided by decided verifications (passed + rework).
+    pub rework_rate: Option<f64>,
+    /// Technical reworks divided by the same decided-verification denominator.
+    pub tech_bug_rework_rate: Option<f64>,
+    pub reason_codes: BTreeMap<ReasonCode, usize>,
+    pub failures: usize,
+    pub env_issues: usize,
+    pub mean_duration_sec: Option<f64>,
+    pub median_duration_sec: Option<f64>,
+    pub p90_duration_sec: Option<u64>,
+    pub tokens: TokenTotals,
+    pub cost: CostTotals,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct TokenTotals {
+    pub input: u128,
+    pub output: u128,
+    pub cache_read: u128,
+    pub reasoning: u128,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CostTotals {
+    pub actual_usd: f64,
+    pub estimated_usd: f64,
+    pub actual_samples: usize,
+    pub estimated_samples: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Run {
+    pub workspace: String,
+    pub host: String,
+    pub task_id: String,
+    pub job_id: Option<String>,
+    pub event_id: String,
+    pub ts: Timestamp,
+    pub latest_event: EventKind,
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    pub model_family: Option<String>,
+    pub profile: Option<String>,
+    pub duration_sec: Option<u64>,
+    pub reason_code: Option<ReasonCode>,
+    pub usage: Option<Usage>,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StatsError {
+    #[error("statistics start must be earlier than end")]
+    InvalidInterval,
+    #[error("invalid cost on event {0}")]
+    InvalidCost(String),
+    #[error("total cost exceeds the supported numeric range")]
+    CostOverflow,
+}
+
+pub fn aggregate(
+    events: &[ScopedEvent],
+    filter: StatsFilter<'_>,
+    trial_min_samples: usize,
+) -> Result<StatsReport, StatsError> {
+    if matches!((filter.start, filter.end), (Some(start), Some(end)) if start >= end) {
+        return Err(StatsError::InvalidInterval);
+    }
+
+    let runs = collect_runs(events, filter);
+    let overall = summarize(runs.iter().collect())?;
+    let by_model = models(&runs.iter().collect::<Vec<_>>(), trial_min_samples)?;
+    let by_engine = groups(&runs, |run| run.engine.as_deref())?;
+    let by_profile = groups(&runs, |run| run.profile.as_deref())?;
+    let by_workspace = groups(&runs, |run| Some(&run.workspace))?;
+    let mut by_family = BTreeMap::<&str, Vec<&Run>>::new();
+    for run in &runs {
+        by_family
+            .entry(
+                run.model_family
+                    .as_deref()
+                    .unwrap_or(crate::routing::UNKNOWN_FAMILY),
+            )
+            .or_default()
+            .push(run);
+    }
+    let by_model_family = by_family
+        .into_iter()
+        .map(|(name, family)| {
+            Ok(FamilyStats {
+                name: name.into(),
+                models: models(&family, trial_min_samples)?,
+                metrics: summarize(family)?,
+            })
+        })
+        .collect::<Result<_, StatsError>>()?;
+    Ok(StatsReport {
+        overall,
+        by_model_family,
+        by_model,
+        by_engine,
+        by_profile,
+        by_workspace,
+        runs,
+    })
+}
+
+fn collect_runs(events: &[ScopedEvent], filter: StatsFilter<'_>) -> Vec<Run> {
+    let mut events: Vec<_> = events
+        .iter()
+        .filter(|row| {
+            filter
+                .workspace
+                .is_none_or(|workspace| row.workspace == workspace)
+        })
+        .collect();
+    events.sort_by(|a, b| {
+        event_order(&a.event, &b.event).then_with(|| a.workspace.cmp(&b.workspace))
+    });
+    let mut seen = BTreeSet::new();
+    let mut runs = BTreeMap::<(&str, Option<&str>, &str), Run>::new();
+    for row in events {
+        let event = &row.event;
+        if !is_run_event(event.event) || !seen.insert(&event.event_id) {
+            continue;
+        }
+        // A missing job ID cannot be used to link separate events. Count
+        // outcomes with missing IDs independently, and skip orphan starts.
+        if event.job_id.is_none() && !is_outcome(event.event) {
+            continue;
+        }
+        let key = (
+            row.workspace.as_str(),
+            event.job_id.as_deref(),
+            if event.job_id.is_some() {
+                ""
+            } else {
+                &event.event_id
+            },
+        );
+        let run = runs.entry(key).or_insert_with(|| Run {
+            workspace: row.workspace.clone(),
+            host: String::new(),
+            task_id: event.task_id.clone(),
+            job_id: event.job_id.clone(),
+            event_id: String::new(),
+            ts: event.ts,
+            latest_event: event.event,
+            engine: None,
+            model: None,
+            model_family: None,
+            profile: None,
+            duration_sec: None,
+            reason_code: None,
+            usage: None,
+            summary: None,
+        });
+        run.host.clone_from(&event.host);
+        run.event_id.clone_from(&event.event_id);
+        run.ts = event.ts;
+        run.latest_event = event.event;
+        if event.engine.is_some() {
+            run.engine.clone_from(&event.engine);
+        }
+        if let Some(model) = &event.model {
+            if run.model.as_ref() != Some(model) {
+                run.model_family = None;
+            }
+            run.model = Some(model.clone());
+        }
+        if event.model_family.is_some() {
+            run.model_family.clone_from(&event.model_family);
+        }
+        if event.profile.is_some() {
+            run.profile.clone_from(&event.profile);
+        }
+        run.duration_sec = event.duration_sec.or(run.duration_sec);
+        run.reason_code = if is_outcome(event.event) {
+            event.reason_code
+        } else {
+            None
+        };
+        if event.usage.is_some() {
+            run.usage.clone_from(&event.usage);
+        }
+        if event.summary.is_some() {
+            run.summary.clone_from(&event.summary);
+        }
+    }
+    let mut runs: Vec<_> = runs
+        .into_values()
+        .filter(|run| {
+            filter.host.is_none_or(|host| run.host == host)
+                && filter.start.is_none_or(|start| run.ts >= start)
+                && filter.end.is_none_or(|end| run.ts < end)
+        })
+        .collect();
+    runs.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.event_id.cmp(&b.event_id)));
+    runs
+}
+
+fn is_run_event(event: EventKind) -> bool {
+    !matches!(
+        event,
+        EventKind::HumanSignedOff | EventKind::LightDone | EventKind::ManualOverride
+    )
+}
+
+fn is_outcome(event: EventKind) -> bool {
+    is_run_event(event)
+        && !matches!(
+            event,
+            EventKind::Dispatched
+                | EventKind::Replied
+                | EventKind::VerifyStarted
+                | EventKind::HandoffStarted
+        )
+}
+
+fn buckets<'a>(
+    runs: impl IntoIterator<Item = &'a Run>,
+    name: impl Fn(&'a Run) -> Option<&'a str>,
+) -> BTreeMap<Option<&'a str>, Vec<&'a Run>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for run in runs {
+        groups.entry(name(run)).or_default().push(run);
+    }
+    groups
+}
+
+fn models(runs: &[&Run], trial_min_samples: usize) -> Result<Vec<ModelStats>, StatsError> {
+    buckets(runs.iter().copied(), |run| run.model.as_deref())
+        .into_iter()
+        .map(|(name, rows)| {
+            Ok(ModelStats {
+                name: name.map(str::to_owned),
+                is_trial: name.is_some() && rows.len() < trial_min_samples,
+                metrics: summarize(rows)?,
+            })
+        })
+        .collect()
+}
+
+fn groups(
+    runs: &[Run],
+    name: impl Fn(&Run) -> Option<&str>,
+) -> Result<Vec<GroupStats>, StatsError> {
+    buckets(runs, name)
+        .into_iter()
+        .map(|(name, rows)| {
+            Ok(GroupStats {
+                name: name.map(str::to_owned),
+                metrics: summarize(rows)?,
+            })
+        })
+        .collect()
+}
+
+fn summarize(runs: Vec<&Run>) -> Result<Metrics, StatsError> {
+    let mut metrics = Metrics {
+        total_runs: runs.len(),
+        ..Metrics::default()
+    };
+    let mut tech_reworks = 0;
+    let mut durations = Vec::new();
+    for run in runs {
+        match run.latest_event {
+            EventKind::Delivered | EventKind::HandoffDelivered => metrics.deliveries += 1,
+            EventKind::VerifyPassed => metrics.verify_passed += 1,
+            EventKind::VerifyRework => {
+                metrics.verify_rework += 1;
+                tech_reworks += usize::from(run.reason_code == Some(ReasonCode::TechBug));
+            }
+            EventKind::Failed
+            | EventKind::ExternalBlocked
+            | EventKind::Aborted
+            | EventKind::HandoffEscalated => metrics.failures += 1,
+            _ => {}
+        }
+        if let Some(reason) = run.reason_code {
+            *metrics.reason_codes.entry(reason).or_default() += 1;
+            metrics.env_issues += usize::from(reason == ReasonCode::EnvIssue);
+        }
+        durations.extend(run.duration_sec);
+        if let Some(usage) = &run.usage {
+            metrics.tokens.input += u128::from(usage.input_tokens.unwrap_or(0));
+            metrics.tokens.output += u128::from(usage.output_tokens.unwrap_or(0));
+            metrics.tokens.cache_read += u128::from(usage.cache_read_tokens.unwrap_or(0));
+            metrics.tokens.reasoning += u128::from(usage.reasoning_tokens.unwrap_or(0));
+            if let Some(cost) = usage.cost_usd {
+                if !cost.is_finite() || cost < 0.0 {
+                    return Err(StatsError::InvalidCost(run.event_id.clone()));
+                }
+                let (total, samples) = if usage.cost_estimated {
+                    (
+                        &mut metrics.cost.estimated_usd,
+                        &mut metrics.cost.estimated_samples,
+                    )
+                } else {
+                    (
+                        &mut metrics.cost.actual_usd,
+                        &mut metrics.cost.actual_samples,
+                    )
+                };
+                *total += cost;
+                *samples += 1;
+                if !total.is_finite() {
+                    return Err(StatsError::CostOverflow);
+                }
+            }
+        }
+    }
+    let verifications = metrics.verify_passed + metrics.verify_rework;
+    if verifications > 0 {
+        metrics.rework_rate = Some(metrics.verify_rework as f64 / verifications as f64);
+        metrics.tech_bug_rework_rate = Some(tech_reworks as f64 / verifications as f64);
+    }
+    if !durations.is_empty() {
+        durations.sort_unstable();
+        let count = durations.len();
+        let sum: u128 = durations.iter().copied().map(u128::from).sum();
+        metrics.mean_duration_sec = Some(sum as f64 / count as f64);
+        metrics.median_duration_sec =
+            Some((durations[(count - 1) / 2] as f64 + durations[count / 2] as f64) / 2.0);
+        metrics.p90_duration_sec = Some(durations[count - count / 10 - 1]);
+    }
+    Ok(metrics)
+}

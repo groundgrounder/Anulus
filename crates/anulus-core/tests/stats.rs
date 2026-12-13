@@ -1,0 +1,335 @@
+mod common;
+
+use anulus_core::{
+    EventKind, ReasonCode, Role, StatsFilter, StatsReport, Usage,
+    ledger::{LedgerDirectory, ScopedEvent, Timestamp, append_event, read_workspace_ledgers},
+    stats::{StatsError, aggregate, export_csv, export_json, export_markdown},
+};
+use common::event;
+use std::{fs, path::Path};
+
+const SUMMARY: &str = "Check, said \"ready\"\n第二行";
+
+fn timestamp(value: &str) -> Timestamp {
+    Timestamp::parse_from_rfc3339(value).unwrap()
+}
+
+fn fixture(root: &Path) -> Vec<ScopedEvent> {
+    use EventKind::*;
+    use ReasonCode as Reason;
+    let app = root.join("app/runs");
+    let docs = root.join("docs/runs");
+    let mut started = event("e-00", "2026-05-12T09:59:58Z", Dispatched);
+    started.job_id = Some("job-1".into());
+    started.engine = Some("engine-a".into());
+    started.profile = Some("general".into());
+    started.usage = Some(Usage {
+        input_tokens: Some(8),
+        cost_usd: Some(0.125),
+        ..Usage::default()
+    });
+    append_event(&app.join("host-a.jsonl"), &started).unwrap();
+    for (index, kind, reason, model) in [
+        (1, Delivered, Reason::Ok, "family-a-1"),
+        (2, VerifyPassed, Reason::Ok, "family-a-1"),
+        (3, VerifyRework, Reason::TechBug, "family-a-1"),
+        (4, VerifyRework, Reason::SpecGap, "family-a-2"),
+        (5, Failed, Reason::EnvIssue, "family-b-new"),
+        (6, Delivered, Reason::Ok, "family-b-new"),
+    ] {
+        let mut row = event(
+            &format!("e-{index:02}"),
+            &format!("2026-05-12T10:00:0{index}Z"),
+            kind,
+        );
+        let workspace = if index <= 4 { &app } else { &docs };
+        row.job_id = Some(format!("job-{index}"));
+        row.host = if index % 2 == 0 { "host-b" } else { "host-a" }.into();
+        row.engine = (index != 1).then(|| if index <= 4 { "engine-a" } else { "engine-b" }.into());
+        row.model = Some(model.into());
+        row.model_family = Some(if index <= 4 { "family-a" } else { "family-b" }.into());
+        row.profile =
+            (index != 1).then(|| if index <= 4 { "verify_cross" } else { "cheap" }.into());
+        row.duration_sec = Some(index * 10);
+        row.reason_code = Some(reason);
+        row.role = if matches!(kind, VerifyPassed | VerifyRework) {
+            Role::Verify
+        } else {
+            Role::L3
+        };
+        row.usage = Some(Usage {
+            input_tokens: Some(index * 10),
+            output_tokens: Some(index * 2),
+            cache_read_tokens: Some(index),
+            reasoning_tokens: Some(index * 3),
+            cost_usd: match index {
+                1 => Some(0.5),
+                2 => Some(0.25),
+                4 => Some(1.0),
+                6 => Some(0.25),
+                _ => None,
+            },
+            cost_estimated: matches!(index, 4 | 6),
+        });
+        if index == 2 {
+            row.summary = Some(SUMMARY.into());
+        }
+        append_event(&workspace.join(format!("{}.jsonl", row.host)), &row).unwrap();
+        if index == 2 {
+            // A synchronized duplicate must not change counts or costs.
+            append_event(&workspace.join("host-mirror.jsonl"), &row).unwrap();
+        }
+    }
+    read_workspace_ledgers(&[
+        LedgerDirectory {
+            workspace: "docs",
+            directory: &docs,
+        },
+        LedgerDirectory {
+            workspace: "app",
+            directory: &app,
+        },
+    ])
+    .unwrap()
+}
+
+fn check_sums(report: &StatsReport) {
+    assert_eq!(
+        report
+            .by_model_family
+            .iter()
+            .map(|row| row.metrics.total_runs)
+            .sum::<usize>(),
+        report.overall.total_runs
+    );
+    for groups in [&report.by_engine, &report.by_profile, &report.by_workspace] {
+        assert_eq!(
+            groups
+                .iter()
+                .map(|row| row.metrics.total_runs)
+                .sum::<usize>(),
+            report.overall.total_runs
+        );
+        assert_eq!(
+            groups
+                .iter()
+                .map(|row| row.metrics.tokens.input)
+                .sum::<u128>(),
+            report.overall.tokens.input
+        );
+    }
+    for family in &report.by_model_family {
+        assert_eq!(
+            family.metrics.total_runs,
+            family
+                .models
+                .iter()
+                .map(|row| row.metrics.total_runs)
+                .sum::<usize>()
+        );
+        assert_eq!(
+            family.metrics.deliveries,
+            family
+                .models
+                .iter()
+                .map(|row| row.metrics.deliveries)
+                .sum::<usize>()
+        );
+        assert_eq!(
+            family.metrics.verify_rework,
+            family
+                .models
+                .iter()
+                .map(|row| row.metrics.verify_rework)
+                .sum::<usize>()
+        );
+        assert_eq!(
+            family.metrics.tokens.input,
+            family
+                .models
+                .iter()
+                .map(|row| row.metrics.tokens.input)
+                .sum::<u128>()
+        );
+        assert_eq!(
+            family.metrics.cost.estimated_usd,
+            family
+                .models
+                .iter()
+                .map(|row| row.metrics.cost.estimated_usd)
+                .sum::<f64>()
+        );
+    }
+}
+
+#[test]
+fn calculates_quality_latency_tokens_cost_and_all_groupings() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows = fixture(temp.path());
+    let report = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let overall = &report.overall;
+    assert_eq!(overall.total_runs, 6);
+    assert_eq!(overall.deliveries, 2);
+    assert_eq!(overall.verify_passed, 1);
+    assert_eq!(overall.verify_rework, 2);
+    assert_eq!(overall.rework_rate, Some(2.0 / 3.0));
+    assert_eq!(overall.tech_bug_rework_rate, Some(1.0 / 3.0));
+    assert_eq!(overall.reason_codes[&ReasonCode::Ok], 3);
+    assert_eq!(overall.reason_codes[&ReasonCode::TechBug], 1);
+    assert_eq!(overall.reason_codes[&ReasonCode::SpecGap], 1);
+    assert_eq!(overall.reason_codes[&ReasonCode::EnvIssue], 1);
+    assert_eq!(overall.failures, 1);
+    assert_eq!(overall.env_issues, 1);
+    assert_eq!(overall.mean_duration_sec, Some(35.0));
+    assert_eq!(overall.median_duration_sec, Some(35.0));
+    assert_eq!(overall.p90_duration_sec, Some(60));
+    assert_eq!(
+        (
+            overall.tokens.input,
+            overall.tokens.output,
+            overall.tokens.cache_read,
+            overall.tokens.reasoning
+        ),
+        (210, 42, 21, 63)
+    );
+    assert_eq!(
+        (overall.cost.actual_usd, overall.cost.estimated_usd),
+        (0.75, 1.25)
+    );
+    assert_eq!(
+        (overall.cost.actual_samples, overall.cost.estimated_samples),
+        (2, 2)
+    );
+    assert_eq!(report.by_model_family[0].name, "family-a");
+    assert_eq!(report.by_model_family[0].metrics.total_runs, 4);
+    assert_eq!(report.by_model_family[0].models.len(), 2);
+    assert_eq!(
+        report
+            .by_model
+            .iter()
+            .map(|model| (model.name.as_deref().unwrap(), model.is_trial))
+            .collect::<Vec<_>>(),
+        [
+            ("family-a-1", false),
+            ("family-a-2", true),
+            ("family-b-new", true)
+        ]
+    );
+    assert_eq!(report.by_engine[1].name.as_deref(), Some("engine-b"));
+    assert_eq!(report.by_engine[1].metrics.env_issues, 1);
+    assert_eq!(report.by_engine[1].metrics.failures, 1);
+    check_sums(&report);
+}
+
+#[test]
+fn filters_whole_runs_and_has_defined_empty_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows = fixture(temp.path());
+    let filter = StatsFilter {
+        workspace: Some("app"),
+        host: Some("host-b"),
+        start: Some(timestamp("2026-05-12T12:00:02+02:00")),
+        end: Some(timestamp("2026-05-12T06:00:04-04:00")),
+    };
+    let report = aggregate(&rows, filter, 5).unwrap();
+    assert_eq!(report.overall.total_runs, 1);
+    assert_eq!(report.runs[0].job_id.as_deref(), Some("job-2"));
+    let no_rows = aggregate(
+        &rows,
+        StatsFilter {
+            workspace: Some("none"),
+            ..filter
+        },
+        5,
+    )
+    .unwrap();
+    assert_eq!(no_rows.overall.total_runs, 0);
+    assert_eq!(no_rows.overall.rework_rate, None);
+    assert_eq!(no_rows.overall.median_duration_sec, None);
+    assert!(no_rows.by_model_family.is_empty());
+    assert!(matches!(
+        aggregate(
+            &rows,
+            StatsFilter {
+                start: filter.end,
+                end: filter.start,
+                ..filter
+            },
+            5
+        ),
+        Err(StatsError::InvalidInterval)
+    ));
+}
+
+#[test]
+fn exports_are_deterministic_and_csv_preserves_original_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rows = fixture(temp.path());
+    let report = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let json = export_json(&report).unwrap();
+    let csv = export_csv(&report).unwrap();
+    let markdown = export_markdown(&report);
+    rows.reverse();
+    let reversed = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    assert_eq!(export_json(&reversed).unwrap(), json);
+    assert_eq!(export_csv(&reversed).unwrap(), csv);
+    assert_eq!(export_markdown(&reversed), markdown);
+    let exported: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        exported["by_model_family"][0]["models"][1]["name"],
+        "family-a-2"
+    );
+    assert_eq!(exported["runs"][1]["summary"], SUMMARY);
+    assert!(csv.contains("\"Check, said \"\"ready\"\"\n第二行\"\r\n"));
+    assert!(csv.ends_with("\r\n"));
+    let mut reader = csv::Reader::from_reader(csv.as_bytes());
+    let headers = reader.headers().unwrap().clone();
+    let records = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+    assert!(records.iter().all(|record| record.len() == headers.len()));
+    let summary = headers
+        .iter()
+        .position(|column| column == "summary")
+        .unwrap();
+    let output = records
+        .iter()
+        .find(|record| record.get(1) == Some("e-02"))
+        .unwrap();
+    assert_eq!(output.get(summary), Some(SUMMARY));
+    assert_eq!(
+        output.get(headers.iter().position(|column| column == "host").unwrap()),
+        Some("host-b")
+    );
+    assert!(markdown.contains("### family-a 家族模型明细"));
+    assert!(markdown.contains("| family-a-2 | 试跑中 |"));
+    assert!(markdown.contains("## 按引擎"));
+    if let Some(directory) = std::env::var_os("ANULUS_TEST_EXPORT_DIR") {
+        let directory = Path::new(&directory);
+        fs::write(directory.join("stats.json"), json).unwrap();
+        fs::write(directory.join("stats.csv"), csv).unwrap();
+        fs::write(directory.join("stats.md"), markdown).unwrap();
+    }
+}
+
+#[test]
+fn groups_missing_identity_and_uses_nearest_rank_p90() {
+    let rows: Vec<_> = (1..=10)
+        .map(|duration| {
+            let mut entry = event(
+                &format!("e-{duration:02}"),
+                "2026-05-12T10:00:00Z",
+                EventKind::Delivered,
+            );
+            entry.duration_sec = Some(duration);
+            ScopedEvent {
+                workspace: "app".into(),
+                event: entry,
+            }
+        })
+        .collect();
+    let report = aggregate(&rows, StatsFilter::default(), 20).unwrap();
+    assert_eq!(report.overall.p90_duration_sec, Some(9));
+    assert_eq!(report.overall.median_duration_sec, Some(5.5));
+    assert_eq!(report.by_model_family[0].name, "unknown");
+    assert!(!report.by_model[0].is_trial);
+    assert_eq!(report.by_model[0].name, None);
+}

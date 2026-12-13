@@ -1,0 +1,406 @@
+//! Protocol permission, locking, dispatch version, call-chain, and retry checks.
+
+use crate::{
+    Role,
+    ledger::{AccessMode, ReasonCode},
+    paths::resolve_under,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    ErrUnauthorized,
+    ErrRoleForbidden,
+    ErrCycleDetected,
+    ErrMaxDepth,
+    ErrWorkspaceLocked,
+    ErrDirtyWorktree,
+    ErrBriefVersionConflict,
+    ErrRetryLimit,
+    ErrHumanGateRequired,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize, thiserror::Error)]
+#[error("{error_code:?}: {message}")]
+pub struct GuardrailError {
+    ok: bool,
+    pub error_code: ErrorCode,
+    pub message: String,
+    #[serde(skip)]
+    pub next_brief_version: Option<BriefVersion>,
+}
+
+impl GuardrailError {
+    pub fn new(error_code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error_code,
+            message: message.into(),
+            next_brief_version: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tool {
+    AnulusDispatch,
+    AnulusReply,
+    AnulusRecordEvent,
+    AnulusHandoff,
+    AnulusReportOutcome,
+    AnulusStatus,
+}
+
+pub fn check_permission(role: Role, tool: Tool) -> Result<(), GuardrailError> {
+    use Tool::*;
+    let allowed = match role {
+        Role::L1 => matches!(tool, AnulusStatus),
+        Role::L2Interactive => !matches!(tool, AnulusReportOutcome),
+        Role::L2Handoff => matches!(
+            tool,
+            AnulusDispatch | AnulusReply | AnulusReportOutcome | AnulusStatus
+        ),
+        Role::L3 | Role::Verify => matches!(tool, AnulusReportOutcome | AnulusStatus),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(GuardrailError::new(
+            ErrorCode::ErrRoleForbidden,
+            format!("{role} cannot call {tool:?}"),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeStatus {
+    Delivered,
+    GapBlocked,
+    ExternalBlocked,
+    Passed,
+    Rework,
+    NeedsHuman,
+    Escalated,
+    Failed,
+}
+
+pub fn validate_outcome(
+    role: Role,
+    status: OutcomeStatus,
+    reason: Option<ReasonCode>,
+) -> Result<(), GuardrailError> {
+    use OutcomeStatus::*;
+    use ReasonCode as Reason;
+    check_permission(role, Tool::AnulusReportOutcome)?;
+    let valid_status = match role {
+        Role::L3 => matches!(status, Delivered | GapBlocked | ExternalBlocked | Failed),
+        Role::Verify => matches!(status, Passed | Rework | NeedsHuman | Failed),
+        Role::L2Handoff => matches!(status, Delivered | Escalated | Failed),
+        _ => false,
+    };
+    let valid_reason = match status {
+        Delivered | Passed => reason == Some(Reason::Ok),
+        GapBlocked => matches!(reason, Some(Reason::SpecGap | Reason::WhitelistGap)),
+        ExternalBlocked => reason == Some(Reason::ExternalDep),
+        Rework => matches!(
+            reason,
+            Some(Reason::TechBug | Reason::SpecGap | Reason::EnvIssue)
+        ),
+        NeedsHuman => reason == Some(Reason::HumanGate),
+        Escalated | Failed => matches!(reason, Some(reason) if reason != Reason::Ok),
+    };
+    if valid_status && valid_reason {
+        Ok(())
+    } else {
+        let code = if valid_status && status == NeedsHuman {
+            ErrorCode::ErrHumanGateRequired
+        } else {
+            ErrorCode::ErrRoleForbidden
+        };
+        Err(GuardrailError::new(
+            code,
+            format!("invalid outcome for {role}: {status:?}, {reason:?}"),
+        ))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkspaceLock {
+    pub path: PathBuf,
+    pub job_id: String,
+    pub role: Role,
+    pub access_mode: AccessMode,
+}
+
+/// The host shares this table across sessions. A mutable borrow covers the
+/// conflict check and insertion as one operation.
+#[derive(Debug, Default)]
+pub struct WorkspaceLockTable {
+    by_job: BTreeMap<String, WorkspaceLock>,
+}
+
+impl WorkspaceLockTable {
+    pub fn acquire(
+        &mut self,
+        path: &Path,
+        job_id: &str,
+        role: Role,
+        requested: AccessMode,
+    ) -> Result<AccessMode, GuardrailError> {
+        let error = |message| GuardrailError::new(ErrorCode::ErrWorkspaceLocked, message);
+        let path = path
+            .canonicalize()
+            .map_err(|cause| error(format!("cannot resolve {}: {cause}", path.display())))?;
+        if !path.is_dir() {
+            return Err(error(format!(
+                "{} is not an execution directory",
+                path.display()
+            )));
+        }
+        if job_id.trim().is_empty() || self.by_job.contains_key(job_id) {
+            return Err(error(format!(
+                "empty or already registered job ID: {job_id}"
+            )));
+        }
+        let access_mode = if role == Role::Verify {
+            AccessMode::ReadOnly
+        } else {
+            requested
+        };
+        for lock in self.by_job.values() {
+            let overlaps = path.starts_with(&lock.path) || lock.path.starts_with(&path);
+            if overlaps
+                && (access_mode == AccessMode::Write || lock.access_mode == AccessMode::Write)
+            {
+                return Err(error(format!(
+                    "{} is locked by {}",
+                    path.display(),
+                    lock.job_id
+                )));
+            }
+        }
+        self.by_job.insert(
+            job_id.into(),
+            WorkspaceLock {
+                path,
+                job_id: job_id.into(),
+                role,
+                access_mode,
+            },
+        );
+        Ok(access_mode)
+    }
+
+    pub fn release(&mut self, job_id: &str) -> Option<WorkspaceLock> {
+        self.by_job.remove(job_id)
+    }
+
+    /// Stable, global snapshot ordered by job ID.
+    pub fn snapshot(&self) -> Vec<WorkspaceLock> {
+        self.by_job.values().cloned().collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BriefVersion(NonZeroU64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("expected a canonical v<positive integer> brief version")]
+pub struct InvalidBriefVersion;
+
+impl BriefVersion {
+    pub const FIRST: Self = Self(NonZeroU64::MIN);
+
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
+impl FromStr for BriefVersion {
+    type Err = InvalidBriefVersion;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let number = value.strip_prefix('v').ok_or(InvalidBriefVersion)?;
+        if number.starts_with('0') || !number.bytes().all(|digit| digit.is_ascii_digit()) {
+            return Err(InvalidBriefVersion);
+        }
+        number
+            .parse::<NonZeroU64>()
+            .map(Self)
+            .map_err(|_| InvalidBriefVersion)
+    }
+}
+
+impl fmt::Display for BriefVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "v{}", self.0)
+    }
+}
+
+impl TryFrom<String> for BriefVersion {
+    type Error = InvalidBriefVersion;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<BriefVersion> for String {
+    fn from(version: BriefVersion) -> Self {
+        version.to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchKind {
+    Initial,
+    Rework,
+    Verify,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DispatchRecord<'a> {
+    pub kind: DispatchKind,
+    pub version: BriefVersion,
+    pub batch_id: Option<&'a str>,
+    pub report_path: &'a Path,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DispatchRequest<'a> {
+    pub kind: DispatchKind,
+    pub version: &'a str,
+    pub batch_id: Option<&'a str>,
+    pub report_path: &'a Path,
+}
+
+/// History belongs to a single logical task. Supply the pending version from
+/// the task state for verification, and retain historical report paths.
+pub fn validate_brief_version(
+    request: DispatchRequest<'_>,
+    history: &[DispatchRecord<'_>],
+    pending_verify: Option<BriefVersion>,
+    report_root: &Path,
+) -> Result<BriefVersion, GuardrailError> {
+    let latest = history.iter().map(|record| record.version).max();
+    let next = match request.kind {
+        DispatchKind::Verify => pending_verify.filter(|pending| Some(*pending) == latest),
+        _ => latest.map_or(Some(BriefVersion::FIRST), BriefVersion::next),
+    };
+    let conflict = |message: &str| {
+        let message = match next {
+            Some(next) => format!("{message}; next legal brief version: {next}"),
+            None => format!("{message}; no next legal brief version for this dispatch"),
+        };
+        let mut error = GuardrailError::new(ErrorCode::ErrBriefVersionConflict, message);
+        error.next_brief_version = next;
+        error
+    };
+    let version = request
+        .version
+        .parse()
+        .map_err(|_| conflict("invalid brief version"))?;
+    if request
+        .batch_id
+        .is_some_and(|batch| batch.trim().is_empty())
+    {
+        return Err(conflict("batch ID is empty"));
+    }
+    let current_batch = Some(version) == latest
+        && request.batch_id.is_some()
+        && history.iter().any(|record| {
+            record.version == version
+                && record.kind == request.kind
+                && record.batch_id == request.batch_id
+        });
+    let permissible = match request.kind {
+        DispatchKind::Initial => {
+            version == BriefVersion::FIRST && (latest.is_none() || current_batch)
+        }
+        DispatchKind::Rework => latest.is_some() && (Some(version) == next || current_batch),
+        DispatchKind::Verify => {
+            Some(version) == next
+                && (current_batch
+                    || !history.iter().any(|record| {
+                        record.kind == DispatchKind::Verify && record.version == version
+                    }))
+        }
+    };
+    if !permissible {
+        return Err(conflict("brief version conflicts with dispatch history"));
+    }
+
+    let report = resolve_under(report_root, request.report_path)
+        .map_err(|_| conflict("invalid or out-of-root report path"))?;
+    if report == report_root || report.is_dir() {
+        return Err(conflict("report path must name a file"));
+    }
+    for record in history {
+        let existing = resolve_under(report_root, record.report_path)
+            .map_err(|_| conflict("invalid historical report path"))?;
+        if report == existing {
+            return Err(conflict("report path is already reserved"));
+        }
+    }
+    Ok(version)
+}
+
+/// The service-supplied chain includes the caller's workspace.
+pub fn validate_call_chain(
+    caller: Role,
+    chain: &[impl AsRef<str>],
+    target_workspace: &str,
+) -> Result<(), GuardrailError> {
+    if !matches!(caller, Role::L2Interactive | Role::L2Handoff) || chain.len() >= 3 {
+        return Err(GuardrailError::new(
+            ErrorCode::ErrMaxDepth,
+            "caller cannot extend the dispatch chain",
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if chain.iter().any(|hop| !seen.insert(hop.as_ref())) || seen.contains(target_workspace) {
+        return Err(GuardrailError::new(
+            ErrorCode::ErrCycleDetected,
+            format!("loop in call chain targeting {target_workspace}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Check before taking another retry. The count is the number already used.
+pub fn check_retry_limit(
+    caller: Role,
+    retries_used: u32,
+    interactive_limit: u32,
+    handoff_limit: u32,
+) -> Result<(), GuardrailError> {
+    let limit = match caller {
+        Role::L2Interactive => interactive_limit,
+        Role::L2Handoff => handoff_limit,
+        _ => {
+            return Err(GuardrailError::new(
+                ErrorCode::ErrRoleForbidden,
+                format!("{caller} cannot retry a dispatch"),
+            ));
+        }
+    };
+    if retries_used >= limit {
+        return Err(GuardrailError::new(
+            ErrorCode::ErrRetryLimit,
+            format!("{caller} has used its {limit} allowed retries"),
+        ));
+    }
+    Ok(())
+}

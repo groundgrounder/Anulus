@@ -1,8 +1,13 @@
 # Anulus
 
 Anulus is a Linux host for terminal-based agents. This workspace includes
-the shared role types, a local MCP and PTY diagnostic tool, and the
+the `anulus-core` library, a local MCP and PTY diagnostic tool, and the
 [bundled workflow specification](workflow/README.md).
+
+`anulus-core` exposes shared roles, configuration, model routing, the execution
+ledger, statistics, and protocol guards. The [example configuration](crates/anulus-core/src/config/example.toml)
+shows how to declare workspace and evidence roots. Task paths are resolved
+within those roots.
 
 ## Develop
 
@@ -11,7 +16,8 @@ Use `nix develop` on x86-64 Linux.
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --locked
+cargo build --workspace --locked
 python3 -B tools/check-public-tree.py
 ```
 

@@ -1,0 +1,114 @@
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Resolve existing ancestors and keep a missing suffix, without normalizing away traversal.
+pub(crate) fn resolve_absolute(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(invalid("expected an absolute path"));
+    }
+    walk(path, PathBuf::new(), None)
+}
+
+/// Resolve a relative or absolute descendant of a trusted root, including existing symlinks.
+pub(crate) fn resolve_under(root: &Path, path: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(invalid("empty path"));
+    }
+    let root = resolve_absolute(root)?;
+    let relative = if path.is_absolute() {
+        path.strip_prefix(&root)
+            .map_err(|_| invalid("absolute path is outside the configured root"))?
+    } else {
+        path
+    };
+    walk(relative, root.clone(), Some(&root))
+}
+
+fn walk(path: &Path, mut current: PathBuf, root: Option<&Path>) -> io::Result<PathBuf> {
+    for part in path.components() {
+        match part {
+            Component::ParentDir => return Err(invalid("parent path components are forbidden")),
+            Component::CurDir => continue,
+            Component::RootDir | Component::Prefix(_) => current.push(part),
+            Component::Normal(_) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(_) => current = current.canonicalize()?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                if root.is_some_and(|root| !current.starts_with(root)) {
+                    return Err(invalid("symlink escapes the configured root"));
+                }
+            }
+        }
+    }
+    Ok(current)
+}
+
+pub(crate) fn expand_home(value: &str, home: &Path) -> io::Result<PathBuf> {
+    if value.trim().is_empty() || value.contains('\0') {
+        return Err(invalid("empty or invalid path"));
+    }
+    if value == "~" {
+        return Ok(home.to_owned());
+    }
+    if let Some(suffix) = value.strip_prefix("~/") {
+        if Path::new(suffix).is_absolute() {
+            return Err(invalid("invalid home-relative path"));
+        }
+        return Ok(home.join(suffix));
+    }
+    if value.starts_with('~') {
+        return Err(invalid("only the configured home can be expanded"));
+    }
+    Ok(PathBuf::from(value))
+}
+
+pub(crate) fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+pub(crate) fn workspace_id(value: &str) -> bool {
+    value.split('/').all(identifier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn bounded_resolution_handles_internal_links_but_rejects_escapes_and_dangling_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        symlink(&real, root.join("internal")).unwrap();
+        symlink(temp.path(), root.join("external")).unwrap();
+        symlink(root.join("missing"), root.join("dangling")).unwrap();
+
+        assert_eq!(
+            resolve_under(&root, Path::new("internal/future/file")).unwrap(),
+            real.join("future/file")
+        );
+        for path in [
+            Path::new("real/../real"),
+            Path::new("external/workspace/real"),
+            Path::new("dangling/file"),
+            temp.path(),
+        ] {
+            assert!(resolve_under(&root, path).is_err(), "{}", path.display());
+        }
+    }
+}

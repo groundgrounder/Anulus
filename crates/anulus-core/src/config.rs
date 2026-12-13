@@ -1,0 +1,436 @@
+//! Local TOML configuration and paths rooted in the configured workspace topology.
+
+mod approval;
+
+pub use approval::{ApprovalDecision, ApprovalMode, ApprovalPolicy, evaluate_approval_command};
+
+use crate::{
+    guardrails::BriefVersion,
+    paths::{expand_home, identifier, resolve_absolute, resolve_under, workspace_id},
+    routing::{FamilyRule, Profiles},
+};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+/// A complete, generic TOML configuration.
+pub const EXAMPLE_TOML: &str = include_str!("config/example.toml");
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("invalid TOML: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("{context}: {source}")]
+    Path {
+        context: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn path_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> ConfigError {
+    move |source| ConfigError::Path {
+        context: context.into(),
+        source,
+    }
+}
+
+#[derive(Debug)]
+pub struct Config {
+    pub level1: Workspace,
+    pub level2: Vec<Workspace>,
+    pub level3: Vec<ExecutionWorkspace>,
+    pub engines: BTreeMap<String, EngineConfig>,
+    pub profiles: Profiles,
+    pub family_rules: Vec<FamilyRule>,
+    pub approval: ApprovalPolicy,
+    pub confirm_before_dispatch: bool,
+    pub interactive_retry_limit: u32,
+    pub handoff_retry_limit: u32,
+    pub trial_min_samples: usize,
+    pub paths: PathTemplates,
+    pub evidence_dir_template: String,
+    home_dir: PathBuf,
+    evidence_root: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawConfig {
+    level1: Option<RawWorkspace>,
+    level2: Vec<RawWorkspace>,
+    level3: Vec<RawExecutionWorkspace>,
+    engines: BTreeMap<String, EngineConfig>,
+    profiles: Profiles,
+    family_rules: Vec<FamilyRule>,
+    approval: ApprovalPolicy,
+    confirm_before_dispatch: bool,
+    interactive_retry_limit: u32,
+    handoff_retry_limit: u32,
+    trial_min_samples: usize,
+    paths: PathTemplates,
+    evidence_root: Option<String>,
+    evidence_dir_template: String,
+}
+
+impl Default for RawConfig {
+    fn default() -> Self {
+        Self {
+            level1: None,
+            level2: Vec::new(),
+            level3: Vec::new(),
+            engines: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            family_rules: Vec::new(),
+            approval: ApprovalPolicy::default(),
+            confirm_before_dispatch: false,
+            interactive_retry_limit: 20,
+            handoff_retry_limit: 2,
+            trial_min_samples: 5,
+            paths: PathTemplates::default(),
+            evidence_root: None,
+            evidence_dir_template: "{task_id}-{brief_version}".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct Workspace {
+    pub id: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ExecutionWorkspace {
+    pub workspace: Workspace,
+    pub level2: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkspace {
+    id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExecutionWorkspace {
+    id: String,
+    path: String,
+    level2: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EngineConfig {
+    pub program: String,
+    #[serde(default)]
+    pub tui_args: Vec<String>,
+    #[serde(default)]
+    pub exec_args: Vec<String>,
+    pub model_arg: Option<String>,
+    pub default_family: Option<String>,
+    #[serde(default)]
+    pub pty_inject: PtyInject,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PtyInject {
+    pub bracketed_paste: bool,
+    pub paste_submit_delay_ms: u64,
+    pub submit_byte: u8,
+    pub idle_grace_ms: u64,
+}
+
+impl Default for PtyInject {
+    fn default() -> Self {
+        Self {
+            bracketed_paste: true,
+            paste_submit_delay_ms: 120,
+            submit_byte: b'\r',
+            idle_grace_ms: 3000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PathTemplates {
+    pub brief: String,
+    pub report: String,
+    pub verify_report: String,
+    pub ledger: String,
+}
+
+impl Default for PathTemplates {
+    fn default() -> Self {
+        Self {
+            brief: "prompts/{task_id}-{brief_version}.md".into(),
+            report: "reports/{task_id}-{brief_version}.md".into(),
+            verify_report: "reports/{task_id}-{brief_version}-verify.md".into(),
+            ledger: "runs/{host}.jsonl".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskPaths {
+    pub brief: PathBuf,
+    pub report: PathBuf,
+    pub verify_report: PathBuf,
+    pub evidence: PathBuf,
+}
+
+impl Config {
+    /// Load a file. Relative workspace roots are relative to the configuration file.
+    pub fn load(path: &Path, home_dir: &Path) -> Result<Self, ConfigError> {
+        let source = fs::read_to_string(path).map_err(path_error(path.display().to_string()))?;
+        let base = std::path::absolute(path).map_err(path_error("configuration path"))?;
+        let base = base
+            .parent()
+            .ok_or_else(|| ConfigError::Invalid("configuration file needs a parent".into()))?;
+        Self::parse(&source, base, home_dir)
+    }
+
+    /// Parse and validate TOML using explicit absolute base and home directories.
+    pub fn parse(source: &str, base_dir: &Path, home_dir: &Path) -> Result<Self, ConfigError> {
+        let raw: RawConfig = toml::from_str(source)?;
+        let base_dir = resolve_absolute(base_dir).map_err(path_error("configuration base"))?;
+        let home_dir = resolve_absolute(home_dir).map_err(path_error("home directory"))?;
+        let resolve_root = |value: &str| {
+            let path = expand_home(value, &home_dir).map_err(path_error(value))?;
+            resolve_absolute(&base_dir.join(path)).map_err(path_error(value))
+        };
+        let mut ids = BTreeSet::new();
+        let mut workspace = |id: String, path: &str| {
+            if !workspace_id(&id) || !ids.insert(id.clone()) {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid or duplicate workspace ID: {id}"
+                )));
+            }
+            Ok(Workspace {
+                id,
+                path: resolve_root(path)?,
+            })
+        };
+        let root = raw
+            .level1
+            .ok_or_else(|| ConfigError::Invalid("missing level1 workspace".into()))?;
+        let level1 = workspace(root.id, &root.path)?;
+        let level2: Vec<_> = raw
+            .level2
+            .into_iter()
+            .map(|entry| workspace(entry.id, &entry.path))
+            .collect::<Result<_, _>>()?;
+        let level3: Vec<_> = raw
+            .level3
+            .into_iter()
+            .map(|entry| {
+                if !level2.iter().any(|parent| parent.id == entry.level2) {
+                    return Err(ConfigError::Invalid(format!(
+                        "execution workspace {} references unknown level2 workspace {}",
+                        entry.id, entry.level2
+                    )));
+                }
+                Ok(ExecutionWorkspace {
+                    workspace: workspace(entry.id, &entry.path)?,
+                    level2: entry.level2,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        for (id, engine) in &raw.engines {
+            if !identifier(id)
+                || !nonblank(&engine.program)
+                || engine
+                    .model_arg
+                    .as_deref()
+                    .is_some_and(|arg| !nonblank(arg))
+                || engine
+                    .default_family
+                    .as_deref()
+                    .is_some_and(|family| !nonblank(family))
+                || engine
+                    .tui_args
+                    .iter()
+                    .chain(&engine.exec_args)
+                    .any(|arg| arg.contains('\0'))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid engine template: {id}"
+                )));
+            }
+            if engine.pty_inject.submit_byte == b'\n' {
+                return Err(ConfigError::Invalid(format!(
+                    "engine {id}: LF is forbidden as a PTY submit byte"
+                )));
+            }
+        }
+        for (profile, candidates) in &raw.profiles {
+            if !identifier(profile)
+                || candidates.is_empty()
+                || candidates
+                    .iter()
+                    .any(|candidate| !id_and_candidate_valid(&raw.engines, candidate))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid profile candidate chain: {profile}"
+                )));
+            }
+        }
+        if raw
+            .family_rules
+            .iter()
+            .any(|rule| !nonblank(&rule.prefix) || !nonblank(&rule.family))
+        {
+            return Err(ConfigError::Invalid(
+                "model family rules require nonempty prefixes and families".into(),
+            ));
+        }
+        let evidence_root = raw.evidence_root.as_deref().map(resolve_root).transpose()?;
+        let config = Self {
+            level1,
+            level2,
+            level3,
+            home_dir,
+            evidence_root,
+            engines: raw.engines,
+            profiles: raw.profiles,
+            family_rules: raw.family_rules,
+            approval: raw.approval,
+            confirm_before_dispatch: raw.confirm_before_dispatch,
+            interactive_retry_limit: raw.interactive_retry_limit,
+            handoff_retry_limit: raw.handoff_retry_limit,
+            trial_min_samples: raw.trial_min_samples,
+            paths: raw.paths,
+            evidence_dir_template: raw.evidence_dir_template,
+        };
+        let sample = config.level2.iter().chain(std::iter::once(&config.level1));
+        for project in sample {
+            config.resolve_task_paths(&project.id, "TASK", BriefVersion::FIRST)?;
+            config.resolve_ledger_path(&project.id, "host")?;
+        }
+        Ok(config)
+    }
+
+    /// Resolve the three text artifacts and the evidence directory for a task.
+    pub fn resolve_task_paths(
+        &self,
+        workspace: &str,
+        task_id: &str,
+        version: BriefVersion,
+    ) -> Result<TaskPaths, ConfigError> {
+        if !identifier(task_id) {
+            return Err(ConfigError::Invalid("invalid task ID".into()));
+        }
+        let project = self.project(workspace)?;
+        let version = version.to_string();
+        let values = [
+            ("workspace", workspace),
+            ("task_id", task_id),
+            ("brief_version", version.as_str()),
+        ];
+        let default_evidence_root = project.path.join("evidence");
+        let evidence_root = match self.evidence_root.as_deref() {
+            Some(root) => root,
+            None => &resolve_under(&project.path, &default_evidence_root)
+                .map_err(path_error("evidence root"))?,
+        };
+        let paths = TaskPaths {
+            brief: self.resolve_template(&project.path, &self.paths.brief, &values)?,
+            report: self.resolve_template(&project.path, &self.paths.report, &values)?,
+            verify_report: self.resolve_template(
+                &project.path,
+                &self.paths.verify_report,
+                &values,
+            )?,
+            evidence: self.resolve_template(evidence_root, &self.evidence_dir_template, &values)?,
+        };
+        if paths.brief == paths.report
+            || paths.brief == paths.verify_report
+            || paths.report == paths.verify_report
+        {
+            return Err(ConfigError::Invalid(
+                "brief, report, and verification report paths must be distinct".into(),
+            ));
+        }
+        Ok(paths)
+    }
+
+    pub fn resolve_ledger_path(&self, workspace: &str, host: &str) -> Result<PathBuf, ConfigError> {
+        if !identifier(host) {
+            return Err(ConfigError::Invalid("invalid ledger host".into()));
+        }
+        let project = self.project(workspace)?;
+        self.resolve_template(
+            &project.path,
+            &self.paths.ledger,
+            &[("workspace", workspace), ("host", host)],
+        )
+    }
+
+    fn project(&self, id: &str) -> Result<&Workspace, ConfigError> {
+        self.level2
+            .iter()
+            .chain(std::iter::once(&self.level1))
+            .find(|workspace| workspace.id == id)
+            .ok_or_else(|| ConfigError::Invalid(format!("unknown governance workspace: {id}")))
+    }
+
+    fn resolve_template(
+        &self,
+        root: &Path,
+        template: &str,
+        values: &[(&str, &str)],
+    ) -> Result<PathBuf, ConfigError> {
+        let invalid = || ConfigError::Invalid(format!("invalid path template: {template}"));
+        let mut result = String::new();
+        let mut remaining = template;
+        while let Some((literal, placeholder)) = remaining.split_once('{') {
+            if literal.contains('}') {
+                return Err(invalid());
+            }
+            let (name, tail) = placeholder.split_once('}').ok_or_else(invalid)?;
+            let (_, value) = values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .ok_or_else(invalid)?;
+            result.push_str(literal);
+            result.push_str(value);
+            remaining = tail;
+        }
+        if remaining.contains('}') {
+            return Err(invalid());
+        }
+        result.push_str(remaining);
+        let path = expand_home(&result, &self.home_dir).map_err(path_error(template))?;
+        let path = resolve_under(root, &path).map_err(path_error(template))?;
+        if path == root {
+            return Err(invalid());
+        }
+        Ok(path)
+    }
+}
+
+pub(crate) fn nonblank(value: &str) -> bool {
+    !value.trim().is_empty() && !value.contains('\0')
+}
+
+fn id_and_candidate_valid(
+    engines: &BTreeMap<String, EngineConfig>,
+    candidate: &crate::StackCandidate,
+) -> bool {
+    engines.get(&candidate.engine).is_some_and(|engine| {
+        candidate
+            .model
+            .as_deref()
+            .is_none_or(|model| nonblank(model) && engine.model_arg.is_some())
+            && candidate.model_family.as_deref().is_none_or(nonblank)
+    })
+}

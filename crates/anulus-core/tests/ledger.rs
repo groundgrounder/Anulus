@@ -1,0 +1,427 @@
+mod common;
+
+use anulus_core::{
+    AccessMode, BriefVersion, Event, EventKind, Plan, ReasonCode, Role, Usage,
+    ledger::{
+        ActiveJob, HeaderKind, LedgerDirectory, LedgerError, LightHeader, ScopedEvent, TaskStatus,
+        Tier, append_event, derive_task_state, ensure_light_header, read_workspace_ledgers,
+    },
+};
+use chrono::NaiveDate;
+use common::event;
+use std::{fs, sync::Barrier, thread};
+
+const TIME: &str = "2026-05-12T08:00:00Z";
+
+#[test]
+fn loads_legacy_and_v2_plan_without_writing_and_tolerates_missing_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("plan.yaml");
+    let legacy = "\u{feff}meta:\r\n  version: v1.4\r\n  updated: 2026-01-03\r\ntasks:\r\n  - id: TASK-1\r\n    title: 旧版任务\r\n    status: 已完成\r\n    brief_version: v2\r\n    report: reports/TASK-1-v2.md\r\n    received_at: 2026-01-01T12:00:00+08:00\r\n    depends_on: BASE\r\n";
+    let current = "meta:\n  active_phase: Prototype\n  alternate_keys: [one, two]\ntasks:\n  - id: TASK-1\n    title: 新版任务\n    tier: 严格\n    depends_on: [BASE, PREP]\n    due: 2026-05-12\n  - id: TASK-2\n    title: Minimal\nopen_questions: [{id: Q-1, question: When?}]\ndecision_log: [{id: D-1, conclusion: Continue}]\n";
+    for source in [legacy, current] {
+        fs::write(&path, source).unwrap();
+        let plan = Plan::load(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+        let task = &plan.tasks[0];
+        assert_eq!(task.id, "TASK-1");
+        assert_eq!(task.disposition(), "继续");
+        if source == legacy {
+            assert_eq!(task.status.as_deref(), Some("已完成"));
+            assert_eq!(task.brief_version.unwrap().to_string(), "v2");
+            assert_eq!(task.depends_on, ["BASE"]);
+            assert_eq!(
+                task.received_at.as_deref(),
+                Some("2026-01-01T12:00:00+08:00")
+            );
+            let state = derive_task_state("app", task, &[], &[]);
+            assert_eq!(state.status, TaskStatus::Completed);
+            assert_eq!(state.current_brief_version, Some("v2".parse().unwrap()));
+            assert_eq!(state.next_brief_version, Some("v3".parse().unwrap()));
+        } else {
+            assert_eq!(task.tier, Tier::Strict);
+            assert_eq!(task.depends_on, ["BASE", "PREP"]);
+            assert_eq!(task.due.as_deref(), Some("2026-05-12"));
+            assert_eq!(plan.tasks[1].tier, Tier::Standard);
+            assert!(plan.tasks[1].depends_on.is_empty());
+            assert_eq!(plan.open_questions.len(), 1);
+            assert_eq!(plan.decision_log.len(), 1);
+        }
+    }
+    fs::write(&path, "tasks: [").unwrap();
+    assert!(
+        matches!(Plan::load(&path), Err(LedgerError::Plan { path: named, .. }) if path == named)
+    );
+}
+
+#[test]
+fn merges_host_files_across_workspaces_by_instant_and_event_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app/runs");
+    let docs = temp.path().join("docs/runs");
+    let host_a = app.join("host-a.jsonl");
+    let host_b = app.join("host-b.jsonl");
+    let other = docs.join("host-a.jsonl");
+    let earlier = event("e-02", "2026-05-12T10:00:02+02:00", EventKind::Dispatched);
+    let duplicate = event("e-01", "2026-05-12T04:00:02-04:00", EventKind::Dispatched);
+    let later = event("e-03", "2026-05-12T08:00:02.001Z", EventKind::Delivered);
+    append_event(&host_a, &later).unwrap();
+    append_event(&host_a, &duplicate).unwrap();
+    let mut from_b = earlier;
+    from_b.host = "host-b".into();
+    append_event(&host_b, &from_b).unwrap();
+    append_event(&other, &duplicate).unwrap();
+    append_event(
+        &other,
+        &event("e-04", "2026-05-12T09:59:59+02:00", EventKind::VerifyPassed),
+    )
+    .unwrap();
+    fs::write(app.join("README.txt"), "ignored").unwrap();
+
+    let sources = [
+        LedgerDirectory {
+            workspace: "docs",
+            directory: &docs,
+        },
+        LedgerDirectory {
+            workspace: "app",
+            directory: &app,
+        },
+    ];
+    let rows = read_workspace_ledgers(&sources).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["e-04", "e-01", "e-02", "e-03"]
+    );
+    assert_eq!(rows[1].workspace, "app");
+    assert_eq!(rows[2].event.host, "host-b");
+    assert_eq!(
+        rows,
+        read_workspace_ledgers(&[sources[1], sources[0]]).unwrap()
+    );
+
+    use std::io::Write;
+    let mut file = fs::File::options().append(true).open(&host_b).unwrap();
+    file.write_all(b"{ broken }\n").unwrap();
+    let error = read_workspace_ledgers(&sources).unwrap_err();
+    assert!(error.to_string().contains("host-b.jsonl:2:"));
+    assert!(matches!(error, LedgerError::JsonLine { path, line: 2, .. } if path == host_b));
+}
+
+#[test]
+fn concurrent_appends_leave_one_complete_line_per_event() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("runs");
+    let path = dir.join("host-a.jsonl");
+    let start = Barrier::new(6);
+    thread::scope(|threads| {
+        for worker in 0..6 {
+            let path = &path;
+            let start = &start;
+            threads.spawn(move || {
+                start.wait();
+                for index in 0..15 {
+                    let mut entry = event(
+                        &format!("worker-{worker}-{index:02}"),
+                        TIME,
+                        EventKind::Delivered,
+                    );
+                    entry.summary = Some("换行\n这是一段较长的摘要。".repeat(1000));
+                    append_event(path, &entry).unwrap();
+                }
+            });
+        }
+    });
+    let rows = read_workspace_ledgers(&[LedgerDirectory {
+        workspace: "app",
+        directory: &dir,
+    }])
+    .unwrap();
+    assert_eq!(rows.len(), 90);
+    let contents = fs::read_to_string(&path).unwrap();
+    assert!(contents.ends_with('\n'));
+    assert_eq!(contents.lines().count(), 90);
+    fs::write(&path, b"{truncated").unwrap();
+    let error = append_event(&path, &event("new", TIME, EventKind::Failed)).unwrap_err();
+    assert!(error.to_string().contains("missing its final newline"));
+    assert_eq!(fs::read(&path).unwrap(), b"{truncated");
+}
+
+#[test]
+fn event_and_reason_wire_names_and_observability_round_trip() {
+    use EventKind::*;
+    for (kind, name) in [
+        (Dispatched, "dispatched"),
+        (Replied, "replied"),
+        (Aborted, "aborted"),
+        (Delivered, "delivered"),
+        (GapBlocked, "gap_blocked"),
+        (ExternalBlocked, "external_blocked"),
+        (VerifyStarted, "verify_started"),
+        (VerifyPassed, "verify_passed"),
+        (VerifyRework, "verify_rework"),
+        (NeedsHuman, "needs_human"),
+        (HumanSignedOff, "human_signed_off"),
+        (LightDone, "light_done"),
+        (ManualOverride, "manual_override"),
+        (HandoffStarted, "handoff_started"),
+        (HandoffDelivered, "handoff_delivered"),
+        (HandoffEscalated, "handoff_escalated"),
+        (Failed, "failed"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        assert_eq!(
+            serde_json::from_value::<EventKind>(serde_json::json!(name)).unwrap(),
+            kind
+        );
+    }
+    use ReasonCode::*;
+    for (code, name) in [
+        (Ok, "ok"),
+        (TechBug, "tech_bug"),
+        (SpecGap, "spec_gap"),
+        (WhitelistGap, "whitelist_gap"),
+        (EnvIssue, "env_issue"),
+        (HumanGate, "human_gate"),
+        (ExternalDep, "external_dep"),
+        (ScopeConflict, "scope_conflict"),
+    ] {
+        assert_eq!(serde_json::to_value(code).unwrap(), name);
+        assert_eq!(
+            serde_json::from_value::<ReasonCode>(serde_json::json!(name)).unwrap(),
+            code
+        );
+    }
+    let usage = Usage {
+        input_tokens: Some(30),
+        output_tokens: Some(10),
+        cache_read_tokens: Some(5),
+        reasoning_tokens: Some(3),
+        cost_usd: Some(0.5),
+        cost_estimated: true,
+    };
+    let mut original = event("e-01", "2026-05-12T10:00:02+02:00", Failed);
+    original.role = Role::L2Handoff;
+    original.access_mode = Some(AccessMode::ReadOnly);
+    original.job_id = Some("job-a".into());
+    original.batch_id = Some("batch-a".into());
+    original.parent_job_id = Some("job-parent".into());
+    original.session_id = Some("session-a".into());
+    original.engine_session_id = Some("engine-session-a".into());
+    original.exit_code = Some(0);
+    original.signal = Some(15);
+    original.usage = Some(usage);
+    let mut wire = serde_json::to_value(&original).unwrap();
+    assert_eq!(wire["session_id"], "session-a");
+    assert_eq!(wire["role"], "L2_HANDOFF");
+    assert_eq!(wire["access_mode"], "read_only");
+    assert_eq!(wire["usage"]["cache_read_tokens"], 5);
+    assert_eq!(wire["usage"]["reasoning_tokens"], 3);
+    assert_eq!(wire["exit_code"], 0);
+    assert_eq!(wire["signal"], 15);
+    assert_eq!(
+        serde_json::from_value::<Event>(wire.clone()).unwrap(),
+        original
+    );
+    wire["ts"] = serde_json::json!("2026-05-12T10:00:02");
+    assert!(serde_json::from_value::<Event>(wire).is_err());
+    let sparse: Event = serde_json::from_value(serde_json::json!({
+        "ts": TIME, "event_id": "light-1", "event": "light_done", "task_id": "TASK-1",
+        "role": "L2_INTERACTIVE", "host": "host-a"
+    }))
+    .unwrap();
+    assert_eq!(sparse.role, Role::L2Interactive);
+    assert!(sparse.usage.is_none());
+}
+
+#[test]
+fn derives_seven_statuses_versions_and_live_approval() {
+    use EventKind::*;
+    use TaskStatus::*;
+    let task = Plan::parse("tasks: [{id: TASK-1, title: Test}]")
+        .unwrap()
+        .tasks
+        .remove(0);
+    let state = derive_task_state("app", &task, &[], &[]);
+    assert_eq!(state.status, Pending);
+    assert_eq!(state.current_brief_version, None);
+    assert_eq!(state.next_brief_version, Some(BriefVersion::FIRST));
+    for (kind, expected) in [
+        (Dispatched, Running),
+        (Replied, Running),
+        (VerifyStarted, Running),
+        (HandoffStarted, Running),
+        (Delivered, PendingVerification),
+        (VerifyRework, Rework),
+        (EventKind::NeedsHuman, TaskStatus::NeedsHuman),
+        (GapBlocked, Blocked),
+        (ExternalBlocked, Blocked),
+        (Aborted, Blocked),
+        (Failed, Blocked),
+        (HandoffEscalated, Blocked),
+        (VerifyPassed, Completed),
+        (HumanSignedOff, Completed),
+        (LightDone, Completed),
+        (ManualOverride, Completed),
+        (HandoffDelivered, Completed),
+    ] {
+        let mut row = event("id", TIME, kind);
+        row.brief_version = Some(BriefVersion::FIRST);
+        row.job_id = Some("job-a".into());
+        row.exit_code = Some(0);
+        let row = ScopedEvent {
+            workspace: "app".into(),
+            event: row,
+        };
+        let state = derive_task_state("app", &task, std::slice::from_ref(&row), &[]);
+        assert_eq!(state.status, expected, "{kind:?}");
+        assert_eq!(
+            state.status.as_str(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(state.current_brief_version, Some(BriefVersion::FIRST));
+        assert_eq!(state.next_brief_version, Some("v2".parse().unwrap()));
+        assert_eq!(
+            state.pending_verify_version,
+            (expected == PendingVerification).then_some(BriefVersion::FIRST)
+        );
+
+        let active = ActiveJob {
+            workspace: "app",
+            task_id: &task.id,
+            job_id: "job-a",
+            brief_version: BriefVersion::FIRST,
+            awaiting_approval: true,
+        };
+        let state = derive_task_state("app", &task, std::slice::from_ref(&row), &[active]);
+        assert_eq!(state.status, expected);
+        assert_eq!(state.awaiting_approval, expected == Running);
+    }
+}
+
+#[test]
+fn ignores_old_versions_and_foreign_workspaces_while_parallel_work_remains_live() {
+    let task = Plan::parse("tasks: [{id: TASK-1, title: Test}]")
+        .unwrap()
+        .tasks
+        .remove(0);
+    let mut current = event("e-01", TIME, EventKind::Delivered);
+    current.brief_version = Some("v2".parse().unwrap());
+    current.job_id = Some("job-a".into());
+    let mut old = current.clone();
+    old.event_id = "e-02".into();
+    old.brief_version = Some(BriefVersion::FIRST);
+    old.event = EventKind::Failed;
+    let mut foreign = current.clone();
+    foreign.event_id = "e-03".into();
+    foreign.brief_version = Some("v5".parse().unwrap());
+    let rows = [
+        ScopedEvent {
+            workspace: "other".into(),
+            event: foreign,
+        },
+        ScopedEvent {
+            workspace: "app".into(),
+            event: old,
+        },
+        ScopedEvent {
+            workspace: "app".into(),
+            event: current,
+        },
+    ];
+    let active = ActiveJob {
+        workspace: "app",
+        task_id: &task.id,
+        job_id: "job-b",
+        brief_version: "v2".parse().unwrap(),
+        awaiting_approval: true,
+    };
+    let state = derive_task_state("app", &task, &rows, &[active]);
+    assert_eq!(state.status, TaskStatus::Running);
+    assert!(state.awaiting_approval);
+    assert_eq!(state.next_brief_version, Some("v3".parse().unwrap()));
+    let state = derive_task_state("app", &task, &rows, &[]);
+    assert_eq!(state.status, TaskStatus::PendingVerification);
+    assert_eq!(state.pending_verify_version, Some("v2".parse().unwrap()));
+}
+
+#[test]
+fn headers_preserve_utf8_body_and_are_atomic_and_idempotent() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 5, 12).unwrap();
+    let body = "# 中文正文\r\n\r\n```text\r\n> 这不是抬头\r\n```\r\n末尾";
+    for (name, kind, expected) in [
+        (
+            "brief.md",
+            HeaderKind::Brief { tier: "严格" },
+            "> TASK-1 · v1 · 严格 · 2026-05-12\n\n",
+        ),
+        (
+            "report.md",
+            HeaderKind::Report {
+                artifact_version: "a1b2c3d",
+                status: "待验收",
+            },
+            "> TASK-1 · v1 · a1b2c3d · 2026-05-12 · 待验收\n\n",
+        ),
+        (
+            "verify.md",
+            HeaderKind::Report {
+                artifact_version: "a1b2c3d",
+                status: "已完成",
+            },
+            "> TASK-1 · v1 · a1b2c3d · 2026-05-12 · 已完成\n\n",
+        ),
+    ] {
+        let file = temp.path().join(name);
+        fs::write(&file, body).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let header = LightHeader {
+            task_id: "TASK-1",
+            brief_version: BriefVersion::FIRST,
+            date,
+            kind,
+        };
+        let count = thread::scope(|threads| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| threads.spawn(|| ensure_light_header(&file, header).unwrap()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| usize::from(handle.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            format!("{expected}{body}").as_bytes()
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(!ensure_light_header(&file, header).unwrap());
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            format!("{expected}{body}").as_bytes()
+        );
+    }
+    let invalid = temp.path().join("invalid.md");
+    fs::write(&invalid, [0xff, 0x0a]).unwrap();
+    assert!(
+        ensure_light_header(
+            &invalid,
+            LightHeader {
+                task_id: "TASK-1",
+                brief_version: BriefVersion::FIRST,
+                date,
+                kind: HeaderKind::Brief { tier: "严格" }
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&invalid).unwrap(), [0xff, 0x0a]);
+}
