@@ -11,9 +11,11 @@ within those roots.
 
 ## Develop
 
-Use `nix develop` on x86-64 Linux. Read-only jobs use Linux Landlock
-ABI 3 or newer. Keep governance report and evidence directories outside the
-execution checkout.
+Use `nix develop` on x86-64 Linux. Isolated read-only jobs use Linux Landlock
+ABI 3 or newer by default, while `home_mode = "native"` passes each engine's
+configured `read_only_args` alongside host workspace locks unless
+`enforce_landlock = true` is set. Keep governance report and evidence
+directories outside the execution checkout.
 
 ```sh
 cargo fmt --all --check
@@ -54,10 +56,14 @@ anulus check-config config.toml
 anulus stats config.toml --format markdown --workspace app/core
 ```
 
-The example configuration includes optional process-local proxy rules.
-Engine adapters use an isolated configuration directory for each session.
-The OMP adapter starts in a private directory containing its MCP file and
-adds the execution checkout as an accessible workspace directory.
+The example configuration includes optional process-local proxy rules, an
+explicit `adapter` field (`agy`, `codex`, `omp`, or `generic`) to decouple
+custom engine names from protocol adapters, and `home_mode` (`isolated` for
+offline tests or `native` to inherit the user's `$HOME` and CLI logins directly
+in the real project working directory without modifying global configs). When
+`anulus mcp` runs outside an Anulus host (with `ANULUS_BUS_ADDR` unset or
+empty), it completes MCP handshakes silently with an empty tool list and
+rejects tool calls with `ERR_UNAUTHORIZED`.
 
 ## Test a local MCP connection
 
