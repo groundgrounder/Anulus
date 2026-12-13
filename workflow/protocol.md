@@ -1,0 +1,283 @@
+# Anulus × Workflow v2 双通道协议契约
+
+> **状态：草案（`v2.0.0-draft` · 2026-12-14）**。本文件是工作流 v2 与 `anulus-core` 之间的唯一接口规范，随 Anulus 仓库同版本演进。
+
+## 1. 双通道与双面分工
+
+- **通道 A · 增强型原生 PTY（人机展示与接管）**：所有 CLI Agent 运行在一体式桌面宿主 `portable-pty` 托管的真实伪终端中，完整保留原生 TUI 能力；宿主在终端外层统一增强路径点击预览、复制粘贴、拖拽插路径、输入缓冲防撞与卡审批检测，人可随时观察、交互、`Ctrl+C` 或直接接管。
+- **通道 B · 内置 MCP / 本地 IPC（编排与回执）**：宿主向托管 PTY 注入只读身份与路径环境变量，Agent 通过极简 MCP 工具进行单发/并行派发、热答复与结单，不依赖解析 PTY 屏幕 ANSI 输出。
+- **状态双面分离**：
+  - **`plan.yaml`（规划与决策面）**：由人与 L2 维护，只存目标、排期、处置、`decision_log` 与 `open_questions`。
+  - **`runs/<host>.jsonl`（运行与审计账本）**：由 `anulus-core` 只追加写入，按主机名分片避免多机文件同步冲突；记录全部派发、并行批、热答复、交付、验收、人工签收与轻量完结事件。
+
+## 2. 宿主注入环境变量
+
+Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不信任客户端伪造）：
+
+| 变量名 | 适用角色 | 示例 / 说明 |
+|---|---|---|
+| `ANULUS_BUS_ADDR` | 全部 | `unix:///run/user/1000/anulus.sock` 或 `http://127.0.0.1:<port>`；未设置时按无 Anulus 降级模式运行 |
+| `ANULUS_SESSION_ID` | 全部 | `sess_01jf...`；当前 PTY 会话唯一 ID |
+| `ANULUS_ROLE` | 全部 | `L1` \| `L2_INTERACTIVE` \| `L2_HANDOFF` \| `L3` \| `VERIFY` |
+| `ANULUS_WORKSPACE` | 全部 | `app/core`；当前绑定的逻辑工作区/项目标识 |
+| `ANULUS_JOB_ID` | `L2_HANDOFF` / `L3` / `VERIFY` | `job_01jf...`；被派发作业 ID（顶层交互会话或手动新建会话为空） |
+| `ANULUS_BATCH_ID` | `L3` / `VERIFY` | `batch_01jf...`；并行复数派发时的批次分组 ID（单发为空） |
+| `ANULUS_CALL_CHAIN` | 全部 | `["docs/site","app/core"]`；只读调用链快照 |
+| `ANULUS_SKILL_PATH` | 全部 | 宿主按角色直指的 `SKILL.md` 源路径（消除工作区副本漂移） |
+| `ANULUS_BRIEF_PATH` | `L3` / `VERIFY` | 本次任务书路径（如 `prompts/TASK-01-v1.md`） |
+| `ANULUS_REPORT_PATH` | `L3` / `VERIFY` | L3 交付报告路径（`L3` 写入、`VERIFY` 只读） |
+| `ANULUS_VERIFY_REPORT_PATH` | `VERIFY` | 验收记录路径（`VERIFY` 写入，如 `reports/TASK-01-v1-verify.md` 或配置模板） |
+| `ANULUS_EVIDENCE_DIR` | `L3` / `VERIFY` | 本次重型证据目录（由用户 `config.toml` 的 `evidence_dir_template` 展开，支持将二进制大产物分流到独立目录） |
+
+## 3. 角色权限矩阵（宿主硬执行）
+
+| `ANULUS_ROLE` | `anulus_dispatch` | `anulus_reply` | `anulus_record_event` | `anulus_handoff` | `anulus_report_outcome` | `anulus_status` |
+|---|---|---|---|---|---|---|
+| `L1` | **拒绝** | **拒绝** | **拒绝** | **拒绝** | **拒绝** | 允许（全局只读，含活跃作业与锁占用） |
+| `L2_INTERACTIVE` | 允许（本线单发/并行复数 `L3`、`VERIFY`） | 允许（本线挂起 L3） | 允许（本线轻量/签收） | 允许（他区 `L2_HANDOFF`，v0.2） | 不适用 | 允许 |
+| `L2_HANDOFF` | 允许（本线，强制 worktree + 后台防失控轮次护栏） | 允许（开工前缺口） | 拒绝 | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 |
+| `L3` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） |
+| `VERIFY` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） |
+
+> **L1 文件访问说明**：L1 定位为日常总管，可在工作区文件系统中直接读写二三级工作区文件；动手前应调用 `anulus_status` 查看当前活跃作业与目录锁占用，避开正在施工的目录，但协议层严禁任何下游 Agent 启动或调度调用。
+
+## 4. 逻辑模型画像、追新透传与性价比异构验收链（`profile`）
+
+抽象调度常态使用语义 `profile`，**不再额外引入 `model_alias`（模型别名）**；本地 `config.toml` 直接将 `profile` 映射到各引擎候选链 `{ engine, model?, model_family? }`，工作流规范本身与具体模型解耦：
+
+- **锁版本与随引擎追新并存**：候选项可写死具体 `model` ID 求稳，也可留空 `model` 跟随该 CLI 当前默认模型自动追新（结单时宿主自动抓取本次实际运行的真实模型 ID 记入账本）。
+- **新模型免录入透传**：`config.toml` 不作封闭模型白名单；未登记的新模型可通过左侧手动新建或 L2 在 `anulus_dispatch` 中传 `model_override` 直接透传拉起，首单完成即自动入账统计。
+- **家族自动归类与未知兜底**：`model_family` 优先按本地极简前缀规则或引擎默认自动归类（无需每次出新小版本手工登记）；实在判不出家族时，`VERIFY` 自动优先挑选**不同引擎（跨 CLI）**的性价比候选项兜底异构盲审。
+
+| `profile` | 适用场景 | 路由策略说明 |
+|---|---|---|
+| `cheap` | 成熟仓、自动化校验全、单文件小修或规则清晰批量改造 | 优先低成本快速执行栈，失败/缺配自动降级到主力栈 |
+| `general` | 日常全栈、UI/交互打磨、多模态与实机核验 | 默认综合主力栈 |
+| `code_strict` | 底层/纯代码实现、CI 与打包发版、压测与接力收口 | 审题与工程门禁严格的强代码栈 |
+| `writing` | 深度创作、长文与细腻文风精洗 | 偏重语言与叙事表达的模型栈 |
+| `hardcore` | 复杂全局重构、大型架构从零开荒、深度疑难攻关 | 最高推理深度栈 |
+| `verify_cross`（含可选分档 `verify_standard` / `verify_strict`） | `VERIFY` 默认画像 | 宿主读取对应 L3 实际执行的模型家族，沿本地 `config.toml` 配置的**性价比优先候选链**顺序扫描，**自动跳过同家族候选项，命中首个异构模型栈**（支持按标准/严格任务分档配链，也可由 `stack_override` 覆盖） |
+
+特殊场景（如双盲指定多路不同模型对照或用户点名试跑新模型）允许调用方先经 `anulus_status` 查看本机配置/探测到的可用清单，再在 `anulus_dispatch` 中传可选 `stack_override` / `model_override` 覆盖本地画像映射（未登记的新模型 ID 直接透传对应 CLI）。
+
+## 5. 运行账本格式与多口径自动统计（`runs/<host>.jsonl`）
+
+每行一条不可变 JSON 事件，默认位于项目治理目录 `runs/<host>.jsonl`（路径模板在 `config.toml` 可配）。读取侧由程序自动合并所有工作区的 `runs/*.jsonl`、按 `event_id` 去重并按 `ts` 排序，基于单一事实账本支持多维度切片聚合与导出（JSON / CSV / Markdown，不再由 L1 人工翻日志统计）：
+
+- **按 `model_family`（默认总览）**：跨小版本连续统计不碎片化，可展开下钻各真实 `model` 版本明细以定位新版本退步；
+- **按 `model`（真实模型名称）**：精准对比具体版本或双盲试跑表现（低样本自动标「试跑中」）；
+- **按 `engine`（工具）**：观察各 CLI 工具层的耗时、返工与环境异常比例；
+- **按 `profile` / `workspace`**：辅助评估并调优本地 `config.toml` 路由链。
+
+```json
+{
+  "ts": "2026-12-14T10:30:00+08:00",
+  "event_id": "evt_01jf...",
+  "host": "workstation-a",
+  "task_id": "CORE-01",
+  "job_id": "job_01jf...",
+  "batch_id": null,
+  "parent_job_id": null,
+  "role": "VERIFY",
+  "access_mode": "read_only",
+  "brief_version": "v1",
+  "event": "verify_passed",
+  "engine": "engine-b",
+  "model": "model-id-example",
+  "model_family": "family-b",
+  "profile": "verify_cross",
+  "artifact_version": "a1b2c3d",
+  "report_path": "reports/CORE-01-v1-verify.md",
+  "reason_code": "ok",
+  "duration_sec": 74,
+  "usage": {
+    "input_tokens": null,
+    "output_tokens": null,
+    "cost_usd": null
+  },
+  "summary": "A1–A6 独立复验全部通过"
+}
+```
+> `usage` 为可选字段：宿主按各引擎适配器能力尽力抓取，未暴露用量或订阅制引擎时省略或置 `null`，不影响核心耗时与返工质量统计；当 `config.toml` 走引擎默认追新时，宿主在结单时抓取真实生效 `model` 与归类后的 `model_family` 入账。
+
+**事件类型 `event`**：`dispatched` | `replied` | `aborted` | `delivered` | `gap_blocked` | `external_blocked` | `verify_started` | `verify_passed` | `verify_rework` | `needs_human` | `human_signed_off` | `light_done` | `manual_override` | `handoff_started` | `handoff_delivered` | `handoff_escalated` | `failed`。
+
+**任务派生状态**（结合 `runs/*.jsonl` 最新事件与当前活跃 PTY）：
+- 无事件 → `待执行`
+- `dispatched` / `replied` / `verify_started`（未结单）→ `执行中`（若 PTY 命中卡审批检测则叠加「待确认」状态灯）
+- `delivered`（尚未启动或完成验收）→ `待验收`
+- `verify_rework` → `返工`
+- `needs_human` → `待人工签收`
+- `gap_blocked` / `external_blocked` / `aborted` / `failed` → `受阻`
+- `verify_passed` / `human_signed_off` / `light_done` / `manual_override` → `已完成`
+
+**离线可读轻抬头**：宿主在派发校验任务书、或收到带 `report_path` 的结单回执时，若该文件首行尚未包含抬头，自动在顶部补齐一行：
+```text
+# 任务书
+> {task_id} · {brief_version} · {tier} · {YYYY-MM-DD}
+# 交付报告 / 验收记录
+> {task_id} · {brief_version} · {artifact_version} · {YYYY-MM-DD} · {status}
+```
+
+## 6. MCP 工具接口
+
+### 6.1 `anulus_dispatch`（v0.1 核心 · 支持单发与并行复数派发）
+
+由 `L2_INTERACTIVE` 或 `L2_HANDOFF` 调用，拉起纯净 `L3` 或 `VERIFY` 伪终端。是否直接启动还是先弹出确认条由用户设置开关决定（默认直接启动）。
+
+**输入参数**：
+```json
+{
+  "role": "L3 | VERIFY",
+  "task_id": "CORE-01",
+  "brief_version": "v1",
+  "tier": "standard | strict",
+  "brief_path": "prompts/CORE-01-v1.md",
+  "execution_cwd": "../repos/app-core-task-01",
+  "access_mode": "write | read_only",
+  "profile": "code_strict",
+  "stack_override": [],
+  "kind": "initial | rework | verify",
+  "auto_verify": true,
+  "verify_profile": "verify_cross",
+  "batch_id": null,
+  "notify_mode": "each | on_batch_complete",
+  "summary": "实现配置加载、PTY 池与运行账本"
+}
+```
+- `access_mode`：默认 `write`（`VERIFY` 强制 `read_only`）。**读写分离锁**：同一执行目录允许多个 `read_only` 作业共享读锁并行（如双盲全量测试、多模型盲审）；`write` 作业独占目标目录写锁，并发写任务须分配各自独立的 `git worktree` 或目录。
+- `batch_id` 与 `notify_mode`：L2 并行启动复数 L3 时可传入相同 `batch_id` 分组（并可在右侧/侧栏汇总展示进度）。`notify_mode="each"`（默认）谁先结单先回注；`notify_mode="on_batch_complete"` 时，宿主在整批所有作业均结单后一次性打包汇总唤醒 L2。
+- `auto_verify`：仅对 `role="L3"` 生效。代码/正文交付默认 `true`（L3 提交 `delivered` 后宿主直接按 `verify_profile` 的性价比异构链衔接隔离 `VERIFY`，验收完一次性唤醒 L2）；只读测试/调研/双盲验证类三级任务可显式设为 `false`。
+- 宿主校验 `brief_version` 单调递增（`initial` 须为 `v1`，`rework` 须为上一版 `+1`；同一 `batch_id` 下并行多路可共用同一 `brief_version` 但各自独立 `report_path`），防止误覆写历史任务书。
+
+**返回（立即返回，不阻塞）**：
+```json
+{
+  "ok": true,
+  "job_id": "job_01jf...",
+  "batch_id": null,
+  "status": "queued | awaiting_approval | running",
+  "engine": "engine-b",
+  "model": "model-id-example",
+  "session_id": "sess_01jf..."
+}
+```
+
+### 6.2 `anulus_reply`（v0.1 核心 · 热答复与中止）
+
+仅用于处理**开工前 `gap_blocked` 且保活挂起中**的 L3 PTY（零业务写入前提下复用热上下文，不升 `brief_version`、不重开会话）。是否直接答复或转而问人由 L2 自主判断，不设死板小轮次阻拦（仅受高阈值极端死循环兜底约束）。
+
+**输入参数**：
+```json
+{
+  "job_id": "job_01jf...",
+  "action": "resume | abort",
+  "message": "允许同步更新 tests/config_schema.rs，其余范围不变，请继续开工。",
+  "whitelist_additions": ["tests/config_schema.rs"]
+}
+```
+- `action="resume"`（默认）：宿主写入 `runs/<host>.jsonl`（`event="replied"`），把 `[ANULUS CLARIFICATION] ...` 注入原保活 PTY 恢复执行。
+- `action="abort"`：当缺口涉及产品方向需人工拍板时调用，宿主立即终止保活 PTY、释放目录锁并写入 `event="aborted"`。
+- **不适用于技术返工**：`VERIFY` 判定的 `rework` 必须递增 `brief_version` 并调 `anulus_dispatch(kind="rework")` 启动纯净新 PTY。
+
+### 6.3 `anulus_report_outcome`（v0.1 核心）
+
+由 `L3`、`VERIFY` 或 `L2_HANDOFF` 在本轮结束前调用。
+
+**输入参数**：
+```json
+{
+  "job_id": "job_01jf...",
+  "status": "delivered | gap_blocked | external_blocked | passed | rework | needs_human | escalated | failed",
+  "reason_code": "ok | tech_bug | spec_gap | whitelist_gap | env_issue | human_gate | external_dep | scope_conflict",
+  "report_path": "reports/CORE-01-v1.md",
+  "artifact_version": "a1b2c3d",
+  "summary": "全部 A1–A6 自检通过，已落盘报告与证据",
+  "details": {
+    "missing_items": [],
+    "failed_checks": [],
+    "human_gates": [],
+    "blocker_scope": ""
+  }
+}
+```
+
+**各角色合法 `status`**：
+- `L3`：`delivered`｜`gap_blocked`（保活挂起等待 `anulus_reply`）｜`external_blocked`｜`failed`
+- `VERIFY`：`passed`｜`rework`（必填 `reason_code`：`tech_bug` / `spec_gap` / `env_issue`）｜`needs_human`（`reason_code="human_gate"`）｜`failed`
+- `L2_HANDOFF`：`delivered`｜`escalated`｜`failed`
+
+**批汇总与兜底**：
+- 属于 `notify_mode="on_batch_complete"` 的单个成员结单时，宿主写入账本并更新侧栏进度，待整批所有作业结单后再一次性打包 `[ANULUS BATCH OUTCOME]` 唤醒原 L2（若某成员出现 `gap_blocked` 需即刻答复，则立即单条通知 L2 不阻塞整批）。
+- PTY 异常退出但未调 `anulus_report_outcome` 时，宿主按退出码自动写入 `failed` 事件并推进结单/回传，防止永久挂起。
+
+### 6.4 `anulus_record_event`（v0.1 核心 · 非 PTY 闭环）
+
+仅由 `L2_INTERACTIVE` 调用，用于将无需拉起 L3 PTY 的结果写入 `runs/<host>.jsonl`（GUI 人工签收按钮底层执行同一动作）：
+```json
+{
+  "task_id": "DOC-01",
+  "event": "light_done | human_signed_off | manual_override",
+  "report_path": "reports/DOC-01-light.md",
+  "artifact_version": "b2c3d4e",
+  "summary": "轻量文档整理完成并简验通过"
+}
+```
+
+### 6.5 `anulus_handoff`（v0.2 启用，v0.1 预留 · 跨区闭环）
+
+仅由 `L2_INTERACTIVE` 调用。当 L2(A) 发现问题归属其他工作区时，**只描述现象与复现事实**落盘 `handoffs/*.md`，调用本工具交付目标工作区。宿主为目标区拉起独立受理态 `L2_HANDOFF`（不打断用户前台交互会话、强制独立 `git worktree`、最多 1 跳、无人后台防失控轮次护栏默认 1–2 轮）。目标 L2 评估后派本线 L3 修复并自动衔接 VERIFY，验收通过后调用 `anulus_report_outcome(status="delivered", ...)` 原路回执 L2(A) 形成闭环；若撞排期、超界、需人拍板或触达后台护栏上限则返回 `escalated`。
+
+```json
+{
+  "target_workspace": "app/core",
+  "handoff_path": "handoffs/2026-12-15-to-app-crash-repro.md",
+  "kind": "bug_report | delivery_request",
+  "summary": "重现场景切换崩溃，附复现步骤与截图（仅现象报告）"
+}
+```
+
+### 6.6 `anulus_status`（只读查询与多口径统计读取）
+
+查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃 PTY + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version` 与底层 `session_id`；支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
+
+## 7. 硬护栏错误码
+
+被宿主拦截时统一返回 `{"ok": false, "error_code": "...", "message": "..."}`：
+
+| 错误码 | 触发条件 | 要求调用方动作 |
+|---|---|---|
+| `ERR_ROLE_FORBIDDEN` | 越权调用（如 L1/L3/VERIFY 派发、`L2_HANDOFF` 二次 handoff） | 立即停止越权调用 |
+| `ERR_CYCLE_DETECTED` | 目标工作区已在服务端 `call_chain` 中 | 停止并升级回报用户 |
+| `ERR_MAX_DEPTH` | 调用链超最大深度（`L2 → L2 → L3/VERIFY` 上限 3 层） | 停止并升级回报用户 |
+| `ERR_WORKSPACE_LOCKED` | 目标目录存在互斥锁冲突（`write` 与任何活跃读/写锁互斥；`read_only` 与活跃写锁互斥） | 等待结束、改为 `read_only`（如适用）或改走隔离 worktree |
+| `ERR_DIRTY_WORKTREE` | 目标 Git 仓存在未提交脏改动（v0.2 启用） | 暂停提示用户或改走隔离 worktree |
+| `ERR_BRIEF_VERSION_CONFLICT` | `brief_version` 覆盖已有历史版本或跳号 | 按 `anulus_status` 返回的下一合法版本重试 |
+| `ERR_RETRY_LIMIT` | 触达极端死循环工程兜底上限（前台 `L2_INTERACTIVE` 高阈值），或无人后台 `L2_HANDOFF` 轮次护栏已满 | 停止自动流转，打包历史差距交用户拍板 |
+| `ERR_HUMAN_GATE_REQUIRED` | 命中用户开启的派发前确认开关、高危黑名单命令或不可逆门禁 | 挂起等待用户在 GUI 确认 |
+
+## 8. 宿主回注原 L2 PTY 的格式与防撞规则
+
+收到需要唤醒 L2 的结单信号后，宿主向原 L2 伪终端投递单行结构化信封：
+
+```text
+# 单作业结单（若由 auto_verify 完结，一并附带 L3 报告与验收记录路径）
+[ANULUS OUTCOME] job=job_01jf... role=VERIFY task=CORE-01 brief=v1 status=passed reason=ok engine=engine-b model=model-id-example report=reports/CORE-01-v1-verify.md artifact=a1b2c3d | 摘要：A1–A6 独立复验全部通过
+
+# 并行批齐活汇总（notify_mode="on_batch_complete"）
+[ANULUS BATCH OUTCOME] batch=batch_01jf... task=TEST-01 total=2 passed=2 failed=0 reports=[reports/TEST-01-a.md,reports/TEST-01-b.md] | 摘要：2 路双盲测试全部完成，请对比裁决
+```
+
+- **单行定界**：避免触发各 CLI TUI 的多行编辑误吞回车。
+- **用户输入避让（防撞车）**：宿主通过外壳键盘钩子监测目标 L2 终端的输入状态。**仅当子进程非输出忙态、当前用户输入缓冲为空且最近 `idle_grace_ms`（默认 3000ms）无键入时**才自动注入回车；若用户正在输入或子进程正忙，回执先驻留待读队列并在侧栏点亮徽标，待用户清空输入/空闲或手动点击「投递回执」后再注入。
+
+## 9. CLI 交互审批辅助策略（本地设置可控）
+
+为避免后台托管的 CLI Agent（如录屏、UI 辅助测试、常规开发工具调用）被高频审批弹窗无限卡死，同时守住本机安全红线，宿主采用三层递进策略：
+
+1. **原生配置优先**：在本地 `config.toml` 的引擎启动模板中优先透传各 CLI 官方支持的审批模式或工具白名单参数。
+2. **后台卡审批状态灯**：宿主结合虚拟终端状态（`vt100`）检测后台会话是否停在交互审批提示界面，命中即在侧栏点亮「待确认」状态灯。
+3. **三档本地策略（默认 `manual`）**：
+   - `manual`（默认）：仅高亮提醒，人工确认；
+   - `allowlist`：仅对明确解析出命令/工具且命中本地白名单的常规操作自动放行；
+   - `denylist`（由用户在设置/本地配置中显式开启）：在命中明确 TUI 审批焦点前提下，自动放行常规操作，但内置并支持自定义**高危黑名单**（如 `sudo`、`rm -rf`、强制递归删除、`git push`、`git reset --hard`、越界敏感路径写操作等）；一旦命中高危模式或 TUI 上下文识别不确信，一律**安全降级为停下高亮叫人**。

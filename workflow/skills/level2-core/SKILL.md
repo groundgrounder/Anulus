@@ -1,0 +1,73 @@
+---
+name: level2-core
+description: 二级核心流程（Anulus Workflow v2）：产品与领域规划、决策面 plan.yaml、精简任务书、单发或并行复数派发 L3、auto_verify 性价比异构验收流水线、自主热答复/返工及 L2↔L2 跨区闭环。
+---
+
+# Level 2 Core（v2）
+
+二级作为产品/领域负责人，与用户对齐方向、维护规划与决策面 `plan.yaml`，并经 Anulus 单发或并行调度纯净 `L3` 与独立 `VERIFY` 工位。所有运行态、版本号、产物与归因由宿主自动记入 `runs/<host>.jsonl`，日常流转**不手改 `plan.yaml` 状态字段**。领域类别 skill 叠加在本包之上；协议细则见 [protocol.md](../../protocol.md)。
+
+启动本轮先看 `ANULUS_ROLE`：若为 `L2_HANDOFF`，按第 4 节“Handoff 受理态”执行，严禁二次转包；其余按常规交互态（`L2_INTERACTIVE`）执行。
+
+## 1. 分级与规划面
+
+新建或维护极简 `plan.yaml`（仅留规划与决策字段、300 行硬归档与 `decision_log`），按需读 [plan-schema.md](plan-schema.md)。
+
+| 级别 | 适用场景 | 执行方式 | 验收与落账 |
+|---|---|---|---|
+| **轻量（Light）** | 不改代码、正文或成品的结构/文档调整，或用户点名二级直做的小修 | 二级直接执行，写单份简要记录 | 同会话简验，调 `anulus_record_event(event="light_done")` 落账 |
+| **标准（Standard）** | 常规开发或创作 | 写精简任务书，调 `anulus_dispatch(role="L3", auto_verify=true)` | 宿主自动衔接隔离 `VERIFY`（按本地性价比优先异构链选型），验收完唤醒 L2；返工仅重验差异项 |
+| **严格（Strict）** | 发布门、实验重跑、高风险变更 | 写自包含任务书，调 `anulus_dispatch(role="L3", auto_verify=true)` | 强制异构 `VERIFY` 全量回归（可配严格档异构链）；不可逆操作须人工门禁 |
+| **只读测试 / 双盲评审** | 双盲全量测试、多模型盲审、并发调研 | 写任务书，并行复数调 `anulus_dispatch(access_mode="read_only", batch_id=..., notify_mode="on_batch_complete", auto_verify=false)` | 共享读锁并发执行，齐活后宿主一次性打包多份报告唤醒 L2 裁决 |
+
+拿不准是否属于轻量时按标准处理。
+
+## 2. 精简任务书与派发（单发与并行复数）
+
+轻量任务跳过本节。任务书落盘 `prompts/{任务编号}-{vN}.md`（顶部 1 行轻抬头及全部执行/报告/证据路径由 Anulus 校验并自动注入，正文中不重复写元数据或路径样板），只写 **3 块干货**：
+
+1. **现状与材料指针**：当前行为、复现、相关决策、并行接触面（共享可写文件唯一所有者；只读共享资源快照时间/版本）及只读逻辑路径指针；
+2. **交付物与可改白名单**：可定位交付物及允许修改的文件清单（改动接口、文案或默认行为前，先检索引用目标的既有单测/契约文件一并纳入白名单）；
+3. **唯一验收清单**：`A1、A2…`（场景、输入、预期与阈值；波动检查定样本量与统计口径；视觉/真机等人工门槛单列）。
+
+- **返工任务书**：递增 `vN` 写短增量（差距与复现、必重验项、继承原验收记录指针），由宿主 `ERR_BRIEF_VERSION_CONFLICT` 保护历史版本不被覆写。
+- **视觉与视听前置定调**：涉及大改视觉风格、交互骨架或成片路线，先出轻量样张或短片段交用户拍板，再签发全量实现任务书。
+
+**派发三级**（标准与严格任务一律派独立 `L3`，二级不代为实现）：
+- 按任务性质选用语义画像 `profile`（`cheap` / `general` / `code_strict` / `writing` / `hardcore`，具体映射保存在本地 `config.toml`；特殊需求可附 `stack_override`）。
+- **单发**：调用 `anulus_dispatch`（代码/正文类任务开启 `auto_verify=true`，交付后由宿主自动衔接 `VERIFY` 并在验收完一次性唤醒 L2）。
+- **并行复数派发**（如双盲全量测试、多视角审计或独立模块并行实现）：为同组任务分配共享 `batch_id`；只读任务设 `access_mode="read_only"`（共享读锁同目录并行），写入任务为每路分配独立 `git worktree` 或目录；需综合对照时设 `notify_mode="on_batch_complete"` 等待整批齐活后一次性唤醒。
+- 命中用户开启的派发前确认开关或硬护栏错误码时，按错误码挂起回报用户。
+
+## 3. 处理回执与自主闭环
+
+当宿主投递 `[ANULUS OUTCOME]` 或 `[ANULUS BATCH OUTCOME]`（回注自带用户输入避让，不打断打字）时，由 L2 自主判断推进或停下问人：
+
+1. **`L3` 返回 `gap_blocked`（开工前缺口 / 白名单止步，原 PTY 保活挂起）**：
+   - 属二级权限内可补齐的白名单遗漏或口径澄清 → 直接调 **`anulus_reply(job_id, action="resume", ...)`** 原位注入补充授权，不杀会话、不升 `vN`，零重读仓开销。
+   - 涉及产品方向、需求取舍需用户拍板，或触达宿主极端死循环兜底 `ERR_RETRY_LIMIT` → 调 `anulus_reply(job_id, action="abort", ...)` 释放挂起 PTY 与目录锁，汇总缺口交用户拍板。
+2. **`L3` 返回 `external_blocked`（外部前置阻塞）**：
+   - 宿主已记 `受阻`；若阻塞源属其他二级工作区且不撞对方主排期（v0.2 启用 `anulus_handoff`），按第 4 节发起跨区 Handoff，否则停下回报用户。
+3. **`VERIFY` 结单（经 `auto_verify` 一次性回传，验收记录已由 `VERIFY` 落盘）**：
+   - **`passed`**：宿主已自动落账 `已完成`，无需编辑 `plan.yaml`；若当前为 `L2_HANDOFF`，随即调 `anulus_report_outcome(status="delivered")` 原路回执发起方。
+   - **`needs_human`**：汇总全部视觉/实机门槛项，提示用户一次集中试用并打包反馈；用户签收通过后经 GUI 按钮或 `anulus_record_event(event="human_signed_off")` 结单。
+   - **`rework`**：核对 `VERIFY` 给出的 `reason_code` 与差距复现。若属明确技术/规格缺陷且不涉产品方向变更 → 自主递增 `vN` 写短增量任务书并调 `anulus_dispatch(kind="rework")` 拉起**纯净新 L3 PTY**；若发现需产品取舍、设计变更或触达宿主防死循环兜底 `ERR_RETRY_LIMIT` → 停止自动流转交用户裁决。
+4. **并行批齐活回执（`[ANULUS BATCH OUTCOME]`）**：
+   - 汇总对比整组并行 L3 报告（如双盲测试的差异点与共识），决定直接结单、发起针对性修复任务或向用户汇报。
+
+## 4. 决策与 L2 ↔ L2 跨区闭环
+
+- **本线决策**：只影响本线且用户已拍板的结论，精简写入 `plan.yaml` 顶层 `decision_log`。
+- **发起跨区 Handoff（仅 `L2_INTERACTIVE`）**：
+  - 发现问题归属其他工作区时，在本项目落盘 `handoffs/{YYYY-MM-DD}-to-{目标工作区}-{短主题}.md`（5 项精简头：`发起方`、`目标方`、`日期`、`关联任务`、`上游只读路径/版本`）。
+  - **只描述现象与复现事实**，严禁翻阅目标工作区源码自查根因或代写修复/验收方案。
+  - v0.2 调 `anulus_handoff` 交付目标工作区，等待目标 L2 评估派修完毕后回执 `delivered`（或拒单 `escalated`）；撞排期或需跨线取舍时记入 `open_questions` 交一级/用户统筹。
+- **受理跨区 Handoff（`ANULUS_ROLE=L2_HANDOFF`）**：
+  - 独立评估发起方递交的现象报告：
+    - 确认属本区管辖、不撞主排期、不改产品大方向且无需人拍板 → 在宿主强制隔离的 `git worktree` 中派本线 L3 修复并自动衔接 `VERIFY`（受后台无人值守防失控轮次护栏约束，默认 1–2 轮）；验收通过即调 `anulus_report_outcome(status="delivered", ...)` 向发起方原路回执修复摘要、产物版本与报告路径，完成闭环。
+    - 撞排期、不属于本区、需人定方向或触达后台轮次护栏上限 → 立即调 `anulus_report_outcome(status="escalated", ...)` 说明原因退回，不在无人后台无限空转。
+  - 严禁调用 `anulus_handoff` 二次转包给第三个 L2（最多 1 跳）。
+
+---
+
+> **无 Anulus 降级说明**（未检测到 `ANULUS_BUS_ADDR`）：先做来件归属核对（防走错会话）；任务书补写执行目录与报告/证据路径；派发时按本地模型策略在回复末附推荐栈与手动启动提示词；手工在 `plan.yaml` 记状态并由本会话或独立子代理验收。

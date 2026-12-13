@@ -1,0 +1,58 @@
+# Anulus
+
+Anulus is a Linux host for terminal-based agents. This workspace includes
+the shared role types, a local MCP and PTY diagnostic tool, and the
+[bundled workflow specification](workflow/README.md).
+
+## Develop
+
+Use `nix develop` on x86-64 Linux.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3 -B tools/check-public-tree.py
+```
+
+## Test a local MCP connection
+
+Build with `cargo build -p anulus-spike`. Create a private directory and a
+registration file with mode 0600. The JSON file contains a list of session
+records, each with `session_id`, `role`, `workspace`, and `token` strings.
+Generate an independent token for every session with `secrets.token_hex(32)`
+from Python. The log and socket paths must be fresh.
+
+```sh
+target/debug/anulus-spike bus "$probe_dir/bus.sock" \
+  "$probe_dir/registrations.json" "$probe_dir/bus.jsonl"
+```
+
+Register the absolute path to `target/debug/anulus-spike` as a stdio MCP
+command with argument `mcp`. Pass the registered values as
+`ANULUS_SESSION_ID`, `ANULUS_ROLE`, `ANULUS_WORKSPACE`, and
+`ANULUS_SESSION_TOKEN` in the MCP process environment. Set
+`ANULUS_BUS_ADDR=unix://<absolute-socket-path>`. A call to
+`anulus_spike_ping` returns the verified session identity and appends a bus
+event. Keep the registrations and tokens private.
+
+## Capture a terminal session
+
+Run `target/debug/anulus-spike pty <capture-prefix> -- <program> [args...]`
+from the desired working directory. Use a fresh capture prefix in a private
+directory. The process records raw child output in `<capture-prefix>.raw`
+and timing, snapshots, and exit status in `<capture-prefix>.jsonl`.
+Send one control per line to stdin.
+
+```json
+{"op":"snapshot","name":"ready"}
+{"op":"paste","bracketed":true,"text":"Reply only OK."}
+{"op":"write","text":"\r"}
+{"op":"snapshot","name":"after-submit"}
+{"op":"stop"}
+```
+
+Send the controls at the times you want to measure. The paste operation
+accepts one UTF-8 line. A snapshot includes the visible screen, cursor
+position, and whether the child requested bracketed paste. Terminal
+captures can contain sensitive data.

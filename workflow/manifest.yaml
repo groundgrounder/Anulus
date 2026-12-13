@@ -1,0 +1,25 @@
+# Anulus Three-Tier Workflow v2 核心包清单（v2.0.0-draft）
+# 托管模式下 Anulus 通过 ANULUS_SKILL_PATH 按角色直载源 SKILL.md；
+# 仅在需要本地 .agents/skills/ 发现时按本清单执行确定性同步。
+install_root: .agents/skills
+packages:
+  level1-core:
+    role_card: roles/level1.md
+    source: skills/level1-core
+    target: level1-core
+    version: 2.0.0-draft
+  level2-core:
+    role_card: roles/level2.md
+    source: skills/level2-core
+    target: level2-core
+    version: 2.0.0-draft
+  level3-core:
+    role_card: roles/level3.md
+    source: skills/level3-core
+    target: level3-core
+    version: 2.0.0-draft
+  verify-core:
+    role_card: roles/verify.md
+    source: skills/verify-core
+    target: verify-core
+    version: 2.0.0-draft
