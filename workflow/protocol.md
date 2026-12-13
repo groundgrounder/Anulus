@@ -1,6 +1,6 @@
 # Anulus × Workflow v2 双通道协议契约
 
-> **状态：草案（`v2.0.0-draft` · 2026-12-14）**。本文件是工作流 v2 与 `anulus-core` 之间的唯一接口规范，随 Anulus 仓库同版本演进。
+> **状态：草案（`v2.0.1-draft` · 2026-12-14 · 已纳入跨引擎实测校准）**。本文件是工作流 v2 与 `anulus-core` 之间的唯一接口规范，随 Anulus 仓库同版本演进。
 
 ## 1. 双通道与双面分工
 
@@ -12,12 +12,13 @@
 
 ## 2. 宿主注入环境变量
 
-Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不信任客户端伪造）：
+Anulus 启动托管 PTY 时注入（跨引擎默认经共享 stdio MCP 桥接连接宿主私有 Unix domain socket 总线；服务端以已登记的 `(session_id, role, workspace, token)` 四元组做常数时间联合鉴权，不信任客户端自报字段）：
 
 | 变量名 | 适用角色 | 示例 / 说明 |
 |---|---|---|
-| `ANULUS_BUS_ADDR` | 全部 | `unix:///run/user/1000/anulus.sock` 或 `http://127.0.0.1:<port>`；未设置时按无 Anulus 降级模式运行 |
-| `ANULUS_SESSION_ID` | 全部 | `sess_01jf...`；当前 PTY 会话唯一 ID |
+| `ANULUS_BUS_ADDR` | 全部 | `unix:///run/user/1000/anulus.sock`（父目录 `0700`、socket `0600`）或本地 loopback HTTP；未设置时按无 Anulus 降级模式运行 |
+| `ANULUS_SESSION_ID` | 全部 | `sess_01jf...`；宿主登记的当前 PTY 会话唯一 ID（底层 CLI 引擎自身会话 ID 另记为 `engine_session_id`） |
+| `ANULUS_SESSION_TOKEN` | 全部 | 每会话独立生成的 256-bit 随机十六进制凭证（64 hex chars），随会话退出撤销；**严禁写入提示词、日志或运行账本** |
 | `ANULUS_ROLE` | 全部 | `L1` \| `L2_INTERACTIVE` \| `L2_HANDOFF` \| `L3` \| `VERIFY` |
 | `ANULUS_WORKSPACE` | 全部 | `app/core`；当前绑定的逻辑工作区/项目标识 |
 | `ANULUS_JOB_ID` | `L2_HANDOFF` / `L3` / `VERIFY` | `job_01jf...`；被派发作业 ID（顶层交互会话或手动新建会话为空） |
@@ -78,6 +79,8 @@ Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不�
   "job_id": "job_01jf...",
   "batch_id": null,
   "parent_job_id": null,
+  "session_id": "sess_01jf...",
+  "engine_session_id": "01a27064-...",
   "role": "VERIFY",
   "access_mode": "read_only",
   "brief_version": "v1",
@@ -90,15 +93,20 @@ Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不�
   "report_path": "reports/CORE-01-v1-verify.md",
   "reason_code": "ok",
   "duration_sec": 74,
+  "exit_code": 0,
+  "signal": null,
   "usage": {
     "input_tokens": null,
     "output_tokens": null,
-    "cost_usd": null
+    "cache_read_tokens": null,
+    "reasoning_tokens": null,
+    "cost_usd": null,
+    "cost_estimated": false
   },
   "summary": "A1–A6 独立复验全部通过"
 }
 ```
-> `usage` 为可选字段：宿主按各引擎适配器能力尽力抓取，未暴露用量或订阅制引擎时省略或置 `null`，不影响核心耗时与返工质量统计；当 `config.toml` 走引擎默认追新时，宿主在结单时抓取真实生效 `model` 与归类后的 `model_family` 入账。
+> 底层可观测性口径：`model`、`engine_session_id` 与 `usage` 一律由引擎适配器从真实回合事件流或本地会话记录中提取（缺失时置 `null`，严禁根据请求参数、展示名、环境变量或 provider 猜测填充）；`usage` 保留缓存/推理 token 原始细项，并将引擎估算费用（`cost_estimated: true`）与真实账单区分记录，不影响核心耗时与返工质量统计。
 
 **事件类型 `event`**：`dispatched` | `replied` | `aborted` | `delivered` | `gap_blocked` | `external_blocked` | `verify_started` | `verify_passed` | `verify_rework` | `needs_human` | `human_signed_off` | `light_done` | `manual_override` | `handoff_started` | `handoff_delivered` | `handoff_escalated` | `failed`。
 
@@ -137,6 +145,7 @@ Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不�
   "access_mode": "write | read_only",
   "profile": "code_strict",
   "stack_override": [],
+  "model_override": null,
   "kind": "initial | rework | verify",
   "auto_verify": true,
   "verify_profile": "verify_cross",
@@ -159,9 +168,11 @@ Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不�
   "status": "queued | awaiting_approval | running",
   "engine": "engine-b",
   "model": "model-id-example",
-  "session_id": "sess_01jf..."
+  "session_id": "sess_01jf...",
+  "engine_session_id": null
 }
 ```
+> 返回中的 `session_id` 为宿主登记会话 ID；底层 CLI 引擎生成的 `engine_session_id` 在会话启动/首回合出现后经 `anulus_status` 与运行账本可见。当未传 `model_override` 且所选路由项留空 `model` 时，启动命令省略模型参数以跟随引擎默认追新，返回中 `model` 可为 `null` 并于结单时回填真实模型 ID。
 
 ### 6.2 `anulus_reply`（v0.1 核心 · 热答复与中止）
 
@@ -209,7 +220,7 @@ Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不�
 
 **批汇总与兜底**：
 - 属于 `notify_mode="on_batch_complete"` 的单个成员结单时，宿主写入账本并更新侧栏进度，待整批所有作业结单后再一次性打包 `[ANULUS BATCH OUTCOME]` 唤醒原 L2（若某成员出现 `gap_blocked` 需即刻答复，则立即单条通知 L2 不阻塞整批）。
-- PTY 异常退出但未调 `anulus_report_outcome` 时，宿主按退出码自动写入 `failed` 事件并推进结单/回传，防止永久挂起。
+- 宿主在排空 PTY 输出后，**优先以结构化 `anulus_report_outcome` 回执判定结单**；由于部分 CLI 在工具审批被拒或异常中止时仍可能以退出码 `0` 退出，**仅凭退出码 `0` 绝不可视为任务成功或合法结单**。凡 PTY 进程退出但未收到合法结单回执，宿主须同时记录真实 `exit_code` 与 `signal`，自动写入 `failed` 事件并推进结单/回传，防止永久挂起。
 
 ### 6.4 `anulus_record_event`（v0.1 核心 · 非 PTY 闭环）
 
@@ -239,7 +250,7 @@ Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不�
 
 ### 6.6 `anulus_status`（只读查询与多口径统计读取）
 
-查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃 PTY + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version` 与底层 `session_id`；支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
+查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃 PTY + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id` 及已观测到的底层 `engine_session_id`；支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
 
 ## 7. 硬护栏错误码
 
@@ -247,6 +258,7 @@ Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不�
 
 | 错误码 | 触发条件 | 要求调用方动作 |
 |---|---|---|
+| `ERR_UNAUTHORIZED` | 缺失、无效或已撤销的 `ANULUS_SESSION_TOKEN` 或会话身份四元组不匹配 | 拒绝执行并记录鉴权失败事件，不得重试伪造 |
 | `ERR_ROLE_FORBIDDEN` | 越权调用（如 L1/L3/VERIFY 派发、`L2_HANDOFF` 二次 handoff） | 立即停止越权调用 |
 | `ERR_CYCLE_DETECTED` | 目标工作区已在服务端 `call_chain` 中 | 停止并升级回报用户 |
 | `ERR_MAX_DEPTH` | 调用链超最大深度（`L2 → L2 → L3/VERIFY` 上限 3 层） | 停止并升级回报用户 |
@@ -268,16 +280,17 @@ Anulus 启动托管 PTY 时注入（服务端以真实会话状态鉴权，不�
 [ANULUS BATCH OUTCOME] batch=batch_01jf... task=TEST-01 total=2 passed=2 failed=0 reports=[reports/TEST-01-a.md,reports/TEST-01-b.md] | 摘要：2 路双盲测试全部完成，请对比裁决
 ```
 
-- **单行定界**：避免触发各 CLI TUI 的多行编辑误吞回车。
-- **用户输入避让（防撞车）**：宿主通过外壳键盘钩子监测目标 L2 终端的输入状态。**仅当子进程非输出忙态、当前用户输入缓冲为空且最近 `idle_grace_ms`（默认 3000ms）无键入时**才自动注入回车；若用户正在输入或子进程正忙，回执先驻留待读队列并在侧栏点亮徽标，待用户清空输入/空闲或手动点击「投递回执」后再注入。
+- **单行定界与逐引擎字节契约**：避免触发各 CLI TUI 的多行编辑误吞回车。宿主支持按引擎配置终端协商开关、粘贴 flush 到提交键的稳定间隔及提交字节（默认按 DECSET 2004 使用 bracketed paste `\x1b[200~...\x1b[201~`、粘贴后间隔约 `120 ms` 并发送 `0x0d` CR 提交；**严禁以 `0x0a` LF 替代 CR 提交**，防止滞留换行导致多条回执黏连合并）。
+- **用户输入避让与串行队列（防撞车）**：全部回执由同一宿主调度队列串行投递；宿主结合虚拟终端状态与外壳键盘钩子监测目标 L2 终端。**仅当编辑框为空、子进程非输出忙态、未处于审批模态框焦点且最近 `idle_grace_ms`（默认 `3000ms`）无键入时**才执行粘贴并在发送提交字节前复核焦点；若不满足条件，回执驻留待读队列并在侧栏点亮徽标，待条件满足或用户手动点击「投递回执」后再注入。
 
 ## 9. CLI 交互审批辅助策略（本地设置可控）
 
 为避免后台托管的 CLI Agent（如录屏、UI 辅助测试、常规开发工具调用）被高频审批弹窗无限卡死，同时守住本机安全红线，宿主采用三层递进策略：
 
-1. **原生配置优先**：在本地 `config.toml` 的引擎启动模板中优先透传各 CLI 官方支持的审批模式或工具白名单参数。
-2. **后台卡审批状态灯**：宿主结合虚拟终端状态（`vt100`）检测后台会话是否停在交互审批提示界面，命中即在侧栏点亮「待确认」状态灯。
+1. **原生配置优先**：在本地 `config.toml` 的引擎启动模板中优先透传各 CLI 官方支持的审批模式或工具白名单参数（按会话隔离生成临时配置，不污染用户全局配置）。
+2. **后台卡审批状态灯**：宿主结合虚拟终端状态（`vt100`）按引擎与版本匹配**活动审批模态框**（须同时命中提示语、选中光标/焦点标记、工具或完整命令、确认与取消选项；历史滚动区中的执行记录或瞬态重绘不得误判），命中即在侧栏点亮「待确认」状态灯。
 3. **三档本地策略（默认 `manual`）**：
    - `manual`（默认）：仅高亮提醒，人工确认；
    - `allowlist`：仅对明确解析出命令/工具且命中本地白名单的常规操作自动放行；
-   - `denylist`（由用户在设置/本地配置中显式开启）：在命中明确 TUI 审批焦点前提下，自动放行常规操作，但内置并支持自定义**高危黑名单**（如 `sudo`、`rm -rf`、强制递归删除、`git push`、`git reset --hard`、越界敏感路径写操作等）；一旦命中高危模式或 TUI 上下文识别不确信，一律**安全降级为停下高亮叫人**。
+   - `denylist`（由用户在设置/本地配置中显式开启）：在命中明确活动审批模态框前提下，自动放行常规操作，但内置并支持自定义**高危黑名单**（如 `sudo`、`rm -rf`、强制递归删除、`git push`、`git reset --hard`、越界敏感路径写操作等）；
+   - **单次放行与安全降级红线**：任何自动放行策略**仅允许触发对应本次审批的单次允许选项**，严禁自动选择持久写入设置的全局放行项；一旦出现解析不全、逾期重绘、命中高危模式、目标路径不明确或焦点已偏移，一律**安全降级为停下高亮叫人**。
