@@ -19,7 +19,7 @@ const PROXY_KEYS: [&str; 8] = [
 const BYPASS_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyConfig {
     pub strict_direct: bool,
@@ -40,7 +40,7 @@ impl std::fmt::Debug for ProxyConfig {
     }
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyProfile {
     pub env: BTreeMap<String, String>,
@@ -48,7 +48,7 @@ pub struct ProxyProfile {
     pub wrapper: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyRule {
     pub engines: Vec<String>,

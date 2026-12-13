@@ -148,7 +148,7 @@ pub enum Tier {
     Strict,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct PlanTask {
     pub id: String,
     pub title: String,

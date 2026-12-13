@@ -1,0 +1,260 @@
+use crate::{
+    i18n::{self, Key, text},
+    window::{Window, clear, icon_button},
+};
+use anulus_core::{HostOverview, Role, SessionOverview, WorkspaceOverview};
+use gtk4::prelude::*;
+use std::rc::Rc;
+
+pub fn render(window: &Rc<Window>, overview: &HostOverview) {
+    clear(&window.tree);
+    for pending in &overview.pending_dispatches {
+        let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        strip.add_css_class("notice");
+        let label = label(&format!(
+            "{} · {}",
+            text(Key::DispatchLabel),
+            pending.task_id
+        ));
+        label.set_tooltip_text(Some(&pending.target));
+        strip.append(&label);
+        let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        for (key, allow) in [(Key::AllowBtn, true), (Key::DenyBtn, false)] {
+            let button = gtk4::Button::with_label(text(key));
+            if allow {
+                button.add_css_class("suggested-action");
+            }
+            let job = pending.job_id.clone();
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                window,
+                move |_| {
+                    window.confirm_dispatch(job.clone(), allow);
+                }
+            ));
+            actions.append(&button);
+        }
+        strip.append(&actions);
+        window.tree.append(&strip);
+    }
+
+    for (role, key) in [
+        (Role::L1, Key::L1Section),
+        (Role::L2Interactive, Key::L2Section),
+        (Role::L3, Key::L3Section),
+    ] {
+        let section = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        section.add_css_class("workspace-section");
+        let caption = label(text(key));
+        caption.add_css_class("section-caption");
+        section.append(&caption);
+        for workspace in overview
+            .workspaces
+            .iter()
+            .filter(|workspace| workspace.role == role)
+        {
+            workspace_rows(window, overview, workspace, &section);
+        }
+        window.tree.append(&section);
+    }
+}
+
+fn workspace_rows(
+    window: &Rc<Window>,
+    overview: &HostOverview,
+    workspace: &WorkspaceOverview,
+    section: &gtk4::Box,
+) {
+    let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    let id = workspace.id.clone();
+    let row = gtk4::Button::new();
+    row.add_css_class("flat");
+    row.add_css_class("workspace-root");
+    row.set_hexpand(true);
+    let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let icon = gtk4::Image::from_icon_name("folder-symbolic");
+    icon.add_css_class("dim-label");
+    content.append(&icon);
+    let name = label(&workspace.id);
+    name.add_css_class("heading");
+    content.append(&name);
+    row.set_child(Some(&content));
+    row.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        #[strong]
+        workspace,
+        move |_| {
+            window.browse_workspace(&workspace);
+        }
+    ));
+    head.append(&row);
+    let add = icon_button("list-add-symbolic", Key::NewSessionBtn);
+    add.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        #[strong]
+        workspace,
+        move |_| window.new_session(workspace.clone())
+    ));
+    head.append(&add);
+    section.append(&head);
+
+    let open = overview
+        .sessions
+        .iter()
+        .filter(|session| session.workspace == id);
+    for session in open {
+        section.append(&session_row(window, session, false));
+        if workspace.role != Role::L2Interactive {
+            continue;
+        }
+        let children = overview
+            .sessions
+            .iter()
+            .filter(|child| child.parent_session_id.as_deref() == Some(&session.session_id));
+        for child in children.clone().filter(|child| child.batch_id.is_none()) {
+            section.append(&session_row(window, child, true));
+        }
+        for batch in overview
+            .batches
+            .iter()
+            .filter(|batch| batch.parent_session_id == session.session_id)
+        {
+            let detail = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            for child in children
+                .clone()
+                .filter(|child| child.batch_id.as_deref() == Some(&batch.batch_id))
+            {
+                detail.append(&session_row(window, child, true));
+            }
+            let caption = format!(
+                "{}  {}/{}",
+                text(Key::BatchLabel),
+                batch.completed,
+                batch.total
+            );
+            let expander = gtk4::Expander::new(Some(&caption));
+            expander.add_css_class("batch-row");
+            expander.set_child(Some(&detail));
+            let key = (batch.parent_session_id.clone(), batch.batch_id.clone());
+            expander.set_expanded(window.expanded.borrow().contains(&key));
+            expander.connect_expanded_notify(glib::clone!(
+                #[weak]
+                window,
+                move |expander| {
+                    if expander.is_expanded() {
+                        window.expanded.borrow_mut().insert(key.clone());
+                    } else {
+                        window.expanded.borrow_mut().remove(&key);
+                    }
+                }
+            ));
+            section.append(&expander);
+        }
+    }
+
+    for task in overview.tasks.iter().filter(|task| task.workspace == id) {
+        let badge = if task.derived.awaiting_approval {
+            text(Key::ApprovalLabel)
+        } else {
+            i18n::status(task.derived.status)
+        };
+        let item = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        item.add_css_class("task-row");
+        let name = label(&task.title);
+        name.set_tooltip_text(Some(&task.task_id));
+        item.append(&name);
+        let status = gtk4::Label::new(Some(badge));
+        status.add_css_class("dim-label");
+        status.add_css_class("caption");
+        if task.derived.awaiting_approval {
+            status.add_css_class("attention");
+        }
+        item.append(&status);
+        if task.derived.status == anulus_core::ledger::TaskStatus::NeedsHuman {
+            let button = icon_button("emblem-ok-symbolic", Key::SignBtn);
+            let workspace = task.workspace.clone();
+            let task_id = task.task_id.clone();
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                window,
+                move |_| {
+                    window.sign_off(workspace.clone(), task_id.clone());
+                }
+            ));
+            item.append(&button);
+        }
+        section.append(&item);
+    }
+}
+
+pub fn session_state(session: &SessionOverview) -> (Key, &'static str) {
+    if session.pty.awaiting_approval {
+        (Key::ApprovalLabel, "attention")
+    } else if session.waiting_reply {
+        (Key::ReplyLabel, "attention")
+    } else if session.pty.exit.is_some() {
+        (Key::ExitedLabel, "inactive")
+    } else {
+        (Key::RunningLabel, "running")
+    }
+}
+
+pub fn label(value: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(value));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    label
+}
+
+fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> gtk4::Button {
+    let row = gtk4::Button::new();
+    row.add_css_class("flat");
+    row.add_css_class("session-row");
+    if child {
+        row.add_css_class("child-session");
+    }
+    if window.active.borrow().as_ref() == Some(&session.session_id) {
+        row.add_css_class("selected-session");
+    }
+    let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 7);
+    let (state, class) = session_state(session);
+    let lamp = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    lamp.set_valign(gtk4::Align::Center);
+    lamp.add_css_class("lamp");
+    lamp.add_css_class(class);
+    content.append(&lamp);
+    let name = match &session.task_id {
+        Some(task) if session.role == Role::Verify => {
+            format!("{} · {}", text(Key::VerifyLabel), task)
+        }
+        Some(task) if child => session.cwd.file_name().map_or_else(
+            || task.clone(),
+            |name| format!("{task} · {}", name.to_string_lossy()),
+        ),
+        Some(task) => task.clone(),
+        None => session.engine.clone(),
+    };
+    let name_label = label(&name);
+    content.append(&name_label);
+    let state = gtk4::Label::new(Some(text(state)));
+    state.add_css_class("caption");
+    state.add_css_class(class);
+    content.append(&state);
+    if session.pty.pending_inbox_count > 0 {
+        let inbox = gtk4::Label::new(Some(&session.pty.pending_inbox_count.to_string()));
+        inbox.set_tooltip_text(Some(text(Key::InboxBtn)));
+        inbox.add_css_class("inbox-badge");
+        content.append(&inbox);
+    }
+    row.set_child(Some(&content));
+    let id = session.session_id.clone();
+    row.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        move |_| window.select(&id)
+    ));
+    row
+}

@@ -14,10 +14,11 @@ use crate::{
     paths::{expand_home, identifier, resolve_absolute, resolve_under, workspace_id},
     routing::{FamilyRule, Profiles},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -28,6 +29,8 @@ pub const EXAMPLE_TOML: &str = include_str!("config/example.toml");
 pub enum ConfigError {
     #[error("invalid TOML: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error("cannot serialize TOML: {0}")]
+    Serialize(#[from] toml::ser::Error),
     #[error("{context}: {source}")]
     Path {
         context: String,
@@ -56,6 +59,7 @@ pub struct Config {
     pub approval: ApprovalPolicy,
     pub proxy: ProxyConfig,
     pub confirm_before_dispatch: bool,
+    pub external_editor: Option<Vec<String>>,
     pub interactive_retry_limit: u32,
     pub handoff_retry_limit: u32,
     pub trial_min_samples: usize,
@@ -77,6 +81,7 @@ struct RawConfig {
     approval: ApprovalPolicy,
     proxy: ProxyConfig,
     confirm_before_dispatch: bool,
+    external_editor: Option<Vec<String>>,
     interactive_retry_limit: u32,
     handoff_retry_limit: u32,
     trial_min_samples: usize,
@@ -97,6 +102,7 @@ impl Default for RawConfig {
             approval: ApprovalPolicy::default(),
             proxy: ProxyConfig::default(),
             confirm_before_dispatch: false,
+            external_editor: None,
             interactive_retry_limit: 20,
             handoff_retry_limit: 2,
             trial_min_samples: 5,
@@ -194,6 +200,33 @@ pub struct TaskPaths {
     pub report: PathBuf,
     pub verify_report: PathBuf,
     pub evidence: PathBuf,
+}
+
+/// Settings that can change without restarting the host.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RuntimeSettings {
+    pub confirm_before_dispatch: bool,
+    pub approval: ApprovalPolicy,
+    pub proxy: ProxyConfig,
+    pub external_editor: Option<Vec<String>>,
+}
+
+impl RuntimeSettings {
+    pub fn proxy_toml(&self) -> Result<String, ConfigError> {
+        Ok(toml::to_string_pretty(&self.proxy)?)
+    }
+}
+
+fn validate_editor(editor: Option<&[String]>) -> Result<(), ConfigError> {
+    if let Some(args) = editor
+        && (args.first().is_none_or(|program| !nonblank(program))
+            || args.iter().any(|arg| arg.contains('\0')))
+    {
+        return Err(ConfigError::Invalid(
+            "external_editor requires a nonempty program and NUL-free arguments".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl Config {
@@ -303,6 +336,7 @@ impl Config {
         }
         let evidence_root = raw.evidence_root.as_deref().map(resolve_root).transpose()?;
         raw.proxy.validate(&raw.engines)?;
+        validate_editor(raw.external_editor.as_deref())?;
         let config = Self {
             level1,
             level2,
@@ -315,6 +349,7 @@ impl Config {
             approval: raw.approval,
             proxy: raw.proxy,
             confirm_before_dispatch: raw.confirm_before_dispatch,
+            external_editor: raw.external_editor,
             interactive_retry_limit: raw.interactive_retry_limit,
             handoff_retry_limit: raw.handoff_retry_limit,
             trial_min_samples: raw.trial_min_samples,
@@ -327,6 +362,76 @@ impl Config {
             config.resolve_ledger_path(&project.id, "host")?;
         }
         Ok(config)
+    }
+
+    pub(crate) fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    pub fn runtime_settings(&self) -> RuntimeSettings {
+        RuntimeSettings {
+            confirm_before_dispatch: self.confirm_before_dispatch,
+            approval: self.approval.clone(),
+            proxy: self.proxy.clone(),
+            external_editor: self.external_editor.clone(),
+        }
+    }
+
+    pub(crate) fn validate_runtime_settings(
+        &self,
+        settings: &RuntimeSettings,
+    ) -> Result<(), ConfigError> {
+        validate_editor(settings.external_editor.as_deref())?;
+        settings.proxy.validate(&self.engines)
+    }
+
+    pub(crate) fn apply_runtime_settings(&mut self, settings: RuntimeSettings) {
+        self.confirm_before_dispatch = settings.confirm_before_dispatch;
+        self.approval = settings.approval;
+        self.proxy = settings.proxy;
+        self.external_editor = settings.external_editor;
+    }
+
+    /// Validate the replacement file before atomically publishing it in the same directory.
+    /// Retain the untouched values, including local path spellings and engine configuration.
+    pub fn save_runtime_settings(
+        path: &Path,
+        home: &Path,
+        settings: &RuntimeSettings,
+    ) -> Result<(), ConfigError> {
+        let location = std::path::absolute(path).map_err(path_error("configuration file"))?;
+        let base = location
+            .parent()
+            .ok_or_else(|| ConfigError::Invalid("configuration file needs a parent".into()))?;
+        let path = location
+            .canonicalize()
+            .map_err(path_error("configuration file"))?;
+        let destination = path
+            .parent()
+            .ok_or_else(|| ConfigError::Invalid("configuration target needs a parent".into()))?;
+        let original = fs::read_to_string(&path).map_err(path_error("read configuration"))?;
+        let mut document: toml::Table = toml::from_str(&original)?;
+        let keys = toml::Value::try_from(settings).map_err(ConfigError::Serialize)?;
+        let toml::Value::Table(keys) = keys else {
+            return Err(ConfigError::Invalid("settings must be a table".into()));
+        };
+        document.remove("external_editor");
+        document.extend(keys);
+        let source = toml::to_string_pretty(&document)?;
+        Self::parse(&source, base, home)?;
+        let mut staged = tempfile::NamedTempFile::new_in(destination)
+            .map_err(path_error("stage configuration"))?;
+        staged
+            .write_all(source.as_bytes())
+            .map_err(path_error("write configuration"))?;
+        staged
+            .as_file()
+            .sync_all()
+            .map_err(path_error("sync configuration"))?;
+        staged
+            .persist(&path)
+            .map_err(|error| path_error("replace configuration")(error.error))?;
+        Ok(())
     }
 
     /// Resolve the three text artifacts and the evidence directory for a task.

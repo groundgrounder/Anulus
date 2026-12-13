@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Exercise and capture the installed widgets against a local, deterministic CLI."""
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import tempfile
+import time
+import tomllib
+
+REPO = Path(__file__).resolve().parents[3]
+BASE_MOCK = REPO / "crates/anulus-cli/tests/fixtures/mock_engine.py"
+DEADLINE = 12
+
+
+def wait(check, description):
+    expires = time.monotonic() + DEADLINE
+    while time.monotonic() < expires:
+        result = check()
+        if result:
+            return result
+        time.sleep(0.07)
+    raise AssertionError(description)
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def check_x11():
+    assert "WAYLAND_DISPLAY" not in os.environ
+    assert os.environ.get("ANULUS_GTK_ISOLATED_TEST") == "1"
+    assert os.environ.get("GDK_BACKEND") == "x11"
+    assert re.fullmatch(r":[0-9]+", os.environ.get("DISPLAY", ""))
+    assert os.environ.get("XAUTHORITY")
+    assert Path(os.environ["XDG_RUNTIME_DIR"]).is_dir()
+
+
+def event(task, event_name, job, clock, role="L3", **fields):
+    return {
+        "ts": f"2026-01-01T00:00:{clock:02}Z", "event_id": f"demo-{clock}",
+        "host": "fixture", "task_id": task, "job_id": job,
+        "event": event_name, "role": role, **fields,
+    }
+
+
+def prepare(root):
+    for folder in ("root/runs", "area/prompts", "area/reports", "checkout/a", "checkout/b"):
+        (root / folder).mkdir(parents=True)
+    mock = root / "mock_engine.py"
+    source = BASE_MOCK.read_text()
+    source = source.replace(
+        'print("MOCK READY", flush=True)',
+        r'''with (directory / (os.environ["ANULUS_SESSION_ID"] + ".ready")).open("w") as state:
+    json.dump({"proxy": os.environ.get("HTTP_PROXY"), "pid": os.getpid()}, state)
+sys.stdout.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[1;36m离线会话已连接\x1b[0m\r\n\r\n")
+sys.stdout.write("项目文件  src.rs:4\r\n")
+sys.stdout.write("\x1b]8;;" + Path(os.environ["ANULUS_EXECUTION_CWD"], "src.rs").as_uri() + "#L7\x1b\\打开示例文件\x1b]8;;\x1b\\\r\n")
+sys.stdout.write("\r\n正在等待输入\r\n")
+sys.stdout.flush()''',
+    ).replace(
+        '    if message == "ECHO TOKEN":',
+        r'''    if message == "APPROVAL":
+        sys.stdout.write("\r\nAllow tool: shell\r\nCommand: echo review\r\n❯ Approve\r\n  Deny\r\n")
+        sys.stdout.flush()
+    elif message == "CLEAR":
+        sys.stdout.write("\x1b[2J\x1b[H项目文件  src.rs:4\r\n")
+        sys.stdout.flush()
+    elif message == "MARK":
+        (directory / "terminal-input").write_text("MARK")
+    elif message == "SIZE":
+        (directory / "geometry").write_text(str(os.get_terminal_size(0).columns))
+    elif message == "正在等待输入":
+        (directory / "clipboard").write_text(message)
+    elif message.startswith("[ANULUS OUTCOME]"):
+        (directory / "receipt").write_text(message)
+    elif message == "ECHO TOKEN":''',
+    )
+    start = source.index('print(json.dumps({"type": "anulus_observability"')
+    end = source.index('if os.environ["ANULUS_ACCESS_MODE"]', start)
+    source = source[:start] + """
+print(json.dumps({"type": "message_end", "message": {"role": "assistant",
+                  "model": sys.argv[2], "usage": {"input": 12, "output": 4}}}), flush=True)
+""" + source[start:end] + source[end:]
+    mock.write_text(source)
+    snippet = (
+        "// 示例项目的入口\n"
+        "use std::path::Path;\n\n"
+        "pub fn load_note(path: &Path) -> String {\n"
+        '    let name = path.display();\n'
+        '    let title = format!("Note: {name}");\n'
+        "    title\n"
+        "}\n\n"
+        "#[test]\n"
+        "fn keeps_the_file_name() {\n"
+        '    assert!(load_note(Path::new("note.md")).contains("note.md"));\n'
+        "}\n"
+    )
+    for directory in ("root", "area", "checkout/a", "checkout/b"):
+        (root / directory / "src.rs").write_text(snippet)
+    (root / "root" / "notes.md").write_text("# 离线样例\n")
+    (root / "area" / "plan.yaml").write_text(
+        "tasks:\n  - id: DEMO\n    title: 并行检查\n"
+        "  - id: REVIEW\n    title: 文稿确认\n",
+    )
+    for task in ("DEMO", "REVIEW"):
+        (root / "area/prompts" / f"{task}-v1.md").write_text("# Offline fixture\n")
+    stats = [
+        event("SAMPLE", "delivered", "delivery", 1, engine="mock", model="sample-v2",
+              model_family="sample", profile="general", duration_sec=24,
+              usage={"input_tokens": 150, "output_tokens": 58, "cost_usd": 0.004}),
+        event("SAMPLE", "verify_rework", "verify", 2, role="VERIFY", parent_job_id="delivery",
+              engine="mock", model="review-v1", model_family="review", profile="verify_cross",
+              reason_code="tech_bug", duration_sec=13),
+        event("DOC", "delivered", "doc", 3, engine="mock", model="sample-v1",
+              model_family="sample", profile="general", duration_sec=48),
+    ]
+    (root / "root/runs/fixture.jsonl").write_text("".join(json.dumps(row) + "\n" for row in stats))
+    editor = root / "mock-editor.sh"
+    editor.write_text('printf "%s" "$2" > "$1"\n')
+    config = root / "config.toml"
+    config.write_text(f"""
+confirm_before_dispatch = true
+external_editor = ["sh", {json.dumps(str(editor))}, {json.dumps(str(root / 'external-argv'))}]
+[level1]
+id = "daily"
+path = "root"
+[[level2]]
+id = "studio"
+path = "area"
+[[level3]]
+id = "studio/sample"
+path = "checkout"
+level2 = "studio"
+
+[engines.omp]
+program = "python3"
+tui_args = ["-u", {json.dumps(str(mock))}, {json.dumps(str(root / 'area/reports'))}, "sample-v2"]
+default_family = "sample"
+[engines.offline]
+program = "python3"
+tui_args = ["-u", {json.dumps(str(mock))}, {json.dumps(str(root / 'area/reports'))}, "review-v1"]
+default_family = "review"
+
+[profiles]
+general = [{{engine = "omp"}}]
+verify_cross = [{{engine = "offline"}}]
+
+[proxy]
+strict_direct = true
+default_profile = "loopback"
+[proxy.profiles.loopback.env]
+HTTP_PROXY = "http://127.0.0.1:9"
+[[proxy.rules]]
+engines = ["offline"]
+profile = "loopback"
+""")
+    return config
+
+
+class Desktop:
+    def __init__(self, root, scheme, output, fallback=False):
+        self.root = root
+        self.output = output
+        self.reports = root / "area/reports"
+        self.config = prepare(root)
+        if fallback:
+            self.config.write_text(re.sub(r"^external_editor = .*\n", "", self.config.read_text(), flags=re.M))
+            install_default_editor(root)
+
+        target = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "debug"
+        self.cli = target / "anulus"
+        self.log = tempfile.TemporaryFile()
+        env = {key: value for key, value in os.environ.items() if not key.lower().endswith("_proxy")}
+        env["HOME"] = str(root / "home")
+        env["TMPDIR"] = str(root / "runtime")
+        (root / "home").mkdir()
+        (root / "runtime").mkdir()
+        env["ANULUS_CLI"] = str(self.cli)
+        env["ANULUS_SKILLS"] = str(REPO / "workflow/skills")
+        self.proc = subprocess.Popen(
+            [target / "anulus-gtk", "--config", self.config, "--color-scheme", scheme],
+            stdout=self.log, stderr=subprocess.STDOUT, env=env, cwd=root,
+        )
+        self.wid = wait(self.window, "desktop window did not map")
+        self.pause()
+
+    def window(self):
+        result = subprocess.run(
+            ["xdotool", "search", "--pid", str(self.proc.pid), "--onlyvisible", "--name", "^Anulus$"],
+            check=False, capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            return result.stdout.split()[0]
+        if self.proc.poll() is not None:
+            self.log.seek(0)
+            raise RuntimeError(self.log.read().decode())
+        return None
+
+    @staticmethod
+    def pause():
+        time.sleep(0.38)
+
+    def click(self, x, y):
+        command("xdotool", "mousemove", "--window", self.wid, str(x), str(y), "click", "1")
+        self.pause()
+
+    def drag(self, x, y, to):
+        command("xdotool", "mousemove", "--window", self.wid, str(x), str(y),
+                "mousedown", "1", "sleep", "0.15", "mousemove", "--window", self.wid,
+                str(to), str(y), "sleep", "0.15", "mouseup", "1")
+        self.pause()
+
+    def key(self, *keys):
+        command("xdotool", "key", "--clearmodifiers", *keys)
+        self.pause()
+
+    def type(self, value, submit=False):
+        command("xdotool", "type", "--clearmodifiers", value)
+        if submit:
+            self.key("Return")
+
+    def capture(self, filename):
+        self.pause()
+        command("xdotool", "mousemove", "1520", "900")
+        path = self.output / filename
+        command("magick", "import", "-window", self.wid, str(path))
+        geometry = command("magick", "identify", "-format", "%wx%h %[fx:standard_deviation]", str(path))
+        size, variance = geometry.split()
+        assert size == "1280x800" and float(variance) > 0.02, geometry
+        print(f"{filename} {geometry}", flush=True)
+
+    def creds(self, role=None, session=None):
+        for path in sorted(self.reports.glob("*.cred")):
+            try:
+                info = json.loads(path.read_text())
+            except ValueError:
+                continue
+            if role and info["ANULUS_ROLE"] != role or session and info["ANULUS_SESSION_ID"] != session:
+                continue
+            yield info
+
+    def ready(self, info):
+        path = self.reports / (info["ANULUS_SESSION_ID"] + ".ready")
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+
+    def rpc(self, identity, tool, **args):
+        assert Path(identity["ANULUS_BUS_ADDR"].removeprefix("unix://")).is_socket()
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": f"anulus_{tool}", "arguments": args}}
+        result = subprocess.run(
+            [self.cli, "mcp"], env=identity, input=json.dumps(request) + "\n",
+            capture_output=True, check=True, text=True, timeout=6,
+        )
+        return json.loads(json.loads(result.stdout)["result"]["content"][0]["text"])
+
+    def dispatch(self, parent, name):
+        result = self.rpc(
+            parent, "dispatch", role="L3", task_id="DEMO", brief_version="v1",
+            tier="strict", execution_cwd=str(self.root / "checkout" / name), auto_verify=False,
+            notify_mode="each", batch_id="sample-batch", report_path=f"reports/DEMO-{name}.md",
+        )
+        assert result["ok"] and result["status"] == "awaiting_approval", result
+        return result
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            self.proc.wait(timeout=8)
+            for state in self.reports.glob("*.ready"):
+                pid = json.loads(state.read_text())["pid"]
+                cmdline = Path(f"/proc/{pid}/cmdline")
+                try:
+                    if os.fsencode(self.root / "mock_engine.py") in cmdline.read_bytes().split(b"\0"):
+                        os.kill(pid, signal.SIGKILL)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+        self.log.seek(0)
+        details = self.log.read().decode()
+        if details:
+            print(details, end="")
+        self.log.close()
+
+
+def install_default_editor(root):
+    desktop_files = Path(os.environ["XDG_DATA_HOME"]) / "applications"
+    desktop_files.mkdir(exist_ok=True)
+    desktop = desktop_files / "anulus-test-editor.desktop"
+    desktop.write_text(
+        "[Desktop Entry]\nType=Application\nName=Offline editor\n"
+        f'Exec=sh "{root / "mock-editor.sh"}" "{root / "fallback-argv"}" %f\n'
+        "NoDisplay=true\nMimeType=text/plain;text/x-rust;application/octet-stream;\n",
+    )
+    associations = "".join(f"{mime}={desktop.name};\n" for mime in (
+        "text/plain", "text/x-rust", "application/octet-stream",
+    ))
+    (Path(os.environ["XDG_CONFIG_HOME"]) / "mimeapps.list").write_text(
+        f"[Default Applications]\n{associations}[Added Associations]\n{associations}",
+    )
+
+
+def default_editor(desktop):
+    desktop.click(1000, 192)
+    desktop.click(1247, 72)
+    target = desktop.root / "fallback-argv"
+    wait(lambda: target.exists() and target.read_text() == str(desktop.root / "root/src.rs"),
+         "desktop default file launcher did not invoke the isolated MIME handler")
+    desktop.click(1252, 28)
+    wait(lambda: desktop.proc.poll() is not None, "application with no active sessions did not exit")
+    assert desktop.proc.returncode == 0
+    print("default editor: local MIME handler received the exact source path", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--default-editor-only", action="store_true")
+    args = parser.parse_args()
+    check_x11()
+    args.output.mkdir(parents=True, exist_ok=True)
+    if not args.default_editor_only:
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                desktop = Desktop(Path(root), scheme, args.output)
+                try:
+                    run(desktop, scheme)
+                finally:
+                    desktop.close()
+    with tempfile.TemporaryDirectory() as root:
+        desktop = Desktop(Path(root), "light", args.output, fallback=True)
+        try:
+            default_editor(desktop)
+        finally:
+            desktop.close()
+
+
+def launch_override(desktop, role, force, engine, expected):
+    before = {info["ANULUS_SESSION_ID"] for info in desktop.creds(role)}
+    desktop.click(255, 152)
+    if engine:
+        desktop.click(743, 397)
+        desktop.key(*(["Down"] * engine), "Return")
+    desktop.click(743, 508)
+    desktop.key(*(["Down"] * force), "Return")
+    desktop.click(706, 577)
+    child = wait(lambda: next((info for info in desktop.creds(role)
+                              if info["ANULUS_SESSION_ID"] not in before), None), "override session did not open")
+    result = wait(lambda: desktop.ready(child), "override session did not become ready")
+    assert result["proxy"] == expected, result
+
+
+def run(desktop, scheme):
+    # Coordinates refer to the 1280 × 800 private X11 client area with the pinned theme.
+    click, key = desktop.click, desktop.key
+    click(256, 294)
+    click(706, 577)
+    parent = wait(lambda: next(desktop.creds("L2_INTERACTIVE"), None), "session did not open")
+    process = wait(lambda: desktop.ready(parent), "session did not become ready")
+    assert process["proxy"] is None
+    source = desktop.root / "area/src.rs"
+    original = source.read_text()
+
+    click(395, 154)
+    desktop.type("// regex ", submit=False)
+    key("ctrl+s")
+    wait(lambda: source.read_text().splitlines()[3].startswith("// regex pub fn"), "regex did not move editor to line 4 or save")
+    click(320, 177)
+    desktop.type("// osc ", submit=False)
+    key("ctrl+s")
+    wait(lambda: source.read_text().splitlines()[6].startswith("    title") is False, "OSC did not save at line 7")
+    assert source.read_text().splitlines()[6].startswith("// osc     title")
+    click(1247, 72)
+    target = desktop.root / "external-argv"
+    wait(lambda: target.exists() and target.read_text() == str(source), "external editor argv differed")
+    print(f"{scheme}: regex line 4, OSC 8 line 7, Ctrl+S, external editor argv", flush=True)
+
+    source.write_text(original.replace("load_note", "read_note"))
+    time.sleep(1.0)
+    click(320, 177)
+    desktop.type("// local ", submit=False)
+    external = original.replace("load_note", "open_note")
+    source.write_text(external)
+    time.sleep(1.0)
+    key("ctrl+s")
+    assert source.read_text() == external
+    desktop.capture(f"test-conflict-{scheme}.png")
+    click(1074, 180)
+    click(1210, 72)
+    wait(lambda: "read_note" in source.read_text() and "// local" in source.read_text(),
+         "keeping and then saving the edit did not preserve the refreshed baseline")
+    source.write_text(original)
+    time.sleep(1.0)
+    print(f"{scheme}: external refresh, non-destructive conflict, keep and save", flush=True)
+
+    desktop.drag(284, 223, 370)
+    key("ctrl+shift+c")
+    key("ctrl+shift+v")
+    key("Return")
+    wait(lambda: (desktop.reports / "clipboard").exists(), "Ctrl+Shift+C/V did not return selected text")
+
+    click(580, 330)
+    desktop.type("MARK", submit=True)
+    wait(lambda: (desktop.reports / "terminal-input").exists(), "VTE did not write input")
+    geometry = desktop.reports / "geometry"
+    desktop.type("SIZE", submit=True)
+    cols = int(wait(lambda: geometry.exists() and geometry.read_text(), "PTY grid did not sync"))
+    geometry.unlink()
+    key("ctrl+equal")
+    desktop.type("SIZE", submit=True)
+    smaller = int(wait(lambda: geometry.exists() and geometry.read_text(), "zoom did not resize PTY"))
+    assert smaller < cols, (cols, smaller)
+    geometry.unlink()
+    key("ctrl+minus")
+    desktop.type("SIZE", submit=True)
+    assert int(wait(lambda: geometry.exists() and geometry.read_text(), "smaller font did not resize PTY")) == cols
+    geometry.unlink()
+    key("ctrl+equal")
+    key("ctrl+0")
+    desktop.type("SIZE", submit=True)
+    assert int(wait(lambda: geometry.exists() and geometry.read_text(), "reset did not resize PTY")) == cols
+    click(28, 27)
+    click(28, 27)
+    click(1138, 27)
+    click(1138, 27)
+    desktop.drag(278, 610, 310)
+    desktop.drag(930, 610, 907)
+    desktop.capture(f"test-resize-{scheme}.png")
+    desktop.drag(310, 610, 278)
+    desktop.drag(907, 610, 930)
+    print(f"{scheme}: GTK input, zoom grid {cols} → {smaller} → {cols}, pane controls", flush=True)
+
+    first = desktop.dispatch(parent, "a")
+    second = desktop.dispatch(parent, "b")
+    desktop.pause()
+    click(54, 153)
+    click(54, 153)
+    a = wait(lambda: next(desktop.creds(session=first["session_id"]), None), "first dispatch not approved")
+    b = wait(lambda: next(desktop.creds(session=second["session_id"]), None), "second dispatch not approved")
+    wait(lambda: desktop.ready(a) and desktop.ready(b), "dispatched sessions did not start")
+    desktop.capture(f"test-dispatch-{scheme}.png")
+
+    # Finish one member from the real CLI while the selected parent awaits approval.
+    click(590, 330)
+    desktop.type("APPROVAL", submit=True)
+    wait(lambda: any(row["pty"]["awaiting_approval"] for row in desktop.rpc(parent, "status")["sessions"]
+                     if row["session_id"] == parent["ANULUS_SESSION_ID"]), "approval signal absent")
+    report = desktop.root / "area/reports/DEMO-a.md"
+    report.write_text("# Offline result\n")
+    result = desktop.rpc(a, "report_outcome", job_id=first["job_id"], status="delivered", reason_code="ok",
+                         report_path=str(report), artifact_version="fixture-1", summary="one member completed")
+    assert result["ok"], result
+    wait(lambda: desktop.rpc(parent, "status")["batches"][0]["complete"] == 1, "batch never reached 1/2")
+    click(43, 361)
+    desktop.capture(f"test-batch-{scheme}.png")
+
+    click(104, 385)
+    click(989, 120)
+    click(1247, 72)
+    wait(lambda: target.exists() and target.read_text().startswith(str(desktop.root / "checkout")),
+         "child shortcut did not switch the source workspace")
+    click(753, 72)
+    click(392, 188)
+    desktop.capture(f"main-{scheme}.png")
+    print(f"{scheme}: L2 ⇄ L3 stack navigation", flush=True)
+    if scheme == "light":
+        click(42, 775)
+        desktop.capture("settings.png")
+        click(917, 242)
+        click(926, 353)
+        key("Down", "Return")
+        click(917, 579)
+        click(346, 137)
+        wait(lambda: not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"], "settings not saved")
+        settings = tomllib.loads(desktop.config.read_text())
+        assert settings["approval"]["mode"] == "allowlist", settings["approval"]
+        assert settings["proxy"]["strict_direct"] is False
+        print("light: dispatch confirmation, approval mode and direct mode saved atomically", flush=True)
+        click(113, 775)
+        desktop.capture("stats.png")
+        click(992, 400)
+        desktop.capture("test-family-light.png")
+        for x, suffix in [(286, "json"), (357, "csv"), (438, "md")]:
+            click(x, 113)
+            destination = desktop.root / f"report.{suffix}"
+            key("ctrl+a")
+            desktop.type(str(destination))
+            key("Return")
+            wait(lambda: destination.exists() and destination.stat().st_size > 0, f"{suffix} was not exported")
+        data = json.loads((desktop.root / "report.json").read_text())
+        assert data["l3_attributed_quality"][0]["tech_bug"] == 1
+        assert len(list(csv.reader((desktop.root / "report.csv").open()))) > 4
+        assert "sample-v2" in (desktop.root / "report.md").read_text()
+        print("light: statistics family drill-down and JSON, CSV, Markdown exports", flush=True)
+        key("Escape")
+        click(630, 460)
+        desktop.type("CLEAR", submit=True)
+        click(816, 72)
+        wait(lambda: (desktop.reports / "receipt").exists(), "manual inbox delivery did not reach the parent PTY")
+        print("light: deferred receipt delivered to the original session", flush=True)
+        launch_override(desktop, "L1", force=1, engine=0, expected="http://127.0.0.1:9")
+        launch_override(desktop, "L1", force=2, engine=1, expected=None)
+        print("light: follow rules, force proxy on, force proxy off", flush=True)
+        hot = desktop.rpc(parent, "dispatch", role="L3", task_id="REVIEW", brief_version="v1",
+                          tier="strict", execution_cwd=str(desktop.root / "checkout/a"), auto_verify=False)
+        assert hot["ok"] and hot["status"] == "running", hot
+        print("light: existing host applied dispatch confirmation change without restart", flush=True)
+    click(1252, 28)
+    desktop.capture(f"test-close-{scheme}.png")
+    click(573, 452)
+    assert desktop.proc.poll() is None
+    click(1252, 28)
+    click(705, 452)
+    wait(lambda: desktop.proc.poll() is not None, "application did not confirm exit")
+    assert desktop.proc.returncode == 0
+    socket = Path(parent["ANULUS_BUS_ADDR"].removeprefix("unix://"))
+    assert not socket.exists() and not socket.parent.exists()
+    for state in desktop.reports.glob("*.ready"):
+        pid = json.loads(state.read_text())["pid"]
+        assert not Path(f"/proc/{pid}").exists(), pid
+    print(f"{scheme}: parallel batch 1/2, approval, active window exit, no process or socket", flush=True)
+
+
+if __name__ == "__main__":
+    main()

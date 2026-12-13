@@ -2,8 +2,12 @@
 
 mod dispatch;
 mod outcome;
+mod overview;
 mod protocol;
 mod status;
+pub use overview::{
+    BatchOverview, HostOverview, PendingDispatch, SessionOverview, TaskOverview, WorkspaceOverview,
+};
 pub use status::read_configured_ledgers;
 
 use crate::{
@@ -39,6 +43,7 @@ use std::{
 };
 
 const TICK: Duration = Duration::from_millis(25);
+const EXIT_ATTEMPTS: u8 = 3;
 const RETIRE_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
@@ -158,6 +163,8 @@ impl AnulusHost {
             locks: WorkspaceLockTable::default(),
             pool: PtyPool::default(),
             sessions: BTreeMap::new(),
+            exited: BTreeMap::new(),
+            exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             batches: BTreeMap::new(),
             retired: BTreeMap::new(),
@@ -278,6 +285,20 @@ impl AnulusHost {
             .map(PtySession::subscribe_output)
     }
 
+    pub fn subscribe_output_with_tail(
+        &self,
+        id: &str,
+    ) -> Option<(Vec<u8>, std::sync::mpsc::Receiver<Vec<u8>>)> {
+        let state = self.state.lock().unwrap();
+        if let Some(session) = state.pool.get(id) {
+            return Some(session.subscribe_output_with_tail());
+        }
+        state.exited.get(id).map(|(_, tail)| {
+            let (_, receiver) = std::sync::mpsc::channel();
+            (tail.clone(), receiver)
+        })
+    }
+
     pub fn resize(&self, id: &str, size: PtySize) -> Result<()> {
         self.with_session(id, |session| {
             session.resize(size).map_err(HostError::operation)
@@ -309,7 +330,7 @@ impl AnulusHost {
 
     pub fn deliver_pending(&self, id: &str) -> Result<()> {
         self.with_session(id, |session| {
-            session.injection.force_next();
+            session.force_delivery();
             Ok(())
         })
     }
@@ -340,6 +361,9 @@ impl Drop for AnulusHost {
 }
 
 struct Session {
+    cwd: PathBuf,
+    engine: String,
+    requested_model: Option<String>,
     role: Role,
     workspace: String,
     chain: Vec<String>,
@@ -442,6 +466,8 @@ struct State {
     locks: WorkspaceLockTable,
     pool: PtyPool,
     sessions: BTreeMap<String, Session>,
+    exited: BTreeMap<String, (SessionOverview, Vec<u8>)>,
+    exit_retries: BTreeMap<String, (u8, Instant)>,
     jobs: BTreeMap<String, Job>,
     batches: BTreeMap<(String, String), Batch>,
     retired: BTreeMap<String, Instant>,
@@ -596,6 +622,9 @@ impl State {
         self.sessions.insert(
             id.into(),
             Session {
+                cwd: cwd.into(),
+                engine: stack.engine.clone(),
+                requested_model: stack.model.clone(),
                 role,
                 workspace: workspace.into(),
                 chain: chain.to_vec(),
@@ -620,14 +649,7 @@ impl State {
             }
             match session.poll_exit() {
                 Ok(Some(exit)) => {
-                    self.registry.revoke(&id);
-                    if let Err(error) = self.on_exit(&id, exit) {
-                        self.diagnostics.insert(id, error.to_string());
-                        continue;
-                    }
-                    self.pool.remove(&id);
-                    self.sessions.remove(&id);
-                    self.retired.remove(&id);
+                    self.finish_exit(&id, exit);
                 }
                 Ok(None) if !self.retired.contains_key(&id) => {
                     if let Err(error) = session.schedule_input(&self.config.approval) {
@@ -640,6 +662,39 @@ impl State {
                 }
             }
         }
+    }
+
+    fn finish_exit(&mut self, id: &str, exit: crate::runtime::PtyExit) {
+        self.registry.revoke(id);
+        let (attempts, deadline) = self
+            .exit_retries
+            .get(id)
+            .copied()
+            .unwrap_or((0, Instant::now()));
+        if Instant::now() < deadline {
+            return;
+        }
+        if let Err(error) = self.on_exit(id, exit.clone()) {
+            let attempts = attempts + 1;
+            if attempts < EXIT_ATTEMPTS {
+                let deadline = Instant::now() + Duration::from_millis(100 << (attempts - 1));
+                self.exit_retries.insert(id.into(), (attempts, deadline));
+                return;
+            }
+            self.diagnostics.insert(
+                id.into(),
+                format!("Failed to write exit event after {attempts} attempts: {error}"),
+            );
+            self.finish_unlogged_exit(id, exit);
+        }
+        if let Some(pty) = self.pool.remove(id)
+            && let Some(session) = self.sessions.remove(id)
+        {
+            let overview = self.session_overview(id, &session, &pty);
+            self.exited.insert(id.into(), (overview, pty.output_tail()));
+        }
+        self.exit_retries.remove(id);
+        self.retired.remove(id);
     }
 
     fn governance(&self, identity: &Identity) -> Result<&str> {
@@ -798,3 +853,6 @@ fn line_text(text: &str) -> String {
 fn current_date() -> chrono::NaiveDate {
     DateTime::<Utc>::from(SystemTime::now()).date_naive()
 }
+
+#[cfg(test)]
+mod gui_tests;

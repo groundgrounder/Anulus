@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/anulus-core", "crates/anulus-cli", "crates/anulus-spike"]
+members = ["crates/anulus-core", "crates/anulus-cli", "crates/anulus-spike", "crates/anulus-gtk"]
 resolver = "2"
 
 [workspace.package]
@@ -22,5 +22,5 @@ shell-words = "=1.1.1"
 subtle = "=2.6.1"
 tempfile = "=3.27.0"
 thiserror = "=1.0.69"
-toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "=1.2.3", default-features = false, features = ["display", "parse", "serde", "std"] }
 vt100 = "=0.16.2"

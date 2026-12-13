@@ -1,0 +1,329 @@
+use super::*;
+use crate::{
+    RuntimeSettings,
+    guardrails::WorkspaceLock,
+    ledger::{ActiveJob, DerivedTaskState, Plan, PlanTask, TaskStatus, derive_task_state},
+    stats::{StatsFilter, StatsReport, aggregate},
+};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug)]
+pub struct HostOverview {
+    pub workspaces: Vec<WorkspaceOverview>,
+    pub tasks: Vec<TaskOverview>,
+    pub sessions: Vec<SessionOverview>,
+    pub pending_dispatches: Vec<PendingDispatch>,
+    pub batches: Vec<BatchOverview>,
+    pub locks: Vec<WorkspaceLock>,
+    pub diagnostics: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkspaceOverview {
+    pub id: String,
+    pub path: PathBuf,
+    pub role: Role,
+    pub parent: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TaskOverview {
+    pub workspace: String,
+    pub task_id: String,
+    pub title: String,
+    pub derived: DerivedTaskState,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionOverview {
+    pub session_id: String,
+    pub role: Role,
+    pub workspace: String,
+    pub cwd: PathBuf,
+    pub engine: String,
+    pub model: Option<String>,
+    pub requested_model: Option<String>,
+    pub job_id: Option<String>,
+    pub task_id: Option<String>,
+    pub governance_workspace: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub parent_job_id: Option<String>,
+    pub batch_id: Option<String>,
+    pub waiting_reply: bool,
+    pub pty: PtySnapshot,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingDispatch {
+    pub job_id: String,
+    pub task_id: String,
+    pub target: String,
+    pub role: Role,
+    pub parent_session_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchOverview {
+    pub batch_id: String,
+    pub parent_session_id: String,
+    pub workspace: String,
+    pub task_id: String,
+    pub completed: usize,
+    pub total: usize,
+}
+
+impl AnulusHost {
+    /// Read the planning files and runtime state for the local human interface.
+    pub fn overview_status(&self) -> Result<HostOverview> {
+        Ok(self.state.lock().unwrap().overview())
+    }
+
+    pub fn has_active_sessions(&self) -> bool {
+        self.state.lock().unwrap().pool.ids().next().is_some()
+    }
+
+    pub fn runtime_settings(&self) -> RuntimeSettings {
+        self.state.lock().unwrap().config.runtime_settings()
+    }
+
+    /// Publish validated settings, optionally persisting them before they take effect.
+    pub fn update_runtime_settings(
+        &self,
+        settings: RuntimeSettings,
+        path: Option<&Path>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .config
+            .validate_runtime_settings(&settings)
+            .map_err(HostError::operation)?;
+        if let Some(path) = path {
+            Config::save_runtime_settings(path, state.config.home_dir(), &settings)
+                .map_err(HostError::operation)?;
+        }
+        state.config.apply_runtime_settings(settings);
+        Ok(())
+    }
+
+    pub fn record_human_event(
+        &self,
+        workspace: &str,
+        task_id: &str,
+        event: EventKind,
+        report_path: Option<&str>,
+        artifact_version: Option<&str>,
+        summary: &str,
+    ) -> Result<Value> {
+        if !matches!(event, EventKind::HumanSignedOff | EventKind::ManualOverride) {
+            return Err(HostError::invalid("expected a human sign-off or override"));
+        }
+        let state = self.state.lock().unwrap();
+        let role = if state.config.level1.id == workspace {
+            Role::L1
+        } else {
+            Role::L2Interactive
+        };
+        state.record_manual(
+            workspace,
+            role,
+            None,
+            Record {
+                task_id: task_id.into(),
+                event,
+                report_path: report_path.map(PathBuf::from),
+                artifact_version: artifact_version.map(str::to_owned),
+                summary: Some(summary.into()),
+            },
+        )
+    }
+
+    pub fn stats_report(&self, filter: &StatsFilter<'_>) -> Result<StatsReport> {
+        let state = self.state.lock().unwrap();
+        aggregate(
+            &state.read_events(None)?,
+            *filter,
+            state.config.trial_min_samples,
+        )
+        .map_err(HostError::operation)
+    }
+}
+
+impl State {
+    pub(super) fn session_overview(
+        &self,
+        id: &str,
+        session: &Session,
+        pty: &PtySession,
+    ) -> SessionOverview {
+        let job = session.job_id.as_ref().and_then(|id| self.jobs.get(id));
+        let observed = job
+            .and_then(|job| job.result.as_ref())
+            .map(|result| result.observed.clone())
+            .unwrap_or_else(|| pty.observe());
+        SessionOverview {
+            session_id: id.into(),
+            role: session.role,
+            workspace: session.workspace.clone(),
+            cwd: session.cwd.clone(),
+            engine: session.engine.clone(),
+            model: observed.model,
+            requested_model: session.requested_model.clone(),
+            job_id: session.job_id.clone(),
+            task_id: job.map(|job| job.task.clone()),
+            governance_workspace: job.map(|job| job.workspace.clone()),
+            parent_session_id: job.map(|job| job.caller_session.clone()),
+            parent_job_id: job.and_then(|job| job.parent.clone()),
+            batch_id: job.and_then(|job| job.batch.clone()),
+            waiting_reply: job.is_some_and(|job| job.phase == Phase::GapBlocked),
+            pty: pty.snapshot(),
+        }
+    }
+
+    fn overview(&self) -> HostOverview {
+        let projects = std::iter::once((&self.config.level1, Role::L1)).chain(
+            self.config
+                .level2
+                .iter()
+                .map(|workspace| (workspace, Role::L2Interactive)),
+        );
+        let mut workspaces = Vec::new();
+        let mut tasks = Vec::new();
+        let mut diagnostics = self.diagnostics.clone();
+        let active = self
+            .jobs
+            .values()
+            .filter(|job| matches!(job.phase, Phase::AwaitingApproval | Phase::Running))
+            .map(|job| ActiveJob {
+                workspace: &job.workspace,
+                task_id: &job.task,
+                job_id: &job.id,
+                brief_version: job.version,
+                awaiting_approval: job.phase == Phase::AwaitingApproval
+                    || self
+                        .pool
+                        .get(&job.session_id)
+                        .is_some_and(|pty| pty.snapshot().awaiting_approval),
+            })
+            .collect::<Vec<_>>();
+        for (workspace, role) in projects {
+            workspaces.push(WorkspaceOverview {
+                id: workspace.id.clone(),
+                path: workspace.path.clone(),
+                role,
+                parent: None,
+            });
+            let plan_path = workspace.path.join("plan.yaml");
+            let mut planned = match fs::read_to_string(&plan_path) {
+                Ok(input) => Plan::parse(&input)
+                    .map(|plan| plan.tasks)
+                    .unwrap_or_else(|error| {
+                        diagnostics.insert(format!("{}:plan", workspace.id), error.to_string());
+                        Vec::new()
+                    }),
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        diagnostics.insert(format!("{}:plan", workspace.id), error.to_string());
+                    }
+                    Vec::new()
+                }
+            };
+            let events = self
+                .read_events(Some(&workspace.id))
+                .unwrap_or_else(|error| {
+                    diagnostics.insert(format!("{}:ledger", workspace.id), error.to_string());
+                    Vec::new()
+                });
+            let workspace_jobs = self
+                .jobs
+                .values()
+                .filter(|job| job.workspace == workspace.id);
+            let known: BTreeSet<_> = planned.iter().map(|task| task.id.clone()).collect();
+            let other: BTreeSet<_> = events
+                .iter()
+                .map(|row| &row.event.task_id)
+                .chain(workspace_jobs.clone().map(|job| &job.task))
+                .filter(|id| !known.contains(*id))
+                .collect();
+            planned.extend(other.into_iter().map(|id| PlanTask {
+                id: id.clone(),
+                title: id.clone(),
+                ..PlanTask::default()
+            }));
+            tasks.extend(planned.into_iter().map(|task| {
+                let mut derived = derive_task_state(&workspace.id, &task, &events, &active);
+                if matches!(derived.status, TaskStatus::Pending | TaskStatus::Running)
+                    && !active
+                        .iter()
+                        .any(|job| job.workspace == workspace.id && job.task_id == task.id)
+                    && workspace_jobs.clone().any(|job| {
+                        job.task == task.id
+                            && (job.phase == Phase::GapBlocked
+                                || self.diagnostics.contains_key(&job.session_id)
+                                    && job.phase == Phase::Complete)
+                    })
+                {
+                    derived.status = TaskStatus::Blocked;
+                }
+                TaskOverview {
+                    workspace: workspace.id.clone(),
+                    task_id: task.id,
+                    title: task.title,
+                    derived,
+                }
+            }));
+        }
+        workspaces.extend(self.config.level3.iter().map(|entry| WorkspaceOverview {
+            id: entry.workspace.id.clone(),
+            path: entry.workspace.path.clone(),
+            role: Role::L3,
+            parent: Some(entry.level2.clone()),
+        }));
+        let mut sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, session)| {
+                self.pool
+                    .get(id)
+                    .map(|pty| self.session_overview(id, session, pty))
+            })
+            .collect();
+        sessions.extend(self.exited.values().map(|(session, _)| session.clone()));
+        let pending_dispatches = self
+            .jobs
+            .values()
+            .filter(|job| job.phase == Phase::AwaitingApproval)
+            .map(|job| PendingDispatch {
+                job_id: job.id.clone(),
+                task_id: job.task.clone(),
+                target: job.target.clone(),
+                role: job.role,
+                parent_session_id: job.caller_session.clone(),
+            })
+            .collect();
+        let batches = self
+            .batches
+            .iter()
+            .map(|((parent, id), batch)| BatchOverview {
+                batch_id: id.clone(),
+                parent_session_id: parent.clone(),
+                workspace: batch.workspace.clone(),
+                task_id: batch.task.clone(),
+                completed: batch
+                    .members
+                    .iter()
+                    .filter(|id| self.jobs[*id].phase == Phase::Complete)
+                    .count(),
+                total: batch.members.len(),
+            })
+            .collect();
+        HostOverview {
+            workspaces,
+            tasks,
+            sessions,
+            pending_dispatches,
+            batches,
+            locks: self.locks.snapshot(),
+            diagnostics,
+        }
+    }
+}

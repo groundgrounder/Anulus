@@ -1,9 +1,9 @@
 use crate::paths::resolve_under;
 use regex::Regex;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
     #[default]
@@ -50,6 +50,24 @@ impl ApprovalPolicy {
 
     pub fn denylist_patterns(&self) -> impl Iterator<Item = &str> {
         self.denylist_patterns.iter().map(Regex::as_str)
+    }
+}
+
+impl Serialize for ApprovalPolicy {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            mode: ApprovalMode,
+            allowlist_patterns: Vec<&'a str>,
+            denylist_patterns: Vec<&'a str>,
+        }
+
+        Wire {
+            mode: self.mode,
+            allowlist_patterns: self.allowlist_patterns().collect(),
+            denylist_patterns: self.denylist_patterns().collect(),
+        }
+        .serialize(serializer)
     }
 }
 

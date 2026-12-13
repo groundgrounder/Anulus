@@ -13,10 +13,13 @@ pub mod routing;
 pub mod runtime;
 pub mod stats;
 
-pub use config::{ApprovalDecision, ApprovalMode, ApprovalPolicy, Config};
+pub use config::{ApprovalDecision, ApprovalMode, ApprovalPolicy, Config, RuntimeSettings};
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
 pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
-pub use orchestrator::AnulusHost;
+pub use orchestrator::{
+    AnulusHost, BatchOverview, HostOverview, PendingDispatch, SessionOverview, TaskOverview,
+    WorkspaceOverview,
+};
 pub use routing::StackCandidate;
 pub use stats::{StatsFilter, StatsReport};
 

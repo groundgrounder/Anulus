@@ -207,6 +207,24 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn finish_unlogged_exit(&mut self, id: &str, exit: PtyExit) {
+        if let Some(job) = self
+            .sessions
+            .get(id)
+            .and_then(|session| session.job_id.as_ref())
+            .and_then(|job| self.jobs.get(job))
+        {
+            let job_id = job.id.clone();
+            let mut result = JobResult::internal(
+                ReasonCode::EnvIssue,
+                "PTY exited and its outcome could not be written to the ledger",
+            );
+            result.observed = self.observed(job);
+            result.details = json!({"exit_code": exit.exit_code, "signal": exit.signal_number()});
+            self.finish(&job_id, result);
+        }
+    }
+
     fn auto_verify(&mut self, parent: &Job, delivery: &JobResult) -> Result<()> {
         let profile = parent
             .verify_profile
@@ -361,6 +379,21 @@ impl State {
 
     pub(super) fn record(&mut self, identity: &Identity, request: Record) -> Result<Value> {
         let workspace = self.governance(identity)?.to_owned();
+        self.record_manual(
+            &workspace,
+            identity.role,
+            Some(&identity.session_id),
+            request,
+        )
+    }
+
+    pub(super) fn record_manual(
+        &self,
+        workspace: &str,
+        role: Role,
+        session_id: Option<&str>,
+        request: Record,
+    ) -> Result<Value> {
         if !identifier(&request.task_id)
             || !matches!(
                 request.event,
@@ -371,16 +404,16 @@ impl State {
                 "unsupported manual event or invalid task ID",
             ));
         }
-        let mut event = self.make_event(&request.task_id, identity.role, request.event)?;
-        event.session_id = Some(identity.session_id.clone());
+        let mut event = self.make_event(&request.task_id, role, request.event)?;
+        event.session_id = session_id.map(str::to_owned);
         event.report_path = request
             .report_path
             .as_deref()
-            .map(|path| self.child_path(&workspace, path))
+            .map(|path| self.child_path(workspace, path))
             .transpose()?;
         event.artifact_version = request.artifact_version;
         event.summary = request.summary;
-        self.append(&workspace, &event)?;
+        self.append(workspace, &event)?;
         Ok(json!({"ok":true,"event_id":event.event_id}))
     }
 }

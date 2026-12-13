@@ -1,7 +1,7 @@
 # Anulus
 
 Anulus is a Linux host for terminal-based agents. This workspace includes
-the `anulus-core` runtime, the `anulus` CLI, a local MCP and PTY diagnostic tool, and the
+the `anulus-core` runtime, the `anulus-gtk` desktop app, the `anulus` CLI, a local MCP and PTY diagnostic tool, and the
 [bundled workflow specification](workflow/README.md).
 
 `anulus-core` exposes shared roles, configuration, model routing, the execution
@@ -18,9 +18,28 @@ execution checkout.
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --locked
+./tools/test-linux.sh
 cargo build --workspace --locked
 python3 -B tools/check-public-tree.py
+```
+
+## Use the desktop app
+
+```sh
+nix run .#anulus-gtk -- --config config.toml
+```
+
+During development, build the workspace and run
+`target/debug/anulus-gtk --config config.toml`. The desktop discovers `anulus`
+beside its executable or on `PATH`. Set the optional `external_editor` array
+in the configuration to pass files to an editor, for example
+`external_editor = ["editor", "--wait"]`.
+
+The test script starts a private X11 display. Run the desktop smoke test after
+building the workspace to capture the light and dark windows.
+
+```sh
+./tools/test-linux.sh --exec python3 -B crates/anulus-gtk/tests/desktop.py --output /tmp/anulus-desktop
 ```
 
 ## Use the CLI

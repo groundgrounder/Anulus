@@ -110,6 +110,7 @@ struct Capture {
     parser: vt100::Parser,
     last_output_at: Instant,
     subscribers: Vec<mpsc::SyncSender<Vec<u8>>>,
+    continuous: Vec<mpsc::Sender<Vec<u8>>>,
     tail: VecDeque<u8>,
     done: bool,
 }
@@ -198,6 +199,7 @@ impl PtySession {
             parser: vt100::Parser::new(size.rows, size.cols, 0),
             last_output_at: Instant::now(),
             subscribers: Vec::new(),
+            continuous: Vec::new(),
             tail: VecDeque::new(),
             done: false,
         }));
@@ -229,7 +231,10 @@ impl PtySession {
                     }
                 }
                 capture_bytes(&shared, &mut log, &redactor.push(&[], true));
-                shared.lock().unwrap().done = true;
+                let mut capture = shared.lock().unwrap();
+                capture.done = true;
+                capture.subscribers.clear();
+                capture.continuous.clear();
             })
             .inspect_err(|_| {
                 let _ = kill_child(&mut child, group);
@@ -315,6 +320,24 @@ impl PtySession {
         let (sender, receiver) = mpsc::sync_channel(256);
         self.capture.lock().unwrap().subscribers.push(sender);
         receiver
+    }
+
+    /// Replay and subscribe under the same capture lock. The live channel
+    /// retains every chunk until the receiver drains it or disconnects.
+    pub fn subscribe_output_with_tail(&self) -> (Vec<u8>, mpsc::Receiver<Vec<u8>>) {
+        let (sender, receiver) = mpsc::channel();
+        let mut capture = self.capture.lock().unwrap();
+        let tail = capture.tail.iter().copied().collect();
+        if !capture.done {
+            capture.continuous.push(sender);
+        }
+        (tail, receiver)
+    }
+
+    pub(crate) fn force_delivery(&mut self) {
+        self.busy_override = None;
+        self.input_focused = true;
+        self.injection.force_next();
     }
 
     pub fn output_tail(&self) -> Vec<u8> {
@@ -604,6 +627,9 @@ fn capture_bytes(capture: &Mutex<Capture>, log: &mut Option<File>, bytes: &[u8])
     capture.tail.extend(bytes);
     let excess = capture.tail.len().saturating_sub(OUTPUT_LIMIT);
     capture.tail.drain(..excess);
+    capture
+        .continuous
+        .retain(|subscriber| subscriber.send(bytes.to_vec()).is_ok());
     capture.subscribers.retain(|subscriber| {
         !matches!(
             subscriber.try_send(bytes.to_vec()),

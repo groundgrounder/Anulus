@@ -1,0 +1,102 @@
+.workspaces-pane, .files-pane {
+  background: @sidebar_bg_color;
+  color: @sidebar_fg_color;
+}
+.terminal-pane, .source-view, .source-view text {
+  background: @view_bg_color;
+  color: @view_fg_color;
+}
+.pane-heading, .terminal-context {
+  min-height: 37px;
+  padding: 3px 10px;
+  border-bottom: 1px solid alpha(currentColor, 0.10);
+}
+.terminal-context {
+  background: @window_bg_color;
+  font-size: 0.94em;
+}
+.workspace-tree, .file-list {
+  padding: 9px 10px;
+}
+.workspace-section {
+  margin-bottom: 5px;
+}
+.section-caption {
+  font-weight: 600;
+  font-size: 0.90em;
+  opacity: 0.72;
+  padding: 7px 8px 4px;
+}
+.workspace-footer {
+  padding: 6px 8px;
+  border-top: 1px solid alpha(currentColor, 0.10);
+}
+.workspace-root, .session-row {
+  padding: 3px 7px;
+  min-height: 28px;
+}
+.session-row, .task-row, .batch-row {
+  margin-left: 15px;
+}
+.task-row {
+  padding: 5px 6px;
+}
+.child-session {
+  margin-left: 27px;
+}
+.selected-session {
+  background: alpha(@accent_bg_color, 0.17);
+}
+.lamp {
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 9px;
+  background: alpha(currentColor, 0.45);
+}
+.lamp.running {
+  background: @success_color;
+}
+.lamp.attention {
+  background: @warning_color;
+}
+label.attention {
+  color: @warning_color;
+  font-weight: 700;
+}
+.inactive {
+  opacity: 0.72;
+}
+.inbox-badge {
+  background: alpha(@accent_bg_color, 0.18);
+  border-radius: 8px;
+  padding: 1px 5px;
+}
+.notice, .approval-banner {
+  padding: 7px 10px;
+  background: alpha(@warning_color, 0.16);
+}
+.notice {
+  border-radius: 8px;
+}
+.folder-entry {
+  padding: 6px 7px;
+}
+.file-path {
+  padding: 7px 11px;
+  background: @window_bg_color;
+  border-bottom: 1px solid alpha(currentColor, 0.10);
+}
+.empty-message {
+  margin: 12px;
+}
+.resize-handle:hover {
+  background: alpha(@accent_bg_color, 0.25);
+}
+.dialog-page {
+  padding: 14px 20px 20px;
+}
+.summary-card {
+  background: @card_bg_color;
+  border-radius: 9px;
+  padding: 10px;
+}
