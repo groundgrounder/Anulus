@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/anulus-core", "crates/anulus-spike"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+portable-pty = "=0.9.0"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.149"
+subtle = "=2.6.1"
+vt100 = "=0.16.2"

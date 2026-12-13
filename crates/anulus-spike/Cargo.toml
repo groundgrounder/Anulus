@@ -1,0 +1,13 @@
+[package]
+name = "anulus-spike"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anulus-core = { path = "../anulus-core" }
+portable-pty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+vt100.workspace = true
