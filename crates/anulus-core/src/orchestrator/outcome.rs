@@ -21,10 +21,9 @@ impl State {
             })
             .cloned()
             .ok_or_else(|| denied("outcome must belong to the calling session"))?;
-        if job.phase != Phase::Running {
+        if job.phase != Phase::Running || self.pending_outcomes.contains_key(&job.id) {
             return Err(HostError::invalid("job is not currently running"));
         }
-        let kind = outcome_event(job.role, request.status);
         let report = if job.role == Role::L2Handoff {
             match request.report_path {
                 Some(path) => {
@@ -73,22 +72,15 @@ impl State {
             }
             report
         };
-        let observed = self.observed(&job);
-        let mut event = self.job_event(&job, kind, Some(observed.clone()))?;
-        event.report_path.clone_from(&report);
-        event.artifact_version.clone_from(&request.artifact_version);
-        event.reason_code = Some(request.reason_code);
-        event.summary = Some(request.summary.clone());
-        self.append(&job.workspace, &event)?;
-
-        let mut result = JobResult {
+        let status = request.status;
+        let result = JobResult {
             status: request.status,
             aborted: false,
             reason: request.reason_code,
             report,
             artifact: request.artifact_version,
             summary: request.summary,
-            observed,
+            observed: Observability::default(),
             details: request.details,
             l3_report: None,
             verify_report: None,
@@ -97,15 +89,53 @@ impl State {
                 OutcomeStatus::Delivered | OutcomeStatus::Passed
             ),
         };
-        if request.status == OutcomeStatus::GapBlocked {
+        // A protocol tool call can arrive before the engine reports the calling turn's final usage.
+        // Acknowledge it so the turn can end, then commit its final observation on the supervisor.
+        if status != OutcomeStatus::GapBlocked
+            && self
+                .protocols
+                .get(&job.session_id)
+                .is_some_and(ProtocolSession::defer_outcome)
+        {
+            self.pending_outcomes.insert(job.id.clone(), result);
+        } else {
+            self.complete_outcome(&job, result)?;
+        }
+        Ok(json!({"ok":true,"job_id":job.id,"status":status}))
+    }
+
+    pub(super) fn commit_pending_outcome(&mut self, id: &str, result: JobResult) {
+        let job = self.jobs[id].clone();
+        if job.phase == Phase::Running
+            && let Err(error) = self.complete_outcome(&job, result)
+        {
+            self.diagnostics
+                .insert(job.session_id.clone(), error.to_string());
+            let _ = self.kill_live_session(&job.session_id);
+        }
+    }
+
+    fn complete_outcome(&mut self, job: &Job, mut result: JobResult) -> Result<()> {
+        result.observed = self.observed(job);
+        let mut event = self.job_event(
+            job,
+            outcome_event(job.role, result.status),
+            Some(result.observed.clone()),
+        )?;
+        event.report_path.clone_from(&result.report);
+        event.artifact_version.clone_from(&result.artifact);
+        event.reason_code = Some(result.reason);
+        event.summary = Some(result.summary.clone());
+        self.append(&job.workspace, &event)?;
+        if result.status == OutcomeStatus::GapBlocked {
             if let Some(live) = self.jobs.get_mut(&job.id) {
                 live.phase = Phase::GapBlocked;
                 live.result = Some(result.clone());
             }
-            self.notify(&job.caller_session, outcome_envelope(&job, &result));
-        } else if request.status == OutcomeStatus::Delivered && job.auto_verify {
-            self.retire(&job);
-            match self.auto_verify(&job, &result) {
+            self.notify(&job.caller_session, outcome_envelope(job, &result));
+        } else if result.status == OutcomeStatus::Delivered && job.auto_verify {
+            self.retire(job);
+            match self.auto_verify(job, &result) {
                 Ok(()) => {
                     let live = self.jobs.get_mut(&job.id).expect("parent job exists");
                     live.phase = Phase::Verifying;
@@ -122,7 +152,7 @@ impl State {
         } else {
             self.finish(&job.id, result);
         }
-        Ok(json!({"ok":true,"job_id":job.id,"status":request.status}))
+        Ok(())
     }
 
     pub(super) fn reply(&mut self, identity: &Identity, request: Reply) -> Result<Value> {
@@ -161,19 +191,19 @@ impl State {
                     json!(request.whitelist_additions),
                     line_text(&request.message)
                 );
-                self.pool
-                    .get(&job.session_id)
-                    .ok_or_else(|| HostError::invalid("blocked PTY is no longer available"))?
-                    .validate_envelope(&envelope)
-                    .map_err(HostError::operation)?;
+                if let Some(session) = self.protocols.get(&job.session_id) {
+                    session.validate(&envelope)?;
+                } else {
+                    self.pool
+                        .get(&job.session_id)
+                        .ok_or_else(|| HostError::invalid("blocked PTY is no longer available"))?
+                        .validate_envelope(&envelope)
+                        .map_err(HostError::operation)?;
+                }
                 let mut event = self.job_event(&job, EventKind::Replied, None)?;
                 event.summary = Some(request.message);
                 self.append(&job.workspace, &event)?;
-                self.pool
-                    .get_mut(&job.session_id)
-                    .expect("validated PTY")
-                    .enqueue(envelope)
-                    .map_err(HostError::operation)?;
+                self.enqueue_message(&job.session_id, envelope)?;
                 let live = self.jobs.get_mut(&job.id).expect("job exists");
                 live.phase = Phase::Running;
                 live.result = None;
@@ -187,13 +217,14 @@ impl State {
                     self.job_event(&job, EventKind::Aborted, Some(self.observed(&job)))?;
                 event.summary = Some(request.message.clone());
                 event.reason_code = Some(ReasonCode::HumanGate);
-                if let Some(session) = self.pool.get_mut(&job.session_id) {
-                    session.kill().map_err(HostError::operation)?;
+                if self.live_snapshot(&job.session_id).is_some() {
+                    self.kill_live_session(&job.session_id)?;
                 }
                 self.registry.revoke(&job.session_id);
                 let recorded = self.append(&job.workspace, &event);
                 let mut result = JobResult::internal(ReasonCode::HumanGate, &request.message);
                 result.aborted = true;
+                result.observed = self.observed(&job);
                 self.finish(&job.id, result);
                 recorded?;
                 Ok(json!({"ok":true,"job_id":job.id,"status":"aborted"}))
@@ -213,7 +244,11 @@ impl State {
             return Ok(());
         };
         let observed = self.observed(&job);
-        let summary = "PTY exited without a valid terminal outcome";
+        let summary = if self.protocols.contains_key(id) {
+            "Protocol session exited without a valid terminal outcome"
+        } else {
+            "PTY exited without a valid terminal outcome"
+        };
         let mut event = self.job_event(&job, EventKind::Failed, Some(observed.clone()))?;
         event.exit_code = exit.exit_code;
         event.signal = exit.signal_number();
@@ -240,7 +275,7 @@ impl State {
             let job_id = job.id.clone();
             let mut result = JobResult::internal(
                 ReasonCode::EnvIssue,
-                "PTY exited and its outcome could not be written to the ledger",
+                "Session exited and its outcome could not be written to the ledger",
             );
             result.observed = self.observed(job);
             result.details = json!({"exit_code": exit.exit_code, "signal": exit.signal_number()});
@@ -305,7 +340,9 @@ impl State {
     fn retire(&mut self, job: &Job) {
         self.registry.revoke(&job.session_id);
         self.locks.release(&job.id);
-        if self.pool.get(&job.session_id).is_some() {
+        if let Some(protocol) = self.protocols.get(&job.session_id) {
+            protocol.close(false);
+        } else if self.pool.get(&job.session_id).is_some() {
             self.retired
                 .insert(job.session_id.clone(), Instant::now() + RETIRE_GRACE);
         }
@@ -412,9 +449,8 @@ impl State {
             self.locks.release(&child.id);
             self.retired.remove(&child.session_id);
             let observed = self.observed(&child);
-            if let Some(pty) = self.pool.get_mut(&child.session_id) {
-                let _ = pty.kill();
-            }
+            self.pending_outcomes.remove(&child.id);
+            let _ = self.kill_live_session(&child.session_id);
             let summary = "aborted because parent L2_HANDOFF session ended";
             let mut aborted = JobResult::internal(ReasonCode::EnvIssue, summary);
             aborted.aborted = true;
@@ -435,11 +471,23 @@ impl State {
     }
 
     fn notify(&mut self, session_id: &str, envelope: String) {
-        if let Some(session) = self.pool.get_mut(session_id)
-            && let Err(error) = session.enqueue(envelope)
+        if (self.protocols.contains_key(session_id) || self.pool.get(session_id).is_some())
+            && let Err(error) = self.enqueue_message(session_id, envelope)
         {
             self.diagnostics
                 .insert(session_id.into(), error.to_string());
+        }
+    }
+
+    fn enqueue_message(&mut self, session_id: &str, envelope: String) -> Result<()> {
+        if let Some(session) = self.protocols.get(session_id) {
+            session.enqueue(envelope)
+        } else {
+            self.pool
+                .get_mut(session_id)
+                .ok_or_else(|| HostError::invalid("session is no longer active"))?
+                .enqueue(envelope)
+                .map_err(HostError::operation)
         }
     }
 

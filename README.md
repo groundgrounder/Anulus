@@ -1,8 +1,10 @@
 # Anulus
 
-Anulus is a Linux host for terminal-based agents. This workspace includes
-the `anulus-core` runtime, the `anulus-gtk` desktop app, the `anulus` CLI, a local MCP and PTY diagnostic tool, and the
-[bundled workflow specification](workflow/README.md).
+Anulus is a Linux host for CLI agents. This workspace includes the `anulus-core`
+runtime, the `anulus-gtk` desktop app, the `anulus` CLI, a local MCP and PTY
+diagnostic tool, and the [bundled workflow specification](workflow/README.md).
+Engines can opt into ACP or Codex app-server over stdio for structured turns,
+approvals and usage. The existing PTY path continues to support terminal sessions.
 
 `anulus-core` exposes shared roles, configuration, model routing, the execution
 ledger, statistics, protocol guards, cross-workspace `L2 ↔ L2` handoffs

@@ -4,7 +4,11 @@ use super::{ConfigError, EngineConfig, nonblank};
 use crate::paths::identifier;
 use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ffi::OsStr, path::Path};
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
 
 const PROXY_KEYS: [&str; 8] = [
     "HTTP_PROXY",
@@ -251,8 +255,7 @@ pub fn apply_proxy_to_command(command: &mut CommandBuilder, plan: &ProxyPlan) {
             [
                 "sh".into(),
                 "-c".into(),
-                format!("anulus_launch() {{\n{pre_command}\n}}\nanulus_launch && exec \"$@\"")
-                    .into(),
+                proxy_script(pre_command),
                 "anulus-proxy".into(),
             ],
         );
@@ -292,6 +295,82 @@ pub fn apply_proxy_to_command(command: &mut CommandBuilder, plan: &ProxyPlan) {
     for key in BYPASS_KEYS {
         command.env(key, &bypass);
     }
+}
+
+pub struct ProtocolProxyLaunch {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub env: BTreeMap<OsString, Option<OsString>>,
+}
+
+pub fn apply_proxy_to_protocol(
+    program: PathBuf,
+    args: Vec<OsString>,
+    plan: &ProxyPlan,
+    parent: &BTreeMap<OsString, OsString>,
+    mut env: BTreeMap<OsString, Option<OsString>>,
+) -> ProtocolProxyLaunch {
+    let mut argv = Vec::new();
+    match plan {
+        ProxyPlan::Inherit => {}
+        ProxyPlan::Direct => {
+            for key in PROXY_KEYS.into_iter().chain(BYPASS_KEYS) {
+                env.insert(key.into(), None);
+            }
+        }
+        ProxyPlan::Enabled(profile) => {
+            let mut bypass = Vec::new();
+            for key in BYPASS_KEYS {
+                let inherited = env
+                    .get(OsStr::new(key))
+                    .map_or_else(|| parent.get(OsStr::new(key)), Option::as_ref);
+                bypass.extend(inherited.into_iter().cloned());
+                bypass.extend(profile.env.get(key).map(OsString::from));
+            }
+            env.extend(
+                profile
+                    .env
+                    .iter()
+                    .map(|(key, value)| (key.into(), Some(value.into()))),
+            );
+            let mut joined = OsString::new();
+            for value in bypass {
+                if !joined.is_empty() {
+                    joined.push(",");
+                }
+                joined.push(value);
+            }
+            env.insert("NO_PROXY".into(), Some(joined));
+            env.insert("no_proxy".into(), None);
+            if let Some(script) = &profile.pre_command {
+                argv.extend([
+                    "sh".into(),
+                    "-c".into(),
+                    proxy_script(script),
+                    "anulus-proxy".into(),
+                ]);
+            }
+            argv.extend(profile.wrapper.iter().map(OsString::from));
+        }
+    }
+    // Keep the overlay (including removals) so the runtime can apply it to the inherited environment.
+    let (merged, _) =
+        anulus_agent::build_environment(parent, &env, &anulus_agent::ProxyPolicy::Follow, None);
+    for key in BYPASS_KEYS {
+        env.insert(key.into(), merged.get(OsStr::new(key)).cloned());
+    }
+    argv.push(program.into_os_string());
+    argv.extend(args);
+    let mut argv = argv.into_iter();
+    ProtocolProxyLaunch {
+        program: argv.next().expect("launch has a program").into(),
+        args: argv.collect(),
+        env,
+    }
+}
+
+fn proxy_script(pre_command: &str) -> OsString {
+    format!("anulus_launch() {{\n{pre_command}\n}}\nanulus_launch && exec \"$@\"").into()
 }
 
 /// Resolve programs relative to the launch directory only when the

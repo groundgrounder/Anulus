@@ -107,7 +107,7 @@ impl State {
         if !self.config.confirm_before_dispatch {
             self.start_handoff_job(&mut job)?;
         }
-        let receipt = handoff_receipt(&job);
+        let receipt = self.handoff_receipt(&job);
         self.jobs.insert(job.id.clone(), job);
         Ok(receipt)
     }
@@ -125,6 +125,7 @@ impl State {
                 chain: &job.chain,
                 job: Some(job),
                 label: None,
+                external_id: None,
             })?;
             let mut event = self.job_event(job, EventKind::HandoffStarted, None)?;
             event.summary = job.summary.clone().or_else(|| {
@@ -138,29 +139,33 @@ impl State {
             Ok(())
         })();
         if result.is_err() {
-            self.registry.revoke(&job.session_id);
-            self.writers.lock().unwrap().remove(&job.session_id);
-            self.pool.remove(&job.session_id);
-            self.sessions.remove(&job.session_id);
+            self.discard_launch(&job.session_id);
+        } else {
+            self.activate_protocol(&job.session_id);
         }
         result
     }
 }
 
-pub(super) fn handoff_receipt(job: &Job) -> Value {
-    let meta = job.handoff.as_ref();
-    json!({
-        "ok": true,
-        "job_id": job.id,
-        "task_id": job.task,
-        "status": job.phase.as_str(),
-        "origin_workspace": meta.map(|item| item.origin.as_str()),
-        "target_workspace": job.target,
-        "handoff_path": meta.map(|item| &item.path),
-        "kind": meta.map(|item| item.kind.as_str()),
-        "engine": job.stack.engine,
-        "model": job.stack.model,
-        "session_id": job.session_id,
-        "engine_session_id": null,
-    })
+impl State {
+    pub(super) fn handoff_receipt(&self, job: &Job) -> Value {
+        let meta = job.handoff.as_ref();
+        let observed = self.receipt_observability(job);
+        json!({
+            "ok": true,
+            "job_id": job.id,
+            "task_id": job.task,
+            "status": job.phase.as_str(),
+            "origin_workspace": meta.map(|item| item.origin.as_str()),
+            "target_workspace": job.target,
+            "handoff_path": meta.map(|item| &item.path),
+            "kind": meta.map(|item| item.kind.as_str()),
+            "engine": job.stack.engine,
+            "model": observed.model,
+            "requested_model": job.stack.model,
+            "usage": observed.usage,
+            "session_id": job.session_id,
+            "engine_session_id": observed.engine_session_id,
+        })
+    }
 }

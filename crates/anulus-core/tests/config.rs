@@ -244,3 +244,79 @@ indicator = false
         EngineAdapter::Configured
     );
 }
+
+#[test]
+fn protocol_options_are_opt_in_and_reject_bad_combinations() {
+    use anulus_core::{ProtocolKind, ProtocolPermissionMode};
+    let root = tempfile::tempdir().unwrap();
+    let base = "[level1]\nid = 'root'\npath = 'work'\n[engines.sample]\nprogram = 'sample'\n";
+    let parse = |extra| Config::parse(&format!("{base}{extra}"), root.path(), root.path());
+    assert_eq!(
+        parse("").unwrap().engines["sample"].effective_protocol(),
+        ProtocolKind::Pty
+    );
+    let config = parse(
+        r#"
+protocol = "codex"
+protocol_args = ["app-server", "--stdio"]
+protocol_permission_mode = "auto_approve"
+protocol_env_unset = ["OLD"]
+codex_sandbox = "workspace-write"
+codex_approval_policy = "never"
+protocol_env = { EXAMPLE = "value" }
+"#,
+    )
+    .unwrap();
+    let engine = &config.engines["sample"];
+    assert_eq!(engine.effective_protocol(), ProtocolKind::Codex);
+    assert_eq!(
+        engine.protocol_permission_mode,
+        Some(ProtocolPermissionMode::AutoApprove)
+    );
+    assert_eq!(engine.protocol_env["EXAMPLE"], "value");
+    for (extra, error) in [
+        ("protocol = 'rpc'", "unknown variant"),
+        ("protocol_args = ['acp']", "protocol options for PTY"),
+        (
+            "protocol = 'acp'\ncodex_sandbox = 'read-only'",
+            "codex_sandbox",
+        ),
+        (
+            "protocol = 'codex'\ncodex_sandbox = 'full-access'",
+            "codex_sandbox",
+        ),
+        (
+            "protocol = 'codex'\ncodex_approval_policy = 'always'",
+            "codex_approval_policy",
+        ),
+        (
+            "protocol = 'acp'\nprotocol_permission_mode = 'read_only'",
+            "protocol_permission_mode",
+        ),
+        (
+            "protocol = 'codex'\nprotocol_env = {'ANULUS_TOKEN' = 'wrong'}",
+            "protocol environment",
+        ),
+        (
+            "protocol = 'codex'\nprotocol_env = {'A=B' = 'wrong'}",
+            "protocol environment",
+        ),
+        (
+            "protocol = 'codex'\nprotocol_env_unset = [' ']",
+            "protocol environment",
+        ),
+        (
+            "protocol = 'codex'\nprotocol_args = [\"\\u0000\"]",
+            "protocol arguments",
+        ),
+        (
+            "protocol = 'codex'\nprotocol_env = { SAMPLE = \"\\u0000\" }",
+            "protocol environment",
+        ),
+    ] {
+        assert!(
+            parse(extra).unwrap_err().to_string().contains(error),
+            "{extra}"
+        );
+    }
+}

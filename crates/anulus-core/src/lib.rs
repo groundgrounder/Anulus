@@ -13,13 +13,16 @@ pub mod routing;
 pub mod runtime;
 pub mod stats;
 
-pub use config::{ApprovalConfig, Config, HomeMode, RuntimeSettings};
+pub use anulus_agent as agent;
+pub use config::{
+    ApprovalConfig, Config, HomeMode, ProtocolKind, ProtocolPermissionMode, RuntimeSettings,
+};
 pub use engines::EngineAdapter;
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
 pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
 pub use orchestrator::{
-    AnulusHost, BatchOverview, HostOverview, PendingDispatch, SessionOverview, TaskOverview,
-    WorkspaceOverview,
+    AnulusHost, BatchOverview, HostOverview, HostSessionEvent, PendingDispatch,
+    ProtocolSessionOverview, SessionOverview, TaskOverview, WorkspaceOverview,
 };
 pub use routing::StackCandidate;
 pub use stats::{StatsFilter, StatsReport};

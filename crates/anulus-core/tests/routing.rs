@@ -170,3 +170,39 @@ fn unknown_family_uses_other_engine_or_returns_explicit_error() {
         Err(RoutingError::NoHeterogeneousCandidate(_))
     ));
 }
+
+#[test]
+fn protocol_routes_models_independently_and_assembles_read_only_argv() {
+    let root = tempfile::tempdir().unwrap();
+    let source = r#"
+[level1]
+id = "root"
+path = "work"
+
+[engines.sample]
+program = "sample"
+protocol = "acp"
+protocol_args = ["acp", "--mode=write"]
+protocol_read_only_args = ["--mode", "read"]
+tui_args = ["legacy"]
+
+[profiles]
+general = [{engine = "sample", model = "sample-model"}]
+"#;
+    let parse = |source| Config::parse(source, root.path(), root.path()).unwrap();
+    let config = parse(source);
+    let selected =
+        anulus_core::routing::select_l3_candidate(&config, "general", None, Some("override"))
+            .unwrap();
+    assert_eq!(selected.model.as_deref(), Some("override"));
+    assert_eq!(
+        selected.protocol_launch_spec(&config, true).unwrap().args,
+        ["acp", "--mode", "read"]
+    );
+    let source = source.replace("tui_args", "protocol_model_arg = \"--model=\"\ntui_args");
+    let config = parse(&source);
+    assert_eq!(
+        selected.protocol_launch_spec(&config, false).unwrap().args,
+        ["acp", "--mode=write", "--model=override"]
+    );
+}

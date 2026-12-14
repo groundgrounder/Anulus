@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anulus-agent = { path = "../anulus-agent" }
 chrono.workspace = true
 csv.workspace = true
 serde.workspace = true

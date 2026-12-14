@@ -225,3 +225,94 @@ NO_PROXY = "example.invalid,localhost"
     assert_eq!(&lines[5..], &tricky);
     assert!(!root.path().join("unintended").exists());
 }
+
+#[test]
+fn protocol_proxy_preserves_argv_and_protects_loopback_in_both_spellings() {
+    use anulus_core::config::{ProxyConfig, ProxyProfile, proxy::apply_proxy_to_protocol};
+    use std::{collections::BTreeMap, ffi::OsString};
+    let parent = BTreeMap::from([
+        (
+            OsString::from("NO_PROXY"),
+            OsString::from("example.invalid, localhost"),
+        ),
+        (OsString::from("no_proxy"), OsString::from("other.invalid")),
+    ]);
+    let profile = ProxyProfile {
+        env: BTreeMap::from([
+            ("HTTPS_PROXY".into(), "http://example.invalid".into()),
+            ("no_proxy".into(), "configured.invalid,127.0.0.1".into()),
+        ]),
+        pre_command: Some("export PROXY_READY=1".into()),
+        wrapper: vec!["wrap".into(), "--literal".into()],
+    };
+    let enabled = apply_proxy_to_protocol(
+        "agent".into(),
+        vec!["a b".into()],
+        &ProxyPlan::Enabled(profile),
+        &parent,
+        BTreeMap::new(),
+    );
+    assert_eq!(enabled.program.to_str(), Some("sh"));
+    assert!(enabled.args[1].to_str().unwrap().ends_with("exec \"$@\""));
+    assert_eq!(
+        enabled.args[2..],
+        ["anulus-proxy", "wrap", "--literal", "agent", "a b"]
+    );
+    assert_eq!(
+        enabled.env[OsStr::new("HTTPS_PROXY")].as_deref(),
+        Some(OsStr::new("http://example.invalid"))
+    );
+    let bypass = enabled.env[OsStr::new("NO_PROXY")].as_ref().unwrap();
+    assert_eq!(enabled.env[OsStr::new("no_proxy")].as_ref(), Some(bypass));
+    for entry in [
+        "example.invalid",
+        "other.invalid",
+        "configured.invalid",
+        "localhost",
+        "::1",
+        "127.0.0.1",
+    ] {
+        assert_eq!(
+            bypass
+                .to_str()
+                .unwrap()
+                .split(',')
+                .filter(|value| *value == entry)
+                .count(),
+            1
+        );
+    }
+
+    for (proxy, mode) in [
+        (ProxyConfig::default(), ProxyOverride::ForceDisable),
+        (
+            ProxyConfig {
+                strict_direct: true,
+                ..ProxyConfig::default()
+            },
+            ProxyOverride::FollowRules,
+        ),
+    ] {
+        let direct = resolve_proxy_plan(&proxy, "sample", None, None, None, &mode).unwrap();
+        let spec =
+            apply_proxy_to_protocol("agent".into(), vec![], &direct, &parent, BTreeMap::new());
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "FTP_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "ftp_proxy",
+        ] {
+            assert_eq!(spec.env[OsStr::new(key)], None);
+        }
+        for key in ["NO_PROXY", "no_proxy"] {
+            assert_eq!(
+                spec.env[OsStr::new(key)].as_deref(),
+                Some(OsStr::new("127.0.0.1,localhost,::1"))
+            );
+        }
+    }
+}

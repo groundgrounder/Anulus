@@ -427,6 +427,7 @@ fn paths_colors_syntax_and_external_editing() {
         handoff_origin: None,
         batch_id: None,
         waiting_reply: false,
+        protocol: None,
         pty: anulus_core::runtime::PtySnapshot {
             awaiting_approval: false,
             approval: anulus_core::runtime::approval_detector::ApprovalFrame::None,

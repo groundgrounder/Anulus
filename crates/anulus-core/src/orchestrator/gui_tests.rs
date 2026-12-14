@@ -425,7 +425,7 @@ fn gui_write_user_bypasses_state_lock_and_ledger_cache_tracks_changes() {
             let mut item = template.clone();
             let id = format!("exited_{index:03}");
             item.session_id = id.clone();
-            state.record_exited(id, item, Vec::new());
+            state.record_exited(id, (item, Vec::new(), None));
         }
         assert_eq!(state.exited.len(), MAX_EXITED_SESSIONS);
         assert!(!state.exited.contains_key("exited_000"));

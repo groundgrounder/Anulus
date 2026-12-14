@@ -215,7 +215,7 @@ fn select(
     {
         return Err(RoutingError::InvalidCandidate);
     }
-    if model.is_some() && engine.model_arg.is_none() {
+    if model.is_some() && !engine.accepts_model() {
         return Err(RoutingError::MissingModelArgument(candidate.engine.clone()));
     }
     // A newly requested model must not inherit the displaced model's explicit family.
@@ -236,6 +236,26 @@ fn select(
 }
 
 impl SelectedStack {
+    pub fn protocol_launch_spec(
+        &self,
+        config: &Config,
+        read_only: bool,
+    ) -> Result<LaunchSpec, RoutingError> {
+        let engine = get_engine(config, &self.engine)?;
+        let mut args = engine.protocol_args.clone();
+        if read_only {
+            strip_overridden_flags(&mut args, &engine.protocol_read_only_args);
+            args.extend(engine.protocol_read_only_args.iter().cloned());
+        }
+        if let (Some(model), Some(flag)) = (&self.model, &engine.protocol_model_arg) {
+            append_model_argument(&mut args, flag, model);
+        }
+        Ok(LaunchSpec {
+            program: engine.program.clone(),
+            args,
+        })
+    }
+
     pub fn launch_spec(
         &self,
         config: &Config,
@@ -264,16 +284,20 @@ impl SelectedStack {
                 .model_arg
                 .as_ref()
                 .ok_or_else(|| RoutingError::MissingModelArgument(self.engine.clone()))?;
-            if flag.ends_with('=') {
-                args.push(format!("{flag}{model}"));
-            } else {
-                args.extend([flag.clone(), model.clone()]);
-            }
+            append_model_argument(&mut args, flag, model);
         }
         Ok(LaunchSpec {
             program: engine.program.clone(),
             args,
         })
+    }
+}
+
+fn append_model_argument(args: &mut Vec<String>, flag: &str, model: &str) {
+    if flag.ends_with('=') {
+        args.push(format!("{flag}{model}"));
+    } else {
+        args.extend([flag.to_owned(), model.to_owned()]);
     }
 }
 

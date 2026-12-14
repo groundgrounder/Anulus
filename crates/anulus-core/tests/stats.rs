@@ -61,6 +61,7 @@ fn fixture(root: &Path) -> Vec<ScopedEvent> {
             input_tokens: Some(index * 10),
             output_tokens: Some(index * 2),
             cache_read_tokens: Some(index),
+            cache_write_tokens: None,
             reasoning_tokens: Some(index * 3),
             cost_usd: match index {
                 1 => Some(0.5),

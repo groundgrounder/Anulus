@@ -47,6 +47,21 @@ idle_grace_ms = 3000
 program = "engine-b"
 default_family = "family-b"
 
+# ACP and app-server use stdio and receive the Anulus MCP mount per session.
+# [engines.example-acp]
+# program = "example-agent"
+# protocol = "acp"
+# protocol_args = ["acp"]
+# protocol_read_only_args = ["--read-only"]
+# protocol_permission_mode = "interactive"
+#
+# [engines.example-codex]
+# program = "codex"
+# protocol = "codex"
+# protocol_args = ["app-server", "--stdio"]
+# codex_sandbox = "workspace-write"
+# codex_approval_policy = "on-request"
+
 [profiles]
 general = [{ engine = "engine-a", model = "family-a-2" }]
 verify_cross = [{ engine = "engine-a" }, { engine = "engine-b" }]

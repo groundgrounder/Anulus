@@ -152,6 +152,24 @@ struct RawExecutionWorkspace {
     level2: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolKind {
+    #[default]
+    Pty,
+    Acp,
+    Codex,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolPermissionMode {
+    #[default]
+    Interactive,
+    AutoApprove,
+    ReadOnly,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
@@ -171,8 +189,96 @@ pub struct EngineConfig {
     pub model_arg: Option<String>,
     pub initial_prompt_arg: Option<String>,
     pub default_family: Option<String>,
+    pub protocol: Option<ProtocolKind>,
+    #[serde(default)]
+    pub protocol_args: Vec<String>,
+    #[serde(default)]
+    pub protocol_read_only_args: Vec<String>,
+    pub protocol_model_arg: Option<String>,
+    #[serde(default)]
+    pub protocol_env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub protocol_env_unset: Vec<String>,
+    pub protocol_permission_mode: Option<ProtocolPermissionMode>,
+    pub codex_sandbox: Option<String>,
+    pub codex_approval_policy: Option<String>,
     #[serde(default)]
     pub pty_inject: PtyInject,
+}
+
+impl EngineConfig {
+    pub fn effective_protocol(&self) -> ProtocolKind {
+        self.protocol.unwrap_or_default()
+    }
+
+    pub(crate) fn accepts_model(&self) -> bool {
+        self.effective_protocol() != ProtocolKind::Pty || self.model_arg.is_some()
+    }
+
+    fn validate_protocol(&self, id: &str) -> Result<(), ConfigError> {
+        let fail = |field| ConfigError::Invalid(format!("engine {id}: invalid {field}"));
+        let protocol = self.effective_protocol();
+        let structured = protocol != ProtocolKind::Pty;
+        if (!self.protocol_args.is_empty()
+            || !self.protocol_read_only_args.is_empty()
+            || self.protocol_model_arg.is_some()
+            || !self.protocol_env.is_empty()
+            || !self.protocol_env_unset.is_empty()
+            || self.protocol_permission_mode.is_some())
+            && !structured
+        {
+            return Err(fail("protocol options for PTY"));
+        }
+        if self
+            .protocol_args
+            .iter()
+            .chain(&self.protocol_read_only_args)
+            .any(|arg| arg.contains('\0'))
+            || self
+                .protocol_model_arg
+                .as_deref()
+                .is_some_and(|arg| !nonblank(arg))
+        {
+            return Err(fail("protocol arguments"));
+        }
+        if self
+            .protocol_env
+            .keys()
+            .chain(&self.protocol_env_unset)
+            .any(|key| {
+                key.is_empty()
+                    || key.contains(char::is_whitespace)
+                    || key.contains(['=', '\0'])
+                    || key.starts_with("ANULUS_")
+            })
+            || self.protocol_env.values().any(|value| value.contains('\0'))
+        {
+            return Err(fail("protocol environment"));
+        }
+        if let Some(sandbox) = self.codex_sandbox.as_deref()
+            && (protocol != ProtocolKind::Codex
+                || !matches!(
+                    sandbox,
+                    "read-only" | "workspace-write" | "danger-full-access"
+                ))
+        {
+            return Err(fail("codex_sandbox"));
+        }
+        if let Some(policy) = self.codex_approval_policy.as_deref()
+            && (protocol != ProtocolKind::Codex
+                || !matches!(policy, "untrusted" | "on-failure" | "on-request" | "never"))
+        {
+            return Err(fail("codex_approval_policy"));
+        }
+        if protocol == ProtocolKind::Acp
+            && self.protocol_permission_mode == Some(ProtocolPermissionMode::ReadOnly)
+        {
+            return Err(fail(
+                "ACP protocol_permission_mode read_only; use protocol_read_only_args",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -308,6 +414,7 @@ impl Config {
             })
             .collect::<Result<_, _>>()?;
         for (id, engine) in &raw.engines {
+            engine.validate_protocol(id)?;
             if !identifier(id)
                 || !nonblank(&engine.program)
                 || engine
@@ -594,7 +701,7 @@ fn id_and_candidate_valid(
         candidate
             .model
             .as_deref()
-            .is_none_or(|model| nonblank(model) && engine.model_arg.is_some())
+            .is_none_or(|model| nonblank(model) && engine.accepts_model())
             && candidate.model_family.as_deref().is_none_or(nonblank)
     })
 }

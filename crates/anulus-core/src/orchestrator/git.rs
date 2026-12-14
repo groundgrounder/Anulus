@@ -66,6 +66,21 @@ pub(super) fn worktree_toplevel(cwd: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(canonical))
 }
 
+pub(super) fn common_worktree_root(cwd: &Path) -> Option<PathBuf> {
+    let output = run_git(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let directory = PathBuf::from(git_stdout(&output));
+    (directory.file_name()? == ".git")
+        .then(|| directory.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
 /// Checks whether a Git working tree has uncommitted tracked edits, staged edits, or unignored files.
 pub(super) fn ensure_clean_git_tree(cwd: &Path) -> Result<()> {
     let status = run_git(

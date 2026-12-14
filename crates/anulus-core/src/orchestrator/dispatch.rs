@@ -1,4 +1,4 @@
-use super::{git, handoff, *};
+use super::{git, *};
 use crate::{
     ErrorCode,
     config::ExecutionWorkspace,
@@ -314,7 +314,7 @@ impl State {
                 .members
                 .push(job.id.clone());
         }
-        let response = dispatch_receipt(&job);
+        let response = self.dispatch_receipt(&job);
         self.jobs.insert(job.id.clone(), job);
         Ok(response)
     }
@@ -332,10 +332,10 @@ impl State {
             }
             let receipt = if job.role == Role::L2Handoff {
                 self.start_handoff_job(&mut job)?;
-                handoff::handoff_receipt(&job)
+                self.handoff_receipt(&job)
             } else {
                 self.start_job(&mut job)?;
-                dispatch_receipt(&job)
+                self.dispatch_receipt(&job)
             };
             self.jobs.insert(job.id.clone(), job);
             return Ok(receipt);
@@ -408,6 +408,7 @@ impl State {
                 chain: &job.chain,
                 job: Some(job),
                 label: None,
+                external_id: None,
             })?;
             let kind = if job.role == Role::Verify {
                 EventKind::VerifyStarted
@@ -424,16 +425,15 @@ impl State {
             Ok(())
         })();
         if result.is_err() {
-            self.registry.revoke(&job.session_id);
-            self.writers.lock().unwrap().remove(&job.session_id);
-            self.pool.remove(&job.session_id);
-            self.sessions.remove(&job.session_id);
+            self.discard_launch(&job.session_id);
             self.locks.release(&job.id);
             if let Some(created) = created_worktree {
                 git::rollback_isolated_worktree(&created);
                 job.cwd = original_cwd;
                 job.worktree_branch = original_branch;
             }
+        } else {
+            self.activate_protocol(&job.session_id);
         }
         result
     }
@@ -575,10 +575,13 @@ pub(super) fn verify_profile(tier: Tier) -> &'static str {
     }
 }
 
-fn dispatch_receipt(job: &Job) -> Value {
-    json!({
-        "ok":true,"job_id":job.id,"batch_id":job.batch,"status":job.phase.as_str(),
-        "engine":job.stack.engine,"model":job.stack.model,"session_id":job.session_id,"engine_session_id":null,
-        "execution_cwd":job.cwd,"worktree_branch":job.worktree_branch
-    })
+impl State {
+    fn dispatch_receipt(&self, job: &Job) -> Value {
+        let observed = self.receipt_observability(job);
+        json!({
+            "ok":true,"job_id":job.id,"batch_id":job.batch,"status":job.phase.as_str(),
+            "engine":job.stack.engine,"model":observed.model,"requested_model":job.stack.model,"session_id":job.session_id,"engine_session_id":observed.engine_session_id,"usage":observed.usage,
+            "execution_cwd":job.cwd,"worktree_branch":job.worktree_branch
+        })
+    }
 }

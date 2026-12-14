@@ -1,0 +1,1287 @@
+use crate::protocol::{self, Approval, ApprovalRoute, Choice, Finish, Protocol, Update, allowed};
+use crate::wire::{self, Lines, Message};
+use crate::*;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const POLL: Duration = Duration::from_millis(10);
+const MAX_EVENTS: usize = 128;
+const MAX_APPROVALS: usize = 8;
+const MAX_ITEMS: usize = 4096;
+const MAX_TEXT: usize = 16 * 1024 * 1024;
+const MAX_DELTA_BATCH: usize = 64 * 1024;
+
+/// A monotonic clock, replaceable for deterministic timeout tests.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+pub struct AgentRuntime {
+    factory: Mutex<Box<dyn TransportFactory>>,
+    clock: Arc<dyn Clock>,
+    timeouts: Timeouts,
+}
+
+impl Default for AgentRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentRuntime {
+    pub fn new() -> Self {
+        Self::with_transport_factory(ProcessTransport::spawn)
+    }
+
+    pub fn with_transport_factory(factory: impl TransportFactory + 'static) -> Self {
+        Self {
+            factory: Mutex::new(Box::new(factory)),
+            clock: Arc::new(SystemClock),
+            timeouts: Timeouts::default(),
+        }
+    }
+
+    pub fn with_clock(mut self, clock: impl Clock + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
+
+    /// Open and negotiate a session. Call this on a worker if the host owns a UI thread.
+    pub fn start(&self, config: SessionConfig) -> RuntimeResult<SessionHandle> {
+        self.open(config, None, false)
+    }
+
+    /// Negotiate a fresh process for the supplied engine identity.
+    pub fn resume(
+        &self,
+        config: SessionConfig,
+        external_id: EngineSessionId,
+    ) -> RuntimeResult<SessionHandle> {
+        if external_id.0.trim().is_empty() {
+            return Err(RuntimeError::new(ErrorCode::InvalidInput, "resume_id"));
+        }
+        self.open(config, Some(external_id), false)
+    }
+
+    /// Spawn a session with cancellable negotiation and deliver any opening failure as an event.
+    pub fn start_background(
+        &self,
+        config: SessionConfig,
+        external_id: Option<EngineSessionId>,
+    ) -> RuntimeResult<SessionHandle> {
+        if external_id
+            .as_ref()
+            .is_some_and(|id| id.0.trim().is_empty())
+        {
+            return Err(RuntimeError::new(ErrorCode::InvalidInput, "resume_id"));
+        }
+        self.open(config, external_id, true)
+    }
+
+    fn open(
+        &self,
+        config: SessionConfig,
+        resume: Option<EngineSessionId>,
+        background: bool,
+    ) -> RuntimeResult<SessionHandle> {
+        let protocol = Protocol::new(&config)?;
+        let transport = self.factory.lock().unwrap().spawn(&config)?;
+        let shared = Arc::new(Shared {
+            info: Mutex::new(Info {
+                state: SessionState::Starting,
+                identity: None,
+                close_result: Ok(()),
+            }),
+            closing: AtomicBool::new(false),
+        });
+        let (send_event, events) = mpsc::sync_channel(32);
+        let (commands, receive_command) = mpsc::sync_channel(16);
+        let mut worker = Worker {
+            protocol,
+            transport,
+            clock: self.clock.clone(),
+            timeouts: self.timeouts,
+            shared: shared.clone(),
+            events: Publisher {
+                sender: send_event,
+                pending: VecDeque::new(),
+                overflow: false,
+            },
+            lines: Lines::default(),
+            incoming: VecDeque::new(),
+            rpc_serial: 0,
+            turn_serial: 0,
+            item_serial: 0,
+            approval_serial: 0,
+            text_bytes: 0,
+            active: None,
+            previous_turns: VecDeque::new(),
+            identity: None,
+            caps: Capabilities::default(),
+        };
+        if !background && let Err(error) = worker.open(resume.as_ref()) {
+            worker.terminate(false, Some(error.clone()));
+            return Err(error);
+        }
+        let join = thread::Builder::new()
+            .name("agent-session".into())
+            .spawn(move || {
+                if background && let Err(error) = worker.open(resume.as_ref()) {
+                    let requested = worker.shared.closing.load(Ordering::Acquire);
+                    worker.terminate(requested, (!requested).then_some(error));
+                    return;
+                }
+                worker.run(&receive_command);
+            })
+            .map_err(|_| RuntimeError::new(ErrorCode::SpawnFailed, "session_worker"))?;
+        Ok(SessionHandle {
+            commands,
+            events,
+            shared,
+            join: Mutex::new(Some(join)),
+        })
+    }
+}
+
+struct Info {
+    state: SessionState,
+    identity: Option<SessionIdentity>,
+    close_result: RuntimeResult<()>,
+}
+
+struct Shared {
+    info: Mutex<Info>,
+    closing: AtomicBool,
+}
+
+pub struct SessionHandle {
+    commands: SyncSender<Command>,
+    events: Receiver<AgentEvent>,
+    shared: Arc<Shared>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+type Reply<T> = SyncSender<RuntimeResult<T>>;
+
+enum Command {
+    Submit(TurnInput, Reply<TurnId>),
+    Cancel(TurnId, Reply<()>),
+    Decide(ApprovalId, ApprovalDecision, Reply<()>),
+}
+
+impl SessionHandle {
+    pub fn submit(&self, input: TurnInput) -> RuntimeResult<TurnId> {
+        self.call(|reply| Command::Submit(input, reply))
+    }
+
+    pub fn cancel(&self, turn: TurnId) -> RuntimeResult<()> {
+        self.call(|reply| Command::Cancel(turn, reply))
+    }
+
+    pub fn decide(&self, id: ApprovalId, decision: ApprovalDecision) -> RuntimeResult<()> {
+        self.call(|reply| Command::Decide(id, decision, reply))
+    }
+
+    pub fn close(&self) -> RuntimeResult<()> {
+        self.shared.closing.store(true, Ordering::Release);
+        let mut join = self.join.lock().unwrap();
+        if let Some(join) = join.take() {
+            join.join().map_err(|_| closed("session_worker"))?;
+        }
+        self.shared.info.lock().unwrap().close_result.clone()
+    }
+
+    pub fn events(&self) -> &Receiver<AgentEvent> {
+        &self.events
+    }
+
+    pub fn identity(&self) -> SessionIdentity {
+        self.confirmed_identity().expect("opened session")
+    }
+
+    pub fn confirmed_identity(&self) -> Option<SessionIdentity> {
+        self.shared.info.lock().unwrap().identity.clone()
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.shared.info.lock().unwrap().state
+    }
+
+    fn call<T>(&self, build: impl FnOnce(Reply<T>) -> Command) -> RuntimeResult<T> {
+        if self.shared.closing.load(Ordering::Acquire) {
+            return Err(closed("session"));
+        }
+        let (reply, result) = mpsc::sync_channel(1);
+        match self.commands.try_send(build(reply)) {
+            Ok(()) => result.recv().unwrap_or_else(|_| Err(closed("session"))),
+            Err(TrySendError::Full(_)) => Err(RuntimeError::new(ErrorCode::QueueFull, "command")),
+            Err(TrySendError::Disconnected(_)) => Err(closed("session")),
+        }
+    }
+}
+
+impl Drop for SessionHandle {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+struct Worker {
+    protocol: Protocol,
+    transport: Box<dyn Transport>,
+    clock: Arc<dyn Clock>,
+    timeouts: Timeouts,
+    shared: Arc<Shared>,
+    events: Publisher,
+    lines: Lines,
+    incoming: VecDeque<RuntimeResult<Message>>,
+    rpc_serial: u64,
+    turn_serial: u64,
+    item_serial: u64,
+    approval_serial: u64,
+    text_bytes: usize,
+    active: Option<Active>,
+    previous_turns: VecDeque<String>,
+    identity: Option<SessionIdentity>,
+    caps: Capabilities,
+}
+
+struct Active {
+    id: TurnId,
+    prompt: u64,
+    interrupt: Option<u64>,
+    external: Option<String>,
+    begun: Instant,
+    heard: bool,
+    cancelling: Option<Instant>,
+    usage: Option<TurnUsage>,
+    session_usage: Option<TurnUsage>,
+    unspecified_usage: Option<TurnUsage>,
+    approvals: BTreeMap<ApprovalId, PendingApproval>,
+    answered: Vec<Value>,
+    items: BTreeMap<String, Item>,
+}
+
+struct Item {
+    id: ItemId,
+    kind: Option<String>,
+    title: Option<String>,
+    status: Option<String>,
+}
+
+struct PendingApproval {
+    wire_id: Value,
+    approval: Approval,
+    begun: Instant,
+}
+
+impl Worker {
+    fn open(&mut self, resume: Option<&EngineSessionId>) -> RuntimeResult<()> {
+        self.set_state(SessionState::Handshaking);
+        let initialize = self.request("initialize", self.protocol.initialize())?;
+        let result = self
+            .wait_response(initialize, self.timeouts.handshake, "initialize")?
+            .map_err(|code| remote_error(ErrorCode::ProtocolError, "initialize", code))?;
+        self.caps = self.protocol.capabilities(&result)?;
+        if self.protocol.adapter == Adapter::Codex {
+            self.send(json!({"method":"initialized"}))?;
+        }
+        self.set_state(SessionState::Opening);
+        let (method, params) = self.protocol.open(resume, &self.caps)?;
+        let open = self.request(method, params)?;
+        let result = self
+            .wait_response(open, self.timeouts.opening, method)?
+            .map_err(|code| {
+                let kind = if resume.is_some() {
+                    ErrorCode::ResumeUnavailable
+                } else {
+                    ErrorCode::ProtocolError
+                };
+                remote_error(kind, method, code)
+            })?;
+        let identity = self.protocol.identity(&result, resume)?;
+        self.identity = Some(identity);
+        self.configure_acp_model(&result)?;
+        let identity = self.identity.as_ref().unwrap().clone();
+        self.shared.info.lock().unwrap().identity = Some(identity.clone());
+        self.set_state(SessionState::Ready);
+        self.events.emit(AgentEvent::Ready {
+            identity,
+            capabilities: self.caps.clone(),
+        });
+        Ok(())
+    }
+
+    fn configure_acp_model(&mut self, opening: &Value) -> RuntimeResult<()> {
+        let Some(model) = self
+            .protocol
+            .model
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_owned)
+        else {
+            return Ok(());
+        };
+        if self.protocol.adapter != Adapter::Acp
+            || self
+                .identity
+                .as_ref()
+                .unwrap()
+                .model
+                .session_confirmed
+                .as_ref()
+                .is_some_and(|confirmed| confirmed.0.trim() == model)
+        {
+            return Ok(());
+        }
+        let mut legacy = opening["models"].is_object();
+        let mut response = None;
+        if let Some(config_id) = protocol::acp_model_config_id(opening) {
+            let method = "session/set_config_option";
+            let id = self.request(
+                method,
+                json!({
+                    "sessionId": self.session().0, "configId": config_id, "value": model,
+                }),
+            )?;
+            match self.wait_response(id, self.timeouts.opening, method)? {
+                Ok(result) => response = Some(result),
+                Err(-32601) => legacy = true,
+                Err(code) => return Err(remote_error(ErrorCode::ProtocolError, method, code)),
+            }
+        }
+        if response.is_none() && legacy {
+            let method = "session/set_model";
+            let id = self.request(
+                method,
+                json!({"sessionId": self.session().0, "modelId": model}),
+            )?;
+            response = Some(
+                self.wait_response(id, self.timeouts.opening, method)?
+                    .map_err(|code| remote_error(ErrorCode::ProtocolError, method, code))?,
+            );
+        }
+        let response = response
+            .ok_or_else(|| RuntimeError::new(ErrorCode::UnsupportedCapability, "acp_model"))?;
+        if let Some(confirmed) = protocol::acp_model(&response) {
+            self.identity.as_mut().unwrap().model.session_confirmed = Some(confirmed);
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, commands: &Receiver<Command>) {
+        let result = self.run_until_exit(commands);
+        let requested = result.is_ok() && self.shared.closing.load(Ordering::Acquire);
+        self.terminate(requested, result.err());
+    }
+
+    fn run_until_exit(&mut self, commands: &Receiver<Command>) -> RuntimeResult<()> {
+        loop {
+            self.events.flush();
+            if self.shared.closing.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if self.events.overflow {
+                return Err(RuntimeError::new(ErrorCode::QueueFull, "events"));
+            }
+            if let Ok(command) = commands.try_recv() {
+                self.command(command);
+            }
+            self.check_deadlines()?;
+            if let Some(result) = self.receive(POLL)? {
+                match result {
+                    Ok(message) => self.message(message)?,
+                    Err(error) => self.events.emit(AgentEvent::Error(error)),
+                }
+            }
+        }
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Submit(input, reply) => {
+                let _ = reply.send(self.submit(input));
+            }
+            Command::Cancel(turn, reply) => {
+                let _ = reply.send(self.cancel(turn));
+            }
+            Command::Decide(id, decision, reply) => {
+                let _ = reply.send(self.decide(id, decision));
+            }
+        }
+    }
+
+    fn submit(&mut self, input: TurnInput) -> RuntimeResult<TurnId> {
+        if self.active.is_some() {
+            return Err(RuntimeError::new(ErrorCode::TurnBusy, "submit"));
+        }
+        if input.text.trim().is_empty() || input.text.len() > wire::MAX_FRAME {
+            return Err(RuntimeError::new(ErrorCode::InvalidInput, "prompt"));
+        }
+        let (method, params) = self.protocol.prompt(self.session(), input);
+        let prompt = self.request(method, params)?;
+        self.turn_serial += 1;
+        let id = TurnId(self.turn_serial);
+        self.active = Some(Active {
+            id,
+            prompt,
+            interrupt: None,
+            external: None,
+            begun: self.clock.now(),
+            heard: false,
+            cancelling: None,
+            usage: None,
+            session_usage: None,
+            unspecified_usage: None,
+            approvals: BTreeMap::new(),
+            answered: Vec::new(),
+            items: BTreeMap::new(),
+        });
+        self.turn_model(None);
+        self.set_state(SessionState::Running);
+        self.events.emit(AgentEvent::TurnStarted { turn: id });
+        Ok(id)
+    }
+
+    fn cancel(&mut self, id: TurnId) -> RuntimeResult<()> {
+        let active = self
+            .active
+            .as_mut()
+            .filter(|turn| turn.id == id)
+            .ok_or_else(|| RuntimeError::new(ErrorCode::InvalidInput, "cancel_turn"))?;
+        if active.cancelling.is_some() {
+            return Ok(());
+        }
+        active.cancelling = Some(self.clock.now());
+        self.set_state(SessionState::Cancelling);
+        let rejected = self.reject_approvals(ApprovalDisposition::Cancelled, true);
+        let interrupted = match self.protocol.adapter {
+            Adapter::Acp => self
+                .send(json!({"method":"session/cancel","params":{"sessionId":self.session().0}})),
+            Adapter::Codex => self.interrupt(),
+        };
+        rejected.and(interrupted)
+    }
+
+    fn interrupt(&mut self) -> RuntimeResult<()> {
+        let Some(active) = self.active.as_ref() else {
+            return Ok(());
+        };
+        if active.interrupt.is_some() || active.cancelling.is_none() {
+            return Ok(());
+        }
+        if let Some(external) = &active.external {
+            let id = self.request(
+                "turn/interrupt",
+                json!({"threadId":self.session().0,"turnId":external}),
+            )?;
+            self.active.as_mut().unwrap().interrupt = Some(id);
+        }
+        Ok(())
+    }
+
+    fn decide(&mut self, id: ApprovalId, decision: ApprovalDecision) -> RuntimeResult<()> {
+        let active = self.active.as_ref().ok_or_else(expired)?;
+        let pending = active.approvals.get(&id).ok_or_else(expired)?;
+        if active.cancelling.is_some()
+            || self.clock.now().duration_since(pending.begun) >= self.timeouts.approval
+        {
+            return Err(expired());
+        }
+        let choices = &pending.approval.choices;
+        let choice = match decision {
+            ApprovalDecision::Select(index) => Some(
+                choices
+                    .get(index)
+                    .ok_or_else(|| RuntimeError::new(ErrorCode::InvalidInput, "approval_option"))?,
+            ),
+            ApprovalDecision::AllowOnce => Some(option(choices, ApprovalOptionKind::AllowOnce)?),
+            ApprovalDecision::AllowAlways => {
+                Some(option(choices, ApprovalOptionKind::AllowAlways)?)
+            }
+            ApprovalDecision::Deny => denial(choices),
+        };
+        let result = pending.approval.route.result(choice);
+        let disposition = if choice.is_some_and(allowed) {
+            ApprovalDisposition::Allowed
+        } else {
+            ApprovalDisposition::Denied
+        };
+        let wire_id = pending.wire_id.clone();
+        self.respond(&wire_id, result)?;
+        self.resolve(id, disposition);
+        Ok(())
+    }
+
+    fn resolve(&mut self, id: ApprovalId, disposition: ApprovalDisposition) {
+        let active = self.active.as_mut().unwrap();
+        if let Some(pending) = active.approvals.remove(&id) {
+            active.answered.push(pending.wire_id);
+            self.events
+                .emit(AgentEvent::ApprovalResolved { id, disposition });
+        }
+        if active.approvals.is_empty() && self.state() == SessionState::AwaitingApproval {
+            self.set_state(SessionState::Running);
+        }
+    }
+
+    fn reject(
+        &mut self,
+        id: ApprovalId,
+        disposition: ApprovalDisposition,
+        write: bool,
+    ) -> RuntimeResult<()> {
+        let pending = &self.active.as_ref().unwrap().approvals[&id];
+        let wire_id = pending.wire_id.clone();
+        let result = pending
+            .approval
+            .route
+            .result(denial(&pending.approval.choices));
+        let sent = if write {
+            self.respond(&wire_id, result)
+        } else {
+            Ok(())
+        };
+        self.resolve(id, disposition);
+        sent
+    }
+
+    fn reject_approvals(
+        &mut self,
+        disposition: ApprovalDisposition,
+        write: bool,
+    ) -> RuntimeResult<()> {
+        let ids = self
+            .active
+            .as_ref()
+            .map(|active| active.approvals.keys().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut result = Ok(());
+        for id in ids {
+            result = self.reject(id, disposition, write).and(result);
+        }
+        result
+    }
+
+    fn check_deadlines(&mut self) -> RuntimeResult<()> {
+        let Some(active) = self.active.as_ref() else {
+            return Ok(());
+        };
+        let now = self.clock.now();
+        if let Some(cancelled) = active.cancelling {
+            return if now.duration_since(cancelled) >= self.timeouts.cancel {
+                Err(timeout("cancel"))
+            } else {
+                Ok(())
+            };
+        }
+        let expired = active
+            .approvals
+            .iter()
+            .filter(|(_, pending)| now.duration_since(pending.begun) >= self.timeouts.approval)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        let elapsed = now.duration_since(active.begun);
+        let heard = active.heard;
+        for id in expired {
+            self.reject(id, ApprovalDisposition::Expired, true)?;
+        }
+        if !heard && elapsed >= self.timeouts.first_response {
+            return Err(timeout("first_response"));
+        }
+        if elapsed >= self.timeouts.turn {
+            return Err(timeout("turn"));
+        }
+        Ok(())
+    }
+
+    fn message(&mut self, message: Message) -> RuntimeResult<()> {
+        match message {
+            Message::Response {
+                id: Some(id),
+                result,
+            } => self.response(id, result),
+            Message::Response {
+                id: None,
+                result: Err(code),
+            } => {
+                self.events.emit(AgentEvent::Error(remote_error(
+                    ErrorCode::ProtocolError,
+                    "response",
+                    code,
+                )));
+                Ok(())
+            }
+            Message::Response { .. } => Ok(()),
+            Message::Request { id, method, params } => self.inbound_request(id, &method, &params),
+            Message::Notification { method, params } => self.notification(&method, &params),
+        }
+    }
+
+    fn response(&mut self, id: u64, result: Result<Value, i64>) -> RuntimeResult<()> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(());
+        };
+        if active.interrupt == Some(id) {
+            if let Err(code) = result {
+                self.events.emit(AgentEvent::Error(remote_error(
+                    ErrorCode::ProtocolError,
+                    "interrupt",
+                    code,
+                )));
+            }
+            return Ok(());
+        }
+        if id != active.prompt {
+            return Ok(());
+        }
+        active.heard = true;
+        match (self.protocol.adapter, result) {
+            (_, Err(code)) => {
+                self.events.emit(AgentEvent::Error(remote_error(
+                    ErrorCode::ProtocolError,
+                    "prompt",
+                    code,
+                )));
+                self.finish(
+                    Finish {
+                        status: TurnStatus::Failed,
+                        usage: None,
+                        model: None,
+                    },
+                    true,
+                )
+            }
+            (Adapter::Acp, Ok(result)) => self.finish(protocol::acp_finished(&result)?, true),
+            (Adapter::Codex, Ok(result)) => {
+                let id = result["turn"]["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| protocol::error("turn_identity"))?;
+                if active
+                    .external
+                    .as_deref()
+                    .is_some_and(|current| current != id)
+                    || self.previous_turns.iter().any(|past| past == id)
+                {
+                    return Err(protocol::error("turn_identity"));
+                }
+                active.external = Some(id.into());
+                self.interrupt()
+            }
+        }
+    }
+
+    fn notification(&mut self, method: &str, params: &Value) -> RuntimeResult<()> {
+        if self.protocol.session_of(params) != Some(self.session().0.as_str()) {
+            return Ok(());
+        }
+        let mut updates = match self.protocol.adapter {
+            Adapter::Acp if method == "session/update" => protocol::acp_updates(params),
+            Adapter::Acp => return Ok(()),
+            Adapter::Codex => {
+                let Some(active) = self.active.as_mut() else {
+                    return Ok(());
+                };
+                let id = if matches!(method, "turn/started" | "turn/completed") {
+                    params["turn"]["id"].as_str()
+                } else {
+                    params["turnId"].as_str()
+                };
+                let Some(id) = id else {
+                    return Ok(());
+                };
+                if method == "turn/started"
+                    && active.external.is_none()
+                    && !self.previous_turns.iter().any(|past| past == id)
+                {
+                    active.external = Some(id.into());
+                    active.heard = true;
+                    return self.interrupt();
+                }
+                if active.external.as_deref() != Some(id) {
+                    return Ok(());
+                }
+                if method == "error" {
+                    self.events
+                        .emit(AgentEvent::Error(protocol::error("codex_notification")));
+                    return Ok(());
+                }
+                protocol::codex_updates(method, params)?
+            }
+        };
+        if !updates.is_empty()
+            && let Some(active) = self.active.as_mut()
+        {
+            active.heard = true;
+        }
+        for update in updates.drain(..) {
+            self.update(update)?;
+        }
+        Ok(())
+    }
+
+    fn inbound_request(&mut self, id: Value, method: &str, params: &Value) -> RuntimeResult<()> {
+        let route = match (self.protocol.adapter, method) {
+            (Adapter::Acp, "elicitation/create") => ApprovalRoute::AcpForm,
+            (Adapter::Acp, "session/request_permission") => ApprovalRoute::AcpPermission,
+            (
+                Adapter::Codex,
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
+            ) => ApprovalRoute::Codex,
+            _ => return self.unsupported(&id),
+        };
+        if self.protocol.session_of(params) != Some(self.session().0.as_str()) {
+            return self.respond(&id, route.result(None));
+        }
+        let Some(active) = self.active.as_mut() else {
+            return self.respond(&id, route.result(None));
+        };
+        if self.protocol.adapter == Adapter::Codex
+            && (active.external.is_none()
+                || params["turnId"].as_str() != active.external.as_deref())
+        {
+            return self.respond(&id, route.result(None));
+        }
+        if active.answered.contains(&id)
+            || active
+                .approvals
+                .values()
+                .any(|pending| pending.wire_id == id)
+        {
+            return Ok(());
+        }
+        if active.answered.len() >= MAX_ITEMS {
+            self.respond(&id, route.result(None))?;
+            return Err(RuntimeError::new(ErrorCode::QueueFull, "approval_history"));
+        }
+        let Some(approval) = self.protocol.approval(method, params) else {
+            active.answered.push(id.clone());
+            return self.respond(&id, route.result(None));
+        };
+        active.heard = true;
+        let can_allow = approval.choices.iter().any(allowed);
+        if !can_allow
+            || active.cancelling.is_some()
+            || active.approvals.len() >= MAX_APPROVALS
+            || self.protocol.mode == PermissionMode::ReadOnly
+        {
+            active.answered.push(id.clone());
+            return self.respond(&id, route.result(denial(&approval.choices)));
+        }
+        self.approval_serial += 1;
+        let approval_id = ApprovalId(self.approval_serial);
+        let turn = active.id;
+        let item = approval
+            .item
+            .as_ref()
+            .map(|raw| self.item(raw).map(|item| item.id))
+            .transpose()?;
+        let request = ApprovalRequest {
+            id: approval_id,
+            turn,
+            item,
+            title: approval.title.clone(),
+            options: approval
+                .choices
+                .iter()
+                .map(|choice| choice.option.clone())
+                .collect(),
+        };
+        self.active.as_mut().unwrap().approvals.insert(
+            approval_id,
+            PendingApproval {
+                wire_id: id,
+                approval,
+                begun: self.clock.now(),
+            },
+        );
+        self.set_state(SessionState::AwaitingApproval);
+        self.events.emit(AgentEvent::ApprovalRequested(request));
+        if self.protocol.mode == PermissionMode::AutoApprove {
+            if self.active.as_ref().unwrap().approvals[&approval_id]
+                .approval
+                .choices
+                .iter()
+                .any(|choice| choice.option.kind == ApprovalOptionKind::AllowOnce)
+            {
+                self.decide(approval_id, ApprovalDecision::AllowOnce)?;
+            } else {
+                self.decide(approval_id, ApprovalDecision::Deny)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, update: Update) -> RuntimeResult<()> {
+        match update {
+            Update::Model(model) => {
+                let identity = self.identity.as_mut().unwrap();
+                identity.model.session_confirmed = Some(model);
+                self.shared.info.lock().unwrap().identity = Some(identity.clone());
+            }
+            Update::Usage(usage) => self.usage(usage),
+            _ if self.active.is_none() => {}
+            Update::Text {
+                item,
+                text,
+                thought,
+            } => {
+                self.text_bytes += text.len();
+                if self.text_bytes > MAX_TEXT {
+                    return Err(RuntimeError::new(ErrorCode::QueueFull, "text"));
+                }
+                let turn = self.active.as_ref().unwrap().id;
+                let item = self.item(&item)?.id;
+                self.events.emit(if thought {
+                    AgentEvent::ThoughtDelta { turn, item, text }
+                } else {
+                    AgentEvent::TextDelta { turn, item, text }
+                });
+            }
+            Update::Tool { item, tool } => {
+                let turn = self.active.as_ref().unwrap().id;
+                let item = self.item(&item)?;
+                item.kind = tool.kind.or(item.kind.take());
+                item.title = tool.title.or(item.title.take());
+                item.status = tool.status.or(item.status.take());
+                let update = ToolUpdate {
+                    turn,
+                    item: item.id,
+                    kind: item.kind.clone(),
+                    title: item.title.clone(),
+                    status: item.status.clone(),
+                    structured_content: tool.structured,
+                };
+                self.events.emit(AgentEvent::ToolUpdated(update));
+            }
+            Update::Finished(finish) => self.finish(finish, true)?,
+        }
+        Ok(())
+    }
+
+    fn item(&mut self, raw: &str) -> RuntimeResult<&mut Item> {
+        let items = &mut self.active.as_mut().unwrap().items;
+        if items.len() >= MAX_ITEMS && !items.contains_key(raw) {
+            return Err(RuntimeError::new(ErrorCode::QueueFull, "items"));
+        }
+        Ok(items.entry(raw.into()).or_insert_with(|| {
+            self.item_serial += 1;
+            Item {
+                id: ItemId(self.item_serial),
+                kind: None,
+                title: None,
+                status: None,
+            }
+        }))
+    }
+
+    fn usage(&mut self, mut usage: TurnUsage) {
+        if let Some(cost) = usage.cost.as_ref()
+            && cost.scope != usage.scope
+        {
+            let mut reported = TurnUsage::empty(cost.scope);
+            reported.cost = usage.cost.take();
+            self.merge_usage(reported);
+        }
+        if !usage.is_empty() {
+            self.merge_usage(usage);
+        }
+    }
+
+    fn merge_usage(&mut self, usage: TurnUsage) {
+        let Some(active) = self.active.as_mut() else {
+            if usage.scope != UsageScope::Turn {
+                self.events
+                    .emit(AgentEvent::UsageUpdated { turn: None, usage });
+            }
+            return;
+        };
+        let source = match usage.scope {
+            UsageScope::Turn => &mut active.usage,
+            UsageScope::Session => &mut active.session_usage,
+            UsageScope::Unspecified => &mut active.unspecified_usage,
+        };
+        let mut merged = source
+            .clone()
+            .unwrap_or_else(|| TurnUsage::empty(usage.scope));
+        merged.merge(usage);
+        if source.as_ref() != Some(&merged) {
+            *source = Some(merged.clone());
+            self.events.emit(AgentEvent::UsageUpdated {
+                turn: Some(active.id),
+                usage: merged,
+            });
+        }
+    }
+
+    fn finish(&mut self, finish: Finish, write: bool) -> RuntimeResult<()> {
+        let rejected = self.reject_approvals(ApprovalDisposition::Cancelled, write);
+        if let Some(usage) = finish.usage {
+            self.usage(usage);
+        }
+        if let Some(active) = self.active.take() {
+            if let Some(external) = active.external {
+                if self.previous_turns.len() == MAX_EVENTS {
+                    self.previous_turns.pop_front();
+                }
+                self.previous_turns.push_back(external);
+            }
+            self.turn_model(finish.model.clone());
+            if self.state() != SessionState::Closing {
+                self.set_state(SessionState::Ready);
+            }
+            self.events.emit(AgentEvent::TurnFinished {
+                turn: active.id,
+                status: finish.status,
+                usage: active.usage,
+                resolved_model: finish.model,
+            });
+        }
+        rejected
+    }
+
+    fn terminate(&mut self, requested: bool, error: Option<RuntimeError>) {
+        self.set_state(SessionState::Closing);
+        let mut close_result = Ok(());
+        if self.active.is_some() {
+            let status = if requested {
+                TurnStatus::Cancelled
+            } else {
+                TurnStatus::Failed
+            };
+            close_result = self.finish(
+                Finish {
+                    status,
+                    usage: None,
+                    model: None,
+                },
+                requested,
+            );
+        }
+        if requested && self.caps.close_session && self.identity.is_some() {
+            close_result = self.close_protocol().and(close_result);
+        }
+        if let Some(error) = error {
+            self.events.emit(AgentEvent::Error(error));
+        }
+        let mut outcome = match self.transport.shutdown(&self.timeouts) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.events.emit(AgentEvent::Error(error.clone()));
+                close_result = Err(error);
+                ExitOutcome::default()
+            }
+        };
+        if let Err(error) = &close_result
+            && error.stage != "reap_group"
+            && error.stage != "reap"
+        {
+            self.events.emit(AgentEvent::Error(error.clone()));
+        }
+        outcome.requested = requested;
+        {
+            let mut info = self.shared.info.lock().unwrap();
+            info.state = SessionState::Exited;
+            info.close_result = close_result;
+        }
+        self.events.emit(AgentEvent::Exited(outcome));
+        self.events.complete();
+    }
+
+    fn close_protocol(&mut self) -> RuntimeResult<()> {
+        let id = self.request("session/close", json!({"sessionId":self.session().0}))?;
+        self.wait_response(id, self.timeouts.protocol_close, "session/close")?
+            .map_err(|code| remote_error(ErrorCode::ProtocolError, "session/close", code))?;
+        Ok(())
+    }
+
+    fn wait_response(
+        &mut self,
+        id: u64,
+        duration: Duration,
+        stage: &'static str,
+    ) -> RuntimeResult<Result<Value, i64>> {
+        let start = self.clock.now();
+        loop {
+            if stage != "session/close" && self.shared.closing.load(Ordering::Acquire) {
+                return Err(closed(stage));
+            }
+            if self.events.overflow {
+                return Err(RuntimeError::new(ErrorCode::QueueFull, "events"));
+            }
+            let elapsed = self.clock.now().duration_since(start);
+            if elapsed >= duration {
+                return Err(timeout(stage));
+            }
+            if let Some(message) = self.receive(POLL.min(duration.saturating_sub(elapsed)))? {
+                match message {
+                    Ok(Message::Response {
+                        id: Some(response),
+                        result,
+                    }) if response == id => return Ok(result),
+                    Ok(Message::Response {
+                        id: None,
+                        result: Err(code),
+                    }) => {
+                        self.events.emit(AgentEvent::Error(remote_error(
+                            ErrorCode::ProtocolError,
+                            stage,
+                            code,
+                        )));
+                    }
+                    Ok(Message::Request { id, method, .. }) => {
+                        let refusal = match method.as_str() {
+                            "elicitation/create" => ApprovalRoute::AcpForm,
+                            "session/request_permission" => ApprovalRoute::AcpPermission,
+                            "item/commandExecution/requestApproval"
+                            | "item/fileChange/requestApproval" => ApprovalRoute::Codex,
+                            _ => {
+                                self.unsupported(&id)?;
+                                continue;
+                            }
+                        };
+                        self.respond(&id, refusal.result(None))?;
+                    }
+                    Ok(Message::Notification { method, params })
+                        if method == "session/update"
+                            && self.protocol.adapter == Adapter::Acp
+                            && self.identity.is_some()
+                            && self.protocol.session_of(&params)
+                                == Some(self.session().0.as_str()) =>
+                    {
+                        for update in protocol::acp_updates(&params) {
+                            if let Update::Model(model) = update {
+                                self.identity.as_mut().unwrap().model.session_confirmed =
+                                    Some(model);
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => self.events.emit(AgentEvent::Error(error)),
+                }
+            }
+            self.events.flush();
+        }
+    }
+
+    fn receive(&mut self, wait: Duration) -> RuntimeResult<Option<RuntimeResult<Message>>> {
+        if let Some(message) = self.incoming.pop_front() {
+            return Ok(Some(message));
+        }
+        match self.transport.receive(wait)? {
+            Some(TransportEvent::Bytes(bytes)) => {
+                let adapter = self.protocol.adapter;
+                self.lines.push(&bytes, |line| {
+                    self.incoming
+                        .push_back(line.and_then(|line| wire::parse(adapter, line)))
+                });
+                Ok(self.incoming.pop_front())
+            }
+            Some(TransportEvent::Eof) => {
+                if self.lines.truncated() {
+                    self.events.emit(AgentEvent::Error(wire::invalid()));
+                }
+                Err(closed("eof"))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> RuntimeResult<u64> {
+        self.rpc_serial += 1;
+        let id = self.rpc_serial;
+        self.send(json!({"id":id,"method":method,"params":params}))?;
+        Ok(id)
+    }
+
+    fn respond(&mut self, id: &Value, result: Value) -> RuntimeResult<()> {
+        self.send(json!({"id":id,"result":result}))
+    }
+
+    fn unsupported(&mut self, id: &Value) -> RuntimeResult<()> {
+        self.send(json!({"id":id,"error":{"code":-32601,"message":"Host method unavailable"}}))
+    }
+
+    fn send(&mut self, value: Value) -> RuntimeResult<()> {
+        wire::send(self.protocol.adapter, self.transport.as_mut(), value)
+    }
+
+    fn session(&self) -> &EngineSessionId {
+        &self.identity.as_ref().unwrap().engine_session_id
+    }
+
+    fn state(&self) -> SessionState {
+        self.shared.info.lock().unwrap().state
+    }
+
+    fn set_state(&self, state: SessionState) {
+        self.shared.info.lock().unwrap().state = state;
+    }
+
+    fn turn_model(&mut self, model: Option<ModelId>) {
+        if let Some(identity) = self.identity.as_mut() {
+            identity.model.turn_confirmed = model;
+            self.shared.info.lock().unwrap().identity = Some(identity.clone());
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.state() != SessionState::Exited {
+            let _ = self.transport.shutdown(&self.timeouts);
+        }
+    }
+}
+
+fn timeout(stage: &'static str) -> RuntimeError {
+    RuntimeError::new(ErrorCode::Timeout, stage)
+}
+fn closed(stage: &'static str) -> RuntimeError {
+    RuntimeError::new(ErrorCode::TransportClosed, stage)
+}
+fn expired() -> RuntimeError {
+    RuntimeError::new(ErrorCode::ApprovalExpired, "decision")
+}
+
+fn remote_error(kind: ErrorCode, stage: &'static str, code: i64) -> RuntimeError {
+    RuntimeError::protocol(kind, stage, Some(code))
+}
+
+fn option(choices: &[Choice], kind: ApprovalOptionKind) -> RuntimeResult<&Choice> {
+    choices
+        .iter()
+        .find(|choice| choice.option.kind == kind)
+        .ok_or_else(|| RuntimeError::new(ErrorCode::InvalidInput, "approval_option"))
+}
+
+fn denial(choices: &[Choice]) -> Option<&Choice> {
+    choices
+        .iter()
+        .find(|choice| choice.option.kind == ApprovalOptionKind::RejectOnce)
+}
+
+struct Publisher {
+    sender: SyncSender<AgentEvent>,
+    pending: VecDeque<AgentEvent>,
+    overflow: bool,
+}
+
+impl Publisher {
+    fn emit(&mut self, event: AgentEvent) {
+        self.flush();
+        if self
+            .pending
+            .back_mut()
+            .is_some_and(|last| merge_delta(last, &event))
+        {
+            return;
+        }
+        if self.pending.len() >= MAX_EVENTS {
+            self.overflow = true;
+            if self.pending.len() >= MAX_EVENTS + MAX_APPROVALS + 8 || !essential(&event) {
+                return;
+            }
+        }
+        self.pending.push_back(event);
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        while let Some(event) = self.pending.pop_front() {
+            match self.sender.try_send(event) {
+                Ok(()) => {}
+                Err(TrySendError::Full(event)) => {
+                    self.pending.push_front(event);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.pending.clear();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn complete(&mut self) {
+        self.flush();
+        if !self.pending.is_empty() {
+            let sender = self.sender.clone();
+            let pending = std::mem::take(&mut self.pending);
+            // The process is already reaped. A slow consumer may drain the
+            // final events after close() returns without delaying cleanup.
+            let _ = thread::Builder::new()
+                .name("agent-events".into())
+                .spawn(move || {
+                    for event in pending {
+                        if sender.send(event).is_err() {
+                            break;
+                        }
+                    }
+                });
+        }
+    }
+}
+
+fn essential(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::ApprovalRequested(_)
+            | AgentEvent::ApprovalResolved { .. }
+            | AgentEvent::TurnFinished { .. }
+            | AgentEvent::Error(_)
+            | AgentEvent::Exited(_)
+    )
+}
+
+fn merge_delta(left: &mut AgentEvent, right: &AgentEvent) -> bool {
+    match (left, right) {
+        (
+            AgentEvent::TextDelta {
+                turn: a,
+                item: b,
+                text,
+            },
+            AgentEvent::TextDelta {
+                turn: c,
+                item: d,
+                text: next,
+            },
+        )
+        | (
+            AgentEvent::ThoughtDelta {
+                turn: a,
+                item: b,
+                text,
+            },
+            AgentEvent::ThoughtDelta {
+                turn: c,
+                item: d,
+                text: next,
+            },
+        ) if a == c && b == d && text.len() + next.len() <= MAX_DELTA_BATCH => {
+            text.push_str(next);
+            true
+        }
+        _ => false,
+    }
+}

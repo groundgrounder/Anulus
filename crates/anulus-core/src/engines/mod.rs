@@ -341,20 +341,13 @@ impl EngineLaunchPlan {
         launcher: &Path,
         writable: &[&Path],
     ) -> io::Result<()> {
-        let mut args = vec![launcher.as_os_str().to_owned(), "__exec-read-only".into()];
-        for path in std::iter::once(self.directory()).chain(writable.iter().copied()) {
-            fs::create_dir_all(path)?;
-            let path = path.canonicalize()?;
-            if self.execution_cwd.starts_with(&path) || path.starts_with(&self.execution_cwd) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "read-only job needs report, evidence and runtime paths outside its checkout",
-                ));
-            }
-            args.push(path.into_os_string());
-        }
+        let mut args = vec![launcher.as_os_str().to_owned()];
+        args.extend(read_only_arguments(
+            &self.execution_cwd,
+            self.directory(),
+            writable,
+        )?);
         let argv = self.command.get_argv_mut();
-        args.push("--".into());
         args.append(argv);
         *argv = args;
         Ok(())
@@ -431,6 +424,27 @@ impl EngineLaunchPlan {
             json!(paths)
         )
     }
+}
+
+pub(crate) fn read_only_arguments(
+    cwd: &Path,
+    directory: &Path,
+    writable: &[&Path],
+) -> io::Result<Vec<std::ffi::OsString>> {
+    let mut args = vec!["__exec-read-only".into()];
+    for path in std::iter::once(directory).chain(writable.iter().copied()) {
+        fs::create_dir_all(path)?;
+        let path = path.canonicalize()?;
+        if cwd.starts_with(&path) || path.starts_with(cwd) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read-only job needs report, evidence and runtime paths outside its checkout",
+            ));
+        }
+        args.push(path.into_os_string());
+    }
+    args.push("--".into());
+    Ok(args)
 }
 
 fn configure_codex_native_args(program: &str, execution_cwd: &Path, args: &mut Vec<String>) {

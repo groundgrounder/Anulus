@@ -198,6 +198,7 @@ fn event_and_reason_wire_names_and_observability_round_trip() {
         input_tokens: Some(30),
         output_tokens: Some(10),
         cache_read_tokens: Some(5),
+        cache_write_tokens: None,
         reasoning_tokens: Some(3),
         cost_usd: Some(0.5),
         cost_estimated: true,

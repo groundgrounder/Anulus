@@ -53,6 +53,7 @@ pub struct SessionOverview {
     pub batch_id: Option<String>,
     pub waiting_reply: bool,
     pub pty: PtySnapshot,
+    pub protocol: Option<ProtocolSessionOverview>,
 }
 
 #[derive(Clone, Debug)]
@@ -81,7 +82,8 @@ impl AnulusHost {
     }
 
     pub fn has_active_sessions(&self) -> bool {
-        self.state.lock().unwrap().pool.ids().next().is_some()
+        let state = self.state.lock().unwrap();
+        !state.protocols.is_empty() || state.pool.ids().next().is_some()
     }
 
     pub fn runtime_settings(&self) -> RuntimeSettings {
@@ -157,11 +159,43 @@ impl State {
         session: &Session,
         pty: &PtySession,
     ) -> SessionOverview {
+        self.make_session_overview(
+            id,
+            session,
+            pty.snapshot_with_indicator(self.config.approval.indicator),
+            None,
+            || self.observe_session(id, pty),
+        )
+    }
+
+    pub(super) fn structured_overview(
+        &self,
+        id: &str,
+        session: &Session,
+        protocol: &ProtocolSession,
+    ) -> SessionOverview {
+        self.make_session_overview(
+            id,
+            session,
+            protocol.snapshot(),
+            Some(protocol.overview()),
+            || protocol.observed(),
+        )
+    }
+
+    fn make_session_overview(
+        &self,
+        id: &str,
+        session: &Session,
+        snapshot: PtySnapshot,
+        protocol: Option<ProtocolSessionOverview>,
+        observation: impl FnOnce() -> Observability,
+    ) -> SessionOverview {
         let job = session.job_id.as_ref().and_then(|id| self.jobs.get(id));
         let observed = job
             .and_then(|job| job.result.as_ref())
             .map(|result| result.observed.clone())
-            .unwrap_or_else(|| self.observe_session(id, pty));
+            .unwrap_or_else(observation);
         SessionOverview {
             session_id: id.into(),
             label: session.label.clone(),
@@ -181,7 +215,8 @@ impl State {
                 .map(|meta| meta.origin.clone()),
             batch_id: job.and_then(|job| job.batch.clone()),
             waiting_reply: job.is_some_and(|job| job.phase == Phase::GapBlocked),
-            pty: pty.snapshot_with_indicator(self.config.approval.indicator),
+            pty: snapshot,
+            protocol,
         }
     }
 
@@ -205,10 +240,9 @@ impl State {
                 job_id: &job.id,
                 brief_version: job.version,
                 awaiting_approval: job.phase == Phase::AwaitingApproval
-                    || self.pool.get(&job.session_id).is_some_and(|pty| {
-                        pty.snapshot_with_indicator(self.config.approval.indicator)
-                            .awaiting_approval
-                    }),
+                    || self
+                        .live_snapshot(&job.session_id)
+                        .is_some_and(|snapshot| snapshot.awaiting_approval),
             })
             .collect::<Vec<_>>();
         for (workspace, role) in projects {
@@ -291,9 +325,14 @@ impl State {
                 self.pool
                     .get(id)
                     .map(|pty| self.session_overview(id, session, pty))
+                    .or_else(|| {
+                        self.protocols
+                            .get(id)
+                            .map(|protocol| self.structured_overview(id, session, protocol))
+                    })
             })
             .collect();
-        sessions.extend(self.exited.values().map(|(session, _)| session.clone()));
+        sessions.extend(self.exited.values().map(|(session, _, _)| session.clone()));
         let pending_dispatches = self
             .jobs
             .values()

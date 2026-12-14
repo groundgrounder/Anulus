@@ -88,7 +88,13 @@ pub struct TokenTotals {
     pub input: u128,
     pub output: u128,
     pub cache_read: u128,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cache_write: u128,
     pub reasoning: u128,
+}
+
+fn is_zero(value: &u128) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -431,6 +437,7 @@ fn summarize(runs: Vec<&Run>) -> Result<Metrics, StatsError> {
             metrics.tokens.input += u128::from(usage.input_tokens.unwrap_or(0));
             metrics.tokens.output += u128::from(usage.output_tokens.unwrap_or(0));
             metrics.tokens.cache_read += u128::from(usage.cache_read_tokens.unwrap_or(0));
+            metrics.tokens.cache_write += u128::from(usage.cache_write_tokens.unwrap_or(0));
             metrics.tokens.reasoning += u128::from(usage.reasoning_tokens.unwrap_or(0));
             if let Some(cost) = usage.cost_usd {
                 if !cost.is_finite() || cost < 0.0 {
