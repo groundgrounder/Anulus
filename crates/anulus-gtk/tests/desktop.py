@@ -112,7 +112,7 @@ print(json.dumps({"type": "message_end", "message": {"role": "assistant",
     stats = [
         event("SAMPLE", "delivered", "delivery", 1, engine="mock", model="sample-v2",
               model_family="sample", profile="general", duration_sec=24,
-              usage={"input_tokens": 150, "output_tokens": 58, "cost_usd": 0.004}),
+              usage={"input_tokens": 84210, "output_tokens": 22249, "cost_usd": 0.004}),
         event("SAMPLE", "verify_rework", "verify", 2, role="VERIFY", parent_job_id="delivery",
               engine="mock", model="review-v1", model_family="review", profile="verify_cross",
               reason_code="tech_bug", duration_sec=13),
@@ -325,6 +325,12 @@ class Desktop:
         size, variance = geometry.split()
         assert size == "1280x800" and float(variance) > 0.02, geometry
         print(f"{filename} {geometry}", flush=True)
+        return path
+
+    def pixel(self, x, y):
+        with tempfile.NamedTemporaryFile(suffix=".png") as shot:
+            command("magick", "import", "-window", self.wid, shot.name)
+            return command("magick", shot.name, "-crop", f"1x1+{x}+{y}", "+repage", "-format", "%[pixel:p{0,0}]", "info:")
 
     def creds(self, role=None, session=None):
         for path in sorted(self.reports.glob("*.cred")):
@@ -399,15 +405,17 @@ def install_default_editor(root):
 
 
 def default_editor(desktop):
-    desktop.click(1000, 192)
-    desktop.click(1247, 72)
+    desktop.click(1020, 155)
+    desktop.click(1130, 26)
     target = desktop.root / "fallback-argv"
     wait(lambda: target.exists() and target.read_text() == str(desktop.root / "root/src.rs"),
          "desktop default file launcher did not invoke the isolated MIME handler")
-    desktop.click(1252, 28)
-    wait(lambda: desktop.proc.poll() is not None, "application with no active sessions did not exit")
+    # Collapse right sidebar and verify migrated close button exits cleanly.
+    desktop.click(1162, 26)
+    desktop.click(1251, 26)
+    wait(lambda: desktop.proc.poll() is not None, "application with no active sessions did not exit via migrated close button")
     assert desktop.proc.returncode == 0
-    print("default editor: local MIME handler received the exact source path", flush=True)
+    print("default editor: local MIME handler received exact source path and migrated close exited", flush=True)
 
 
 def main():
@@ -453,9 +461,9 @@ def main():
 def open_named_l2(desktop, add_x, add_y, label, expected_workspace):
     before = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L2_INTERACTIVE")}
     desktop.click(add_x, add_y)
-    desktop.click(640, 313)
+    desktop.click(640, 326)
     desktop.type(label)
-    desktop.click(705, 603)
+    desktop.click(835, 228)
     info = wait(
         lambda: next(
             (row for row in desktop.creds("L2_INTERACTIVE")
@@ -470,9 +478,9 @@ def open_named_l2(desktop, add_x, add_y, label, expected_workspace):
 
 def run_handoff(desktop, scheme):
     click = desktop.click
-    origin = open_named_l2(desktop, 255, 224, "origin-l2", "origin")
-    # After origin-l2 opens under origin (+36 px), target's '+' button shifts down.
-    target_fg = open_named_l2(desktop, 255, 294, "target-fg", "target")
+    origin = open_named_l2(desktop, 250, 192, "origin-l2", "origin")
+    # After origin-l2 opens under origin, target's '+' button shifts down to y=278.
+    target_fg = open_named_l2(desktop, 250, 278, "target-fg", "target")
 
     # 1. Pending handoff confirmation: reject first, then approve second.
     declined = desktop.rpc(
@@ -482,7 +490,7 @@ def run_handoff(desktop, scheme):
     )
     assert declined["ok"] and declined["status"] == "awaiting_approval", declined
     desktop.pause()
-    click(114, 153)  # Deny button on the pending handoff strip.
+    click(104, 112)  # Deny button on the pending handoff card.
     wait(
         lambda: any(
             row["job_id"] == declined["job_id"] and row["status"] == "complete"
@@ -499,7 +507,7 @@ def run_handoff(desktop, scheme):
     )
     assert pending["ok"] and pending["status"] == "awaiting_approval", pending
     desktop.pause()
-    click(54, 153)  # Allow button on the pending handoff strip.
+    click(49, 112)  # Allow button on the pending handoff card.
     handoff = wait(lambda: next(desktop.creds("L2_HANDOFF"), None), "L2_HANDOFF did not start")
     wait(lambda: desktop.ready(handoff), "L2_HANDOFF did not become ready")
 
@@ -520,17 +528,17 @@ def run_handoff(desktop, scheme):
     )
     assert l3["ok"] and l3["status"] == "awaiting_approval", l3
     desktop.pause()
-    click(54, 153)  # Allow L3 dispatch.
+    click(49, 112)  # Allow L3 dispatch.
     l3_cred = wait(lambda: next(desktop.creds("L3"), None), "handoff child L3 did not start")
     l3_ready = wait(lambda: desktop.ready(l3_cred), "handoff child L3 did not become ready")
     assert "target-repo-handoff-" in l3_ready["cwd"], l3_ready
 
     # 4. Click the outbound handoff shortcut row under origin -> switches to L2_HANDOFF (target cwd).
     desktop.pause()
-    click(110, 294)
+    click(110, 280)
     desktop.pause()
-    click(1000, 190)  # Open src.rs in right pane (follows L2_HANDOFF cwd = target).
-    click(1247, 72)   # External open verifies right pane cwd is target.
+    click(1020, 140)  # Open src.rs in right pane (follows L2_HANDOFF cwd = target).
+    click(1130, 26)   # External open verifies right pane cwd is target.
     ext = desktop.root / "external-argv"
     wait(lambda: ext.exists() and ext.read_text() == str(desktop.root / "target/src.rs"),
          "clicking handoff shortcut did not switch to L2_HANDOFF in target")
@@ -538,15 +546,15 @@ def run_handoff(desktop, scheme):
     desktop.capture(f"handoff-{scheme}.png")
 
     # 5. Click top '返回上级' button -> jumps directly back to origin L2_INTERACTIVE.
-    click(726, 72)
+    click(832, 26)
     desktop.pause()
-    click(1000, 190)
-    click(1247, 72)
+    click(1020, 140)
+    click(1130, 26)
     wait(lambda: ext.exists() and ext.read_text() == str(desktop.root / "origin/src.rs"),
          "ReturnBtn from L2_HANDOFF did not jump back to origin L2_INTERACTIVE")
 
     # Clean exit with active sessions confirmation.
-    click(1252, 28)
+    click(1252, 26)
     click(705, 452)
     wait(lambda: desktop.proc.poll() is not None, "handoff window did not confirm exit")
     assert desktop.proc.returncode == 0
@@ -560,16 +568,16 @@ def run_handoff(desktop, scheme):
 
 def launch_override(desktop, role, force, engine, expected, label=None):
     before = {info["ANULUS_SESSION_ID"] for info in desktop.creds(role)}
-    desktop.click(255, 152)
+    desktop.click(250, 108)
     if label:
-        desktop.click(640, 313)
+        desktop.click(640, 326)
         desktop.type(label)
     if engine:
-        desktop.click(743, 423)
+        desktop.click(740, 434)
         desktop.key(*(["Down"] * engine), "Return")
-    desktop.click(743, 533)
+    desktop.click(740, 542)
     desktop.key(*(["Down"] * force), "Return")
-    desktop.click(705, 603)
+    desktop.click(835, 228)
     child = wait(lambda: next((info for info in desktop.creds(role)
                               if info["ANULUS_SESSION_ID"] not in before), None), "override session did not open")
     result = wait(lambda: desktop.ready(child), "override session did not become ready")
@@ -583,10 +591,14 @@ def launch_override(desktop, role, force, engine, expected, label=None):
 def run(desktop, scheme):
     # Coordinates refer to the 1280 × 800 private X11 client area with the pinned theme.
     click, key = desktop.click, desktop.key
-    click(256, 294)
-    click(640, 313)
+    if scheme == "light":
+        desktop.capture("welcome-light.png")
+    click(250, 252)
+    click(640, 326)
     desktop.type("custom-l2")
-    click(705, 603)
+    if scheme == "light":
+        desktop.capture("new-session.png")
+    click(835, 228)
     parent = wait(lambda: next(desktop.creds("L2_INTERACTIVE"), None), "session did not open")
     process = wait(lambda: desktop.ready(parent), "session did not become ready")
     assert process["proxy"] is None
@@ -596,39 +608,42 @@ def run(desktop, scheme):
     source = desktop.root / "area/src.rs"
     original = source.read_text()
 
-    click(395, 154)
+    click(395, 116)
     desktop.type("// regex ", submit=False)
     key("ctrl+s")
     wait(lambda: source.read_text().splitlines()[3].startswith("// regex pub fn"), "regex did not move editor to line 4 or save")
-    click(320, 177)
+    click(330, 138)
     desktop.type("// osc ", submit=False)
     key("ctrl+s")
     wait(lambda: source.read_text().splitlines()[6].startswith("    title") is False, "OSC did not save at line 7")
     assert source.read_text().splitlines()[6].startswith("// osc     title")
-    click(1247, 72)
+    click(1130, 26)
     target = desktop.root / "external-argv"
     wait(lambda: target.exists() and target.read_text() == str(source), "external editor argv differed")
     print(f"{scheme}: regex line 4, OSC 8 line 7, Ctrl+S, external editor argv", flush=True)
 
     source.write_text(original.replace("load_note", "read_note"))
     time.sleep(1.0)
-    click(320, 177)
+    click(330, 138)
     desktop.type("// local ", submit=False)
     external = original.replace("load_note", "open_note")
     source.write_text(external)
     time.sleep(1.0)
     key("ctrl+s")
     assert source.read_text() == external
-    desktop.capture(f"test-conflict-{scheme}.png")
-    click(1074, 180)
-    click(1210, 72)
+    if scheme == "light":
+        desktop.capture("file-conflict.png")
+    else:
+        desktop.capture(f"test-conflict-{scheme}.png")
+    click(1078, 125)
+    click(1096, 26)
     wait(lambda: "read_note" in source.read_text() and "// local" in source.read_text(),
          "keeping and then saving the edit did not preserve the refreshed baseline")
     source.write_text(original)
     time.sleep(1.0)
     print(f"{scheme}: external refresh, non-destructive conflict, keep and save", flush=True)
 
-    desktop.drag(284, 223, 370)
+    desktop.drag(293, 190, 382)
     key("ctrl+shift+c")
     key("ctrl+shift+v")
     key("Return")
@@ -654,22 +669,35 @@ def run(desktop, scheme):
     key("ctrl+0")
     desktop.type("SIZE", submit=True)
     assert int(wait(lambda: geometry.exists() and geometry.read_text(), "reset did not resize PTY")) == cols
-    click(28, 27)
-    click(28, 27)
-    click(1138, 27)
-    click(1138, 27)
-    desktop.drag(278, 610, 310)
-    desktop.drag(930, 610, 907)
+
+    # Verify collapsing and restoring left/right sidebars migrates expand toggles and window controls cleanly.
+    sidebar_bg = desktop.pixel(50, 500)
+    view_bg = desktop.pixel(640, 500)
+    assert sidebar_bg != view_bg, (sidebar_bg, view_bg)
+    assert desktop.pixel(942, 40) == sidebar_bg, "right headerbar not in sidebar color"
+    click(30, 26)
+    assert desktop.pixel(50, 500) == view_bg, "left sidebar did not collapse"
+    click(1162, 26)
+    assert desktop.pixel(942, 40) == view_bg, "right sidebar did not collapse"
+    if scheme == "light":
+        desktop.capture("collapsed-sidebars-light.png")
+    click(30, 26)
+    assert desktop.pixel(50, 500) == sidebar_bg, "left sidebar did not restore from middle expand toggle"
+    click(1162, 26)
+    assert desktop.pixel(942, 40) == sidebar_bg, "right sidebar did not restore from middle expand toggle"
+
+    desktop.drag(274, 610, 306)
+    desktop.drag(934, 610, 908)
     desktop.capture(f"test-resize-{scheme}.png")
-    desktop.drag(310, 610, 278)
-    desktop.drag(907, 610, 930)
-    print(f"{scheme}: GTK input, zoom grid {cols} → {smaller} → {cols}, pane controls", flush=True)
+    desktop.drag(306, 610, 274)
+    desktop.drag(908, 610, 934)
+    print(f"{scheme}: GTK input, zoom grid {cols} → {smaller} → {cols}, pane controls and collapse migration", flush=True)
 
     first = desktop.dispatch(parent, "a")
     second = desktop.dispatch(parent, "b")
     desktop.pause()
-    click(54, 153)
-    click(54, 153)
+    click(49, 112)
+    click(49, 112)
     a = wait(lambda: next(desktop.creds(session=first["session_id"]), None), "first dispatch not approved")
     b = wait(lambda: next(desktop.creds(session=second["session_id"]), None), "second dispatch not approved")
     wait(lambda: desktop.ready(a) and desktop.ready(b), "dispatched sessions did not start")
@@ -687,36 +715,36 @@ def run(desktop, scheme):
     assert result["ok"], result
     wait(lambda: desktop.rpc(parent, "status")["batches"][0]["complete"] == 1, "batch never reached 1/2")
     desktop.pause()
-    click(43, 361)
+    click(65, 326)
     desktop.capture(f"test-batch-{scheme}.png")
 
-    click(104, 385)
-    click(989, 120)
-    click(1247, 72)
+    click(110, 360)
+    click(1020, 74)
+    click(1130, 26)
     wait(lambda: target.exists() and target.read_text().startswith(str(desktop.root / "checkout")),
          "child shortcut did not switch the source workspace")
-    click(753, 72)
-    click(392, 188)
+    click(746, 26)
+    click(395, 166)
     desktop.capture(f"main-{scheme}.png")
     print(f"{scheme}: L2 ⇄ L3 stack navigation", flush=True)
     if scheme == "light":
-        click(42, 775)
+        click(45, 775)
         desktop.capture("settings.png")
-        click(902, 231)
-        click(902, 343)
-        click(902, 455)
-        click(356, 127)
+        click(894, 248)
+        click(894, 304)
+        click(894, 418)
+        click(915, 144)
         wait(lambda: not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"], "settings not saved")
         settings = tomllib.loads(desktop.config.read_text())
         assert settings["approval"]["indicator"] is False, settings["approval"]
         assert settings["proxy"]["strict_direct"] is False
         print("light: dispatch confirmation, approval indicator and direct mode saved atomically", flush=True)
-        click(113, 775)
+        click(118, 775)
         desktop.capture("stats.png")
-        click(992, 400)
+        click(985, 454)
         desktop.capture("test-family-light.png")
-        for x, suffix in [(286, "json"), (357, "csv"), (438, "md")]:
-            click(x, 113)
+        for x, suffix in [(786, "json"), (850, "csv"), (930, "md")]:
+            click(x, 114)
             destination = desktop.root / f"report.{suffix}"
             key("ctrl+a")
             desktop.type(str(destination))
@@ -730,7 +758,7 @@ def run(desktop, scheme):
         key("Escape")
         click(630, 460)
         desktop.type("CLEAR", submit=True)
-        click(816, 72)
+        click(824, 26)
         wait(lambda: (desktop.reports / "receipt").exists(), "manual inbox delivery did not reach the parent PTY")
         print("light: deferred receipt delivered to the original session", flush=True)
         launch_override(desktop, "L1", force=1, engine=0, expected="http://127.0.0.1:9", label="proxy-on")
@@ -740,13 +768,15 @@ def run(desktop, scheme):
                           tier="strict", execution_cwd=str(desktop.root / "checkout/a"), auto_verify=False)
         assert hot["ok"] and hot["status"] == "running", hot
         print("light: existing host applied dispatch confirmation change without restart", flush=True)
-    click(1252, 28)
+    click(1252, 26)
     desktop.capture(f"test-close-{scheme}.png")
     click(573, 452)
     assert desktop.proc.poll() is None
-    click(1252, 28)
+    # Collapse right sidebar and confirm migrated close button also triggers active-session protection.
+    click(1162, 26)
+    click(1251, 26)
     click(705, 452)
-    wait(lambda: desktop.proc.poll() is not None, "application did not confirm exit")
+    wait(lambda: desktop.proc.poll() is not None, "application did not confirm exit via migrated close button")
     assert desktop.proc.returncode == 0
     socket = Path(parent["ANULUS_BUS_ADDR"].removeprefix("unix://"))
     assert not socket.exists() and not socket.parent.exists()

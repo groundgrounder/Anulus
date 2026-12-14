@@ -441,14 +441,56 @@ fn paths_colors_syntax_and_external_editing() {
         sidebar::session_display_name(&session_base, false),
         "前端审校"
     );
-    assert!(window::context_label(&session_base).starts_with("前端审校 · "));
+    assert_eq!(window::empty_header_title(), ("Anulus", ""));
+    assert_eq!(
+        window::header_title(&session_base),
+        (
+            "前端审校".to_owned(),
+            "area · 二级工作区 · custom-cli · model-v1".to_owned()
+        )
+    );
+    assert!(!window::can_sign_off(&session_base));
+
     let mut unlabeled = session_base.clone();
     unlabeled.label = Some("   ".into());
     assert_eq!(
         sidebar::session_display_name(&unlabeled, false),
         "custom-cli"
     );
-    assert!(!window::context_label(&unlabeled).starts_with(" · "));
+    assert_eq!(
+        window::header_title(&unlabeled),
+        (
+            "custom-cli".to_owned(),
+            "area · 二级工作区 · custom-cli · model-v1".to_owned()
+        )
+    );
+    let mut no_model = unlabeled.clone();
+    no_model.model = None;
+    no_model.requested_model = None;
+    assert_eq!(
+        window::header_title(&no_model),
+        (
+            "custom-cli".to_owned(),
+            "area · 二级工作区 · custom-cli".to_owned()
+        )
+    );
+
+    let mut l3_task = unlabeled.clone();
+    l3_task.role = anulus_core::Role::L3;
+    l3_task.task_id = Some("TASK-1".into());
+    assert!(window::can_sign_off(&l3_task));
+
+    let mut verify_task = unlabeled.clone();
+    verify_task.role = anulus_core::Role::Verify;
+    verify_task.task_id = Some("TASK-1".into());
+    assert!(window::can_sign_off(&verify_task));
+    assert_eq!(
+        window::header_title(&verify_task),
+        (
+            "独立验收 · TASK-1".to_owned(),
+            "area · 独立验收 · custom-cli · model-v1".to_owned()
+        )
+    );
 
     let mut handoff = unlabeled;
     handoff.role = anulus_core::Role::L2Handoff;
@@ -464,7 +506,76 @@ fn paths_colors_syntax_and_external_editing() {
         sidebar::session_display_name(&handoff, true),
         "跨区受理 · target"
     );
-    assert!(window::context_label(&handoff).starts_with("跨区受理 · target · "));
+    assert_eq!(
+        window::header_title(&handoff),
+        (
+            "跨区受理 · origin".to_owned(),
+            "target · 跨区受理 · custom-cli · model-v1".to_owned()
+        )
+    );
+    assert!(!window::can_sign_off(&handoff));
+
+    assert_eq!(views::format_grouped(0u64), "0");
+    assert_eq!(views::format_grouped(7u64), "7");
+    assert_eq!(views::format_grouped(999u64), "999");
+    assert_eq!(views::format_grouped(1_000u64), "1,000");
+    assert_eq!(views::format_grouped(106_459u64), "106,459");
+    assert_eq!(views::format_grouped(1_000_000u128), "1,000,000");
+    assert_eq!(views::format_grouped(12_345_678_901u128), "12,345,678,901");
+
+    let ws_root = Path::new("/ws/area");
+    assert_eq!(
+        editor::header_titles(None, None, false),
+        ("文件".to_owned(), String::new())
+    );
+    assert_eq!(
+        editor::header_titles(Some(ws_root), None, false),
+        ("area".to_owned(), String::new())
+    );
+    assert_eq!(
+        editor::header_titles(Some(ws_root), Some(Path::new("/ws/area/src.rs")), false),
+        ("src.rs".to_owned(), "area".to_owned())
+    );
+    assert_eq!(
+        editor::header_titles(Some(ws_root), Some(Path::new("/ws/area/src.rs")), true),
+        ("• src.rs".to_owned(), "area".to_owned())
+    );
+    assert_eq!(
+        editor::header_titles(
+            Some(ws_root),
+            Some(Path::new("/ws/area/src/ui/window.rs")),
+            false
+        ),
+        ("window.rs".to_owned(), "src/ui".to_owned())
+    );
+    assert_eq!(
+        editor::header_titles(
+            Some(ws_root),
+            Some(Path::new("/ws/area/src/ui/window.rs")),
+            true
+        ),
+        ("• window.rs".to_owned(), "src/ui".to_owned())
+    );
+    assert_eq!(
+        editor::header_titles(Some(ws_root), Some(Path::new("/other/dir/note.md")), true),
+        ("• note.md".to_owned(), "/other/dir".to_owned())
+    );
+    assert_eq!(
+        editor::file_icon_name(Path::new("src"), true),
+        "folder-symbolic"
+    );
+    assert_eq!(
+        editor::file_icon_name(Path::new("src/main.rs"), false),
+        "document-properties-symbolic"
+    );
+    assert_eq!(
+        editor::file_icon_name(Path::new("config.toml"), false),
+        "document-properties-symbolic"
+    );
+    assert_eq!(
+        editor::file_icon_name(Path::new("README.md"), false),
+        "text-x-generic-symbolic"
+    );
 
     let real_file = root.join("demo.rs");
     fs::write(&real_file, "fn main() {}\n").unwrap();
