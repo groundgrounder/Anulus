@@ -424,6 +424,7 @@ fn paths_colors_syntax_and_external_editing() {
         governance_workspace: None,
         parent_session_id: None,
         parent_job_id: None,
+        handoff_origin: None,
         batch_id: None,
         waiting_reply: false,
         pty: anulus_core::runtime::PtySnapshot {
@@ -441,13 +442,29 @@ fn paths_colors_syntax_and_external_editing() {
         "前端审校"
     );
     assert!(window::context_label(&session_base).starts_with("前端审校 · "));
-    let mut unlabeled = session_base;
+    let mut unlabeled = session_base.clone();
     unlabeled.label = Some("   ".into());
     assert_eq!(
         sidebar::session_display_name(&unlabeled, false),
         "custom-cli"
     );
     assert!(!window::context_label(&unlabeled).starts_with(" · "));
+
+    let mut handoff = unlabeled;
+    handoff.role = anulus_core::Role::L2Handoff;
+    handoff.workspace = "target".into();
+    handoff.task_id = Some("HO-1234abcd".into());
+    handoff.handoff_origin = Some("origin".into());
+    assert_eq!(i18n::role(anulus_core::Role::L2Handoff), "跨区受理");
+    assert_eq!(
+        sidebar::session_display_name(&handoff, false),
+        "跨区受理 · origin"
+    );
+    assert_eq!(
+        sidebar::session_display_name(&handoff, true),
+        "跨区受理 · target"
+    );
+    assert!(window::context_label(&handoff).starts_with("跨区受理 · target · "));
 
     let real_file = root.join("demo.rs");
     fs::write(&real_file, "fn main() {}\n").unwrap();

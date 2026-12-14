@@ -22,6 +22,7 @@ resources! {
     L1Section => "一级工作区",
     L2Section => "二级工作区",
     L3Section => "三级工作区",
+    HandoffLabel => "跨区受理",
     VerifyLabel => "独立验收",
     SettingsTitle => "设置",
     StatsTitle => "统计",
@@ -146,7 +147,8 @@ pub fn status(status: anulus_core::ledger::TaskStatus) -> &'static str {
 pub fn role(role: anulus_core::Role) -> &'static str {
     text(match role {
         anulus_core::Role::L1 => Key::L1Section,
-        anulus_core::Role::L2Interactive | anulus_core::Role::L2Handoff => Key::L2Section,
+        anulus_core::Role::L2Interactive => Key::L2Section,
+        anulus_core::Role::L2Handoff => Key::HandoffLabel,
         anulus_core::Role::L3 => Key::L3Section,
         anulus_core::Role::Verify => Key::VerifyLabel,
     })

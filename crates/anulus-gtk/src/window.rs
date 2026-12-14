@@ -444,6 +444,8 @@ impl Window {
                 (
                     &session.session_id,
                     &session.label,
+                    session.role,
+                    &session.handoff_origin,
                     sidebar::session_state(session),
                     session.pty.pending_inbox_count,
                 )

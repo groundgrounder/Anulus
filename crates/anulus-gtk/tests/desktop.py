@@ -162,15 +162,107 @@ profile = "loopback"
     return config
 
 
+def prepare_handoff(root):
+    for folder in (
+        "root/runs",
+        "origin/handoffs",
+        "origin/reports",
+        "target/prompts",
+        "target/reports",
+    ):
+        (root / folder).mkdir(parents=True)
+    repo = root / "target-repo"
+    repo.mkdir()
+    for git_args in (
+        ("init", "-b", "main"),
+        ("config", "user.name", "Anulus Test"),
+        ("config", "user.email", "test@example.invalid"),
+    ):
+        subprocess.run(["git", "-C", str(repo), *git_args], check=True, capture_output=True)
+    snippet = (
+        "// 跨区受理示例\n"
+        "pub fn status_text() -> &'static str {\n"
+        '    "ok"\n'
+        "}\n"
+    )
+    (repo / "src.rs").write_text(snippet)
+    subprocess.run(["git", "-C", str(repo), "add", "src.rs"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "initial commit"],
+        check=True,
+        capture_output=True,
+    )
+    (root / "root/src.rs").write_text(snippet)
+    (root / "origin/src.rs").write_text(snippet)
+    (root / "target/src.rs").write_text(snippet)
+    (root / "origin/handoffs/2026-12-14-to-target-repro.md").write_text(
+        "# 现象报告\n\n跨区复现步骤与观察。\n"
+    )
+    (root / "target/prompts/FIX-01-v1.md").write_text("# 跨区修复任务书\n")
+    mock = root / "mock_engine.py"
+    source = BASE_MOCK.read_text()
+    source = source.replace(
+        'print("MOCK READY", flush=True)',
+        r'''with (directory / (os.environ["ANULUS_SESSION_ID"] + ".ready")).open("w") as state:
+    json.dump({"role": os.environ["ANULUS_ROLE"], "workspace": os.environ["ANULUS_WORKSPACE"],
+               "cwd": os.environ["ANULUS_EXECUTION_CWD"], "pid": os.getpid()}, state)
+sys.stdout.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[1;36m跨区离线会话已连接\x1b[0m\r\n\r\n")
+sys.stdout.write(f"角色  {os.environ['ANULUS_ROLE']}  工作区  {os.environ['ANULUS_WORKSPACE']}\r\n")
+sys.stdout.write("文件  src.rs:2\r\n")
+sys.stdout.write("\r\n正在等待指令\r\n")
+sys.stdout.flush()''',
+    ).replace(
+        '    if message == "ECHO TOKEN":',
+        r'''    if message == "FG-PING":
+        (directory / "fg-alive").write_text(os.environ["ANULUS_SESSION_ID"])
+    elif message == "ECHO TOKEN":''',
+    )
+    mock.write_text(source)
+    editor = root / "mock-editor.sh"
+    editor.write_text('printf "%s" "$2" > "$1"\n')
+    config = root / "config.toml"
+    config.write_text(f"""
+confirm_before_dispatch = true
+external_editor = ["sh", {json.dumps(str(editor))}, {json.dumps(str(root / 'external-argv'))}]
+[level1]
+id = "daily"
+path = "root"
+[[level2]]
+id = "origin"
+path = "origin"
+[[level2]]
+id = "target"
+path = "target"
+[[level3]]
+id = "target/repo"
+path = "target-repo"
+level2 = "target"
+
+[engines.omp]
+program = "python3"
+tui_args = ["-u", {json.dumps(str(mock))}, {json.dumps(str(root / 'target/reports'))}, "sample-v2"]
+default_family = "sample"
+
+[profiles]
+general = [{{engine = "omp"}}]
+handoff = [{{engine = "omp"}}]
+""")
+    return config
+
+
 class Desktop:
-    def __init__(self, root, scheme, output, fallback=False):
+    def __init__(self, root, scheme, output, fallback=False, handoff=False):
         self.root = root
         self.output = output
-        self.reports = root / "area/reports"
-        self.config = prepare(root)
-        if fallback:
-            self.config.write_text(re.sub(r"^external_editor = .*\n", "", self.config.read_text(), flags=re.M))
-            install_default_editor(root)
+        if handoff:
+            self.reports = root / "target/reports"
+            self.config = prepare_handoff(root)
+        else:
+            self.reports = root / "area/reports"
+            self.config = prepare(root)
+            if fallback:
+                self.config.write_text(re.sub(r"^external_editor = .*\n", "", self.config.read_text(), flags=re.M))
+                install_default_editor(root)
 
         target = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "debug"
         self.cli = target / "anulus"
@@ -322,9 +414,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--default-editor-only", action="store_true")
+    parser.add_argument("--handoff-only", action="store_true")
     args = parser.parse_args()
     check_x11()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.handoff_only:
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                desktop = Desktop(Path(root), scheme, args.output, handoff=True)
+                try:
+                    run_handoff(desktop, scheme)
+                finally:
+                    desktop.close()
+        return
     if not args.default_editor_only:
         for scheme in ("light", "dark"):
             with tempfile.TemporaryDirectory() as root:
@@ -333,12 +435,127 @@ def main():
                     run(desktop, scheme)
                 finally:
                     desktop.close()
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                desktop = Desktop(Path(root), scheme, args.output, handoff=True)
+                try:
+                    run_handoff(desktop, scheme)
+                finally:
+                    desktop.close()
     with tempfile.TemporaryDirectory() as root:
         desktop = Desktop(Path(root), "light", args.output, fallback=True)
         try:
             default_editor(desktop)
         finally:
             desktop.close()
+
+
+def open_named_l2(desktop, add_x, add_y, label, expected_workspace):
+    before = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L2_INTERACTIVE")}
+    desktop.click(add_x, add_y)
+    desktop.click(640, 313)
+    desktop.type(label)
+    desktop.click(705, 603)
+    info = wait(
+        lambda: next(
+            (row for row in desktop.creds("L2_INTERACTIVE")
+             if row["ANULUS_SESSION_ID"] not in before and row["ANULUS_WORKSPACE"] == expected_workspace),
+            None,
+        ),
+        f"{expected_workspace} session did not open",
+    )
+    wait(lambda: desktop.ready(info), f"{expected_workspace} session did not become ready")
+    return info
+
+
+def run_handoff(desktop, scheme):
+    click = desktop.click
+    origin = open_named_l2(desktop, 255, 224, "origin-l2", "origin")
+    # After origin-l2 opens under origin (+36 px), target's '+' button shifts down.
+    target_fg = open_named_l2(desktop, 255, 294, "target-fg", "target")
+
+    # 1. Pending handoff confirmation: reject first, then approve second.
+    declined = desktop.rpc(
+        origin, "handoff", target_workspace="target",
+        handoff_path="handoffs/2026-12-14-to-target-repro.md",
+        kind="bug_report", summary="first attempt",
+    )
+    assert declined["ok"] and declined["status"] == "awaiting_approval", declined
+    desktop.pause()
+    click(114, 153)  # Deny button on the pending handoff strip.
+    wait(
+        lambda: any(
+            row["job_id"] == declined["job_id"] and row["status"] == "complete"
+            for row in desktop.rpc(origin, "status")["jobs"]
+        ),
+        "declined handoff did not complete",
+    )
+    assert not list(desktop.creds("L2_HANDOFF"))
+
+    pending = desktop.rpc(
+        origin, "handoff", target_workspace="target",
+        handoff_path="handoffs/2026-12-14-to-target-repro.md",
+        kind="bug_report", summary="cross-workspace repro",
+    )
+    assert pending["ok"] and pending["status"] == "awaiting_approval", pending
+    desktop.pause()
+    click(54, 153)  # Allow button on the pending handoff strip.
+    handoff = wait(lambda: next(desktop.creds("L2_HANDOFF"), None), "L2_HANDOFF did not start")
+    wait(lambda: desktop.ready(handoff), "L2_HANDOFF did not become ready")
+
+    # 2. Target foreground L2_INTERACTIVE remains selected and uninterrupted.
+    click(580, 330)
+    desktop.type("FG-PING", submit=True)
+    wait(
+        lambda: (desktop.reports / "fg-alive").exists()
+        and (desktop.reports / "fg-alive").read_text() == target_fg["ANULUS_SESSION_ID"],
+        "target foreground L2_INTERACTIVE was interrupted by L2_HANDOFF",
+    )
+
+    # 3. L2_HANDOFF dispatches a write L3 into target/repo (auto sibling worktree).
+    l3 = desktop.rpc(
+        handoff, "dispatch", role="L3", task_id="FIX-01", brief_version="v1",
+        tier="standard", execution_cwd=str(desktop.root / "target-repo"),
+        access_mode="write", auto_verify=False,
+    )
+    assert l3["ok"] and l3["status"] == "awaiting_approval", l3
+    desktop.pause()
+    click(54, 153)  # Allow L3 dispatch.
+    l3_cred = wait(lambda: next(desktop.creds("L3"), None), "handoff child L3 did not start")
+    l3_ready = wait(lambda: desktop.ready(l3_cred), "handoff child L3 did not become ready")
+    assert "target-repo-handoff-" in l3_ready["cwd"], l3_ready
+
+    # 4. Click the outbound handoff shortcut row under origin -> switches to L2_HANDOFF (target cwd).
+    desktop.pause()
+    click(110, 294)
+    desktop.pause()
+    click(1000, 190)  # Open src.rs in right pane (follows L2_HANDOFF cwd = target).
+    click(1247, 72)   # External open verifies right pane cwd is target.
+    ext = desktop.root / "external-argv"
+    wait(lambda: ext.exists() and ext.read_text() == str(desktop.root / "target/src.rs"),
+         "clicking handoff shortcut did not switch to L2_HANDOFF in target")
+    ext.unlink()
+    desktop.capture(f"handoff-{scheme}.png")
+
+    # 5. Click top '返回上级' button -> jumps directly back to origin L2_INTERACTIVE.
+    click(726, 72)
+    desktop.pause()
+    click(1000, 190)
+    click(1247, 72)
+    wait(lambda: ext.exists() and ext.read_text() == str(desktop.root / "origin/src.rs"),
+         "ReturnBtn from L2_HANDOFF did not jump back to origin L2_INTERACTIVE")
+
+    # Clean exit with active sessions confirmation.
+    click(1252, 28)
+    click(705, 452)
+    wait(lambda: desktop.proc.poll() is not None, "handoff window did not confirm exit")
+    assert desktop.proc.returncode == 0
+    socket = Path(origin["ANULUS_BUS_ADDR"].removeprefix("unix://"))
+    assert not socket.exists() and not socket.parent.exists()
+    for state in desktop.reports.glob("*.ready"):
+        pid = json.loads(state.read_text())["pid"]
+        assert not Path(f"/proc/{pid}").exists(), pid
+    print(f"{scheme}: handoff confirmation, target fg preserved, shortcut jump and return to parent", flush=True)
 
 
 def launch_override(desktop, role, force, engine, expected, label=None):

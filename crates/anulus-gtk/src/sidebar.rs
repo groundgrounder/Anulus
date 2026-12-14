@@ -11,12 +11,19 @@ pub fn render(window: &Rc<Window>, overview: &HostOverview) {
     for pending in &overview.pending_dispatches {
         let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         strip.add_css_class("notice");
-        let label = label(&format!(
-            "{} · {}",
-            text(Key::DispatchLabel),
-            pending.task_id
-        ));
-        label.set_tooltip_text(Some(&pending.target));
+        let (headline, tip) = if pending.role == Role::L2Handoff {
+            (
+                format!("{} · {}", text(Key::HandoffLabel), pending.target),
+                pending.task_id.as_str(),
+            )
+        } else {
+            (
+                format!("{} · {}", text(Key::DispatchLabel), pending.task_id),
+                pending.target.as_str(),
+            )
+        };
+        let label = label(&headline);
+        label.set_tooltip_text(Some(tip));
         strip.append(&label);
         let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         for (key, allow) in [(Key::AllowBtn, true), (Key::DenyBtn, false)] {
@@ -100,10 +107,12 @@ fn workspace_rows(
     head.append(&add);
     section.append(&head);
 
-    let open = overview
+    let mut open: Vec<&SessionOverview> = overview
         .sessions
         .iter()
-        .filter(|session| session.workspace == id);
+        .filter(|session| session.workspace == id)
+        .collect();
+    open.sort_by_key(|session| session.role == Role::L2Handoff);
     for session in open {
         section.append(&session_row(window, session, false));
         if workspace.role != Role::L2Interactive {
@@ -252,6 +261,20 @@ pub fn session_display_name(session: &SessionOverview, child: bool) -> String {
         .filter(|value| !value.is_empty())
     {
         return custom.to_owned();
+    }
+    if session.role == Role::L2Handoff {
+        let detail = if child {
+            Some(session.workspace.as_str())
+        } else {
+            session
+                .handoff_origin
+                .as_deref()
+                .or(session.task_id.as_deref())
+        };
+        return match detail {
+            Some(detail) => format!("{} · {detail}", text(Key::HandoffLabel)),
+            None => text(Key::HandoffLabel).to_owned(),
+        };
     }
     match &session.task_id {
         Some(task) if session.role == Role::Verify => {
