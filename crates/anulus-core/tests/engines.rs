@@ -229,7 +229,7 @@ fn native_mode_preserves_host_env_real_cwd_and_delivers_initial_prompt() {
         },
         &project,
         &executable,
-        env,
+        env.clone(),
         &ProxyPlan::Inherit,
         LaunchOptions {
             home_mode: HomeMode::Native,
@@ -245,6 +245,62 @@ fn native_mode_preserves_host_env_real_cwd_and_delivers_initial_prompt() {
         custom_arg.argv().last().unwrap().to_string_lossy(),
         format!("--prompt={prompt}")
     );
+
+    // Explicit initial_prompt_arg disables AgyMcpWarmup to prevent command collision.
+    for initial_prompt in [Some(prompt), None] {
+        let agy_custom = EngineLaunchPlan::prepare_with_options(
+            EngineAdapter::Agy,
+            LaunchSpec {
+                program: "agy".into(),
+                args: Vec::new(),
+            },
+            &project,
+            &executable,
+            env.clone(),
+            &ProxyPlan::Inherit,
+            LaunchOptions {
+                home_mode: HomeMode::Native,
+                launch_mode: LaunchMode::Tui,
+                initial_prompt,
+                initial_prompt_arg: Some("-i"),
+                observe_home: Some(root.path()),
+            },
+        )
+        .unwrap();
+        assert!(!agy_custom.agy_mcp_warmup);
+        assert_eq!(
+            agy_custom.prompt_delivered_via_cli,
+            initial_prompt.is_some()
+        );
+    }
+
+    // Explicit --session-id on OMP is preserved without injecting a duplicate random UUID.
+    let omp_custom_id = EngineLaunchPlan::prepare_with_options(
+        EngineAdapter::Omp,
+        LaunchSpec {
+            program: "omp".into(),
+            args: vec!["--session-id=custom-omp-session".into()],
+        },
+        &project,
+        &executable,
+        env,
+        &ProxyPlan::Inherit,
+        LaunchOptions {
+            home_mode: HomeMode::Native,
+            launch_mode: LaunchMode::Tui,
+            initial_prompt: None,
+            initial_prompt_arg: None,
+            observe_home: Some(root.path()),
+        },
+    )
+    .unwrap();
+    let session_id_flags: Vec<_> = omp_custom_id
+        .argv()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .filter(|arg| arg == "--session-id" || arg.starts_with("--session-id="))
+        .collect();
+    assert_eq!(session_id_flags, vec!["--session-id=custom-omp-session"]);
 }
 
 #[test]

@@ -436,3 +436,143 @@ fn gui_write_user_bypasses_state_lock_and_ledger_cache_tracks_changes() {
         );
     }
 }
+
+#[test]
+fn gui_overview_tracks_pending_and_active_handoff_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    for path in [
+        "root",
+        "origin/handoffs",
+        "target/prompts",
+        "target/reports",
+        "repo",
+    ] {
+        fs::create_dir_all(root.path().join(path)).unwrap();
+    }
+    fs::write(
+        root.path()
+            .join("origin/handoffs/2026-12-14-to-target-bug.md"),
+        "# Phenomenon\n",
+    )
+    .unwrap();
+    let script = root.path().join("loop.py");
+    fs::write(
+        &script,
+        r#"import os, sys, tty
+tty.setraw(0)
+print("PTY-READY", flush=True)
+while True:
+    ch = os.read(0, 1)
+    if not ch:
+        break
+"#,
+    )
+    .unwrap();
+    let config_text = format!(
+        r#"confirm_before_dispatch = true
+[level1]
+id = "root"
+path = "root"
+[[level2]]
+id = "origin"
+path = "origin"
+[[level2]]
+id = "target"
+path = "target"
+[[level3]]
+id = "target/repo"
+path = "repo"
+level2 = "target"
+[engines.mock]
+program = "python3"
+tui_args = ["-u", {script:?}]
+[profiles]
+general = [{{engine = "mock"}}]
+"#
+    );
+    let config_path = root.path().join("config.toml");
+    fs::write(&config_path, config_text).unwrap();
+    let config = Config::load(&config_path, root.path()).unwrap();
+    let host = AnulusHost::new(
+        config,
+        HostOptions::new("sample", "/bin/false".into(), root.path().into()),
+    )
+    .unwrap();
+    let origin = host
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            "origin",
+            "general",
+        ))
+        .unwrap();
+    wait(|| {
+        host.terminal_output(&origin)
+            .is_some_and(|out| String::from_utf8_lossy(&out).contains("PTY-READY"))
+    });
+    let identity = Identity {
+        session_id: origin.clone(),
+        role: Role::L2Interactive,
+        workspace: "origin".into(),
+    };
+    let pending = host.state.lock().unwrap().call(
+        &identity,
+        Tool::AnulusHandoff,
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "bug_report",
+            "summary": "repro"
+        }),
+    );
+    assert_eq!(pending["ok"], true, "{pending}");
+    assert_eq!(pending["status"], "awaiting_approval");
+    let overview = host.overview_status().unwrap();
+    assert_eq!(overview.pending_dispatches.len(), 1);
+    assert_eq!(overview.pending_dispatches[0].role, Role::L2Handoff);
+    assert_eq!(overview.pending_dispatches[0].target, "target");
+    assert_eq!(overview.pending_dispatches[0].parent_session_id, origin);
+
+    let rejected = host
+        .confirm_dispatch(pending["job_id"].as_str().unwrap(), false)
+        .unwrap();
+    assert_eq!(rejected["status"], "rejected");
+    assert!(
+        host.overview_status()
+            .unwrap()
+            .pending_dispatches
+            .is_empty()
+    );
+    assert!(
+        !host
+            .overview_status()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.role == Role::L2Handoff)
+    );
+
+    let pending2 = host.state.lock().unwrap().call(
+        &identity,
+        Tool::AnulusHandoff,
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "delivery_request"
+        }),
+    );
+    let approved = host
+        .confirm_dispatch(pending2["job_id"].as_str().unwrap(), true)
+        .unwrap();
+    assert_eq!(approved["status"], "running");
+    let handoff_session = approved["session_id"].as_str().unwrap().to_owned();
+    let overview = host.overview_status().unwrap();
+    let row = overview
+        .sessions
+        .iter()
+        .find(|s| s.session_id == handoff_session)
+        .unwrap();
+    assert_eq!(row.role, Role::L2Handoff);
+    assert_eq!(row.workspace, "target");
+    assert_eq!(row.handoff_origin.as_deref(), Some("origin"));
+    assert_eq!(row.parent_session_id.as_deref(), Some(origin.as_str()));
+}

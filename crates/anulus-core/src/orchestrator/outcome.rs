@@ -25,31 +25,54 @@ impl State {
             return Err(HostError::invalid("job is not currently running"));
         }
         let kind = outcome_event(job.role, request.status);
-        let required = matches!(
-            request.status,
-            OutcomeStatus::Delivered | OutcomeStatus::Passed | OutcomeStatus::Rework
-        );
-        let reserved = result_path(job.role, &job.paths);
-        let report = match request.report_path {
-            Some(path) => {
-                let path = self.child_path(&job.workspace, &path)?;
-                if path != reserved {
-                    return Err(HostError::invalid(
-                        "outcome report must match the reserved report path",
-                    ));
+        let report = if job.role == Role::L2Handoff {
+            match request.report_path {
+                Some(path) => {
+                    let path = self.child_path(&job.workspace, &path)?;
+                    if !fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                        return Err(HostError::invalid(
+                            "outcome report must be an existing file in the target workspace",
+                        ));
+                    }
+                    if let Some(artifact) = request
+                        .artifact_version
+                        .as_deref()
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        add_report_header(&path, &job, artifact, request.status)?;
+                    }
+                    Some(path)
                 }
-                Some(path)
+                None => None,
             }
-            None if required => Some(reserved.to_owned()),
-            None => None,
+        } else {
+            let required = matches!(
+                request.status,
+                OutcomeStatus::Delivered | OutcomeStatus::Passed | OutcomeStatus::Rework
+            );
+            let reserved = result_path(job.role, &job.paths);
+            let report = match request.report_path {
+                Some(path) => {
+                    let path = self.child_path(&job.workspace, &path)?;
+                    if path != reserved {
+                        return Err(HostError::invalid(
+                            "outcome report must match the reserved report path",
+                        ));
+                    }
+                    Some(path)
+                }
+                None if required => Some(reserved.to_owned()),
+                None => None,
+            };
+            if let Some(path) = &report {
+                let artifact = request
+                    .artifact_version
+                    .as_deref()
+                    .ok_or_else(|| HostError::invalid("a report requires artifact_version"))?;
+                add_report_header(path, &job, artifact, request.status)?;
+            }
+            report
         };
-        if let Some(path) = &report {
-            let artifact = request
-                .artifact_version
-                .as_deref()
-                .ok_or_else(|| HostError::invalid("a report requires artifact_version"))?;
-            add_report_header(path, &job, artifact, request.status)?;
-        }
         let observed = self.observed(&job);
         let mut event = self.job_event(&job, kind, Some(observed.clone()))?;
         event.report_path.clone_from(&report);
@@ -270,6 +293,9 @@ impl State {
             summary: Some("Independent verification of the delivered artifact".into()),
             result: None,
             gap_replies: 0,
+            handoff: None,
+            worktree_plan: None,
+            worktree_branch: parent.worktree_branch.clone(),
         };
         self.start_job(&mut job)?;
         self.jobs.insert(job.id.clone(), job);
@@ -288,6 +314,9 @@ impl State {
     pub(super) fn finish(&mut self, id: &str, mut result: JobResult) {
         let job = self.jobs[id].clone();
         self.retire(&job);
+        if job.role == Role::L2Handoff {
+            self.abort_handoff_children(&job.session_id);
+        }
         let parent = job
             .parent
             .as_ref()
@@ -366,6 +395,43 @@ impl State {
             &job.caller_session,
             batch_message.unwrap_or_else(|| outcome_envelope(&job, &result)),
         );
+    }
+
+    fn abort_handoff_children(&mut self, handoff_session_id: &str) {
+        let child_ids: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|child| {
+                child.caller_session == handoff_session_id && child.phase != Phase::Complete
+            })
+            .map(|child| child.id.clone())
+            .collect();
+        for child_id in child_ids {
+            let child = self.jobs[&child_id].clone();
+            self.registry.revoke(&child.session_id);
+            self.locks.release(&child.id);
+            self.retired.remove(&child.session_id);
+            let observed = self.observed(&child);
+            if let Some(pty) = self.pool.get_mut(&child.session_id) {
+                let _ = pty.kill();
+            }
+            let summary = "aborted because parent L2_HANDOFF session ended";
+            let mut aborted = JobResult::internal(ReasonCode::EnvIssue, summary);
+            aborted.aborted = true;
+            aborted.observed = observed.clone();
+            if let Some(stored) = self.jobs.get_mut(&child_id) {
+                stored.phase = Phase::Complete;
+                stored.result = Some(aborted);
+            }
+            if let Ok(mut event) = self.job_event(&child, EventKind::Aborted, Some(observed)) {
+                event.reason_code = Some(ReasonCode::EnvIssue);
+                event.summary = Some(summary.into());
+                if child.started.is_none() {
+                    event.brief_version = None;
+                }
+                let _ = self.append(&child.workspace, &event);
+            }
+        }
     }
 
     fn notify(&mut self, session_id: &str, envelope: String) {
@@ -478,6 +544,23 @@ fn outcome_event(role: Role, status: OutcomeStatus) -> EventKind {
 }
 
 fn outcome_envelope(job: &Job, result: &JobResult) -> String {
+    if job.role == Role::L2Handoff {
+        return format!(
+            "[ANULUS OUTCOME] job={} role={} target_workspace={} task={} status={} reason={} engine={} model={} report={} artifact={} details={} | 摘要：{}",
+            job.id,
+            job.role,
+            job.target,
+            job.task,
+            result.wire_status().as_str().unwrap_or("failed"),
+            result.reason.as_str(),
+            job.stack.engine,
+            json!(result.observed.model),
+            json!(result.report),
+            json!(result.artifact),
+            line_text(&result.details.to_string()),
+            line_text(&result.summary),
+        );
+    }
     format!(
         "[ANULUS OUTCOME] job={} role={} task={} brief={} status={} reason={} engine={} model={} report={} artifact={} l3_report={} verify_report={} details={} | 摘要：{}",
         job.id,

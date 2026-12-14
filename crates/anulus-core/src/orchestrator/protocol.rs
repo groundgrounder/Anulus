@@ -99,3 +99,28 @@ pub(super) struct Status {
     pub stats: bool,
     pub group_by: Option<String>,
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum HandoffKind {
+    BugReport,
+    DeliveryRequest,
+}
+
+impl HandoffKind {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::BugReport => "bug_report",
+            Self::DeliveryRequest => "delivery_request",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Handoff {
+    pub target_workspace: String,
+    pub handoff_path: PathBuf,
+    pub kind: HandoffKind,
+    pub summary: Option<String>,
+}

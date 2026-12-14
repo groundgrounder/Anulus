@@ -329,7 +329,7 @@ fn a7_l1_reads_locks_and_denies_control_tools_before_argument_validation() {
     }
     assert_eq!(
         fixture.l2("anulus_handoff", json!({}))["error_code"],
-        "ERR_NOT_IMPLEMENTED"
+        "ERR_INVALID_ARGUMENT"
     );
 }
 
@@ -737,4 +737,1201 @@ general = [{{engine = "native-ro"}}]
             .is_some_and(|out| String::from_utf8_lossy(&out).contains("CHECKOUT WRITABLE"))
     });
     assert!(root.join("checkout/unexpected-write").exists());
+}
+
+fn git_cmd(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn init_git_repo(dir: &Path) -> String {
+    fs::create_dir_all(dir).unwrap();
+    git_cmd(dir, &["init", "-b", "main"]);
+    git_cmd(dir, &["config", "user.name", "Anulus Test"]);
+    git_cmd(dir, &["config", "user.email", "test@example.invalid"]);
+    fs::write(dir.join(".gitignore"), "*.ignored\n").unwrap();
+    fs::write(dir.join("app.txt"), "v1\n").unwrap();
+    git_cmd(dir, &["add", ".gitignore", "app.txt"]);
+    git_cmd(dir, &["commit", "-m", "initial commit"]);
+    git_cmd(dir, &["rev-parse", "HEAD"])
+}
+
+fn sibling_worktrees(repo: &Path) -> Vec<PathBuf> {
+    let parent = repo.parent().unwrap();
+    let prefix = format!("{}-handoff-", repo.file_name().unwrap().to_str().unwrap());
+    let mut found: Vec<_> = fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+struct HandoffFixture {
+    host: Option<AnulusHost>,
+    origin_l2: String,
+    target_l2: String,
+    config: PathBuf,
+    repo: PathBuf,
+    initial_head: String,
+    directory: tempfile::TempDir,
+}
+
+impl HandoffFixture {
+    fn new(confirm: bool, handoff_retry_limit: u32) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for path in [
+            "root",
+            "origin/handoffs",
+            "origin/prompts",
+            "origin/reports",
+            "target/prompts",
+            "target/reports",
+            "plain",
+            "unborn",
+            "skills/level1-core",
+            "skills/level2-core",
+            "skills/level3-core",
+            "skills/verify-core",
+        ] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for skill in ["level1-core", "level2-core", "level3-core", "verify-core"] {
+            fs::write(root.join(format!("skills/{skill}/SKILL.md")), "# skill\n").unwrap();
+        }
+        let repo = root.join("target-repo");
+        let initial_head = init_git_repo(&repo);
+        git_cmd(&root.join("unborn"), &["init", "-b", "main"]);
+        fs::write(
+            root.join("origin/handoffs/2026-12-14-to-target-bug.md"),
+            "# Handoff phenomenon\n\nObserved issue without root cause.\n",
+        )
+        .unwrap();
+        fs::write(root.join("origin/handoffs/note.txt"), "not markdown\n").unwrap();
+        fs::write(root.join("origin/prompts/ORIG-v1.md"), "# origin brief\n").unwrap();
+        for task in [
+            "FIX-01",
+            "REWORK-01",
+            "W1",
+            "W2",
+            "W3",
+            "W4",
+            "R1",
+            "GAP-01",
+            "PRIVATE",
+            "DIRTY",
+            "CLEAN",
+            "PLAIN",
+            "UNBORN",
+            "FAIL-START",
+        ] {
+            fs::write(
+                root.join(format!("target/prompts/{task}-v1.md")),
+                format!("# Brief {task} v1\n"),
+            )
+            .unwrap();
+        }
+        for task in ["REWORK-01", "R1"] {
+            fs::write(
+                root.join(format!("target/prompts/{task}-v2.md")),
+                format!("# Brief {task} v2\n"),
+            )
+            .unwrap();
+        }
+        fs::write(root.join("target/prompts/R1-v3.md"), "# Brief R1 v3\n").unwrap();
+        let mock = root.join("mock_engine.py");
+        let creds_dir = root.join("target/reports");
+        fs::write(&mock, MOCK).unwrap();
+        let config = root.join("config.toml");
+        let source = format!(
+            r#"
+confirm_before_dispatch = {confirm}
+handoff_retry_limit = {handoff_retry_limit}
+
+[level1]
+id = "global"
+path = "root"
+
+[[level2]]
+id = "origin"
+path = "origin"
+
+[[level2]]
+id = "target"
+path = "target"
+
+[[level3]]
+id = "target/repo"
+path = "target-repo"
+level2 = "target"
+
+[[level3]]
+id = "target/plain"
+path = "plain"
+level2 = "target"
+
+[[level3]]
+id = "target/unborn"
+path = "unborn"
+level2 = "target"
+
+[engines.engine-a]
+program = "python3"
+tui_args = ["-u", {mock:?}, {creds_dir:?}, "family-a-pro"]
+default_family = "family-a"
+
+[engines.engine-b]
+program = "python3"
+tui_args = ["-u", {mock:?}, {creds_dir:?}, "family-b-mini"]
+default_family = "family-b"
+
+[engines.broken]
+program = "/nonexistent/anulus-missing-binary"
+default_family = "family-c"
+
+[profiles]
+general = [{{engine = "engine-a"}}]
+handoff = [{{engine = "engine-a"}}]
+broken = [{{engine = "broken"}}]
+verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
+"#
+        );
+        fs::write(&config, &source).unwrap();
+        let config_data = Config::load(&config, root).unwrap();
+        let options = HostOptions::new("host-example", PathBuf::from(BIN), root.join("skills"));
+        let host = AnulusHost::new(config_data, options).unwrap();
+        let origin_l2 = host
+            .open_session(SessionRequest::new(
+                Role::L2Interactive,
+                "origin",
+                "general",
+            ))
+            .unwrap();
+        let target_l2 = host
+            .open_session(SessionRequest::new(
+                Role::L2Interactive,
+                "target",
+                "general",
+            ))
+            .unwrap();
+        let fixture = Self {
+            host: Some(host),
+            origin_l2,
+            target_l2,
+            config,
+            repo,
+            initial_head,
+            directory,
+        };
+        fixture.wait_for(&fixture.origin_l2, "MOCK READY");
+        fixture.wait_for(&fixture.target_l2, "MOCK READY");
+        fixture
+    }
+
+    fn host(&self) -> &AnulusHost {
+        self.host.as_ref().unwrap()
+    }
+
+    fn root(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn credentials(&self, session: &str) -> BTreeMap<String, String> {
+        let path = self.root().join(format!("target/reports/{session}.cred"));
+        let mut credentials = None;
+        wait(|| {
+            credentials = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            credentials.is_some()
+        });
+        credentials.unwrap()
+    }
+
+    fn env_snapshot(&self, session: &str) -> BTreeMap<String, String> {
+        let path = self.root().join(format!("target/reports/{session}.env"));
+        let mut snapshot = None;
+        wait(|| {
+            snapshot = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            snapshot.is_some()
+        });
+        snapshot.unwrap()
+    }
+
+    fn transcript(&self, session: &str) -> String {
+        String::from_utf8_lossy(&self.host().terminal_output(session).unwrap_or_default()).into()
+    }
+
+    fn wait_for(&self, session: &str, text: &str) {
+        wait(|| self.transcript(session).contains(text));
+    }
+
+    fn key(&self, session: &str, key: &str) {
+        self.host()
+            .write_user(session, format!("{key}\r").as_bytes())
+            .unwrap();
+    }
+
+    fn origin(&self, tool: &str, args: Value) -> Value {
+        call(&self.credentials(&self.origin_l2), tool, args)
+    }
+
+    fn target(&self, tool: &str, args: Value) -> Value {
+        call(&self.credentials(&self.target_l2), tool, args)
+    }
+
+    fn target_ledger(&self) -> String {
+        fs::read_to_string(self.root().join("target/runs/host-example.jsonl")).unwrap_or_default()
+    }
+}
+
+impl Drop for HandoffFixture {
+    fn drop(&mut self) {
+        let host = self.host.take().unwrap();
+        let address = host.bus_address();
+        let socket = Path::new(address.strip_prefix("unix://").unwrap());
+        drop(host);
+        assert!(!socket.exists() && !socket.parent().unwrap().exists());
+        let marker = self.root().join("mock_engine.py");
+        wait(|| {
+            !fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| fs::read(entry.path().join("cmdline")).ok())
+                .any(|cmdline| {
+                    cmdline
+                        .split(|byte| *byte == 0)
+                        .any(|arg| arg == marker.as_os_str().as_encoded_bytes())
+                })
+        });
+    }
+}
+
+#[test]
+fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
+    let fixture = HandoffFixture::new(false, 2);
+    let handoff_file = fixture
+        .root()
+        .join("origin/handoffs/2026-12-14-to-target-bug.md");
+    let handoff_before = fs::read(&handoff_file).unwrap();
+
+    let receipt = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "bug_report",
+            "summary": "repro bug from origin"
+        }),
+    );
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    assert_eq!(receipt["status"], "running");
+    assert_eq!(receipt["origin_workspace"], "origin");
+    assert_eq!(receipt["target_workspace"], "target");
+    assert!(receipt["task_id"].as_str().unwrap().starts_with("HO-"));
+    let handoff_job = receipt["job_id"].as_str().unwrap().to_owned();
+    let handoff_session = receipt["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&handoff_session, "MOCK INPUT [ANULUS START]");
+    assert!(
+        fixture
+            .transcript(&handoff_session)
+            .contains("role=L2_HANDOFF")
+    );
+
+    let env = fixture.env_snapshot(&handoff_session);
+    assert_eq!(env["ANULUS_ROLE"], "L2_HANDOFF");
+    assert_eq!(env["ANULUS_WORKSPACE"], "target");
+    assert_eq!(env["ANULUS_JOB_ID"], handoff_job);
+    assert_eq!(env["ANULUS_CALL_CHAIN"], "[\"origin\",\"target\"]");
+    assert_eq!(env["ANULUS_HANDOFF_ORIGIN"], "origin");
+    assert_eq!(env["ANULUS_HANDOFF_KIND"], "bug_report");
+    assert_eq!(
+        PathBuf::from(&env["ANULUS_HANDOFF_PATH"]),
+        handoff_file.canonicalize().unwrap()
+    );
+    assert!(env["ANULUS_SKILL_PATH"].ends_with("level2-core/SKILL.md"));
+    assert!(env["ANULUS_BRIEF_PATH"].is_empty());
+
+    // Foreground L2_INTERACTIVE(target) stays uninterrupted.
+    fixture.key(&fixture.target_l2, "PING-TARGET-FG");
+    fixture.wait_for(&fixture.target_l2, "MOCK INPUT PING-TARGET-FG");
+
+    // L2_HANDOFF dispatches write L3 targeting main checkout -> auto sibling linked worktree.
+    let handoff_cred = fixture.credentials(&handoff_session);
+    let l3_receipt = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "FIX-01",
+            "brief_version": "v1",
+            "tier": "strict",
+            "execution_cwd": fixture.repo,
+            "access_mode": "write",
+            "auto_verify": true,
+            "summary": "fix issue in isolated worktree"
+        }),
+    );
+    assert_eq!(l3_receipt["ok"], true, "{l3_receipt}");
+    let l3_job = l3_receipt["job_id"].as_str().unwrap().to_owned();
+    let l3_session = l3_receipt["session_id"].as_str().unwrap().to_owned();
+    let wt_cwd = PathBuf::from(l3_receipt["execution_cwd"].as_str().unwrap());
+    let wt_branch = l3_receipt["worktree_branch"].as_str().unwrap().to_owned();
+    assert_ne!(wt_cwd, fixture.repo.canonicalize().unwrap());
+    assert!(
+        wt_cwd
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("target-repo-handoff-")
+    );
+    assert!(wt_branch.starts_with("handoff/"));
+    fixture.wait_for(&l3_session, "MOCK INPUT [ANULUS START]");
+    let l3_env = fixture.env_snapshot(&l3_session);
+    assert_eq!(
+        l3_env["ANULUS_CALL_CHAIN"],
+        "[\"origin\",\"target\",\"target/repo\"]"
+    );
+
+    // L3 commits a real fix inside the isolated worktree.
+    fs::write(wt_cwd.join("app.txt"), "v2 fixed\n").unwrap();
+    git_cmd(&wt_cwd, &["add", "app.txt"]);
+    git_cmd(&wt_cwd, &["commit", "-m", "fix bug in isolated worktree"]);
+    let fix_sha = git_cmd(&wt_cwd, &["rev-parse", "HEAD"]);
+    assert_ne!(fix_sha, fixture.initial_head);
+
+    fixture.key(&l3_session, "DELIVER");
+    let mut verify = Value::Null;
+    wait(|| {
+        verify = call(&handoff_cred, "anulus_status", json!({}))["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["role"] == "VERIFY")
+            .cloned()
+            .unwrap_or(Value::Null);
+        !verify.is_null()
+    });
+    let verify_session = verify["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(verify["engine"], "engine-b");
+    assert_eq!(verify["parent_job_id"], l3_job);
+    assert_eq!(
+        PathBuf::from(verify["execution_cwd"].as_str().unwrap()),
+        wt_cwd
+    );
+    fixture.wait_for(&verify_session, "CHECKOUT READ ONLY");
+    fixture.wait_for(&verify_session, "MOCK INPUT [ANULUS START]");
+    fixture.key(&verify_session, "PASS");
+    fixture.wait_for(&handoff_session, "[ANULUS OUTCOME]");
+    assert!(
+        fixture
+            .transcript(&handoff_session)
+            .contains("status=passed")
+    );
+
+    // L2_HANDOFF delivers back to origin referencing the verification report in target.
+    let deliver = call(
+        &handoff_cred,
+        "anulus_report_outcome",
+        json!({
+            "job_id": handoff_job,
+            "status": "delivered",
+            "reason_code": "ok",
+            "report_path": "reports/FIX-01-v1-verify.md",
+            "artifact_version": fix_sha,
+            "summary": "fixed and verified in isolated worktree"
+        }),
+    );
+    assert_eq!(deliver["ok"], true, "{deliver}");
+
+    fixture.wait_for(&fixture.origin_l2, "[ANULUS OUTCOME]");
+    let origin_out = fixture.transcript(&fixture.origin_l2);
+    assert_eq!(origin_out.matches("[ANULUS OUTCOME]").count(), 1);
+    assert!(origin_out.contains("role=L2_HANDOFF"));
+    assert!(origin_out.contains("target_workspace=target"));
+    assert!(origin_out.contains("status=delivered"));
+    assert!(origin_out.contains(&fix_sha));
+
+    // Main repo untouched; isolated worktree and commit preserved; origin handoff file untouched.
+    assert_eq!(
+        git_cmd(&fixture.repo, &["rev-parse", "HEAD"]),
+        fixture.initial_head
+    );
+    assert!(git_cmd(&fixture.repo, &["status", "--porcelain=v1"]).is_empty());
+    assert!(wt_cwd.is_dir());
+    assert_eq!(git_cmd(&wt_cwd, &["rev-parse", "HEAD"]), fix_sha);
+    assert_eq!(
+        git_cmd(&wt_cwd, &["symbolic-ref", "--short", "HEAD"]),
+        wt_branch
+    );
+    assert_eq!(fs::read(&handoff_file).unwrap(), handoff_before);
+
+    // Single-ledger discipline: origin has no runs written; target ledger has full chain; stats counts once.
+    assert!(
+        !fixture
+            .root()
+            .join("origin/runs/host-example.jsonl")
+            .exists()
+    );
+    let ledger = fixture.target_ledger();
+    for kind in [
+        "handoff_started",
+        "dispatched",
+        "delivered",
+        "verify_started",
+        "verify_passed",
+        "handoff_delivered",
+    ] {
+        assert!(
+            ledger.contains(&format!("\"event\":\"{kind}\"")),
+            "missing {kind} in {ledger}"
+        );
+    }
+    let stats_output = Command::new(BIN)
+        .args([
+            "stats",
+            fixture.config.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(stats_output.status.success());
+    let stats: Value = serde_json::from_slice(&stats_output.stdout).unwrap();
+    assert_eq!(stats["overall"]["total_runs"], 3); // L2_HANDOFF + L3 + VERIFY, no duplicate origin row
+    assert!(
+        fixture.target("anulus_status", json!({}))["locks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a3_handoff_reuses_prebuilt_linked_worktree_for_rework_v2() {
+    let fixture = HandoffFixture::new(false, 2);
+    let handoff = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "delivery_request"
+        }),
+    );
+    let handoff_session = handoff["session_id"].as_str().unwrap().to_owned();
+    let handoff_cred = fixture.credentials(&handoff_session);
+
+    let v1 = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "REWORK-01",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(v1["ok"], true, "{v1}");
+    let wt_cwd = PathBuf::from(v1["execution_cwd"].as_str().unwrap());
+    let wt_branch = v1["worktree_branch"].as_str().unwrap().to_owned();
+    let v1_session = v1["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&v1_session, "MOCK INPUT [ANULUS START]");
+    assert_eq!(sibling_worktrees(&fixture.repo).len(), 1);
+    fixture.key(&v1_session, "DELIVER");
+    fixture.wait_for(&handoff_session, "status=delivered");
+
+    // Rework v2 passes the existing clean linked worktree -> Track 2 reuses without creating a second worktree.
+    let v2 = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "kind": "rework",
+            "task_id": "REWORK-01",
+            "brief_version": "v2",
+            "tier": "standard",
+            "execution_cwd": wt_cwd,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(v2["ok"], true, "{v2}");
+    assert_eq!(PathBuf::from(v2["execution_cwd"].as_str().unwrap()), wt_cwd);
+    assert_eq!(v2["worktree_branch"].as_str().unwrap(), wt_branch);
+    assert_eq!(sibling_worktrees(&fixture.repo).len(), 1);
+}
+
+#[test]
+fn a3_handoff_escalation_and_unreceipted_exit_cascade_cleanup() {
+    let fixture = HandoffFixture::new(false, 2);
+
+    // 1. Escalation without report_path.
+    let h1 = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "bug_report"
+        }),
+    );
+    let h1_job = h1["job_id"].as_str().unwrap().to_owned();
+    let h1_session = h1["session_id"].as_str().unwrap().to_owned();
+    let h1_cred = fixture.credentials(&h1_session);
+    let esc = call(
+        &h1_cred,
+        "anulus_report_outcome",
+        json!({
+            "job_id": h1_job,
+            "status": "escalated",
+            "reason_code": "scope_conflict",
+            "summary": "conflicts with active milestone"
+        }),
+    );
+    assert_eq!(esc["ok"], true, "{esc}");
+    fixture.wait_for(&fixture.origin_l2, "status=escalated");
+    assert!(
+        fixture
+            .transcript(&fixture.origin_l2)
+            .contains("reason=scope_conflict")
+    );
+    assert!(
+        fixture
+            .target_ledger()
+            .contains("\"event\":\"handoff_escalated\"")
+    );
+
+    // 2. Unreceipted exit code 0 aborts live child L3, releases locks, revokes tokens, and wakes origin.
+    let h2 = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "bug_report"
+        }),
+    );
+    let h2_job = h2["job_id"].as_str().unwrap().to_owned();
+    let h2_session = h2["session_id"].as_str().unwrap().to_owned();
+    let h2_cred = fixture.credentials(&h2_session);
+    fixture.wait_for(&h2_session, "MOCK INPUT [ANULUS START]");
+
+    let child = call(
+        &h2_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "FIX-01",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(child["ok"], true, "{child}");
+    let child_session = child["session_id"].as_str().unwrap().to_owned();
+    let child_wt = PathBuf::from(child["execution_cwd"].as_str().unwrap());
+    let child_cred = fixture.credentials(&child_session);
+    fixture.wait_for(&child_session, "MOCK INPUT [ANULUS START]");
+    assert_eq!(
+        fixture.target("anulus_status", json!({}))["locks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Exit L2_HANDOFF with code 0 without calling anulus_report_outcome.
+    fixture.key(&h2_session, "EXIT0");
+    fixture.wait_for(&fixture.origin_l2, "without a valid terminal outcome");
+    wait(|| {
+        fixture.target("anulus_status", json!({}))["locks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    });
+    wait(|| fixture.host().session_snapshot(&child_session).is_none());
+    assert_eq!(
+        call(&h2_cred, "anulus_status", json!({}))["error_code"],
+        "ERR_UNAUTHORIZED"
+    );
+    assert_eq!(
+        call(&child_cred, "anulus_status", json!({}))["error_code"],
+        "ERR_UNAUTHORIZED"
+    );
+    let events: Vec<Value> = fixture
+        .target_ledger()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let failed = events
+        .iter()
+        .find(|row| row["job_id"] == h2_job && row["event"] == "failed")
+        .unwrap();
+    assert_eq!(failed["exit_code"], 0);
+    // Worktree is preserved on failure, never auto-deleted.
+    assert!(child_wt.is_dir());
+}
+
+#[test]
+fn a3_handoff_guardrails_roles_cycle_paths_limits_confirm_status_and_rollback() {
+    // Part A: Roles, cycle, path validation, total write cap, status isolation, and rollback.
+    let fixture = HandoffFixture::new(false, 2);
+    let l1 = fixture
+        .host()
+        .open_session(SessionRequest::new(Role::L1, "global", "general"))
+        .unwrap();
+    let l1_cred = fixture.credentials(&l1);
+
+    // L1 denied before argument validation.
+    assert_eq!(
+        call(&l1_cred, "anulus_handoff", json!({"bad": 1}))["error_code"],
+        "ERR_ROLE_FORBIDDEN"
+    );
+
+    // Cycle A -> A returns ERR_CYCLE_DETECTED.
+    assert_eq!(
+        fixture.origin(
+            "anulus_handoff",
+            json!({
+                "target_workspace": "origin",
+                "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+                "kind": "bug_report"
+            }),
+        )["error_code"],
+        "ERR_CYCLE_DETECTED"
+    );
+
+    // Invalid paths and target workspaces return ERR_INVALID_ARGUMENT.
+    for (target, path) in [
+        ("target", "prompts/ORIG-v1.md"),
+        ("target", "handoffs/note.txt"),
+        ("target", "handoffs"),
+        ("target", "handoffs/missing.md"),
+        ("target", "../target/prompts/FIX-01-v1.md"),
+        ("target", "handoffs/../prompts/ORIG-v1.md"),
+        ("global", "handoffs/2026-12-14-to-target-bug.md"),
+        ("unknown-ws", "handoffs/2026-12-14-to-target-bug.md"),
+    ] {
+        assert_eq!(
+            fixture.origin(
+                "anulus_handoff",
+                json!({
+                    "target_workspace": target,
+                    "handoff_path": path,
+                    "kind": "bug_report"
+                }),
+            )["error_code"],
+            "ERR_INVALID_ARGUMENT",
+            "expected invalid argument for ({target}, {path})"
+        );
+    }
+
+    // Start an unrelated job in target so we can verify origin cannot snoop on target.
+    let private_l3 = fixture.target(
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "PRIVATE",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "read_only",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(private_l3["ok"], true, "{private_l3}");
+    let private_job = private_l3["job_id"].as_str().unwrap().to_owned();
+    let private_session = private_l3["session_id"].as_str().unwrap().to_owned();
+    let private_cred = fixture.credentials(&private_session);
+
+    // L3 denied anulus_handoff before argument validation.
+    assert_eq!(
+        call(&private_cred, "anulus_handoff", json!({"bad": 1}))["error_code"],
+        "ERR_ROLE_FORBIDDEN"
+    );
+
+    // Start a real L2_HANDOFF from origin -> target.
+    let handoff = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "bug_report"
+        }),
+    );
+    assert_eq!(handoff["ok"], true, "{handoff}");
+    let handoff_job = handoff["job_id"].as_str().unwrap().to_owned();
+    let handoff_session = handoff["session_id"].as_str().unwrap().to_owned();
+    let handoff_cred = fixture.credentials(&handoff_session);
+
+    // L2_HANDOFF denied second hop before argument validation.
+    assert_eq!(
+        call(&handoff_cred, "anulus_handoff", json!({"bad": 1}))["error_code"],
+        "ERR_ROLE_FORBIDDEN"
+    );
+
+    // Verify VERIFY role is also denied anulus_handoff before argument validation.
+    let v_target = fixture.target(
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "FIX-01",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "read_only",
+            "auto_verify": true
+        }),
+    );
+    let v_l3_session = v_target["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&v_l3_session, "MOCK INPUT [ANULUS START]");
+    fixture.key(&v_l3_session, "DELIVER");
+    let mut verify_session = String::new();
+    wait(|| {
+        if let Some(row) = fixture.target("anulus_status", json!({}))["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["role"] == "VERIFY")
+        {
+            verify_session = row["session_id"].as_str().unwrap().to_owned();
+            true
+        } else {
+            false
+        }
+    });
+    let verify_cred = fixture.credentials(&verify_session);
+    assert_eq!(
+        call(&verify_cred, "anulus_handoff", json!({"bad": 1}))["error_code"],
+        "ERR_ROLE_FORBIDDEN"
+    );
+    fixture.key(&verify_session, "PASS");
+    fixture.wait_for(&fixture.target_l2, "[ANULUS OUTCOME]");
+
+    // Origin can query its outbound handoff via anulus_status, but cannot see target's private jobs/sessions/locks.
+    let origin_status = fixture.origin("anulus_status", json!({}));
+    assert_eq!(origin_status["ok"], true);
+    let origin_jobs = origin_status["jobs"].as_array().unwrap();
+    assert!(
+        origin_jobs
+            .iter()
+            .any(|j| j["job_id"] == handoff_job && j["role"] == "L2_HANDOFF")
+    );
+    assert!(!origin_jobs.iter().any(|j| j["job_id"] == private_job));
+    assert!(origin_status["locks"].as_array().unwrap().is_empty());
+    let single = fixture.origin("anulus_status", json!({"job_id": handoff_job}));
+    assert_eq!(single["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(single["jobs"][0]["target_workspace"], "target");
+    assert_eq!(
+        fixture.origin("anulus_status", json!({"workspace": "target"}))["error_code"],
+        "ERR_ROLE_FORBIDDEN"
+    );
+
+    // Pre-launch rollback: failing engine spawn cleans up the newly created empty worktree and branch.
+    let before_wt = sibling_worktrees(&fixture.repo);
+    let failed_start = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "FAIL-START",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "write",
+            "profile": "broken",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(failed_start["ok"], false);
+    assert_eq!(sibling_worktrees(&fixture.repo), before_wt);
+    assert!(git_cmd(&fixture.repo, &["branch", "--list", "handoff/fail-start-*"]).is_empty());
+
+    // Total L3 write dispatch cap (handoff_retry_limit = 2 -> max 3 total L3 writes even across distinct task_ids).
+    for task in ["W1", "W2", "W3"] {
+        let ok = call(
+            &handoff_cred,
+            "anulus_dispatch",
+            json!({
+                "role": "L3",
+                "task_id": task,
+                "brief_version": "v1",
+                "tier": "standard",
+                "execution_cwd": fixture.repo,
+                "access_mode": "write",
+                "auto_verify": false
+            }),
+        );
+        assert_eq!(ok["ok"], true, "{task}: {ok}");
+        let s = ok["session_id"].as_str().unwrap().to_owned();
+        fixture.wait_for(&s, "MOCK INPUT [ANULUS START]");
+        fixture.key(&s, "DELIVER");
+        fixture.wait_for(&handoff_session, &format!("task={task}"));
+    }
+    let fourth = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "W4",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(fourth["error_code"], "ERR_RETRY_LIMIT", "{fourth}");
+    drop(fixture);
+
+    // Part B: Per-task rework limit & gap_blocked hot-reply limit (handoff_retry_limit = 1).
+    let fixture = HandoffFixture::new(false, 1);
+    let h = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "bug_report"
+        }),
+    );
+    let h_session = h["session_id"].as_str().unwrap().to_owned();
+    let h_cred = fixture.credentials(&h_session);
+    let r1_v1 = call(
+        &h_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "R1",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(r1_v1["ok"], true, "{r1_v1}");
+    let r1_job = r1_v1["job_id"].as_str().unwrap().to_owned();
+    let r1_session = r1_v1["session_id"].as_str().unwrap().to_owned();
+    let r1_wt = PathBuf::from(r1_v1["execution_cwd"].as_str().unwrap());
+    fixture.wait_for(&r1_session, "MOCK INPUT [ANULUS START]");
+
+    // Gap hot-reply #1 allowed, #2 hits ERR_RETRY_LIMIT.
+    fixture.key(&r1_session, "GAP");
+    fixture.wait_for(&h_session, "status=gap_blocked");
+    let reply1 = call(
+        &h_cred,
+        "anulus_reply",
+        json!({"job_id": r1_job, "message": "clarify 1"}),
+    );
+    assert_eq!(reply1["ok"], true, "{reply1}");
+    fixture.wait_for(&r1_session, "clarify 1");
+    fixture.key(&r1_session, "GAP");
+    wait(|| {
+        call(&h_cred, "anulus_status", json!({"job_id": r1_job}))["jobs"][0]["status"]
+            == "gap_blocked"
+    });
+    let reply2 = call(
+        &h_cred,
+        "anulus_reply",
+        json!({"job_id": r1_job, "message": "clarify 2"}),
+    );
+    assert_eq!(reply2["error_code"], "ERR_RETRY_LIMIT", "{reply2}");
+    let aborted = call(
+        &h_cred,
+        "anulus_reply",
+        json!({"job_id": r1_job, "action": "abort", "message": "stop"}),
+    );
+    assert_eq!(aborted["ok"], true);
+    wait(|| fixture.host().session_snapshot(&r1_session).is_none());
+
+    // Rework v2 allowed (1st rework), v3 hits ERR_RETRY_LIMIT.
+    let r1_v2 = call(
+        &h_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "kind": "rework",
+            "task_id": "R1",
+            "brief_version": "v2",
+            "tier": "standard",
+            "execution_cwd": r1_wt,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(r1_v2["ok"], true, "{r1_v2}");
+    let r1_v2_session = r1_v2["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&r1_v2_session, "MOCK INPUT [ANULUS START]");
+    fixture.key(&r1_v2_session, "DELIVER");
+    fixture.wait_for(&h_session, "brief=v2 status=delivered");
+    let r1_v3 = call(
+        &h_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "kind": "rework",
+            "task_id": "R1",
+            "brief_version": "v3",
+            "tier": "standard",
+            "execution_cwd": r1_wt,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(r1_v3["error_code"], "ERR_RETRY_LIMIT", "{r1_v3}");
+    drop(fixture);
+
+    // Part C: confirm_before_dispatch = true gates handoff before starting.
+    let fixture = HandoffFixture::new(true, 2);
+    let pending = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "bug_report"
+        }),
+    );
+    assert_eq!(pending["ok"], true, "{pending}");
+    assert_eq!(pending["status"], "awaiting_approval");
+    assert!(
+        fixture
+            .host()
+            .session_snapshot(pending["session_id"].as_str().unwrap())
+            .is_none()
+    );
+    let rejected = fixture
+        .host()
+        .confirm_dispatch(pending["job_id"].as_str().unwrap(), false)
+        .unwrap();
+    assert_eq!(rejected["status"], "rejected");
+    assert!(fixture.target_ledger().contains("\"event\":\"aborted\""));
+    assert!(sibling_worktrees(&fixture.repo).is_empty());
+
+    let pending2 = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "delivery_request"
+        }),
+    );
+    let approved = fixture
+        .host()
+        .confirm_dispatch(pending2["job_id"].as_str().unwrap(), true)
+        .unwrap();
+    assert_eq!(approved["status"], "running");
+    let approved_session = approved["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&approved_session, "MOCK INPUT [ANULUS START]");
+}
+
+#[test]
+fn a4_global_dirty_worktree_gate_and_clean_or_readonly_allowances() {
+    let fixture = HandoffFixture::new(false, 2);
+    let handoff = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "bug_report"
+        }),
+    );
+    let handoff_session = handoff["session_id"].as_str().unwrap().to_owned();
+    let handoff_cred = fixture.credentials(&handoff_session);
+
+    let assert_both_dirty_blocked = |label: &str| {
+        let interactive = fixture.target(
+            "anulus_dispatch",
+            json!({
+                "role": "L3",
+                "task_id": "DIRTY",
+                "brief_version": "v1",
+                "tier": "standard",
+                "execution_cwd": fixture.repo,
+                "access_mode": "write",
+                "auto_verify": false
+            }),
+        );
+        assert_eq!(
+            interactive["error_code"], "ERR_DIRTY_WORKTREE",
+            "L2_INTERACTIVE ({label}): {interactive}"
+        );
+        let ho = call(
+            &handoff_cred,
+            "anulus_dispatch",
+            json!({
+                "role": "L3",
+                "task_id": "DIRTY",
+                "brief_version": "v1",
+                "tier": "standard",
+                "execution_cwd": fixture.repo,
+                "access_mode": "write",
+                "auto_verify": false
+            }),
+        );
+        assert_eq!(
+            ho["error_code"], "ERR_DIRTY_WORKTREE",
+            "L2_HANDOFF ({label}): {ho}"
+        );
+        assert!(
+            fixture.target("anulus_status", json!({}))["locks"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "locks leaked on {label}"
+        );
+        assert!(
+            sibling_worktrees(&fixture.repo).is_empty(),
+            "worktree leaked on {label}"
+        );
+    };
+
+    // 1. Modified tracked file.
+    fs::write(fixture.repo.join("app.txt"), "dirty tracked\n").unwrap();
+    assert_both_dirty_blocked("modified tracked file");
+
+    // 2. Staged file.
+    git_cmd(&fixture.repo, &["add", "app.txt"]);
+    assert_both_dirty_blocked("staged file");
+
+    // Read-only dispatch on dirty repo is allowed.
+    let ro_on_dirty = fixture.target(
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "PRIVATE",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "read_only",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(ro_on_dirty["ok"], true, "{ro_on_dirty}");
+    let ro_session = ro_on_dirty["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&ro_session, "MOCK INPUT [ANULUS START]");
+    fixture.key(&ro_session, "DELIVER");
+    fixture.wait_for(&fixture.target_l2, "task=PRIVATE");
+
+    // Restore clean HEAD.
+    git_cmd(&fixture.repo, &["reset", "--hard", "HEAD"]);
+
+    // 3. Unignored untracked new file.
+    fs::write(fixture.repo.join("untracked.txt"), "new file\n").unwrap();
+    assert_both_dirty_blocked("untracked unignored file");
+    fs::remove_file(fixture.repo.join("untracked.txt")).unwrap();
+
+    // 4. Clean repo with only .gitignore-ignored file -> allowed for both roles.
+    fs::write(fixture.repo.join("local.ignored"), "ignored cache\n").unwrap();
+    let clean_interactive = fixture.target(
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "CLEAN",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(clean_interactive["ok"], true, "{clean_interactive}");
+    let clean_session = clean_interactive["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&clean_session, "MOCK INPUT [ANULUS START]");
+    fixture.key(&clean_session, "DELIVER");
+    fixture.wait_for(&fixture.target_l2, "task=CLEAN");
+
+    let clean_handoff = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "FIX-01",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.repo,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(clean_handoff["ok"], true, "{clean_handoff}");
+    let clean_ho_session = clean_handoff["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&clean_ho_session, "MOCK INPUT [ANULUS START]");
+    fixture.key(&clean_ho_session, "DELIVER");
+    fixture.wait_for(&handoff_session, "task=FIX-01");
+
+    // 5. Non-Git directory: L2_INTERACTIVE write allowed, L2_HANDOFF write rejected with ERR_DIRTY_WORKTREE.
+    let plain_dir = fixture.root().join("plain");
+    let plain_interactive = fixture.target(
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "PLAIN",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": plain_dir,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(plain_interactive["ok"], true, "{plain_interactive}");
+    let plain_session = plain_interactive["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&plain_session, "MOCK INPUT [ANULUS START]");
+    fixture.key(&plain_session, "DELIVER");
+    fixture.wait_for(&fixture.target_l2, "task=PLAIN");
+
+    let plain_handoff = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "W1",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": plain_dir,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(plain_handoff["error_code"], "ERR_DIRTY_WORKTREE");
+
+    // 6. Unborn Git repo (no HEAD commit): L2_HANDOFF write rejected with ERR_DIRTY_WORKTREE.
+    let unborn_handoff = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "UNBORN",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.root().join("unborn"),
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(unborn_handoff["error_code"], "ERR_DIRTY_WORKTREE");
 }

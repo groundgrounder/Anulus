@@ -101,7 +101,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_handoff",
-            "Reserved cross-workspace request for v0.2.",
+            "Hand off an issue or delivery request to another level2 workspace as an isolated L2_HANDOFF session.",
             object(
                 json!({
                     "target_workspace":text(), "handoff_path":text(),

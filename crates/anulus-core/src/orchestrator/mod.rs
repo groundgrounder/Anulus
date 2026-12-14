@@ -1,6 +1,8 @@
 //! The host owns authentication, the live PTYs and the dispatch state machine.
 
 mod dispatch;
+mod git;
+mod handoff;
 mod outcome;
 mod overview;
 mod protocol;
@@ -27,7 +29,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use portable_pty::PtySize;
-use protocol::{Dispatch, NotifyMode, Outcome, Record, Reply, Status};
+use protocol::{Dispatch, Handoff, NotifyMode, Outcome, Record, Reply, Status};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
@@ -458,6 +460,9 @@ struct Job {
     summary: Option<String>,
     result: Option<JobResult>,
     gap_replies: u32,
+    handoff: Option<handoff::HandoffMeta>,
+    worktree_plan: Option<git::WorktreePlan>,
+    worktree_branch: Option<String>,
 }
 
 #[derive(Clone)]
@@ -510,16 +515,16 @@ impl State {
             return unauthorized();
         }
         use Tool::*;
-        let result = check_permission(identity.role, tool).map_err(HostError::from).and_then(|()| {
-            match tool {
+        let result = check_permission(identity.role, tool)
+            .map_err(HostError::from)
+            .and_then(|()| match tool {
                 AnulusDispatch => self.dispatch(identity, decode::<Dispatch>(args)?),
                 AnulusReply => self.reply(identity, decode::<Reply>(args)?),
                 AnulusReportOutcome => self.outcome(identity, decode::<Outcome>(args)?),
                 AnulusRecordEvent => self.record(identity, decode::<Record>(args)?),
                 AnulusStatus => self.status(identity, decode::<Status>(args)?),
-                AnulusHandoff => Ok(json!({"ok":false,"error_code":"ERR_NOT_IMPLEMENTED","message":"anulus_handoff is reserved for v0.2"})),
-            }
-        });
+                AnulusHandoff => self.handoff(identity, decode::<Handoff>(args)?),
+            });
         result.unwrap_or_else(|error| error.response())
     }
 
@@ -558,23 +563,25 @@ impl State {
             job.and_then(|job| job.batch.clone()).unwrap_or_default(),
         );
         env.insert("ANULUS_CALL_CHAIN".into(), json!(chain).to_string());
+        let task_job = job.filter(|job| job.role != Role::L2Handoff);
         for (key, value) in [
             (
                 "ANULUS_BRIEF_PATH",
-                job.map(|job| job.paths.brief.as_path()),
+                task_job.map(|job| job.paths.brief.as_path()),
             ),
             (
                 "ANULUS_REPORT_PATH",
-                job.map(|job| job.paths.report.as_path()),
+                task_job.map(|job| job.paths.report.as_path()),
             ),
             (
                 "ANULUS_VERIFY_REPORT_PATH",
-                job.filter(|job| job.role == Role::Verify)
+                task_job
+                    .filter(|job| job.role == Role::Verify)
                     .map(|job| job.paths.verify_report.as_path()),
             ),
             (
                 "ANULUS_EVIDENCE_DIR",
-                job.map(|job| job.paths.evidence.as_path()),
+                task_job.map(|job| job.paths.evidence.as_path()),
             ),
         ] {
             env.insert(
@@ -582,13 +589,18 @@ impl State {
                 value.map(path_value).transpose()?.unwrap_or_default(),
             );
         }
+        if let Some(meta) = job.and_then(|job| job.handoff.as_ref()) {
+            env.insert("ANULUS_HANDOFF_PATH".into(), path_value(&meta.path)?);
+            env.insert("ANULUS_HANDOFF_KIND".into(), meta.kind.as_str().into());
+            env.insert("ANULUS_HANDOFF_ORIGIN".into(), meta.origin.clone());
+        }
         let is_read_only =
-            job.is_some_and(|job| job.access == AccessMode::ReadOnly) || role == Role::Verify;
+            task_job.is_some_and(|job| job.access == AccessMode::ReadOnly) || role == Role::Verify;
         env.insert(
             "ANULUS_ACCESS_MODE".into(),
             if is_read_only { "read_only" } else { "write" }.into(),
         );
-        if let Some(job) = job {
+        if let Some(job) = task_job {
             fs::create_dir_all(&job.paths.evidence).map_err(HostError::operation)?;
         }
         let spec = stack
@@ -605,7 +617,20 @@ impl State {
         .map_err(HostError::operation)?;
         let adapter = self.config.effective_adapter(&stack.engine);
         let home_mode = self.config.effective_home_mode(&stack.engine);
-        let prompt = job.map(|_| EngineLaunchPlan::build_session_prompt(role, cwd, &env));
+        let prompt = job.map(|job| {
+            let mut text = EngineLaunchPlan::build_session_prompt(role, cwd, &env);
+            if role == Role::L2Handoff
+                && let Some(summary) = job
+                    .summary
+                    .as_deref()
+                    .map(line_text)
+                    .filter(|value| !value.trim().is_empty())
+            {
+                text.push_str(" Summary: ");
+                text.push_str(summary.trim());
+            }
+            text
+        });
         let mut plan = EngineLaunchPlan::prepare_with_options(
             adapter,
             spec,
@@ -831,8 +856,8 @@ impl State {
         event.batch_id.clone_from(&job.batch);
         event.parent_job_id.clone_from(&job.parent);
         event.session_id = Some(job.session_id.clone());
-        event.access_mode = Some(job.access);
-        event.brief_version = Some(job.version);
+        event.access_mode = (job.role != Role::L2Handoff).then_some(job.access);
+        event.brief_version = (job.role != Role::L2Handoff).then_some(job.version);
         event.engine = Some(job.stack.engine.clone());
         event.profile = Some(job.profile.clone());
         event.duration_sec = job.started.map(|start| start.elapsed().as_secs());

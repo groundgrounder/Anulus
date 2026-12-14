@@ -42,6 +42,11 @@ with os.fdopen(fd, "w") as file:
     json.dump({key: os.environ[key] for key in (
         "ANULUS_BUS_ADDR", "ANULUS_SESSION_ID", "ANULUS_SESSION_TOKEN", "ANULUS_ROLE", "ANULUS_WORKSPACE",
     )}, file)
+env_file = directory / (os.environ["ANULUS_SESSION_ID"] + ".env")
+fd_env = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd_env, "w") as file:
+    json.dump({key: value for key, value in os.environ.items()
+               if key.startswith("ANULUS_") and key != "ANULUS_SESSION_TOKEN"}, file)
 tty.setraw(0)
 print(json.dumps({"type": "anulus_observability", "model": sys.argv[2],
                   "engine_session_id": "engine-" + os.environ["ANULUS_SESSION_ID"],

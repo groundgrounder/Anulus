@@ -1,5 +1,7 @@
-use super::*;
+use super::{git, handoff, *};
 use crate::{
+    ErrorCode,
+    config::ExecutionWorkspace,
     guardrails::{
         DispatchRecord, DispatchRequest, check_retry_limit, validate_brief_version,
         validate_call_chain,
@@ -43,8 +45,10 @@ impl State {
             .join(&request.execution_cwd)
             .canonicalize()
             .map_err(HostError::operation)?;
-        let target =
+        let target_entry =
             self.target_workspace(&workspace, request.target_workspace.as_deref(), &execution)?;
+        let target = target_entry.workspace.id.clone();
+        let target_root = target_entry.workspace.path.clone();
         let mut chain = self.sessions[&identity.session_id].chain.clone();
         validate_call_chain(identity.role, &chain, &target)?;
         chain.push(target.clone());
@@ -113,6 +117,7 @@ impl State {
         )?;
         if self.jobs.values().any(|job| {
             job.workspace == workspace
+                && job.role != Role::L2Handoff
                 && result_path(job.role, &job.paths) == report
                 && job.task != request.task_id
         }) {
@@ -120,6 +125,11 @@ impl State {
                 "report path is already reserved by another task",
             ));
         }
+        let access = if request.role == Role::Verify {
+            AccessMode::ReadOnly
+        } else {
+            request.access_mode.unwrap_or(AccessMode::Write)
+        };
         if kind == DispatchKind::Rework {
             let retries = history
                 .iter()
@@ -140,6 +150,51 @@ impl State {
                 )?;
             }
         }
+        if identity.role == Role::L2Handoff
+            && request.role == Role::L3
+            && access == AccessMode::Write
+        {
+            let used = self
+                .jobs
+                .values()
+                .filter(|job| {
+                    job.caller_session == identity.session_id
+                        && job.role == Role::L3
+                        && job.access == AccessMode::Write
+                        && (job.started.is_some() || job.phase == Phase::AwaitingApproval)
+                })
+                .count();
+            let limit = self.config.handoff_retry_limit.saturating_add(1);
+            if u32::try_from(used).unwrap_or(u32::MAX) >= limit {
+                return Err(GuardrailError::new(
+                    ErrorCode::ErrRetryLimit,
+                    format!(
+                        "L2_HANDOFF has used all {limit} allowed L3 write dispatches in this handoff"
+                    ),
+                )
+                .into());
+            }
+        }
+        let (worktree_plan, worktree_branch) =
+            if identity.role == Role::L2Handoff && access == AccessMode::Write {
+                let plan = git::plan_handoff_write(&execution, &target_root)?;
+                let branch = match &plan {
+                    git::WorktreePlan::ReuseLinked { branch } => branch.clone(),
+                    git::WorktreePlan::Direct { branch } => branch.clone(),
+                    git::WorktreePlan::CreateIsolated { .. } => None,
+                };
+                (Some(plan), branch)
+            } else if access == AccessMode::Write {
+                let branch = git::ensure_clean_if_git(&execution)?;
+                (
+                    Some(git::WorktreePlan::Direct {
+                        branch: branch.clone(),
+                    }),
+                    branch,
+                )
+            } else {
+                (Some(git::WorktreePlan::Direct { branch: None }), None)
+            };
         let batch_key = request
             .batch_id
             .as_ref()
@@ -205,11 +260,6 @@ impl State {
             ),
         }
         .map_err(HostError::operation)?;
-        let access = if request.role == Role::Verify {
-            AccessMode::ReadOnly
-        } else {
-            request.access_mode.unwrap_or(AccessMode::Write)
-        };
         let mut job = Job {
             id: new_id("job")?,
             session_id: new_id("sess")?,
@@ -238,6 +288,9 @@ impl State {
             summary: request.summary,
             result: None,
             gap_replies: 0,
+            handoff: None,
+            worktree_plan,
+            worktree_branch,
         };
         if self.config.confirm_before_dispatch {
             if !job.paths.brief.is_file() {
@@ -277,27 +330,58 @@ impl State {
             if !self.registry.contains(&job.caller_session) {
                 return Err(HostError::invalid("the dispatching session has ended"));
             }
-            self.start_job(&mut job)?;
-            let receipt = dispatch_receipt(&job);
+            let receipt = if job.role == Role::L2Handoff {
+                self.start_handoff_job(&mut job)?;
+                handoff::handoff_receipt(&job)
+            } else {
+                self.start_job(&mut job)?;
+                dispatch_receipt(&job)
+            };
             self.jobs.insert(job.id.clone(), job);
             return Ok(receipt);
         }
+        let reason_text = if job.role == Role::L2Handoff {
+            "handoff declined"
+        } else {
+            "dispatch declined"
+        };
         let mut event = self.job_event(&job, EventKind::Aborted, None)?;
         event.reason_code = Some(ReasonCode::HumanGate);
-        event.summary = Some("dispatch declined".into());
+        event.summary = Some(reason_text.into());
         event.brief_version = None;
         self.append(&job.workspace, &event)?;
-        let mut result = JobResult::internal(ReasonCode::HumanGate, "dispatch declined");
+        let mut result = JobResult::internal(ReasonCode::HumanGate, reason_text);
         result.aborted = true;
         self.finish(job_id, result);
         Ok(json!({"ok":true,"job_id":job_id,"status":"rejected"}))
     }
 
     pub(super) fn start_job(&mut self, job: &mut Job) -> Result<()> {
-        job.access = self
-            .locks
-            .acquire(&job.cwd, &job.id, job.role, job.access)?;
+        let original_cwd = job.cwd.clone();
+        let original_branch = job.worktree_branch.clone();
+        let mut created_worktree = None;
+        match job.worktree_plan.clone() {
+            Some(git::WorktreePlan::CreateIsolated { repo_root, subdir }) => {
+                if !job.paths.brief.is_file() {
+                    return Err(HostError::invalid("task brief must be an existing file"));
+                }
+                let created = git::create_isolated_worktree(&repo_root, &subdir, &job.task)?;
+                job.cwd = created.execution_cwd.clone();
+                job.worktree_branch = Some(created.branch.clone());
+                created_worktree = Some(created);
+            }
+            Some(git::WorktreePlan::ReuseLinked { .. }) => {
+                git::ensure_clean_git_tree(&job.cwd)?;
+            }
+            Some(git::WorktreePlan::Direct { .. }) if job.access == AccessMode::Write => {
+                git::ensure_clean_if_git(&job.cwd)?;
+            }
+            _ => {}
+        }
         let result = (|| {
+            job.access = self
+                .locks
+                .acquire(&job.cwd, &job.id, job.role, job.access)?;
             let tier = match job.tier {
                 Tier::Strict => "strict",
                 Tier::Standard => "standard",
@@ -345,6 +429,11 @@ impl State {
             self.pool.remove(&job.session_id);
             self.sessions.remove(&job.session_id);
             self.locks.release(&job.id);
+            if let Some(created) = created_worktree {
+                git::rollback_isolated_worktree(&created);
+                job.cwd = original_cwd;
+                job.worktree_branch = original_branch;
+            }
         }
         result
     }
@@ -354,23 +443,27 @@ impl State {
         workspace: &str,
         target: Option<&str>,
         cwd: &Path,
-    ) -> Result<String> {
+    ) -> Result<&ExecutionWorkspace> {
         let mut candidates = self
             .config
             .level3
             .iter()
             .filter(|entry| {
+                let root = entry
+                    .workspace
+                    .path
+                    .canonicalize()
+                    .unwrap_or_else(|_| entry.workspace.path.clone());
                 entry.level2 == workspace
                     && target.is_none_or(|target| entry.workspace.id == target)
-                    && (cwd.starts_with(&entry.workspace.path)
-                        || linked_worktree(cwd, &entry.workspace.path))
+                    && (cwd.starts_with(&root) || git::linked_worktree(cwd, &root))
             })
             .collect::<Vec<_>>();
         candidates
             .sort_by_key(|entry| std::cmp::Reverse(entry.workspace.path.components().count()));
         candidates
             .first()
-            .map(|entry| entry.workspace.id.clone())
+            .copied()
             .ok_or_else(|| denied("execution directory is outside the caller's level3 workspace"))
     }
 
@@ -431,6 +524,7 @@ impl State {
         for job in self.jobs.values().filter(|job| {
             job.workspace == workspace
                 && job.task == task
+                && job.role != Role::L2Handoff
                 && (job.started.is_some() || job.phase == Phase::AwaitingApproval)
         }) {
             let report_path = result_path(job.role, &job.paths);
@@ -484,28 +578,7 @@ pub(super) fn verify_profile(tier: Tier) -> &'static str {
 fn dispatch_receipt(job: &Job) -> Value {
     json!({
         "ok":true,"job_id":job.id,"batch_id":job.batch,"status":job.phase.as_str(),
-        "engine":job.stack.engine,"model":job.stack.model,"session_id":job.session_id,"engine_session_id":null
-    })
-}
-
-fn linked_worktree(cwd: &Path, project: &Path) -> bool {
-    // Git stores backlink files beneath the registered project's worktrees directory.
-    let Ok(git) = project.join(".git/worktrees").canonicalize() else {
-        return false;
-    };
-    cwd.ancestors().any(|root| {
-        let marker = root.join(".git");
-        let Ok(pointer) = fs::read_to_string(&marker) else {
-            return false;
-        };
-        let Some(path) = pointer.trim().strip_prefix("gitdir: ") else {
-            return false;
-        };
-        let Ok(admin) = root.join(path).canonicalize() else {
-            return false;
-        };
-        admin.parent() == Some(git.as_path())
-            && fs::read_to_string(admin.join("gitdir"))
-                .is_ok_and(|backlink| Path::new(backlink.trim()) == marker)
+        "engine":job.stack.engine,"model":job.stack.model,"session_id":job.session_id,"engine_session_id":null,
+        "execution_cwd":job.cwd,"worktree_branch":job.worktree_branch
     })
 }

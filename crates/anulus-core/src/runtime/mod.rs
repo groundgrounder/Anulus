@@ -138,6 +138,12 @@ enum AgyMcpWarmup {
     Done,
 }
 
+enum WarmupWrite {
+    Sent,
+    UserIntervened,
+    ApprovalActive,
+}
+
 struct PtyInput {
     writer: Box<dyn Write + Send>,
     last_user_input_at: Option<Instant>,
@@ -454,7 +460,7 @@ impl PtySession {
             }
             return Ok(());
         }
-        if self.advance_agy_warmup(now, snapshot.awaiting_approval)? {
+        if self.advance_agy_warmup(now)? {
             return Ok(());
         }
         let (input_focused, input_revision, last_user_input_at) = {
@@ -507,7 +513,7 @@ impl PtySession {
         Ok(())
     }
 
-    fn advance_agy_warmup(&mut self, now: Instant, awaiting_approval: bool) -> io::Result<bool> {
+    fn advance_agy_warmup(&mut self, now: Instant) -> io::Result<bool> {
         if matches!(self.agy_warmup, AgyMcpWarmup::Disabled | AgyMcpWarmup::Done) {
             return Ok(false);
         }
@@ -515,12 +521,17 @@ impl PtySession {
             self.agy_warmup = AgyMcpWarmup::Done;
             return Ok(false);
         }
-        let screen_text = {
+        let (screen_text, approval_active) = {
             let capture = self.capture.lock().unwrap();
             let screen = capture.parser.screen();
             let (_, columns) = screen.size();
-            screen.rows(0, columns).collect::<Vec<_>>().join("\n")
+            let text = screen.rows(0, columns).collect::<Vec<_>>().join("\n");
+            let approval = approval_detector::detect(self.adapter, screen) != ApprovalFrame::None;
+            (text, approval)
         };
+        if approval_active {
+            return Ok(true);
+        }
         match &mut self.agy_warmup {
             AgyMcpWarmup::Disabled | AgyMcpWarmup::Done => Ok(false),
             AgyMcpWarmup::WaitBanner {
@@ -531,11 +542,17 @@ impl PtySession {
                     && screen_text.contains("? for shortcuts")
                 {
                     let first = *seen_at.get_or_insert(now);
-                    if !awaiting_approval
-                        && now.duration_since(first) >= Duration::from_millis(1400)
-                    {
-                        self.input.write_raw(b"/mcp")?;
-                        self.agy_warmup = AgyMcpWarmup::WaitSlash { typed_at: now };
+                    if now.duration_since(first) >= Duration::from_millis(1400) {
+                        match self.write_warmup_if_safe(b"/mcp")? {
+                            WarmupWrite::Sent => {
+                                self.agy_warmup = AgyMcpWarmup::WaitSlash { typed_at: now };
+                            }
+                            WarmupWrite::UserIntervened => {
+                                self.agy_warmup = AgyMcpWarmup::Done;
+                                return Ok(false);
+                            }
+                            WarmupWrite::ApprovalActive => {}
+                        }
                     }
                     Ok(true)
                 } else if now.duration_since(*started_at) >= Duration::from_secs(5) {
@@ -547,8 +564,16 @@ impl PtySession {
             }
             AgyMcpWarmup::WaitSlash { typed_at } => {
                 if now.duration_since(*typed_at) >= Duration::from_millis(250) {
-                    self.input.write_raw(b"\r")?;
-                    self.agy_warmup = AgyMcpWarmup::WaitOverlay { sent_at: now };
+                    match self.write_warmup_if_safe(b"\r")? {
+                        WarmupWrite::Sent => {
+                            self.agy_warmup = AgyMcpWarmup::WaitOverlay { sent_at: now };
+                        }
+                        WarmupWrite::UserIntervened => {
+                            self.agy_warmup = AgyMcpWarmup::Done;
+                            return Ok(false);
+                        }
+                        WarmupWrite::ApprovalActive => {}
+                    }
                 }
                 Ok(true)
             }
@@ -560,8 +585,16 @@ impl PtySession {
                         && elapsed >= Duration::from_millis(600))
                     || elapsed >= Duration::from_secs(3);
                 if ready {
-                    self.input.write_raw(b"\x1b")?;
-                    self.agy_warmup = AgyMcpWarmup::Settle { closed_at: now };
+                    match self.write_warmup_if_safe(b"\x1b")? {
+                        WarmupWrite::Sent => {
+                            self.agy_warmup = AgyMcpWarmup::Settle { closed_at: now };
+                        }
+                        WarmupWrite::UserIntervened => {
+                            self.agy_warmup = AgyMcpWarmup::Done;
+                            return Ok(false);
+                        }
+                        WarmupWrite::ApprovalActive => {}
+                    }
                 }
                 Ok(true)
             }
@@ -574,6 +607,20 @@ impl PtySession {
                 }
             }
         }
+    }
+
+    fn write_warmup_if_safe(&self, bytes: &[u8]) -> io::Result<WarmupWrite> {
+        let capture = self.capture.lock().unwrap();
+        if approval_detector::detect(self.adapter, capture.parser.screen()) != ApprovalFrame::None {
+            return Ok(WarmupWrite::ApprovalActive);
+        }
+        let mut input = self.input.0.lock().unwrap();
+        if input.input_revision > 0 {
+            return Ok(WarmupWrite::UserIntervened);
+        }
+        input.writer.write_all(bytes)?;
+        input.writer.flush()?;
+        Ok(WarmupWrite::Sent)
     }
 
     fn submit_if_focused(&mut self, indicator: bool) -> io::Result<()> {

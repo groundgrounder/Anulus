@@ -131,15 +131,17 @@ pub fn detect(adapter: EngineAdapter, screen: &vt100::Screen) -> ApprovalFrame {
                 .unwrap_or_default();
             let target = if let Some(command) = command {
                 if screen.row_wrapped((start + 1) as u16)
-                    || body
-                        .get(1)
+                    || body[1..]
+                        .iter()
+                        .find(|line| !line.is_empty())
                         .is_none_or(|line| line.trim_start_matches('❯').trim_start() != "Approve")
                 {
                     return ApprovalFrame::Uncertain;
                 }
                 Some(ApprovalTarget::Command(command.into()))
             } else if body
-                .first()
+                .iter()
+                .find(|line| !line.is_empty())
                 .is_some_and(|line| line.trim_start_matches('❯').trim_start() == "Approve")
             {
                 Some(ApprovalTarget::Tool(label.into()))

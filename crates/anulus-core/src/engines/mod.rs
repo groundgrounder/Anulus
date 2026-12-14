@@ -185,9 +185,9 @@ impl EngineLaunchPlan {
                         Some(path)
                     }
                     EngineAdapter::Omp => {
-                        let (mcp_path, uuid) =
+                        let (mcp_path, session_id) =
                             configure_omp_plugin(directory.path(), program, &mut args)?;
-                        expected_engine_session_id = Some(uuid);
+                        expected_engine_session_id = session_id;
                         Some(mcp_path)
                     }
                     EngineAdapter::Configured => None,
@@ -223,9 +223,9 @@ impl EngineLaunchPlan {
                         Some(mcp_path)
                     }
                     EngineAdapter::Omp => {
-                        let (mcp_path, uuid) =
+                        let (mcp_path, session_id) =
                             configure_omp_plugin(directory.path(), program, &mut args)?;
-                        expected_engine_session_id = Some(uuid);
+                        expected_engine_session_id = session_id;
                         Some(mcp_path)
                     }
                     EngineAdapter::Configured => None,
@@ -251,9 +251,10 @@ impl EngineLaunchPlan {
             }
         };
 
-        let agy_mcp_warmup = adapter == EngineAdapter::Agy
+        let can_warmup = adapter == EngineAdapter::Agy
             && options.home_mode == HomeMode::Native
-            && options.launch_mode == LaunchMode::Tui;
+            && options.launch_mode == LaunchMode::Tui
+            && options.initial_prompt_arg.is_none();
         let mut prompt_delivered_via_cli = false;
         if let Some(prompt) = options.initial_prompt {
             if let Some(flag) = options.initial_prompt_arg {
@@ -267,7 +268,7 @@ impl EngineLaunchPlan {
             } else {
                 match adapter {
                     EngineAdapter::Agy => {
-                        if !agy_mcp_warmup {
+                        if !can_warmup {
                             let flag = match options.launch_mode {
                                 LaunchMode::Tui => "-i",
                                 LaunchMode::Exec => "-p",
@@ -285,6 +286,7 @@ impl EngineLaunchPlan {
                 }
             }
         }
+        let agy_mcp_warmup = can_warmup && !prompt_delivered_via_cli;
 
         environment.insert(
             "ANULUS_EXECUTION_CWD".into(),
@@ -376,6 +378,39 @@ impl EngineLaunchPlan {
         execution_cwd: &Path,
         environment: &BTreeMap<String, String>,
     ) -> String {
+        let job_part = environment
+            .get("ANULUS_JOB_ID")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(|id| format!(" job={id}"))
+            .unwrap_or_default();
+        if role == Role::L2Handoff {
+            let paths = [
+                "ANULUS_SKILL_PATH",
+                "ANULUS_HANDOFF_PATH",
+                "ANULUS_HANDOFF_KIND",
+                "ANULUS_HANDOFF_ORIGIN",
+            ]
+            .into_iter()
+            .filter_map(|key| {
+                let value = environment.get(key)?.trim();
+                (!value.is_empty()).then_some((key, value))
+            })
+            .collect::<BTreeMap<_, _>>();
+            let origin = environment
+                .get("ANULUS_HANDOFF_ORIGIN")
+                .map(|value| value.trim())
+                .unwrap_or_default();
+            let kind = environment
+                .get("ANULUS_HANDOFF_KIND")
+                .map(|value| value.trim())
+                .unwrap_or_default();
+            return format!(
+                "[ANULUS START] role={role}{job_part} origin={origin} kind={kind} execution_cwd={} paths={} | Read the level2-core skill and the read-only handoff report at ANULUS_HANDOFF_PATH without modifying it. Independently assess scope and schedule: if valid, write a brief in this workspace and dispatch L3 with access_mode=\"write\" and auto_verify=true (host isolates writes into a sibling git worktree), then call anulus_report_outcome(status=\"delivered\", reason_code=\"ok\", ...); if out of scope, conflicting, or blocked, call anulus_report_outcome(status=\"escalated\", ...). Never call anulus_handoff.",
+                json!(execution_cwd),
+                json!(paths)
+            );
+        }
         let paths = [
             "ANULUS_SKILL_PATH",
             "ANULUS_BRIEF_PATH",
@@ -390,12 +425,6 @@ impl EngineLaunchPlan {
             (!value.is_empty()).then_some((key, value))
         })
         .collect::<BTreeMap<_, _>>();
-        let job_part = environment
-            .get("ANULUS_JOB_ID")
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-            .map(|id| format!(" job={id}"))
-            .unwrap_or_default();
         format!(
             "[ANULUS START] role={role}{job_part} execution_cwd={} paths={} | Read the skill and brief at the supplied paths. Follow the access mode. Use the Anulus MCP outcome tool for this job.",
             json!(execution_cwd),
@@ -536,13 +565,12 @@ fn configure_omp_plugin(
     root: &Path,
     program: &str,
     args: &mut Vec<String>,
-) -> io::Result<(PathBuf, String)> {
+) -> io::Result<(PathBuf, Option<String>)> {
     let plugin_dir = root.join("omp-plugin");
     let manifest_path = plugin_dir.join("plugin.json");
     let mcp_path = plugin_dir.join("mcp.json");
     let wrapper_path = plugin_dir.join("anulus-mcp.sh");
     let overlay_path = root.join("omp-overlay.yml");
-    let uuid = random_uuid_v4()?;
 
     write_private(
         &manifest_path,
@@ -580,13 +608,35 @@ fn configure_omp_plugin(
     args.push(format!("--config={}", overlay_path.display()));
     args.push("--plugin-dir".into());
     args.push(plugin_dir.to_string_lossy().into_owned());
-    if !args
-        .iter()
-        .any(|arg| arg == "--session-id" || arg.starts_with("--session-id="))
-    {
-        args.push(format!("--session-id={uuid}"));
+    let session_id = match extract_omp_session_id(args) {
+        Some(existing) => existing,
+        None => {
+            let uuid = random_uuid_v4()?;
+            args.push(format!("--session-id={uuid}"));
+            Some(uuid)
+        }
+    };
+    Ok((mcp_path, session_id))
+}
+
+fn extract_omp_session_id(args: &[String]) -> Option<Option<String>> {
+    let mut index = 0;
+    while index < args.len() {
+        if let Some(rest) = args[index].strip_prefix("--session-id=") {
+            let trimmed = rest.trim();
+            return Some((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        }
+        if args[index] == "--session-id" {
+            let value = args
+                .get(index + 1)
+                .map(|item| item.trim())
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned);
+            return Some(value);
+        }
+        index += 1;
     }
-    Ok((mcp_path, uuid))
+    None
 }
 
 fn ensure_omp_only_mcp(args: &mut Vec<String>) {

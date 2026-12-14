@@ -1,6 +1,7 @@
 use anulus_core::{
-    config::{ApprovalConfig, PtyInject},
-    engines::EngineAdapter,
+    config::{ApprovalConfig, HomeMode, ProxyPlan, PtyInject},
+    engines::{EngineAdapter, EngineLaunchPlan, LaunchOptions},
+    routing::{LaunchMode, LaunchSpec},
     runtime::{
         PtyPool, PtySession,
         approval_detector::{ApprovalFrame, ApprovalTarget, detect},
@@ -8,6 +9,7 @@ use anulus_core::{
 };
 use portable_pty::{CommandBuilder, PtySize};
 use std::{
+    collections::BTreeMap,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -289,4 +291,155 @@ fn approval_indicator_is_read_only_and_never_sends_approval_keys() {
         thread::sleep(Duration::from_millis(40));
         assert!(!String::from_utf8_lossy(&session.output_tail()).contains("KEY "));
     }
+}
+
+#[test]
+fn omp_approval_frame_accepts_blank_line_before_approve_option() {
+    let frame = "╭─ Allow tool: bash ────────────╮\r\n│ Command: echo current         │\r\n│                               │\r\n│ ❯ Approve                     │\r\n│   Deny                        │\r\n╰────────────────────────────────╯\r\n";
+    let mut parser = vt100::Parser::new(SIZE.rows, SIZE.cols, 0);
+    parser.process(frame.as_bytes());
+    assert_eq!(
+        detect(EngineAdapter::Omp, parser.screen()),
+        ApprovalFrame::Active {
+            target: ApprovalTarget::Command("echo current".into()),
+            single_selected: true,
+            confirm: b'\r',
+            cancel: 0x1b,
+        }
+    );
+}
+
+#[test]
+fn agy_mcp_warmup_never_sends_cr_when_approval_modal_or_user_input_intervenes() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mcp = root.path().join("anulus");
+    let env = BTreeMap::from([
+        ("ANULUS_SESSION_ID".into(), "sess-warmup".into()),
+        ("ANULUS_SESSION_TOKEN".into(), "b".repeat(64)),
+    ]);
+
+    // Case 1: Approval modal appears immediately after /mcp even with indicator = false.
+    let approval_script = format!(
+        r#"
+import os, sys, tty
+tty.setraw(0)
+sys.stdout.write("Antigravity CLI\r\n? for shortcuts\r\n")
+sys.stdout.flush()
+buf = b""
+while len(buf) < 4:
+    chunk = os.read(0, 4 - len(buf))
+    if not chunk:
+        sys.exit(0)
+    buf += chunk
+sys.stdout.write("\r\nGOT-SLASH\r\n" + {agy:?})
+sys.stdout.flush()
+while True:
+    ch = os.read(0, 1)
+    if not ch:
+        break
+    sys.stdout.write("AFTER " + ch.hex() + "\r\n")
+    sys.stdout.flush()
+"#,
+        agy = AGY
+    );
+    let plan = EngineLaunchPlan::prepare_with_options(
+        EngineAdapter::Agy,
+        LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), approval_script],
+        },
+        &project,
+        &mcp,
+        env.clone(),
+        &ProxyPlan::Inherit,
+        LaunchOptions {
+            home_mode: HomeMode::Native,
+            launch_mode: LaunchMode::Tui,
+            initial_prompt: None,
+            initial_prompt_arg: None,
+            observe_home: Some(root.path()),
+        },
+    )
+    .unwrap();
+    assert!(plan.agy_mcp_warmup);
+    let mut session = PtySession::spawn(plan, SIZE, PtyInject::default(), None).unwrap();
+    let disabled = ApprovalConfig { indicator: false };
+    wait(|| {
+        session.schedule_input(disabled).unwrap();
+        String::from_utf8_lossy(&session.output_tail()).contains("GOT-SLASH")
+            && session.snapshot_with_indicator(true).awaiting_approval
+    });
+    let until = Instant::now() + Duration::from_millis(450);
+    while Instant::now() < until {
+        session.schedule_input(disabled).unwrap();
+        thread::sleep(Duration::from_millis(25));
+    }
+    let tail = String::from_utf8_lossy(&session.output_tail()).into_owned();
+    assert!(
+        !tail.contains("AFTER 0d"),
+        "warmup sent CR during approval modal with indicator=false: {tail}"
+    );
+    drop(session);
+
+    // Case 2: User types during WaitSlash before the 250ms CR delay expires.
+    let user_script = r#"
+import os, sys, tty
+tty.setraw(0)
+sys.stdout.write("Antigravity CLI\r\n? for shortcuts\r\n")
+sys.stdout.flush()
+buf = b""
+while len(buf) < 4:
+    chunk = os.read(0, 4 - len(buf))
+    if not chunk:
+        sys.exit(0)
+    buf += chunk
+sys.stdout.write("\r\nGOT-SLASH\r\n")
+sys.stdout.flush()
+while True:
+    ch = os.read(0, 1)
+    if not ch:
+        break
+    sys.stdout.write("AFTER " + ch.hex() + "\r\n")
+    sys.stdout.flush()
+"#;
+    let plan = EngineLaunchPlan::prepare_with_options(
+        EngineAdapter::Agy,
+        LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), user_script.into()],
+        },
+        &project,
+        &mcp,
+        env,
+        &ProxyPlan::Inherit,
+        LaunchOptions {
+            home_mode: HomeMode::Native,
+            launch_mode: LaunchMode::Tui,
+            initial_prompt: None,
+            initial_prompt_arg: None,
+            observe_home: Some(root.path()),
+        },
+    )
+    .unwrap();
+    assert!(plan.agy_mcp_warmup);
+    let mut session = PtySession::spawn(plan, SIZE, PtyInject::default(), None).unwrap();
+    let enabled = ApprovalConfig { indicator: true };
+    wait(|| {
+        session.schedule_input(enabled).unwrap();
+        String::from_utf8_lossy(&session.output_tail()).contains("GOT-SLASH")
+    });
+    session.write_user(b"z").unwrap();
+    let until = Instant::now() + Duration::from_millis(450);
+    while Instant::now() < until {
+        session.schedule_input(enabled).unwrap();
+        thread::sleep(Duration::from_millis(25));
+    }
+    let tail = String::from_utf8_lossy(&session.output_tail()).into_owned();
+    assert!(tail.contains("AFTER 7a"), "missing user key: {tail}");
+    assert!(
+        !tail.contains("AFTER 0d"),
+        "warmup sent CR after user input: {tail}"
+    );
 }

@@ -49,6 +49,7 @@ pub struct SessionOverview {
     pub governance_workspace: Option<String>,
     pub parent_session_id: Option<String>,
     pub parent_job_id: Option<String>,
+    pub handoff_origin: Option<String>,
     pub batch_id: Option<String>,
     pub waiting_reply: bool,
     pub pty: PtySnapshot,
@@ -175,6 +176,9 @@ impl State {
             governance_workspace: job.map(|job| job.workspace.clone()),
             parent_session_id: job.map(|job| job.caller_session.clone()),
             parent_job_id: job.and_then(|job| job.parent.clone()),
+            handoff_origin: job
+                .and_then(|job| job.handoff.as_ref())
+                .map(|meta| meta.origin.clone()),
             batch_id: job.and_then(|job| job.batch.clone()),
             waiting_reply: job.is_some_and(|job| job.phase == Phase::GapBlocked),
             pty: pty.snapshot_with_indicator(self.config.approval.indicator),

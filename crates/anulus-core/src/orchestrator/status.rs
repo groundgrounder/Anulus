@@ -48,6 +48,13 @@ impl LedgerCache {
             }
         }
         discovered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let scanned_dirs: BTreeSet<&Path> = sources.iter().map(|source| source.directory).collect();
+        let active_paths: BTreeSet<&Path> =
+            discovered.iter().map(|(_, path)| path.as_path()).collect();
+        self.files.retain(|path, _| {
+            !path.parent().is_some_and(|dir| scanned_dirs.contains(dir))
+                || active_paths.contains(path.as_path())
+        });
         let mut seen = BTreeSet::new();
         let mut events = Vec::new();
         for (workspace, path) in discovered {
@@ -185,8 +192,16 @@ impl State {
         if leaf {
             events.retain(|row| own_job.is_some() && row.event.job_id.as_deref() == own_job);
         }
+        let is_outbound_handoff = |job: &Job| {
+            identity.role == Role::L2Interactive
+                && job.role == Role::L2Handoff
+                && job
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|meta| meta.origin == own_project)
+        };
         let matches_job = |job: &&Job| {
-            scope.is_none_or(|id| id == job.workspace)
+            (scope.is_none_or(|id| id == job.workspace) || is_outbound_handoff(job))
                 && (!leaf || own_job == Some(&job.id))
                 && request.job_id.as_ref().is_none_or(|id| *id == job.id)
                 && request
@@ -202,10 +217,11 @@ impl State {
         let active: Vec<_> = jobs
             .iter()
             .filter(|job| {
-                matches!(
-                    job.phase,
-                    Phase::AwaitingApproval | Phase::Running | Phase::GapBlocked
-                )
+                scope.is_none_or(|id| id == job.workspace)
+                    && matches!(
+                        job.phase,
+                        Phase::AwaitingApproval | Phase::Running | Phase::GapBlocked
+                    )
             })
             .map(|job| ActiveJob {
                 workspace: &job.workspace,
@@ -230,8 +246,12 @@ impl State {
             let pty_snapshot = live.map(|pty| pty.snapshot_with_indicator(indicator));
             json!({
                 "job_id":job.id, "task_id":job.task, "workspace":job.workspace, "target_workspace":job.target,
-                "role":job.role, "status":job.phase.as_str(), "brief_version":job.version,
-                "batch_id":job.batch, "parent_job_id":job.parent, "access_mode":job.access,
+                "origin_workspace":job.handoff.as_ref().map(|meta| meta.origin.as_str()),
+                "handoff_path":job.handoff.as_ref().map(|meta| &meta.path),
+                "handoff_kind":job.handoff.as_ref().map(|meta| meta.kind.as_str()),
+                "execution_cwd":job.cwd, "worktree_branch":job.worktree_branch,
+                "role":job.role, "status":job.phase.as_str(), "brief_version":(job.role != Role::L2Handoff).then_some(job.version),
+                "batch_id":job.batch, "parent_job_id":job.parent, "access_mode":(job.role != Role::L2Handoff).then_some(job.access),
                 "session_id":job.session_id,"engine_session_id":observed.engine_session_id,
                 "engine":job.stack.engine,"model":observed.model, "requested_model":job.stack.model,
                 "call_chain":job.chain, "pty":pty_snapshot,
@@ -312,7 +332,11 @@ impl State {
             .collect();
         let next_brief_version = jobs
             .iter()
-            .filter(|job| job.started.is_some() || job.phase == Phase::AwaitingApproval)
+            .filter(|job| {
+                job.role != Role::L2Handoff
+                    && scope.is_none_or(|id| id == job.workspace)
+                    && (job.started.is_some() || job.phase == Phase::AwaitingApproval)
+            })
             .map(|job| job.version)
             .chain(
                 filtered_events
