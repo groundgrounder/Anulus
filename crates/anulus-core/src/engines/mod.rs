@@ -434,24 +434,25 @@ impl EngineLaunchPlan {
 }
 
 fn configure_codex_native_args(program: &str, execution_cwd: &Path, args: &mut Vec<String>) {
-    let cwd = execution_cwd.to_string_lossy();
-    let mut overrides = vec![
+    let mut trusted = vec![execution_cwd.to_string_lossy().into_owned()];
+    if let Some(repo_root) = git_common_repo_root(execution_cwd)
+        && repo_root != execution_cwd
+    {
+        trusted.push(repo_root.to_string_lossy().into_owned());
+    }
+    let projects_table = trusted
+        .iter()
+        .map(|path| format!("{}={{trust_level=\"trusted\"}}", json!(path)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let overrides = [
         format!("mcp_servers.anulus.command={}", json!(program)),
         "mcp_servers.anulus.args=[\"mcp\"]".to_owned(),
         format!("mcp_servers.anulus.env_vars={}", json!(IDENTITY_ENV)),
         "mcp_servers.anulus.required=true".to_owned(),
         "mcp_servers.anulus.default_tools_approval_mode=\"approve\"".to_owned(),
-        format!("projects.{}.trust_level=\"trusted\"", json!(cwd)),
+        format!("projects={{{projects_table}}}"),
     ];
-    if let Some(repo_root) = git_common_repo_root(execution_cwd)
-        && repo_root != execution_cwd
-    {
-        let root_str = repo_root.to_string_lossy();
-        overrides.push(format!(
-            "projects.{}.trust_level=\"trusted\"",
-            json!(root_str)
-        ));
-    }
     for entry in overrides {
         args.push("-c".into());
         args.push(entry);

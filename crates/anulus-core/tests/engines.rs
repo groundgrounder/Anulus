@@ -343,21 +343,21 @@ fn codex_native_trusts_both_linked_worktree_and_common_git_repo_root() {
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let subdir_trust = format!(
-        "projects.{}.trust_level=\"trusted\"",
-        serde_json::json!(subdir.to_string_lossy())
+    let projects_arg = argv
+        .iter()
+        .find(|arg| arg.starts_with("projects="))
+        .expect("missing projects override");
+    let parsed: toml::Value = toml::from_str(projects_arg).expect("valid TOML inline table");
+    let subdir_key = subdir.to_string_lossy();
+    let main_canon = main_repo.canonicalize().unwrap();
+    let main_key = main_canon.to_string_lossy();
+    assert_eq!(
+        parsed["projects"][subdir_key.as_ref()]["trust_level"].as_str(),
+        Some("trusted")
     );
-    let main_trust = format!(
-        "projects.{}.trust_level=\"trusted\"",
-        serde_json::json!(main_repo.canonicalize().unwrap().to_string_lossy())
-    );
-    assert!(
-        argv.contains(&subdir_trust),
-        "missing worktree trust: {argv:?}"
-    );
-    assert!(
-        argv.contains(&main_trust),
-        "missing main repo trust: {argv:?}"
+    assert_eq!(
+        parsed["projects"][main_key.as_ref()]["trust_level"].as_str(),
+        Some("trusted")
     );
 }
 
