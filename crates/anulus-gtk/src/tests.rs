@@ -18,22 +18,50 @@ fn isolated(
     Ok(display)
 }
 
-fn initialize_test_gtk() -> bool {
+fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
     match isolated(
         std::env::var_os("WAYLAND_DISPLAY").is_some(),
         std::env::var_os("DISPLAY").is_some(),
         std::env::var("ANULUS_GTK_ISOLATED_TEST").as_deref() == Ok("1"),
         std::env::var("GDK_BACKEND").ok().as_deref(),
     ) {
-        Ok(true) => {
-            libadwaita::init().expect("initialize private X11 GTK session");
-            true
-        }
+        Ok(true) => {}
         Ok(false) => {
             eprintln!("{}", ISOLATION);
-            false
+            return;
         }
         Err(message) => panic!("{message}"),
+    }
+
+    type GtkJob = Box<dyn FnOnce() + Send>;
+    static GTK_TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<GtkJob>>> =
+        std::sync::OnceLock::new();
+
+    let tx = GTK_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<GtkJob>();
+        std::thread::spawn(move || {
+            libadwaita::init().expect("initialize private X11 GTK session");
+            while let Ok(job) = rx.recv() {
+                job();
+                let ctx = glib::MainContext::default();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            }
+        });
+        std::sync::Mutex::new(tx)
+    });
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    tx.lock()
+        .unwrap()
+        .send(Box::new(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test_fn));
+            let _ = done_tx.send(outcome);
+        }))
+        .expect("send GTK test job");
+    if let Err(payload) = done_rx.recv().expect("receive GTK test result") {
+        std::panic::resume_unwind(payload);
     }
 }
 
@@ -295,19 +323,33 @@ impl<'ast> Visit<'ast> for UiLiterals {
     }
 }
 
+fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().is_some_and(|suffix| suffix == "rs")
+            && path.file_name().is_none_or(|file| file != "tests.rs")
+        {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn copy_lint_checks_resources_and_source_with_negative_cases() {
     let mut visitor = UiLiterals::default();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for path in std::fs::read_dir(dir)
-        .unwrap()
-        .map(|file| file.unwrap().path())
-    {
-        if path.extension().is_some_and(|suffix| suffix == "rs")
-            && path.file_name().is_none_or(|file| file != "tests.rs")
-        {
-            visitor.visit_file(&syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap());
-        }
+    let mut files = Vec::new();
+    collect_rs_files(&dir, &mut files);
+    assert!(
+        files
+            .iter()
+            .any(|path| path.components().any(|c| c.as_os_str() == "markdown")),
+        "copy lint must cover src/markdown/**"
+    );
+    for path in files {
+        visitor.visit_file(&syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap());
     }
     assert!(visitor.violations.is_empty(), "{:?}", visitor.violations);
     let expected = i18n::RESOURCES
@@ -329,6 +371,92 @@ fn copy_lint_checks_resources_and_source_with_negative_cases() {
     assert_eq!(fixture.violations, ["Hello", "散落文案"]);
     assert!(fixture.keys.contains("Existing"));
     assert!(!fixture.keys.contains("Missing"));
+}
+
+#[derive(Default)]
+struct IconCollector {
+    icons: std::collections::BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for IconCollector {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if !node.attrs.iter().any(|attribute| {
+            attribute.path().is_ident("cfg")
+                && attribute
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|ident| ident == "test")
+        }) {
+            visit::visit_item_mod(self, node);
+        }
+    }
+
+    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+        let value = lit.value();
+        if value.ends_with("-symbolic")
+            && value
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        {
+            self.icons.insert(value);
+        }
+    }
+}
+
+fn find_icon_in_dirs(icon_name: &str, roots: &[std::path::PathBuf]) -> bool {
+    let target = format!("{icon_name}.svg");
+    fn walk(dir: &Path, target: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if walk(&path, target) {
+                    return true;
+                }
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(target) {
+                return true;
+            }
+        }
+        false
+    }
+    roots.iter().any(|root| walk(&root.join("icons"), &target))
+}
+
+#[test]
+fn icon_names_exist_in_adwaita_theme() {
+    let mut collector = IconCollector::default();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&dir, &mut files);
+    for path in files {
+        collector.visit_file(&syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap());
+    }
+    assert!(!collector.icons.is_empty());
+
+    let mut roots = Vec::new();
+    for var in ["ANULUS_TEST_DATA_DIRS", "XDG_DATA_DIRS"] {
+        if let Some(val) = std::env::var_os(var) {
+            for part in std::env::split_paths(&val) {
+                if part.join("icons").is_dir() {
+                    roots.push(part);
+                }
+            }
+        }
+    }
+    assert!(
+        !roots.is_empty(),
+        "no icon theme directories found in ANULUS_TEST_DATA_DIRS / XDG_DATA_DIRS"
+    );
+    let missing: Vec<_> = collector
+        .icons
+        .into_iter()
+        .filter(|icon| !find_icon_in_dirs(icon, &roots))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "missing Adwaita symbolic icons: {missing:?}"
+    );
 }
 
 #[test]
@@ -629,56 +757,522 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 #[test]
 fn xvfb_vte_renders_and_commits_without_a_second_pty() {
     use vte4::prelude::*;
-    if !initialize_test_gtk() {
-        return;
-    }
-    let terminal = vte4::Terminal::new();
-    let widget = gtk4::Window::builder()
-        .default_width(700)
-        .default_height(420)
-        .child(&terminal)
-        .build();
-    widget.present();
-    let context = glib::MainContext::default();
-    let commits = Rc::new(RefCell::new(Vec::new()));
-    terminal.connect_commit({
-        let commits = commits.clone();
-        move |_, value, _| commits.borrow_mut().push(value.to_owned())
+    run_on_test_gtk(|| {
+        let terminal = vte4::Terminal::new();
+        let widget = gtk4::Window::builder()
+            .default_width(700)
+            .default_height(420)
+            .child(&terminal)
+            .build();
+        widget.present();
+        let context = glib::MainContext::default();
+        let commits = Rc::new(RefCell::new(Vec::new()));
+        terminal.connect_commit({
+            let commits = commits.clone();
+            move |_, value, _| commits.borrow_mut().push(value.to_owned())
+        });
+        let regex = vte4::Regex::for_match(terminal::PATH_PATTERN, 0x400).unwrap();
+        terminal.match_add_regex(&regex, 0);
+        terminal.feed(
+            b"\x1b[?2004h\x1b]8;;file:///tmp/example.rs#L3\x1b\\example.rs:3\x1b]8;;\x1b\\\r\n",
+        );
+        terminal.set_allow_hyperlink(true);
+        terminal.paste_text("hello");
+        wait_until(|| {
+            while context.pending() {
+                context.iteration(false);
+            }
+            terminal
+                .text_format(vte4::Format::Text)
+                .is_some_and(|value| value.contains("example.rs:3"))
+        });
+        assert!(
+            terminal
+                .check_hyperlink_at(
+                    terminal.char_width() as f64 * 2.0,
+                    terminal.char_height() as f64 * 0.5
+                )
+                .is_some()
+        );
+        assert!(commits.borrow().iter().any(|data| data.contains("hello")));
+        let files =
+            gtk4::gdk::FileList::from_array(&[gio::File::for_path("/tmp/sample ' file.rs")]);
+        assert!(terminal::paste_files(&terminal, &files));
+        let commits = commits.borrow();
+        let pasted = commits.last().unwrap();
+        let pasted = pasted
+            .trim_start_matches("\x1b[200~")
+            .trim_end_matches("\x1b[201~");
+        assert_eq!(
+            shell_words::split(pasted).unwrap(),
+            ["/tmp/sample ' file.rs"]
+        );
+        assert!(terminal.pty().is_none());
+        widget.close();
     });
-    let regex = vte4::Regex::for_match(terminal::PATH_PATTERN, 0x400).unwrap();
-    terminal.match_add_regex(&regex, 0);
-    terminal
-        .feed(b"\x1b[?2004h\x1b]8;;file:///tmp/example.rs#L3\x1b\\example.rs:3\x1b]8;;\x1b\\\r\n");
-    terminal.set_allow_hyperlink(true);
-    terminal.paste_text("hello");
-    wait_until(|| {
-        while context.pending() {
-            context.iteration(false);
-        }
-        terminal
-            .text_format(vte4::Format::Text)
-            .is_some_and(|value| value.contains("example.rs:3"))
-    });
-    assert!(
-        terminal
-            .check_hyperlink_at(
-                terminal.char_width() as f64 * 2.0,
-                terminal.char_height() as f64 * 0.5
-            )
-            .is_some()
+}
+
+const RICH_MARKDOWN_FIXTURE: &str = "\
+---
+title: 设计评审
+owner: anulus
+tags:
+  - preview
+  - mermaid
+---
+
+# 一级标题
+
+## 二级标题
+
+### 三级标题
+
+#### 四级标题
+
+##### 五级标题
+
+###### 六级标题
+
+普通段落包含 **加粗**、*斜体*、~~删除线~~、`inline_code`，以及原样保留的公式 $E = mc^2$ 与 $$a^2 + b^2 = c^2$$。
+
+请查看 [外部文档](https://example.test/docs) 与 [本地源码](src/main.rs:12:4)。
+
+- [x] 已完成任务
+- [ ] 待完成任务
+  - 嵌套无序子项
+1. 第一步
+2. 第二步
+
+> [!NOTE]
+> 这是说明提示框。
+
+> [!TIP] 小贴士
+> 支持自定义标题。
+
+> [!IMPORTANT]
+> 重要提醒内容。
+
+> [!WARNING]
+> 注意事项内容。
+
+> [!CAUTION]
+> 高风险警示内容。
+
+```rust
+fn compute(x: i32) -> i32 {
+    x + 42
+}
+```
+
+| 名称 | 状态 | 进度 |
+| :--- | :---: | ---: |
+| 解析器 | **就绪** | `100%` |
+| [链接项](notes.md#L5) | 进行中 | 80% |
+
+```mermaid
+flowchart LR
+    A[开始] --> B[渲染]
+```
+
+```mermaid
+flowchart TD
+    Broken -->
+```
+
+```python
+def streaming_preview():
+    return \"unclosed\"";
+
+#[test]
+fn markdown_prepare_is_pure_in_memory_and_covers_all_gfm_blocks() {
+    fn assert_send<T: Send>() {}
+    assert_send::<markdown::PreparedMarkdown>();
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = markdown::shared_diagram_engine();
+    let prepared = markdown::prepare_markdown(
+        RICH_MARKDOWN_FIXTURE,
+        false,
+        markdown::RenderOptions {
+            style: markdown::RenderStyle::Document,
+            dark: false,
+            content_width: 520.0,
+            base_dir: Some(dir.path().to_path_buf()),
+        },
+        engine.as_ref(),
     );
-    assert!(commits.borrow().iter().any(|data| data.contains("hello")));
-    let files = gtk4::gdk::FileList::from_array(&[gio::File::for_path("/tmp/sample ' file.rs")]);
-    assert!(terminal::paste_files(&terminal, &files));
-    let commits = commits.borrow();
-    let pasted = commits.last().unwrap();
-    let pasted = pasted
-        .trim_start_matches("\x1b[200~")
-        .trim_end_matches("\x1b[201~");
+    // Pure in-memory preparation must never write temporary files into the workspace directory.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
     assert_eq!(
-        shell_words::split(pasted).unwrap(),
-        ["/tmp/sample ' file.rs"]
+        prepared.document.frontmatter,
+        vec![
+            ("title".to_owned(), "设计评审".to_owned()),
+            ("owner".to_owned(), "anulus".to_owned()),
+            ("tags".to_owned(), "preview, mermaid".to_owned()),
+        ]
     );
-    assert!(terminal.pty().is_none());
-    widget.close();
+
+    let mut heading_levels = std::collections::BTreeSet::new();
+    let mut callout_kinds = Vec::new();
+    let mut saw_math_literal = false;
+    let mut saw_tasks = (false, false);
+    let mut saw_table = false;
+    let mut saw_unclosed_code = false;
+    let mut diagram_count = 0usize;
+
+    for block in &prepared.document.blocks {
+        match block {
+            markdown::parser::ParsedBlock::RichText(rich) => {
+                for para in &rich.paragraphs {
+                    if let Some(level) = para.heading_level {
+                        heading_levels.insert(level);
+                    }
+                }
+                if rich.text.contains("$E = mc^2$") && rich.text.contains("$$a^2 + b^2 = c^2$$") {
+                    saw_math_literal = true;
+                }
+                if rich.text.contains("☑ 已完成任务") {
+                    saw_tasks.0 = true;
+                }
+                if rich.text.contains("☐ 待完成任务") {
+                    saw_tasks.1 = true;
+                }
+            }
+            markdown::parser::ParsedBlock::Callout(callout) => {
+                callout_kinds.push(callout.kind);
+            }
+            markdown::parser::ParsedBlock::Code(code) => {
+                if !code.closed && code.language.as_deref() == Some("python") {
+                    saw_unclosed_code = true;
+                }
+            }
+            markdown::parser::ParsedBlock::Table(table) => {
+                saw_table = true;
+                assert_eq!(
+                    table.alignments,
+                    vec![
+                        markdown::parser::TableAlignment::Left,
+                        markdown::parser::TableAlignment::Center,
+                        markdown::parser::TableAlignment::Right,
+                    ]
+                );
+                assert_eq!(table.headers.len(), 3);
+                assert_eq!(table.rows.len(), 2);
+            }
+            markdown::parser::ParsedBlock::Diagram(_) => {
+                diagram_count += 1;
+            }
+            markdown::parser::ParsedBlock::Rule => {}
+        }
+    }
+
+    assert_eq!(heading_levels, (1..=6).collect());
+    assert_eq!(
+        callout_kinds,
+        vec![
+            markdown::theme::CalloutKind::Note,
+            markdown::theme::CalloutKind::Tip,
+            markdown::theme::CalloutKind::Important,
+            markdown::theme::CalloutKind::Warning,
+            markdown::theme::CalloutKind::Caution,
+        ]
+    );
+    assert!(saw_math_literal, "math delimiters must remain literal text");
+    assert_eq!(saw_tasks, (true, true));
+    assert!(saw_table);
+    assert!(saw_unclosed_code);
+    assert_eq!(diagram_count, 2);
+    assert_eq!(prepared.diagram_results.len(), 2);
+    assert!(prepared.diagram_results[0].is_ok());
+    assert!(prepared.diagram_results[1].is_err());
+
+    // Streaming unclosed mermaid fence safely degrades to code block rather than crashing or flashing errors.
+    let streaming_mermaid =
+        markdown::parser::parse_document("```mermaid\nflowchart TD\n  A -->", false);
+    assert!(matches!(
+        streaming_mermaid.blocks.as_slice(),
+        [markdown::parser::ParsedBlock::Code(code)] if !code.closed && code.language.as_deref() == Some("mermaid")
+    ));
+
+    // Link resolution & expanded syntax languages.
+    assert_eq!(
+        markdown::resolve_link_target("https://example.test/docs", Some(dir.path())),
+        Some(markdown::LinkTarget::ExternalUri(
+            "https://example.test/docs".into()
+        ))
+    );
+    assert_eq!(
+        markdown::resolve_link_target("src/main.rs:12:4", Some(dir.path())),
+        Some(markdown::LinkTarget::LocalPath {
+            path: dir.path().join("src/main.rs"),
+            line: Some(12),
+            col: Some(4),
+        })
+    );
+    assert_eq!(
+        markdown::resolve_link_target("notes.md#L5", Some(dir.path())),
+        Some(markdown::LinkTarget::LocalPath {
+            path: dir.path().join("notes.md"),
+            line: Some(5),
+            col: None,
+        })
+    );
+    for (lang, snippet) in [
+        ("sql", "SELECT id FROM tasks WHERE active = 1;"),
+        ("cpp", "int main() { return 0; }"),
+        ("go", "func main() { var x = 1 }"),
+        ("html", "<div class=\"ok\">hi</div>"),
+        ("css", "color: #fff;"),
+        ("nix", "let x = true; in x"),
+        ("mermaid", "flowchart TD\n  %% note\n  A --> B"),
+    ] {
+        assert!(
+            !syntax::spans_for_language(Some(lang), snippet).is_empty(),
+            "syntax spans missing for {lang}"
+        );
+    }
+
+    // Editor routing rules.
+    assert_eq!(
+        editor::preview_kind(Path::new("README.md")),
+        Some(editor::PreviewKind::Markdown)
+    );
+    assert_eq!(
+        editor::preview_kind(Path::new("guide.markdown")),
+        Some(editor::PreviewKind::Markdown)
+    );
+    assert_eq!(
+        editor::preview_kind(Path::new("arch.mmd")),
+        Some(editor::PreviewKind::Mermaid)
+    );
+    assert_eq!(
+        editor::preview_kind(Path::new("flow.mermaid")),
+        Some(editor::PreviewKind::Mermaid)
+    );
+    assert_eq!(editor::preview_kind(Path::new("main.rs")), None);
+    assert_eq!(
+        editor::initial_view_mode(Path::new("README.md"), None),
+        editor::ViewMode::Preview
+    );
+    assert_eq!(
+        editor::initial_view_mode(Path::new("README.md"), Some(10)),
+        editor::ViewMode::Source
+    );
+    assert_eq!(
+        editor::initial_view_mode(Path::new("arch.mmd"), None),
+        editor::ViewMode::Preview
+    );
+    assert_eq!(
+        editor::initial_view_mode(Path::new("main.rs"), None),
+        editor::ViewMode::Source
+    );
+}
+
+#[test]
+fn xvfb_markdown_surface_mounts_document_and_compact_and_callbacks() {
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = markdown::shared_diagram_engine();
+
+        let opened_paths = Rc::new(RefCell::new(Vec::new()));
+        let opened_uris = Rc::new(RefCell::new(Vec::new()));
+        let callbacks = markdown::MarkdownCallbacks {
+            on_open_path: Some(Rc::new({
+                let opened_paths = opened_paths.clone();
+                move |path, line, col| opened_paths.borrow_mut().push((path, line, col))
+            })),
+            on_open_uri: Some(Rc::new({
+                let opened_uris = opened_uris.clone();
+                move |uri| opened_uris.borrow_mut().push(uri)
+            })),
+        };
+
+        for style in [
+            markdown::RenderStyle::Document,
+            markdown::RenderStyle::Compact,
+        ] {
+            let prepared = markdown::prepare_markdown(
+                RICH_MARKDOWN_FIXTURE,
+                false,
+                markdown::RenderOptions {
+                    style,
+                    dark: false,
+                    content_width: 480.0,
+                    base_dir: Some(dir.path().to_path_buf()),
+                },
+                engine.as_ref(),
+            );
+            let surface = markdown::mount_prepared(prepared, engine.clone(), callbacks.clone());
+            if style == markdown::RenderStyle::Compact {
+                assert_eq!(surface.widget.margin_start(), 0);
+                assert_eq!(surface.widget.margin_end(), 0);
+                assert!(!surface.rich_views().is_empty());
+                for view in surface.rich_views() {
+                    assert_eq!(view.left_margin(), 0);
+                    assert_eq!(view.right_margin(), 0);
+                }
+            }
+            assert_eq!(surface.code_cards().len(), 2);
+            assert_eq!(surface.tables().len(), 1);
+            assert_eq!(surface.diagrams().len(), 2);
+            assert!(!surface.diagrams()[0].is_fallback());
+            assert!(surface.diagrams()[0].canvas().has_scene());
+            assert!(surface.diagrams()[1].is_fallback());
+
+            if style == markdown::RenderStyle::Document
+                && let Some(header) = surface.code_cards()[0].widget.first_child()
+                && let Some(copy_btn) = header
+                    .last_child()
+                    .and_then(|widget| widget.downcast::<gtk4::Button>().ok())
+            {
+                copy_btn.emit_clicked();
+                assert_eq!(
+                    copy_btn.icon_name().as_deref(),
+                    Some("object-select-symbolic")
+                );
+            }
+
+            let scroller = window::scroll(&surface.widget);
+            let win = gtk4::Window::builder()
+                .default_width(560)
+                .default_height(640)
+                .child(&scroller)
+                .build();
+            win.present();
+            surface.apply_theme(true);
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while std::time::Instant::now() < deadline {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            surface.apply_theme(false);
+            win.close();
+        }
+
+        markdown::dispatch_link("https://example.test/docs", Some(dir.path()), &callbacks);
+        markdown::dispatch_link("src/main.rs:9:2", Some(dir.path()), &callbacks);
+        assert_eq!(
+            opened_uris.borrow().as_slice(),
+            ["https://example.test/docs"]
+        );
+        assert_eq!(
+            opened_paths.borrow().as_slice(),
+            [(dir.path().join("src/main.rs"), Some(9), Some(2))]
+        );
+    });
+}
+
+#[test]
+fn xvfb_editor_preview_lifecycle_dirty_preservation_and_external_sync() {
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("guide.md");
+        let mmd_path = dir.path().join("flow.mmd");
+        std::fs::write(
+            &md_path,
+            "# 标题\n\n第一段\n\n```mermaid\nflowchart LR\n  A[起] --> B[止]\n```\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &mmd_path,
+            "sequenceDiagram\n  A->>B: ping\n  B-->>A: pong\n",
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let win = gtk4::Window::builder()
+            .default_width(640)
+            .default_height(520)
+            .build();
+        let right_toggle = gtk4::ToggleButton::new();
+        let editor = editor::Editor::new(&worker, &win, &right_toggle);
+        win.set_child(Some(&editor.widget));
+        win.present();
+        let context = glib::MainContext::default();
+        let pump = || {
+            while context.pending() {
+                context.iteration(false);
+            }
+        };
+
+        editor.open(terminal::Location {
+            path: md_path.clone(),
+            line: None,
+            col: None,
+        });
+        wait_until(|| {
+            pump();
+            editor.test_view_mode() == editor::ViewMode::Preview && editor.test_surface().is_some()
+        });
+        assert!(editor.test_mode_toggle_visible());
+        assert!(!editor.test_is_dirty());
+
+        // Switch to source, edit, switch back to preview: dirty indicator preserved & live buffer rendered.
+        editor.toggle_mode();
+        assert_eq!(editor.test_view_mode(), editor::ViewMode::Source);
+        editor.test_set_buffer_text("# 修改后的标题\n\n未落盘内容\n");
+        pump();
+        assert!(editor.test_is_dirty());
+        assert!(editor.test_header_title().starts_with("• "));
+
+        editor.toggle_mode();
+        wait_until(|| {
+            pump();
+            editor.test_view_mode() == editor::ViewMode::Preview
+                && editor.test_surface().is_some_and(|surface| {
+                    surface.rich_views().iter().any(|view| {
+                        let buf = view.buffer();
+                        buf.text(&buf.start_iter(), &buf.end_iter(), true)
+                            .contains("未落盘内容")
+                    })
+                })
+        });
+        assert!(editor.test_is_dirty());
+        assert!(editor.test_header_title().starts_with("• "));
+
+        // External modification while dirty shows conflict banner in preview mode without discarding.
+        editor.test_file_changed("# 外部修改\n".to_owned());
+        assert!(editor.test_banner_visible());
+        assert_eq!(editor.test_view_mode(), editor::ViewMode::Preview);
+
+        // Re-opening same markdown file with :line jumps straight to source mode.
+        editor.open(terminal::Location {
+            path: md_path.clone(),
+            line: Some(2),
+            col: None,
+        });
+        assert_eq!(editor.test_view_mode(), editor::ViewMode::Source);
+
+        // Clean external sync on standalone .mmd preserves Preview mode.
+        let right_toggle2 = gtk4::ToggleButton::new();
+        let editor2 = editor::Editor::new(&worker, &win, &right_toggle2);
+        win.set_child(Some(&editor2.widget));
+        editor2.open(terminal::Location {
+            path: mmd_path.clone(),
+            line: None,
+            col: None,
+        });
+        wait_until(|| {
+            pump();
+            editor2.test_view_mode() == editor::ViewMode::Preview
+                && editor2.test_surface().is_some_and(|surface| {
+                    surface
+                        .diagrams()
+                        .first()
+                        .is_some_and(|card| !card.is_fallback() && card.canvas().has_scene())
+                })
+        });
+        editor2.test_file_changed("flowchart TD\n  X[更新] --> Y[完成]\n".to_owned());
+        wait_until(|| {
+            pump();
+            editor2.test_view_mode() == editor::ViewMode::Preview
+                && editor2.test_surface().is_some()
+        });
+        assert!(!editor2.test_banner_visible());
+        win.close();
+    });
 }

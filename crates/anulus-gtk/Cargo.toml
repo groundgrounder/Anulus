@@ -6,12 +6,14 @@ license.workspace = true
 
 [dependencies]
 anulus-core = { path = "../anulus-core" }
+anulus-diagram = { path = "../anulus-diagram" }
 gtk4 = { version = "=0.11.5", features = ["v4_16"] }
 libadwaita = { version = "=0.9.2", features = ["v1_6"] }
 vte4 = { version = "=0.10.0", features = ["v0_76"] }
 glib = "=0.22.11"
 pango = "=0.22.9"
 portable-pty.workspace = true
+pulldown-cmark.workspace = true
 serde_json.workspace = true
 shell-words.workspace = true
 tempfile.workspace = true

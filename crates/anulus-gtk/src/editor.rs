@@ -1,10 +1,11 @@
 use crate::{
     i18n::{Key, text},
+    markdown::{self, MarkdownCallbacks, MarkdownSurface, RenderOptions, RenderStyle},
     syntax::{self, Token},
     terminal::Location,
     worker::{Outcome, Worker, problem},
 };
-use gtk4::{gdk, gio, prelude::*};
+use gtk4::{gdk, gio, glib, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -16,6 +17,18 @@ use std::{
 };
 
 const LIMIT: u64 = 2_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreviewKind {
+    Markdown,
+    Mermaid,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewMode {
+    Preview,
+    Source,
+}
 
 #[derive(Clone)]
 struct Document {
@@ -34,9 +47,14 @@ pub struct Editor {
     worker: Worker,
     window: gtk4::Widget,
     stack: gtk4::Stack,
+    mode_stack: gtk4::Stack,
+    preview_host: gtk4::Box,
+    preview_scroll: gtk4::ScrolledWindow,
+    surface: RefCell<Option<Rc<MarkdownSurface>>>,
     listing: gtk4::Box,
     header_title: adw::WindowTitle,
     list_button: gtk4::Button,
+    mode_toggle: gtk4::Button,
     external: gtk4::Button,
     save: gtk4::Button,
     buffer: gtk4::TextBuffer,
@@ -45,7 +63,9 @@ pub struct Editor {
     conflict: RefCell<Option<String>>,
     document: RefCell<Option<Document>>,
     root: RefCell<Option<PathBuf>>,
+    view_mode: Cell<ViewMode>,
     revision: Cell<u64>,
+    preview_gen: Cell<u64>,
     tree_revision: Cell<u64>,
     watching: Cell<bool>,
     applying: Cell<bool>,
@@ -70,10 +90,13 @@ impl Editor {
         header.set_title_widget(Some(&header_title));
 
         let list_button = super::window::icon_button("go-previous-symbolic", Key::BackBtn);
+        let mode_toggle = super::window::icon_button("document-edit-symbolic", Key::EditSourceBtn);
         let external = super::window::icon_button("document-open-symbolic", Key::ExternalBtn);
         let save = super::window::icon_button("document-save-symbolic", Key::SaveBtn);
         let end_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         end_actions.set_valign(gtk4::Align::Center);
+        // Place mode_toggle before save so non-previewable files keep exact button coordinates.
+        end_actions.append(&mode_toggle);
         end_actions.append(&save);
         end_actions.append(&external);
         end_actions.append(right_toggle);
@@ -117,6 +140,17 @@ impl Editor {
         banner.set_visible(false);
         page.append(&banner);
 
+        let mode_stack = gtk4::Stack::new();
+        mode_stack.set_vexpand(true);
+        mode_stack.set_hexpand(true);
+
+        let preview_host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        preview_host.add_css_class("markdown-preview-host");
+        preview_host.set_hexpand(true);
+        preview_host.set_vexpand(true);
+        let preview_scroll = super::window::scroll(&preview_host);
+        mode_stack.add_named(&preview_scroll, Some("preview"));
+
         let view = gtk4::TextView::new();
         view.set_monospace(true);
         view.set_top_margin(14);
@@ -144,7 +178,9 @@ impl Editor {
             buffer.tag_table().add(&builder.build());
         }
         let source = super::window::scroll(&view);
-        page.append(&source);
+        mode_stack.add_named(&source, Some("source"));
+        page.append(&mode_stack);
+
         stack.add_named(&page, Some("source"));
         widget.set_content(Some(&stack));
 
@@ -153,9 +189,14 @@ impl Editor {
             worker: worker.clone(),
             window: window.clone().upcast(),
             stack,
+            mode_stack,
+            preview_host,
+            preview_scroll,
+            surface: RefCell::new(None),
             listing,
             header_title,
             list_button,
+            mode_toggle,
             external,
             save,
             buffer,
@@ -164,12 +205,14 @@ impl Editor {
             conflict: RefCell::new(None),
             document: RefCell::new(None),
             root: RefCell::new(None),
+            view_mode: Cell::new(ViewMode::Source),
             revision: Cell::new(0),
+            preview_gen: Cell::new(0),
             tree_revision: Cell::new(0),
             watching: Cell::new(false),
             applying: Cell::new(false),
         });
-        editor.controls(false);
+        editor.controls(false, false);
         editor.listing.append(&centered_message(Key::SelectFile));
         editor.apply_theme();
         editor.bind(&reload, &keep);
@@ -181,6 +224,11 @@ impl Editor {
             #[weak(rename_to = this)]
             self,
             move |_| this.confirm_discard(|this| this.show_tree())
+        ));
+        self.mode_toggle.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.toggle_mode()
         ));
         self.external.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
@@ -202,11 +250,15 @@ impl Editor {
                     .as_ref()
                     .map(|document| document.path.clone());
                 if let Some(path) = path {
-                    this.load(Location {
-                        path,
-                        line: None,
-                        col: None,
-                    });
+                    let keep_mode = this.view_mode.get();
+                    this.load(
+                        Location {
+                            path,
+                            line: None,
+                            col: None,
+                        },
+                        Some(keep_mode),
+                    );
                 }
             }
         ));
@@ -223,6 +275,20 @@ impl Editor {
                 }
             }
         ));
+        self.preview_scroll
+            .hadjustment()
+            .connect_page_size_notify(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |adj| {
+                    let width = adj.page_size();
+                    if width > 120.0
+                        && let Some(surface) = this.surface.borrow().as_ref()
+                    {
+                        surface.relayout_to_width(width);
+                    }
+                }
+            ));
         self.buffer.connect_modified_changed(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -346,11 +412,62 @@ impl Editor {
         );
     }
 
-    fn controls(&self, source: bool) {
+    fn controls(&self, source: bool, previewable: bool) {
         self.list_button.set_visible(source);
+        self.mode_toggle.set_visible(source && previewable);
         self.external.set_visible(source);
         self.save.set_visible(source);
         self.save.set_sensitive(false);
+    }
+
+    fn update_mode_toggle(&self) {
+        let (icon, key) = match self.view_mode.get() {
+            ViewMode::Preview => ("document-edit-symbolic", Key::EditSourceBtn),
+            ViewMode::Source => ("view-reveal-symbolic", Key::ReadPreviewBtn),
+        };
+        self.mode_toggle.set_icon_name(icon);
+        self.mode_toggle.set_tooltip_text(Some(text(key)));
+        self.mode_toggle
+            .update_property(&[gtk4::accessible::Property::Label(text(key))]);
+    }
+
+    fn current_preview_kind(&self) -> Option<PreviewKind> {
+        self.document
+            .borrow()
+            .as_ref()
+            .and_then(|doc| preview_kind(&doc.path))
+    }
+
+    pub fn toggle_mode(self: &Rc<Self>) {
+        if self.current_preview_kind().is_none() {
+            return;
+        }
+        let next = match self.view_mode.get() {
+            ViewMode::Preview => ViewMode::Source,
+            ViewMode::Source => ViewMode::Preview,
+        };
+        self.set_view_mode(next);
+    }
+
+    fn set_view_mode(self: &Rc<Self>, requested: ViewMode) {
+        let effective = if requested == ViewMode::Preview && self.current_preview_kind().is_some() {
+            ViewMode::Preview
+        } else {
+            ViewMode::Source
+        };
+        self.view_mode.set(effective);
+        self.update_mode_toggle();
+        match effective {
+            ViewMode::Preview => {
+                self.mode_stack.set_visible_child_name("preview");
+                self.refresh_preview();
+            }
+            ViewMode::Source => {
+                self.bump_preview();
+                self.mode_stack.set_visible_child_name("source");
+                self.view.grab_focus();
+            }
+        }
     }
 
     fn update_header(&self) {
@@ -377,10 +494,20 @@ impl Editor {
         value
     }
 
+    fn bump_preview(&self) -> u64 {
+        let value = self.preview_gen.get().wrapping_add(1);
+        self.preview_gen.set(value);
+        value
+    }
+
     fn show_tree(&self) {
         self.bump();
-        self.controls(false);
+        self.bump_preview();
+        self.controls(false, false);
         self.document.borrow_mut().take();
+        self.surface.borrow_mut().take();
+        super::window::clear(&self.preview_host);
+        self.view_mode.set(ViewMode::Source);
         self.applying.set(true);
         self.buffer.set_modified(false);
         self.applying.set(false);
@@ -482,13 +609,16 @@ impl Editor {
             .as_ref()
             .is_some_and(|doc| doc.path == normalized)
         {
+            if location.line.is_some() {
+                self.set_view_mode(ViewMode::Source);
+            }
             self.locate(location.line, location.col);
             return;
         }
-        self.confirm_discard(move |this| this.load(location));
+        self.confirm_discard(move |this| this.load(location, None));
     }
 
-    fn load(self: &Rc<Self>, location: Location) {
+    fn load(self: &Rc<Self>, location: Location, forced_mode: Option<ViewMode>) {
         let revision = self.bump();
         self.worker.call(
             {
@@ -508,7 +638,10 @@ impl Editor {
                     }
                     match result {
                         Ok(document) => {
-                            this.render(document);
+                            let mode = forced_mode.unwrap_or_else(|| {
+                                initial_view_mode(&document.path, location.line)
+                            });
+                            this.render(document, mode);
                             this.locate(location.line, location.col);
                         }
                         Err(error) => this.error(Key::FileError, &error),
@@ -518,7 +651,13 @@ impl Editor {
         );
     }
 
-    fn render(&self, document: Document) {
+    fn render(self: &Rc<Self>, document: Document, requested_mode: ViewMode) {
+        let previewable = preview_kind(&document.path).is_some();
+        let mode = if previewable && requested_mode == ViewMode::Preview {
+            ViewMode::Preview
+        } else {
+            ViewMode::Source
+        };
         self.applying.set(true);
         self.buffer.set_text(&document.original);
         self.buffer.set_modified(false);
@@ -527,10 +666,103 @@ impl Editor {
         self.banner.set_visible(false);
         *self.document.borrow_mut() = Some(document);
         self.stack.set_visible_child_name("source");
-        self.controls(true);
+        self.controls(true, previewable);
         self.save.set_tooltip_text(Some(text(Key::SaveBtn)));
         self.update_header();
         self.highlight();
+        self.view_mode.set(mode);
+        self.update_mode_toggle();
+        match mode {
+            ViewMode::Preview => {
+                self.mode_stack.set_visible_child_name("preview");
+                self.refresh_preview();
+            }
+            ViewMode::Source => {
+                self.bump_preview();
+                self.mode_stack.set_visible_child_name("source");
+            }
+        }
+    }
+
+    fn refresh_preview(self: &Rc<Self>) {
+        let (path, kind) = {
+            let document = self.document.borrow();
+            let Some(doc) = document.as_ref() else {
+                return;
+            };
+            let Some(kind) = preview_kind(&doc.path) else {
+                return;
+            };
+            (doc.path.clone(), kind)
+        };
+        let generation = self.bump_preview();
+        let source = self.value();
+        let mmd = kind == PreviewKind::Mermaid;
+        let dark = adw::StyleManager::default().is_dark();
+        let base_dir = path.parent().map(Path::to_path_buf);
+        let content_width = f64::from(self.preview_scroll.width())
+            .max(f64::from(self.widget.width()))
+            .max(320.0);
+        let options = RenderOptions {
+            style: RenderStyle::Document,
+            dark,
+            content_width,
+            base_dir,
+        };
+
+        glib::MainContext::default().spawn_local(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            async move {
+                let (prepared, engine) = gio::spawn_blocking(move || {
+                    let engine = markdown::shared_diagram_engine();
+                    let prepared =
+                        markdown::prepare_markdown(&source, mmd, options, engine.as_ref());
+                    (prepared, engine)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    let fallback = markdown::prepare_markdown(
+                        "",
+                        false,
+                        RenderOptions {
+                            style: RenderStyle::Document,
+                            dark,
+                            content_width,
+                            base_dir: None,
+                        },
+                        None,
+                    );
+                    (fallback, None)
+                });
+                if this.preview_gen.get() != generation || this.view_mode.get() != ViewMode::Preview
+                {
+                    return;
+                }
+                let callbacks = MarkdownCallbacks {
+                    on_open_path: Some(Rc::new(glib::clone!(
+                        #[weak]
+                        this,
+                        move |target, line, col| {
+                            this.open(Location {
+                                path: target,
+                                line,
+                                col,
+                            });
+                        }
+                    ))),
+                    on_open_uri: None,
+                };
+                let surface = Rc::new(markdown::mount_prepared(prepared, engine, callbacks));
+                super::window::clear(&this.preview_host);
+                this.preview_host.append(&surface.widget);
+                let live_dark = adw::StyleManager::default().is_dark();
+                if live_dark != dark {
+                    surface.apply_theme(live_dark);
+                }
+                *this.surface.borrow_mut() = Some(surface);
+            }
+        ));
     }
 
     fn value(&self) -> String {
@@ -578,6 +810,9 @@ impl Editor {
         }
         if let Some(tag) = self.buffer.tag_table().lookup("line-flash") {
             tag.set_background(Some(if dark { "#2d425c" } else { "#ddeaff" }));
+        }
+        if let Some(surface) = self.surface.borrow().as_ref() {
+            surface.apply_theme(dark);
         }
     }
 
@@ -649,7 +884,7 @@ impl Editor {
         );
     }
 
-    fn file_changed(&self, current: String) {
+    fn file_changed(self: &Rc<Self>, current: String) {
         if self.buffer.is_modified() {
             *self.conflict.borrow_mut() = Some(current);
             self.banner.set_visible(true);
@@ -657,9 +892,10 @@ impl Editor {
         }
         let document = self.document.borrow().clone();
         if let Some(mut document) = document {
+            let keep_mode = self.view_mode.get();
             document.original = current;
             let cursor = self.buffer.cursor_position();
-            self.render(document);
+            self.render(document, keep_mode);
             self.buffer.place_cursor(
                 &self
                     .buffer
@@ -755,6 +991,67 @@ impl Editor {
                 }
             ),
         );
+    }
+
+    #[cfg(test)]
+    pub fn test_view_mode(&self) -> ViewMode {
+        self.view_mode.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_is_dirty(&self) -> bool {
+        self.buffer.is_modified()
+    }
+
+    #[cfg(test)]
+    pub fn test_banner_visible(&self) -> bool {
+        self.banner.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn test_mode_toggle_visible(&self) -> bool {
+        self.mode_toggle.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn test_header_title(&self) -> String {
+        self.header_title.title().into()
+    }
+
+    #[cfg(test)]
+    pub fn test_set_buffer_text(&self, text: &str) {
+        self.buffer.set_text(text);
+    }
+
+    #[cfg(test)]
+    pub fn test_surface(&self) -> Option<Rc<MarkdownSurface>> {
+        self.surface.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub fn test_file_changed(self: &Rc<Self>, current: String) {
+        self.file_changed(current);
+    }
+}
+
+pub fn preview_kind(path: &Path) -> Option<PreviewKind> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "md" | "markdown" => Some(PreviewKind::Markdown),
+        "mmd" | "mermaid" => Some(PreviewKind::Mermaid),
+        _ => None,
+    }
+}
+
+pub fn initial_view_mode(path: &Path, line: Option<usize>) -> ViewMode {
+    if preview_kind(path).is_some() && line.is_none() {
+        ViewMode::Preview
+    } else {
+        ViewMode::Source
     }
 }
 

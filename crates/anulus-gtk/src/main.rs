@@ -2,6 +2,7 @@
 
 mod editor;
 mod i18n;
+mod markdown;
 mod sidebar;
 mod stage;
 mod syntax;

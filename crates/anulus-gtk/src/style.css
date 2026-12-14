@@ -425,3 +425,203 @@ button.compact-btn {
 .kpi-value {
   font-feature-settings: "tnum";
 }
+
+/* Shared read-only Markdown and Mermaid rendering surfaces */
+.markdown-preview-host {
+  background-color: @view_bg_color;
+  color: @view_fg_color;
+}
+
+.markdown-document {
+  padding: 18px 20px 28px;
+}
+
+.markdown-compact {
+  padding: 0;
+}
+
+.markdown-rich-view,
+.markdown-rich-view text {
+  background-color: transparent;
+  color: @view_fg_color;
+}
+
+.markdown-frontmatter {
+  background-color: alpha(currentColor, 0.045);
+  border: 1px solid alpha(currentColor, 0.10);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.markdown-frontmatter-key {
+  font-size: 0.85em;
+  font-weight: 600;
+  opacity: 0.68;
+}
+
+.markdown-frontmatter-value {
+  font-size: 0.90em;
+}
+
+.markdown-callout {
+  border-radius: 10px;
+  padding: 10px 12px;
+  border: 1px solid alpha(currentColor, 0.14);
+  border-left-width: 3px;
+}
+
+.markdown-callout-head {
+  margin-bottom: 2px;
+}
+
+.markdown-callout-title {
+  font-weight: 700;
+  font-size: 0.92em;
+}
+
+.markdown-callout-note {
+  background-color: alpha(@accent_bg_color, 0.10);
+  border-color: alpha(@accent_bg_color, 0.34);
+  border-left-color: @accent_color;
+}
+
+.markdown-callout-note .markdown-callout-icon,
+.markdown-callout-note .markdown-callout-title {
+  color: @accent_color;
+}
+
+.markdown-callout-tip {
+  background-color: alpha(@success_color, 0.11);
+  border-color: alpha(@success_color, 0.34);
+  border-left-color: @success_color;
+}
+
+.markdown-callout-tip .markdown-callout-icon,
+.markdown-callout-tip .markdown-callout-title {
+  color: @success_color;
+}
+
+.markdown-callout-important {
+  background-color: alpha(@accent_bg_color, 0.14);
+  border-color: alpha(@accent_bg_color, 0.42);
+  border-left-color: @accent_color;
+}
+
+.markdown-callout-important .markdown-callout-icon,
+.markdown-callout-important .markdown-callout-title {
+  color: @accent_color;
+}
+
+.markdown-callout-warning {
+  background-color: alpha(@warning_color, 0.12);
+  border-color: alpha(@warning_color, 0.36);
+  border-left-color: @warning_color;
+}
+
+.markdown-callout-warning .markdown-callout-icon,
+.markdown-callout-warning .markdown-callout-title {
+  color: @warning_color;
+}
+
+.markdown-callout-caution {
+  background-color: alpha(@destructive_color, 0.11);
+  border-color: alpha(@destructive_color, 0.36);
+  border-left-color: @destructive_color;
+}
+
+.markdown-callout-caution .markdown-callout-icon,
+.markdown-callout-caution .markdown-callout-title {
+  color: @destructive_color;
+}
+
+.markdown-code-card {
+  background-color: alpha(currentColor, 0.045);
+  border: 1px solid alpha(currentColor, 0.11);
+  border-radius: 10px;
+}
+
+.markdown-code-header {
+  padding: 5px 8px 5px 12px;
+  border-bottom: 1px solid alpha(currentColor, 0.09);
+}
+
+.markdown-code-lang {
+  font-family: monospace;
+  font-size: 0.78em;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  opacity: 0.68;
+}
+
+button.markdown-code-copy-btn {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 2px;
+  border-radius: 6px;
+  opacity: 0.72;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+button.markdown-code-copy-btn:hover {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.08);
+}
+
+.markdown-code-view,
+.markdown-code-view text {
+  background-color: transparent;
+  color: @view_fg_color;
+  font-size: 0.92em;
+}
+
+.markdown-table-wrap {
+  border: 1px solid alpha(currentColor, 0.12);
+  border-radius: 10px;
+  background-color: alpha(currentColor, 0.02);
+}
+
+.markdown-table-cell {
+  padding: 7px 10px;
+  border-bottom: 1px solid alpha(currentColor, 0.09);
+  border-right: 1px solid alpha(currentColor, 0.07);
+}
+
+.markdown-table-header {
+  background-color: alpha(currentColor, 0.06);
+  border-bottom: 1px solid alpha(currentColor, 0.14);
+}
+
+.markdown-table-row-even {
+  background-color: alpha(currentColor, 0.03);
+}
+
+.markdown-table-last-row {
+  border-bottom: none;
+}
+
+.markdown-table-last-col {
+  border-right: none;
+}
+
+.markdown-diagram-card {
+  background-color: transparent;
+  border: none;
+  padding: 0;
+}
+
+.markdown-diagram-fallback {
+  background-color: alpha(@warning_color, 0.10);
+  border: 1px solid alpha(@warning_color, 0.34);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.markdown-diagram-error-text {
+  font-size: 0.90em;
+  font-weight: 600;
+}
+
+.markdown-rule {
+  margin: 4px 0;
+  background-color: alpha(currentColor, 0.12);
+}

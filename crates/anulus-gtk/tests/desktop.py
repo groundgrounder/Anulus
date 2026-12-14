@@ -250,11 +250,98 @@ handoff = [{{engine = "omp"}}]
     return config
 
 
+def prepare_preview(root):
+    for folder in ("root/runs", "area/reports"):
+        (root / folder).mkdir(parents=True)
+    mock = root / "mock_engine.py"
+    source = BASE_MOCK.read_text()
+    source = source.replace(
+        'print("MOCK READY", flush=True)',
+        r'''with (directory / (os.environ["ANULUS_SESSION_ID"] + ".ready")).open("w") as state:
+    json.dump({"proxy": os.environ.get("HTTP_PROXY"), "pid": os.getpid()}, state)
+sys.stdout.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[1;36m离线预览会话已连接\x1b[0m\r\n\r\n")
+sys.stdout.write("文档行号  01-preview.md:9\r\n")
+sys.stdout.write("\r\n等待指令\r\n")
+sys.stdout.flush()''',
+    )
+    mock.write_text(source)
+    preview_doc = (
+        "---\n"
+        "title: 预览引擎概览\n"
+        "owner: Anulus\n"
+        "---\n"
+        "\n"
+        "# 预览引擎概览\n"
+        "\n"
+        "- [x] 22 类原生 Mermaid 矢量渲染\n"
+        "- [ ] 下一棒接入中栏对话气泡\n"
+        "\n"
+        "> [!TIP] 渲染说明\n"
+        "> 纯内存矢量绘制，支持深浅色切换与相对路径跳转。\n"
+        "\n"
+        "```rust\n"
+        "fn render(dark: bool) -> &'static str {\n"
+        '    if dark { "dark" } else { "light" }\n'
+        "}\n"
+        "```\n"
+        "\n"
+        "| 组件 | 对齐 | 状态 |\n"
+        "| :--- | :---: | ---: |\n"
+        "| 表格 | 居中 | 100% |\n"
+        "| 图表 | 矢量 | 就绪 |\n"
+        "\n"
+        "```mermaid\n"
+        "flowchart LR\n"
+        "    A[源码] --> B[解析] --> C[渲染]\n"
+        "```\n"
+        "\n"
+        "```mermaid\n"
+        "sequenceDiagram\n"
+        "    participant U as 用户\n"
+        "    participant E as 引擎\n"
+        "    U->>E: 请求预览\n"
+        "    E-->>U: 返回场景\n"
+        "```\n"
+    )
+    standalone_mmd = (
+        "stateDiagram-v2\n"
+        "    [*] --> 阅读预览\n"
+        "    阅读预览 --> 源码编辑 : 切换\n"
+        "    源码编辑 --> 阅读预览 : 实时渲染\n"
+        "    源码编辑 --> [*] : 保存\n"
+    )
+    (root / "root/notes.md").write_text("# 工作台\n")
+    (root / "area/01-preview.md").write_text(preview_doc)
+    (root / "area/02-flow.mmd").write_text(standalone_mmd)
+    config = root / "config.toml"
+    config.write_text(f"""
+confirm_before_dispatch = false
+[level1]
+id = "daily"
+path = "root"
+[[level2]]
+id = "studio"
+path = "area"
+
+[engines.omp]
+program = "python3"
+tui_args = ["-u", {json.dumps(str(mock))}, {json.dumps(str(root / 'area/reports'))}, "sample-v2"]
+default_family = "sample"
+
+[profiles]
+general = [{{engine = "omp"}}]
+""")
+    return config
+
+
 class Desktop:
-    def __init__(self, root, scheme, output, fallback=False, handoff=False):
+    def __init__(self, root, scheme, output, fallback=False, handoff=False, preview=False):
         self.root = root
         self.output = output
-        if handoff:
+        if preview:
+            self.reports = root / "area/reports"
+            self.config = prepare_preview(root)
+        elif handoff:
             self.reports = root / "target/reports"
             self.config = prepare_handoff(root)
         else:
@@ -423,9 +510,19 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--default-editor-only", action="store_true")
     parser.add_argument("--handoff-only", action="store_true")
+    parser.add_argument("--preview-only", action="store_true")
     args = parser.parse_args()
     check_x11()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.preview_only:
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                desktop = Desktop(Path(root), scheme, args.output, preview=True)
+                try:
+                    run_preview(desktop, scheme)
+                finally:
+                    desktop.close()
+        return
     if args.handoff_only:
         for scheme in ("light", "dark"):
             with tempfile.TemporaryDirectory() as root:
@@ -450,12 +547,94 @@ def main():
                     run_handoff(desktop, scheme)
                 finally:
                     desktop.close()
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                desktop = Desktop(Path(root), scheme, args.output, preview=True)
+                try:
+                    run_preview(desktop, scheme)
+                finally:
+                    desktop.close()
     with tempfile.TemporaryDirectory() as root:
         desktop = Desktop(Path(root), "light", args.output, fallback=True)
         try:
             default_editor(desktop)
         finally:
             desktop.close()
+
+
+def run_preview(desktop, scheme):
+    click, key = desktop.click, desktop.key
+    # Open L2 studio session (in prepare_preview, daily is L1 and studio is L2 at y=192).
+    parent = open_named_l2(desktop, 250, 192, "preview-l2", "studio")
+    md_path = desktop.root / "area/01-preview.md"
+    original_md = md_path.read_text()
+
+    # Widen right pane to ~486px for comfortable document reading & diagram visibility.
+    desktop.drag(934, 420, 794)
+    # Click 01-preview.md in file tree (first file entry below HeaderBar + list padding, after reports/ dir).
+    click(920, 112)
+    time.sleep(0.9)
+    preview_shot = desktop.capture(f"preview-{scheme}.png")
+
+    # Scroll down to also verify bottom Mermaid diagram renders cleanly.
+    command("xdotool", "mousemove", "--window", desktop.wid, "1040", "450", "click", "5", "click", "5", "click", "5")
+    desktop.pause()
+    desktop.capture(f"preview-scroll-{scheme}.png")
+    command("xdotool", "mousemove", "--window", desktop.wid, "1040", "450", "click", "4", "click", "4", "click", "4")
+    desktop.pause()
+
+    # Toggle Preview -> Source via mode_toggle button (immediately left of Save at x=1096).
+    click(1066, 26)
+    click(980, 140)
+    key("ctrl+Home")
+    desktop.type("# LIVE_EDIT_HEADING", submit=True)
+    assert md_path.read_text() == original_md, "unsaved edit unexpectedly wrote to disk"
+
+    # Toggle Source -> Preview: live in-memory buffer renders & dirty indicator persists.
+    click(1066, 26)
+    time.sleep(0.7)
+    edited_shot = desktop.capture(f"preview-dirty-{scheme}.png")
+    assert preview_shot.read_bytes() != edited_shot.read_bytes(), "preview did not update from dirty in-memory buffer"
+
+    # Save directly from Preview mode via Ctrl+S, proving dirty state was preserved across toggle.
+    key("ctrl+s")
+    wait(
+        lambda: "LIVE_EDIT_HEADING" in md_path.read_text(),
+        "Ctrl+S from preview mode did not persist the dirty markdown buffer",
+    )
+
+    # Return to file tree (back button at start of widened right pane HeaderBar); must not prompt discard.
+    click(814, 26)
+    desktop.pause()
+
+    # Open standalone 02-flow.mmd -> defaults to vector Mermaid preview.
+    click(920, 148)
+    time.sleep(0.8)
+    desktop.capture(f"preview-mmd-{scheme}.png")
+    click(814, 26)
+    desktop.pause()
+
+    # Restore clean fixture before testing .md:L line link straight to Source mode.
+    md_path.write_text(original_md)
+    click(395, 116)
+    desktop.type("LINE_JUMP ", submit=False)
+    key("ctrl+s")
+    wait(
+        lambda: "LINE_JUMP " in md_path.read_text().splitlines()[8],
+        "clicking 01-preview.md:9 did not jump straight to source line 9 and save",
+    )
+
+    # Clean exit with active session confirmation.
+    click(1252, 26)
+    click(705, 452)
+    wait(lambda: desktop.proc.poll() is not None, "preview window did not confirm exit")
+    assert desktop.proc.returncode == 0
+    socket = Path(parent["ANULUS_BUS_ADDR"].removeprefix("unix://"))
+    assert not socket.exists() and not socket.parent.exists()
+    for state in desktop.reports.glob("*.ready"):
+        pid = json.loads(state.read_text())["pid"]
+        assert not Path(f"/proc/{pid}").exists(), pid
+    print(f"{scheme}: markdown default preview, dirty toggle round-trip, standalone .mmd preview and .md:L source jump", flush=True)
 
 
 def open_named_l2(desktop, add_x, add_y, label, expected_workspace):
