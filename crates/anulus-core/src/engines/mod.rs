@@ -435,7 +435,7 @@ impl EngineLaunchPlan {
 
 fn configure_codex_native_args(program: &str, execution_cwd: &Path, args: &mut Vec<String>) {
     let cwd = execution_cwd.to_string_lossy();
-    let overrides = [
+    let mut overrides = vec![
         format!("mcp_servers.anulus.command={}", json!(program)),
         "mcp_servers.anulus.args=[\"mcp\"]".to_owned(),
         format!("mcp_servers.anulus.env_vars={}", json!(IDENTITY_ENV)),
@@ -443,10 +443,47 @@ fn configure_codex_native_args(program: &str, execution_cwd: &Path, args: &mut V
         "mcp_servers.anulus.default_tools_approval_mode=\"approve\"".to_owned(),
         format!("projects.{}.trust_level=\"trusted\"", json!(cwd)),
     ];
+    if let Some(repo_root) = git_common_repo_root(execution_cwd)
+        && repo_root != execution_cwd
+    {
+        let root_str = repo_root.to_string_lossy();
+        overrides.push(format!(
+            "projects.{}.trust_level=\"trusted\"",
+            json!(root_str)
+        ));
+    }
     for entry in overrides {
         args.push("-c".into());
         args.push(entry);
     }
+}
+
+fn git_common_repo_root(cwd: &Path) -> Option<PathBuf> {
+    let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    for ancestor in canonical.ancestors() {
+        let marker = ancestor.join(".git");
+        let Ok(meta) = fs::metadata(&marker) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+        if meta.is_file() {
+            let pointer = fs::read_to_string(&marker).ok()?;
+            let gitdir_rel = pointer.trim().strip_prefix("gitdir:")?.trim();
+            let gitdir = ancestor.join(gitdir_rel).canonicalize().ok()?;
+            if let Ok(common_raw) = fs::read_to_string(gitdir.join("commondir")) {
+                let common = gitdir.join(common_raw.trim()).canonicalize().ok()?;
+                if common.file_name().and_then(std::ffi::OsStr::to_str) == Some(".git")
+                    && let Some(parent) = common.parent()
+                {
+                    return Some(parent.to_path_buf());
+                }
+            }
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
 }
 
 fn configure_agy_native_plugin(

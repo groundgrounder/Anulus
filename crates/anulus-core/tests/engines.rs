@@ -304,6 +304,64 @@ fn native_mode_preserves_host_env_real_cwd_and_delivers_initial_prompt() {
 }
 
 #[test]
+fn codex_native_trusts_both_linked_worktree_and_common_git_repo_root() {
+    let root = tempfile::tempdir().unwrap();
+    let main_repo = root.path().join("main-repo");
+    let wt_admin = main_repo.join(".git/worktrees/wt-1");
+    let linked_wt = root.path().join("main-repo-handoff-fix");
+    let subdir = linked_wt.join("sub");
+    fs::create_dir_all(&wt_admin).unwrap();
+    fs::create_dir_all(&subdir).unwrap();
+    fs::write(wt_admin.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}\n", wt_admin.display()),
+    )
+    .unwrap();
+
+    let plan = EngineLaunchPlan::prepare_with_options(
+        EngineAdapter::Codex,
+        LaunchSpec {
+            program: "codex".into(),
+            args: Vec::new(),
+        },
+        &subdir,
+        Path::new("/bin/true"),
+        sample_env(),
+        &ProxyPlan::Inherit,
+        LaunchOptions {
+            home_mode: HomeMode::Native,
+            launch_mode: LaunchMode::Tui,
+            initial_prompt: None,
+            initial_prompt_arg: None,
+            observe_home: Some(root.path()),
+        },
+    )
+    .unwrap();
+    let argv: Vec<String> = plan
+        .argv()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let subdir_trust = format!(
+        "projects.{}.trust_level=\"trusted\"",
+        serde_json::json!(subdir.to_string_lossy())
+    );
+    let main_trust = format!(
+        "projects.{}.trust_level=\"trusted\"",
+        serde_json::json!(main_repo.canonicalize().unwrap().to_string_lossy())
+    );
+    assert!(
+        argv.contains(&subdir_trust),
+        "missing worktree trust: {argv:?}"
+    );
+    assert!(
+        argv.contains(&main_trust),
+        "missing main repo trust: {argv:?}"
+    );
+}
+
+#[test]
 fn structured_observations_never_infer_missing_fields() {
     let extract = |adapter, stream, session_records| {
         extract_observability(
