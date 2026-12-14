@@ -1165,3 +1165,28 @@ fn acp_switches_models_from_config_options_and_legacy_without_guessing() {
         );
     }
 }
+
+#[test]
+fn acp_uses_the_confirmed_model_id_when_opening_offers_two_model_formats() {
+    let (engine, peer) = mock(Handshake::Silent);
+    let runtime = runtime([engine]);
+    let run = std::thread::spawn(move || {
+        let mut cfg = config(Adapter::Acp);
+        cfg.model = Some(" provider/model-variant ".into());
+        runtime.start(cfg).unwrap()
+    });
+    let init = peer.call("initialize");
+    peer.frame(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}));
+    let open = peer.call("session/new");
+    peer.frame(json!({"jsonrpc":"2.0","id":open["id"],"result":{
+        "sessionId":"acp-engine",
+        "models":{"currentModelId":"provider/model-variant"},
+        "configOptions":[{"category":"model","id":"choice","currentValue":"model"}],
+    }}));
+    let session = run.join().unwrap();
+    assert_eq!(
+        ready(&session).0.model.session_confirmed,
+        Some(ModelId("provider/model-variant".into()))
+    );
+    assert!(peer.outbound.try_recv().is_err());
+}

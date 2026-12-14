@@ -318,6 +318,7 @@ impl Worker {
                 remote_error(kind, method, code)
             })?;
         let identity = self.protocol.identity(&result, resume)?;
+        self.shared.info.lock().unwrap().identity = Some(identity.clone());
         self.identity = Some(identity);
         self.configure_acp_model(&result)?;
         let identity = self.identity.as_ref().unwrap().clone();

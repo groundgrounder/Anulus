@@ -53,9 +53,8 @@ pub(super) fn open(
 }
 
 pub(super) fn model(result: &Value) -> Option<ModelId> {
-    model_options(result)
-        .find_map(|option| model_id(&option["currentValue"]))
-        .or_else(|| model_id(&result["models"]["currentModelId"]))
+    model_id(&result["models"]["currentModelId"])
+        .or_else(|| model_options(result).find_map(|option| model_id(&option["currentValue"])))
 }
 
 fn model_options(result: &Value) -> impl Iterator<Item = &Value> {
