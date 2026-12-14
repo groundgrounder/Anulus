@@ -5,7 +5,10 @@ the `anulus-core` runtime, the `anulus-gtk` desktop app, the `anulus` CLI, a loc
 [bundled workflow specification](workflow/README.md).
 
 `anulus-core` exposes shared roles, configuration, model routing, the execution
-ledger, statistics, and protocol guards. The [example configuration](crates/anulus-core/src/config/example.toml)
+ledger, statistics, protocol guards, cross-workspace `L2 ↔ L2` handoffs
+(`anulus_handoff` with one-hop isolation and automatic sibling `git worktree`
+creation), and a global clean-worktree gate (`ERR_DIRTY_WORKTREE`) for write
+dispatches. The [example configuration](crates/anulus-core/src/config/example.toml)
 shows how to declare workspace and evidence roots. Task paths are resolved
 within those roots.
 

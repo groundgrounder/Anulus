@@ -1,6 +1,6 @@
 # Anulus × Workflow v2 双通道协议契约
 
-> **状态：草案（`v2.0.2-draft` · 2026-12-14 · 已纳入原生直启、外部静默 MCP 与审批灯瘦身校准）**。本文件是工作流 v2 与 `anulus-core` 之间的唯一接口规范，随 Anulus 仓库同版本演进。
+> **状态：草案（`v2.0.3-draft` · 2026-12-14 · 已启用跨区 Handoff、双轨强制 worktree 隔离与全局写派发 `ERR_DIRTY_WORKTREE` 门禁）**。本文件是工作流 v2 与 `anulus-core` 之间的唯一接口规范，随 Anulus 仓库同版本演进。
 
 ## 1. 双通道与双面分工
 
@@ -29,14 +29,17 @@ Anulus 启动托管 PTY 时**仅通过子进程环境变量**注入会话身份�
 | `ANULUS_REPORT_PATH` | `L3` / `VERIFY` | L3 交付报告路径（`L3` 写入、`VERIFY` 只读） |
 | `ANULUS_VERIFY_REPORT_PATH` | `VERIFY` | 验收记录路径（`VERIFY` 写入，如 `reports/TASK-01-v1-verify.md` 或配置模板） |
 | `ANULUS_EVIDENCE_DIR` | `L3` / `VERIFY` | 本次重型证据目录（由用户 `config.toml` 的 `evidence_dir_template` 展开，支持将二进制大产物分流到独立目录） |
+| `ANULUS_HANDOFF_PATH` | `L2_HANDOFF` | 发起方现象报告的只读绝对路径（位于发起方 `handoffs/*.md`；宿主与目标方均严禁改写原件） |
+| `ANULUS_HANDOFF_KIND` | `L2_HANDOFF` | `bug_report` \| `delivery_request`；跨区转交类型 |
+| `ANULUS_HANDOFF_ORIGIN` | `L2_HANDOFF` | 发起方二级工作区逻辑 ID |
 
 ## 3. 角色权限矩阵（宿主硬执行）
 
 | `ANULUS_ROLE` | `anulus_dispatch` | `anulus_reply` | `anulus_record_event` | `anulus_handoff` | `anulus_report_outcome` | `anulus_status` |
 |---|---|---|---|---|---|---|
 | `L1` | **拒绝** | **拒绝** | **拒绝** | **拒绝** | **拒绝** | 允许（全局只读，含活跃作业与锁占用） |
-| `L2_INTERACTIVE` | 允许（本线单发/并行复数 `L3`、`VERIFY`） | 允许（本线挂起 L3） | 允许（本线轻量/签收） | 允许（他区 `L2_HANDOFF`，v0.2） | 不适用 | 允许 |
-| `L2_HANDOFF` | 允许（本线，强制 worktree + 后台防失控轮次护栏） | 允许（开工前缺口） | 拒绝 | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 |
+| `L2_INTERACTIVE` | 允许（本线单发/并行复数 `L3`、`VERIFY`） | 允许（本线挂起 L3） | 允许（本线轻量/签收） | 允许（他区 `L2_HANDOFF`） | 不适用 | 允许（含己方出站 Handoff） |
+| `L2_HANDOFF` | 允许（本线，强制双轨 worktree + 返工与总写派发轮次护栏） | 允许（开工前缺口，受轮次护栏约束） | 拒绝 | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 |
 | `L3` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） |
 | `VERIFY` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） |
 
@@ -155,6 +158,12 @@ Anulus 启动托管 PTY 时**仅通过子进程环境变量**注入会话身份�
 }
 ```
 - `access_mode`：默认 `write`（`VERIFY` 强制 `read_only`）。**读写分离锁**：同一执行目录允许多个 `read_only` 作业共享读锁并行（如双盲全量测试、多模型盲审）；`write` 作业独占目标目录写锁，并发写任务须分配各自独立的 `git worktree` 或目录。
+- **全局写派发脏工作树门禁（`ERR_DIRTY_WORKTREE`）**：对任意角色发起的 `access_mode="write"` 派发，若目标 `execution_cwd` 位于 Git 工作树内且 `git status --porcelain=v1 --untracked-files=normal` 非空（存在未提交的跟踪修改、暂存修改或未忽略新文件），宿主一律拦截并返回 `ERR_DIRTY_WORKTREE`；`read_only`（含 `VERIFY`）与非 Git 目录不拦。
+- **`L2_HANDOFF` 双轨强制 `git worktree` 隔离与总写派发上限**：`L2_HANDOFF` 发起 `access_mode="write"` 派发时绝不允许直接在已注册 `level3` 主仓目录施工：
+  1. **轨道 1（自动隔离）**：传入已注册 `level3` 主仓路径（非 linked worktree）时，宿主校验其为干净 Git 仓且存在有效 `HEAD`（脏、非 Git 或无 `HEAD` 返回 `ERR_DIRTY_WORKTREE`），在启动作业时自动于同级目录创建 `<repo>-handoff-<slug>` 与独立分支 `handoff/<slug>`，映射子目录偏移并返回实际 `execution_cwd` 与 `worktree_branch`；若在拉起引擎进程前失败则回滚清理该空 worktree 与分支；
+  2. **轨道 2（兼容预建）**：传入该主仓既有合法 linked worktree（含返工 `v2` 复用）时，校验干净后直接放行；
+  3. **结单保留原则**：无论 `delivered`、`escalated` 或 `failed`，宿主严禁自动合入 `main`、严禁自动删除已产生提交的 worktree 或分支；
+  4. **单次 Handoff 总写派发上限**：除单任务返工与 `gap_blocked` 热答复受 `handoff_retry_limit`（默认 `2`）约束外，单次 `L2_HANDOFF` 会话内允许发起的 `L3` 写派发总数上限为 `handoff_retry_limit + 1`（默认最多 `3` 次），防止切换 `task_id` 绕过上限无限空转；触顶返回 `ERR_RETRY_LIMIT`。
 - `batch_id` 与 `notify_mode`：L2 并行启动复数 L3 时可传入相同 `batch_id` 分组（并可在右侧/侧栏汇总展示进度）。`notify_mode="each"`（默认）谁先结单先回注；`notify_mode="on_batch_complete"` 时，宿主在整批所有作业均结单后一次性打包汇总唤醒 L2。
 - `auto_verify`：仅对 `role="L3"` 生效。代码/正文交付默认 `true`（L3 提交 `delivered` 后宿主直接按 `verify_profile` 的性价比异构链衔接隔离 `VERIFY`，验收完一次性唤醒 L2）；只读测试/调研/双盲验证类三级任务可显式设为 `false`。
 - 宿主校验 `brief_version` 单调递增（`initial` 须为 `v1`，`rework` 须为上一版 `+1`；同一 `batch_id` 下并行多路可共用同一 `brief_version` 但各自独立 `report_path`），防止误覆写历史任务书。
@@ -169,7 +178,9 @@ Anulus 启动托管 PTY 时**仅通过子进程环境变量**注入会话身份�
   "engine": "engine-b",
   "model": "model-id-example",
   "session_id": "sess_01jf...",
-  "engine_session_id": null
+  "engine_session_id": null,
+  "execution_cwd": "/path/to/repo-handoff-fix-01-a1b2c3d4",
+  "worktree_branch": "handoff/fix-01-a1b2c3d4"
 }
 ```
 > 返回中的 `session_id` 为宿主登记会话 ID；底层 CLI 引擎生成的 `engine_session_id` 在会话启动/首回合出现后经 `anulus_status` 与运行账本可见。当未传 `model_override` 且所选路由项留空 `model` 时，启动命令省略模型参数以跟随引擎默认追新，返回中 `model` 可为 `null` 并于结单时回填真实模型 ID。
@@ -213,10 +224,10 @@ Anulus 启动托管 PTY 时**仅通过子进程环境变量**注入会话身份�
 }
 ```
 
-**各角色合法 `status`**：
-- `L3`：`delivered`｜`gap_blocked`（保活挂起等待 `anulus_reply`）｜`external_blocked`｜`failed`
-- `VERIFY`：`passed`｜`rework`（必填 `reason_code`：`tech_bug` / `spec_gap` / `env_issue`）｜`needs_human`（`reason_code="human_gate"`）｜`failed`
-- `L2_HANDOFF`：`delivered`｜`escalated`｜`failed`
+**各角色合法 `status` 与 `report_path` 规则**：
+- `L3`：`delivered`｜`gap_blocked`（保活挂起等待 `anulus_reply`）｜`external_blocked`｜`failed`（`delivered` 须命中预留报告路径并带 `artifact_version`）
+- `VERIFY`：`passed`｜`rework`（必填 `reason_code`：`tech_bug` / `spec_gap` / `env_issue`）｜`needs_human`（`reason_code="human_gate"`）｜`failed`（`passed`/`rework` 须命中预留验收报告路径并带 `artifact_version`）
+- `L2_HANDOFF`：`delivered`（`reason_code="ok"`）｜`escalated`（`reason_code != "ok"`）｜`failed`（`reason_code != "ok"`）；`report_path` 均可选，若提供须位于目标工作区内（带 `artifact_version` 时幂等补齐 1 行轻抬头）。宿主在 `L2_HANDOFF` 结单或未回执退出时，写目标区账本、回收凭证、**连带中止并释锁该 `L2_HANDOFF` 尚未结束的子 `L3`/`VERIFY` 会话**，并向发起方 `L2_INTERACTIVE` 投递单行 `[ANULUS OUTCOME]`。
 
 **批汇总与兜底**：
 - 属于 `notify_mode="on_batch_complete"` 的单个成员结单时，宿主写入账本并更新侧栏进度，待整批所有作业结单后再一次性打包 `[ANULUS BATCH OUTCOME]` 唤醒原 L2（若某成员出现 `gap_blocked` 需即刻答复，则立即单条通知 L2 不阻塞整批）。
@@ -235,10 +246,13 @@ Anulus 启动托管 PTY 时**仅通过子进程环境变量**注入会话身份�
 }
 ```
 
-### 6.5 `anulus_handoff`（v0.2 启用，v0.1 预留 · 跨区闭环）
+### 6.5 `anulus_handoff`（跨区闭环）
 
-仅由 `L2_INTERACTIVE` 调用。当 L2(A) 发现问题归属其他工作区时，**只描述现象与复现事实**落盘 `handoffs/*.md`，调用本工具交付目标工作区。宿主为目标区拉起独立受理态 `L2_HANDOFF`（不打断用户前台交互会话、强制独立 `git worktree`、最多 1 跳、无人后台防失控轮次护栏默认 1–2 轮）。目标 L2 评估后派本线 L3 修复并自动衔接 VERIFY，验收通过后调用 `anulus_report_outcome(status="delivered", ...)` 原路回执 L2(A) 形成闭环；若撞排期、超界、需人拍板或触达后台护栏上限则返回 `escalated`。
+仅由 `L2_INTERACTIVE` 调用（`L1`/`L2_HANDOFF`/`L3`/`VERIFY` 在参数校验前即返回 `ERR_ROLE_FORBIDDEN`，硬约束 L2→L2 最多 1 跳）。当 L2(A) 发现问题归属其他工作区时，**只描述现象与复现事实**落盘发起方 `handoffs/*.md` 常规文件，调用本工具交付目标工作区。宿主校验 `target_workspace` 为已配置 `level2` 工作区、校验 `call_chain` 无环（`A → A` 返回 `ERR_CYCLE_DETECTED`）且深度合法、校验 `handoff_path` 位于发起方 `handoffs/` 目录且为既有 `.md` 常规文件（不改写原件）。
 
+宿主优先按 `handoff` 画像（未配置回落 `general`）在目标区拉起独立受理态 `L2_HANDOFF`（不打断或覆盖目标区前台 `L2_INTERACTIVE`；遵循 `confirm_before_dispatch` 开关），分配独立 `job_id`、`session_id` 与任务标识（如 `HO-<8 hex>`），注入 `ANULUS_HANDOFF_PATH`、`ANULUS_HANDOFF_KIND`、`ANULUS_HANDOFF_ORIGIN` 并仅向目标区账本追加 `handoff_started` → `handoff_delivered` / `handoff_escalated` / `failed`（不双写发起方账本，避免 `stats` 重复计次）。目标 `L2_HANDOFF` 独立评估后可派本线 L3 修复（双轨强制 worktree 隔离）并衔接 VERIFY，通过后调 `anulus_report_outcome(status="delivered", reason_code="ok", ...)` 原路回执发起方；撞排期、超范围、需人拍板或触达护栏上限时返回 `escalated`。
+
+**输入参数**：
 ```json
 {
   "target_workspace": "app/core",
@@ -248,9 +262,27 @@ Anulus 启动托管 PTY 时**仅通过子进程环境变量**注入会话身份�
 }
 ```
 
+**返回（立即返回，不阻塞）**：
+```json
+{
+  "ok": true,
+  "job_id": "job_01jf...",
+  "task_id": "HO-a1b2c3d4",
+  "status": "awaiting_approval | running",
+  "origin_workspace": "docs/site",
+  "target_workspace": "app/core",
+  "handoff_path": "/abs/path/to/handoffs/2026-12-15-to-app-crash-repro.md",
+  "kind": "bug_report",
+  "engine": "engine-a",
+  "model": "model-id-example",
+  "session_id": "sess_01jf...",
+  "engine_session_id": null
+}
+```
+
 ### 6.6 `anulus_status`（只读查询与多口径统计读取）
 
-查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃 PTY + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id` 及已观测到的底层 `engine_session_id`；支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
+查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃 PTY + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
 
 ## 7. 硬护栏错误码
 
@@ -263,19 +295,22 @@ Anulus 启动托管 PTY 时**仅通过子进程环境变量**注入会话身份�
 | `ERR_CYCLE_DETECTED` | 目标工作区已在服务端 `call_chain` 中 | 停止并升级回报用户 |
 | `ERR_MAX_DEPTH` | 调用链超最大深度（`L2 → L2 → L3/VERIFY` 上限 3 层） | 停止并升级回报用户 |
 | `ERR_WORKSPACE_LOCKED` | 目标目录存在互斥锁冲突（`write` 与任何活跃读/写锁互斥；`read_only` 与活跃写锁互斥） | 等待结束、改为 `read_only`（如适用）或改走隔离 worktree |
-| `ERR_DIRTY_WORKTREE` | 目标 Git 仓存在未提交脏改动（v0.2 启用） | 暂停提示用户或改走隔离 worktree |
+| `ERR_DIRTY_WORKTREE` | 写派发目标 Git 工作树存在未提交改动（`git status --porcelain=v1 --untracked-files=normal` 非空），或 `L2_HANDOFF` 写派发指向非 Git / 无有效 `HEAD` 目录 | 清理或提交工作树后重试，或改用干净 linked worktree / `read_only` |
 | `ERR_BRIEF_VERSION_CONFLICT` | `brief_version` 覆盖已有历史版本或跳号 | 按 `anulus_status` 返回的下一合法版本重试 |
-| `ERR_RETRY_LIMIT` | 触达极端死循环工程兜底上限（前台 `L2_INTERACTIVE` 高阈值），或无人后台 `L2_HANDOFF` 轮次护栏已满 | 停止自动流转，打包历史差距交用户拍板 |
+| `ERR_RETRY_LIMIT` | 触达极端死循环工程兜底上限（前台 `L2_INTERACTIVE` 高阈值），或无人后台 `L2_HANDOFF` 返工/热答复上限（`handoff_retry_limit`）或总 `L3` 写派发上限（`handoff_retry_limit + 1`）已满 | 停止自动流转，打包历史差距交用户拍板或向发起方返回 `escalated` |
 | `ERR_HUMAN_GATE_REQUIRED` | 命中用户开启的派发前确认开关或不可逆人工门禁 | 挂起等待用户在 GUI 确认 |
 
 ## 8. 宿主派发首条指令与回注原 PTY 的格式与防撞规则
 
-- **新派发作业首条指令直传**：宿主拉起新的 `L3` / `VERIFY` 原生 CLI 会话时，优先通过各 CLI 官方初始 Prompt 参数（如交互初始参数或位置参数，亦支持经 `initial_prompt_arg` 覆写）直接传入 `[ANULUS START] ...`，消除冷启动等待竞态；离线自定义/通用适配器继续经 PTY 队列投递。
+- **新派发作业首条指令直传**：宿主拉起新的 `L2_HANDOFF` / `L3` / `VERIFY` 原生 CLI 会话时，优先通过各 CLI 官方初始 Prompt 参数（如交互初始参数或位置参数，亦支持经 `initial_prompt_arg` 覆写）直接传入 `[ANULUS START] ...`，消除冷启动等待竞态；`L2_HANDOFF` 的首条指令包含角色、源区、转交类型、只读 `ANULUS_HANDOFF_PATH` 指针及独立评估/隔离 worktree/原路回执要求；离线自定义/通用适配器继续经 PTY 队列投递。
 - **运行中会话回注与热答复**：收到需要唤醒已运行 L2 的结单信号，或向 `gap_blocked` 保活挂起的 L3 注入 `[ANULUS CLARIFICATION]` 时，宿主经防撞队列向目标伪终端投递单行结构化信封：
 
 ```text
 # 单作业结单（若由 auto_verify 完结，一并附带 L3 报告与验收记录路径）
 [ANULUS OUTCOME] job=job_01jf... role=VERIFY task=CORE-01 brief=v1 status=passed reason=ok engine=engine-b model=model-id-example report=reports/CORE-01-v1-verify.md artifact=a1b2c3d | 摘要：A1–A6 独立复验全部通过
+
+# 跨区 Handoff 原路回执（唤醒发起方 L2_INTERACTIVE）
+[ANULUS OUTCOME] job=job_01jf... role=L2_HANDOFF target_workspace=app/core task=HO-a1b2c3d4 status=delivered reason=ok engine=engine-a model=model-id-example report="reports/FIX-01-v1-verify.md" artifact="a1b2c3d" details=null | 摘要：已在隔离 worktree 修复并验收通过
 
 # 并行批齐活汇总（notify_mode="on_batch_complete"）
 [ANULUS BATCH OUTCOME] batch=batch_01jf... task=TEST-01 total=2 passed=2 failed=0 reports=[reports/TEST-01-a.md,reports/TEST-01-b.md] | 摘要：2 路双盲测试全部完成，请对比裁决

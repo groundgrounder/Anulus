@@ -31,7 +31,7 @@
     in {
       devShells.${system}.default = pkgs.mkShell {
         nativeBuildInputs = with pkgs; [
-          rustc cargo clippy rustfmt pkg-config python3
+          rustc cargo clippy rustfmt pkg-config python3 git
           xvfb xvfb-run xdotool imagemagick dbus
         ];
         buildInputs = desktop;
@@ -43,12 +43,12 @@
       };
       packages.${system} = rec {
         anulus-cli = package "anulus-cli" "anulus" {
-          nativeCheckInputs = [ pkgs.python3 ];
+          nativeCheckInputs = with pkgs; [ python3 git ];
         };
         anulus-gtk = package "anulus-gtk" "anulus-gtk" {
           nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
           buildInputs = desktop;
-          nativeCheckInputs = with pkgs; [ xvfb xvfb-run dbus ];
+          nativeCheckInputs = with pkgs; [ xvfb xvfb-run dbus git ];
           preCheck = ''
             export ANULUS_TEST_DATA_DIRS="${dataDirs}"
             export FONTCONFIG_FILE="${fontsConf}"
@@ -62,6 +62,7 @@
             "--set-default" "FONTCONFIG_FILE" "${fontsConf}"
             "--set-default" "ANULUS_CLI" "${anulus-cli}/bin/anulus"
             "--set-default" "ANULUS_SKILLS" "${placeholder "out"}/share/anulus/skills"
+            "--suffix" "PATH" ":" "${pkgs.lib.makeBinPath [ pkgs.git ]}"
           ];
           postInstall = ''
             mkdir -p "$out/share/anulus"
