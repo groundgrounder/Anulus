@@ -3,6 +3,7 @@
 mod editor;
 mod i18n;
 mod sidebar;
+mod stage;
 mod syntax;
 mod terminal;
 mod views;

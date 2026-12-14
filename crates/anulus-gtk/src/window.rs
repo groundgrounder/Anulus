@@ -2,18 +2,20 @@ use crate::{
     Options,
     editor::Editor,
     i18n::{self, Key, text},
-    sidebar, terminal, views,
+    sidebar,
+    stage::SessionStage,
+    views,
     worker::{Choices, Outcome, Worker, problem},
 };
 use anulus_core::{
-    EventKind, HostOverview, WorkspaceOverview, config::ProxyOverride,
+    EventKind, HostOverview, Role, WorkspaceOverview, config::ProxyOverride,
     orchestrator::SessionRequest, routing::StackCandidate,
 };
 use gtk4::{gdk, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::PathBuf,
     rc::Rc,
     time::Duration,
@@ -26,17 +28,15 @@ pub struct Window {
     pub active: RefCell<Option<String>>,
     pub expanded: RefCell<BTreeSet<(String, String)>>,
     right: adw::OverlaySplitView,
-    terminal_stack: gtk4::Stack,
-    terminals: RefCell<BTreeMap<String, vte4::Terminal>>,
+    stage: SessionStage,
     editor: Rc<Editor>,
-    context: gtk4::Label,
-    approval: gtk4::Label,
+    middle_title: adw::WindowTitle,
     parent: gtk4::Button,
     inbox: gtk4::Button,
+    inbox_count: gtk4::Label,
     stop: gtk4::Button,
     sign: gtk4::Button,
     diagnostics: gtk4::Button,
-    empty: gtk4::Label,
     toast: adw::ToastOverlay,
     overview: RefCell<Option<HostOverview>>,
     choices: RefCell<Option<Choices>>,
@@ -69,86 +69,128 @@ impl Window {
             .build();
         let worker = Worker::new();
         let toast = adw::ToastOverlay::new();
-        let frame = adw::ToolbarView::new();
-        let header = adw::HeaderBar::new();
-        frame.add_top_bar(&header);
         widget.set_content(Some(&toast));
-        toast.set_child(Some(&frame));
 
         let left = adw::OverlaySplitView::new();
         let right = adw::OverlaySplitView::new();
         right.set_sidebar_position(gtk4::PackType::End);
         left.set_content(Some(&right));
-        frame.set_content(Some(&left));
-        let workspaces = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        workspaces.add_css_class("workspaces-pane");
-        let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
-        heading.add_css_class("pane-heading");
-        let label = sidebar::label(text(Key::WorkspaceTitle));
-        label.add_css_class("heading");
-        heading.append(&label);
-        workspaces.append(&heading);
-        let tree = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        toast.set_child(Some(&left));
+
+        // Left pane: integrated HeaderBar + workspace tree + icon+label footer.
+        let left_pane = adw::ToolbarView::new();
+        left_pane.add_css_class("workspaces-pane");
+        let left_header = adw::HeaderBar::new();
+        left_header.add_css_class("pane-header");
+        left_header.set_show_start_title_buttons(true);
+        left_header.set_show_end_title_buttons(false);
+        let left_title = adw::WindowTitle::new(text(Key::WorkspaceTitle), "");
+        left_header.set_title_widget(Some(&left_title));
+        let left_collapse = toggle(&left, "sidebar-show-symbolic", Key::WorkspaceTitle);
+        left_header.pack_start(&left_collapse);
+        left_pane.add_top_bar(&left_header);
+
+        let tree = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         tree.add_css_class("workspace-tree");
-        workspaces.append(&scroll(&tree));
-        let bottom = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        left_pane.set_content(Some(&scroll(&tree)));
+
+        let bottom = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         bottom.add_css_class("workspace-footer");
-        let settings = gtk4::Button::with_label(text(Key::SettingsTitle));
-        let stats = gtk4::Button::with_label(text(Key::StatsTitle));
+        let settings = footer_button("preferences-system-symbolic", Key::SettingsTitle);
+        let stats = footer_button("x-office-spreadsheet-symbolic", Key::StatsTitle);
         let diagnostics = icon_button("dialog-warning-symbolic", Key::DiagnosticsTitle);
+        diagnostics.add_css_class("warning-icon");
         diagnostics.set_visible(false);
-        for button in [&settings, &stats, &diagnostics] {
-            button.add_css_class("flat");
-            bottom.append(button);
-        }
-        workspaces.append(&bottom);
-        let editor = Editor::new(&worker, &widget);
+        bottom.append(&settings);
+        bottom.append(&stats);
+        let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        bottom.append(&spacer);
+        bottom.append(&diagnostics);
+        left_pane.add_bottom_bar(&bottom);
 
-        split_pane(&left, &workspaces, gtk4::Align::End, 278.0, 1.0);
-        split_pane(&right, &editor.widget, gtk4::Align::Start, 348.0, -1.0);
-        let left_toggle = toggle(&left, "sidebar-show-symbolic", Key::WorkspaceTitle);
-        let right_toggle = toggle(&right, "view-dual-symbolic", Key::FilesTitle);
-        header.pack_start(&left_toggle);
-        header.pack_end(&right_toggle);
+        // Right pane: Editor with integrated HeaderBar and collapse button.
+        let right_collapse = toggle(&right, "sidebar-show-right-symbolic", Key::FilesTitle);
+        let editor = Editor::new(&worker, &widget, &right_collapse);
 
-        let middle = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        middle.add_css_class("terminal-pane");
-        let context_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
-        context_row.add_css_class("terminal-context");
-        let context = sidebar::label(text(Key::Loading));
-        let parent = gtk4::Button::with_label(text(Key::ReturnBtn));
-        parent.add_css_class("flat");
+        split_pane(&left, &left_pane, gtk4::Align::End, 272.0, 1.0);
+        split_pane(&right, &editor.widget, gtk4::Align::Start, 344.0, -1.0);
+
+        // Middle pane: integrated HeaderBar + SessionStage container.
+        let middle_pane = adw::ToolbarView::new();
+        middle_pane.add_css_class("terminal-pane");
+        let middle_header = adw::HeaderBar::new();
+        middle_header.add_css_class("pane-header");
+        left.bind_property("show-sidebar", &middle_header, "show-start-title-buttons")
+            .invert_boolean()
+            .sync_create()
+            .build();
+        right
+            .bind_property("show-sidebar", &middle_header, "show-end-title-buttons")
+            .invert_boolean()
+            .sync_create()
+            .build();
+
+        let middle_left_expand = toggle(&left, "sidebar-show-symbolic", Key::WorkspaceTitle);
+        left.bind_property("show-sidebar", &middle_left_expand, "visible")
+            .invert_boolean()
+            .sync_create()
+            .build();
+        middle_header.pack_start(&middle_left_expand);
+
+        let middle_title = adw::WindowTitle::new(text(Key::AppTitle), "");
+        middle_header.set_title_widget(Some(&middle_title));
+
+        let middle_right_expand = toggle(&right, "sidebar-show-right-symbolic", Key::FilesTitle);
+        right
+            .bind_property("show-sidebar", &middle_right_expand, "visible")
+            .invert_boolean()
+            .sync_create()
+            .build();
+
+        let parent = icon_text_button("go-previous-symbolic", Key::ReturnBtn);
+        parent.add_css_class("header-action");
+
         let inbox = gtk4::Button::new();
         inbox.add_css_class("flat");
-        inbox.add_css_class("inbox-badge");
+        inbox.add_css_class("header-action");
+        inbox.add_css_class("inbox-action");
         inbox.set_tooltip_text(Some(text(Key::InboxBtn)));
+        let inbox_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        inbox_box.set_valign(gtk4::Align::Center);
+        let inbox_text = gtk4::Label::new(Some(text(Key::InboxBtn)));
+        let inbox_count = gtk4::Label::new(None);
+        inbox_count.add_css_class("inbox-count-pill");
+        inbox_count.add_css_class("numeric");
+        inbox_box.append(&inbox_text);
+        inbox_box.append(&inbox_count);
+        inbox.set_child(Some(&inbox_box));
+
         let sign = gtk4::Button::with_label(text(Key::SignBtn));
         sign.add_css_class("flat");
+        sign.add_css_class("header-action");
+
         let stop = gtk4::Button::with_label(text(Key::StopBtn));
         stop.add_css_class("flat");
+        stop.add_css_class("header-action");
+        stop.add_css_class("stop-action");
+
         for button in [&parent, &inbox, &sign, &stop] {
             button.set_visible(false);
         }
-        context_row.append(&context);
-        context_row.append(&parent);
-        context_row.append(&inbox);
-        context_row.append(&sign);
-        context_row.append(&stop);
-        middle.append(&context_row);
-        let approval = gtk4::Label::new(Some(text(Key::ApprovalMessage)));
-        approval.add_css_class("approval-banner");
-        approval.set_wrap(true);
-        approval.set_visible(false);
-        middle.append(&approval);
-        let terminal_stack = gtk4::Stack::new();
-        terminal_stack.set_hexpand(true);
-        terminal_stack.set_vexpand(true);
-        let empty = message(Key::Loading);
-        empty.set_valign(gtk4::Align::Center);
-        empty.add_css_class("dim-label");
-        terminal_stack.add_named(&empty, Some("welcome"));
-        middle.append(&terminal_stack);
-        right.set_content(Some(&middle));
+
+        // Pack right-to-left on end side so visual order is:
+        // [返回上级] [投递回执 N] [人工签收] [中止] [展开右栏(折叠时)] [窗口控制(折叠时)]
+        middle_header.pack_end(&middle_right_expand);
+        middle_header.pack_end(&stop);
+        middle_header.pack_end(&sign);
+        middle_header.pack_end(&inbox);
+        middle_header.pack_end(&parent);
+        middle_pane.add_top_bar(&middle_header);
+
+        let stage = SessionStage::new();
+        middle_pane.set_content(Some(&stage.widget));
+        right.set_content(Some(&middle_pane));
 
         let window = Rc::new(Self {
             widget,
@@ -157,17 +199,15 @@ impl Window {
             active: RefCell::new(None),
             expanded: RefCell::new(BTreeSet::new()),
             right,
-            terminal_stack,
-            terminals: RefCell::new(BTreeMap::new()),
+            stage,
             editor,
-            context,
-            approval,
+            middle_title,
             parent,
             inbox,
+            inbox_count,
             stop,
             sign,
             diagnostics,
-            empty,
             toast,
             overview: RefCell::new(None),
             choices: RefCell::new(None),
@@ -192,9 +232,7 @@ impl Window {
             #[weak]
             window,
             move |_| {
-                for terminal in window.terminals.borrow().values() {
-                    terminal::style(terminal);
-                }
+                window.stage.apply_theme();
                 window.editor.apply_theme();
             }
         ));
@@ -206,8 +244,8 @@ impl Window {
                 move |result| match result {
                     Ok(choices) => {
                         *window.choices.borrow_mut() = Some(choices);
-                        window.empty.set_text(text(Key::SelectWorkspace));
-                        window.context.set_text(text(Key::SelectWorkspace));
+                        window.stage.show_ready();
+                        window.render_context();
                         window.refresh();
                         glib::timeout_add_local(
                             Duration::from_millis(325),
@@ -224,9 +262,8 @@ impl Window {
                         );
                     }
                     Err(error) => {
-                        window.empty.set_text(text(Key::ConfigMissing));
-                        window.context.set_text(text(Key::WorkspaceTitle));
-                        window.empty.set_tooltip_text(Some(&error));
+                        window.stage.show_config_missing(&error);
+                        window.render_context();
                     }
                 }
             ),
@@ -282,6 +319,7 @@ impl Window {
             self,
             move |_| {
                 if let Some(session) = this.current()
+                    && can_sign_off(&session)
                     && let (Some(workspace), Some(task)) =
                         (session.governance_workspace, session.task_id)
                 {
@@ -469,28 +507,36 @@ impl Window {
     }
 
     fn render_context(&self) {
-        let current = self.current();
-        let Some(current) = current else {
+        let Some(current) = self.current() else {
+            let (title, subtitle) = empty_header_title();
+            self.middle_title.set_title(title);
+            self.middle_title.set_subtitle(subtitle);
+            self.middle_title.set_tooltip_text(None);
+            self.parent.set_visible(false);
+            self.stop.set_visible(false);
+            self.sign.set_visible(false);
+            self.inbox.set_visible(false);
+            self.stage.set_approval_visible(false);
             return;
         };
-        let label = context_label(&current);
-        self.context.set_text(&label);
-        self.context.set_tooltip_text(Some(&label));
+        let (title, subtitle) = header_title(&current);
+        let tip = format!("{title} · {subtitle}");
+        self.middle_title.set_title(&title);
+        self.middle_title.set_subtitle(&subtitle);
+        self.middle_title.set_tooltip_text(Some(&tip));
         self.parent.set_visible(current.parent_session_id.is_some());
         self.stop.set_visible(current.pty.exit.is_none());
-        self.sign.set_visible(current.task_id.is_some());
-        self.approval.set_visible(current.pty.awaiting_approval);
+        self.sign.set_visible(can_sign_off(&current));
+        self.stage
+            .set_approval_visible(current.pty.awaiting_approval);
         self.inbox
             .set_visible(current.pty.pending_inbox_count > 0 || current.pty.needs_manual_submit);
-        self.inbox.set_label(&format!(
-            "{} {}",
-            text(Key::InboxBtn),
-            current.pty.pending_inbox_count
-        ));
-        if let Some(terminal) = self.terminals.borrow().get(&current.session_id) {
-            use vte4::prelude::*;
-            terminal.set_input_enabled(current.pty.exit.is_none());
-        }
+        self.inbox_count
+            .set_text(&current.pty.pending_inbox_count.to_string());
+        self.inbox_count
+            .set_visible(current.pty.pending_inbox_count > 0);
+        self.stage
+            .set_input_enabled(&current.session_id, current.pty.exit.is_none());
     }
 
     pub fn select(self: &Rc<Self>, id: &str) {
@@ -516,10 +562,7 @@ impl Window {
                 move || {
                     let id = session.session_id;
                     this.ensure_terminal(&id, session.cwd);
-                    this.terminal_stack.set_visible_child_name(&id);
-                    if let Some(terminal) = this.terminals.borrow().get(&id) {
-                        terminal.grab_focus();
-                    }
+                    this.stage.select_session(&id);
                     *this.active.borrow_mut() = Some(id);
                     this.render_tree();
                     this.render_context();
@@ -529,49 +572,19 @@ impl Window {
     }
 
     fn ensure_terminal(self: &Rc<Self>, id: &str, cwd: PathBuf) {
-        if self.terminals.borrow().contains_key(id) {
-            return;
-        }
-        let terminal = terminal::create(
+        self.stage.open_path_session(
             &self.worker,
             id,
+            cwd,
+            self.home.clone(),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                #[upgrade_or]
-                false,
-                move |value| {
-                    if let Some(location) = terminal::location(value, &cwd, &this.home) {
-                        this.right.set_show_sidebar(true);
-                        this.editor.open(location);
-                        true
-                    } else {
-                        false
-                    }
+                move |location| {
+                    this.right.set_show_sidebar(true);
+                    this.editor.open(location);
                 }
             ),
-        );
-        let scrolled = scroll(&terminal);
-        scrolled.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-        self.terminal_stack.add_named(&scrolled, Some(id));
-        self.terminals
-            .borrow_mut()
-            .insert(id.to_owned(), terminal.clone());
-        self.worker.call(
-            {
-                let id = id.to_owned();
-                move |state| {
-                    state
-                        .host
-                        .as_ref()
-                        .and_then(|host| host.subscribe_output_with_tail(&id))
-                }
-            },
-            move |output| {
-                if let Some((tail, output)) = output {
-                    terminal::feed(&terminal, tail, output);
-                }
-            },
         );
     }
 
@@ -603,11 +616,8 @@ impl Window {
                 move |result| {
                     match result {
                         Ok(()) => {
-                            if deliver
-                                && let Some(current) = this.current()
-                                && let Some(vte) = this.terminals.borrow().get(&current.session_id)
-                            {
-                                vte.grab_focus();
+                            if deliver && let Some(current) = this.current() {
+                                this.stage.focus_session(&current.session_id);
                             }
                             this.refresh();
                         }
@@ -688,7 +698,28 @@ impl Window {
         };
         let profiles = choices.profiles.clone();
         let engines = choices.engines.clone();
-        let dialog = adw::AlertDialog::new(Some(text(Key::NewSessionBtn)), Some(&workspace.id));
+
+        let dialog = adw::Dialog::builder()
+            .title(text(Key::NewSessionBtn))
+            .content_width(460)
+            .build();
+        let toolbar = adw::ToolbarView::new();
+        let header = adw::HeaderBar::new();
+        header.set_show_start_title_buttons(false);
+        header.set_show_end_title_buttons(false);
+        header.set_title_widget(Some(&adw::WindowTitle::new(
+            text(Key::NewSessionBtn),
+            &workspace.id,
+        )));
+        let cancel = gtk4::Button::with_label(text(Key::CancelBtn));
+        let create = gtk4::Button::with_label(text(Key::CreateBtn));
+        create.add_css_class("suggested-action");
+        header.pack_start(&cancel);
+        header.pack_end(&create);
+        toolbar.add_top_bar(&header);
+
+        let page = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        page.add_css_class("dialog-page");
         let content = adw::PreferencesGroup::new();
         let session_name = adw::EntryRow::builder()
             .title(text(Key::SessionNameLabel))
@@ -717,96 +748,119 @@ impl Window {
                 text(Key::ForceDisable),
             ],
         );
-        dialog.set_extra_child(Some(&content));
-        dialog.add_response("cancel", text(Key::CancelBtn));
-        dialog.add_response("create", text(Key::CreateBtn));
-        dialog.set_close_response("cancel");
-        dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
-        dialog.connect_response(
-            Some("create"),
-            glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |_, _| {
-                    let mut request = SessionRequest::new(
-                        workspace.role,
-                        workspace.id.clone(),
-                        profiles
-                            .get(profile.selected() as usize)
-                            .map(String::as_str)
-                            .unwrap_or("general"),
-                    );
-                    let custom_name = session_name.text();
-                    if !custom_name.trim().is_empty() {
-                        request.label = Some(custom_name.trim().to_owned());
-                    }
-                    let input = model.text();
-                    if !input.trim().is_empty() {
-                        request.model_override = Some(input.trim().to_owned());
-                    }
-                    if let Some(engine) = engine
-                        .selected()
-                        .checked_sub(1)
-                        .and_then(|index| engines.get(index as usize))
-                    {
-                        request.stack_override.push(StackCandidate {
-                            engine: engine.clone(),
-                            model: None,
-                            model_family: None,
-                        });
-                    }
-                    request.proxy_override = match proxy.selected() {
-                        1 => ProxyOverride::ForceEnable(None),
-                        2 => ProxyOverride::ForceDisable,
-                        _ => ProxyOverride::FollowRules,
-                    };
-                    this.worker.call::<Outcome<String>>(
-                        move |state| state.host()?.open_session(request).map_err(problem),
-                        glib::clone!(
-                            #[weak]
-                            this,
-                            move |result| match result {
-                                Ok(id) => {
-                                    *this.selecting.borrow_mut() = Some(id);
-                                    this.refresh();
-                                }
-                                Err(error) => alert(&this.widget, Key::StartError, Some(&error)),
-                            }
-                        ),
-                    );
+        page.append(&content);
+        toolbar.set_content(Some(&page));
+        dialog.set_child(Some(&toolbar));
+        dialog.set_default_widget(Some(&create));
+
+        cancel.connect_clicked(glib::clone!(
+            #[weak]
+            dialog,
+            move |_| {
+                dialog.close();
+            }
+        ));
+
+        let submitted = Rc::new(Cell::new(false));
+        let submit = Rc::new(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[weak]
+            dialog,
+            #[strong]
+            submitted,
+            #[strong]
+            session_name,
+            #[strong]
+            model,
+            move || {
+                if submitted.replace(true) {
+                    return;
                 }
-            ),
-        );
+                let mut request = SessionRequest::new(
+                    workspace.role,
+                    workspace.id.clone(),
+                    profiles
+                        .get(profile.selected() as usize)
+                        .map(String::as_str)
+                        .unwrap_or("general"),
+                );
+                let custom_name = session_name.text();
+                if !custom_name.trim().is_empty() {
+                    request.label = Some(custom_name.trim().to_owned());
+                }
+                let input = model.text();
+                if !input.trim().is_empty() {
+                    request.model_override = Some(input.trim().to_owned());
+                }
+                if let Some(engine) = engine
+                    .selected()
+                    .checked_sub(1)
+                    .and_then(|index| engines.get(index as usize))
+                {
+                    request.stack_override.push(StackCandidate {
+                        engine: engine.clone(),
+                        model: None,
+                        model_family: None,
+                    });
+                }
+                request.proxy_override = match proxy.selected() {
+                    1 => ProxyOverride::ForceEnable(None),
+                    2 => ProxyOverride::ForceDisable,
+                    _ => ProxyOverride::FollowRules,
+                };
+                dialog.close();
+                this.worker.call::<Outcome<String>>(
+                    move |state| state.host()?.open_session(request).map_err(problem),
+                    glib::clone!(
+                        #[weak]
+                        this,
+                        move |result| match result {
+                            Ok(id) => {
+                                *this.selecting.borrow_mut() = Some(id);
+                                this.refresh();
+                            }
+                            Err(error) => alert(&this.widget, Key::StartError, Some(&error)),
+                        }
+                    ),
+                );
+            }
+        ));
+
+        create.connect_clicked({
+            let submit = submit.clone();
+            move |_| submit()
+        });
+        session_name.connect_entry_activated({
+            let submit = submit.clone();
+            move |_| submit()
+        });
+        model.connect_entry_activated(move |_| submit());
         dialog.present(Some(&self.widget));
     }
 }
 
-pub fn context_label(current: &anulus_core::SessionOverview) -> String {
+pub fn empty_header_title() -> (&'static str, &'static str) {
+    (text(Key::AppTitle), "")
+}
+
+pub fn header_title(current: &anulus_core::SessionOverview) -> (String, String) {
+    let title = sidebar::session_display_name(current, false);
     let model = current.model.as_ref().or(current.requested_model.as_ref());
-    let mut label = if let Some(custom) = current
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        format!(
-            "{custom} · {} · {} · {}",
-            i18n::role(current.role),
-            current.workspace,
-            current.engine
-        )
-    } else {
-        format!(
-            "{} · {} · {}",
-            i18n::role(current.role),
-            current.workspace,
-            current.engine
-        )
-    };
+    let mut subtitle = format!(
+        "{} · {} · {}",
+        current.workspace,
+        i18n::role(current.role),
+        current.engine
+    );
     if let Some(model) = model {
-        label.push_str(&format!(" · {model}"));
+        subtitle.push_str(&format!(" · {model}"));
     }
-    label
+    (title, subtitle)
+}
+
+pub fn can_sign_off(session: &anulus_core::SessionOverview) -> bool {
+    session.task_id.is_some() && session.role != Role::L2Handoff
 }
 
 fn combo(group: &adw::PreferencesGroup, name: Key, items: &[&str]) -> adw::ComboRow {
@@ -820,8 +874,10 @@ fn combo(group: &adw::PreferencesGroup, name: Key, items: &[&str]) -> adw::Combo
 
 fn toggle(split: &adw::OverlaySplitView, icon: &str, label: Key) -> gtk4::ToggleButton {
     let button = gtk4::ToggleButton::new();
+    button.add_css_class("flat");
     button.set_icon_name(icon);
     button.set_tooltip_text(Some(text(label)));
+    button.update_property(&[gtk4::accessible::Property::Label(text(label))]);
     split
         .bind_property("show-sidebar", &button, "active")
         .bidirectional()
@@ -830,9 +886,28 @@ fn toggle(split: &adw::OverlaySplitView, icon: &str, label: Key) -> gtk4::Toggle
     button
 }
 
+fn icon_text_button(icon: &str, name: Key) -> gtk4::Button {
+    let button = gtk4::Button::new();
+    button.add_css_class("flat");
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    row.set_valign(gtk4::Align::Center);
+    let image = gtk4::Image::from_icon_name(icon);
+    let label = gtk4::Label::new(Some(text(name)));
+    row.append(&image);
+    row.append(&label);
+    button.set_child(Some(&row));
+    button
+}
+
+fn footer_button(icon: &str, name: Key) -> gtk4::Button {
+    let button = icon_text_button(icon, name);
+    button.add_css_class("footer-btn");
+    button
+}
+
 fn split_pane(
     split: &adw::OverlaySplitView,
-    body: &gtk4::Box,
+    body: &impl IsA<gtk4::Widget>,
     edge: gtk4::Align,
     initial: f64,
     direction: f64,
@@ -840,12 +915,17 @@ fn split_pane(
     split.set_sidebar_width_unit(adw::LengthUnit::Px);
     let overlay = gtk4::Overlay::new();
     overlay.set_child(Some(body));
-    let handle = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    let handle = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     handle.add_css_class("resize-handle");
-    handle.set_width_request(8);
+    handle.set_width_request(6);
     handle.set_halign(edge);
     handle.set_valign(gtk4::Align::Fill);
     handle.set_cursor_from_name(Some("col-resize"));
+    let line = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    line.add_css_class("resize-line");
+    line.set_vexpand(true);
+    line.set_halign(edge);
+    handle.append(&line);
     overlay.add_overlay(&handle);
     split.set_sidebar(Some(&overlay));
     split.set_show_sidebar(true);
@@ -858,7 +938,12 @@ fn split_pane(
         width,
         #[strong]
         start,
-        move |_, _, _| start.set(width.get())
+        #[weak]
+        handle,
+        move |_, _, _| {
+            start.set(width.get());
+            handle.add_css_class("dragging");
+        }
     ));
     drag.connect_drag_update(glib::clone!(
         #[weak]
@@ -869,6 +954,13 @@ fn split_pane(
             let next = (start.get() + direction * dx).clamp(218.0, upper);
             width.set(next);
             set_width(&split, next);
+        }
+    ));
+    drag.connect_drag_end(glib::clone!(
+        #[weak]
+        handle,
+        move |_, _, _| {
+            handle.remove_css_class("dragging");
         }
     ));
     handle.add_controller(drag);

@@ -94,23 +94,33 @@ fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
         alert(&window.widget, Key::SettingsError, None);
         return;
     };
-    let dialog = dialog(Key::SettingsTitle, 640, 590);
+    let dialog = dialog(Key::SettingsTitle, 620, 560);
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
     page.add_css_class("dialog-page");
     let header = toolbar(&dialog, &scroll(&page));
+    header.set_show_start_title_buttons(false);
+    header.set_show_end_title_buttons(false);
+    let cancel = gtk4::Button::with_label(text(Key::CancelBtn));
     let apply = gtk4::Button::with_label(text(Key::SaveBtn));
     apply.add_css_class("suggested-action");
-    header.pack_start(&apply);
+    header.pack_start(&cancel);
+    header.pack_end(&apply);
+    cancel.connect_clicked(glib::clone!(
+        #[weak]
+        dialog,
+        move |_| {
+            dialog.close();
+        }
+    ));
 
-    let dispatch = section(&page, Key::DispatchSection);
+    let policy = section(&page, Key::DispatchSection);
     let confirm = switch(
-        &dispatch,
+        &policy,
         Key::DispatchConfirmLabel,
         settings.confirm_before_dispatch,
     );
-    let approval = section(&page, Key::ApprovalLabel);
     let indicator = switch(
-        &approval,
+        &policy,
         Key::ApprovalIndicatorLabel,
         settings.approval.indicator,
     );
@@ -122,7 +132,7 @@ fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
         Key::ProxyRulesLabel,
         Some(Key::ProxyRulesHint),
         &proxy_source,
-        180,
+        170,
     );
     let files = section(&page, Key::FilesTitle);
     let external = libadwaita::EntryRow::builder()
@@ -248,14 +258,16 @@ impl SettingsInput {
 }
 
 pub fn stats(window: &Rc<Window>) {
-    let dialog = dialog(Key::StatsTitle, 790, 620);
-    let page = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    let dialog = dialog(Key::StatsTitle, 780, 620);
+    let page = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
     page.add_css_class("dialog-page");
     page.append(&message(Key::Loading));
     let header = toolbar(&dialog, &scroll(&page));
-    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    actions.add_css_class("linked");
+    actions.add_css_class("export-actions");
     actions.set_sensitive(false);
-    header.pack_start(&actions);
+    header.pack_end(&actions);
     let report = Rc::new(RefCell::new(None::<StatsReport>));
     for (key, format) in [
         (Key::JsonBtn, Format::Json),
@@ -263,7 +275,6 @@ pub fn stats(window: &Rc<Window>) {
         (Key::MarkdownBtn, Format::Markdown),
     ] {
         let button = gtk4::Button::with_label(text(key));
-        button.add_css_class("flat");
         button.connect_clicked(glib::clone!(
             #[weak]
             window,
@@ -309,6 +320,22 @@ pub fn stats(window: &Rc<Window>) {
     );
 }
 
+pub fn format_grouped(value: impl Into<u128>) -> String {
+    let digits = value.into().to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn metrics(metrics: &Metrics) -> String {
     let duration = metrics
         .mean_duration_sec
@@ -317,11 +344,11 @@ fn metrics(metrics: &Metrics) -> String {
     format!(
         "{} {} · {} {} · {} {}{}",
         text(Key::RecordsLabel),
-        metrics.total_runs,
+        format_grouped(metrics.total_runs as u64),
         text(Key::ReworksLabel),
-        metrics.verify_rework,
+        format_grouped(metrics.verify_rework as u64),
         text(Key::FailuresLabel),
-        metrics.failures,
+        format_grouped(metrics.failures as u64),
         duration
     )
 }
@@ -342,12 +369,26 @@ fn metric_row(name: &str, metrics: &Metrics) -> libadwaita::ActionRow {
 }
 
 fn stats_data(page: &gtk4::Box, report: &StatsReport) {
-    let cards = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    cards.set_homogeneous(true);
+    let cards = gtk4::Grid::new();
+    cards.set_row_spacing(10);
+    cards.set_column_spacing(10);
+    cards.set_column_homogeneous(true);
+    cards.set_row_homogeneous(true);
+    cards.add_css_class("summary-grid");
+
     let counts = [
-        (Key::RecordsLabel, report.overall.total_runs.to_string()),
-        (Key::ReworksLabel, report.overall.verify_rework.to_string()),
-        (Key::FailuresLabel, report.overall.failures.to_string()),
+        (
+            Key::RecordsLabel,
+            format_grouped(report.overall.total_runs as u64),
+        ),
+        (
+            Key::ReworksLabel,
+            format_grouped(report.overall.verify_rework as u64),
+        ),
+        (
+            Key::FailuresLabel,
+            format_grouped(report.overall.failures as u64),
+        ),
         (
             Key::DurationLabel,
             report
@@ -358,12 +399,13 @@ fn stats_data(page: &gtk4::Box, report: &StatsReport) {
         ),
         (
             Key::TokensLabel,
-            report
-                .overall
-                .tokens
-                .input
-                .saturating_add(report.overall.tokens.output)
-                .to_string(),
+            format_grouped(
+                report
+                    .overall
+                    .tokens
+                    .input
+                    .saturating_add(report.overall.tokens.output),
+            ),
         ),
         (
             Key::CostLabel,
@@ -373,16 +415,20 @@ fn stats_data(page: &gtk4::Box, report: &StatsReport) {
             ),
         ),
     ];
-    for (key, value) in counts {
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    for (index, (key, value)) in counts.into_iter().enumerate() {
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         card.add_css_class("summary-card");
+        card.set_hexpand(true);
         let value = label(&value);
         value.add_css_class("title-2");
+        value.add_css_class("numeric");
+        value.add_css_class("kpi-value");
         card.append(&value);
         let caption = label(text(key));
+        caption.add_css_class("caption");
         caption.add_css_class("dim-label");
         card.append(&caption);
-        cards.append(&card);
+        cards.attach(&card, (index % 3) as i32, (index / 3) as i32, 1, 1);
     }
     section(page, Key::SummaryTitle).add(&cards);
     let families = section(page, Key::FamilyTitle);
@@ -403,6 +449,9 @@ fn stats_data(page: &gtk4::Box, report: &StatsReport) {
     let models = section(page, Key::ModelsTitle);
     for model in &report.by_model {
         models.add(&metric_row(&model_name(model), &model.metrics));
+    }
+    if report.by_model.is_empty() {
+        models.add(&message(Key::NoStats));
     }
     for (key, group) in [
         (Key::EnginesTitle, &report.by_engine),
@@ -430,11 +479,11 @@ fn stats_data(page: &gtk4::Box, report: &StatsReport) {
         let body = format!(
             "{} {} · {} {} · {} {} · {} {:.1}%",
             text(Key::PassLabel),
-            record.verify_passed,
+            format_grouped(record.verify_passed as u64),
             text(Key::ReworksLabel),
-            record.verify_rework,
+            format_grouped(record.verify_rework as u64),
             text(Key::DefectsLabel),
-            record.tech_bug,
+            format_grouped(record.tech_bug as u64),
             text(Key::ReworkRateLabel),
             record.rework_rate * 100.0
         );

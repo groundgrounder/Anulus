@@ -1,105 +1,427 @@
-.workspaces-pane, .files-pane {
-  background: @sidebar_bg_color;
+/* Surfaces and integrated split-pane framing */
+.workspaces-pane {
+  background-color: @sidebar_bg_color;
   color: @sidebar_fg_color;
+  border-right: 1px solid alpha(currentColor, 0.08);
 }
-.terminal-pane, .source-view, .source-view text {
-  background: @view_bg_color;
+
+.files-pane {
+  background-color: @sidebar_bg_color;
+  color: @sidebar_fg_color;
+  border-left: 1px solid alpha(currentColor, 0.08);
+}
+
+.terminal-pane,
+.session-stage,
+.terminal-viewport,
+.source-page,
+.source-view,
+.source-view text {
+  background-color: @view_bg_color;
   color: @view_fg_color;
 }
-.pane-heading, .terminal-context {
-  min-height: 37px;
-  padding: 3px 10px;
-  border-bottom: 1px solid alpha(currentColor, 0.10);
+
+/* Unified single-row HeaderBar across all three panes */
+headerbar.pane-header {
+  min-height: 46px;
+  padding: 0 6px;
+  background-color: transparent;
+  box-shadow: none;
+  border-bottom: 1px solid alpha(currentColor, 0.08);
 }
-.terminal-context {
-  background: @window_bg_color;
-  font-size: 0.94em;
+
+headerbar.pane-header button,
+headerbar.pane-header togglebutton {
+  border-radius: 7px;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
-.workspace-tree, .file-list {
-  padding: 9px 10px;
+
+headerbar.compact-header {
+  padding: 0 4px;
 }
+
+headerbar.compact-header button,
+headerbar.compact-header togglebutton {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px;
+}
+
+headerbar.compact-header windowtitle {
+  margin-left: 2px;
+  margin-right: 2px;
+}
+
+headerbar.pane-header windowcontrols {
+  border-spacing: 3px;
+}
+
+headerbar.pane-header windowcontrols > button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+
+button.header-action {
+  min-height: 30px;
+  padding: 2px 9px;
+  font-size: 0.92em;
+}
+
+button.stop-action:hover {
+  background-color: alpha(@destructive_color, 0.14);
+  color: @destructive_color;
+}
+
+.inbox-count-pill {
+  font-size: 0.80em;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: alpha(@accent_bg_color, 0.18);
+  color: @accent_color;
+}
+
+/* Pane resize dividers (silent until hovered or dragged) */
+.resize-handle {
+  background-color: transparent;
+}
+
+.resize-line {
+  min-width: 2px;
+  background-color: transparent;
+  transition: background-color 120ms ease;
+}
+
+.resize-handle:hover .resize-line,
+.resize-handle.dragging .resize-line {
+  background-color: alpha(@accent_bg_color, 0.55);
+}
+
+/* Left sidebar: workspace tree hierarchy */
+.workspace-tree,
+.file-list {
+  padding: 8px 8px 10px;
+}
+
 .workspace-section {
-  margin-bottom: 5px;
+  margin-bottom: 10px;
 }
+
+.workspace-section:last-child {
+  margin-bottom: 0;
+}
+
 .section-caption {
-  font-weight: 600;
-  font-size: 0.90em;
-  opacity: 0.72;
-  padding: 7px 8px 4px;
+  font-weight: 700;
+  font-size: 0.80em;
+  letter-spacing: 0.04em;
+  opacity: 0.62;
+  padding: 6px 8px 4px;
 }
+
+.workspace-head {
+  margin-bottom: 1px;
+}
+
+.workspace-root,
+.session-row,
+.file-entry {
+  border-radius: 7px;
+  padding: 5px 8px;
+  min-height: 30px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.workspace-root:hover,
+.session-row:hover,
+.file-entry:hover {
+  background-color: alpha(currentColor, 0.055);
+}
+
+.workspace-name {
+  font-weight: 600;
+  font-size: 0.96em;
+}
+
+.tree-icon {
+  opacity: 0.74;
+}
+
+button.workspace-add-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px;
+  border-radius: 7px;
+  opacity: 0.60;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+button.workspace-add-btn:hover,
+button.workspace-add-btn:focus-visible {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.07);
+}
+
+.session-row {
+  margin-left: 10px;
+  margin-top: 1px;
+}
+
+.session-row.selected-session {
+  background-color: alpha(@accent_bg_color, 0.14);
+  color: @accent_color;
+}
+
+.session-row.selected-session:hover {
+  background-color: alpha(@accent_bg_color, 0.19);
+}
+
+.session-row.selected-session .session-name {
+  font-weight: 600;
+}
+
+/* Nested child sessions (L3 / VERIFY / Handoff) with indent guide */
+.child-sessions-group {
+  margin-left: 20px;
+  padding-left: 8px;
+  margin-top: 2px;
+  margin-bottom: 2px;
+  border-left: 1px solid alpha(currentColor, 0.11);
+}
+
+.child-sessions-group .session-row.child-session {
+  margin-left: 0;
+}
+
+.batch-row {
+  margin-top: 2px;
+  padding: 2px 4px;
+  font-size: 0.90em;
+}
+
+.batch-children {
+  margin-left: 8px;
+  padding-left: 8px;
+  margin-top: 2px;
+  border-left: 1px solid alpha(currentColor, 0.10);
+}
+
+/* Micro-pill session status badges */
+.status-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.07);
+}
+
+.status-pill-text {
+  font-size: 0.78em;
+  font-weight: 600;
+}
+
+.status-pill.running {
+  background-color: alpha(@success_color, 0.14);
+  color: @success_color;
+}
+
+.status-pill.attention {
+  background-color: alpha(@warning_color, 0.18);
+  border: 1px solid alpha(@warning_color, 0.35);
+  color: @warning_color;
+}
+
+.status-pill.inactive {
+  background-color: alpha(currentColor, 0.07);
+  color: alpha(currentColor, 0.62);
+}
+
+.lamp {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.45);
+}
+
+.lamp.running {
+  background-color: @success_color;
+}
+
+.lamp.attention {
+  background-color: @warning_color;
+}
+
+.lamp.inactive {
+  background-color: alpha(currentColor, 0.42);
+}
+
+.inbox-badge {
+  font-size: 0.78em;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: alpha(@accent_bg_color, 0.18);
+  color: @accent_color;
+}
+
+/* Ledger task rows under workspace */
+.task-group {
+  margin-left: 10px;
+  margin-top: 3px;
+}
+
+.task-group.has-sessions {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid alpha(currentColor, 0.07);
+}
+
+.task-row {
+  padding: 4px 8px;
+  border-radius: 7px;
+}
+
+.task-name {
+  font-size: 0.89em;
+  opacity: 0.82;
+}
+
+.task-pill {
+  font-size: 0.76em;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.07);
+  color: alpha(currentColor, 0.66);
+}
+
+.task-pill.running {
+  background-color: alpha(@success_color, 0.13);
+  color: @success_color;
+}
+
+.task-pill.attention {
+  background-color: alpha(@warning_color, 0.18);
+  color: @warning_color;
+}
+
+.task-pill.completed {
+  background-color: alpha(@accent_bg_color, 0.12);
+  color: @accent_color;
+}
+
+.task-sign-btn {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px;
+  border-radius: 6px;
+}
+
+/* Sidebar footer */
 .workspace-footer {
   padding: 6px 8px;
-  border-top: 1px solid alpha(currentColor, 0.10);
+  border-top: 1px solid alpha(currentColor, 0.08);
 }
-.workspace-root, .session-row {
-  padding: 3px 7px;
-  min-height: 28px;
+
+button.footer-btn {
+  border-radius: 7px;
+  padding: 5px 10px;
+  min-height: 30px;
+  font-size: 0.92em;
+  transition: background-color 120ms ease;
 }
-.session-row, .task-row, .batch-row {
-  margin-left: 15px;
+
+button.footer-btn:hover {
+  background-color: alpha(currentColor, 0.06);
 }
-.task-row {
-  padding: 5px 6px;
+
+/* Warning / approval / dispatch / conflict rounded info cards */
+.notice,
+.approval-card,
+.conflict-card {
+  border-radius: 10px;
+  background-color: alpha(@warning_color, 0.12);
+  border: 1px solid alpha(@warning_color, 0.35);
 }
-.child-session {
-  margin-left: 27px;
-}
-.batch-row .child-session {
-  margin-left: 12px;
-}
-.selected-session {
-  background: alpha(@accent_bg_color, 0.17);
-}
-.lamp {
-  min-width: 7px;
-  min-height: 7px;
-  border-radius: 9px;
-  background: alpha(currentColor, 0.45);
-}
-.lamp.running {
-  background: @success_color;
-}
-.lamp.attention {
-  background: @warning_color;
-}
-label.attention {
-  color: @warning_color;
-  font-weight: 700;
-}
-.inactive {
-  opacity: 0.72;
-}
-.inbox-badge {
-  background: alpha(@accent_bg_color, 0.18);
-  border-radius: 8px;
-  padding: 1px 5px;
-}
-.notice, .approval-banner {
-  padding: 7px 10px;
-  background: alpha(@warning_color, 0.16);
-}
+
 .notice {
-  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 6px;
 }
+
+.notice-title {
+  font-weight: 600;
+  font-size: 0.92em;
+}
+
+.approval-card {
+  margin: 10px 14px 2px;
+  padding: 10px 14px;
+}
+
+.conflict-card {
+  margin: 10px 12px 2px;
+  padding: 10px 12px;
+}
+
+.warning-icon {
+  color: @warning_color;
+}
+
+button.compact-btn {
+  min-height: 28px;
+  padding: 3px 11px;
+  border-radius: 7px;
+  font-size: 0.90em;
+}
+
+/* Middle pane terminal breathing padding */
+.terminal-viewport {
+  padding: 10px 14px;
+}
+
+/* Right pane file browser */
 .folder-entry {
-  padding: 6px 7px;
+  border-radius: 7px;
+  padding: 4px 6px;
+  transition: background-color 120ms ease;
 }
-.file-path {
-  padding: 7px 11px;
-  background: @window_bg_color;
-  border-bottom: 1px solid alpha(currentColor, 0.10);
+
+.folder-entry > title {
+  border-radius: 7px;
+  padding: 3px 4px;
 }
+
+.folder-entry > title:hover {
+  background-color: alpha(currentColor, 0.055);
+}
+
+.folder-children {
+  margin-left: 14px;
+  padding-left: 6px;
+  border-left: 1px solid alpha(currentColor, 0.09);
+}
+
 .empty-message {
-  margin: 12px;
+  margin: 14px;
 }
-.resize-handle:hover {
-  background: alpha(@accent_bg_color, 0.25);
+
+.file-empty-message {
+  padding: 28px 16px;
+  font-size: 0.94em;
 }
+
+/* Dialogs and KPI summary cards */
 .dialog-page {
-  padding: 14px 20px 20px;
+  padding: 16px 20px 22px;
 }
+
 .summary-card {
-  background: @card_bg_color;
-  border-radius: 9px;
-  padding: 10px;
+  background-color: @card_bg_color;
+  border: 1px solid alpha(currentColor, 0.08);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.kpi-value {
+  font-feature-settings: "tnum";
 }

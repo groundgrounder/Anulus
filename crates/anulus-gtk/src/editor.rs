@@ -5,7 +5,7 @@ use crate::{
     worker::{Outcome, Worker, problem},
 };
 use gtk4::{gdk, gio, prelude::*};
-use libadwaita::prelude::*;
+use libadwaita::{self as adw, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     fs,
@@ -30,13 +30,12 @@ struct Entry {
 }
 
 pub struct Editor {
-    pub widget: gtk4::Box,
+    pub widget: adw::ToolbarView,
     worker: Worker,
     window: gtk4::Widget,
     stack: gtk4::Stack,
     listing: gtk4::Box,
-    title: gtk4::Label,
-    filename: gtk4::Label,
+    header_title: adw::WindowTitle,
     list_button: gtk4::Button,
     external: gtk4::Button,
     save: gtk4::Button,
@@ -53,24 +52,34 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(worker: &Worker, window: &impl IsA<gtk4::Widget>) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    pub fn new(
+        worker: &Worker,
+        window: &impl IsA<gtk4::Widget>,
+        right_toggle: &gtk4::ToggleButton,
+    ) -> Rc<Self> {
+        let widget = adw::ToolbarView::new();
         widget.add_css_class("files-pane");
-        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        head.add_css_class("pane-heading");
-        let title = gtk4::Label::new(Some(text(Key::FilesTitle)));
-        title.add_css_class("heading");
-        title.set_hexpand(true);
-        title.set_xalign(0.0);
-        title.set_ellipsize(pango::EllipsizeMode::Middle);
+
+        let header = adw::HeaderBar::new();
+        header.add_css_class("pane-header");
+        header.add_css_class("compact-header");
+        header.set_show_start_title_buttons(false);
+        header.set_show_end_title_buttons(true);
+
+        let header_title = adw::WindowTitle::new(text(Key::FilesTitle), "");
+        header.set_title_widget(Some(&header_title));
+
         let list_button = super::window::icon_button("go-previous-symbolic", Key::BackBtn);
         let external = super::window::icon_button("document-open-symbolic", Key::ExternalBtn);
         let save = super::window::icon_button("document-save-symbolic", Key::SaveBtn);
-        head.append(&list_button);
-        head.append(&title);
-        head.append(&save);
-        head.append(&external);
-        widget.append(&head);
+        let end_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        end_actions.set_valign(gtk4::Align::Center);
+        end_actions.append(&save);
+        end_actions.append(&external);
+        end_actions.append(right_toggle);
+        header.pack_start(&list_button);
+        header.pack_end(&end_actions);
+        widget.add_top_bar(&header);
 
         let stack = gtk4::Stack::new();
         stack.set_vexpand(true);
@@ -80,20 +89,28 @@ impl Editor {
         stack.add_named(&browser, Some("tree"));
 
         let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        let filename = gtk4::Label::new(None);
-        filename.set_xalign(0.0);
-        filename.set_ellipsize(pango::EllipsizeMode::Middle);
-        filename.add_css_class("file-path");
-        page.append(&filename);
-        let banner = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        banner.add_css_class("notice");
+        page.add_css_class("source-page");
+
+        let banner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        banner.add_css_class("conflict-card");
+        let banner_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let warning = gtk4::Image::from_icon_name("dialog-warning-symbolic");
+        warning.add_css_class("warning-icon");
+        warning.set_valign(gtk4::Align::Start);
         let explanation = gtk4::Label::new(Some(text(Key::ConflictMessage)));
         explanation.set_wrap(true);
         explanation.set_xalign(0.0);
-        banner.append(&explanation);
-        let decisions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        explanation.set_hexpand(true);
+        banner_head.append(&warning);
+        banner_head.append(&explanation);
+        banner.append(&banner_head);
+
+        let decisions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let reload = gtk4::Button::with_label(text(Key::ReloadBtn));
+        reload.add_css_class("compact-btn");
+        reload.add_css_class("suggested-action");
         let keep = gtk4::Button::with_label(text(Key::KeepBtn));
+        keep.add_css_class("compact-btn");
         decisions.append(&reload);
         decisions.append(&keep);
         banner.append(&decisions);
@@ -102,37 +119,42 @@ impl Editor {
 
         let view = gtk4::TextView::new();
         view.set_monospace(true);
-        view.set_top_margin(12);
-        view.set_bottom_margin(12);
-        view.set_left_margin(12);
-        view.set_right_margin(12);
+        view.set_top_margin(14);
+        view.set_bottom_margin(14);
+        view.set_left_margin(16);
+        view.set_right_margin(16);
+        view.set_pixels_above_lines(2);
+        view.set_pixels_below_lines(2);
+        view.set_pixels_inside_wrap(2);
         view.set_wrap_mode(gtk4::WrapMode::WordChar);
         view.add_css_class("source-view");
         let buffer = view.buffer();
-        for (tag, weight) in [
-            ("keyword", 700),
-            ("string", 400),
-            ("comment", 400),
-            ("number", 400),
-            ("heading", 700),
-            ("line-flash", 400),
+        for (tag, weight, italic) in [
+            ("keyword", 700, false),
+            ("string", 400, false),
+            ("comment", 400, true),
+            ("number", 400, false),
+            ("heading", 700, false),
+            ("line-flash", 400, false),
         ] {
-            buffer
-                .tag_table()
-                .add(&gtk4::TextTag::builder().name(tag).weight(weight).build());
+            let mut builder = gtk4::TextTag::builder().name(tag).weight(weight);
+            if italic {
+                builder = builder.style(pango::Style::Italic);
+            }
+            buffer.tag_table().add(&builder.build());
         }
         let source = super::window::scroll(&view);
         page.append(&source);
         stack.add_named(&page, Some("source"));
-        widget.append(&stack);
+        widget.set_content(Some(&stack));
+
         let editor = Rc::new(Self {
             widget,
             worker: worker.clone(),
             window: window.clone().upcast(),
             stack,
             listing,
-            title,
-            filename,
+            header_title,
             list_button,
             external,
             save,
@@ -148,9 +170,7 @@ impl Editor {
             applying: Cell::new(false),
         });
         editor.controls(false);
-        editor
-            .listing
-            .append(&super::window::message(Key::SelectFile));
+        editor.listing.append(&centered_message(Key::SelectFile));
         editor.apply_theme();
         editor.bind(&reload, &keep);
         editor
@@ -203,12 +223,17 @@ impl Editor {
                 }
             }
         ));
-        self.buffer.connect_changed(glib::clone!(
+        self.buffer.connect_modified_changed(glib::clone!(
             #[weak(rename_to = this)]
             self,
             move |_| {
                 if !this.applying.get() {
-                    this.save.set_sensitive(true);
+                    let dirty = this.buffer.is_modified();
+                    this.save.set_sensitive(dirty);
+                    if dirty {
+                        this.save.set_tooltip_text(Some(text(Key::SaveBtn)));
+                    }
+                    this.update_header();
                 }
             }
         ));
@@ -220,6 +245,9 @@ impl Editor {
                 if this.applying.get() {
                     return;
                 }
+                this.save.set_sensitive(true);
+                this.save.set_tooltip_text(Some(text(Key::SaveBtn)));
+                this.update_header();
                 if let Some(old) = highlighting.borrow_mut().take() {
                     old.remove();
                 }
@@ -325,6 +353,24 @@ impl Editor {
         self.save.set_sensitive(false);
     }
 
+    fn update_header(&self) {
+        let root = self.root.borrow();
+        let document = self.document.borrow();
+        let doc_path = document.as_ref().map(|doc| doc.path.as_path());
+        let dirty = doc_path.is_some() && self.buffer.is_modified();
+        let (title, subtitle) = header_titles(root.as_deref(), doc_path, dirty);
+        self.header_title.set_title(&title);
+        self.header_title.set_subtitle(&subtitle);
+        let tooltip = doc_path.map(|path| {
+            root.as_deref()
+                .and_then(|root| path.strip_prefix(root).ok())
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        });
+        self.header_title.set_tooltip_text(tooltip.as_deref());
+    }
+
     fn bump(&self) -> u64 {
         let value = self.revision.get() + 1;
         self.revision.set(value);
@@ -335,11 +381,13 @@ impl Editor {
         self.bump();
         self.controls(false);
         self.document.borrow_mut().take();
+        self.applying.set(true);
         self.buffer.set_modified(false);
+        self.applying.set(false);
         self.banner.set_visible(false);
         self.conflict.borrow_mut().take();
         self.stack.set_visible_child_name("tree");
-        self.title.set_text(text(Key::FilesTitle));
+        self.update_header();
     }
 
     fn browse(self: &Rc<Self>, dir: PathBuf) {
@@ -350,7 +398,7 @@ impl Editor {
 
     fn load_directory(self: &Rc<Self>, dir: PathBuf, target: &gtk4::Box) {
         super::window::clear(target);
-        target.append(&super::window::message(Key::Loading));
+        target.append(&centered_message(Key::Loading));
         let revision = self.tree_revision.get();
         self.worker.call::<Outcome<Vec<Entry>>>(
             move |_| read_directory(&dir).map_err(problem),
@@ -367,7 +415,7 @@ impl Editor {
                     match result {
                         Ok(entries) => {
                             if entries.is_empty() {
-                                target.append(&super::window::message(Key::FileEmpty));
+                                target.append(&centered_message(Key::FileEmpty));
                             }
                             for entry in entries {
                                 this.file_entry(entry, &target);
@@ -381,13 +429,9 @@ impl Editor {
     }
 
     fn file_entry(self: &Rc<Self>, entry: Entry, target: &gtk4::Box) {
-        let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 9);
-        let icon = gtk4::Image::from_icon_name(if entry.is_dir {
-            "folder-symbolic"
-        } else {
-            "text-x-generic-symbolic"
-        });
-        icon.add_css_class("dim-label");
+        let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let icon = gtk4::Image::from_icon_name(file_icon_name(&entry.path, entry.is_dir));
+        icon.add_css_class("tree-icon");
         content.append(&icon);
         let label = gtk4::Label::new(Some(&entry.name));
         label.set_ellipsize(pango::EllipsizeMode::Middle);
@@ -400,7 +444,7 @@ impl Editor {
             branch.add_css_class("folder-entry");
             branch.set_label_widget(Some(&content));
             let children = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-            children.set_margin_start(18);
+            children.add_css_class("folder-children");
             branch.set_child(Some(&children));
             branch.connect_expanded_notify(glib::clone!(
                 #[weak(rename_to = this)]
@@ -415,6 +459,7 @@ impl Editor {
         } else {
             let row = gtk4::Button::new();
             row.add_css_class("flat");
+            row.add_css_class("file-entry");
             row.set_child(Some(&content));
             row.connect_clicked(glib::clone!(
                 #[weak(rename_to = this)]
@@ -480,15 +525,11 @@ impl Editor {
         self.applying.set(false);
         self.conflict.borrow_mut().take();
         self.banner.set_visible(false);
-        let display = self.root.borrow();
-        let relative = display
-            .as_ref()
-            .and_then(|root| document.path.strip_prefix(root).ok());
-        self.filename
-            .set_text(&relative.unwrap_or(&document.path).display().to_string());
         *self.document.borrow_mut() = Some(document);
         self.stack.set_visible_child_name("source");
         self.controls(true);
+        self.save.set_tooltip_text(Some(text(Key::SaveBtn)));
+        self.update_header();
         self.highlight();
     }
 
@@ -523,20 +564,20 @@ impl Editor {
     }
 
     pub fn apply_theme(&self) {
-        let dark = libadwaita::StyleManager::default().is_dark();
+        let dark = adw::StyleManager::default().is_dark();
         for (name, light, dark_color) in [
-            ("keyword", "#673b9c", "#cda8f5"),
-            ("string", "#246e4e", "#8ed8af"),
-            ("comment", "#58616d", "#aab5c2"),
-            ("number", "#884013", "#efb383"),
-            ("heading", "#245da0", "#98bcf3"),
+            ("keyword", "#6a3ea1", "#c9a5f4"),
+            ("string", "#1f6d4c", "#86d4a8"),
+            ("comment", "#68707a", "#8e98a4"),
+            ("number", "#9a4b14", "#ebb07c"),
+            ("heading", "#1c5ca8", "#8eb8f5"),
         ] {
             if let Some(tag) = self.buffer.tag_table().lookup(name) {
                 tag.set_foreground(Some(if dark { dark_color } else { light }));
             }
         }
         if let Some(tag) = self.buffer.tag_table().lookup("line-flash") {
-            tag.set_background(Some(if dark { "#384c65" } else { "#d8e9ff" }));
+            tag.set_background(Some(if dark { "#2d425c" } else { "#ddeaff" }));
         }
     }
 
@@ -658,6 +699,7 @@ impl Editor {
                             this.banner.set_visible(false);
                             this.buffer.set_modified(this.value() != saved);
                             this.save.set_tooltip_text(Some(text(Key::SavedMessage)));
+                            this.update_header();
                         }
                         Ok(Some(actual)) => this.file_changed(actual),
                         Err(error) => this.error(Key::SaveError, &error.to_string()),
@@ -714,6 +756,74 @@ impl Editor {
             ),
         );
     }
+}
+
+pub fn header_titles(
+    root: Option<&Path>,
+    document: Option<&Path>,
+    dirty: bool,
+) -> (String, String) {
+    let root_name = root
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty());
+    let Some(doc) = document else {
+        return (
+            root_name.unwrap_or_else(|| text(Key::FilesTitle).to_owned()),
+            String::new(),
+        );
+    };
+    let filename = doc
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| doc.display().to_string());
+    let title = if dirty {
+        format!("• {filename}")
+    } else {
+        filename
+    };
+    let subtitle = match root.and_then(|base| doc.strip_prefix(base).ok()) {
+        Some(relative) => match relative.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.display().to_string(),
+            _ => root_name.unwrap_or_default(),
+        },
+        None => doc
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_default(),
+    };
+    (title, subtitle)
+}
+
+pub fn file_icon_name(path: &Path, is_dir: bool) -> &'static str {
+    if is_dir {
+        return "folder-symbolic";
+    }
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "sh" | "bash" | "zsh" | "c" | "h" | "cc"
+        | "cpp" | "hpp" | "go" | "java" | "kt" | "swift" | "rb" | "lua" | "nix" | "css"
+        | "scss" | "html" | "htm" | "xml" | "sql" | "toml" | "yaml" | "yml" | "json" | "jsonc"
+        | "jsonl" | "ini" | "cfg" | "conf" | "env" | "lock" => "document-properties-symbolic",
+        _ => "text-x-generic-symbolic",
+    }
+}
+
+fn centered_message(key: Key) -> gtk4::Label {
+    let label = super::window::message(key);
+    label.set_halign(gtk4::Align::Center);
+    label.set_valign(gtk4::Align::Center);
+    label.set_vexpand(true);
+    label.set_justify(gtk4::Justification::Center);
+    label.add_css_class("dim-label");
+    label.add_css_class("file-empty-message");
+    label
 }
 
 pub fn normalize_path(path: &Path) -> PathBuf {
