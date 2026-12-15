@@ -1,18 +1,18 @@
 # Anulus × Workflow v2 双通道协议契约
 
-> **状态：草案（`v2.0.4-draft` · 2026-12-14 · 已启用 ACP 与 Codex app-server 结构化会话）**。本文件是工作流 v2 与 `anulus-core` 之间的唯一接口规范，随 Anulus 仓库同版本演进。
+> **状态：草案（`v2.1.0-draft` · 2026-12-15 · 纯结构化协议 ACP / Codex app-server 与原生对话界面）**。本文件是工作流 v2 与 `anulus-core` 之间的唯一接口规范，随 Anulus 仓库同版本演进。
 
 ## 1. 双通道与双面分工
 
-- **通道 A · 会话与交互**。引擎可在 `config.toml` 选择 `protocol = "acp"` 或 `"codex"`，通过 stdio 接收回合、增量事件、审批和退出通知。省略 `protocol` 时使用原生 PTY，保留 TUI、路径点击、粘贴和人工接管。过渡期内两种会话可在同一宿主并行运行，现有终端界面继续使用 PTY。
-- **通道 B · 内置 MCP / 本地 IPC**。Agent 通过 MCP 单发、并行派发、热答复和结单。结构化会话通过 ACP `mcpServers` 或 Codex `config.mcp_servers` 挂载 `anulus mcp`。宿主通过会话级环境向该 MCP 进程传递专属身份与路径，PTY 则通过子进程环境传递。
+- **通道 A · 结构化会话与交互**。宿主统一经 `anulus-agent` 通过无伪终端（zero-PTY）有界 stdio JSON-RPC 与引擎交互，支持 `protocol = "acp"`（ACP）与 `protocol = "codex"`（Codex `app-server`）两种协议（已知 `agy`/`omp` 自动推断 `acp`，`codex` 自动推断 `codex`，`generic` 须显式声明 `protocol`），收发结构化回合、流式正文/思考/工具事件、原生审批请求与退出结果，并在桌面端原生对话界面中呈现。
+- **通道 B · 内置 MCP / 本地 IPC**。Agent 通过 MCP 单发、并行派发、热答复和结单。结构化会话通过 ACP `mcpServers` 或 Codex `config.mcp_servers` 挂载 `anulus mcp`。宿主仅向该 MCP 进程环境传递专属身份与路径凭证，不将 `ANULUS_SESSION_TOKEN` 暴露给底层引擎主进程或持久化配置文件。
 - **状态双面分离**：
   - **`plan.yaml`（规划与决策面）**：由人与 L2 维护，只存目标、排期、处置、`decision_log` 与 `open_questions`。
   - **`runs/<host>.jsonl`（运行与审计账本）**：由 `anulus-core` 只追加写入，按主机名分片避免多机文件同步冲突；记录全部派发、并行批、热答复、交付、验收、人工签收与轻量完结事件。
 
 ## 2. 宿主注入环境变量
 
-Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会话密钥写入持久配置文件；在 `home_mode = "native"` 真实桌面模式下直接继承用户 `$HOME`、登录态与真实项目工作目录 `execution_cwd`，不复制认证文件、不挂接 Keyring 代理、不改换项目 `cwd`）。跨引擎默认经共享 stdio MCP 桥接（`anulus mcp`）连接宿主私有 Unix domain socket 总线；服务端以已登记的 `(session_id, role, workspace, token)` 四元组做常数时间联合鉴权，不信任客户端自报字段。当用户在 Anulus 外部独立运行 CLI（未设置或空置 `ANULUS_BUS_ADDR`）时，`anulus mcp` 自动进入外部静默模式：`initialize` 与 `ping` 正常握手，**`tools/list` 返回空列表 `{"tools": []}`**，`tools/call` 仍返回 `ERR_UNAUTHORIZED`。
+Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何会话密钥写入持久配置文件；在 `home_mode = "native"` 真实桌面模式下直接继承用户 `$HOME`、登录态与真实项目工作目录 `execution_cwd`，不复制认证文件、不挂接 Keyring 代理、不改换项目 `cwd`）。跨引擎默认经共享 stdio MCP 桥接（`anulus mcp`）连接宿主私有 Unix domain socket 总线；服务端以已登记的 `(session_id, role, workspace, token)` 四元组做常数时间联合鉴权，不信任客户端自报字段。当用户在 Anulus 外部独立运行 CLI（未设置或空置 `ANULUS_BUS_ADDR`）时，`anulus mcp` 自动进入外部静默模式：`initialize` 与 `ping` 正常握手，**`tools/list` 返回空列表 `{"tools": []}`**，`tools/call` 仍返回 `ERR_UNAUTHORIZED`。
 
 | 变量名 | 适用角色 | 示例 / 说明 |
 |---|---|---|
@@ -50,7 +50,7 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
 抽象调度常态使用语义 `profile`，**不再额外引入 `model_alias`（模型别名）**；本地 `config.toml` 直接将 `profile` 映射到各引擎候选链 `{ engine, model?, model_family? }`，工作流规范本身与具体模型解耦：
 
 - **锁版本与随引擎追新并存**：候选项可写死具体 `model` ID 求稳，也可留空 `model` 跟随该 CLI 当前默认模型自动追新（结单时宿主自动抓取本次实际运行的真实模型 ID 记入账本）。
-- **新模型免录入透传**：`config.toml` 不作封闭模型白名单；未登记的新模型可通过左侧手动新建或 L2 在 `anulus_dispatch` 中传 `model_override` 直接透传拉起，首单完成即自动入账统计。
+- **新模型免录入透传**：`config.toml` 不作封闭模型白名单；未登记的新模型可通过新建会话或 L2 在 `anulus_dispatch` 中传 `model_override` 直接透传拉起，首单完成即自动入账统计。
 - **家族自动归类与未知兜底**：`model_family` 优先按本地极简前缀规则或引擎默认自动归类（无需每次出新小版本手工登记）；实在判不出家族时，`VERIFY` 自动优先挑选**不同引擎（跨 CLI）**的性价比候选项兜底异构盲审。
 
 | `profile` | 适用场景 | 路由策略说明 |
@@ -75,7 +75,7 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
 
 ```json
 {
-  "ts": "2026-12-14T10:30:00+08:00",
+  "ts": "2026-12-15T10:30:00+08:00",
   "event_id": "evt_01jf...",
   "host": "workstation-a",
   "task_id": "CORE-01",
@@ -102,6 +102,7 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
     "input_tokens": null,
     "output_tokens": null,
     "cache_read_tokens": null,
+    "cache_write_tokens": null,
     "reasoning_tokens": null,
     "cost_usd": null,
     "cost_estimated": false
@@ -109,13 +110,13 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
   "summary": "A1–A6 独立复验全部通过"
 }
 ```
-> 底层可观测性口径：`model`、`engine_session_id` 与 `usage` 一律由引擎适配器从真实回合事件流或本地会话记录中提取（缺失时置 `null`，严禁根据请求参数、展示名、环境变量或 provider 猜测填充）；`usage` 保留缓存/推理 token 原始细项，并将引擎估算费用（`cost_estimated: true`）与真实账单区分记录，不影响核心耗时与返工质量统计。
+> 底层可观测性口径：`model`、`engine_session_id` 与 `usage` 一律由结构化协议适配器从真实回合事件流中提取（缺失时置 `null`，严禁根据请求参数、展示名、环境变量或 provider 猜测填充）；`usage` 保留缓存读写与推理 token 原始细项，并将引擎估算费用（`cost_estimated: true`）与真实账单区分记录，不影响核心耗时与返工质量统计。
 
 **事件类型 `event`**：`dispatched` | `replied` | `aborted` | `delivered` | `gap_blocked` | `external_blocked` | `verify_started` | `verify_passed` | `verify_rework` | `needs_human` | `human_signed_off` | `light_done` | `manual_override` | `handoff_started` | `handoff_delivered` | `handoff_escalated` | `failed`。
 
-**任务派生状态**（结合 `runs/*.jsonl` 最新事件与当前活跃会话）：
+**任务派生状态**（结合 `runs/*.jsonl` 最新事件与当前活跃结构化会话）：
 - 无事件 → `待执行`
-- `dispatched` / `replied` / `verify_started`（未结单）→ `执行中`（若有原生审批请求或 PTY 命中审批检测则叠加「待确认」状态灯）
+- `dispatched` / `replied` / `verify_started`（未结单）→ `执行中`（若存在原生待决审批请求则叠加「待确认」状态灯）
 - `delivered`（尚未启动或完成验收）→ `待验收`
 - `verify_rework` → `返工`
 - `needs_human` → `待人工签收`
@@ -132,9 +133,9 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
 
 ## 6. MCP 工具接口
 
-### 6.1 `anulus_dispatch`（v0.1 核心 · 支持单发与并行复数派发）
+### 6.1 `anulus_dispatch`（支持单发与并行复数派发）
 
-由 `L2_INTERACTIVE` 或 `L2_HANDOFF` 调用，拉起纯净 `L3` 或 `VERIFY` 伪终端。是否直接启动还是先弹出确认条由用户设置开关决定（默认直接启动）。
+由 `L2_INTERACTIVE` 或 `L2_HANDOFF` 调用，拉起纯净 `L3` 或 `VERIFY` 结构化会话。是否直接启动还是先弹出确认条由用户设置开关决定（默认直接启动）。
 
 **输入参数**：
 ```json
@@ -154,7 +155,7 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
   "verify_profile": "verify_cross",
   "batch_id": null,
   "notify_mode": "each | on_batch_complete",
-  "summary": "实现配置加载、PTY 池与运行账本"
+  "summary": "实现配置加载、结构化会话与运行账本"
 }
 ```
 - `access_mode`：默认 `write`（`VERIFY` 强制 `read_only`）。**读写分离锁**：同一执行目录允许多个 `read_only` 作业共享读锁并行（如双盲全量测试、多模型盲审）；`write` 作业独占目标目录写锁，并发写任务须分配各自独立的 `git worktree` 或目录。
@@ -164,7 +165,7 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
   2. **轨道 2（兼容预建）**：传入该主仓既有合法 linked worktree（含返工 `v2` 复用）时，校验干净后直接放行；
   3. **结单保留原则**：无论 `delivered`、`escalated` 或 `failed`，宿主严禁自动合入 `main`、严禁自动删除已产生提交的 worktree 或分支；
   4. **单次 Handoff 总写派发上限**：除单任务返工与 `gap_blocked` 热答复受 `handoff_retry_limit`（默认 `2`）约束外，单次 `L2_HANDOFF` 会话内允许发起的 `L3` 写派发总数上限为 `handoff_retry_limit + 1`（默认最多 `3` 次），防止切换 `task_id` 绕过上限无限空转；触顶返回 `ERR_RETRY_LIMIT`。
-- `batch_id` 与 `notify_mode`：L2 并行启动复数 L3 时可传入相同 `batch_id` 分组（并可在右侧/侧栏汇总展示进度）。`notify_mode="each"`（默认）谁先结单先回注；`notify_mode="on_batch_complete"` 时，宿主在整批所有作业均结单后一次性打包汇总唤醒 L2。
+- `batch_id` 与 `notify_mode`：L2 并行启动复数 L3 时可传入相同 `batch_id` 分组（并在侧栏汇总展示进度）。`notify_mode="each"`（默认）谁先结单先回注；`notify_mode="on_batch_complete"` 时，宿主在整批所有作业均结单后一次性打包汇总唤醒 L2。
 - `auto_verify`：仅对 `role="L3"` 生效。代码/正文交付默认 `true`（L3 提交 `delivered` 后宿主直接按 `verify_profile` 的性价比异构链衔接隔离 `VERIFY`，验收完一次性唤醒 L2）；只读测试/调研/双盲验证类三级任务可显式设为 `false`。
 - 宿主校验 `brief_version` 单调递增（`initial` 须为 `v1`，`rework` 须为上一版 `+1`；同一 `batch_id` 下并行多路可共用同一 `brief_version` 但各自独立 `report_path`），防止误覆写历史任务书。
 
@@ -183,9 +184,9 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
   "worktree_branch": "handoff/fix-01-a1b2c3d4"
 }
 ```
-> 返回中的 `session_id` 为宿主登记会话 ID；底层 CLI 引擎生成的 `engine_session_id` 在会话启动/首回合出现后经 `anulus_status` 与运行账本可见。当未传 `model_override` 且所选路由项留空 `model` 时，启动命令省略模型参数以跟随引擎默认追新，返回中 `model` 可为 `null` 并于结单时回填真实模型 ID。
+> 返回中的 `session_id` 为宿主登记会话 ID；底层 CLI 引擎生成的 `engine_session_id` 在会话握手完成后经 `anulus_status` 与运行账本可见。当未传 `model_override` 且所选路由项留空 `model` 时，启动命令省略模型参数以跟随引擎默认追新，返回中 `model` 可为 `null` 并于结单时回填真实模型 ID。
 
-### 6.2 `anulus_reply`（v0.1 核心 · 热答复与中止）
+### 6.2 `anulus_reply`（热答复与中止）
 
 仅用于处理**开工前 `gap_blocked` 且保活挂起中**的 L3 会话（零业务写入前提下复用热上下文，不升 `brief_version`、不重开会话）。是否直接答复或转而问人由 L2 自主判断，不设死板小轮次阻拦（仅受高阈值极端死循环兜底约束）。
 
@@ -198,11 +199,11 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
   "whitelist_additions": ["tests/config_schema.rs"]
 }
 ```
-- `action="resume"`（默认）：宿主写入 `runs/<host>.jsonl`（`event="replied"`），将 `[ANULUS CLARIFICATION] ...` 排入原会话恢复执行。
+- `action="resume"`（默认）：宿主写入 `runs/<host>.jsonl`（`event="replied"`），将 `[ANULUS CLARIFICATION] ...` 以 `TurnOrigin::Reply` 排入原会话恢复执行。
 - `action="abort"`：当缺口涉及产品方向需人工拍板时调用，宿主立即发出取消和关闭信号、清空待发队列、撤销会话令牌、释放目录锁并写入 `event="aborted"`。
 - **不适用于技术返工**：`VERIFY` 判定的 `rework` 必须递增 `brief_version` 并调 `anulus_dispatch(kind="rework")` 启动纯净新会话。
 
-### 6.3 `anulus_report_outcome`（v0.1 核心）
+### 6.3 `anulus_report_outcome`
 
 由 `L3`、`VERIFY` 或 `L2_HANDOFF` 在本轮结束前调用。
 
@@ -231,11 +232,11 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
 
 **批汇总与兜底**：
 - 属于 `notify_mode="on_batch_complete"` 的单个成员结单时，宿主写入账本并更新侧栏进度，待整批所有作业结单后再一次性打包 `[ANULUS BATCH OUTCOME]` 唤醒原 L2（若某成员出现 `gap_blocked` 需即刻答复，则立即单条通知 L2 不阻塞整批）。
-- 宿主在收齐会话事件或终端输出后，**优先以结构化 `anulus_report_outcome` 回执判定结单**；由于部分 CLI 在工具审批被拒或异常中止时仍可能以退出码 `0` 退出，**仅凭退出码 `0` 绝不可视为任务成功或合法结单**。凡会话启动失败或进程退出但未收到合法结单回执，宿主须同时记录真实 `exit_code` 与 `signal`，自动写入 `failed`（`env_issue`）事件、撤权释锁、结束受理会话的未完子作业并唤醒上级，防止永久挂起。
+- 宿主在收齐结构化会话事件后，**严格以 `anulus_report_outcome` 回执判定结单**；由于部分 CLI 在工具审批被拒或异常中止时仍可能以退出码 `0` 退出，**仅凭退出码 `0` 绝不可视为任务成功或合法结单**。凡会话启动失败或进程退出但未收到合法结单回执，宿主须同时记录真实 `exit_code` 与 `signal`，自动写入 `failed`（`env_issue`）事件、撤权释锁、结束受理会话的未完子作业并唤醒上级，防止永久挂起。
 
-### 6.4 `anulus_record_event`（v0.1 核心 · 非 PTY 闭环）
+### 6.4 `anulus_record_event`（非子会话闭环）
 
-仅由 `L2_INTERACTIVE` 调用，用于将无需拉起 L3 PTY 的结果写入 `runs/<host>.jsonl`（GUI 人工签收按钮底层执行同一动作）：
+仅由 `L2_INTERACTIVE` 调用，用于将无需拉起子会话的轻量交付或人工裁决写入 `runs/<host>.jsonl`（GUI 人工签收按钮底层执行同一动作）：
 ```json
 {
   "task_id": "DOC-01",
@@ -282,7 +283,7 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
 
 ### 6.6 `anulus_status`（只读查询与多口径统计读取）
 
-查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃会话 + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
+查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃结构化会话 + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
 
 ## 7. 硬护栏错误码
 
@@ -302,10 +303,9 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
 
 ## 8. 首条指令、回执与热答复
 
-结构化会话在工作线程握手。宿主将 `[ANULUS START]`、`[ANULUS OUTCOME]`、`[ANULUS BATCH OUTCOME]`、`[ANULUS CLARIFICATION]` 与用户输入按到达顺序排入同一会话队列。进入 `Ready` 后以 `submit(TurnInput)` 提交下一条，忙碌、审批待决和取消中的回合结束后继续冲刷。派发可在引擎返回底层 ID 前先返回宿主 `session_id`；此时未知字段置空，随后用 `anulus_status` 查询。
+结构化会话在独立工作线程完成协议握手。宿主将 `[ANULUS START]`（`TurnOrigin::Dispatch`）、`[ANULUS OUTCOME]` / `[ANULUS BATCH OUTCOME]`（`TurnOrigin::Receipt`）、`[ANULUS CLARIFICATION]`（`TurnOrigin::Reply`）与用户输入（`TurnOrigin::User`）按到达顺序排入同一会话队列。会话进入 `Ready` 后以 `submit(TurnInput)` 提交下一条，忙碌、审批待决和取消中的回合结束后自动冲刷下一条，无需人工触发投递。派发可在引擎返回底层 ID 前先返回宿主 `session_id`；此时未知字段置空，随后用 `anulus_status` 查询。
 
-- **PTY 首条指令直传**：宿主拉起新的 `L2_HANDOFF` / `L3` / `VERIFY` 原生 CLI 会话时，优先通过各 CLI 官方初始 Prompt 参数（如交互初始参数或位置参数，亦支持经 `initial_prompt_arg` 覆写）直接传入 `[ANULUS START] ...`，消除冷启动等待竞态；`L2_HANDOFF` 的首条指令包含角色、源区、转交类型、只读 `ANULUS_HANDOFF_PATH` 指针及独立评估/隔离 worktree/原路回执要求；离线自定义/通用适配器继续经 PTY 队列投递。
-- **运行中会话回注与热答复**：收到需要唤醒已运行 L2 的结单信号，或向 `gap_blocked` 保活挂起的 L3 注入 `[ANULUS CLARIFICATION]` 时，宿主向目标会话投递单行结构化信封：
+结构化回执信封格式：
 
 ```text
 # 单作业结单（若由 auto_verify 完结，一并附带 L3 报告与验收记录路径）
@@ -318,19 +318,9 @@ Anulus 通过会话级子进程环境注入身份与路径（严禁将任何会�
 [ANULUS BATCH OUTCOME] batch=batch_01jf... task=TEST-01 total=2 passed=2 failed=0 reports=[reports/TEST-01-a.md,reports/TEST-01-b.md] | 摘要：2 路双盲测试全部完成，请对比裁决
 ```
 
-- **单行定界与逐引擎字节契约**：避免触发各 CLI TUI 的多行编辑误吞回车。宿主支持按引擎配置终端协商开关、粘贴 flush 到提交键的稳定间隔及提交字节（默认按 DECSET 2004 使用 bracketed paste `\x1b[200~...\x1b[201~`、粘贴后间隔约 `120 ms` 并发送 `0x0d` CR 提交；**严禁以 `0x0a` LF 替代 CR 提交**，防止滞留换行导致多条回执黏连合并）。
-- **用户输入避让与串行队列（防撞车）**：全部回执由同一宿主调度队列串行投递；宿主结合虚拟终端状态与外壳键盘钩子监测目标 L2 终端。**仅当编辑框为空、子进程非输出忙态、未处于审批模态框焦点且最近 `idle_grace_ms`（默认 `3000ms`）无键入时**才执行粘贴并在发送提交字节前复核焦点；若不满足条件，回执驻留待读队列并在侧栏点亮徽标，待条件满足或用户手动点击「投递回执」后再注入。
+## 9. 结构化审批、权限与观测
 
-## 9. 原生权限参数与后台「待确认」状态灯
-
-宿主不再替用户向 PTY 自动发送任何审批确认键，也不维护脆弱的命令正则白名单/黑名单解析器；权限边界全部交还各 CLI 原生参数与宿主目录锁：
-
-1. **原生权限与只读参数优先**：日常读写、沙盒与审批自由度通过本地 `config.toml` 的引擎启动模板（`tui_args`、`exec_args`）与只读覆写参数（`read_only_args`）透传给各 CLI 官方原生选项；`home_mode = "native"` 下 `VERIFY` 与 `read_only` 作业默认采用 `read_only_args` + 宿主共享读锁 + `ANULUS_ACCESS_MODE=read_only` 保护（除非显式设置 `enforce_landlock = true`，不强套全局 Landlock 误伤官方 CLI 内部状态写入；`home_mode = "isolated"` 离线隔离测试默认保留 Landlock）。
-2. **纯只读后台「待确认」状态灯**：本地配置 `[approval]` 精简为单开关 `indicator = true`（默认开启）。开启时宿主结合虚拟终端状态（`vt100`）按引擎适配器只读识别活动审批模态框（须同时命中提示语、选中光标/焦点标记、目标与确认/取消选项；历史滚动区记录或瞬态重绘不得误判），命中后仅在侧栏点亮「待确认」状态灯、暂停该会话待投递回执并在终端顶部提醒人工切换处理；关闭（`indicator = false`）时跳过审批模态检测。宿主**严禁自动向 PTY 发送任何审批放行键**。
-
-### 9.1 结构化审批、权限与观测
-
-- 结构化会话转发原生 `ApprovalRequested` 与 `ApprovalResolved`。宿主通过 `decide_approval` 回应指定会话的指定请求，通过 `cancel_turn` 取消当前回合。订阅接口原子返回有界历史与实时事件，已退出会话也可读取保留的历史。
-- Codex 使用 `thread/start` 或 `thread/resume` 的沙盒与审批策略。只读作业默认使用 `read-only` 与 `never`，可由引擎显式配置覆盖。ACP 作业通过 `protocol_read_only_args` 配合目录读锁，对隔离环境或显式启用 Landlock 的引擎，宿主只允许写入会话运行目录和预留报告、证据目录。
-- `anulus_status` 返回结构化会话的协议类型、状态、待审批 ID、已协商能力和 `engine_session_id`。执行账本只采用引擎确认的模型，优先使用最近回合确认值，其次使用会话确认值。调度请求模型单列为 `requested_model`，未知模型保持空值。
-- 用量按作用域去重。会话累计采用最新快照，回合用量仅保留每回合最新快照后求和，未声明作用域的数据按回合或最新快照保留。缺失分项保持空值，支持缓存写入 token，USD 费用按引擎报告值记录。结构化会话在完成回执所在回合后提交终态账本，以收齐最后一笔用量。
+- **原生审批闭环**：结构化会话直接转发原生 `ApprovalRequested` 与 `ApprovalResolved`。宿主通过 `decide_approval` 回应指定会话的指定请求，通过 `cancel_turn` 取消当前回合（与终止整个会话分离）；桌面前端以消息流内行内审批行交互并在解析后原地收拢，侧栏「待确认」状态灯由 `protocol.pending_approvals` 实时驱动。订阅接口原子返回有界历史与实时事件，已退出会话仍可读取保留历史并在引擎声明 `load_session` / `resume_session` 能力时支持冷恢复。
+- **权限与只读沙盒**：Codex 使用 `thread/start` 或 `thread/resume` 的沙盒与审批策略；只读作业默认使用 `read-only` 与 `never`，可由引擎显式配置覆盖。ACP 作业通过 `protocol_read_only_args`（可回落 `read_only_args`）配合目录读锁；对隔离环境或显式启用 `enforce_landlock = true` 的引擎，宿主以 Linux Landlock 仅允许写入会话运行目录和预留报告、证据目录。模型参数支持经 `protocol_model_arg`（可回落 `model_arg`）或协议 RPC 传递。
+- **状态与可观测性**：`anulus_status` 返回结构化会话的协议类型、状态、待审批 ID、待发队列数、活动回合、已协商能力、`engine_session_id` 与退出信息。执行账本只采用引擎确认的模型，优先使用最近回合确认值，其次使用会话确认值；调度请求模型单列为 `requested_model`，未知模型保持空值。
+- **用量口径**：用量按作用域去重。会话累计（`UsageScope::Session`）采用按字段合并的最新快照（新快照缺项保留先前已确认值）；回合用量仅保留每回合最新快照后求和；未声明作用域的数据按回合或最新快照保留。缺失分项保持空值，支持缓存写入 token，USD 费用按引擎报告值记录。结构化会话在完成回执所在回合后提交终态账本，以收齐最后一笔用量。

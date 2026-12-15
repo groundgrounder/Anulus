@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod chat;
 mod editor;
 mod i18n;
+mod location;
 mod markdown;
 mod sidebar;
 mod stage;
 mod syntax;
-mod terminal;
 mod views;
 mod window;
 mod worker;

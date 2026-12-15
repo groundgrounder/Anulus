@@ -1,8 +1,8 @@
 use crate::{
     i18n::{Key, text},
+    location::Location,
     markdown::{self, MarkdownCallbacks, MarkdownSurface, RenderOptions, RenderStyle},
     syntax::{self, Token},
-    terminal::Location,
     worker::{Outcome, Worker, problem},
 };
 use gtk4::{gdk, gio, glib, prelude::*};

@@ -14,7 +14,7 @@ use self::{
     table::TableBlock,
     theme::MarkdownPalette,
 };
-use crate::{i18n::text, terminal};
+use crate::{i18n::text, location};
 use anulus_diagram::{DiagramEngine, DiagramError, Scene, Theme};
 use gtk4::{gio, glib, pango, prelude::*};
 use std::{
@@ -415,7 +415,7 @@ impl RichTextView {
                     kind: span.kind,
                 })
                 .collect();
-            let para_links: Vec<LinkSpan> = block
+            let mut para_links: Vec<LinkSpan> = block
                 .links
                 .iter()
                 .filter(|link| link.end > p_start && link.start < p_end)
@@ -425,6 +425,19 @@ impl RichTextView {
                     destination: link.destination.clone(),
                 })
                 .collect();
+            for detected in location::find_paths(&para_text, base_dir.as_deref()) {
+                let overlaps = para_links.iter().any(|existing| {
+                    detected.start_char < existing.end && detected.end_char > existing.start
+                });
+                if !overlaps {
+                    para_links.push(LinkSpan {
+                        start: detected.start_char,
+                        end: detected.end_char,
+                        destination: detected.raw,
+                    });
+                }
+            }
+            para_links.sort_by_key(|link| link.start);
 
             let is_first = idx == 0;
             let is_last = idx + 1 == total;
@@ -763,7 +776,10 @@ pub fn resolve_link_target(destination: &str, base_dir: Option<&Path>) -> Option
     }
 
     let base = base_dir.unwrap_or_else(|| Path::new("."));
-    if let Some(location) = terminal::location(trimmed, base, base) {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| base.to_path_buf());
+    if let Some(location) = location::location(trimmed, base, &home) {
         return Some(LinkTarget::LocalPath {
             path: location.path,
             line: location.line,

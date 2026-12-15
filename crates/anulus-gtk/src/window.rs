@@ -32,8 +32,6 @@ pub struct Window {
     editor: Rc<Editor>,
     middle_title: adw::WindowTitle,
     parent: gtk4::Button,
-    inbox: gtk4::Button,
-    inbox_count: gtk4::Label,
     stop: gtk4::Button,
     sign: gtk4::Button,
     diagnostics: gtk4::Button,
@@ -118,7 +116,7 @@ impl Window {
 
         // Middle pane: integrated HeaderBar + SessionStage container.
         let middle_pane = adw::ToolbarView::new();
-        middle_pane.add_css_class("terminal-pane");
+        middle_pane.add_css_class("chat-pane");
         let middle_header = adw::HeaderBar::new();
         middle_header.add_css_class("pane-header");
         left.bind_property("show-sidebar", &middle_header, "show-start-title-buttons")
@@ -151,21 +149,6 @@ impl Window {
         let parent = icon_text_button("go-previous-symbolic", Key::ReturnBtn);
         parent.add_css_class("header-action");
 
-        let inbox = gtk4::Button::new();
-        inbox.add_css_class("flat");
-        inbox.add_css_class("header-action");
-        inbox.add_css_class("inbox-action");
-        inbox.set_tooltip_text(Some(text(Key::InboxBtn)));
-        let inbox_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        inbox_box.set_valign(gtk4::Align::Center);
-        let inbox_text = gtk4::Label::new(Some(text(Key::InboxBtn)));
-        let inbox_count = gtk4::Label::new(None);
-        inbox_count.add_css_class("inbox-count-pill");
-        inbox_count.add_css_class("numeric");
-        inbox_box.append(&inbox_text);
-        inbox_box.append(&inbox_count);
-        inbox.set_child(Some(&inbox_box));
-
         let sign = gtk4::Button::with_label(text(Key::SignBtn));
         sign.add_css_class("flat");
         sign.add_css_class("header-action");
@@ -175,16 +158,15 @@ impl Window {
         stop.add_css_class("header-action");
         stop.add_css_class("stop-action");
 
-        for button in [&parent, &inbox, &sign, &stop] {
+        for button in [&parent, &sign, &stop] {
             button.set_visible(false);
         }
 
         // Pack right-to-left on end side so visual order is:
-        // [返回上级] [投递回执 N] [人工签收] [中止] [展开右栏(折叠时)] [窗口控制(折叠时)]
+        // [返回上级] [人工签收] [中止] [展开右栏(折叠时)] [窗口控制(折叠时)]
         middle_header.pack_end(&middle_right_expand);
         middle_header.pack_end(&stop);
         middle_header.pack_end(&sign);
-        middle_header.pack_end(&inbox);
         middle_header.pack_end(&parent);
         middle_pane.add_top_bar(&middle_header);
 
@@ -203,8 +185,6 @@ impl Window {
             editor,
             middle_title,
             parent,
-            inbox,
-            inbox_count,
             stop,
             sign,
             diagnostics,
@@ -296,21 +276,12 @@ impl Window {
                 }
             }
         ));
-        self.inbox.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| {
-                if let Some(session) = this.current() {
-                    this.session_action(session.session_id, true);
-                }
-            }
-        ));
         self.stop.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
             self,
             move |_| {
                 if let Some(session) = this.current() {
-                    this.session_action(session.session_id, false);
+                    this.kill_session(session.session_id);
                 }
             }
         ));
@@ -405,6 +376,7 @@ impl Window {
     }
 
     fn shutdown(&self, app: &adw::Application) {
+        self.stage.teardown();
         self.worker.call(
             |state| state.clear_host(),
             glib::clone!(
@@ -443,6 +415,9 @@ impl Window {
     }
 
     fn render(self: &Rc<Self>, overview: HostOverview) {
+        for session in &overview.sessions {
+            self.stage.sync_overview(session);
+        }
         *self.overview.borrow_mut() = Some(overview);
         let request = self.selecting.borrow().clone();
         if let Some(id) = request
@@ -485,7 +460,7 @@ impl Window {
                     session.role,
                     &session.handoff_origin,
                     sidebar::session_state(session),
-                    session.pty.pending_inbox_count,
+                    session.protocol.pending_inbox_count,
                 )
             })
             .collect::<Vec<_>>();
@@ -515,8 +490,6 @@ impl Window {
             self.parent.set_visible(false);
             self.stop.set_visible(false);
             self.sign.set_visible(false);
-            self.inbox.set_visible(false);
-            self.stage.set_approval_visible(false);
             return;
         };
         let (title, subtitle) = header_title(&current);
@@ -525,18 +498,9 @@ impl Window {
         self.middle_title.set_subtitle(&subtitle);
         self.middle_title.set_tooltip_text(Some(&tip));
         self.parent.set_visible(current.parent_session_id.is_some());
-        self.stop.set_visible(current.pty.exit.is_none());
+        self.stop.set_visible(current.protocol.exit.is_none());
         self.sign.set_visible(can_sign_off(&current));
-        self.stage
-            .set_approval_visible(current.pty.awaiting_approval);
-        self.inbox
-            .set_visible(current.pty.pending_inbox_count > 0 || current.pty.needs_manual_submit);
-        self.inbox_count
-            .set_text(&current.pty.pending_inbox_count.to_string());
-        self.inbox_count
-            .set_visible(current.pty.pending_inbox_count > 0);
-        self.stage
-            .set_input_enabled(&current.session_id, current.pty.exit.is_none());
+        self.stage.sync_overview(&current);
     }
 
     pub fn select(self: &Rc<Self>, id: &str) {
@@ -560,8 +524,8 @@ impl Window {
                 #[weak(rename_to = this)]
                 self,
                 move || {
-                    let id = session.session_id;
-                    this.ensure_terminal(&id, session.cwd);
+                    let id = session.session_id.clone();
+                    this.ensure_session(&session);
                     this.stage.select_session(&id);
                     *this.active.borrow_mut() = Some(id);
                     this.render_tree();
@@ -571,18 +535,62 @@ impl Window {
         );
     }
 
-    fn ensure_terminal(self: &Rc<Self>, id: &str, cwd: PathBuf) {
-        self.stage.open_path_session(
+    fn ensure_session(self: &Rc<Self>, session: &anulus_core::SessionOverview) {
+        let on_open = Rc::new(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |location| {
+                this.right.set_show_sidebar(true);
+                this.editor.open(location);
+            }
+        ));
+        let template = session.clone();
+        let on_resume = Rc::new(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |external_id| {
+                this.resume_session(&template, external_id);
+            }
+        ));
+        self.stage.open_session_view(
             &self.worker,
-            id,
-            cwd,
+            &session.session_id,
+            session.cwd.clone(),
             self.home.clone(),
+            on_open,
+            on_resume,
+        );
+    }
+
+    fn resume_session(
+        self: &Rc<Self>,
+        session: &anulus_core::SessionOverview,
+        external_id: anulus_core::agent::EngineSessionId,
+    ) {
+        let mut request = SessionRequest::new(session.role, session.workspace.clone(), "general");
+        request.label = session.label.clone();
+        request.model_override = session.requested_model.clone();
+        request.stack_override.push(StackCandidate {
+            engine: session.engine.clone(),
+            model: None,
+            model_family: None,
+        });
+        self.worker.call::<Outcome<String>>(
+            move |state| {
+                state
+                    .host()?
+                    .resume_session(request, external_id)
+                    .map_err(problem)
+            },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |location| {
-                    this.right.set_show_sidebar(true);
-                    this.editor.open(location);
+                move |result| match result {
+                    Ok(id) => {
+                        *this.selecting.borrow_mut() = Some(id);
+                        this.refresh();
+                    }
+                    Err(error) => alert(&this.widget, Key::StartError, Some(&error)),
                 }
             ),
         );
@@ -599,30 +607,15 @@ impl Window {
         );
     }
 
-    fn session_action(self: &Rc<Self>, id: String, deliver: bool) {
+    fn kill_session(self: &Rc<Self>, id: String) {
         self.worker.call::<Outcome<()>>(
-            move |state| {
-                let host = state.host()?;
-                if deliver {
-                    host.deliver_pending(&id)
-                } else {
-                    host.kill_session(&id)
-                }
-                .map_err(problem)
-            },
+            move |state| state.host()?.kill_session(&id).map_err(problem),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |result| {
-                    match result {
-                        Ok(()) => {
-                            if deliver && let Some(current) = this.current() {
-                                this.stage.focus_session(&current.session_id);
-                            }
-                            this.refresh();
-                        }
-                        Err(error) => alert(&this.widget, Key::GenericError, Some(&error)),
-                    }
+                move |result| match result {
+                    Ok(()) => this.refresh(),
+                    Err(error) => alert(&this.widget, Key::GenericError, Some(&error)),
                 }
             ),
         );

@@ -2,7 +2,7 @@ use anulus_core::{AnulusHost, Config, orchestrator::HostOptions};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         mpsc::{self, TryRecvError},
     },
     thread,
@@ -15,12 +15,10 @@ pub type Outcome<T> = Result<T, String>;
 #[derive(Clone)]
 pub struct Worker {
     jobs: mpsc::Sender<Job>,
-    input: mpsc::Sender<(String, Vec<u8>)>,
 }
 
 pub struct Backend {
     pub host: Option<Arc<AnulusHost>>,
-    shared_host: Arc<Mutex<Option<Arc<AnulusHost>>>>,
     pub config_path: PathBuf,
 }
 
@@ -66,21 +64,17 @@ impl Backend {
                 }
             })
             .collect();
-        let mut options = HostOptions::new(
+        let options = HostOptions::new(
             host_id,
             local_path("ANULUS_CLI", "anulus")?,
             local_path("ANULUS_SKILLS", "workflow/skills")?,
         );
-        options.pty_size.cols = 72;
-        options.pty_size.rows = 36;
         let host = Arc::new(AnulusHost::new(config, options).map_err(problem)?);
-        *self.shared_host.lock().unwrap() = Some(host.clone());
         self.host = Some(host);
         Ok(choices)
     }
 
     pub fn clear_host(&mut self) {
-        *self.shared_host.lock().unwrap() = None;
         drop(self.host.take());
     }
 
@@ -98,26 +92,11 @@ pub fn problem(error: impl std::fmt::Display) -> String {
 impl Worker {
     pub fn new() -> Self {
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
-        let (input_tx, input_rx) = mpsc::channel::<(String, Vec<u8>)>();
-        let shared_host: Arc<Mutex<Option<Arc<AnulusHost>>>> = Arc::new(Mutex::new(None));
-        let input_host = shared_host.clone();
-        thread::Builder::new()
-            .name("anulus-input".into())
-            .spawn(move || {
-                for (session, data) in input_rx {
-                    let host = input_host.lock().unwrap().clone();
-                    if let Some(host) = host {
-                        let _ = host.write_user(&session, &data);
-                    }
-                }
-            })
-            .expect("start input worker");
         thread::Builder::new()
             .name("anulus-desktop".into())
             .spawn(move || {
                 let mut state = Backend {
                     host: None,
-                    shared_host,
                     config_path: PathBuf::new(),
                 };
                 for request in jobs_rx {
@@ -125,14 +104,7 @@ impl Worker {
                 }
             })
             .expect("start desktop worker");
-        Self {
-            jobs: jobs_tx,
-            input: input_tx,
-        }
-    }
-
-    pub fn write_input(&self, session: String, data: Vec<u8>) {
-        let _ = self.input.send((session, data));
+        Self { jobs: jobs_tx }
     }
 
     pub fn post(&self, job: impl FnOnce(&mut Backend) + Send + 'static) {

@@ -11,9 +11,9 @@
   border-left: 1px solid alpha(currentColor, 0.08);
 }
 
-.terminal-pane,
+.chat-pane,
 .session-stage,
-.terminal-viewport,
+.chat-session-view,
 .source-page,
 .source-view,
 .source-view text {
@@ -71,15 +71,6 @@ button.header-action {
 button.stop-action:hover {
   background-color: alpha(@destructive_color, 0.14);
   color: @destructive_color;
-}
-
-.inbox-count-pill {
-  font-size: 0.80em;
-  font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background-color: alpha(@accent_bg_color, 0.18);
-  color: @accent_color;
 }
 
 /* Pane resize dividers (silent until hovered or dragged) */
@@ -334,9 +325,8 @@ button.footer-btn:hover {
   background-color: alpha(currentColor, 0.06);
 }
 
-/* Warning / approval / dispatch / conflict rounded info cards */
+/* Warning / dispatch / conflict rounded info cards */
 .notice,
-.approval-card,
 .conflict-card {
   border-radius: 10px;
   background-color: alpha(@warning_color, 0.12);
@@ -353,11 +343,6 @@ button.footer-btn:hover {
   font-size: 0.92em;
 }
 
-.approval-card {
-  margin: 10px 14px 2px;
-  padding: 10px 14px;
-}
-
 .conflict-card {
   margin: 10px 12px 2px;
   padding: 10px 12px;
@@ -372,11 +357,6 @@ button.compact-btn {
   padding: 3px 11px;
   border-radius: 7px;
   font-size: 0.90em;
-}
-
-/* Middle pane terminal breathing padding */
-.terminal-viewport {
-  padding: 10px 14px;
 }
 
 /* Right pane file browser */
@@ -643,4 +623,389 @@ button.markdown-code-copy-btn:hover {
 .markdown-rule {
   margin: 4px 0;
   background-color: alpha(currentColor, 0.12);
+}
+
+/* Native middle-pane structured chat surface */
+.chat-messages {
+  padding: 16px 20px 20px;
+}
+
+.chat-welcome {
+  padding: 32px 16px;
+}
+
+.chat-error-banner {
+  margin: 8px 16px 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background-color: alpha(@destructive_color, 0.11);
+  border: 1px solid alpha(@destructive_color, 0.34);
+}
+
+.chat-error-text {
+  font-size: 0.90em;
+}
+
+button.chat-dismiss-btn {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px;
+  border-radius: 6px;
+}
+
+.chat-waiting-strip {
+  margin: 8px 16px 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background-color: alpha(@warning_color, 0.12);
+  border: 1px solid alpha(@warning_color, 0.34);
+}
+
+.chat-waiting-text {
+  font-size: 0.90em;
+}
+
+/* User message bubble (right-aligned, soft rounded) */
+.chat-user-row {
+  margin-top: 2px;
+}
+
+.chat-user-bubble {
+  background-color: alpha(@accent_bg_color, 0.13);
+  border: 1px solid alpha(@accent_bg_color, 0.22);
+  border-radius: 14px 14px 4px 14px;
+  padding: 8px 13px;
+}
+
+.chat-user-text {
+  line-height: 1.40;
+}
+
+/* Governance event cards (dispatch, receipt, batch summary, clarification reply) */
+.chat-gov-card {
+  background-color: alpha(currentColor, 0.04);
+  border: 1px solid alpha(currentColor, 0.11);
+  border-left-width: 3px;
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+.chat-gov-dispatch {
+  border-left-color: @accent_color;
+}
+
+.chat-gov-receipt {
+  border-left-color: @success_color;
+}
+
+.chat-gov-attention {
+  border-left-color: @warning_color;
+  background-color: alpha(@warning_color, 0.08);
+  border-color: alpha(@warning_color, 0.28);
+}
+
+.chat-gov-reply {
+  border-left-color: @accent_color;
+}
+
+.chat-gov-icon {
+  opacity: 0.80;
+}
+
+.chat-gov-title {
+  font-weight: 600;
+  font-size: 0.90em;
+}
+
+.chat-gov-meta {
+  font-family: monospace;
+  font-size: 0.82em;
+  opacity: 0.68;
+}
+
+button.chat-gov-toggle {
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 0.82em;
+  opacity: 0.72;
+}
+
+button.chat-gov-toggle:hover {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.06);
+}
+
+.chat-gov-body {
+  font-family: monospace;
+  font-size: 0.85em;
+  line-height: 1.38;
+  opacity: 0.86;
+  padding-top: 4px;
+  border-top: 1px solid alpha(currentColor, 0.08);
+}
+
+/* Borderless assistant reply */
+.chat-assistant-turn {
+  background-color: transparent;
+  padding: 2px 0;
+}
+
+.chat-assistant-body {
+  background-color: transparent;
+}
+
+.chat-stream-label {
+  color: @view_fg_color;
+  line-height: 1.42;
+}
+
+/* Collapsible trace group, thought rows, and tool rows */
+.chat-trace-group {
+  border-left: 2px solid alpha(currentColor, 0.14);
+  padding-left: 10px;
+  margin: 2px 0 4px;
+}
+
+button.chat-trace-toggle,
+button.chat-step-toggle {
+  min-height: 24px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  opacity: 0.74;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+button.chat-trace-toggle:hover,
+button.chat-step-toggle:hover {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.05);
+}
+
+.chat-step-chevron {
+  opacity: 0.70;
+}
+
+.chat-trace-summary,
+.chat-step-title {
+  font-size: 0.86em;
+  font-weight: 500;
+}
+
+.chat-trace-steps {
+  padding-top: 2px;
+}
+
+.chat-thought-body {
+  font-size: 0.88em;
+  line-height: 1.38;
+  opacity: 0.72;
+  padding: 2px 0 4px 18px;
+}
+
+.chat-tool-dot {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.42);
+}
+
+.chat-tool-dot.running {
+  background-color: @accent_color;
+}
+
+.chat-tool-dot.completed {
+  background-color: @success_color;
+}
+
+.chat-tool-dot.failed {
+  background-color: @destructive_color;
+}
+
+.chat-tool-title {
+  font-family: monospace;
+  font-size: 0.85em;
+}
+
+.chat-tool-scroll {
+  margin-left: 18px;
+  margin-top: 2px;
+  margin-bottom: 4px;
+  border-radius: 8px;
+  background-color: alpha(currentColor, 0.04);
+  border: 1px solid alpha(currentColor, 0.09);
+}
+
+.chat-tool-output {
+  font-family: monospace;
+  font-size: 0.83em;
+  line-height: 1.35;
+  padding: 8px 10px;
+}
+
+/* Minimal inline hairline approval row */
+.chat-approval-row {
+  background-color: transparent;
+  border: none;
+  border-left: 2px solid @accent_color;
+  border-radius: 0;
+  padding: 3px 0 3px 10px;
+  margin: 4px 0;
+}
+
+.chat-approval-row.resolved {
+  border-left-color: alpha(currentColor, 0.16);
+  opacity: 0.68;
+}
+
+.chat-approval-cmd {
+  font-family: monospace;
+  font-size: 0.88em;
+  line-height: 1.32;
+}
+
+button.chat-approval-icon-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px;
+  border-radius: 7px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+button.chat-approval-allow:hover {
+  background-color: alpha(@success_color, 0.16);
+  color: @success_color;
+}
+
+button.chat-approval-deny:hover {
+  background-color: alpha(@destructive_color, 0.14);
+  color: @destructive_color;
+}
+
+button.chat-approval-always {
+  min-height: 28px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  font-size: 0.84em;
+  opacity: 0.80;
+}
+
+button.chat-approval-always:hover {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.06);
+}
+
+/* Assistant reply footer */
+.chat-reply-footer {
+  margin-top: 2px;
+  min-height: 24px;
+}
+
+.chat-reply-meta {
+  font-size: 0.78em;
+  opacity: 0.56;
+}
+
+button.chat-copy-btn {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 2px;
+  border-radius: 6px;
+  opacity: 0.60;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+button.chat-copy-btn:hover {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.07);
+}
+
+/* Queued messages hint and exited status bar */
+.chat-queued-bar {
+  padding: 2px 10px 4px;
+}
+
+.chat-queued-label {
+  font-size: 0.80em;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background-color: alpha(@accent_bg_color, 0.14);
+  color: @accent_color;
+}
+
+.chat-exited-bar {
+  margin: 4px 16px 6px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background-color: alpha(currentColor, 0.05);
+  border: 1px solid alpha(currentColor, 0.10);
+}
+
+.chat-exited-text {
+  font-size: 0.88em;
+  opacity: 0.76;
+}
+
+/* Compact vertically centered bottom composer */
+.chat-composer {
+  padding: 4px 16px 12px;
+  background-color: transparent;
+}
+
+.chat-composer-card {
+  background-color: alpha(currentColor, 0.035);
+  border: 1px solid alpha(currentColor, 0.14);
+  border-radius: 14px;
+  min-height: 42px;
+  padding: 6px 8px 6px 14px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.chat-composer-card:focus-within {
+  border-color: alpha(@accent_bg_color, 0.68);
+  background-color: alpha(currentColor, 0.025);
+}
+
+.chat-composer-card.disabled {
+  opacity: 0.56;
+}
+
+.chat-input-scroll {
+  min-height: 28px;
+}
+
+/* Override libadwaita default 40px vertical scrollbar slider so single-line inputs stay compact. */
+.chat-input-scroll scrollbar.vertical {
+  min-height: 0;
+}
+
+.chat-input-scroll scrollbar.vertical slider {
+  min-height: 14px;
+}
+
+.chat-input-view,
+.chat-input-view text {
+  background-color: transparent;
+  color: @view_fg_color;
+}
+
+.chat-input-placeholder {
+  font-size: 0.95em;
+  opacity: 0.48;
+  margin-left: 2px;
+}
+
+button.chat-send-btn {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 999px;
+}
+
+button.chat-stop-btn {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 999px;
 }

@@ -248,11 +248,11 @@ fn task_status_class(status: TaskStatus) -> &'static str {
 }
 
 pub fn session_state(session: &SessionOverview) -> (Key, &'static str) {
-    if session.pty.awaiting_approval {
+    if !session.protocol.pending_approvals.is_empty() {
         (Key::ApprovalLabel, "attention")
     } else if session.waiting_reply {
         (Key::ReplyLabel, "attention")
-    } else if session.pty.exit.is_some() {
+    } else if session.protocol.exit.is_some() {
         (Key::ExitedLabel, "inactive")
     } else {
         (Key::RunningLabel, "running")
@@ -298,9 +298,9 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
     pill.append(&state_label);
     content.append(&pill);
 
-    if session.pty.pending_inbox_count > 0 {
-        let inbox = gtk4::Label::new(Some(&session.pty.pending_inbox_count.to_string()));
-        inbox.set_tooltip_text(Some(text(Key::InboxBtn)));
+    if session.protocol.pending_inbox_count > 0 {
+        let inbox = gtk4::Label::new(Some(&session.protocol.pending_inbox_count.to_string()));
+        inbox.set_tooltip_text(Some(text(Key::ChatQueuedBadgeLabel)));
         inbox.add_css_class("inbox-badge");
         inbox.add_css_class("numeric");
         inbox.set_valign(gtk4::Align::Center);

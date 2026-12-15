@@ -348,6 +348,12 @@ fn copy_lint_checks_resources_and_source_with_negative_cases() {
             .any(|path| path.components().any(|c| c.as_os_str() == "markdown")),
         "copy lint must cover src/markdown/**"
     );
+    assert!(
+        files
+            .iter()
+            .any(|path| path.components().any(|c| c.as_os_str() == "chat")),
+        "copy lint must cover src/chat/**"
+    );
     for path in files {
         visitor.visit_file(&syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap());
     }
@@ -460,8 +466,7 @@ fn icon_names_exist_in_adwaita_theme() {
 }
 
 #[test]
-fn paths_colors_syntax_and_external_editing() {
-    use gtk4::gdk::RGBA;
+fn paths_syntax_and_external_editing() {
     use std::fs;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -481,25 +486,27 @@ fn paths_colors_syntax_and_external_editing() {
             None,
         ),
     ] {
-        let result = terminal::location(input, root, root).unwrap();
+        let result = location::location(input, root, root).unwrap();
         assert_eq!(result.path, root.join(file));
         assert_eq!((result.line, result.col), (line, col));
     }
-    assert!(terminal::location("https://example.test/secret", root, root).is_none());
-    assert!(terminal::location("file://host/tmp/demo", root, root).is_none());
+    assert!(location::location("https://example.test/secret", root, root).is_none());
+    assert!(location::location("file://host/tmp/demo", root, root).is_none());
     let path = root.join("a b'c.rs");
-    let argv = shell_words::split(&terminal::quoted_files([path.as_path()])).unwrap();
+    let argv = shell_words::split(&location::quoted_files([path.as_path()])).unwrap();
     assert_eq!(argv, [path.to_str().unwrap()]);
-    assert!(terminal::quoted_files([Path::new("unsafe\rname")]).is_empty());
+    assert!(location::quoted_files([Path::new("unsafe\rname")]).is_empty());
 
-    let light = RGBA::new(1.0, 1.0, 1.0, 1.0);
-    let dark = RGBA::new(0.12, 0.12, 0.12, 1.0);
-    for (background, foreground) in [(light, dark), (dark, light)] {
-        let (foreground, colors) = terminal::palette(background, foreground);
-        for color in colors.into_iter().chain([foreground]) {
-            assert!(terminal::contrast(color, background) >= 4.5);
-        }
-    }
+    // Auto-detected workspace paths ignore URLs, numbers, ratios, and version strings.
+    let sample = "查看 src/main.rs:12 与 01-preview.md，版本 v0.2.0 进度 1/2 比例 3.14 以及 https://example.test/foo.rs 与 l3_report=/tmp/report.md。";
+    let detected: Vec<_> = location::find_paths(sample, Some(root))
+        .into_iter()
+        .map(|item| item.raw)
+        .collect();
+    assert_eq!(
+        detected,
+        vec!["src/main.rs:12", "01-preview.md", "/tmp/report.md"]
+    );
     for (file, value) in [
         ("a.rs", "fn build() {}"),
         ("a.yaml", "name: true"),
@@ -555,14 +562,14 @@ fn paths_colors_syntax_and_external_editing() {
         handoff_origin: None,
         batch_id: None,
         waiting_reply: false,
-        protocol: None,
-        pty: anulus_core::runtime::PtySnapshot {
-            awaiting_approval: false,
-            approval: anulus_core::runtime::approval_detector::ApprovalFrame::None,
+        protocol: anulus_core::ProtocolSessionOverview {
+            protocol: anulus_core::ProtocolKind::Acp,
+            state: anulus_core::agent::SessionState::Ready,
+            pending_approvals: Vec::new(),
             pending_inbox_count: 0,
-            needs_manual_submit: false,
-            editor_empty: true,
-            busy: false,
+            active_turn: None,
+            capabilities: None,
+            engine_session_id: None,
             exit: None,
         },
     };
@@ -755,60 +762,331 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
-fn xvfb_vte_renders_and_commits_without_a_second_pty() {
-    use vte4::prelude::*;
+fn xvfb_chat_composer_centering_ime_guard_cancel_and_file_drop() {
     run_on_test_gtk(|| {
-        let terminal = vte4::Terminal::new();
-        let widget = gtk4::Window::builder()
-            .default_width(700)
-            .default_height(420)
-            .child(&terminal)
+        install_test_css_once();
+        let submitted = Rc::new(RefCell::new(Vec::<String>::new()));
+        let cancelled = Rc::new(std::cell::Cell::new(0usize));
+        let composer = chat::composer::ChatComposer::new(
+            Rc::new({
+                let submitted = submitted.clone();
+                move |text| submitted.borrow_mut().push(text)
+            }),
+            Rc::new({
+                let cancelled = cancelled.clone();
+                move || cancelled.set(cancelled.get() + 1)
+            }),
+        );
+
+        let win = gtk4::Window::builder()
+            .default_width(680)
+            .default_height(220)
+            .child(&composer.widget)
             .build();
-        widget.present();
-        let context = glib::MainContext::default();
-        let commits = Rc::new(RefCell::new(Vec::new()));
-        terminal.connect_commit({
-            let commits = commits.clone();
-            move |_, value, _| commits.borrow_mut().push(value.to_owned())
-        });
-        let regex = vte4::Regex::for_match(terminal::PATH_PATTERN, 0x400).unwrap();
-        terminal.match_add_regex(&regex, 0);
-        terminal.feed(
-            b"\x1b[?2004h\x1b]8;;file:///tmp/example.rs#L3\x1b\\example.rs:3\x1b]8;;\x1b\\\r\n",
-        );
-        terminal.set_allow_hyperlink(true);
-        terminal.paste_text("hello");
+        win.present();
         wait_until(|| {
-            while context.pending() {
-                context.iteration(false);
-            }
-            terminal
-                .text_format(vte4::Format::Text)
-                .is_some_and(|value| value.contains("example.rs:3"))
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            composer.card.width() > 300 && composer.card.height() > 28
         });
+        pump_gtk_for(std::time::Duration::from_millis(60));
+
+        // Single-line composer card must stay compact (no 40px scrollbar slider inflation) and vertically centered.
+        let card_h = composer.card.height();
         assert!(
-            terminal
-                .check_hyperlink_at(
-                    terminal.char_width() as f64 * 2.0,
-                    terminal.char_height() as f64 * 0.5
-                )
-                .is_some()
+            (34..=56).contains(&card_h),
+            "single-line composer card height out of compact range: {card_h}px"
         );
-        assert!(commits.borrow().iter().any(|data| data.contains("hello")));
+        let input_bounds = composer
+            .input_scroll
+            .compute_bounds(&composer.card)
+            .expect("input bounds");
+        let btn_bounds = composer
+            .send_stop_btn
+            .compute_bounds(&composer.card)
+            .expect("send button bounds");
+        let input_mid = input_bounds.y() + input_bounds.height() * 0.5;
+        let btn_mid = btn_bounds.y() + btn_bounds.height() * 0.5;
+        assert!(
+            (input_mid - btn_mid).abs() <= 3.5,
+            "composer input ({input_mid:.1}) and action button ({btn_mid:.1}) are not vertically centered"
+        );
+
+        // Placeholder hides on IME preedit and non-empty text.
+        assert!(composer.placeholder_label.is_visible());
+        composer.set_ime_preediting_for_test(true);
+        assert!(!composer.placeholder_label.is_visible());
+        composer.set_ime_preediting_for_test(false);
+        assert!(composer.placeholder_label.is_visible());
+
+        // FileList drag-drop quotes paths with spaces and quotes safely.
         let files =
             gtk4::gdk::FileList::from_array(&[gio::File::for_path("/tmp/sample ' file.rs")]);
-        assert!(terminal::paste_files(&terminal, &files));
-        let commits = commits.borrow();
-        let pasted = commits.last().unwrap();
-        let pasted = pasted
-            .trim_start_matches("\x1b[200~")
-            .trim_end_matches("\x1b[201~");
+        assert!(composer.insert_files(&files));
         assert_eq!(
-            shell_words::split(pasted).unwrap(),
+            shell_words::split(&composer.text()).unwrap(),
             ["/tmp/sample ' file.rs"]
         );
-        assert!(terminal.pty().is_none());
-        widget.close();
+        assert!(!composer.placeholder_label.is_visible());
+
+        // Clicking send submits and clears buffer.
+        composer.send_stop_btn.emit_clicked();
+        assert_eq!(submitted.borrow().len(), 1);
+        assert!(composer.text().is_empty());
+
+        // Busy state swaps to media-playback-stop-symbolic and clicks trigger cancel, not submit.
+        composer.set_busy(true);
+        assert!(composer.is_busy());
+        assert_eq!(
+            composer.send_stop_btn.icon_name().as_deref(),
+            Some("media-playback-stop-symbolic")
+        );
+        composer.send_stop_btn.emit_clicked();
+        assert_eq!(cancelled.get(), 1);
+        assert_eq!(submitted.borrow().len(), 1);
+
+        composer.set_busy(false);
+        assert_eq!(
+            composer.send_stop_btn.icon_name().as_deref(),
+            Some("go-up-symbolic")
+        );
+        win.close();
+    });
+}
+
+#[test]
+fn xvfb_chat_approval_row_trace_group_and_streaming_markdown_convergence() {
+    use anulus_core::agent::{
+        ApprovalDecision, ApprovalDisposition, ApprovalId, ApprovalOption, ApprovalOptionKind,
+        ApprovalRequest, ItemId, StructuredContent, ToolUpdate, TurnId, TurnStatus, TurnUsage,
+        UsageScope,
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let decisions = Rc::new(RefCell::new(Vec::<(ApprovalId, ApprovalDecision)>::new()));
+        let opened = Rc::new(RefCell::new(Vec::<location::Location>::new()));
+
+        // 1. ApprovalRow with AllowAlways offers 3 buttons, guards double-click, and collapses on resolve.
+        let req_always = ApprovalRequest {
+            id: ApprovalId(7),
+            turn: TurnId(1),
+            item: None,
+            title: Some("git status --short".into()),
+            options: vec![
+                ApprovalOption {
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow".into(),
+                },
+                ApprovalOption {
+                    kind: ApprovalOptionKind::AllowAlways,
+                    label: "Always".into(),
+                },
+                ApprovalOption {
+                    kind: ApprovalOptionKind::RejectOnce,
+                    label: "Deny".into(),
+                },
+            ],
+        };
+        let row = chat::cards::ApprovalRow::new(
+            &req_always,
+            Rc::new({
+                let decisions = decisions.clone();
+                move |id, dec| decisions.borrow_mut().push((id, dec))
+            }),
+        );
+        assert_eq!(row.buttons().len(), 3);
+        row.buttons()[0].emit_clicked();
+        row.buttons()[0].emit_clicked();
+        row.buttons()[1].emit_clicked();
+        assert_eq!(
+            decisions.borrow().as_slice(),
+            [(ApprovalId(7), ApprovalDecision::AllowOnce)]
+        );
+        assert!(row.buttons().iter().all(|b| !b.is_sensitive()));
+        row.resolve(ApprovalDisposition::Allowed);
+        assert!(row.is_resolved());
+        assert!(!row.actions_visible());
+        assert!(row.label_text().contains("已允许"));
+        assert!(row.label_text().contains("git status --short"));
+
+        // 2. ApprovalRow without AllowAlways renders only AllowOnce + Deny (2 buttons).
+        let req_basic = ApprovalRequest {
+            id: ApprovalId(8),
+            turn: TurnId(1),
+            item: None,
+            title: Some("echo test".into()),
+            options: vec![
+                ApprovalOption {
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow".into(),
+                },
+                ApprovalOption {
+                    kind: ApprovalOptionKind::RejectOnce,
+                    label: "Deny".into(),
+                },
+            ],
+        };
+        let basic_row = chat::cards::ApprovalRow::new(&req_basic, Rc::new(|_, _| {}));
+        assert_eq!(basic_row.buttons().len(), 2);
+
+        // 3. AssistantTurnCard streaming -> MarkdownSurface (Compact) convergence + TraceGroup collapse.
+        let style_mgr = libadwaita::StyleManager::default();
+        for (dark, scheme) in [
+            (false, libadwaita::ColorScheme::ForceLight),
+            (true, libadwaita::ColorScheme::ForceDark),
+        ] {
+            style_mgr.set_color_scheme(scheme);
+            let card = chat::cards::AssistantTurnCard::new(
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+                dark,
+                540.0,
+                Rc::new({
+                    let opened = opened.clone();
+                    move |loc| opened.borrow_mut().push(loc)
+                }),
+                Rc::new(|_, _| {}),
+            );
+            let scroller = window::scroll(&card.widget);
+            let win = gtk4::Window::builder()
+                .default_width(600)
+                .default_height(680)
+                .child(&scroller)
+                .build();
+            win.present();
+
+            card.append_thought(ItemId(1), "检查架构文档");
+            card.upsert_tool(&ToolUpdate {
+                turn: TurnId(1),
+                item: ItemId(2),
+                kind: Some("command".into()),
+                title: Some("cargo test".into()),
+                status: Some("completed".into()),
+                structured_content: vec![StructuredContent("\"ok\"".into())],
+            });
+            let trace = card.trace_group().expect("trace group created");
+            assert_eq!(trace.step_count(), 2);
+            assert!(trace.is_expanded());
+
+            card.add_approval(&req_basic);
+            assert!(card.approval_row(ApprovalId(8)).is_some());
+            assert!(card.resolve_approval(ApprovalId(8), ApprovalDisposition::Denied));
+            assert!(card.approval_row(ApprovalId(8)).unwrap().is_resolved());
+
+            card.append_text("## 结论\n\n");
+            card.append_text("请查看 src/main.rs:12。\n\n```rust\nfn ok() {}\n```\n\n```mermaid\nflowchart LR\n  A[起] --> B[止]\n```\n");
+            assert!(card.stream_label().is_visible());
+            assert!(card.surface().is_none());
+
+            card.finalize(
+                TurnStatus::Completed,
+                Some("confirmed-model"),
+                Some(&TurnUsage {
+                    input: Some(120),
+                    output: Some(45),
+                    cache_read: None,
+                    cache_write: None,
+                    reasoning: None,
+                    total: Some(165),
+                    cost: None,
+                    scope: UsageScope::Turn,
+                }),
+            );
+            assert!(!trace.is_expanded());
+            assert_eq!(trace.summary_text(), "已完成 2 步");
+
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                card.surface().is_some_and(|s| s.widget.height() > 100)
+            });
+            let surface = card.surface().expect("compact markdown surface mounted");
+            assert_eq!(surface.widget.margin_start(), 0);
+            assert_eq!(surface.widget.margin_end(), 0);
+            assert_eq!(surface.code_cards().len(), 1);
+            assert_eq!(surface.diagrams().len(), 1);
+            assert!(!surface.diagrams()[0].is_fallback());
+            assert!(
+                surface.widget.height() < 900,
+                "assistant Compact MarkdownSurface bloated: {}px",
+                surface.widget.height()
+            );
+
+            // Auto-detected plain path `src/main.rs:12` inside Markdown paragraph activates callback.
+            let para_label = surface.rich_views()[0].labels()[1];
+            para_label.emit_by_name::<bool>("activate-link", &[&"src/main.rs:12"]);
+            card.teardown();
+            win.close();
+        }
+        style_mgr.set_color_scheme(libadwaita::ColorScheme::Default);
+        assert!(
+            opened
+                .borrow()
+                .iter()
+                .any(|loc| loc.path == dir.path().join("src/main.rs") && loc.line == Some(12))
+        );
+    });
+}
+
+#[test]
+fn xvfb_chat_session_view_replays_events_and_gates_cold_resume() {
+    use anulus_core::{
+        HostSessionEvent, TurnOrigin,
+        agent::{
+            Adapter, AgentEvent, Capabilities, EngineSessionId, ExitOutcome, ModelProvenance,
+            SessionIdentity, TurnId, TurnStatus,
+        },
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+
+        for (can_load, expect_resume_visible) in [(true, true), (false, false)] {
+            let view = chat::ChatSessionView::new(
+                &worker,
+                "sess-unit".into(),
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+                Rc::new(|_| {}),
+                Rc::new(|_| {}),
+            );
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::Ready {
+                identity: SessionIdentity {
+                    adapter: Adapter::Acp,
+                    engine_session_id: EngineSessionId("ext-42".into()),
+                    model: ModelProvenance::default(),
+                },
+                capabilities: Capabilities {
+                    load_session: can_load,
+                    ..Capabilities::default()
+                },
+            }));
+            view.apply_event(HostSessionEvent::TurnSubmitted {
+                turn: TurnId(1),
+                text: "你好".into(),
+                origin: TurnOrigin::User,
+            });
+            assert!(view.composer().is_busy());
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                turn: TurnId(1),
+                status: TurnStatus::Completed,
+                usage: None,
+                resolved_model: None,
+            }));
+            assert!(!view.composer().is_busy());
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::Exited(ExitOutcome {
+                code: Some(0),
+                signal: None,
+                requested: false,
+                group_reaped: true,
+            })));
+            assert!(view.exited_bar_visible());
+            assert_eq!(view.resume_button_visible(), expect_resume_visible);
+            assert!(view.turn_card(TurnId(1)).is_some());
+            view.teardown();
+        }
     });
 }
 
@@ -1217,7 +1495,7 @@ fn xvfb_editor_preview_lifecycle_dirty_preservation_and_external_sync() {
             }
         };
 
-        editor.open(terminal::Location {
+        editor.open(location::Location {
             path: md_path.clone(),
             line: None,
             col: None,
@@ -1257,7 +1535,7 @@ fn xvfb_editor_preview_lifecycle_dirty_preservation_and_external_sync() {
         assert_eq!(editor.test_view_mode(), editor::ViewMode::Preview);
 
         // Re-opening same markdown file with :line jumps straight to source mode.
-        editor.open(terminal::Location {
+        editor.open(location::Location {
             path: md_path.clone(),
             line: Some(2),
             col: None,
@@ -1268,7 +1546,7 @@ fn xvfb_editor_preview_lifecycle_dirty_preservation_and_external_sync() {
         let right_toggle2 = gtk4::ToggleButton::new();
         let editor2 = editor::Editor::new(&worker, &win, &right_toggle2);
         win.set_child(Some(&editor2.widget));
-        editor2.open(terminal::Location {
+        editor2.open(location::Location {
             path: mmd_path.clone(),
             line: None,
             col: None,
@@ -1640,7 +1918,7 @@ fn xvfb_markdown_dynamic_mount_height_regression_light_and_dark() {
             win.set_child(Some(&editor.widget));
             win.present();
 
-            editor.open(terminal::Location {
+            editor.open(location::Location {
                 path: md_path.clone(),
                 line: None,
                 col: None,

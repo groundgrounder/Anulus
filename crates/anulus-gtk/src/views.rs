@@ -5,7 +5,7 @@ use crate::{
     worker::{Outcome, problem},
 };
 use anulus_core::{
-    ApprovalConfig, RuntimeSettings, StatsFilter, StatsReport,
+    RuntimeSettings, StatsFilter, StatsReport,
     config::ProxyConfig,
     stats::{Metrics, export_csv, export_json, export_markdown},
 };
@@ -119,11 +119,6 @@ fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
         Key::DispatchConfirmLabel,
         settings.confirm_before_dispatch,
     );
-    let indicator = switch(
-        &policy,
-        Key::ApprovalIndicatorLabel,
-        settings.approval.indicator,
-    );
 
     let network = section(&page, Key::ProxyLabel);
     let direct = switch(&network, Key::DirectLabel, settings.proxy.strict_direct);
@@ -145,7 +140,6 @@ fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
     }
     let fields = SettingsFields {
         confirm,
-        indicator,
         direct,
         proxy,
         external,
@@ -202,7 +196,6 @@ fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
 
 struct SettingsFields {
     confirm: libadwaita::SwitchRow,
-    indicator: libadwaita::SwitchRow,
     direct: libadwaita::SwitchRow,
     proxy: gtk4::TextBuffer,
     external: libadwaita::EntryRow,
@@ -210,7 +203,6 @@ struct SettingsFields {
 
 struct SettingsInput {
     confirm: bool,
-    indicator: bool,
     direct: bool,
     proxy: String,
     external: String,
@@ -225,7 +217,6 @@ impl SettingsFields {
         };
         SettingsInput {
             confirm: self.confirm.is_active(),
-            indicator: self.indicator.is_active(),
             direct: self.direct.is_active(),
             proxy: content(&self.proxy),
             external: self.external.text().into(),
@@ -248,9 +239,6 @@ impl SettingsInput {
         proxy.strict_direct = self.direct;
         Ok(RuntimeSettings {
             confirm_before_dispatch: self.confirm,
-            approval: ApprovalConfig {
-                indicator: self.indicator,
-            },
             proxy,
             external_editor,
         })
@@ -579,7 +567,6 @@ mod tests {
     fn input() -> SettingsInput {
         SettingsInput {
             confirm: true,
-            indicator: false,
             direct: true,
             proxy: r#"
 [profiles.local.env]
@@ -601,7 +588,6 @@ profile = "local"
         assert!(settings.proxy.strict_direct);
         assert_eq!(settings.proxy.rules[0].engines, ["sample"]);
         assert_eq!(settings.proxy.rules[0].models, ["mini*"]);
-        assert!(!settings.approval.indicator);
         assert_eq!(
             settings.external_editor.unwrap(),
             ["editor", "--wait", "one argument"]
