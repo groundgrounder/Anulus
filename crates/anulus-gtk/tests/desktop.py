@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise and capture the native structured chat widgets against mock_protocol_engine.py."""
 import argparse
+from collections import Counter
 import csv
 import json
 import os
@@ -497,6 +498,7 @@ class Desktop:
         if details:
             print(details, end="")
         self.log.close()
+        assert "Gtk-WARNING" not in details and "Gtk-CRITICAL" not in details, details
 
 
 def install_default_editor(root):
@@ -557,6 +559,106 @@ def assert_compact_preview_bands(path, scheme):
             f"{scheme} {path.name}: vertical band '{name}' ({crop}) appears blank/inflated "
             f"(std={std:.4f} <= {threshold}); all bands={readings}"
         )
+
+
+def assert_chat_code_card_unclipped(path, scheme):
+    """Verify the middle-pane RUST CodeBlockCard has full body height and zero bottom clipping."""
+    bg_raw = subprocess.check_output(
+        ["magick", str(path), "-crop", "1x1+300+70", "+repage", "-depth", "8", "rgb:-"]
+    )
+    bg = (bg_raw[0], bg_raw[1], bg_raw[2])
+
+    x0, y0, w, h = 290, 340, 620, 170
+    raw = subprocess.check_output(
+        ["magick", str(path), "-crop", f"{w}x{h}+{x0}+{y0}", "+repage", "-depth", "8", "rgb:-"]
+    )
+
+    def l1(a, b):
+        return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+
+    rows = []
+    for ry in range(h):
+        start = ry * w * 3
+        rows.append([
+            (raw[start + i], raw[start + i + 1], raw[start + i + 2])
+            for i in range(0, w * 3, 3)
+        ])
+
+    row_modes = []
+    for row in rows:
+        mode_col, mode_cnt = Counter(row[20:580]).most_common(1)[0]
+        row_modes.append((mode_col, mode_cnt, l1(mode_col, bg)))
+
+    def is_border(ry):
+        _, cnt, dist = row_modes[ry]
+        return cnt >= 520 and dist >= 55
+
+    def is_bg(ry):
+        _, cnt, dist = row_modes[ry]
+        return cnt >= 520 and dist <= 8
+
+    def is_card_fill(ry):
+        _, cnt, dist = row_modes[ry]
+        return cnt >= 420 and 12 <= dist <= 45
+
+    top_y = next(
+        (ry for ry in range(1, h - 60) if is_border(ry) and is_bg(ry - 1) and is_card_fill(ry + 1)),
+        None,
+    )
+    assert top_y is not None, f"{scheme} {path.name}: could not locate CodeBlockCard top border"
+
+    divider_y = next(
+        (
+            ry
+            for ry in range(top_y + 24, min(top_y + 56, h - 10))
+            if is_border(ry) and is_card_fill(ry - 1) and is_card_fill(ry + 1)
+        ),
+        None,
+    )
+    assert divider_y is not None, (
+        f"{scheme} {path.name}: could not locate CodeBlockCard header divider below y={y0 + top_y}"
+    )
+
+    bottom_y = next(
+        (
+            ry
+            for ry in range(divider_y + 10, h - 1)
+            if is_border(ry) and is_card_fill(ry - 1) and is_bg(ry + 1)
+        ),
+        None,
+    )
+    assert bottom_y is not None, (
+        f"{scheme} {path.name}: could not locate CodeBlockCard bottom border below y={y0 + divider_y}"
+    )
+
+    card_height = bottom_y - top_y + 1
+    body_height = bottom_y - divider_y - 1
+    assert card_height >= 72 and body_height >= 32, (
+        f"{scheme} {path.name}: CodeBlockCard collapsed "
+        f"(total={card_height}px, body={body_height}px, top={y0 + top_y}, divider={y0 + divider_y}, bottom={y0 + bottom_y})"
+    )
+
+    card_fill = row_modes[divider_y + 1][0]
+    ink_rows = [
+        ry
+        for ry in range(divider_y + 1, bottom_y)
+        if sum(1 for px in rows[ry][14:320] if l1(px, card_fill) > 35) >= 8
+    ]
+    assert len(ink_rows) >= 10, (
+        f"{scheme} {path.name}: CodeBlockCard text height too short ({len(ink_rows)} rows, body={body_height}px)"
+    )
+    top_pad = ink_rows[0] - (divider_y + 1)
+    bottom_pad = (bottom_y - 1) - ink_rows[-1]
+    assert top_pad >= 5 and bottom_pad >= 5, (
+        f"{scheme} {path.name}: CodeBlockCard text clipped against border "
+        f"(top_pad={top_pad}px, bottom_pad={bottom_pad}px, body={body_height}px, "
+        f"ink_rows={[y0 + r for r in ink_rows]})"
+    )
+    print(
+        f"{scheme} {path.name}: CodeBlockCard unclipped (total={card_height}px, body={body_height}px, "
+        f"text_rows={len(ink_rows)}, pad={top_pad}/{bottom_pad}px)",
+        flush=True,
+    )
 
 
 def open_named_l2(desktop, add_x, add_y, label, expected_workspace):
@@ -790,7 +892,8 @@ def run(desktop, scheme):
         "DEMO_RICH turn did not complete",
     )
     time.sleep(0.9)
-    desktop.capture(f"chat-main-{scheme}.png")
+    main_shot = desktop.capture(f"chat-main-{scheme}.png")
+    assert_chat_code_card_unclipped(main_shot, scheme)
 
     # 3. Click workspace path `src.rs:4` directly inside the assistant Markdown reply -> right pane jumps to line 4.
     source = desktop.root / "area/src.rs"
@@ -818,7 +921,8 @@ def run(desktop, scheme):
     key("ctrl+s")
     assert source.read_text(encoding="utf-8") == external
     if scheme == "light":
-        desktop.capture("file-conflict.png")
+        conflict_shot = desktop.capture("file-conflict.png")
+        assert_chat_code_card_unclipped(conflict_shot, scheme)
     click(1078, 125)  # Keep current
     click(1096, 26)   # Save
     wait(
@@ -980,7 +1084,7 @@ def run(desktop, scheme):
             click(x, 114)
             destination = desktop.root / f"report.{suffix}"
             key("ctrl+a")
-            desktop.type(str(destination))
+            desktop.type(destination.name)
             key("Return")
             wait(
                 lambda: destination.exists() and destination.stat().st_size > 0,

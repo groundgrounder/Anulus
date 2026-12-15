@@ -1004,6 +1004,11 @@ fn xvfb_chat_approval_row_trace_group_and_streaming_markdown_convergence() {
             assert_eq!(surface.widget.margin_start(), 0);
             assert_eq!(surface.widget.margin_end(), 0);
             assert_eq!(surface.code_cards().len(), 1);
+            assert!(
+                surface.code_cards()[0].widget.height() >= 72,
+                "assistant single-line CodeBlockCard collapsed: {}px",
+                surface.code_cards()[0].widget.height()
+            );
             assert_eq!(surface.diagrams().len(), 1);
             assert!(!surface.diagrams()[0].is_fallback());
             assert!(
@@ -1970,6 +1975,268 @@ fn xvfb_markdown_dynamic_mount_height_regression_light_and_dark() {
             editor_totals[0],
             editor_totals[1]
         );
+        style_mgr.set_color_scheme(libadwaita::ColorScheme::Default);
+    });
+}
+
+#[test]
+fn xvfb_code_block_card_dynamic_mount_height_and_theme_regression() {
+    use anulus_core::{
+        HostSessionEvent, TurnOrigin,
+        agent::{
+            Adapter, AgentEvent, Capabilities, EngineSessionId, ItemId, ModelProvenance,
+            SessionIdentity, TurnId, TurnStatus,
+        },
+    };
+
+    const CODE_CARDS_FIXTURE: &str = "\
+## 代码块高度校验
+
+```rust
+fn main() { println!(\"hello\"); }
+```
+
+```rust
+// 多行泛型与转义校验
+fn combine<'a>(left: &'a str, right: &'a str) -> bool {
+    left.len() < right.len() && !left.is_empty()
+}
+```
+";
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let engine = markdown::shared_diagram_engine();
+        let style_mgr = libadwaita::StyleManager::default();
+        let light_kw = markdown::theme::MarkdownPalette::for_theme(false).syntax_keyword;
+        let dark_kw = markdown::theme::MarkdownPalette::for_theme(true).syntax_keyword;
+
+        // 1. Dynamic mount into already-mapped window across Light/Dark and Document/Compact.
+        for style in [
+            markdown::RenderStyle::Document,
+            markdown::RenderStyle::Compact,
+        ] {
+            for (dark, scheme) in [
+                (false, libadwaita::ColorScheme::ForceLight),
+                (true, libadwaita::ColorScheme::ForceDark),
+            ] {
+                style_mgr.set_color_scheme(scheme);
+                let host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                host.add_css_class("markdown-preview-host");
+                host.set_hexpand(true);
+                host.set_vexpand(true);
+                let scroller = window::scroll(&host);
+                let win = gtk4::Window::builder()
+                    .default_width(600)
+                    .default_height(720)
+                    .child(&scroller)
+                    .build();
+                win.present();
+                wait_until(|| {
+                    pump_gtk_for(std::time::Duration::from_millis(16));
+                    win.width() > 300
+                });
+
+                for attempt in 0..2 {
+                    let prepared = markdown::prepare_markdown(
+                        CODE_CARDS_FIXTURE,
+                        false,
+                        markdown::RenderOptions {
+                            style,
+                            dark,
+                            content_width: 560.0,
+                            base_dir: None,
+                        },
+                        engine.as_ref(),
+                    );
+                    let surface = markdown::mount_prepared(
+                        prepared,
+                        engine.clone(),
+                        markdown::MarkdownCallbacks::default(),
+                    );
+                    window::clear(&host);
+                    host.append(&surface.widget);
+                    host.queue_resize();
+                    wait_until(|| {
+                        pump_gtk_for(std::time::Duration::from_millis(20));
+                        surface.widget.width() > 300
+                            && surface.code_cards().len() == 2
+                            && surface.code_cards()[0].widget.height() > 0
+                    });
+                    pump_gtk_for(std::time::Duration::from_millis(80));
+
+                    let single = &surface.code_cards()[0];
+                    let multi = &surface.code_cards()[1];
+                    let single_label = single.code_label();
+                    let multi_label = multi.code_label();
+
+                    for label in [single_label, multi_label] {
+                        assert!(label.uses_markup());
+                        assert!(label.is_selectable());
+                        assert!(!label.wraps());
+                        assert_eq!(label.xalign(), 0.0);
+                        assert_eq!(label.yalign(), 0.0);
+                        assert!(label.hexpands());
+                        assert!(!label.vexpands());
+                    }
+                    assert_eq!(single_label.text(), "fn main() { println!(\"hello\"); }");
+                    assert!(
+                        multi_label
+                            .text()
+                            .contains("left.len() < right.len() && !left.is_empty()")
+                    );
+
+                    let expected_kw = if dark { dark_kw } else { light_kw };
+                    assert!(
+                        single_label.label().contains(expected_kw),
+                        "{style:?}/dark={dark}/attempt={attempt}: missing syntax color {expected_kw}"
+                    );
+
+                    let single_h = single.widget.height();
+                    let single_body_h = single_label.height();
+                    let single_body_box_h = single_label
+                        .compute_bounds(&single.widget)
+                        .expect("single code label bounds")
+                        .height();
+                    let multi_h = multi.widget.height();
+                    let multi_body_h = multi_label.height();
+                    let multi_body_box_h = multi_label
+                        .compute_bounds(&multi.widget)
+                        .expect("multi code label bounds")
+                        .height();
+                    assert!(
+                        single_h >= 72,
+                        "{style:?}/dark={dark}/attempt={attempt}: single-line CodeBlockCard collapsed to {single_h}px (content={single_body_h}px, box={single_body_box_h:.1}px)"
+                    );
+                    assert!(
+                        single_body_h >= 16 && single_body_box_h >= 34.0,
+                        "{style:?}/dark={dark}/attempt={attempt}: single-line CodeBlockCard body collapsed (content={single_body_h}px, box={single_body_box_h:.1}px)"
+                    );
+                    assert!(
+                        multi_h >= 115,
+                        "{style:?}/dark={dark}/attempt={attempt}: 4-line CodeBlockCard collapsed to {multi_h}px (content={multi_body_h}px, box={multi_body_box_h:.1}px)"
+                    );
+                    assert!(
+                        multi_h >= single_h + 36
+                            && multi_body_h >= single_body_h + 36
+                            && multi_body_box_h >= single_body_box_h + 36.0,
+                        "{style:?}/dark={dark}/attempt={attempt}: 4-line CodeBlockCard ({multi_h}px/content {multi_body_h}px/box {multi_body_box_h:.1}px) did not grow over single-line ({single_h}px/content {single_body_h}px/box {single_body_box_h:.1}px)"
+                    );
+
+                    // Hot theme switch updates Pango syntax palette without collapsing card height.
+                    surface.apply_theme(!dark);
+                    pump_gtk_for(std::time::Duration::from_millis(40));
+                    let toggled_kw = if dark { light_kw } else { dark_kw };
+                    assert!(
+                        single_label.label().contains(toggled_kw),
+                        "{style:?}/dark={dark}: apply_theme did not refresh syntax color to {toggled_kw}"
+                    );
+                    assert!(single.widget.height() >= 72);
+                    assert!(multi.widget.height() >= 115);
+                }
+                win.close();
+            }
+        }
+
+        // 2. ChatSessionView async convergence mount into already-mapped window (Light & Dark).
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+        for (dark, scheme) in [
+            (false, libadwaita::ColorScheme::ForceLight),
+            (true, libadwaita::ColorScheme::ForceDark),
+        ] {
+            style_mgr.set_color_scheme(scheme);
+            let view = chat::ChatSessionView::new(
+                &worker,
+                format!("sess-code-height-{dark}"),
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+                Rc::new(|_| {}),
+                Rc::new(|_| {}),
+            );
+            let win = gtk4::Window::builder()
+                .default_width(664)
+                .default_height(800)
+                .child(&view.widget)
+                .build();
+            win.present();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                view.widget.width() > 400
+            });
+
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::Ready {
+                identity: SessionIdentity {
+                    adapter: Adapter::Acp,
+                    engine_session_id: EngineSessionId("ext-code-height".into()),
+                    model: ModelProvenance::default(),
+                },
+                capabilities: Capabilities::default(),
+            }));
+            view.apply_event(HostSessionEvent::TurnSubmitted {
+                turn: TurnId(1),
+                text: "DEMO_RICH".into(),
+                origin: TurnOrigin::User,
+            });
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+                turn: TurnId(1),
+                item: ItemId(1),
+                text: CODE_CARDS_FIXTURE.into(),
+            }));
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                turn: TurnId(1),
+                status: TurnStatus::Completed,
+                usage: None,
+                resolved_model: None,
+            }));
+
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                view.turn_card(TurnId(1))
+                    .and_then(|card| card.surface())
+                    .is_some_and(|surface| {
+                        surface.code_cards().len() == 2
+                            && surface.code_cards()[0].widget.height() > 0
+                    })
+            });
+            pump_gtk_for(std::time::Duration::from_millis(120));
+
+            let surface = view
+                .turn_card(TurnId(1))
+                .expect("turn card")
+                .surface()
+                .expect("mounted markdown surface");
+            let single = &surface.code_cards()[0];
+            let multi = &surface.code_cards()[1];
+            let single_h = single.widget.height();
+            let single_body_h = single.code_label().height();
+            let single_body_box_h = single
+                .code_label()
+                .compute_bounds(&single.widget)
+                .expect("chat single code label bounds")
+                .height();
+            let multi_h = multi.widget.height();
+            let multi_body_h = multi.code_label().height();
+            let multi_body_box_h = multi
+                .code_label()
+                .compute_bounds(&multi.widget)
+                .expect("chat multi code label bounds")
+                .height();
+            assert!(
+                single_h >= 72 && single_body_h >= 16 && single_body_box_h >= 34.0,
+                "ChatSessionView/dark={dark}: single-line CodeBlockCard collapsed ({single_h}px / content {single_body_h}px / box {single_body_box_h:.1}px)"
+            );
+            assert!(
+                multi_h >= 115
+                    && multi_h >= single_h + 36
+                    && multi_body_h >= single_body_h + 36
+                    && multi_body_box_h >= single_body_box_h + 36.0,
+                "ChatSessionView/dark={dark}: 4-line CodeBlockCard ({multi_h}px / content {multi_body_h}px / box {multi_body_box_h:.1}px) did not grow over single-line ({single_h}px / content {single_body_h}px / box {single_body_box_h:.1}px)"
+            );
+
+            view.teardown();
+            win.close();
+        }
         style_mgr.set_color_scheme(libadwaita::ColorScheme::Default);
     });
 }

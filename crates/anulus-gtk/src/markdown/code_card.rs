@@ -3,12 +3,14 @@ use crate::{
     i18n::{Key, text},
     syntax::{self, Token},
 };
-use gtk4::{gdk, glib, pango, prelude::*};
-use std::time::Duration;
+use gtk4::{gdk, glib, prelude::*};
+use std::{fmt::Write, time::Duration};
 
 pub struct CodeBlockCard {
     pub widget: gtk4::Box,
-    buffer: gtk4::TextBuffer,
+    code_label: gtk4::Label,
+    code: String,
+    spans: Vec<(Token, usize, usize)>,
 }
 
 impl CodeBlockCard {
@@ -16,6 +18,7 @@ impl CodeBlockCard {
         let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         widget.add_css_class("markdown-code-card");
         widget.set_hexpand(true);
+        widget.set_vexpand(false);
 
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         header.add_css_class("markdown-code-header");
@@ -55,52 +58,21 @@ impl CodeBlockCard {
         header.append(&copy_btn);
         widget.append(&header);
 
-        let view = gtk4::TextView::new();
-        view.set_editable(false);
-        view.set_cursor_visible(false);
-        view.set_monospace(true);
-        view.set_wrap_mode(gtk4::WrapMode::None);
-        view.set_top_margin(10);
-        view.set_bottom_margin(10);
-        view.set_left_margin(12);
-        view.set_right_margin(12);
-        view.set_pixels_above_lines(1);
-        view.set_pixels_below_lines(1);
-        view.add_css_class("markdown-code-view");
+        let mut spans = syntax::spans_for_language(data.language.as_deref(), &data.code);
+        spans.sort_by_key(|&(_, start, end)| (start, end));
 
-        let buffer = view.buffer();
-        for (tag, weight, italic) in [
-            ("keyword", 700, false),
-            ("string", 400, false),
-            ("comment", 400, true),
-            ("number", 400, false),
-            ("heading", 700, false),
-        ] {
-            let mut builder = gtk4::TextTag::builder().name(tag).weight(weight);
-            if italic {
-                builder = builder.style(pango::Style::Italic);
-            }
-            buffer.tag_table().add(&builder.build());
-        }
-        buffer.set_text(&data.code);
-        for (token, start, end) in syntax::spans_for_language(data.language.as_deref(), &data.code)
-        {
-            let name = match token {
-                Token::Keyword => "keyword",
-                Token::String => "string",
-                Token::Comment => "comment",
-                Token::Number => "number",
-                Token::Heading => "heading",
-            };
-            buffer.apply_tag_by_name(
-                name,
-                &buffer.iter_at_offset(start as i32),
-                &buffer.iter_at_offset(end as i32),
-            );
-        }
+        let code_label = gtk4::Label::new(None);
+        code_label.set_use_markup(true);
+        code_label.set_selectable(true);
+        code_label.set_wrap(false);
+        code_label.set_xalign(0.0);
+        code_label.set_yalign(0.0);
+        code_label.set_hexpand(true);
+        code_label.set_vexpand(false);
+        code_label.add_css_class("markdown-code-view");
 
         let scroller = gtk4::ScrolledWindow::builder()
-            .child(&view)
+            .child(&code_label)
             .hscrollbar_policy(gtk4::PolicyType::Automatic)
             .vscrollbar_policy(gtk4::PolicyType::Never)
             .propagate_natural_height(true)
@@ -109,23 +81,71 @@ impl CodeBlockCard {
         install_vertical_scroll_passthrough(&scroller);
         widget.append(&scroller);
 
-        let card = Self { widget, buffer };
+        let card = Self {
+            widget,
+            code_label,
+            code: data.code.clone(),
+            spans,
+        };
         card.apply_theme(dark);
         card
     }
 
     pub fn apply_theme(&self, dark: bool) {
         let palette = MarkdownPalette::for_theme(dark);
-        for (name, color) in [
-            ("keyword", palette.syntax_keyword),
-            ("string", palette.syntax_string),
-            ("comment", palette.syntax_comment),
-            ("number", palette.syntax_number),
-            ("heading", palette.syntax_heading),
-        ] {
-            if let Some(tag) = self.buffer.tag_table().lookup(name) {
-                tag.set_foreground(Some(color));
-            }
-        }
+        let markup = code_to_pango_markup(&self.code, &self.spans, &palette);
+        self.code_label.set_markup(&markup);
     }
+
+    #[cfg(test)]
+    pub fn code_label(&self) -> &gtk4::Label {
+        &self.code_label
+    }
+}
+
+fn code_to_pango_markup(
+    code: &str,
+    spans: &[(Token, usize, usize)],
+    palette: &MarkdownPalette,
+) -> String {
+    if code.is_empty() {
+        return String::new();
+    }
+    let char_to_byte: Vec<usize> = code
+        .char_indices()
+        .map(|(byte_idx, _)| byte_idx)
+        .chain(std::iter::once(code.len()))
+        .collect();
+    let total_chars = char_to_byte.len() - 1;
+
+    let mut out = String::with_capacity(code.len() + spans.len() * 48);
+    let mut cursor = 0usize;
+    for &(token, raw_start, raw_end) in spans {
+        let start = raw_start.min(total_chars);
+        let end = raw_end.min(total_chars);
+        if end <= cursor || start >= end {
+            continue;
+        }
+        let start = start.max(cursor);
+        if start > cursor {
+            let plain = &code[char_to_byte[cursor]..char_to_byte[start]];
+            out.push_str(&glib::markup_escape_text(plain));
+        }
+        let segment = &code[char_to_byte[start]..char_to_byte[end]];
+        let escaped = glib::markup_escape_text(segment);
+        let (color, extra) = match token {
+            Token::Keyword => (palette.syntax_keyword, " weight=\"bold\""),
+            Token::String => (palette.syntax_string, ""),
+            Token::Comment => (palette.syntax_comment, " style=\"italic\""),
+            Token::Number => (palette.syntax_number, ""),
+            Token::Heading => (palette.syntax_heading, " weight=\"bold\""),
+        };
+        let _ = write!(out, "<span foreground=\"{color}\"{extra}>{escaped}</span>");
+        cursor = end;
+    }
+    if cursor < total_chars {
+        let tail = &code[char_to_byte[cursor]..char_to_byte[total_chars]];
+        out.push_str(&glib::markup_escape_text(tail));
+    }
+    out
 }

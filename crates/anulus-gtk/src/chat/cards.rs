@@ -825,16 +825,22 @@ impl ApprovalRow {
 
         let decided = Rc::new(Cell::new(false));
         let approval_id = request.id;
+        let weak_buttons: Vec<glib::WeakRef<gtk4::Button>> =
+            buttons.iter().map(ObjectExt::downgrade).collect();
         let bind_decision =
-            |button: &gtk4::Button, decision: ApprovalDecision, all_buttons: Vec<gtk4::Button>| {
+            |button: &gtk4::Button,
+             decision: ApprovalDecision,
+             all_buttons: Vec<glib::WeakRef<gtk4::Button>>| {
                 let decided = decided.clone();
                 let on_decide = on_decide.clone();
                 button.connect_clicked(move |_| {
                     if decided.replace(true) {
                         return;
                     }
-                    for btn in &all_buttons {
-                        btn.set_sensitive(false);
+                    for weak in &all_buttons {
+                        if let Some(btn) = weak.upgrade() {
+                            btn.set_sensitive(false);
+                        }
                     }
                     on_decide(approval_id, decision);
                 });
@@ -843,11 +849,11 @@ impl ApprovalRow {
         bind_decision(
             &allow_once_btn,
             ApprovalDecision::AllowOnce,
-            buttons.clone(),
+            weak_buttons.clone(),
         );
-        bind_decision(&deny_btn, ApprovalDecision::Deny, buttons.clone());
+        bind_decision(&deny_btn, ApprovalDecision::Deny, weak_buttons.clone());
         if let Some(always) = &allow_always_btn {
-            bind_decision(always, ApprovalDecision::AllowAlways, buttons.clone());
+            bind_decision(always, ApprovalDecision::AllowAlways, weak_buttons);
         }
 
         Rc::new(Self {
