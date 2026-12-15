@@ -7,7 +7,10 @@ pub mod theme;
 use self::{
     code_card::CodeBlockCard,
     diagram::DiagramCard,
-    parser::{InlineStyleKind, LinkSpan, ParsedBlock, ParsedDocument, RichTextBlock},
+    parser::{
+        InlineSpan, InlineStyleKind, LinkSpan, ParagraphMeta, ParsedBlock, ParsedDocument,
+        RichTextBlock,
+    },
     table::TableBlock,
     theme::MarkdownPalette,
 };
@@ -116,7 +119,7 @@ pub fn prepare_markdown(
 pub struct MarkdownSurface {
     pub widget: gtk4::Box,
     style: RenderStyle,
-    rich_views: Vec<gtk4::TextView>,
+    rich_views: Vec<RichTextView>,
     code_cards: Vec<CodeBlockCard>,
     tables: Vec<TableBlock>,
     diagrams: Vec<Rc<DiagramCard>>,
@@ -126,7 +129,7 @@ impl MarkdownSurface {
     pub fn apply_theme(&self, dark: bool) {
         let palette = MarkdownPalette::for_theme(dark);
         for view in &self.rich_views {
-            apply_rich_palette(&view.buffer(), &palette);
+            view.apply_palette(&palette);
         }
         for card in &self.code_cards {
             card.apply_theme(dark);
@@ -147,7 +150,7 @@ impl MarkdownSurface {
     }
 
     #[cfg(test)]
-    pub fn rich_views(&self) -> &[gtk4::TextView] {
+    pub fn rich_views(&self) -> &[RichTextView] {
         &self.rich_views
     }
 
@@ -183,6 +186,8 @@ pub fn mount_prepared(
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, spacing);
     root.set_hexpand(true);
+    root.set_vexpand(false);
+    root.set_valign(gtk4::Align::Start);
     match style {
         RenderStyle::Document => root.add_css_class("markdown-document"),
         RenderStyle::Compact => {
@@ -210,14 +215,15 @@ pub fn mount_prepared(
                 if rich.is_empty() {
                     continue;
                 }
-                let view = build_rich_view(&rich, style, dark, base_dir.clone(), &callbacks);
-                root.append(&view);
+                let view = RichTextView::new(&rich, style, dark, base_dir.clone(), &callbacks);
+                root.append(&view.widget);
                 rich_views.push(view);
             }
             ParsedBlock::Callout(callout) => {
                 let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
                 card.add_css_class("markdown-callout");
                 card.add_css_class(callout.kind.css_class());
+                card.set_vexpand(false);
 
                 let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 head.add_css_class("markdown-callout-head");
@@ -232,31 +238,34 @@ pub fn mount_prepared(
                 title.set_xalign(0.0);
                 title.set_hexpand(true);
                 title.set_wrap(true);
+                title.set_wrap_mode(pango::WrapMode::WordChar);
                 head.append(&icon);
                 head.append(&title);
                 card.append(&head);
 
                 if !callout.body.is_empty() {
-                    let body_view = build_rich_view(
+                    let body_view = RichTextView::new(
                         &callout.body,
                         RenderStyle::Compact,
                         dark,
                         base_dir.clone(),
                         &callbacks,
                     );
-                    body_view.add_css_class("markdown-callout-body");
-                    card.append(&body_view);
+                    body_view.widget.add_css_class("markdown-callout-body");
+                    card.append(&body_view.widget);
                     rich_views.push(body_view);
                 }
                 root.append(&card);
             }
             ParsedBlock::Code(code) => {
                 let card = CodeBlockCard::new(&code, dark);
+                card.widget.set_vexpand(false);
                 root.append(&card.widget);
                 code_cards.push(card);
             }
             ParsedBlock::Table(data) => {
                 let table = TableBlock::new(&data, dark, base_dir.clone(), &callbacks);
+                table.widget.set_vexpand(false);
                 root.append(&table.widget);
                 tables.push(table);
             }
@@ -267,12 +276,14 @@ pub fn mount_prepared(
                     })
                 });
                 let card = DiagramCard::new(data, initial, dark, diagram_width, engine.clone());
+                card.widget.set_vexpand(false);
                 root.append(&card.widget);
                 diagrams.push(card);
             }
             ParsedBlock::Rule => {
                 let rule = gtk4::Separator::new(gtk4::Orientation::Horizontal);
                 rule.add_css_class("markdown-rule");
+                rule.set_vexpand(false);
                 root.append(&rule);
             }
         }
@@ -299,6 +310,7 @@ fn diagram_target_width(style: RenderStyle, content_width: f64) -> f64 {
 fn build_frontmatter_card(entries: &[(String, String)]) -> gtk4::Box {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     card.add_css_class("markdown-frontmatter");
+    card.set_vexpand(false);
     let grid = gtk4::Grid::new();
     grid.set_column_spacing(12);
     grid.set_row_spacing(4);
@@ -313,6 +325,7 @@ fn build_frontmatter_card(entries: &[(String, String)]) -> gtk4::Box {
         value_label.set_xalign(0.0);
         value_label.set_hexpand(true);
         value_label.set_wrap(true);
+        value_label.set_wrap_mode(pango::WrapMode::WordChar);
         value_label.set_selectable(true);
 
         grid.attach(&key_label, 0, row as i32, 1, 1);
@@ -322,266 +335,420 @@ fn build_frontmatter_card(entries: &[(String, String)]) -> gtk4::Box {
     card
 }
 
-fn build_rich_view(
-    block: &RichTextBlock,
+/// Synchronous GTK4 height-for-width read-only rich text block built from styled `gtk4::Label`s.
+/// Unlike `gtk4::TextView` inside `GtkBox`/`GtkViewport`, `gtk4::Label` reports exact vertical
+/// height for any allocated width synchronously on the first measure pass with zero async
+/// line-validation inflation.
+pub struct RichTextView {
+    pub widget: gtk4::Box,
     style: RenderStyle,
-    dark: bool,
-    base_dir: Option<PathBuf>,
-    callbacks: &MarkdownCallbacks,
-) -> gtk4::TextView {
-    let view = gtk4::TextView::new();
-    view.set_editable(false);
-    view.set_cursor_visible(false);
-    view.set_wrap_mode(gtk4::WrapMode::WordChar);
-    view.set_hexpand(true);
-    view.add_css_class("markdown-rich-view");
+    paragraphs: Vec<RichParagraph>,
+}
 
-    match style {
-        RenderStyle::Document => {
-            view.set_left_margin(0);
-            view.set_right_margin(0);
-            view.set_top_margin(0);
-            view.set_bottom_margin(0);
-            view.set_pixels_above_lines(2);
-            view.set_pixels_below_lines(2);
-            view.set_pixels_inside_wrap(3);
-        }
-        RenderStyle::Compact => {
-            view.set_left_margin(0);
-            view.set_right_margin(0);
-            view.set_top_margin(0);
-            view.set_bottom_margin(0);
-            view.set_pixels_above_lines(1);
-            view.set_pixels_below_lines(1);
-            view.set_pixels_inside_wrap(2);
-        }
-    }
+struct RichParagraph {
+    label: gtk4::Label,
+    text: String,
+    spans: Vec<InlineSpan>,
+    links: Vec<LinkSpan>,
+    heading_level: Option<u8>,
+    is_quote: bool,
+}
 
-    let buffer = view.buffer();
-    install_rich_tags(&buffer, style);
-    let palette = MarkdownPalette::for_theme(dark);
-    apply_rich_palette(&buffer, &palette);
-    buffer.set_text(&block.text);
-
-    for para in &block.paragraphs {
-        let start = buffer.iter_at_offset(para.start as i32);
-        let end = buffer.iter_at_offset(para.end as i32);
-        if para.indent_level > 0 {
-            let indent_px = i32::from(para.indent_level) * 16;
-            let tag = gtk4::TextTag::builder().left_margin(indent_px).build();
-            buffer.tag_table().add(&tag);
-            buffer.apply_tag(&tag, &start, &end);
+impl RichTextView {
+    fn new(
+        block: &RichTextBlock,
+        style: RenderStyle,
+        dark: bool,
+        base_dir: Option<PathBuf>,
+        callbacks: &MarkdownCallbacks,
+    ) -> Self {
+        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        widget.set_hexpand(true);
+        widget.set_vexpand(false);
+        widget.set_valign(gtk4::Align::Start);
+        widget.set_margin_start(0);
+        widget.set_margin_end(0);
+        widget.set_margin_top(0);
+        widget.set_margin_bottom(0);
+        widget.add_css_class("markdown-rich-block");
+        if style == RenderStyle::Compact {
+            widget.add_css_class("markdown-rich-compact");
         }
-        if let Some(level) = para.heading_level {
-            let tag_name = heading_tag_name(level);
-            buffer.apply_tag_by_name(tag_name, &start, &end);
-        } else if para.is_quote {
-            buffer.apply_tag_by_name("quote-para", &start, &end);
-        } else if para.is_list_item {
-            buffer.apply_tag_by_name("list-para", &start, &end);
+
+        let chars: Vec<char> = block.text.chars().collect();
+        let fallback;
+        let metas: &[ParagraphMeta] = if block.paragraphs.is_empty() {
+            fallback = [ParagraphMeta {
+                start: 0,
+                end: chars.len(),
+                indent_level: 0,
+                heading_level: None,
+                is_quote: false,
+                is_list_item: false,
+            }];
+            &fallback
         } else {
-            buffer.apply_tag_by_name("body-para", &start, &end);
-        }
-    }
-
-    for span in &block.spans {
-        let start = buffer.iter_at_offset(span.start as i32);
-        let end = buffer.iter_at_offset(span.end as i32);
-        let tag_name = match span.kind {
-            InlineStyleKind::Heading(level) => heading_tag_name(level),
-            InlineStyleKind::Bold => "bold",
-            InlineStyleKind::Italic => "italic",
-            InlineStyleKind::Strikethrough => "strike",
-            InlineStyleKind::InlineCode => "inline-code",
-            InlineStyleKind::Link => "link",
-            InlineStyleKind::Quote => "quote",
-            InlineStyleKind::Muted => "muted",
-            InlineStyleKind::TaskChecked => "task-checked",
-            InlineStyleKind::TaskUnchecked => "task-unchecked",
+            &block.paragraphs
         };
-        buffer.apply_tag_by_name(tag_name, &start, &end);
-    }
 
-    if !block.links.is_empty() {
-        let links = Rc::new(block.links.clone());
-        let motion = gtk4::EventControllerMotion::new();
-        motion.connect_motion(glib::clone!(
-            #[weak]
-            view,
-            #[strong]
-            links,
-            move |_, x, y| {
-                let over_link = link_at_coords(&view, &links, x, y).is_some();
-                if over_link {
-                    view.set_cursor_from_name(Some("pointer"));
-                } else {
-                    view.set_cursor(None);
-                }
+        let palette = MarkdownPalette::for_theme(dark);
+        let mut paragraphs = Vec::with_capacity(metas.len());
+        let mut active_quote: Option<(u8, gtk4::Box)> = None;
+
+        let visible_metas: Vec<&ParagraphMeta> = metas
+            .iter()
+            .filter(|meta| meta.start.min(chars.len()) < meta.end.min(chars.len()))
+            .collect();
+        let total = visible_metas.len();
+
+        for (idx, meta) in visible_metas.into_iter().enumerate() {
+            let p_start = meta.start.min(chars.len());
+            let p_end = meta.end.min(chars.len());
+            let para_text: String = chars[p_start..p_end].iter().collect();
+            let para_spans: Vec<InlineSpan> = block
+                .spans
+                .iter()
+                .filter(|span| span.end > p_start && span.start < p_end)
+                .map(|span| InlineSpan {
+                    start: span.start.saturating_sub(p_start),
+                    end: span.end.min(p_end) - p_start,
+                    kind: span.kind,
+                })
+                .collect();
+            let para_links: Vec<LinkSpan> = block
+                .links
+                .iter()
+                .filter(|link| link.end > p_start && link.start < p_end)
+                .map(|link| LinkSpan {
+                    start: link.start.saturating_sub(p_start),
+                    end: link.end.min(p_end) - p_start,
+                    destination: link.destination.clone(),
+                })
+                .collect();
+
+            let is_first = idx == 0;
+            let is_last = idx + 1 == total;
+            let (mut top_margin, mut bottom_margin) = paragraph_vertical_margins(meta, style);
+            if is_first {
+                top_margin = 0;
             }
-        ));
-        view.add_controller(motion);
-
-        let click = gtk4::GestureClick::new();
-        let callbacks = callbacks.clone();
-        click.connect_released(glib::clone!(
-            #[weak]
-            view,
-            #[strong]
-            links,
-            move |_, _n, x, y| {
-                if view.buffer().has_selection() {
-                    return;
-                }
-                if let Some(dest) = link_at_coords(&view, &links, x, y) {
-                    dispatch_link(dest, base_dir.as_deref(), &callbacks);
-                }
+            if is_last {
+                bottom_margin = 0;
             }
-        ));
-        view.add_controller(click);
-    }
 
-    view
-}
+            let markup = paragraph_to_pango_markup(
+                &para_text,
+                &para_spans,
+                &para_links,
+                meta.heading_level,
+                meta.is_quote,
+                style,
+                &palette,
+            );
+            let label = gtk4::Label::new(None);
+            label.set_use_markup(true);
+            label.set_markup(&markup);
+            label.set_wrap(true);
+            label.set_wrap_mode(pango::WrapMode::WordChar);
+            label.set_xalign(0.0);
+            label.set_yalign(0.0);
+            label.set_hexpand(true);
+            label.set_vexpand(false);
+            label.set_selectable(true);
+            label.add_css_class("markdown-rich-label");
+            if meta.heading_level.is_some() {
+                label.add_css_class("markdown-rich-heading");
+            }
 
-fn link_at_coords<'a>(
-    view: &gtk4::TextView,
-    links: &'a [LinkSpan],
-    x: f64,
-    y: f64,
-) -> Option<&'a str> {
-    let (bx, by) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
-    let iter = view.iter_at_location(bx, by)?;
-    let offset = iter.offset().max(0) as usize;
-    links
-        .iter()
-        .find(|link| offset >= link.start && offset < link.end)
-        .map(|link| link.destination.as_str())
-}
+            if !para_links.is_empty() {
+                let callbacks = callbacks.clone();
+                let base_dir = base_dir.clone();
+                label.connect_activate_link(move |_, uri| {
+                    dispatch_link(uri, base_dir.as_deref(), &callbacks);
+                    glib::Propagation::Stop
+                });
+            }
 
-fn install_rich_tags(buffer: &gtk4::TextBuffer, style: RenderStyle) {
-    let table = buffer.tag_table();
-    let scales = match style {
-        RenderStyle::Document => [1.45, 1.26, 1.14, 1.06, 1.0, 0.94],
-        RenderStyle::Compact => [1.24, 1.15, 1.08, 1.03, 1.0, 0.94],
-    };
-    let heading_space = match style {
-        RenderStyle::Document => [(8, 6), (8, 5), (6, 4), (5, 3), (4, 2), (4, 2)],
-        RenderStyle::Compact => [(5, 4), (5, 3), (4, 3), (3, 2), (3, 2), (2, 2)],
-    };
-    for (idx, (scale, (above, below))) in scales.into_iter().zip(heading_space).enumerate() {
-        let level = (idx + 1) as u8;
-        let tag = gtk4::TextTag::builder()
-            .name(heading_tag_name(level))
-            .scale(scale)
-            .weight(700)
-            .pixels_above_lines(above)
-            .pixels_below_lines(below)
-            .build();
-        table.add(&tag);
-    }
+            if meta.is_quote {
+                let quote_indent = meta.indent_level.saturating_sub(1);
+                let reuse = active_quote
+                    .as_ref()
+                    .is_some_and(|(level, _)| *level == quote_indent);
+                if !reuse {
+                    let quote_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                    quote_box.add_css_class("markdown-quote");
+                    quote_box.set_hexpand(true);
+                    quote_box.set_vexpand(false);
+                    quote_box.set_margin_start(i32::from(quote_indent) * 16);
+                    quote_box.set_margin_end(0);
+                    quote_box.set_margin_top(if is_first { 0 } else { 4 });
+                    quote_box.set_margin_bottom(if is_last { 0 } else { 4 });
+                    widget.append(&quote_box);
+                    active_quote = Some((quote_indent, quote_box));
+                }
+                if let Some((_, quote_box)) = active_quote.as_ref() {
+                    if is_last {
+                        quote_box.set_margin_bottom(0);
+                    }
+                    label.set_margin_start(0);
+                    label.set_margin_end(0);
+                    label.set_margin_top(if quote_box.first_child().is_none() {
+                        0
+                    } else {
+                        top_margin
+                    });
+                    label.set_margin_bottom(if is_last { 0 } else { 4 });
+                    quote_box.append(&label);
+                }
+            } else {
+                active_quote = None;
+                label.set_margin_start(i32::from(meta.indent_level) * 16);
+                label.set_margin_end(0);
+                label.set_margin_top(top_margin);
+                label.set_margin_bottom(bottom_margin);
+                widget.append(&label);
+            }
 
-    let (body_below, list_below) = match style {
-        RenderStyle::Document => (6, 3),
-        RenderStyle::Compact => (4, 2),
-    };
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("body-para")
-            .pixels_below_lines(body_below)
-            .build(),
-    );
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("list-para")
-            .pixels_below_lines(list_below)
-            .build(),
-    );
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("quote-para")
-            .pixels_above_lines(3)
-            .pixels_below_lines(5)
-            .build(),
-    );
-    table.add(&gtk4::TextTag::builder().name("bold").weight(700).build());
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("italic")
-            .style(pango::Style::Italic)
-            .build(),
-    );
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("strike")
-            .strikethrough(true)
-            .build(),
-    );
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("inline-code")
-            .family("monospace")
-            .scale(0.92)
-            .build(),
-    );
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("link")
-            .underline(pango::Underline::Single)
-            .build(),
-    );
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("quote")
-            .style(pango::Style::Italic)
-            .build(),
-    );
-    table.add(&gtk4::TextTag::builder().name("muted").build());
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("task-checked")
-            .weight(700)
-            .build(),
-    );
-    table.add(&gtk4::TextTag::builder().name("task-unchecked").build());
-}
+            paragraphs.push(RichParagraph {
+                label,
+                text: para_text,
+                spans: para_spans,
+                links: para_links,
+                heading_level: meta.heading_level,
+                is_quote: meta.is_quote,
+            });
+        }
 
-fn apply_rich_palette(buffer: &gtk4::TextBuffer, palette: &MarkdownPalette) {
-    let table = buffer.tag_table();
-    for level in 1..=6 {
-        if let Some(tag) = table.lookup(heading_tag_name(level)) {
-            tag.set_foreground(Some(palette.heading_fg));
+        Self {
+            widget,
+            style,
+            paragraphs,
         }
     }
-    if let Some(tag) = table.lookup("link") {
-        tag.set_foreground(Some(palette.link_fg));
+
+    fn apply_palette(&self, palette: &MarkdownPalette) {
+        for para in &self.paragraphs {
+            let markup = paragraph_to_pango_markup(
+                &para.text,
+                &para.spans,
+                &para.links,
+                para.heading_level,
+                para.is_quote,
+                self.style,
+                palette,
+            );
+            para.label.set_markup(&markup);
+        }
     }
-    if let Some(tag) = table.lookup("inline-code") {
-        tag.set_foreground(Some(palette.inline_code_fg));
-        tag.set_background(Some(palette.inline_code_bg));
+
+    #[cfg(test)]
+    pub fn plain_text(&self) -> String {
+        self.paragraphs
+            .iter()
+            .map(|para| para.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
-    if let Some(tag) = table.lookup("quote") {
-        tag.set_foreground(Some(palette.quote_fg));
+
+    #[cfg(test)]
+    pub fn left_margin(&self) -> i32 {
+        self.widget.margin_start()
     }
-    if let Some(tag) = table.lookup("muted") {
-        tag.set_foreground(Some(palette.muted_fg));
+
+    #[cfg(test)]
+    pub fn right_margin(&self) -> i32 {
+        self.widget.margin_end()
     }
-    if let Some(tag) = table.lookup("task-checked") {
-        tag.set_foreground(Some(palette.task_checked_fg));
-    }
-    if let Some(tag) = table.lookup("task-unchecked") {
-        tag.set_foreground(Some(palette.muted_fg));
+
+    #[cfg(test)]
+    pub fn labels(&self) -> Vec<&gtk4::Label> {
+        self.paragraphs.iter().map(|para| &para.label).collect()
     }
 }
 
-fn heading_tag_name(level: u8) -> &'static str {
-    match level {
-        1 => "h1",
-        2 => "h2",
-        3 => "h3",
-        4 => "h4",
-        5 => "h5",
-        _ => "h6",
+fn paragraph_vertical_margins(meta: &ParagraphMeta, style: RenderStyle) -> (i32, i32) {
+    if let Some(level) = meta.heading_level {
+        let table = match style {
+            RenderStyle::Document => [(10, 6), (9, 5), (7, 4), (6, 3), (4, 2), (4, 2)],
+            RenderStyle::Compact => [(6, 4), (5, 3), (4, 3), (3, 2), (3, 2), (2, 2)],
+        };
+        return table[usize::from(level.clamp(1, 6) - 1)];
     }
+    if meta.is_quote {
+        return match style {
+            RenderStyle::Document => (3, 5),
+            RenderStyle::Compact => (2, 3),
+        };
+    }
+    if meta.is_list_item {
+        return match style {
+            RenderStyle::Document => (1, 4),
+            RenderStyle::Compact => (1, 2),
+        };
+    }
+    match style {
+        RenderStyle::Document => (2, 7),
+        RenderStyle::Compact => (1, 5),
+    }
+}
+
+fn heading_scale_pct(style: RenderStyle, level: u8) -> u32 {
+    let scales = match style {
+        RenderStyle::Document => [145, 126, 114, 106, 100, 94],
+        RenderStyle::Compact => [124, 115, 108, 103, 100, 94],
+    };
+    scales[usize::from(level.clamp(1, 6) - 1)]
+}
+
+fn paragraph_to_pango_markup(
+    text: &str,
+    spans: &[InlineSpan],
+    links: &[LinkSpan],
+    heading_level: Option<u8>,
+    is_quote: bool,
+    style: RenderStyle,
+    palette: &MarkdownPalette,
+) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+
+    let mut boundaries = Vec::with_capacity(2 + (spans.len() + links.len()) * 2);
+    boundaries.push(0usize);
+    boundaries.push(chars.len());
+    for span in spans {
+        boundaries.push(span.start.min(chars.len()));
+        boundaries.push(span.end.min(chars.len()));
+    }
+    for link in links {
+        boundaries.push(link.start.min(chars.len()));
+        boundaries.push(link.end.min(chars.len()));
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut out = String::new();
+    let mut open_link: Option<&str> = None;
+
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+
+        let active_link = links
+            .iter()
+            .find(|link| link.start <= start && link.end >= end)
+            .map(|link| link.destination.as_str());
+        if active_link != open_link {
+            if open_link.is_some() {
+                out.push_str("</a>");
+            }
+            if let Some(dest) = active_link {
+                let escaped_href = glib::markup_escape_text(dest);
+                out.push_str(&format!("<a href=\"{escaped_href}\">"));
+            }
+            open_link = active_link;
+        }
+
+        let segment: String = chars[start..end].iter().collect();
+        let mut rendered = glib::markup_escape_text(&segment).to_string();
+
+        let mut heading = heading_level;
+        let mut bold = false;
+        let mut italic = false;
+        let mut strike = false;
+        let mut code = false;
+        let mut quote = is_quote;
+        let mut muted = false;
+        let mut task_checked = false;
+        let mut task_unchecked = false;
+        let mut link_styled = active_link.is_some();
+
+        for span in spans {
+            if span.start <= start && span.end >= end {
+                match span.kind {
+                    InlineStyleKind::Heading(level) => heading = Some(level),
+                    InlineStyleKind::Bold => bold = true,
+                    InlineStyleKind::Italic => italic = true,
+                    InlineStyleKind::Strikethrough => strike = true,
+                    InlineStyleKind::InlineCode => code = true,
+                    InlineStyleKind::Link => link_styled = true,
+                    InlineStyleKind::Quote => quote = true,
+                    InlineStyleKind::Muted => muted = true,
+                    InlineStyleKind::TaskChecked => task_checked = true,
+                    InlineStyleKind::TaskUnchecked => task_unchecked = true,
+                }
+            }
+        }
+
+        if heading.is_some() || task_checked {
+            bold = true;
+        }
+        if quote {
+            italic = true;
+        }
+
+        let scale_pct = match (heading, code) {
+            (Some(level), true) => Some((heading_scale_pct(style, level) * 92) / 100),
+            (Some(level), false) => {
+                let pct = heading_scale_pct(style, level);
+                (pct != 100).then_some(pct)
+            }
+            (None, true) => Some(92),
+            (None, false) => None,
+        };
+
+        let (fg, bg) = if code {
+            (Some(palette.inline_code_fg), Some(palette.inline_code_bg))
+        } else if link_styled {
+            (Some(palette.link_fg), None)
+        } else if task_checked {
+            (Some(palette.task_checked_fg), None)
+        } else if task_unchecked || muted {
+            (Some(palette.muted_fg), None)
+        } else if quote {
+            (Some(palette.quote_fg), None)
+        } else if heading.is_some() {
+            (Some(palette.heading_fg), None)
+        } else {
+            (None, None)
+        };
+
+        if code || scale_pct.is_some() || fg.is_some() || bg.is_some() {
+            let mut attrs = String::new();
+            if code {
+                attrs.push_str(" font_family=\"monospace\"");
+            }
+            if let Some(pct) = scale_pct {
+                attrs.push_str(&format!(" size=\"{pct}%\""));
+            }
+            if let Some(color) = fg {
+                attrs.push_str(&format!(" foreground=\"{color}\""));
+            }
+            if let Some(color) = bg {
+                attrs.push_str(&format!(" background=\"{color}\""));
+            }
+            rendered = format!("<span{attrs}>{rendered}</span>");
+        }
+
+        if bold {
+            rendered = format!("<b>{rendered}</b>");
+        }
+        if italic {
+            rendered = format!("<i>{rendered}</i>");
+        }
+        if strike {
+            rendered = format!("<s>{rendered}</s>");
+        }
+        out.push_str(&rendered);
+    }
+
+    if open_link.is_some() {
+        out.push_str("</a>");
+    }
+    out
 }
 
 pub fn resolve_link_target(destination: &str, base_dir: Option<&Path>) -> Option<LinkTarget> {

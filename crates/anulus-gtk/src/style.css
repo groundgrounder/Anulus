@@ -440,10 +440,29 @@ button.compact-btn {
   padding: 0;
 }
 
-.markdown-rich-view,
-.markdown-rich-view text {
+.markdown-rich-block {
   background-color: transparent;
   color: @view_fg_color;
+}
+
+.markdown-rich-label {
+  color: @view_fg_color;
+  line-height: 1.42;
+}
+
+.markdown-rich-compact .markdown-rich-label {
+  line-height: 1.35;
+}
+
+.markdown-rich-heading {
+  /* Use opaque alpha so Pango heading_fg renders at exact light/dark contrast. */
+  color: #000000;
+  line-height: 1.28;
+}
+
+.markdown-quote {
+  border-left: 3px solid alpha(currentColor, 0.22);
+  padding-left: 10px;
 }
 
 .markdown-frontmatter {

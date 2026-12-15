@@ -562,6 +562,30 @@ def main():
             desktop.close()
 
 
+def assert_compact_preview_bands(path, scheme):
+    # Verify widened right preview pane (x=810..1250) has no tall vertical blank-void bloat.
+    bands = [
+        ("top", "440x95+810+65", 0.015),
+        ("prose", "440x130+810+160", 0.025),
+        ("callout", "440x130+810+290", 0.025),
+        ("code-table", "440x150+810+420", 0.025),
+        ("diagrams", "440x180+810+570", 0.015),
+    ]
+    readings = {}
+    for name, crop, threshold in bands:
+        std = float(
+            command(
+                "magick", str(path), "-crop", crop, "+repage",
+                "-format", "%[fx:standard_deviation]", "info:",
+            )
+        )
+        readings[name] = round(std, 4)
+        assert std > threshold, (
+            f"{scheme} {path.name}: vertical band '{name}' ({crop}) appears blank/inflated "
+            f"(std={std:.4f} <= {threshold}); all bands={readings}"
+        )
+
+
 def run_preview(desktop, scheme):
     click, key = desktop.click, desktop.key
     # Open L2 studio session (in prepare_preview, daily is L1 and studio is L2 at y=192).
@@ -575,6 +599,7 @@ def run_preview(desktop, scheme):
     click(920, 112)
     time.sleep(0.9)
     preview_shot = desktop.capture(f"preview-{scheme}.png")
+    assert_compact_preview_bands(preview_shot, scheme)
 
     # Scroll down to also verify bottom Mermaid diagram renders cleanly.
     command("xdotool", "mousemove", "--window", desktop.wid, "1040", "450", "click", "5", "click", "5", "click", "5")
@@ -595,6 +620,7 @@ def run_preview(desktop, scheme):
     time.sleep(0.7)
     edited_shot = desktop.capture(f"preview-dirty-{scheme}.png")
     assert preview_shot.read_bytes() != edited_shot.read_bytes(), "preview did not update from dirty in-memory buffer"
+    assert_compact_preview_bands(edited_shot, scheme)
 
     # Save directly from Preview mode via Ctrl+S, proving dirty state was preserved across toggle.
     key("ctrl+s")

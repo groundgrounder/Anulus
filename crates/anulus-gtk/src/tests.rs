@@ -1111,6 +1111,24 @@ fn xvfb_markdown_surface_mounts_document_and_compact_and_callbacks() {
                 for view in surface.rich_views() {
                     assert_eq!(view.left_margin(), 0);
                     assert_eq!(view.right_margin(), 0);
+                    assert_eq!(view.widget.margin_start(), 0);
+                    assert_eq!(view.widget.margin_end(), 0);
+                    for label in view.labels() {
+                        assert!(label.is_selectable());
+                        assert!(label.wraps());
+                        assert_eq!(label.margin_end(), 0);
+                    }
+                }
+            }
+            assert!(!surface.rich_views().is_empty());
+            for view in surface.rich_views() {
+                for label in view.labels() {
+                    assert!(label.uses_markup());
+                    assert!(
+                        !label.text().is_empty(),
+                        "label markup failed to parse into visible text: {}",
+                        label.label()
+                    );
                 }
             }
             assert_eq!(surface.code_cards().len(), 2);
@@ -1224,11 +1242,10 @@ fn xvfb_editor_preview_lifecycle_dirty_preservation_and_external_sync() {
             pump();
             editor.test_view_mode() == editor::ViewMode::Preview
                 && editor.test_surface().is_some_and(|surface| {
-                    surface.rich_views().iter().any(|view| {
-                        let buf = view.buffer();
-                        buf.text(&buf.start_iter(), &buf.end_iter(), true)
-                            .contains("未落盘内容")
-                    })
+                    surface
+                        .rich_views()
+                        .iter()
+                        .any(|view| view.plain_text().contains("未落盘内容"))
                 })
         });
         assert!(editor.test_is_dirty());
@@ -1274,5 +1291,407 @@ fn xvfb_editor_preview_lifecycle_dirty_preservation_and_external_sync() {
         });
         assert!(!editor2.test_banner_visible());
         win.close();
+    });
+}
+
+const PREVIEW_DOC_FIXTURE: &str = "\
+---
+title: 预览引擎概览
+owner: Anulus
+---
+
+# 预览引擎概览
+
+- [x] 22 类原生 Mermaid 矢量渲染
+- [ ] 下一棒接入中栏对话气泡
+
+> [!TIP] 渲染说明
+> 纯内存矢量绘制，支持深浅色切换与相对路径跳转。
+
+```rust
+fn render(dark: bool) -> &'static str {
+    if dark { \"dark\" } else { \"light\" }
+}
+```
+
+| 组件 | 对齐 | 状态 |
+| :--- | :---: | ---: |
+| 表格 | 居中 | 100% |
+| 图表 | 矢量 | 就绪 |
+
+```mermaid
+flowchart LR
+    A[源码] --> B[解析] --> C[渲染]
+```
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant E as 引擎
+    U->>E: 请求预览
+    E-->>U: 返回场景
+```
+";
+
+fn install_test_css_once() {
+    static CSS_INSTALLED: std::sync::Once = std::sync::Once::new();
+    CSS_INSTALLED.call_once(|| {
+        let css = gtk4::CssProvider::new();
+        css.load_from_string(include_str!("style.css"));
+        if let Some(display) = gtk4::gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
+}
+
+fn pump_gtk_for(duration: std::time::Duration) {
+    let context = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < deadline {
+        while context.pending() {
+            context.iteration(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    while context.pending() {
+        context.iteration(false);
+    }
+}
+
+fn assert_dirty_preview_layout_compact(
+    surface: &markdown::MarkdownSurface,
+    expected_style: markdown::RenderStyle,
+    label: &str,
+) -> (i32, i32, i32) {
+    let rich_views = surface.rich_views();
+    assert!(
+        rich_views.len() >= 3,
+        "{label}: expected at least 3 rich views (H1, multi-line prose, callout body), got {}",
+        rich_views.len()
+    );
+
+    let h1_view = &rich_views[0];
+    assert_eq!(h1_view.plain_text().trim(), "LIVE_EDIT_HEADING");
+    let h1_w = h1_view.widget.width();
+    let h1_h = h1_view.widget.height();
+    let (_, h1_nat_h, _, _) = h1_view
+        .widget
+        .measure(gtk4::Orientation::Vertical, h1_w.max(300));
+    let (_, h1_pref) = h1_view.widget.preferred_size();
+    assert!(
+        h1_w > 240,
+        "{label}: H1 block should have realistic allocated width, got {h1_w}"
+    );
+    assert!(
+        h1_h > 0 && h1_h < 100,
+        "{label}: single-line H1 rich block height bloated: allocated={h1_h}px (width={h1_w}px, nat={h1_nat_h}px, pref={}px)",
+        h1_pref.height()
+    );
+    assert!(
+        h1_nat_h > 0 && h1_nat_h < 100,
+        "{label}: single-line H1 measured height-for-width bloated: {h1_nat_h}px"
+    );
+
+    let multi_view = &rich_views[1];
+    assert!(multi_view.plain_text().contains("预览引擎概览"));
+    let multi_w = multi_view.widget.width();
+    let multi_h = multi_view.widget.height();
+    let (_, multi_nat_h, _, _) = multi_view
+        .widget
+        .measure(gtk4::Orientation::Vertical, multi_w.max(300));
+    assert!(
+        multi_h > 0 && multi_h < 260,
+        "{label}: short multi-line rich block height bloated: allocated={multi_h}px (width={multi_w}px, nat={multi_nat_h}px)"
+    );
+    assert!(
+        multi_nat_h > 0 && multi_nat_h < 260,
+        "{label}: short multi-line measured height-for-width bloated: {multi_nat_h}px"
+    );
+
+    let callout_body = &rich_views[2];
+    let callout_body_h = callout_body.widget.height();
+    assert!(
+        callout_body_h > 0 && callout_body_h < 120,
+        "{label}: callout body height bloated: {callout_body_h}px"
+    );
+
+    if expected_style == markdown::RenderStyle::Compact {
+        assert_eq!(surface.widget.margin_start(), 0);
+        assert_eq!(surface.widget.margin_end(), 0);
+        assert_eq!(h1_view.left_margin(), 0);
+        assert_eq!(h1_view.right_margin(), 0);
+        assert_eq!(multi_view.left_margin(), 0);
+        assert_eq!(multi_view.right_margin(), 0);
+        assert_eq!(h1_view.labels()[0].margin_start(), 0);
+        assert_eq!(h1_view.labels()[0].margin_end(), 0);
+    }
+
+    // Verify adjacent top-level blocks in surface have no abnormal vertical gaps.
+    let mut prev_bottom: Option<f32> = None;
+    let mut child = surface.widget.first_child();
+    let mut block_tops = Vec::new();
+    while let Some(widget) = child {
+        if let Some(bounds) = widget.compute_bounds(&surface.widget) {
+            if let Some(prev) = prev_bottom {
+                let gap = bounds.y() - prev;
+                assert!(
+                    (-1.0..32.0).contains(&gap),
+                    "{label}: abnormal vertical gap between adjacent blocks: {gap:.1}px (prev_bottom={prev:.1}, next_top={:.1})",
+                    bounds.y()
+                );
+            }
+            block_tops.push(bounds.y());
+            prev_bottom = Some(bounds.y() + bounds.height());
+        }
+        child = widget.next_sibling();
+    }
+    assert!(
+        block_tops.len() >= 4,
+        "{label}: expected at least 4 positioned top-level blocks, got {}",
+        block_tops.len()
+    );
+    // Block 3 is the TIP Callout card; it must stay near the top rather than pushed off-screen.
+    assert!(
+        block_tops[3] < 360.0,
+        "{label}: callout block pushed down abnormally to y={:.1}px",
+        block_tops[3]
+    );
+
+    let total_h = surface.widget.height();
+    assert!(
+        total_h > 400 && total_h < 1400,
+        "{label}: total surface height out of compact range: {total_h}px"
+    );
+    (h1_h, multi_h, total_h)
+}
+
+#[test]
+fn xvfb_markdown_dynamic_mount_height_regression_light_and_dark() {
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let engine = markdown::shared_diagram_engine();
+        let edited = format!("# LIVE_EDIT_HEADING\n{PREVIEW_DOC_FIXTURE}");
+        let style_mgr = libadwaita::StyleManager::default();
+
+        for style in [
+            markdown::RenderStyle::Document,
+            markdown::RenderStyle::Compact,
+        ] {
+            let mut recorded_totals = Vec::new();
+            for (dark, scheme) in [
+                (false, libadwaita::ColorScheme::ForceLight),
+                (true, libadwaita::ColorScheme::ForceDark),
+            ] {
+                style_mgr.set_color_scheme(scheme);
+                let host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                host.add_css_class("markdown-preview-host");
+                host.set_hexpand(true);
+                host.set_vexpand(true);
+                let scroller = window::scroll(&host);
+                let win = gtk4::Window::builder()
+                    .default_width(486)
+                    .default_height(800)
+                    .child(&scroller)
+                    .build();
+
+                // Initial mount before window present.
+                let initial_prepared = markdown::prepare_markdown(
+                    PREVIEW_DOC_FIXTURE,
+                    false,
+                    markdown::RenderOptions {
+                        style,
+                        dark,
+                        content_width: 486.0,
+                        base_dir: None,
+                    },
+                    engine.as_ref(),
+                );
+                let initial_surface = markdown::mount_prepared(
+                    initial_prepared,
+                    engine.clone(),
+                    markdown::MarkdownCallbacks::default(),
+                );
+                host.append(&initial_surface.widget);
+                win.present();
+                wait_until(|| {
+                    pump_gtk_for(std::time::Duration::from_millis(20));
+                    initial_surface.widget.width() > 300 && initial_surface.widget.height() > 200
+                });
+
+                // Dynamically swap into the already-mapped host multiple times to catch any async layout race.
+                let mut last_surface = None;
+                for swap in 0..3 {
+                    let prepared = markdown::prepare_markdown(
+                        &edited,
+                        false,
+                        markdown::RenderOptions {
+                            style,
+                            dark,
+                            content_width: 486.0,
+                            base_dir: None,
+                        },
+                        engine.as_ref(),
+                    );
+                    let surface = markdown::mount_prepared(
+                        prepared,
+                        engine.clone(),
+                        markdown::MarkdownCallbacks::default(),
+                    );
+                    window::clear(&host);
+                    host.append(&surface.widget);
+                    host.queue_resize();
+                    wait_until(|| {
+                        pump_gtk_for(std::time::Duration::from_millis(20));
+                        surface.widget.width() > 300
+                            && surface
+                                .rich_views()
+                                .first()
+                                .is_some_and(|v| v.widget.height() > 0)
+                    });
+                    pump_gtk_for(std::time::Duration::from_millis(80));
+                    let tag = format!("{style:?}/dark={dark}/swap={swap}");
+                    let (_h1, _multi, total) =
+                        assert_dirty_preview_layout_compact(&surface, style, &tag);
+                    if swap == 2 {
+                        recorded_totals.push(total);
+                    }
+                    last_surface = Some(surface);
+                }
+
+                // Verify live link activation callback on mounted RichTextView label.
+                if let Some(surface) = last_surface {
+                    let opened_uris = Rc::new(RefCell::new(Vec::new()));
+                    let opened_paths = Rc::new(RefCell::new(Vec::new()));
+                    let cb = markdown::MarkdownCallbacks {
+                        on_open_uri: Some(Rc::new({
+                            let opened_uris = opened_uris.clone();
+                            move |uri| opened_uris.borrow_mut().push(uri)
+                        })),
+                        on_open_path: Some(Rc::new({
+                            let opened_paths = opened_paths.clone();
+                            move |path, line, col| opened_paths.borrow_mut().push((path, line, col))
+                        })),
+                    };
+                    let link_doc = markdown::prepare_markdown(
+                        "查看 [外链](https://example.test/q?a=1&b=2) 与 [源码](src/main.rs:8)。\n\n> 引用段落\n",
+                        false,
+                        markdown::RenderOptions {
+                            style,
+                            dark,
+                            content_width: 486.0,
+                            base_dir: Some(Path::new("/tmp/ws").to_path_buf()),
+                        },
+                        None,
+                    );
+                    let link_surface = markdown::mount_prepared(link_doc, None, cb);
+                    let first_label = link_surface.rich_views()[0].labels()[0];
+                    first_label.emit_by_name::<bool>(
+                        "activate-link",
+                        &[&"https://example.test/q?a=1&b=2"],
+                    );
+                    first_label.emit_by_name::<bool>("activate-link", &[&"src/main.rs:8"]);
+                    assert_eq!(
+                        opened_uris.borrow().as_slice(),
+                        ["https://example.test/q?a=1&b=2"]
+                    );
+                    assert_eq!(
+                        opened_paths.borrow().as_slice(),
+                        [(
+                            Path::new("/tmp/ws/src/main.rs").to_path_buf(),
+                            Some(8),
+                            None
+                        )]
+                    );
+                    drop(surface);
+                }
+                win.close();
+            }
+            assert_eq!(recorded_totals.len(), 2);
+            assert!(
+                (recorded_totals[0] - recorded_totals[1]).abs() <= 8,
+                "{style:?}: light ({}) and dark ({}) total heights diverged",
+                recorded_totals[0],
+                recorded_totals[1]
+            );
+        }
+
+        // Full Editor Preview -> Source (# LIVE_EDIT_HEADING\n) -> Preview height regression in Light & Dark.
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("01-preview.md");
+        std::fs::write(&md_path, PREVIEW_DOC_FIXTURE).unwrap();
+        let mut editor_totals = Vec::new();
+
+        for (dark, scheme) in [
+            (false, libadwaita::ColorScheme::ForceLight),
+            (true, libadwaita::ColorScheme::ForceDark),
+        ] {
+            style_mgr.set_color_scheme(scheme);
+            let worker = worker::Worker::new();
+            let win = gtk4::Window::builder()
+                .default_width(486)
+                .default_height(800)
+                .build();
+            let right_toggle = gtk4::ToggleButton::new();
+            let editor = editor::Editor::new(&worker, &win, &right_toggle);
+            win.set_child(Some(&editor.widget));
+            win.present();
+
+            editor.open(terminal::Location {
+                path: md_path.clone(),
+                line: None,
+                col: None,
+            });
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                editor.test_view_mode() == editor::ViewMode::Preview
+                    && editor
+                        .test_surface()
+                        .is_some_and(|s| s.widget.width() > 300 && s.widget.height() > 200)
+            });
+
+            // Switch to Source, prepend `# LIVE_EDIT_HEADING\n`, then toggle back to Preview.
+            editor.toggle_mode();
+            assert_eq!(editor.test_view_mode(), editor::ViewMode::Source);
+            editor.test_set_buffer_text(&edited);
+            pump_gtk_for(std::time::Duration::from_millis(40));
+            assert!(editor.test_is_dirty());
+            assert!(editor.test_header_title().starts_with("• "));
+
+            editor.toggle_mode();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                editor.test_view_mode() == editor::ViewMode::Preview
+                    && editor.test_surface().is_some_and(|surface| {
+                        surface.rich_views().first().is_some_and(|v| {
+                            v.plain_text().contains("LIVE_EDIT_HEADING") && v.widget.height() > 0
+                        })
+                    })
+            });
+            pump_gtk_for(std::time::Duration::from_millis(180));
+            let surface = editor
+                .test_surface()
+                .expect("remounted dirty preview surface");
+            let (_h1, _multi, total) = assert_dirty_preview_layout_compact(
+                &surface,
+                markdown::RenderStyle::Document,
+                &format!("Editor/dark={dark}"),
+            );
+            editor_totals.push(total);
+            assert!(editor.test_is_dirty());
+            assert!(editor.test_header_title().starts_with("• "));
+            win.close();
+        }
+        assert_eq!(editor_totals.len(), 2);
+        assert!(
+            (editor_totals[0] - editor_totals[1]).abs() <= 8,
+            "Editor light ({}) and dark ({}) dirty preview heights diverged",
+            editor_totals[0],
+            editor_totals[1]
+        );
+        style_mgr.set_color_scheme(libadwaita::ColorScheme::Default);
     });
 }

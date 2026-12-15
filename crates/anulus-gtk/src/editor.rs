@@ -449,6 +449,27 @@ impl Editor {
         self.set_view_mode(next);
     }
 
+    fn release_source_focus(&self) {
+        if self.view.has_focus()
+            && let Some(root) = self.widget.root()
+        {
+            if self.mode_toggle.is_visible() && self.mode_toggle.is_sensitive() {
+                self.mode_toggle.grab_focus();
+            } else {
+                root.set_focus(gtk4::Widget::NONE);
+            }
+        }
+    }
+
+    fn release_preview_focus(&self) {
+        if let Some(root) = self.widget.root()
+            && let Some(focused) = root.focus()
+            && focused.is_ancestor(&self.preview_host)
+        {
+            root.set_focus(gtk4::Widget::NONE);
+        }
+    }
+
     fn set_view_mode(self: &Rc<Self>, requested: ViewMode) {
         let effective = if requested == ViewMode::Preview && self.current_preview_kind().is_some() {
             ViewMode::Preview
@@ -459,11 +480,13 @@ impl Editor {
         self.update_mode_toggle();
         match effective {
             ViewMode::Preview => {
+                self.release_source_focus();
                 self.mode_stack.set_visible_child_name("preview");
                 self.refresh_preview();
             }
             ViewMode::Source => {
                 self.bump_preview();
+                self.release_preview_focus();
                 self.mode_stack.set_visible_child_name("source");
                 self.view.grab_focus();
             }
@@ -503,6 +526,8 @@ impl Editor {
     fn show_tree(&self) {
         self.bump();
         self.bump_preview();
+        self.release_source_focus();
+        self.release_preview_focus();
         self.controls(false, false);
         self.document.borrow_mut().take();
         self.surface.borrow_mut().take();
@@ -658,6 +683,11 @@ impl Editor {
         } else {
             ViewMode::Source
         };
+        let same_document = self
+            .document
+            .borrow()
+            .as_ref()
+            .is_some_and(|existing| existing.path == document.path);
         self.applying.set(true);
         self.buffer.set_text(&document.original);
         self.buffer.set_modified(false);
@@ -665,6 +695,9 @@ impl Editor {
         self.conflict.borrow_mut().take();
         self.banner.set_visible(false);
         *self.document.borrow_mut() = Some(document);
+        if !same_document {
+            self.preview_scroll.vadjustment().set_value(0.0);
+        }
         self.stack.set_visible_child_name("source");
         self.controls(true, previewable);
         self.save.set_tooltip_text(Some(text(Key::SaveBtn)));
@@ -674,11 +707,13 @@ impl Editor {
         self.update_mode_toggle();
         match mode {
             ViewMode::Preview => {
+                self.release_source_focus();
                 self.mode_stack.set_visible_child_name("preview");
                 self.refresh_preview();
             }
             ViewMode::Source => {
                 self.bump_preview();
+                self.release_preview_focus();
                 self.mode_stack.set_visible_child_name("source");
             }
         }
@@ -754,12 +789,18 @@ impl Editor {
                     on_open_uri: None,
                 };
                 let surface = Rc::new(markdown::mount_prepared(prepared, engine, callbacks));
+                this.release_preview_focus();
                 super::window::clear(&this.preview_host);
                 this.preview_host.append(&surface.widget);
                 let live_dark = adw::StyleManager::default().is_dark();
                 if live_dark != dark {
                     surface.apply_theme(live_dark);
                 }
+                let live_width = f64::from(this.preview_scroll.width());
+                if live_width > 120.0 {
+                    surface.relayout_to_width(live_width);
+                }
+                this.preview_host.queue_resize();
                 *this.surface.borrow_mut() = Some(surface);
             }
         ));
