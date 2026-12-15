@@ -20,47 +20,31 @@ id = "app/core/worker"
 path = "~/code/app-worker"
 level2 = "app/core"
 
+# ACP engine over stdio; Anulus mounts its per-session MCP server automatically.
 [engines.engine-a]
 program = "engine-a"
-# Optional explicit protocol adapter: "agy", "codex", "omp", or "generic".
+# Optional explicit adapter: "agy", "codex", "omp", or "generic".
 # adapter = "generic"
 # Optional per-engine override: "isolated" or "native".
 # home_mode = "native"
-tui_args = ["interactive"]
-exec_args = ["exec"]
+protocol = "acp"
+protocol_args = ["acp"]
 # Optional extra flags applied to VERIFY and read_only jobs.
-# read_only_args = ["--read-only"]
+protocol_read_only_args = ["--read-only"]
+protocol_model_arg = "--model"
+protocol_permission_mode = "interactive"
 # Optional Landlock override (defaults to true in isolated mode, false in native mode).
 # enforce_landlock = false
-model_arg = "--model"
-# Optional CLI flag for delivering the initial dispatched prompt.
-# initial_prompt_arg = "-i"
 default_family = "family-a"
 
-[engines.engine-a.pty_inject]
-bracketed_paste = true
-paste_submit_delay_ms = 120
-submit_byte = 0x0d
-idle_grace_ms = 3000
-
+# Codex app-server engine over stdio.
 [engines.engine-b]
 program = "engine-b"
+protocol = "codex"
+protocol_args = ["app-server", "--stdio"]
+codex_sandbox = "workspace-write"
+codex_approval_policy = "on-request"
 default_family = "family-b"
-
-# ACP and app-server use stdio and receive the Anulus MCP mount per session.
-# [engines.example-acp]
-# program = "example-agent"
-# protocol = "acp"
-# protocol_args = ["acp"]
-# protocol_read_only_args = ["--read-only"]
-# protocol_permission_mode = "interactive"
-#
-# [engines.example-codex]
-# program = "codex"
-# protocol = "codex"
-# protocol_args = ["app-server", "--stdio"]
-# codex_sandbox = "workspace-write"
-# codex_approval_policy = "on-request"
 
 [profiles]
 general = [{ engine = "engine-a", model = "family-a-2" }]
@@ -69,9 +53,6 @@ verify_cross = [{ engine = "engine-a" }, { engine = "engine-b" }]
 [[family_rules]]
 prefix = "family-a-"
 family = "family-a"
-
-[approval]
-indicator = true
 
 # Optional process-local proxy. Unmatched sessions inherit the environment.
 # [proxy]

@@ -1,6 +1,52 @@
 use super::*;
 use crate::{RuntimeSettings, ledger::TaskStatus};
+use anulus_agent::{AgentEvent, SessionState, TurnStatus};
 use std::sync::mpsc::RecvTimeoutError;
+
+const MOCK_ACP: &str = r#"import json, sys, time
+session = "engine-gui-mock"
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method = frame.get("method")
+    params = frame.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}},
+        }}), flush=True)
+    elif method in ("session/new", "session/load"):
+        print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
+            "sessionId": params.get("sessionId", session),
+            "models": {"currentModelId": "confirmed-mock"},
+        }}), flush=True)
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "burst":
+            for i in range(60):
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": session,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{i:04d}:" + "x" * 16 + "\n"}},
+                }}), flush=True)
+                if i < 10:
+                    time.sleep(0.002)
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "END-BURST"}},
+            }}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "RX " + text}},
+            }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
+            "stopReason": "end_turn",
+            "modelId": "confirmed-mock",
+            "usage": {"inputTokens": 4, "outputTokens": 2},
+        }}), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {}}), flush=True)
+        break
+"#;
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -34,34 +80,8 @@ impl Fixture {
             "tasks:\n  - id: TASK\n    title: Example task\n",
         )
         .unwrap();
-        let script = root.path().join("loop.py");
-        fs::write(
-            &script,
-            r#"import os, sys, time, tty
-tty.setraw(0)
-print("PTY-READY", flush=True)
-while True:
-    value = bytearray()
-    while True:
-        key = os.read(0, 1)
-        if not key:
-            sys.exit()
-        if key == b"\r":
-            break
-        value.extend(key)
-    if value == b"exit":
-        break
-    if value == b"burst":
-        for i in range(800):
-            print(f"{i:04d}:" + "x" * 800, flush=True)
-            if i < 20:
-                time.sleep(.002)
-        print("END-BURST", flush=True)
-    else:
-        print("RX " + value.decode().replace("\x1b[200~", "").replace("\x1b[201~", ""), flush=True)
-"#,
-        )
-        .unwrap();
+        let script = root.path().join("mock_acp.py");
+        fs::write(&script, MOCK_ACP).unwrap();
         let config = format!(
             r#"confirm_before_dispatch = true
 [level1]
@@ -79,7 +99,8 @@ level2 = "area"
 
 [engines.mock]
 program = "python3"
-tui_args = ["-u", {script:?}]
+protocol = "acp"
+protocol_args = ["-u", {script:?}]
 [profiles]
 general = [{{engine = "mock"}}]
 "#,
@@ -96,8 +117,8 @@ general = [{{engine = "mock"}}]
             .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
             .unwrap();
         wait(|| {
-            host.terminal_output(&parent)
-                .is_some_and(|output| String::from_utf8_lossy(&output).contains("PTY-READY"))
+            host.session_protocol(&parent)
+                .is_some_and(|proto| proto.state == SessionState::Ready)
         });
         Self { root, host, parent }
     }
@@ -127,30 +148,52 @@ general = [{{engine = "mock"}}]
 }
 
 #[test]
-fn gui_atomic_pty_subscription_keeps_tail_and_continuous_stream() {
+fn gui_atomic_event_subscription_replays_history_and_streams_turns() {
     let fixture = Fixture::new();
     fixture
         .host
-        .write_user(&fixture.parent, b"burst\r")
+        .submit_turn(&fixture.parent, "burst".into())
         .unwrap();
-    thread::sleep(Duration::from_millis(18));
-    let (mut data, receiver) = fixture
+    thread::sleep(Duration::from_millis(12));
+    let (mut events, receiver) = fixture
         .host
-        .subscribe_output_with_tail(&fixture.parent)
+        .subscribe_session_events(&fixture.parent)
         .unwrap();
-    assert!(data.starts_with(b"PTY-READY\n"));
-    while !data.ends_with(b"END-BURST\n") {
+    while !events.iter().any(|event| {
+        matches!(
+            event,
+            HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                status: TurnStatus::Completed,
+                ..
+            })
+        )
+    }) {
         match receiver.recv_timeout(Duration::from_secs(5)) {
-            Ok(chunk) => data.extend(chunk),
+            Ok(event) => events.push(event),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                panic!("PTY output incomplete")
+                panic!("structured session event stream incomplete")
             }
         }
     }
-    let expected = (0..800)
-        .map(|index| format!("{index:04}:{}\n", "x".repeat(800)))
+    assert!(events.iter().any(|event| matches!(
+        event,
+        HostSessionEvent::TurnSubmitted {
+            text,
+            origin: TurnOrigin::User,
+            ..
+        } if text == "burst"
+    )));
+    let collected: String = events
+        .iter()
+        .filter_map(|event| match event {
+            HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let expected = (0..60)
+        .map(|index| format!("{index:04}:{}\n", "x".repeat(16)))
         .collect::<String>();
-    assert_eq!(data, format!("PTY-READY\n{expected}END-BURST\n").as_bytes());
+    assert_eq!(collected, format!("{expected}END-BURST"));
 }
 
 #[test]
@@ -208,12 +251,12 @@ fn gui_overview_signoff_and_exit_retry_release_locks() {
             .iter()
             .find(|session| session.session_id == first_session)
             .unwrap()
-            .pty
+            .protocol
             .exit
             .is_some()
     );
     assert!(!host.state.lock().unwrap().registry.contains(&first_session));
-    let (_, receiver) = host.subscribe_output_with_tail(&first_session).unwrap();
+    let (_, receiver) = host.subscribe_session_events(&first_session).unwrap();
     assert!(matches!(
         receiver.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Disconnected)
@@ -251,27 +294,6 @@ fn gui_overview_signoff_and_exit_retry_release_locks() {
             .total_runs,
         2
     );
-}
-
-#[test]
-fn gui_forced_delivery_clears_busy_override_and_submits_once() {
-    let fixture = Fixture::new();
-    let host = &fixture.host;
-    {
-        let mut state = host.state.lock().unwrap();
-        let session = state.pool.get_mut(&fixture.parent).unwrap();
-        session.set_interaction(true, true, Some(true));
-        session.enqueue("receipt".into()).unwrap();
-    }
-    assert!(host.session_snapshot(&fixture.parent).unwrap().busy);
-    host.deliver_pending(&fixture.parent).unwrap();
-    wait(|| {
-        host.terminal_output(&fixture.parent)
-            .is_some_and(|tail| String::from_utf8_lossy(&tail).contains("RX receipt"))
-    });
-    let snapshot = host.session_snapshot(&fixture.parent).unwrap();
-    assert!(!snapshot.needs_manual_submit);
-    assert_eq!(snapshot.pending_inbox_count, 0);
 }
 
 #[test]
@@ -340,7 +362,7 @@ fn gui_settings_round_trip_and_invalid_edits_leave_file_in_place() {
 }
 
 #[test]
-fn gui_write_user_bypasses_state_lock_and_ledger_cache_tracks_changes() {
+fn gui_labels_ledger_cache_and_exited_session_cap_work_together() {
     let fixture = Fixture::new();
     let host = &fixture.host;
     let mut labeled_req = SessionRequest::new(Role::L1, "root", "general");
@@ -353,19 +375,6 @@ fn gui_write_user_bypasses_state_lock_and_ledger_cache_tracks_changes() {
         .find(|session| session.session_id == labeled_id)
         .unwrap();
     assert_eq!(labeled.label.as_deref(), Some("主控会话"));
-
-    // Hold the main State mutex while another thread sends interactive keystrokes.
-    let state_guard = host.state.lock().unwrap();
-    let handle = host.input_handle(&fixture.parent).unwrap();
-    let writer = thread::spawn(move || {
-        handle.write_user(b"ping-lock-free\r").unwrap();
-    });
-    writer.join().unwrap();
-    drop(state_guard);
-    wait(|| {
-        host.terminal_output(&fixture.parent)
-            .is_some_and(|tail| String::from_utf8_lossy(&tail).contains("RX ping-lock-free"))
-    });
 
     // Record an event, verify cache reads once and reuses cached parse when file is unchanged.
     host.record_human_event(
@@ -425,7 +434,7 @@ fn gui_write_user_bypasses_state_lock_and_ledger_cache_tracks_changes() {
             let mut item = template.clone();
             let id = format!("exited_{index:03}");
             item.session_id = id.clone();
-            state.record_exited(id, (item, Vec::new(), None));
+            state.record_exited(id, (item, Vec::new()));
         }
         assert_eq!(state.exited.len(), MAX_EXITED_SESSIONS);
         assert!(!state.exited.contains_key("exited_000"));
@@ -455,19 +464,8 @@ fn gui_overview_tracks_pending_and_active_handoff_sessions() {
         "# Phenomenon\n",
     )
     .unwrap();
-    let script = root.path().join("loop.py");
-    fs::write(
-        &script,
-        r#"import os, sys, tty
-tty.setraw(0)
-print("PTY-READY", flush=True)
-while True:
-    ch = os.read(0, 1)
-    if not ch:
-        break
-"#,
-    )
-    .unwrap();
+    let script = root.path().join("mock_acp.py");
+    fs::write(&script, MOCK_ACP).unwrap();
     let config_text = format!(
         r#"confirm_before_dispatch = true
 [level1]
@@ -485,7 +483,8 @@ path = "repo"
 level2 = "target"
 [engines.mock]
 program = "python3"
-tui_args = ["-u", {script:?}]
+protocol = "acp"
+protocol_args = ["-u", {script:?}]
 [profiles]
 general = [{{engine = "mock"}}]
 "#
@@ -506,8 +505,8 @@ general = [{{engine = "mock"}}]
         ))
         .unwrap();
     wait(|| {
-        host.terminal_output(&origin)
-            .is_some_and(|out| String::from_utf8_lossy(&out).contains("PTY-READY"))
+        host.session_protocol(&origin)
+            .is_some_and(|proto| proto.state == SessionState::Ready)
     });
     let identity = Identity {
         session_id: origin.clone(),

@@ -1,8 +1,12 @@
 use anulus_core::config::{
-    Config, ProxyOverride, ProxyPlan, apply_proxy_to_command, resolve_proxy_plan,
+    Config, ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile, proxy::apply_proxy_to_protocol,
+    resolve_proxy_plan,
 };
-use portable_pty::CommandBuilder;
-use std::{ffi::OsStr, process::Command};
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    process::Command,
+};
 
 #[test]
 fn engine_model_family_priority_overrides_and_system_inheritance() {
@@ -133,41 +137,12 @@ enabled = false
         resolve_proxy_plan(&config.proxy, "engine-b", None, None, None, &FollowRules).unwrap(),
         ProxyPlan::Direct
     ));
-
-    let mut command = CommandBuilder::new("true");
-    for key in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-    ] {
-        command.env(key, "original");
-    }
-    apply_proxy_to_command(&mut command, &ProxyPlan::Inherit);
-    assert_eq!(command.get_env("https_proxy"), Some(OsStr::new("original")));
-    apply_proxy_to_command(&mut command, &ProxyPlan::Direct);
-    for key in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-    ] {
-        assert_eq!(command.get_env(key), None);
-    }
 }
 
 #[test]
-fn proxy_assembly_composes_wrapper_shell_and_preserves_untrusted_argv() {
+fn protocol_proxy_assembly_executes_wrapper_shell_and_preserves_untrusted_argv() {
     let root = tempfile::tempdir().unwrap();
-    let profile = toml::from_str(
+    let profile: ProxyProfile = toml::from_str(
         r#"
 pre_command = "export PRE_RAN=pre"
 wrapper = ["sh", "-c", "export WRAPPER_RAN=wrapper; exec \"$@\"", "example-wrapper"]
@@ -177,33 +152,47 @@ NO_PROXY = "example.invalid,localhost"
 "#,
     )
     .unwrap();
-    let mut command = CommandBuilder::new("sh");
     let tricky = [
         "white space",
         "quotes \"' 中文",
         concat!("$", "(touch unintended)"),
         "; touch unintended",
     ];
-    command.args([
-        "-c",
-        r#"printf '%s\n' "$PRE_RAN" "$WRAPPER_RAN" "$HTTPS_PROXY" "$NO_PROXY" "$no_proxy" "$@""#,
-        "example",
+    let mut args = vec![
+        OsString::from("-c"),
+        OsString::from(
+            r#"printf '%s\n' "$PRE_RAN" "$WRAPPER_RAN" "$HTTPS_PROXY" "$NO_PROXY" "$no_proxy" "$@""#,
+        ),
+        OsString::from("example"),
+    ];
+    args.extend(tricky.iter().map(OsString::from));
+    let parent = BTreeMap::from([
+        (
+            OsString::from("NO_PROXY"),
+            OsString::from("inherited.invalid"),
+        ),
+        (OsString::from("no_proxy"), OsString::from("::1")),
     ]);
-    command.args(tricky);
-    command.env("NO_PROXY", "inherited.invalid");
-    command.env("no_proxy", "::1");
-    apply_proxy_to_command(&mut command, &ProxyPlan::Enabled(profile));
-    let argv = command.get_argv();
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(root.path())
-        .envs(
-            command
-                .iter_extra_env_as_str()
-                .map(|(key, value)| (key.to_owned(), value.to_owned())),
-        )
-        .output()
-        .unwrap();
+    let spec = apply_proxy_to_protocol(
+        "sh".into(),
+        args,
+        &ProxyPlan::Enabled(profile),
+        &parent,
+        BTreeMap::new(),
+    );
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args).current_dir(root.path());
+    for (key, value) in &spec.env {
+        match value {
+            Some(v) => {
+                cmd.env(key, v);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    let output = cmd.output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -228,8 +217,6 @@ NO_PROXY = "example.invalid,localhost"
 
 #[test]
 fn protocol_proxy_preserves_argv_and_protects_loopback_in_both_spellings() {
-    use anulus_core::config::{ProxyConfig, ProxyProfile, proxy::apply_proxy_to_protocol};
-    use std::{collections::BTreeMap, ffi::OsString};
     let parent = BTreeMap::from([
         (
             OsString::from("NO_PROXY"),

@@ -403,7 +403,6 @@ impl State {
                 workspace: &job.target,
                 cwd: &job.cwd,
                 stack: &job.stack,
-                mode: LaunchMode::Tui,
                 proxy_override: &job.proxy,
                 chain: &job.chain,
                 job: Some(job),

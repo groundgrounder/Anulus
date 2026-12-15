@@ -97,7 +97,7 @@ impl LedgerCache {
     }
 }
 
-/// Read the ledgers from the configured planning workspaces, without a host or PTY.
+/// Read the ledgers from the configured planning workspaces without starting a host.
 pub fn read_configured_ledgers(
     config: &Config,
     workspace: Option<&str>,
@@ -229,9 +229,7 @@ impl State {
                 job_id: &job.id,
                 brief_version: job.version,
                 awaiting_approval: job.phase == Phase::AwaitingApproval
-                    || self
-                        .live_snapshot(&job.session_id)
-                        .is_some_and(|snapshot| snapshot.awaiting_approval),
+                    || self.awaiting_approval(&job.session_id),
             })
             .collect();
         let snapshots: Vec<_> = jobs.iter().map(|job| {
@@ -239,8 +237,11 @@ impl State {
             let observed = if job.phase == Phase::Complete { recorded.unwrap_or_default() } else {
                 self.live_observability(&job.session_id).or(recorded).unwrap_or_default()
             };
-            let pty_snapshot = self.live_snapshot(&job.session_id);
             let protocol = self.protocol_overview(&job.session_id);
+            let awaiting = job.phase == Phase::AwaitingApproval
+                || protocol
+                    .as_ref()
+                    .is_some_and(|item| !item.pending_approvals.is_empty());
             json!({
                 "job_id":job.id, "task_id":job.task, "workspace":job.workspace, "target_workspace":job.target,
                 "origin_workspace":job.handoff.as_ref().map(|meta| meta.origin.as_str()),
@@ -251,8 +252,8 @@ impl State {
                 "batch_id":job.batch, "parent_job_id":job.parent, "access_mode":(job.role != Role::L2Handoff).then_some(job.access),
                 "session_id":job.session_id,"engine_session_id":observed.engine_session_id,
                 "engine":job.stack.engine,"model":observed.model, "requested_model":job.stack.model,
-                "call_chain":job.chain, "pty":pty_snapshot, "protocol":protocol, "usage":observed.usage,
-                "awaiting_approval":job.phase == Phase::AwaitingApproval || pty_snapshot.as_ref().is_some_and(|pty| pty.awaiting_approval),
+                "call_chain":job.chain, "protocol":protocol, "usage":observed.usage,
+                "awaiting_approval":awaiting,
                 "outcome":job.result.as_ref().map(|result| json!({
                     "status":result.wire_status(),"reason_code":result.reason,"summary":result.summary,"report_path":result.report,
                     "l3_report":result.l3_report, "verify_report":result.verify_report,
@@ -300,11 +301,11 @@ impl State {
                 }
             })
             .filter_map(|(id, session)| {
-                let snapshot = self.live_snapshot(id)?;
+                let protocol = self.protocol_overview(id)?;
                 let observed = self.live_observability(id).unwrap_or_default();
                 Some(
                     json!({"session_id":id, "label":session.label, "role":session.role, "workspace":session.workspace,
-                "job_id":session.job_id, "call_chain":session.chain, "pty":snapshot, "protocol":self.protocol_overview(id),
+                "job_id":session.job_id, "call_chain":session.chain, "protocol":protocol,
                 "engine_session_id":observed.engine_session_id, "model":observed.model, "usage":observed.usage}),
                 )
             })

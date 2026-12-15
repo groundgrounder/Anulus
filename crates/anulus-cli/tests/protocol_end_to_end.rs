@@ -194,10 +194,7 @@ fail = [{{engine = "fail"}}]
                 .unwrap()
                 .sessions
                 .into_iter()
-                .find(|session| {
-                    session.session_id == id
-                        && session.protocol.as_ref().is_some_and(|p| p.state == state)
-                })
+                .find(|session| session.session_id == id && session.protocol.state == state)
         });
     }
 
@@ -431,7 +428,7 @@ fn hot_reply_queues_when_busy_and_abort_revokes_and_reaps() {
                 assert_eq!(
                     fixture
                         .host()
-                        .session_snapshot(&session)
+                        .session_protocol(&session)
                         .unwrap()
                         .pending_inbox_count,
                     1
@@ -481,11 +478,12 @@ fn native_approval_cancel_and_cold_resume_through_host_api() {
             }
         };
         assert!(
-            fixture
+            !fixture
                 .host()
-                .session_snapshot(&session)
+                .session_protocol(&session)
                 .unwrap()
-                .awaiting_approval
+                .pending_approvals
+                .is_empty()
         );
         fixture
             .host()

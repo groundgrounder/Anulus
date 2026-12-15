@@ -5,7 +5,6 @@ use crate::{
     guardrails::{check_retry_limit, validate_outcome},
     ledger::{HeaderKind, LightHeader, ensure_light_header},
     routing::{UNKNOWN_FAMILY, select_verify_candidate},
-    runtime::PtyExit,
 };
 
 impl State {
@@ -191,19 +190,14 @@ impl State {
                     json!(request.whitelist_additions),
                     line_text(&request.message)
                 );
-                if let Some(session) = self.protocols.get(&job.session_id) {
-                    session.validate(&envelope)?;
-                } else {
-                    self.pool
-                        .get(&job.session_id)
-                        .ok_or_else(|| HostError::invalid("blocked PTY is no longer available"))?
-                        .validate_envelope(&envelope)
-                        .map_err(HostError::operation)?;
-                }
+                self.protocols
+                    .get(&job.session_id)
+                    .ok_or_else(|| HostError::invalid("blocked session is no longer available"))?
+                    .validate(&envelope)?;
                 let mut event = self.job_event(&job, EventKind::Replied, None)?;
                 event.summary = Some(request.message);
                 self.append(&job.workspace, &event)?;
-                self.enqueue_message(&job.session_id, envelope)?;
+                self.enqueue_message(&job.session_id, envelope, TurnOrigin::Reply)?;
                 let live = self.jobs.get_mut(&job.id).expect("job exists");
                 live.phase = Phase::Running;
                 live.result = None;
@@ -217,7 +211,7 @@ impl State {
                     self.job_event(&job, EventKind::Aborted, Some(self.observed(&job)))?;
                 event.summary = Some(request.message.clone());
                 event.reason_code = Some(ReasonCode::HumanGate);
-                if self.live_snapshot(&job.session_id).is_some() {
+                if self.protocols.contains_key(&job.session_id) {
                     self.kill_live_session(&job.session_id)?;
                 }
                 self.registry.revoke(&job.session_id);
@@ -232,7 +226,7 @@ impl State {
         }
     }
 
-    pub(super) fn on_exit(&mut self, id: &str, exit: PtyExit) -> Result<()> {
+    pub(super) fn on_exit(&mut self, id: &str, exit: SessionExit) -> Result<()> {
         let Some(job) = self
             .sessions
             .get(id)
@@ -244,17 +238,13 @@ impl State {
             return Ok(());
         };
         let observed = self.observed(&job);
-        let summary = if self.protocols.contains_key(id) {
-            "Protocol session exited without a valid terminal outcome"
-        } else {
-            "PTY exited without a valid terminal outcome"
-        };
+        let summary = "Protocol session exited without a valid terminal outcome";
         let mut event = self.job_event(&job, EventKind::Failed, Some(observed.clone()))?;
         event.exit_code = exit.exit_code;
-        event.signal = exit.signal_number();
+        event.signal = exit.signal;
         event.reason_code = Some(ReasonCode::EnvIssue);
         event.summary = Some(match exit.signal {
-            Some(signal) => format!("{summary} ({signal})"),
+            Some(signal) => format!("{summary} (signal {signal})"),
             None => summary.into(),
         });
         self.append(&job.workspace, &event)?;
@@ -265,7 +255,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn finish_unlogged_exit(&mut self, id: &str, exit: PtyExit) {
+    pub(super) fn finish_unlogged_exit(&mut self, id: &str, exit: SessionExit) {
         if let Some(job) = self
             .sessions
             .get(id)
@@ -278,7 +268,7 @@ impl State {
                 "Session exited and its outcome could not be written to the ledger",
             );
             result.observed = self.observed(job);
-            result.details = json!({"exit_code": exit.exit_code, "signal": exit.signal_number()});
+            result.details = json!({"exit_code": exit.exit_code, "signal": exit.signal});
             self.finish(&job_id, result);
         }
     }
@@ -342,9 +332,6 @@ impl State {
         self.locks.release(&job.id);
         if let Some(protocol) = self.protocols.get(&job.session_id) {
             protocol.close(false);
-        } else if self.pool.get(&job.session_id).is_some() {
-            self.retired
-                .insert(job.session_id.clone(), Instant::now() + RETIRE_GRACE);
         }
     }
 
@@ -447,7 +434,6 @@ impl State {
             let child = self.jobs[&child_id].clone();
             self.registry.revoke(&child.session_id);
             self.locks.release(&child.id);
-            self.retired.remove(&child.session_id);
             let observed = self.observed(&child);
             self.pending_outcomes.remove(&child.id);
             let _ = self.kill_live_session(&child.session_id);
@@ -471,24 +457,24 @@ impl State {
     }
 
     fn notify(&mut self, session_id: &str, envelope: String) {
-        if (self.protocols.contains_key(session_id) || self.pool.get(session_id).is_some())
-            && let Err(error) = self.enqueue_message(session_id, envelope)
+        if self.protocols.contains_key(session_id)
+            && let Err(error) = self.enqueue_message(session_id, envelope, TurnOrigin::Receipt)
         {
             self.diagnostics
                 .insert(session_id.into(), error.to_string());
         }
     }
 
-    fn enqueue_message(&mut self, session_id: &str, envelope: String) -> Result<()> {
-        if let Some(session) = self.protocols.get(session_id) {
-            session.enqueue(envelope)
-        } else {
-            self.pool
-                .get_mut(session_id)
-                .ok_or_else(|| HostError::invalid("session is no longer active"))?
-                .enqueue(envelope)
-                .map_err(HostError::operation)
-        }
+    fn enqueue_message(
+        &mut self,
+        session_id: &str,
+        envelope: String,
+        origin: TurnOrigin,
+    ) -> Result<()> {
+        self.protocols
+            .get(session_id)
+            .ok_or_else(|| HostError::invalid("session is no longer active"))?
+            .enqueue(envelope, origin)
     }
 
     pub(super) fn record(&mut self, identity: &Identity, request: Record) -> Result<Value> {

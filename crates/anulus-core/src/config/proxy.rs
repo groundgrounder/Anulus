@@ -2,7 +2,6 @@
 
 use super::{ConfigError, EngineConfig, nonblank};
 use crate::paths::identifier;
-use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -21,7 +20,6 @@ const PROXY_KEYS: [&str; 8] = [
     "ftp_proxy",
 ];
 const BYPASS_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
-const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -228,73 +226,6 @@ pub fn resolve_proxy_plan(
 
 fn normalized_model(model: &str) -> &str {
     model.trim().rsplit('/').next().unwrap_or_default()
-}
-
-pub fn apply_proxy_to_command(command: &mut CommandBuilder, plan: &ProxyPlan) {
-    let profile = match plan {
-        ProxyPlan::Inherit => return,
-        ProxyPlan::Direct => {
-            for key in PROXY_KEYS.into_iter().chain(BYPASS_KEYS) {
-                command.env_remove(key);
-            }
-            return;
-        }
-        ProxyPlan::Enabled(profile) => profile,
-    };
-    let mut argv = profile
-        .wrapper
-        .iter()
-        .map(OsStr::new)
-        .chain(command.get_argv().iter().map(|arg| arg.as_os_str()))
-        .map(OsStr::to_os_string)
-        .collect::<Vec<_>>();
-    if let Some(pre_command) = &profile.pre_command {
-        // The script is local configuration. Engine arguments are positional.
-        argv.splice(
-            ..0,
-            [
-                "sh".into(),
-                "-c".into(),
-                proxy_script(pre_command),
-                "anulus-proxy".into(),
-            ],
-        );
-    }
-    *command.get_argv_mut() = argv;
-    let mut bypass = Vec::<String>::new();
-    for key in BYPASS_KEYS {
-        let inherited = command.get_env(key).and_then(OsStr::to_str);
-        let configured = profile.env.get(key).map(String::as_str);
-        for value in inherited
-            .into_iter()
-            .chain(configured)
-            .flat_map(|values| values.split(','))
-        {
-            let value = value.trim();
-            if !value.is_empty()
-                && !bypass
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(value))
-            {
-                bypass.push(value.to_owned());
-            }
-        }
-    }
-    for (key, value) in &profile.env {
-        command.env(key, value);
-    }
-    for address in LOOPBACK {
-        if !bypass
-            .iter()
-            .any(|value| value.eq_ignore_ascii_case(address))
-        {
-            bypass.push(address.to_owned());
-        }
-    }
-    let bypass = bypass.join(",");
-    for key in BYPASS_KEYS {
-        command.env(key, &bypass);
-    }
 }
 
 pub struct ProtocolProxyLaunch {

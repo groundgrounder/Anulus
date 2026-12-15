@@ -10,7 +10,7 @@
       fonts = with pkgs; [ noto-fonts noto-fonts-cjk-sans ];
       fontsConf = pkgs.makeFontsConf { fontDirectories = fonts; };
       desktop = with pkgs; [
-        gtk4 libadwaita vte-gtk4 pango cairo fontconfig glib librsvg
+        gtk4 libadwaita pango cairo fontconfig glib librsvg
         gsettings-desktop-schemas adwaita-icon-theme hicolor-icon-theme
       ] ++ fonts;
       dataDirs = with pkgs;

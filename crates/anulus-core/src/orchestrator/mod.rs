@@ -1,4 +1,4 @@
-//! The host owns authentication, the live PTYs and the dispatch state machine.
+//! The host owns authentication, structured protocol sessions, and the dispatch state machine.
 
 mod dispatch;
 mod git;
@@ -12,26 +12,22 @@ pub use overview::{
     BatchOverview, HostOverview, PendingDispatch, SessionOverview, TaskOverview, WorkspaceOverview,
 };
 pub use status::read_configured_ledgers;
-pub use structured::{HostSessionEvent, ProtocolSessionOverview};
+pub use structured::{HostSessionEvent, ProtocolSessionOverview, SessionExit, TurnOrigin};
 use structured::{ProtocolLaunch, ProtocolSession};
 
 use crate::{
     Config, GuardrailError, Role,
     bus::{Bus, Credentials, Identity, Registry, random_hex, unauthorized},
-    config::{ProtocolKind, ProxyOverride, TaskPaths, resolve_proxy_plan},
-    engines::{EngineLaunchPlan, LaunchOptions, Observability},
+    config::{ProxyOverride, TaskPaths, resolve_proxy_plan},
+    engines::{Observability, build_session_prompt},
     guardrails::{
         BriefVersion, DispatchKind, OutcomeStatus, Tool, WorkspaceLockTable, check_permission,
     },
     ledger::{AccessMode, Event, EventKind, ReasonCode, Tier},
     paths::{identifier, resolve_under},
-    routing::{
-        LaunchMode, SelectedStack, StackCandidate, classify_model_family, select_l3_candidate,
-    },
-    runtime::{PtyInputHandle, PtyPool, PtySession, PtySnapshot},
+    routing::{SelectedStack, StackCandidate, classify_model_family, select_l3_candidate},
 };
 use chrono::{DateTime, Utc};
-use portable_pty::PtySize;
 use protocol::{Dispatch, Handoff, NotifyMode, Outcome, Record, Reply, Status};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -49,7 +45,6 @@ use std::{
 
 const TICK: Duration = Duration::from_millis(25);
 const EXIT_ATTEMPTS: u8 = 3;
-const RETIRE_GRACE: Duration = Duration::from_millis(500);
 pub(crate) const MAX_EXITED_SESSIONS: usize = 64;
 
 #[derive(Clone)]
@@ -58,7 +53,6 @@ pub struct HostOptions {
     pub mcp_program: PathBuf,
     /// Root containing the installed level1-core, level2-core, level3-core and verify-core skills.
     pub skills_root: PathBuf,
-    pub pty_size: PtySize,
 }
 
 impl HostOptions {
@@ -67,12 +61,6 @@ impl HostOptions {
             host: host.into(),
             mcp_program,
             skills_root,
-            pty_size: PtySize {
-                rows: 36,
-                cols: 120,
-                pixel_width: 0,
-                pixel_height: 0,
-            },
         }
     }
 }
@@ -81,7 +69,6 @@ pub struct SessionRequest {
     pub role: Role,
     pub workspace: String,
     pub profile: String,
-    pub mode: LaunchMode,
     pub stack_override: Vec<StackCandidate>,
     pub model_override: Option<String>,
     pub proxy_override: ProxyOverride,
@@ -94,7 +81,6 @@ impl SessionRequest {
             role,
             workspace: workspace.into(),
             profile: profile.into(),
-            mode: LaunchMode::Tui,
             stack_override: Vec::new(),
             model_override: None,
             proxy_override: ProxyOverride::FollowRules,
@@ -146,7 +132,6 @@ type Result<T> = std::result::Result<T, HostError>;
 pub struct AnulusHost {
     bus: Option<Bus>,
     state: Arc<Mutex<State>>,
-    writers: Arc<Mutex<BTreeMap<String, PtyInputHandle>>>,
     stopping: Arc<AtomicBool>,
     supervisor: Option<JoinHandle<()>>,
 }
@@ -156,23 +141,18 @@ impl AnulusHost {
         if !identifier(&options.host)
             || !options.mcp_program.is_absolute()
             || !options.skills_root.is_absolute()
-            || options.pty_size.rows == 0
-            || options.pty_size.cols == 0
         {
             return Err(HostError::invalid(
-                "host requires a valid host ID, absolute executable and skills paths, and a nonzero PTY size",
+                "host requires a valid host ID and absolute executable and skills paths",
             ));
         }
         let registry = Arc::new(Registry::default());
-        let writers = Arc::new(Mutex::new(BTreeMap::new()));
         let state = Arc::new(Mutex::new(State {
             config,
             options,
             registry: registry.clone(),
-            writers: writers.clone(),
             bus_address: String::new(),
             locks: WorkspaceLockTable::default(),
-            pool: PtyPool::default(),
             protocols: BTreeMap::new(),
             agent_runtime: Arc::new(anulus_agent::AgentRuntime::new()),
             discarded_protocols: Vec::new(),
@@ -183,7 +163,6 @@ impl AnulusHost {
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             batches: BTreeMap::new(),
-            retired: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
             ledger_cache: Mutex::new(status::LedgerCache::default()),
         }));
@@ -210,7 +189,6 @@ impl AnulusHost {
         Ok(Self {
             bus: Some(bus),
             state,
-            writers,
             stopping,
             supervisor: Some(supervisor),
         })
@@ -284,7 +262,6 @@ impl AnulusHost {
             workspace: &request.workspace,
             cwd: &cwd,
             stack: &stack,
-            mode: request.mode,
             proxy_override: &request.proxy_override,
             chain: &chain,
             job: None,
@@ -300,7 +277,7 @@ impl AnulusHost {
             .lock()
             .unwrap()
             .protocol_session(session_id)?
-            .enqueue(text)
+            .enqueue(text, TurnOrigin::User)
     }
 
     pub fn cancel_turn(&self, session_id: &str) -> Result<()> {
@@ -335,117 +312,26 @@ impl AnulusHost {
         if let Some(session) = state.protocols.get(session_id) {
             return Some(session.subscribe());
         }
-        state
-            .exited
-            .get(session_id)
-            .and_then(|(_, _, history)| history.as_ref())
-            .map(|history| {
-                let (_, receiver) = std::sync::mpsc::channel();
-                (history.clone(), receiver)
-            })
+        state.exited.get(session_id).map(|(_, history)| {
+            let (_, receiver) = std::sync::mpsc::channel();
+            (history.clone(), receiver)
+        })
     }
 
     pub fn confirm_dispatch(&self, job_id: &str, allow: bool) -> Result<Value> {
         self.state.lock().unwrap().confirm(job_id, allow)
     }
 
-    pub fn session_snapshot(&self, id: &str) -> Option<PtySnapshot> {
-        self.state.lock().unwrap().live_snapshot(id)
+    pub fn session_protocol(&self, id: &str) -> Option<ProtocolSessionOverview> {
+        self.state.lock().unwrap().protocol_overview(id)
     }
 
     pub fn session_observability(&self, id: &str) -> Option<Observability> {
-        let state = self.state.lock().unwrap();
-        state.live_observability(id)
-    }
-
-    pub fn terminal_output(&self, id: &str) -> Option<Vec<u8>> {
-        self.state
-            .lock()
-            .unwrap()
-            .pool
-            .get(id)
-            .map(PtySession::output_tail)
-    }
-
-    pub fn subscribe_output(&self, id: &str) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
-        self.state
-            .lock()
-            .unwrap()
-            .pool
-            .get(id)
-            .map(PtySession::subscribe_output)
-    }
-
-    pub fn subscribe_output_with_tail(
-        &self,
-        id: &str,
-    ) -> Option<(Vec<u8>, std::sync::mpsc::Receiver<Vec<u8>>)> {
-        let state = self.state.lock().unwrap();
-        if let Some(session) = state.pool.get(id) {
-            return Some(session.subscribe_output_with_tail());
-        }
-        state.exited.get(id).map(|(_, tail, _)| {
-            let (_, receiver) = std::sync::mpsc::channel();
-            (tail.clone(), receiver)
-        })
-    }
-
-    pub fn resize(&self, id: &str, size: PtySize) -> Result<()> {
-        self.with_session(id, |session| {
-            session.resize(size).map_err(HostError::operation)
-        })
-    }
-
-    pub fn write_user(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        let handle = self
-            .writers
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .ok_or_else(|| HostError::invalid("unknown live session"))?;
-        handle.write_user(bytes).map_err(HostError::operation)
-    }
-
-    pub fn input_handle(&self, id: &str) -> Option<PtyInputHandle> {
-        self.writers.lock().unwrap().get(id).cloned()
+        self.state.lock().unwrap().live_observability(id)
     }
 
     pub fn kill_session(&self, id: &str) -> Result<()> {
         self.state.lock().unwrap().kill_live_session(id)
-    }
-
-    pub fn set_interaction(
-        &self,
-        id: &str,
-        editor_empty: bool,
-        focused: bool,
-        busy: Option<bool>,
-    ) -> Result<()> {
-        self.with_session(id, |session| {
-            session.set_interaction(editor_empty, focused, busy);
-            Ok(())
-        })
-    }
-
-    pub fn deliver_pending(&self, id: &str) -> Result<()> {
-        self.with_session(id, |session| {
-            session.force_delivery();
-            Ok(())
-        })
-    }
-
-    fn with_session<T>(
-        &self,
-        id: &str,
-        action: impl FnOnce(&mut PtySession) -> Result<T>,
-    ) -> Result<T> {
-        let mut state = self.state.lock().unwrap();
-        let session = state
-            .pool
-            .get_mut(id)
-            .ok_or_else(|| HostError::invalid("unknown live session"))?;
-        action(session)
     }
 }
 
@@ -490,7 +376,6 @@ struct SessionLaunch<'a> {
     workspace: &'a str,
     cwd: &'a Path,
     stack: &'a SelectedStack,
-    mode: LaunchMode,
     proxy_override: &'a ProxyOverride,
     chain: &'a [String],
     job: Option<&'a Job>,
@@ -577,14 +462,14 @@ struct Batch {
     notified: bool,
 }
 
+type ExitedSession = (SessionOverview, Vec<HostSessionEvent>);
+
 struct State {
     config: Config,
     options: HostOptions,
     registry: Arc<Registry>,
-    writers: Arc<Mutex<BTreeMap<String, PtyInputHandle>>>,
     bus_address: String,
     locks: WorkspaceLockTable,
-    pool: PtyPool,
     protocols: BTreeMap<String, ProtocolSession>,
     agent_runtime: Arc<anulus_agent::AgentRuntime>,
     discarded_protocols: Vec<ProtocolSession>,
@@ -595,12 +480,9 @@ struct State {
     exit_retries: BTreeMap<String, (u8, Instant)>,
     jobs: BTreeMap<String, Job>,
     batches: BTreeMap<(String, String), Batch>,
-    retired: BTreeMap<String, Instant>,
     diagnostics: BTreeMap<String, String>,
     ledger_cache: Mutex<status::LedgerCache>,
 }
-
-type ExitedSession = (SessionOverview, Vec<u8>, Option<Vec<HostSessionEvent>>);
 
 impl State {
     fn call(&mut self, identity: &Identity, tool: Tool, args: Value) -> Value {
@@ -628,18 +510,13 @@ impl State {
             workspace,
             cwd,
             stack,
-            mode,
             proxy_override,
             chain,
             job,
             label,
-            external_id,
+            external_id: _,
         } = launch;
         let engine = &self.config.engines[&stack.engine];
-        let kind = engine.effective_protocol();
-        if kind == ProtocolKind::Pty && external_id.is_some() {
-            return Err(HostError::invalid("cold resume requires a protocol engine"));
-        }
         let credentials = Credentials::issue(id, role, workspace).map_err(HostError::operation)?;
         let mut env = credentials.environment(&self.bus_address);
         let skill = match role {
@@ -710,10 +587,8 @@ impl State {
             proxy_override,
         )
         .map_err(HostError::operation)?;
-        let adapter = self.config.effective_adapter(&stack.engine);
-        let home_mode = self.config.effective_home_mode(&stack.engine);
         let prompt = job.map(|job| {
-            let mut text = EngineLaunchPlan::build_session_prompt(role, cwd, &env);
+            let mut text = build_session_prompt(role, cwd, &env);
             if role == Role::L2Handoff
                 && let Some(summary) = job
                     .summary
@@ -726,74 +601,11 @@ impl State {
             }
             text
         });
-        if kind != ProtocolKind::Pty {
-            let launch =
-                ProtocolLaunch::from_session(self, &launch, env, &proxy, prompt, is_read_only)?;
-            let protocol = ProtocolSession::spawn(self.agent_runtime.clone(), launch)?;
-            self.registry.register(credentials);
-            self.protocols.insert(id.into(), protocol);
-        } else {
-            let spec = stack
-                .launch_spec_for_access(&self.config, mode, is_read_only)
-                .map_err(HostError::operation)?;
-            let mut plan = EngineLaunchPlan::prepare_with_options(
-                adapter,
-                spec,
-                cwd,
-                &self.options.mcp_program,
-                env,
-                &proxy,
-                LaunchOptions {
-                    home_mode,
-                    launch_mode: mode,
-                    initial_prompt: prompt.as_deref(),
-                    initial_prompt_arg: engine.initial_prompt_arg.as_deref(),
-                    observe_home: Some(self.config.home_dir()),
-                },
-            )
-            .map_err(HostError::operation)?;
-            if is_read_only && self.config.should_enforce_landlock(&stack.engine) {
-                let writable = job.map(|job| {
-                    let report = dispatch::result_path(role, &job.paths);
-                    [
-                        report.parent().expect("resolved report has a parent"),
-                        job.paths.evidence.as_path(),
-                    ]
-                });
-                plan.protect_execution(
-                    &self.options.mcp_program,
-                    writable
-                        .as_slice()
-                        .first()
-                        .map(|dirs| dirs.as_slice())
-                        .unwrap_or_default(),
-                )
-                .map_err(HostError::operation)?;
-            }
-            let prompt_via_cli = plan.prompt_delivered_via_cli;
-            self.registry.register(credentials);
-            let attempt: Result<()> = (|| {
-                let mut session =
-                    PtySession::spawn(plan, self.options.pty_size, engine.pty_inject.clone(), None)
-                        .map_err(HostError::operation)?;
-                if let Some(prompt) = prompt
-                    && !prompt_via_cli
-                {
-                    session.enqueue(prompt).map_err(HostError::operation)?;
-                }
-                let handle = session.input_handle();
-                self.pool
-                    .insert(id.into(), session)
-                    .map_err(HostError::operation)?;
-                self.writers.lock().unwrap().insert(id.into(), handle);
-                Ok(())
-            })();
-            if attempt.is_err() {
-                self.registry.revoke(id);
-                self.writers.lock().unwrap().remove(id);
-            }
-            attempt?;
-        }
+        let protocol_launch =
+            ProtocolLaunch::from_session(self, &launch, env, &proxy, prompt, is_read_only)?;
+        let protocol = ProtocolSession::spawn(self.agent_runtime.clone(), protocol_launch)?;
+        self.registry.register(credentials);
+        self.protocols.insert(id.into(), protocol);
         self.sessions.insert(
             id.into(),
             Session {
@@ -824,7 +636,7 @@ impl State {
                 self.jobs
                     .get(*id)
                     .and_then(|job| self.protocols.get(&job.session_id))
-                    .is_some_and(|session| !session.snapshot().busy)
+                    .is_some_and(|session| !session.is_busy())
             })
             .cloned()
             .collect();
@@ -839,43 +651,16 @@ impl State {
             .filter_map(|(id, session)| {
                 session
                     .is_finished()
-                    .then(|| session.snapshot().exit.map(|exit| (id.clone(), exit)))
+                    .then(|| session.exit().map(|exit| (id.clone(), exit)))
                     .flatten()
             })
             .collect();
         for (id, exit) in exited {
             self.finish_exit(&id, exit);
         }
-        let ids: Vec<_> = self.pool.ids().map(str::to_owned).collect();
-        for id in ids {
-            let Some(session) = self.pool.get_mut(&id) else {
-                continue;
-            };
-            if self
-                .retired
-                .get(&id)
-                .is_some_and(|when| Instant::now() >= *when)
-            {
-                let _ = session.kill();
-            }
-            match session.poll_exit() {
-                Ok(Some(exit)) => {
-                    self.finish_exit(&id, exit);
-                }
-                Ok(None) if !self.retired.contains_key(&id) => {
-                    if let Err(error) = session.schedule_input(self.config.approval) {
-                        self.diagnostics.insert(id, error.to_string());
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.diagnostics.insert(id, error.to_string());
-                }
-            }
-        }
     }
 
-    fn finish_exit(&mut self, id: &str, exit: crate::runtime::PtyExit) {
+    fn finish_exit(&mut self, id: &str, exit: SessionExit) {
         self.registry.revoke(id);
         let (attempts, deadline) = self
             .exit_retries
@@ -898,21 +683,13 @@ impl State {
             );
             self.finish_unlogged_exit(id, exit);
         }
-        self.writers.lock().unwrap().remove(id);
-        if let Some(pty) = self.pool.remove(id)
-            && let Some(session) = self.sessions.remove(id)
-        {
-            let overview = self.session_overview(id, &session, &pty);
-            self.record_exited(id.into(), (overview, pty.output_tail(), None));
-        }
         if let Some(protocol) = self.protocols.remove(id)
             && let Some(session) = self.sessions.remove(id)
         {
             let overview = self.structured_overview(id, &session, &protocol);
-            self.record_exited(id.into(), (overview, Vec::new(), Some(protocol.join())));
+            self.record_exited(id.into(), (overview, protocol.join()));
         }
         self.exit_retries.remove(id);
-        self.retired.remove(id);
     }
 
     fn record_exited(&mut self, id: String, session: ExitedSession) {
@@ -944,8 +721,6 @@ impl State {
 
     fn discard_launch(&mut self, id: &str) {
         self.registry.revoke(id);
-        self.writers.lock().unwrap().remove(id);
-        self.pool.remove(id);
         if let Some(protocol) = self.protocols.remove(id) {
             protocol.close(true);
             self.discarded_protocols.push(protocol);
@@ -954,34 +729,22 @@ impl State {
     }
 
     fn kill_live_session(&mut self, id: &str) -> Result<()> {
-        if let Some(session) = self.protocols.get(id) {
-            session.close(true);
-            Ok(())
-        } else {
-            self.pool
-                .get_mut(id)
-                .ok_or_else(|| HostError::invalid("unknown live session"))?
-                .kill()
-                .map_err(HostError::operation)
-        }
+        let session = self
+            .protocols
+            .get(id)
+            .ok_or_else(|| HostError::invalid("unknown live session"))?;
+        session.close(true);
+        Ok(())
     }
 
-    fn live_snapshot(&self, id: &str) -> Option<PtySnapshot> {
+    fn awaiting_approval(&self, id: &str) -> bool {
         self.protocols
             .get(id)
-            .map(ProtocolSession::snapshot)
-            .or_else(|| {
-                self.pool
-                    .get(id)
-                    .map(|session| session.snapshot_with_indicator(self.config.approval.indicator))
-            })
+            .is_some_and(ProtocolSession::awaiting_approval)
     }
 
     fn live_observability(&self, id: &str) -> Option<Observability> {
-        self.protocols
-            .get(id)
-            .map(ProtocolSession::observed)
-            .or_else(|| self.pool.get(id).map(|pty| self.observe_session(id, pty)))
+        self.protocols.get(id).map(ProtocolSession::observed)
     }
 
     fn protocol_overview(&self, id: &str) -> Option<ProtocolSessionOverview> {
@@ -991,19 +754,12 @@ impl State {
             .or_else(|| {
                 self.exited
                     .get(id)
-                    .and_then(|(overview, _, _)| overview.protocol.clone())
+                    .map(|(overview, _)| overview.protocol.clone())
             })
     }
 
     fn receipt_observability(&self, job: &Job) -> Observability {
-        if self.config.engines[&job.stack.engine].effective_protocol() == ProtocolKind::Pty {
-            Observability {
-                model: job.stack.model.clone(),
-                ..Observability::default()
-            }
-        } else {
-            self.observed(job)
-        }
+        self.observed(job)
     }
 
     fn governance(&self, identity: &Identity) -> Result<&str> {
@@ -1116,36 +872,6 @@ impl State {
                 .as_deref(),
             &self.config.family_rules,
         )
-    }
-
-    pub(super) fn claimed_engine_session_ids(&self, exclude_session: &str) -> BTreeSet<String> {
-        let mut claimed = BTreeSet::new();
-        for id in self.pool.ids() {
-            if id != exclude_session
-                && let Some(engine_id) = self
-                    .pool
-                    .get(id)
-                    .and_then(PtySession::cached_engine_session_id)
-            {
-                claimed.insert(engine_id);
-            }
-        }
-        for job in self.jobs.values() {
-            if job.session_id != exclude_session
-                && let Some(engine_id) = job
-                    .result
-                    .as_ref()
-                    .and_then(|result| result.observed.engine_session_id.as_ref())
-            {
-                claimed.insert(engine_id.clone());
-            }
-        }
-        claimed
-    }
-
-    pub(super) fn observe_session(&self, session_id: &str, pty: &PtySession) -> Observability {
-        let claimed = self.claimed_engine_session_ids(session_id);
-        pty.observe_excluding(&claimed)
     }
 
     fn observed(&self, job: &Job) -> Observability {

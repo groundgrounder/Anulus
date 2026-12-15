@@ -7,7 +7,7 @@ use anulus_core::{
         HeaderKind, LedgerDirectory, LightHeader, Plan, ScopedEvent, append_event,
         ensure_light_header, read_workspace_ledgers,
     },
-    routing::{LaunchMode, select_l3_candidate, select_verify_candidate},
+    routing::{select_l3_candidate, select_verify_candidate},
     stats::{aggregate, export_markdown},
 };
 use std::{fs, os::unix::fs::symlink};
@@ -23,13 +23,13 @@ path = "work"
 [engines.custom-codex]
 program = "wrapper"
 adapter = "codex"
-tui_args = ["--no-daemon", "-a", "on-request", "-s", "workspace-write"]
+protocol_args = ["app-server", "--stdio", "-a", "on-request", "-s", "workspace-write"]
 read_only_args = ["-s", "read-only"]
 model_arg = "--model"
 
 [engines.custom-agy]
 program = "agy"
-tui_args = ["--mode", "accept-edits", "--sandbox"]
+protocol_args = ["acp", "--mode", "accept-edits", "--sandbox"]
 read_only_args = ["--mode", "plan"]
 model_arg = "--model"
 
@@ -39,13 +39,12 @@ plan = [{ engine = "custom-agy", model = "sample-model" }]
 "#;
     let config = Config::parse(source, root.path(), root.path()).unwrap();
     let codex_stack = select_l3_candidate(&config, "general", None, None).unwrap();
-    let write_spec = codex_stack
-        .launch_spec_for_access(&config, LaunchMode::Tui, false)
-        .unwrap();
+    let write_spec = codex_stack.protocol_launch_spec(&config, false).unwrap();
     assert_eq!(
         write_spec.args,
         [
-            "--no-daemon",
+            "app-server",
+            "--stdio",
             "-a",
             "on-request",
             "-s",
@@ -54,13 +53,12 @@ plan = [{ engine = "custom-agy", model = "sample-model" }]
             "sample-model"
         ]
     );
-    let ro_spec = codex_stack
-        .launch_spec_for_access(&config, LaunchMode::Tui, true)
-        .unwrap();
+    let ro_spec = codex_stack.protocol_launch_spec(&config, true).unwrap();
     assert_eq!(
         ro_spec.args,
         [
-            "--no-daemon",
+            "app-server",
+            "--stdio",
             "-a",
             "on-request",
             "-s",
@@ -71,12 +69,17 @@ plan = [{ engine = "custom-agy", model = "sample-model" }]
     );
 
     let agy_stack = select_l3_candidate(&config, "plan", None, None).unwrap();
-    let agy_ro = agy_stack
-        .launch_spec_for_access(&config, LaunchMode::Tui, true)
-        .unwrap();
+    let agy_ro = agy_stack.protocol_launch_spec(&config, true).unwrap();
     assert_eq!(
         agy_ro.args,
-        ["--sandbox", "--mode", "plan", "--model", "sample-model"]
+        [
+            "acp",
+            "--sandbox",
+            "--mode",
+            "plan",
+            "--model",
+            "sample-model"
+        ]
     );
 }
 
@@ -105,6 +108,7 @@ fn verifier_trims_engine_and_skips_unknown_when_family_is_known() {
     let extra = r#"
 [engines.engine-unknown]
 program = "engine-unknown"
+protocol = "acp"
 "#;
     let source = anulus_core::config::EXAMPLE_TOML.replace(
         "verify_cross = [{ engine = \"engine-a\" }, { engine = \"engine-b\" }]",

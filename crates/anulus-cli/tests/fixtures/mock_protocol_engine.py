@@ -10,9 +10,25 @@ import time
 ADAPTER = sys.argv[1]
 ACP = ADAPTER == "acp"
 MODE = sys.argv[2]
+ARGS = sys.argv[3:]
+
+
+def opt(flag, default=None):
+    if flag in ARGS:
+        idx = ARGS.index(flag)
+        if idx + 1 < len(ARGS):
+            return ARGS[idx + 1]
+    return default
+
+
+NATIVE = "--native" in ARGS
+CRED_DIR = opt("--cred-dir")
+MODEL_OVERRIDE = opt("--model")
+
 assert not os.isatty(0) and not os.isatty(1)
-assert Path(os.environ["HOME"]).parent.name.startswith("anulus-engine-")
-assert os.environ["TMPDIR"].startswith(str(Path(os.environ["HOME"]).parent))
+if not NATIVE:
+    assert Path(os.environ["HOME"]).parent.name.startswith("anulus-engine-")
+    assert os.environ["TMPDIR"].startswith(str(Path(os.environ["HOME"]).parent))
 assert "ANULUS_SESSION_TOKEN" not in os.environ
 
 mount = {}
@@ -24,6 +40,10 @@ total = 0
 approval = "approval"
 release = None
 item = None
+
+
+def confirmed_model(default):
+    return MODEL_OVERRIDE if MODEL_OVERRIDE else default
 
 
 def emit(frame):
@@ -43,8 +63,8 @@ def event(method, params, request=None):
     emit(frame)
 
 
-def update(kind, **fields):
-    event("session/update", {"sessionId": session, "update": {"sessionUpdate": kind, **fields}})
+def update(update_kind, **fields):
+    event("session/update", {"sessionId": session, "update": {"sessionUpdate": update_kind, **fields}})
 
 
 def codex(method, **fields):
@@ -58,13 +78,81 @@ def say(text):
         codex("item/agentMessage/delta", itemId=item, delta=text)
 
 
+def think(text):
+    if ACP:
+        update("agent_thought_chunk", content={"type": "text", "text": text})
+    else:
+        codex("item/reasoning/summaryTextDelta", itemId=item, delta=text)
+
+
+def tool_update(tool_id, title, status, output=None, kind="command"):
+    if ACP:
+        payload = {"toolCallId": tool_id, "title": title, "status": status, "kind": kind}
+        if output is not None:
+            payload["content"] = [{"type": "content", "content": {"type": "text", "text": output}}]
+        update("tool_call_update", **payload)
+    else:
+        codex("item/updated", item={
+            "id": tool_id,
+            "type": "commandExecution",
+            "command": title,
+            "status": status,
+            "aggregatedOutput": output or "",
+        })
+
+
+def write_json_atomic(path, payload):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(path)
+
+
+def dump_credentials():
+    if not CRED_DIR:
+        return
+    cred_root = Path(CRED_DIR)
+    cred_root.mkdir(parents=True, exist_ok=True)
+    sid = env["ANULUS_SESSION_ID"]
+    keys = (
+        "ANULUS_BUS_ADDR",
+        "ANULUS_SESSION_ID",
+        "ANULUS_ROLE",
+        "ANULUS_WORKSPACE",
+        "ANULUS_SESSION_TOKEN",
+    )
+    cred = {k: env[k] for k in keys if k in env}
+    write_json_atomic(cred_root / f"{sid}.cred", cred)
+    write_json_atomic(cred_root / f"{sid}.env", env)
+    if MODE == "desktop":
+        write_json_atomic(
+            cred_root / f"{sid}.ready",
+            {
+                "pid": os.getpid(),
+                "proxy": os.environ.get("HTTP_PROXY"),
+                "cwd": os.getcwd(),
+                "role": env.get("ANULUS_ROLE"),
+                "workspace": env.get("ANULUS_WORKSPACE"),
+            },
+        )
+
+
+def log_desktop_turn(entry):
+    if MODE != "desktop" or not CRED_DIR:
+        return
+    cred_root = Path(CRED_DIR)
+    cred_root.mkdir(parents=True, exist_ok=True)
+    sid = env["ANULUS_SESSION_ID"]
+    with (cred_root / f"{sid}.turns.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\n")
+
+
 def finish(cancelled=False):
     global active, total, release
     total += 10
     if ACP:
         reply(active, {
             "stopReason": "cancelled" if cancelled else "end_turn",
-            "modelId": "confirmed-acp",
+            "modelId": confirmed_model("confirmed-acp"),
             "usage": {"inputTokens": 10, "outputTokens": 2, "cachedWriteTokens": 1},
         })
     else:
@@ -73,7 +161,9 @@ def finish(cancelled=False):
             "total": {"inputTokens": total, "outputTokens": total // 5, "cacheWriteInputTokens": total // 10},
         })
         codex("turn/completed", turn={
-            "id": item, "status": "interrupted" if cancelled else "completed", "model": "confirmed-codex-turn",
+            "id": item,
+            "status": "interrupted" if cancelled else "completed",
+            "model": confirmed_model("confirmed-codex-turn"),
         })
     active = None
     release = None
@@ -94,14 +184,120 @@ def tool(name, arguments):
 def report(status, reason="ok", path=None, version="mock-artifact"):
     args = {"job_id": env["ANULUS_JOB_ID"], "status": status, "reason_code": reason, "summary": "mock " + status}
     if path:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text("# Protocol report\n", encoding="utf-8")
         args.update({"report_path": path, "artifact_version": version})
     result = tool("anulus_report_outcome", args)
     assert result["ok"], result
 
 
+def turn_interactive(text):
+    role = env["ANULUS_ROLE"]
+    if text.startswith("MCP "):
+        name, arguments = json.loads(text[4:])
+        say("RESULT " + json.dumps(tool(name, arguments)))
+    elif text == "ECHO TOKEN":
+        say(env["ANULUS_SESSION_TOKEN"] + " ECHO TOKEN COMPLETE")
+    elif text == "DELIVER":
+        report("delivered", path=env["ANULUS_REPORT_PATH"], version="sample-artifact")
+        say("MOCK DELIVERED")
+    elif text == "PASS":
+        report("passed", path=env["ANULUS_VERIFY_REPORT_PATH"], version="sample-artifact")
+        say("MOCK PASSED")
+    elif text == "GAP":
+        report("gap_blocked", reason="spec_gap")
+        say("MOCK GAP")
+    elif text == "EXIT0":
+        sys.exit(0)
+    elif text.startswith("[ANULUS START]"):
+        if role == "VERIFY" or env.get("ANULUS_ACCESS_MODE") == "read_only":
+            if NATIVE:
+                assert "--read-only-marker" in sys.argv
+            try:
+                Path("unexpected-write").write_text("unexpected", encoding="utf-8")
+            except PermissionError:
+                say("CHECKOUT READ ONLY")
+            else:
+                say("CHECKOUT WRITABLE")
+        say("MOCK INPUT " + text)
+    else:
+        say("MOCK INPUT " + text)
+    finish()
+
+
+def turn_desktop(text):
+    role = env["ANULUS_ROLE"]
+    if text.startswith("MCP "):
+        name, arguments = json.loads(text[4:])
+        say("RESULT " + json.dumps(tool(name, arguments)))
+        log_desktop_turn({"text": text, "kind": "mcp"})
+    elif text == "DEMO_PATH":
+        say("请打开 src.rs:4 或 01-preview.md:9 查看源码。")
+        log_desktop_turn({"text": text, "kind": "path"})
+    elif text == "DEMO_RICH":
+        think("分析工作区文档与架构关系，准备核对源码与图表。")
+        tool_update("tool-1", "read_file 01-preview.md", "in_progress")
+        tool_update("tool-1", "read_file 01-preview.md", "completed", "已读取 01-preview.md:1")
+        tool_update("tool-2", "cargo test --workspace", "in_progress")
+        tool_update("tool-2", "cargo test --workspace", "completed", "ok. 42 passed; 0 failed")
+        say(
+            "## 架构摘要\n\n"
+            "请查看 [预览文档](01-preview.md) 以及源码 src.rs:4。\n\n"
+            "| 维度 | 结果 |\n| --- | --- |\n| 协议 | ACP / Codex |\n| 渲染 | MarkdownSurface |\n\n"
+            "```rust\nfn main() { println!(\"hello\"); }\n```\n\n"
+            "```mermaid\nflowchart LR\n  A[输入] --> B[协议会话] --> C[渲染输出]\n```\n"
+        )
+        log_desktop_turn({"text": text, "kind": "rich"})
+    elif text == "DEMO_APPROVAL":
+        think("需要执行只读状态检查命令。")
+        if ACP:
+            event("session/request_permission", {
+                "sessionId": session,
+                "toolCall": {"toolCallId": "perm-cmd", "title": "git status --short"},
+                "options": [
+                    {"optionId": "yes", "kind": "allow_once", "name": "Allow once"},
+                    {"optionId": "always", "kind": "allow_always", "name": "Always allow"},
+                    {"optionId": "no", "kind": "reject_once", "name": "Deny"},
+                ],
+            }, approval)
+        else:
+            event("item/commandExecution/requestApproval", {
+                "threadId": session, "turnId": item, "itemId": "perm-cmd",
+                "command": "git status --short",
+                "availableDecisions": ["accept", "acceptForSession", "decline"],
+            }, approval)
+        return
+    elif text == "DEMO_HOLD":
+        think("正在执行长任务")
+        say("正在处理长任务…")
+        return
+    elif text.startswith("[ANULUS START]"):
+        say(f"已启动 {role} 作业。")
+        log_desktop_turn({"text": text, "kind": "start"})
+    elif text.startswith("[ANULUS OUTCOME]") or text.startswith("[ANULUS BATCH OUTCOME]"):
+        if CRED_DIR:
+            (Path(CRED_DIR) / "receipt").write_text(text, encoding="utf-8")
+        say("已收到任务回执，请查阅结果。")
+        log_desktop_turn({"text": text, "kind": "receipt"})
+    elif text.startswith("[ANULUS CLARIFICATION]"):
+        say("收到补充说明，继续处理。")
+        log_desktop_turn({"text": text, "kind": "clarification"})
+    else:
+        if text == "FG-PING" and CRED_DIR:
+            (Path(CRED_DIR) / "fg-alive").write_text(env["ANULUS_SESSION_ID"], encoding="utf-8")
+        say("收到：" + text)
+        log_desktop_turn({"text": text, "kind": "echo"})
+    finish()
+
+
 def turn(text):
     global release
+    if MODE == "interactive":
+        turn_interactive(text)
+        return
+    if MODE == "desktop":
+        turn_desktop(text)
+        return
     role = env["ANULUS_ROLE"]
     if text.startswith("MCP "):
         name, arguments = json.loads(text[4:])
@@ -192,16 +388,19 @@ def handle(frame):
             mount = params["mcpServers"][0]
             env = {entry["name"]: entry["value"] for entry in mount["env"]}
             session = params.get("sessionId", "engine-" + env["ANULUS_SESSION_ID"])
-            reply(frame, {"sessionId": session, "models": {"currentModelId": "confirmed-acp"}})
+            dump_credentials()
+            reply(frame, {"sessionId": session, "models": {"currentModelId": confirmed_model("confirmed-acp")}})
         else:
             mount = params["config"]["mcp_servers"]["anulus"]
             assert mount["required"] and mount["default_tools_approval_mode"] == "approve"
             assert params["config"]["projects"][os.getcwd()]["trust_level"] == "trusted"
             env = mount["env"]
             session = params.get("threadId", "engine-" + env["ANULUS_SESSION_ID"])
-            assert params.get("model") in {None, "requested-codex"}
-            assert params["sandbox"] == "workspace-write"
-            reply(frame, {"thread": {"id": session}, "model": "confirmed-codex"})
+            if MODE != "interactive" and MODE != "desktop":
+                assert params.get("model") in {None, "requested-codex"}
+                assert params["sandbox"] == "workspace-write"
+            dump_credentials()
+            reply(frame, {"thread": {"id": session}, "model": confirmed_model("confirmed-codex")})
     elif method in {"session/prompt", "turn/start"}:
         assert active is None
         active = frame
@@ -214,11 +413,18 @@ def handle(frame):
         if not ACP:
             reply(frame, {})
         if active is not None:
+            log_desktop_turn({"cancelled": True, "kind": "cancel"})
             finish(cancelled=True)
     elif method == "session/close":
         reply(frame, {})
     elif frame.get("id") == approval:
-        say("APPROVAL " + json.dumps(frame["result"]))
+        if MODE == "desktop":
+            result = frame.get("result", {})
+            outcome = result.get("outcome", {}).get("optionId") or result.get("decision") or "unknown"
+            say(f"审批结果：{outcome}")
+            log_desktop_turn({"approval": outcome, "kind": "approval"})
+        else:
+            say("APPROVAL " + json.dumps(frame["result"]))
         finish()
 
 

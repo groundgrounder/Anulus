@@ -2,8 +2,8 @@ use anulus_core::{
     Config, StackCandidate,
     config::EXAMPLE_TOML,
     routing::{
-        BUILTIN_PROFILES, FamilyRule, LaunchMode, RoutingError, classify_model_family,
-        select_l3_candidate, select_verify_candidate,
+        BUILTIN_PROFILES, FamilyRule, RoutingError, classify_model_family, select_l3_candidate,
+        select_verify_candidate,
     },
 };
 
@@ -54,8 +54,8 @@ fn locked_tracking_and_model_override_argv() {
     let cfg = Config::parse(EXAMPLE_TOML, temp.path(), temp.path()).unwrap();
     let locked = select_l3_candidate(&cfg, "general", None, None).unwrap();
     assert_eq!(
-        locked.launch_spec(&cfg, LaunchMode::Exec).unwrap().args,
-        ["exec", "--model", "family-a-2"]
+        locked.protocol_launch_spec(&cfg, false).unwrap().args,
+        ["acp", "--model", "family-a-2"]
     );
     let candidates = [
         candidate("missing", None, None),
@@ -64,8 +64,8 @@ fn locked_tracking_and_model_override_argv() {
     let tracking = select_l3_candidate(&cfg, "manual-profile", Some(&candidates), None).unwrap();
     assert_eq!(tracking.model, None);
     assert_eq!(
-        tracking.launch_spec(&cfg, LaunchMode::Tui).unwrap().args,
-        ["interactive"]
+        tracking.protocol_launch_spec(&cfg, false).unwrap().args,
+        ["acp"]
     );
     let override_model = select_l3_candidate(
         &cfg,
@@ -77,20 +77,24 @@ fn locked_tracking_and_model_override_argv() {
     assert_eq!(override_model.model_family, "gemini");
     assert_eq!(
         override_model
-            .launch_spec(&cfg, LaunchMode::Tui)
+            .protocol_launch_spec(&cfg, false)
             .unwrap()
             .args,
-        ["interactive", "--model", "provider/gemini-next"]
+        ["acp", "--model", "provider/gemini-next"]
     );
-    assert!(matches!(
-        select_l3_candidate(
-            &cfg,
-            "general",
-            Some(&[candidate("engine-b", None, None)]),
-            Some("new")
-        ),
-        Err(RoutingError::MissingModelArgument(_))
-    ));
+    // Protocol engines without model_arg / protocol_model_arg pass model over RPC instead of CLI argv.
+    let rpc_model = select_l3_candidate(
+        &cfg,
+        "general",
+        Some(&[candidate("engine-b", None, None)]),
+        Some("new"),
+    )
+    .unwrap();
+    assert_eq!(rpc_model.model.as_deref(), Some("new"));
+    assert_eq!(
+        rpc_model.protocol_launch_spec(&cfg, false).unwrap().args,
+        ["app-server", "--stdio"]
+    );
     assert_eq!(BUILTIN_PROFILES.len(), 8);
     let custom_src = EXAMPLE_TOML.replace(
         "[profiles]",
@@ -184,7 +188,6 @@ program = "sample"
 protocol = "acp"
 protocol_args = ["acp", "--mode=write"]
 protocol_read_only_args = ["--mode", "read"]
-tui_args = ["legacy"]
 
 [profiles]
 general = [{engine = "sample", model = "sample-model"}]
@@ -199,7 +202,10 @@ general = [{engine = "sample", model = "sample-model"}]
         selected.protocol_launch_spec(&config, true).unwrap().args,
         ["acp", "--mode", "read"]
     );
-    let source = source.replace("tui_args", "protocol_model_arg = \"--model=\"\ntui_args");
+    let source = source.replace(
+        "protocol_read_only_args = [\"--mode\", \"read\"]",
+        "protocol_read_only_args = [\"--mode\", \"read\"]\nprotocol_model_arg = \"--model=\"",
+    );
     let config = parse(&source);
     assert_eq!(
         selected.protocol_launch_spec(&config, false).unwrap().args,

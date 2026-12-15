@@ -34,13 +34,6 @@ pub struct FamilyRule {
     pub family: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum LaunchMode {
-    #[default]
-    Tui,
-    Exec,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchSpec {
     pub program: String,
@@ -60,8 +53,6 @@ pub enum RoutingError {
     MissingProfile(String),
     #[error("engine {0} is not configured")]
     UnknownEngine(String),
-    #[error("engine {0} does not accept a configured model argument")]
-    MissingModelArgument(String),
     #[error("the route has an empty or invalid model or model family")]
     InvalidCandidate,
     #[error("profile {0} has no usable execution candidate")]
@@ -215,9 +206,6 @@ fn select(
     {
         return Err(RoutingError::InvalidCandidate);
     }
-    if model.is_some() && !engine.accepts_model() {
-        return Err(RoutingError::MissingModelArgument(candidate.engine.clone()));
-    }
     // A newly requested model must not inherit the displaced model's explicit family.
     let explicit = candidate
         .model_family
@@ -244,46 +232,23 @@ impl SelectedStack {
         let engine = get_engine(config, &self.engine)?;
         let mut args = engine.protocol_args.clone();
         if read_only {
-            strip_overridden_flags(&mut args, &engine.protocol_read_only_args);
-            args.extend(engine.protocol_read_only_args.iter().cloned());
+            let overrides = if !engine.protocol_read_only_args.is_empty() {
+                &engine.protocol_read_only_args
+            } else {
+                &engine.read_only_args
+            };
+            if !overrides.is_empty() {
+                strip_overridden_flags(&mut args, overrides);
+                args.extend(overrides.iter().cloned());
+            }
         }
-        if let (Some(model), Some(flag)) = (&self.model, &engine.protocol_model_arg) {
-            append_model_argument(&mut args, flag, model);
-        }
-        Ok(LaunchSpec {
-            program: engine.program.clone(),
-            args,
-        })
-    }
-
-    pub fn launch_spec(
-        &self,
-        config: &Config,
-        mode: LaunchMode,
-    ) -> Result<LaunchSpec, RoutingError> {
-        self.launch_spec_for_access(config, mode, false)
-    }
-
-    pub fn launch_spec_for_access(
-        &self,
-        config: &Config,
-        mode: LaunchMode,
-        read_only: bool,
-    ) -> Result<LaunchSpec, RoutingError> {
-        let engine = get_engine(config, &self.engine)?;
-        let mut args = match mode {
-            LaunchMode::Tui => engine.tui_args.clone(),
-            LaunchMode::Exec => engine.exec_args.clone(),
-        };
-        if read_only && !engine.read_only_args.is_empty() {
-            strip_overridden_flags(&mut args, &engine.read_only_args);
-            args.extend(engine.read_only_args.iter().cloned());
-        }
-        if let Some(model) = &self.model {
-            let flag = engine
-                .model_arg
-                .as_ref()
-                .ok_or_else(|| RoutingError::MissingModelArgument(self.engine.clone()))?;
+        if let (Some(model), Some(flag)) = (
+            &self.model,
+            engine
+                .protocol_model_arg
+                .as_deref()
+                .or(engine.model_arg.as_deref()),
+        ) {
             append_model_argument(&mut args, flag, model);
         }
         Ok(LaunchSpec {

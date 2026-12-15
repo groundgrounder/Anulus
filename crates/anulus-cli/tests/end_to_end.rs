@@ -1,5 +1,6 @@
 use anulus_core::{
-    AnulusHost, Config, Role,
+    AnulusHost, Config, HostSessionEvent, Role,
+    agent::{AgentEvent, SessionState},
     orchestrator::{HostOptions, SessionRequest},
 };
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use std::{
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_anulus");
-const MOCK: &str = include_str!("fixtures/mock_engine.py");
+const MOCK: &str = include_str!("fixtures/mock_protocol_engine.py");
 
 fn wait(mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -91,7 +92,7 @@ impl Fixture {
         ] {
             fs::create_dir_all(root.join(path)).unwrap();
         }
-        let mock = root.join("mock_engine.py");
+        let mock = root.join("mock_protocol_engine.py");
         let credentials = root.join("workspace/reports");
         fs::write(&mock, MOCK).unwrap();
         let config = root.join("config.toml");
@@ -126,12 +127,14 @@ level2 = "workspace"
 
 [engines.engine-a]
 program = "python3"
-tui_args = ["-u", {mock:?}, {credentials:?}, "family-a-pro"]
+protocol = "acp"
+protocol_args = ["-u", {mock:?}, "acp", "interactive", "--cred-dir", {credentials:?}, "--model", "family-a-pro"]
 default_family = "family-a"
 
 [engines.engine-b]
 program = "python3"
-tui_args = ["-u", {mock:?}, {credentials:?}, "family-b-mini"]
+protocol = "acp"
+protocol_args = ["-u", {mock:?}, "acp", "interactive", "--cred-dir", {credentials:?}, "--model", "family-b-mini"]
 default_family = "family-b"
 
 [profiles]
@@ -156,7 +159,7 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
             config,
             directory,
         };
-        fixture.wait_for(&fixture.l2, "MOCK READY");
+        fixture.wait_ready(&fixture.l2);
         fixture
     }
 
@@ -201,7 +204,35 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn transcript(&self, session: &str) -> String {
-        String::from_utf8_lossy(&self.host().terminal_output(session).unwrap_or_default()).into()
+        self.host()
+            .subscribe_session_events(session)
+            .map(|(events, _)| {
+                events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. }) => Some(text),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+
+    fn wait_ready(&self, session: &str) {
+        wait(|| {
+            self.host()
+                .session_protocol(session)
+                .is_some_and(|proto| proto.state == SessionState::Ready)
+        });
+    }
+
+    fn wait_exited(&self, session: &str) {
+        wait(|| {
+            self.host()
+                .session_protocol(session)
+                .is_some_and(|proto| proto.state == SessionState::Exited)
+        });
     }
 
     fn wait_for(&self, session: &str, text: &str) {
@@ -209,9 +240,7 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn key(&self, session: &str, key: &str) {
-        self.host()
-            .write_user(session, format!("{key}\r").as_bytes())
-            .unwrap();
+        self.host().submit_turn(session, key.into()).unwrap();
     }
 
     fn run_job(&self, receipt: &Value) -> (String, String) {
@@ -235,7 +264,7 @@ impl Drop for Fixture {
         let socket = Path::new(address.strip_prefix("unix://").unwrap());
         drop(host);
         assert!(!socket.exists() && !socket.parent().unwrap().exists());
-        let marker = self.root().join("mock_engine.py");
+        let marker = self.root().join("mock_protocol_engine.py");
         wait(|| {
             !fs::read_dir("/proc")
                 .unwrap()
@@ -468,7 +497,7 @@ fn a7_gap_hot_reply_and_abort_revoke_correct_sessions() {
         json!({"job_id":job,"action":"abort","message":"halt"}),
     );
     assert_eq!(abort["status"], "aborted");
-    wait(|| fixture.host().session_snapshot(&session).is_none());
+    fixture.wait_exited(&session);
     assert_eq!(
         call(&credential, "anulus_status", json!({}))["error_code"],
         "ERR_UNAUTHORIZED"
@@ -486,7 +515,7 @@ fn a7_dispatch_confirmation_and_zero_exit_without_receipt() {
     assert!(
         fixture
             .host()
-            .session_snapshot(pending["session_id"].as_str().unwrap())
+            .session_protocol(pending["session_id"].as_str().unwrap())
             .is_none()
     );
     let rejected = fixture
@@ -660,7 +689,7 @@ fn a3_native_read_only_skips_landlock_while_passing_read_only_args() {
     ] {
         fs::create_dir_all(root.join(path)).unwrap();
     }
-    let mock = root.join("mock_engine.py");
+    let mock = root.join("mock_protocol_engine.py");
     let credentials = root.join("workspace/reports");
     fs::write(&mock, MOCK).unwrap();
     fs::write(
@@ -689,7 +718,8 @@ level2 = "workspace"
 [engines.native-ro]
 program = "python3"
 adapter = "generic"
-tui_args = ["-u", {mock:?}, {credentials:?}, "family-a-pro"]
+protocol = "acp"
+protocol_args = ["-u", {mock:?}, "acp", "interactive", "--native", "--cred-dir", {credentials:?}, "--model", "family-a-pro"]
 read_only_args = ["--read-only-marker"]
 default_family = "family-a"
 
@@ -733,8 +763,16 @@ general = [{{engine = "native-ro"}}]
     let session = receipt["session_id"].as_str().unwrap().to_owned();
     // Without Landlock in native mode, the mock script sees CHECKOUT WRITABLE instead of Landlock EACCES.
     wait(|| {
-        host.terminal_output(&session)
-            .is_some_and(|out| String::from_utf8_lossy(&out).contains("CHECKOUT WRITABLE"))
+        host.subscribe_session_events(&session)
+            .is_some_and(|(events, _)| {
+                events.iter().any(|event| {
+                    matches!(
+                        event,
+                        HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. })
+                            if text.contains("CHECKOUT WRITABLE")
+                    )
+                })
+            })
     });
     assert!(root.join("checkout/unexpected-write").exists());
 }
@@ -858,7 +896,7 @@ impl HandoffFixture {
             .unwrap();
         }
         fs::write(root.join("target/prompts/R1-v3.md"), "# Brief R1 v3\n").unwrap();
-        let mock = root.join("mock_engine.py");
+        let mock = root.join("mock_protocol_engine.py");
         let creds_dir = root.join("target/reports");
         fs::write(&mock, MOCK).unwrap();
         let config = root.join("config.toml");
@@ -896,16 +934,19 @@ level2 = "target"
 
 [engines.engine-a]
 program = "python3"
-tui_args = ["-u", {mock:?}, {creds_dir:?}, "family-a-pro"]
+protocol = "acp"
+protocol_args = ["-u", {mock:?}, "acp", "interactive", "--cred-dir", {creds_dir:?}, "--model", "family-a-pro"]
 default_family = "family-a"
 
 [engines.engine-b]
 program = "python3"
-tui_args = ["-u", {mock:?}, {creds_dir:?}, "family-b-mini"]
+protocol = "acp"
+protocol_args = ["-u", {mock:?}, "acp", "interactive", "--cred-dir", {creds_dir:?}, "--model", "family-b-mini"]
 default_family = "family-b"
 
 [engines.broken]
 program = "/nonexistent/anulus-missing-binary"
+protocol = "acp"
 default_family = "family-c"
 
 [profiles]
@@ -942,8 +983,8 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
             initial_head,
             directory,
         };
-        fixture.wait_for(&fixture.origin_l2, "MOCK READY");
-        fixture.wait_for(&fixture.target_l2, "MOCK READY");
+        fixture.wait_ready(&fixture.origin_l2);
+        fixture.wait_ready(&fixture.target_l2);
         fixture
     }
 
@@ -980,7 +1021,35 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn transcript(&self, session: &str) -> String {
-        String::from_utf8_lossy(&self.host().terminal_output(session).unwrap_or_default()).into()
+        self.host()
+            .subscribe_session_events(session)
+            .map(|(events, _)| {
+                events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. }) => Some(text),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+
+    fn wait_ready(&self, session: &str) {
+        wait(|| {
+            self.host()
+                .session_protocol(session)
+                .is_some_and(|proto| proto.state == SessionState::Ready)
+        });
+    }
+
+    fn wait_exited(&self, session: &str) {
+        wait(|| {
+            self.host()
+                .session_protocol(session)
+                .is_some_and(|proto| proto.state == SessionState::Exited)
+        });
     }
 
     fn wait_for(&self, session: &str, text: &str) {
@@ -988,9 +1057,7 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn key(&self, session: &str, key: &str) {
-        self.host()
-            .write_user(session, format!("{key}\r").as_bytes())
-            .unwrap();
+        self.host().submit_turn(session, key.into()).unwrap();
     }
 
     fn origin(&self, tool: &str, args: Value) -> Value {
@@ -1013,7 +1080,7 @@ impl Drop for HandoffFixture {
         let socket = Path::new(address.strip_prefix("unix://").unwrap());
         drop(host);
         assert!(!socket.exists() && !socket.parent().unwrap().exists());
-        let marker = self.root().join("mock_engine.py");
+        let marker = self.root().join("mock_protocol_engine.py");
         wait(|| {
             !fs::read_dir("/proc")
                 .unwrap()
@@ -1374,7 +1441,7 @@ fn a3_handoff_escalation_and_unreceipted_exit_cascade_cleanup() {
             .unwrap()
             .is_empty()
     });
-    wait(|| fixture.host().session_snapshot(&child_session).is_none());
+    fixture.wait_exited(&child_session);
     assert_eq!(
         call(&h2_cred, "anulus_status", json!({}))["error_code"],
         "ERR_UNAUTHORIZED"
@@ -1667,7 +1734,7 @@ fn a3_handoff_guardrails_roles_cycle_paths_limits_confirm_status_and_rollback() 
         json!({"job_id": r1_job, "action": "abort", "message": "stop"}),
     );
     assert_eq!(aborted["ok"], true);
-    wait(|| fixture.host().session_snapshot(&r1_session).is_none());
+    fixture.wait_exited(&r1_session);
 
     // Rework v2 allowed (1st rework), v3 hits ERR_RETRY_LIMIT.
     let r1_v2 = call(
@@ -1721,7 +1788,7 @@ fn a3_handoff_guardrails_roles_cycle_paths_limits_confirm_status_and_rollback() 
     assert!(
         fixture
             .host()
-            .session_snapshot(pending["session_id"].as_str().unwrap())
+            .session_protocol(pending["session_id"].as_str().unwrap())
             .is_none()
     );
     let rejected = fixture

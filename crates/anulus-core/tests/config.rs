@@ -1,6 +1,6 @@
 use anulus_core::{
-    BriefVersion, EngineAdapter,
-    config::{ApprovalConfig, Config, EXAMPLE_TOML, HomeMode},
+    BriefVersion, EngineAdapter, ProtocolKind, ProtocolPermissionMode,
+    config::{Config, EXAMPLE_TOML, HomeMode},
 };
 use std::{fs, os::unix::fs::symlink};
 
@@ -9,8 +9,8 @@ fn loads_complete_config_from_file_and_resolves_paths() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("config.toml");
     let source = EXAMPLE_TOML.replace(
-        "[approval]",
-        "[paths]\nverify_report = 'checks/{task_id}-{brief_version}.md'\n\n[approval]",
+        "[profiles]",
+        "[paths]\nverify_report = 'checks/{task_id}-{brief_version}.md'\n\n[profiles]",
     );
     fs::write(&path, source).unwrap();
     let config = Config::load(&path, root.path()).unwrap();
@@ -23,10 +23,14 @@ fn loads_complete_config_from_file_and_resolves_paths() {
     );
     assert_eq!(config.level3[0].level2, config.level2[0].id);
     assert_eq!(config.engines.len(), 2);
-    assert_eq!(config.engines["engine-a"].exec_args, ["exec"]);
-    assert_eq!(config.engines["engine-a"].tui_args, ["interactive"]);
+    assert_eq!(config.effective_protocol("engine-a"), ProtocolKind::Acp);
+    assert_eq!(config.effective_protocol("engine-b"), ProtocolKind::Codex);
+    assert_eq!(config.engines["engine-a"].protocol_args, ["acp"]);
+    assert_eq!(
+        config.engines["engine-b"].protocol_args,
+        ["app-server", "--stdio"]
+    );
     assert_eq!(config.home_mode, HomeMode::Isolated);
-    assert_eq!(config.approval, ApprovalConfig { indicator: true });
     let task = config
         .resolve_task_paths("app/core", "TASK-1", BriefVersion::FIRST)
         .unwrap();
@@ -55,20 +59,15 @@ fn loads_complete_config_from_file_and_resolves_paths() {
 #[test]
 fn uses_documented_defaults_and_config_relative_topology() {
     let root = tempfile::tempdir().unwrap();
-    let source = "[level1]\nid = 'root'\npath = 'work'\n[engines.engine-a]\nprogram = 'engine-a'";
+    let source = "[level1]\nid = 'root'\npath = 'work'\n[engines.engine-a]\nprogram = 'engine-a'\nprotocol = 'acp'";
     let config = Config::parse(source, root.path(), root.path()).unwrap();
     assert_eq!(config.level1.path, root.path().join("work"));
     assert!(!config.confirm_before_dispatch);
     assert_eq!(config.home_mode, HomeMode::Isolated);
-    assert_eq!(config.approval, ApprovalConfig { indicator: true });
     assert_eq!(config.interactive_retry_limit, 20);
     assert_eq!(config.handoff_retry_limit, 2);
     assert_eq!(config.trial_min_samples, 5);
-    let pty = &config.engines["engine-a"].pty_inject;
-    assert!(pty.bracketed_paste);
-    assert_eq!(pty.paste_submit_delay_ms, 120);
-    assert_eq!(pty.submit_byte, 0x0d);
-    assert_eq!(pty.idle_grace_ms, 3000);
+    assert_eq!(config.effective_protocol("engine-a"), ProtocolKind::Acp);
     assert_eq!(
         config
             .resolve_task_paths("root", "TASK-1", BriefVersion::FIRST)
@@ -94,16 +93,6 @@ fn rejects_invalid_schema_and_dangerous_paths() {
             "program = \"engine-a\"",
             "program = ' '",
             "invalid engine template",
-        ),
-        (
-            "submit_byte = 0x0d",
-            "submit_byte = 0x0a",
-            "LF is forbidden",
-        ),
-        (
-            "indicator = true",
-            "mode = 'denylist'",
-            "unknown field `mode`",
         ),
         (
             "home_mode = \"isolated\"",
@@ -173,7 +162,7 @@ fn expands_absolute_home_template_inside_trusted_evidence_root() {
 }
 
 #[test]
-fn resolves_home_mode_adapter_and_landlock_defaults_with_per_engine_overrides() {
+fn resolves_home_mode_adapter_protocol_and_landlock_defaults_with_per_engine_overrides() {
     let root = tempfile::tempdir().unwrap();
     let source = r#"
 home_mode = "native"
@@ -186,7 +175,6 @@ path = "work"
 program = "wrapper-bin"
 adapter = "codex"
 read_only_args = ["-s", "read-only"]
-initial_prompt_arg = "--prompt"
 
 [engines.by-basename]
 program = "/usr/local/bin/agy"
@@ -199,17 +187,18 @@ enforce_landlock = true
 [engines.explicit-generic]
 program = "codex"
 adapter = "generic"
-
-[approval]
-indicator = false
+protocol = "acp"
 "#;
     let config = Config::parse(source, root.path(), root.path()).unwrap();
     assert_eq!(config.home_mode, HomeMode::Native);
-    assert!(!config.approval.indicator);
 
     assert_eq!(
         config.effective_adapter("custom-codex"),
         EngineAdapter::Codex
+    );
+    assert_eq!(
+        config.effective_protocol("custom-codex"),
+        ProtocolKind::Codex
     );
     assert_eq!(config.effective_home_mode("custom-codex"), HomeMode::Native);
     assert!(!config.should_enforce_landlock("custom-codex"));
@@ -217,12 +206,9 @@ indicator = false
         config.engines["custom-codex"].read_only_args,
         ["-s", "read-only"]
     );
-    assert_eq!(
-        config.engines["custom-codex"].initial_prompt_arg.as_deref(),
-        Some("--prompt")
-    );
 
     assert_eq!(config.effective_adapter("by-basename"), EngineAdapter::Agy);
+    assert_eq!(config.effective_protocol("by-basename"), ProtocolKind::Acp);
     assert_eq!(
         config.effective_home_mode("by-basename"),
         HomeMode::Isolated
@@ -234,6 +220,10 @@ indicator = false
         EngineAdapter::Omp
     );
     assert_eq!(
+        config.effective_protocol("forced-landlock"),
+        ProtocolKind::Acp
+    );
+    assert_eq!(
         config.effective_home_mode("forced-landlock"),
         HomeMode::Native
     );
@@ -243,17 +233,22 @@ indicator = false
         config.effective_adapter("explicit-generic"),
         EngineAdapter::Configured
     );
+    assert_eq!(
+        config.effective_protocol("explicit-generic"),
+        ProtocolKind::Acp
+    );
 }
 
 #[test]
-fn protocol_options_are_opt_in_and_reject_bad_combinations() {
-    use anulus_core::{ProtocolKind, ProtocolPermissionMode};
+fn protocol_options_require_protocol_on_generic_and_reject_bad_combinations() {
     let root = tempfile::tempdir().unwrap();
     let base = "[level1]\nid = 'root'\npath = 'work'\n[engines.sample]\nprogram = 'sample'\n";
     let parse = |extra| Config::parse(&format!("{base}{extra}"), root.path(), root.path());
-    assert_eq!(
-        parse("").unwrap().engines["sample"].effective_protocol(),
-        ProtocolKind::Pty
+    assert!(
+        parse("")
+            .unwrap_err()
+            .to_string()
+            .contains("missing protocol")
     );
     let config = parse(
         r#"
@@ -267,16 +262,18 @@ protocol_env = { EXAMPLE = "value" }
 "#,
     )
     .unwrap();
+    assert_eq!(config.effective_protocol("sample"), ProtocolKind::Codex);
     let engine = &config.engines["sample"];
-    assert_eq!(engine.effective_protocol(), ProtocolKind::Codex);
     assert_eq!(
         engine.protocol_permission_mode,
         Some(ProtocolPermissionMode::AutoApprove)
     );
     assert_eq!(engine.protocol_env["EXAMPLE"], "value");
     for (extra, error) in [
+        ("protocol = 'pty'", "unknown variant"),
         ("protocol = 'rpc'", "unknown variant"),
-        ("protocol_args = ['acp']", "protocol options for PTY"),
+        ("tui_args = ['interactive']", "unknown field"),
+        ("exec_args = ['exec']", "unknown field"),
         (
             "protocol = 'acp'\ncodex_sandbox = 'read-only'",
             "codex_sandbox",

@@ -1,12 +1,10 @@
 //! Local TOML configuration and paths rooted in the configured workspace topology.
 
-mod approval;
 pub mod proxy;
 
-pub use approval::ApprovalConfig;
 pub use proxy::{
-    ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile, ProxyRule, apply_proxy_to_command,
-    resolve_proxy_plan,
+    ProtocolProxyLaunch, ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile, ProxyRule,
+    apply_proxy_to_protocol, resolve_proxy_plan,
 };
 
 use crate::{
@@ -65,7 +63,6 @@ pub struct Config {
     pub engines: BTreeMap<String, EngineConfig>,
     pub profiles: Profiles,
     pub family_rules: Vec<FamilyRule>,
-    pub approval: ApprovalConfig,
     pub proxy: ProxyConfig,
     pub home_mode: HomeMode,
     pub confirm_before_dispatch: bool,
@@ -88,7 +85,6 @@ struct RawConfig {
     engines: BTreeMap<String, EngineConfig>,
     profiles: Profiles,
     family_rules: Vec<FamilyRule>,
-    approval: ApprovalConfig,
     proxy: ProxyConfig,
     home_mode: HomeMode,
     confirm_before_dispatch: bool,
@@ -110,7 +106,6 @@ impl Default for RawConfig {
             engines: BTreeMap::new(),
             profiles: BTreeMap::new(),
             family_rules: Vec::new(),
-            approval: ApprovalConfig::default(),
             proxy: ProxyConfig::default(),
             home_mode: HomeMode::Isolated,
             confirm_before_dispatch: false,
@@ -152,11 +147,9 @@ struct RawExecutionWorkspace {
     level2: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolKind {
-    #[default]
-    Pty,
     Acp,
     Codex,
 }
@@ -179,15 +172,10 @@ pub struct EngineConfig {
     #[serde(default)]
     pub home_mode: Option<HomeMode>,
     #[serde(default)]
-    pub tui_args: Vec<String>,
-    #[serde(default)]
-    pub exec_args: Vec<String>,
-    #[serde(default)]
     pub read_only_args: Vec<String>,
     #[serde(default)]
     pub enforce_landlock: Option<bool>,
     pub model_arg: Option<String>,
-    pub initial_prompt_arg: Option<String>,
     pub default_family: Option<String>,
     pub protocol: Option<ProtocolKind>,
     #[serde(default)]
@@ -202,42 +190,36 @@ pub struct EngineConfig {
     pub protocol_permission_mode: Option<ProtocolPermissionMode>,
     pub codex_sandbox: Option<String>,
     pub codex_approval_policy: Option<String>,
-    #[serde(default)]
-    pub pty_inject: PtyInject,
 }
 
 impl EngineConfig {
-    pub fn effective_protocol(&self) -> ProtocolKind {
-        self.protocol.unwrap_or_default()
-    }
-
-    pub(crate) fn accepts_model(&self) -> bool {
-        self.effective_protocol() != ProtocolKind::Pty || self.model_arg.is_some()
+    pub fn resolve_protocol(&self, id: &str) -> Result<ProtocolKind, ConfigError> {
+        if let Some(protocol) = self.protocol {
+            return Ok(protocol);
+        }
+        match EngineAdapter::resolve(id, &self.program, self.adapter) {
+            EngineAdapter::Codex => Ok(ProtocolKind::Codex),
+            EngineAdapter::Agy | EngineAdapter::Omp => Ok(ProtocolKind::Acp),
+            EngineAdapter::Configured => Err(ConfigError::Invalid(format!(
+                "engine {id}: missing protocol (expected \"acp\" or \"codex\")"
+            ))),
+        }
     }
 
     fn validate_protocol(&self, id: &str) -> Result<(), ConfigError> {
         let fail = |field| ConfigError::Invalid(format!("engine {id}: invalid {field}"));
-        let protocol = self.effective_protocol();
-        let structured = protocol != ProtocolKind::Pty;
-        if (!self.protocol_args.is_empty()
-            || !self.protocol_read_only_args.is_empty()
-            || self.protocol_model_arg.is_some()
-            || !self.protocol_env.is_empty()
-            || !self.protocol_env_unset.is_empty()
-            || self.protocol_permission_mode.is_some())
-            && !structured
-        {
-            return Err(fail("protocol options for PTY"));
-        }
+        let protocol = self.resolve_protocol(id)?;
         if self
             .protocol_args
             .iter()
             .chain(&self.protocol_read_only_args)
+            .chain(&self.read_only_args)
             .any(|arg| arg.contains('\0'))
             || self
                 .protocol_model_arg
                 .as_deref()
                 .is_some_and(|arg| !nonblank(arg))
+            || self.model_arg.as_deref().is_some_and(|arg| !nonblank(arg))
         {
             return Err(fail("protocol arguments"));
         }
@@ -283,26 +265,6 @@ impl EngineConfig {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
-pub struct PtyInject {
-    pub bracketed_paste: bool,
-    pub paste_submit_delay_ms: u64,
-    pub submit_byte: u8,
-    pub idle_grace_ms: u64,
-}
-
-impl Default for PtyInject {
-    fn default() -> Self {
-        Self {
-            bracketed_paste: true,
-            paste_submit_delay_ms: 120,
-            submit_byte: b'\r',
-            idle_grace_ms: 3000,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(default, deny_unknown_fields)]
 pub struct PathTemplates {
     pub brief: String,
     pub report: String,
@@ -333,7 +295,6 @@ pub struct TaskPaths {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RuntimeSettings {
     pub confirm_before_dispatch: bool,
-    pub approval: ApprovalConfig,
     pub proxy: ProxyConfig,
     pub external_editor: Option<Vec<String>>,
 }
@@ -414,37 +375,18 @@ impl Config {
             })
             .collect::<Result<_, _>>()?;
         for (id, engine) in &raw.engines {
-            engine.validate_protocol(id)?;
             if !identifier(id)
                 || !nonblank(&engine.program)
-                || engine
-                    .model_arg
-                    .as_deref()
-                    .is_some_and(|arg| !nonblank(arg))
-                || engine
-                    .initial_prompt_arg
-                    .as_deref()
-                    .is_some_and(|arg| !nonblank(arg))
                 || engine
                     .default_family
                     .as_deref()
                     .is_some_and(|family| !nonblank(family))
-                || engine
-                    .tui_args
-                    .iter()
-                    .chain(&engine.exec_args)
-                    .chain(&engine.read_only_args)
-                    .any(|arg| arg.contains('\0'))
             {
                 return Err(ConfigError::Invalid(format!(
                     "invalid engine template: {id}"
                 )));
             }
-            if engine.pty_inject.submit_byte == b'\n' {
-                return Err(ConfigError::Invalid(format!(
-                    "engine {id}: LF is forbidden as a PTY submit byte"
-                )));
-            }
+            engine.validate_protocol(id)?;
         }
         for (profile, candidates) in &raw.profiles {
             if !identifier(profile)
@@ -479,7 +421,6 @@ impl Config {
             engines: raw.engines,
             profiles: raw.profiles,
             family_rules: raw.family_rules,
-            approval: raw.approval,
             proxy: raw.proxy,
             home_mode: raw.home_mode,
             confirm_before_dispatch: raw.confirm_before_dispatch,
@@ -516,6 +457,13 @@ impl Config {
             .unwrap_or_else(|| EngineAdapter::for_engine(engine_id))
     }
 
+    pub fn effective_protocol(&self, engine_id: &str) -> ProtocolKind {
+        self.engines
+            .get(engine_id)
+            .and_then(|engine| engine.resolve_protocol(engine_id).ok())
+            .unwrap_or(ProtocolKind::Acp)
+    }
+
     pub fn should_enforce_landlock(&self, engine_id: &str) -> bool {
         let mode = self.effective_home_mode(engine_id);
         self.engines
@@ -527,7 +475,6 @@ impl Config {
     pub fn runtime_settings(&self) -> RuntimeSettings {
         RuntimeSettings {
             confirm_before_dispatch: self.confirm_before_dispatch,
-            approval: self.approval,
             proxy: self.proxy.clone(),
             external_editor: self.external_editor.clone(),
         }
@@ -543,7 +490,6 @@ impl Config {
 
     pub(crate) fn apply_runtime_settings(&mut self, settings: RuntimeSettings) {
         self.confirm_before_dispatch = settings.confirm_before_dispatch;
-        self.approval = settings.approval;
         self.proxy = settings.proxy;
         self.external_editor = settings.external_editor;
     }
@@ -697,11 +643,7 @@ fn id_and_candidate_valid(
     engines: &BTreeMap<String, EngineConfig>,
     candidate: &crate::StackCandidate,
 ) -> bool {
-    engines.get(&candidate.engine).is_some_and(|engine| {
-        candidate
-            .model
-            .as_deref()
-            .is_none_or(|model| nonblank(model) && engine.accepts_model())
-            && candidate.model_family.as_deref().is_none_or(nonblank)
-    })
+    engines.contains_key(&candidate.engine)
+        && candidate.model.as_deref().is_none_or(nonblank)
+        && candidate.model_family.as_deref().is_none_or(nonblank)
 }

@@ -5,7 +5,6 @@ use crate::{
         proxy::{apply_proxy_to_protocol, launch_program},
     },
     ledger::Usage,
-    runtime::{PtyExit, approval_detector::ApprovalFrame},
 };
 use anulus_agent::{
     Adapter, AgentEvent, AgentRuntime, ApprovalDecision, ApprovalId, Capabilities, EngineSessionId,
@@ -19,24 +18,51 @@ use std::{
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
 };
 
-const HISTORY_LIMIT: usize = 256;
+const HISTORY_LIMIT: usize = 4096;
 const INBOX_LIMIT: usize = 256;
 const MAX_PROMPT_BYTES: usize = 128 * 1024;
 const WORKER_POLL: Duration = Duration::from_millis(5);
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SessionExit {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOrigin {
+    User,
+    Dispatch,
+    Receipt,
+    Reply,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostSessionEvent {
-    TurnSubmitted { turn: TurnId },
+    TurnSubmitted {
+        turn: TurnId,
+        text: String,
+        origin: TurnOrigin,
+    },
     Agent(AgentEvent),
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ProtocolSessionOverview {
     pub protocol: ProtocolKind,
     pub state: SessionState,
     pub pending_approvals: Vec<u64>,
+    pub pending_inbox_count: usize,
+    pub active_turn: Option<u64>,
     pub capabilities: Option<Capabilities>,
     pub engine_session_id: Option<String>,
+    pub exit: Option<SessionExit>,
+}
+
+struct QueuedTurn {
+    text: String,
+    origin: TurnOrigin,
 }
 
 pub(super) struct ProtocolLaunch {
@@ -48,6 +74,7 @@ pub(super) struct ProtocolLaunch {
     pub isolate_omp: bool,
     pub read_only_launcher: Option<PathBuf>,
     pub writable: Vec<PathBuf>,
+    pub secret_token: Option<String>,
 }
 
 impl ProtocolLaunch {
@@ -61,16 +88,22 @@ impl ProtocolLaunch {
     ) -> Result<Self> {
         let engine_id = &launch.stack.engine;
         let engine = &state.config.engines[engine_id];
-        let kind = engine.effective_protocol();
+        let kind = state.config.effective_protocol(engine_id);
         let adapter = match kind {
             ProtocolKind::Acp => Adapter::Acp,
             ProtocolKind::Codex => Adapter::Codex,
-            ProtocolKind::Pty => unreachable!("protocol launch requires structured engine"),
         };
         let spec = launch
             .stack
             .protocol_launch_spec(&state.config, read_only)
             .map_err(HostError::operation)?;
+        let program_path = launch_program(&spec.program, launch.cwd);
+        if program_path.components().count() > 1 && !program_path.is_file() {
+            return Err(HostError::operation(format!(
+                "engine executable not found: {}",
+                program_path.display()
+            )));
+        }
         let parent: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
         let mut env: BTreeMap<OsString, Option<OsString>> = parent
             .keys()
@@ -94,6 +127,7 @@ impl ProtocolLaunch {
             "ANULUS_MCP_PROGRAM".into(),
             path_value(&state.options.mcp_program)?,
         );
+        let secret_token = identity_env.get("ANULUS_SESSION_TOKEN").cloned();
         let mcp = McpServer::Stdio {
             name: "anulus".into(),
             command: state.options.mcp_program.clone(),
@@ -105,7 +139,7 @@ impl ProtocolLaunch {
             auto_approve: true,
         };
         let command = apply_proxy_to_protocol(
-            launch_program(&spec.program, launch.cwd),
+            program_path,
             spec.args.into_iter().map(OsString::from).collect(),
             proxy,
             &parent,
@@ -179,6 +213,7 @@ impl ProtocolLaunch {
                 && state.config.should_enforce_landlock(engine_id))
             .then(|| state.options.mcp_program.clone()),
             writable,
+            secret_token,
         })
     }
 
@@ -292,9 +327,11 @@ struct SessionView {
     approvals: BTreeSet<ApprovalId>,
     pending: usize,
     active: bool,
+    active_turn: Option<TurnId>,
     closing: bool,
     outcome_pending: bool,
-    exit: Option<PtyExit>,
+    exit: Option<SessionExit>,
+    secret_token: Option<String>,
     history: VecDeque<HostSessionEvent>,
     subscribers: Vec<Sender<HostSessionEvent>>,
 }
@@ -308,9 +345,11 @@ impl Default for SessionView {
             approvals: BTreeSet::new(),
             pending: 0,
             active: false,
+            active_turn: None,
             closing: false,
             outcome_pending: false,
             exit: None,
+            secret_token: None,
             history: VecDeque::new(),
             subscribers: Vec::new(),
         }
@@ -318,7 +357,39 @@ impl Default for SessionView {
 }
 
 impl SessionView {
+    fn redact(&self, mut event: HostSessionEvent) -> HostSessionEvent {
+        let Some(token) = self.secret_token.as_deref().filter(|t| !t.is_empty()) else {
+            return event;
+        };
+        let scrub = |text: &mut String| {
+            if text.contains(token) {
+                *text = text.replace(token, "[redacted]");
+            }
+        };
+        match &mut event {
+            HostSessionEvent::TurnSubmitted { text, .. } => scrub(text),
+            HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. })
+            | HostSessionEvent::Agent(AgentEvent::ThoughtDelta { text, .. }) => scrub(text),
+            HostSessionEvent::Agent(AgentEvent::ToolUpdated(update)) => {
+                if let Some(title) = &mut update.title {
+                    scrub(title);
+                }
+                for item in &mut update.structured_content {
+                    scrub(&mut item.0);
+                }
+            }
+            HostSessionEvent::Agent(AgentEvent::ApprovalRequested(request)) => {
+                if let Some(title) = &mut request.title {
+                    scrub(title);
+                }
+            }
+            _ => {}
+        }
+        event
+    }
+
     fn publish(&mut self, event: HostSessionEvent) {
+        let event = self.redact(event);
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
         }
@@ -326,23 +397,11 @@ impl SessionView {
             .retain(|sender| sender.send(event.clone()).is_ok());
         self.history.push_back(event);
     }
-
-    fn snapshot(&self) -> PtySnapshot {
-        PtySnapshot {
-            awaiting_approval: !self.approvals.is_empty(),
-            approval: ApprovalFrame::None,
-            pending_inbox_count: self.pending,
-            needs_manual_submit: false,
-            editor_empty: true,
-            busy: self.active,
-            exit: self.exit.clone(),
-        }
-    }
 }
 
 enum Control {
     Start,
-    Queue(String),
+    Queue(QueuedTurn),
     Cancel,
     Decide(ApprovalId, ApprovalDecision),
     Close { cancel: bool },
@@ -350,7 +409,10 @@ enum Control {
 
 impl ProtocolSession {
     pub fn spawn(runtime: Arc<AgentRuntime>, mut launch: ProtocolLaunch) -> Result<Self> {
-        let view = Arc::new(Mutex::new(SessionView::default()));
+        let view = Arc::new(Mutex::new(SessionView {
+            secret_token: launch.secret_token.clone(),
+            ..SessionView::default()
+        }));
         let shared = view.clone();
         let kind = launch.kind;
         let (control, commands) = mpsc::channel();
@@ -407,13 +469,13 @@ impl ProtocolSession {
         Ok(())
     }
 
-    pub fn enqueue(&self, text: String) -> Result<()> {
+    pub fn enqueue(&self, text: String, origin: TurnOrigin) -> Result<()> {
         self.validate(&text)?;
         let mut view = self.view.lock().unwrap();
         if view.closing || view.exit.is_some() {
             return Err(HostError::invalid("protocol session is closing"));
         }
-        self.send(Control::Queue(text))?;
+        self.send(Control::Queue(QueuedTurn { text, origin }))?;
         view.pending += 1;
         Ok(())
     }
@@ -454,8 +516,16 @@ impl ProtocolSession {
         view.outcome_pending
     }
 
-    pub fn snapshot(&self) -> PtySnapshot {
-        self.view.lock().unwrap().snapshot()
+    pub fn is_busy(&self) -> bool {
+        self.view.lock().unwrap().active
+    }
+
+    pub fn awaiting_approval(&self) -> bool {
+        !self.view.lock().unwrap().approvals.is_empty()
+    }
+
+    pub fn exit(&self) -> Option<SessionExit> {
+        self.view.lock().unwrap().exit.clone()
     }
 
     pub fn overview(&self) -> ProtocolSessionOverview {
@@ -464,8 +534,11 @@ impl ProtocolSession {
             protocol: self.kind,
             state: view.state,
             pending_approvals: view.approvals.iter().map(|id| id.0).collect(),
+            pending_inbox_count: view.pending,
+            active_turn: view.active_turn.map(|id| id.0),
             capabilities: view.capabilities.clone(),
             engine_session_id: view.observed.engine_session_id.clone(),
+            exit: view.exit.clone(),
         }
     }
 
@@ -507,11 +580,12 @@ fn fail_start(view: &Mutex<SessionView>, error: RuntimeError) {
 fn session_exit(view: &mut SessionView, exit: ExitOutcome) {
     view.state = SessionState::Exited;
     view.active = false;
+    view.active_turn = None;
     view.pending = 0;
     view.approvals.clear();
-    view.exit = Some(PtyExit {
+    view.exit = Some(SessionExit {
         exit_code: exit.code,
-        signal: exit.signal.map(|number| format!("Signal {number}")),
+        signal: exit.signal,
     });
     view.publish(HostSessionEvent::Agent(AgentEvent::Exited(exit)));
     view.subscribers.clear();
@@ -523,7 +597,13 @@ fn run_session(
     view: &Mutex<SessionView>,
     initial: Option<String>,
 ) {
-    let mut inbox: VecDeque<_> = initial.into_iter().collect();
+    let mut inbox: VecDeque<QueuedTurn> = initial
+        .into_iter()
+        .map(|text| QueuedTurn {
+            text,
+            origin: TurnOrigin::Dispatch,
+        })
+        .collect();
     let mut active = None;
     let mut usage = UsageAccumulator::default();
     let mut command = None;
@@ -565,6 +645,7 @@ fn run_session(
                     } => {
                         active = None;
                         view.active = false;
+                        view.active_turn = None;
                         if let Some(model) = resolved_model {
                             usage.latest_model = Some(model.0.clone());
                         }
@@ -590,8 +671,8 @@ fn run_session(
         while let Some(control) = command.take().or_else(|| commands.try_recv().ok()) {
             let result = match control {
                 Control::Start => continue,
-                Control::Queue(text) => {
-                    inbox.push_back(text);
+                Control::Queue(item) => {
+                    inbox.push_back(item);
                     continue;
                 }
                 Control::Cancel => active.map_or(Ok(()), |turn| handle.cancel(turn)),
@@ -614,9 +695,11 @@ fn run_session(
         if !closing
             && active.is_none()
             && handle.state() == SessionState::Ready
-            && let Some(text) = inbox.front()
+            && let Some(item) = inbox.front()
             && claim_submission(view)
         {
+            let text = item.text.clone();
+            let origin = item.origin;
             let submitted = handle.submit(TurnInput { text: text.clone() });
             let mut view = view.lock().unwrap();
             match submitted {
@@ -624,13 +707,15 @@ fn run_session(
                     active = Some(turn);
                     inbox.pop_front();
                     view.pending = view.pending.saturating_sub(1);
+                    view.active_turn = Some(turn);
                     if !view.closing {
                         view.state = SessionState::Running;
                     }
-                    view.publish(HostSessionEvent::TurnSubmitted { turn });
+                    view.publish(HostSessionEvent::TurnSubmitted { turn, text, origin });
                 }
                 Err(error) => {
                     view.active = false;
+                    view.active_turn = None;
                     if error.code != ErrorCode::TurnBusy {
                         inbox.pop_front();
                         view.pending = view.pending.saturating_sub(1);
@@ -682,7 +767,33 @@ struct UsageAccumulator {
 impl UsageAccumulator {
     fn update(&mut self, turn: Option<TurnId>, usage: TurnUsage) {
         match usage.scope {
-            UsageScope::Session => self.cumulative = Some(usage),
+            UsageScope::Session => {
+                if let Some(existing) = &mut self.cumulative {
+                    if usage.input.is_some() {
+                        existing.input = usage.input;
+                    }
+                    if usage.output.is_some() {
+                        existing.output = usage.output;
+                    }
+                    if usage.cache_read.is_some() {
+                        existing.cache_read = usage.cache_read;
+                    }
+                    if usage.cache_write.is_some() {
+                        existing.cache_write = usage.cache_write;
+                    }
+                    if usage.reasoning.is_some() {
+                        existing.reasoning = usage.reasoning;
+                    }
+                    if usage.total.is_some() {
+                        existing.total = usage.total;
+                    }
+                    if usage.cost.is_some() {
+                        existing.cost = usage.cost;
+                    }
+                } else {
+                    self.cumulative = Some(usage);
+                }
+            }
             UsageScope::Turn => {
                 if let Some(turn) = turn {
                     self.turns.insert(turn, usage);
@@ -794,19 +905,63 @@ mod tests {
     }
 
     #[test]
+    fn session_scope_usage_merges_fields_without_dropping_prior_cost_or_tokens() {
+        let mut accumulator = UsageAccumulator::default();
+        accumulator.update(
+            Some(TurnId(1)),
+            TurnUsage {
+                input: Some(100),
+                output: Some(25),
+                cache_read: Some(40),
+                cache_write: Some(10),
+                reasoning: Some(12),
+                total: Some(125),
+                cost: Some(ReportedCost {
+                    amount: 0.045,
+                    currency: "USD".into(),
+                    scope: UsageScope::Session,
+                }),
+                scope: UsageScope::Session,
+            },
+        );
+        // Subsequent session snapshot updates input/output/total while omitting cost, cache_read, and reasoning.
+        accumulator.update(
+            Some(TurnId(2)),
+            TurnUsage {
+                input: Some(210),
+                output: Some(60),
+                cache_read: None,
+                cache_write: Some(15),
+                reasoning: None,
+                total: Some(270),
+                cost: None,
+                scope: UsageScope::Session,
+            },
+        );
+        let total = accumulator.total().unwrap();
+        assert_eq!(total.input_tokens, Some(210));
+        assert_eq!(total.output_tokens, Some(60));
+        assert_eq!(total.cache_read_tokens, Some(40));
+        assert_eq!(total.cache_write_tokens, Some(15));
+        assert_eq!(total.reasoning_tokens, Some(12));
+        assert_eq!(total.cost_usd, Some(0.045));
+        assert!(!total.cost_estimated);
+    }
+
+    #[test]
     fn closing_before_handshake_joins_without_starting_the_child() {
         let launch = ProtocolLaunch {
             kind: ProtocolKind::Acp,
             config: SessionConfig {
                 adapter: Adapter::Acp,
-                command: "unused".into(),
-                args: vec![],
+                command: "/nonexistent/anulus-not-started".into(),
+                args: Vec::new(),
                 cwd: std::env::temp_dir(),
                 env: BTreeMap::new(),
                 proxy: anulus_agent::ProxyPolicy::Follow,
                 home_mode: anulus_agent::HomeMode::Native,
                 permission_mode: PermissionMode::Interactive,
-                mcp: vec![],
+                mcp: Vec::new(),
                 model: None,
                 codex_sandbox: None,
                 codex_approval_policy: None,
@@ -814,17 +969,13 @@ mod tests {
             },
             external_id: None,
             initial_prompt: None,
-            home_mode: HomeMode::Native,
+            home_mode: HomeMode::Isolated,
             isolate_omp: false,
             read_only_launcher: None,
-            writable: vec![],
+            writable: Vec::new(),
+            secret_token: None,
         };
-        let runtime = AgentRuntime::with_transport_factory(
-            |_: &SessionConfig| -> anulus_agent::RuntimeResult<Box<dyn anulus_agent::Transport>> {
-                panic!("a rolled-back launch must not spawn an engine");
-            },
-        );
-        let session = ProtocolSession::spawn(Arc::new(runtime), launch).unwrap();
+        let session = ProtocolSession::spawn(Arc::new(AgentRuntime::new()), launch).unwrap();
         session.close(true);
         assert!(session.join().is_empty());
     }

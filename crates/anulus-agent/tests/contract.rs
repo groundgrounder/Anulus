@@ -1190,3 +1190,27 @@ fn acp_uses_the_confirmed_model_id_when_opening_offers_two_model_formats() {
     );
     assert!(peer.outbound.try_recv().is_err());
 }
+
+#[test]
+fn acp_ignores_whitespace_only_model_override_without_issuing_switch_rpc() {
+    let (engine, peer) = mock(Handshake::Silent);
+    let runtime = runtime([engine]);
+    let run = std::thread::spawn(move || {
+        let mut cfg = config(Adapter::Acp);
+        cfg.model = Some("   \t  ".into());
+        runtime.start(cfg).unwrap()
+    });
+    let init = peer.call("initialize");
+    peer.frame(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}));
+    let open = peer.call("session/new");
+    peer.frame(json!({"jsonrpc":"2.0","id":open["id"],"result":{
+        "sessionId":"acp-engine",
+        "models":{"currentModelId":"default-model"},
+    }}));
+    let session = run.join().unwrap();
+    assert_eq!(
+        ready(&session).0.model.session_confirmed,
+        Some(ModelId("default-model".into()))
+    );
+    assert!(peer.outbound.try_recv().is_err());
+}

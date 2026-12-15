@@ -337,6 +337,7 @@ impl Worker {
             .model
             .as_deref()
             .map(str::trim)
+            .filter(|model| !model.is_empty())
             .map(str::to_owned)
         else {
             return Ok(());
