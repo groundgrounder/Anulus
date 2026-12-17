@@ -865,6 +865,96 @@ fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exi
     view.subscribers.clear();
 }
 
+fn drain_handle_events(
+    handle: &SessionHandle,
+    view: &Mutex<SessionView>,
+    history: Option<&HistorySession>,
+    active: &mut Option<TurnId>,
+    usage: &mut UsageAccumulator,
+) -> bool {
+    loop {
+        let event = match handle.events().try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                session_exit(view, history, ExitOutcome::default());
+                return true;
+            }
+        };
+        if let AgentEvent::Exited(exit) = event {
+            session_exit(view, history, exit);
+            return true;
+        }
+        let event = HostSessionEvent::Agent(event);
+        record_history(view, history, &event);
+        let mut view = view.lock().unwrap();
+        if let HostSessionEvent::Agent(event) = &event {
+            match event {
+                AgentEvent::Ready {
+                    identity,
+                    capabilities,
+                } => {
+                    view.capabilities = Some(capabilities.clone());
+                    view.observed.engine_session_id = Some(identity.engine_session_id.0.clone());
+                    view.observed.model = identity
+                        .model
+                        .session_confirmed
+                        .as_ref()
+                        .map(|model| model.0.clone());
+                    view.session_confirmed_model = view.observed.model.clone();
+                    view.controls = handle.controls();
+                    view.replay = handle.replayed_entries();
+                }
+                AgentEvent::ControlsUpdated(controls) => {
+                    if handle
+                        .confirmed_identity()
+                        .is_some_and(|identity| identity.adapter == Adapter::Acp)
+                    {
+                        if view.session_confirmed_model != controls.current_model_id {
+                            view.observed.model.clone_from(&controls.current_model_id);
+                        }
+                        view.session_confirmed_model
+                            .clone_from(&controls.current_model_id);
+                    }
+                    view.controls.clone_from(controls);
+                }
+                AgentEvent::ApprovalRequested(request) => {
+                    view.approvals.insert(request.id);
+                }
+                AgentEvent::ApprovalResolved { id, .. } => {
+                    view.approvals.remove(id);
+                }
+                AgentEvent::UsageUpdated {
+                    turn,
+                    usage: update,
+                } => {
+                    usage.update(*turn, update.clone());
+                    view.observed.usage = usage.total();
+                }
+                AgentEvent::TurnFinished {
+                    turn,
+                    usage: update,
+                    resolved_model,
+                    ..
+                } => {
+                    *active = None;
+                    view.active = false;
+                    view.active_turn = None;
+                    if let Some(model) = resolved_model {
+                        view.observed.model = Some(model.0.clone());
+                    }
+                    if let Some(update) = update {
+                        usage.update(Some(*turn), update.clone());
+                        view.observed.usage = usage.total();
+                    }
+                }
+                _ => {}
+            }
+        }
+        view.publish(event);
+    }
+}
+
 fn run_session(
     handle: SessionHandle,
     commands: &Receiver<Control>,
@@ -876,87 +966,8 @@ fn run_session(
     let mut command = None;
     let mut closing = false;
     loop {
-        loop {
-            let event = match handle.events().try_recv() {
-                Ok(event) => event,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    session_exit(view, history, ExitOutcome::default());
-                    return;
-                }
-            };
-            if let AgentEvent::Exited(exit) = event {
-                session_exit(view, history, exit);
-                return;
-            }
-            let event = HostSessionEvent::Agent(event);
-            record_history(view, history, &event);
-            let mut view = view.lock().unwrap();
-            if let HostSessionEvent::Agent(event) = &event {
-                match event {
-                    AgentEvent::Ready {
-                        identity,
-                        capabilities,
-                    } => {
-                        view.capabilities = Some(capabilities.clone());
-                        view.observed.engine_session_id =
-                            Some(identity.engine_session_id.0.clone());
-                        view.observed.model = identity
-                            .model
-                            .session_confirmed
-                            .as_ref()
-                            .map(|model| model.0.clone());
-                        view.session_confirmed_model = view.observed.model.clone();
-                        view.controls = handle.controls();
-                        view.replay = handle.replayed_entries();
-                    }
-                    AgentEvent::ControlsUpdated(controls) => {
-                        if handle
-                            .confirmed_identity()
-                            .is_some_and(|identity| identity.adapter == Adapter::Acp)
-                        {
-                            if view.session_confirmed_model != controls.current_model_id {
-                                view.observed.model.clone_from(&controls.current_model_id);
-                            }
-                            view.session_confirmed_model
-                                .clone_from(&controls.current_model_id);
-                        }
-                        view.controls.clone_from(controls);
-                    }
-                    AgentEvent::ApprovalRequested(request) => {
-                        view.approvals.insert(request.id);
-                    }
-                    AgentEvent::ApprovalResolved { id, .. } => {
-                        view.approvals.remove(id);
-                    }
-                    AgentEvent::UsageUpdated {
-                        turn,
-                        usage: update,
-                    } => {
-                        usage.update(*turn, update.clone());
-                        view.observed.usage = usage.total();
-                    }
-                    AgentEvent::TurnFinished {
-                        turn,
-                        usage: update,
-                        resolved_model,
-                        ..
-                    } => {
-                        active = None;
-                        view.active = false;
-                        view.active_turn = None;
-                        if let Some(model) = resolved_model {
-                            view.observed.model = Some(model.0.clone());
-                        }
-                        if let Some(update) = update {
-                            usage.update(Some(*turn), update.clone());
-                            view.observed.usage = usage.total();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            view.publish(event);
+        if drain_handle_events(&handle, view, history, &mut active, &mut usage) {
+            return;
         }
         {
             let mut view = view.lock().unwrap();
@@ -973,12 +984,17 @@ fn run_session(
                         SessionChange::ThoughtLevel(level) => handle.set_thought_level(level),
                         SessionChange::PermissionMode(mode) => handle.set_permission_mode(mode),
                     };
+                    let exited =
+                        drain_handle_events(&handle, view, history, &mut active, &mut usage);
                     {
                         let mut view = view.lock().unwrap();
                         view.permission_mode = handle.permission_mode();
                         view.controls = handle.controls();
                     }
                     let _ = reply.send(result);
+                    if exited {
+                        return;
+                    }
                     continue;
                 }
                 Control::Cancel => active.map_or(Ok(()), |turn| handle.cancel(turn)),
