@@ -151,6 +151,8 @@ resources! {
     ChatModelSelectTooltip => "切换模型",
     ChatModelReadonlyTooltip => "当前工具不支持切换模型",
     ChatModelPlaceholder => "默认模型",
+    ChatModelSearchPlaceholder => "搜索模型…",
+    ChatModelNoMatchLabel => "没有匹配的模型",
     ChatThoughtSelectTooltip => "切换思考强度",
     ChatThoughtSectionTitle => "思考强度",
     ChatControlsCompactTooltip => "切换模型或思考强度",

@@ -4,17 +4,24 @@ use crate::{
 };
 use anulus_core::{
     ProtocolPermissionMode,
-    agent::{PermissionMode, SessionControls},
+    agent::{ModelOption, PermissionMode, SessionControls},
 };
 use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita as adw;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
+    time::Duration,
 };
 
 pub const NARROW_WIDTH_THRESHOLD: i32 = 420;
+const MODEL_SEARCH_THRESHOLD: usize = 10;
+const MODEL_SEARCH_RESERVED_HEIGHT: i32 = 36;
+const POPOVER_MAX_CONTENT_WIDTH: i32 = 320;
+const POPOVER_ITEM_MAX_CHARS: i32 = 28;
+const POPOVER_TAG_MAX_CHARS: i32 = 14;
 
 pub fn is_unmodified_escape(key: gdk::Key, mods: gdk::ModifierType) -> bool {
     if key != gdk::Key::Escape {
@@ -77,6 +84,8 @@ pub struct ChatComposer {
     thought_popover: gtk4::Popover,
     combined_popover: gtk4::Popover,
     perm_popover: gtk4::Popover,
+    model_popover_state: RefCell<Option<Rc<ModelPopoverState>>>,
+    combined_popover_state: RefCell<Option<Rc<ModelPopoverState>>>,
     controls: RefCell<SessionControls>,
     fallback_model: RefCell<Option<String>>,
     permission_mode: Cell<PermissionMode>,
@@ -270,6 +279,8 @@ impl ChatComposer {
             thought_popover,
             combined_popover,
             perm_popover,
+            model_popover_state: RefCell::new(None),
+            combined_popover_state: RefCell::new(None),
             controls: RefCell::new(SessionControls::default()),
             fallback_model: RefCell::new(None),
             permission_mode: Cell::new(PermissionMode::Interactive),
@@ -384,6 +395,44 @@ impl ChatComposer {
             }
         ));
         self.input_view.add_controller(drop);
+
+        self.model_popover.connect_show(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |popover| {
+                if let Some(state) = this.model_popover_state.borrow().clone() {
+                    prepare_model_popover_on_show(popover, &state);
+                }
+            }
+        ));
+        self.model_popover.connect_closed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if let Some(state) = this.model_popover_state.borrow().clone() {
+                    reset_model_popover_state(&state);
+                }
+            }
+        ));
+
+        self.combined_popover.connect_show(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |popover| {
+                if let Some(state) = this.combined_popover_state.borrow().clone() {
+                    prepare_model_popover_on_show(popover, &state);
+                }
+            }
+        ));
+        self.combined_popover.connect_closed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if let Some(state) = this.combined_popover_state.borrow().clone() {
+                    reset_model_popover_state(&state);
+                }
+            }
+        ));
     }
 
     pub fn text(&self) -> String {
@@ -688,30 +737,43 @@ impl ChatComposer {
 
     fn rebuild_model_thought_popovers(self: &Rc<Self>) {
         let controls = self.controls.borrow().clone();
+        let display_counts = count_model_display_names(&controls.models);
+        let show_model_search = controls.models.len() >= MODEL_SEARCH_THRESHOLD;
 
         // 1. Model popover
         let model_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         model_box.add_css_class("chat-pop-body");
         model_box.append(&popover_section_title(Key::ModelLabel));
-        for opt in &controls.models {
-            let label = option_display(&opt.name, &opt.id);
-            let selected = controls.current_model_id.as_deref() == Some(opt.id.as_str());
-            let item = build_popover_check_item(&label, selected);
-            let id = opt.id.clone();
-            let pop = self.model_popover.downgrade();
-            let cb = self.callbacks.on_select_model.clone();
-            item.connect_clicked(move |_| {
-                if let Some(p) = pop.upgrade() {
-                    p.popdown();
-                }
-                if !selected {
-                    cb(id.clone());
-                }
-            });
-            model_box.append(&item);
-        }
-        self.model_popover
-            .set_child(Some(&wrap_popover_scroll(&model_box, 224, 280)));
+        let (model_entries, model_empty_label) = append_model_items(
+            &model_box,
+            &controls,
+            &display_counts,
+            &self.model_popover,
+            &self.callbacks.on_select_model,
+        );
+        let model_scroll = wrap_popover_scroll(&model_box, 224, 280);
+        let model_search = build_model_search_entry(&self.model_popover, show_model_search);
+        let model_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        model_outer.add_css_class("chat-pop-container");
+        model_outer.append(&model_search);
+        model_outer.append(&model_scroll);
+        let model_state = Rc::new(ModelPopoverState {
+            search_entry: model_search.clone(),
+            scroll: model_scroll,
+            content_box: model_box,
+            empty_label: model_empty_label,
+            entries: model_entries,
+            has_search: show_model_search,
+            show_generation: Cell::new(0),
+        });
+        let state_weak = Rc::downgrade(&model_state);
+        model_search.connect_changed(move |entry| {
+            if let Some(state) = state_weak.upgrade() {
+                state.apply_filter(&entry.text());
+            }
+        });
+        *self.model_popover_state.borrow_mut() = Some(model_state);
+        self.model_popover.set_child(Some(&model_outer));
 
         // 2. Thought level popover
         let thought_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -720,7 +782,7 @@ impl ChatComposer {
         for opt in &controls.thought_levels {
             let label = option_display(&opt.name, &opt.id);
             let selected = controls.current_thought_level_id.as_deref() == Some(opt.id.as_str());
-            let item = build_popover_check_item(&label, selected);
+            let item = build_popover_check_item(&label, None, selected);
             let id = opt.id.clone();
             let pop = self.thought_popover.downgrade();
             let cb = self.callbacks.on_select_thought.clone();
@@ -740,26 +802,19 @@ impl ChatComposer {
         // 3. Combined narrow popover (Model + Thought sections)
         let combined_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         combined_box.add_css_class("chat-pop-body");
-        if !controls.models.is_empty() {
+        let (combined_entries, combined_empty_label) = if !controls.models.is_empty() {
             combined_box.append(&popover_section_title(Key::ModelLabel));
-            for opt in &controls.models {
-                let label = option_display(&opt.name, &opt.id);
-                let selected = controls.current_model_id.as_deref() == Some(opt.id.as_str());
-                let item = build_popover_check_item(&label, selected);
-                let id = opt.id.clone();
-                let pop = self.combined_popover.downgrade();
-                let cb = self.callbacks.on_select_model.clone();
-                item.connect_clicked(move |_| {
-                    if let Some(p) = pop.upgrade() {
-                        p.popdown();
-                    }
-                    if !selected {
-                        cb(id.clone());
-                    }
-                });
-                combined_box.append(&item);
-            }
-        }
+            append_model_items(
+                &combined_box,
+                &controls,
+                &display_counts,
+                &self.combined_popover,
+                &self.callbacks.on_select_model,
+            )
+        } else {
+            let empty_label = build_model_empty_label();
+            (Vec::new(), empty_label)
+        };
         if !controls.thought_levels.is_empty() {
             if !controls.models.is_empty() {
                 let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
@@ -771,7 +826,7 @@ impl ChatComposer {
                 let label = option_display(&opt.name, &opt.id);
                 let selected =
                     controls.current_thought_level_id.as_deref() == Some(opt.id.as_str());
-                let item = build_popover_check_item(&label, selected);
+                let item = build_popover_check_item(&label, None, selected);
                 let id = opt.id.clone();
                 let pop = self.combined_popover.downgrade();
                 let cb = self.callbacks.on_select_thought.clone();
@@ -786,8 +841,34 @@ impl ChatComposer {
                 combined_box.append(&item);
             }
         }
-        self.combined_popover
-            .set_child(Some(&wrap_popover_scroll(&combined_box, 224, 320)));
+        let combined_max_height = if show_model_search {
+            320 - MODEL_SEARCH_RESERVED_HEIGHT
+        } else {
+            320
+        };
+        let combined_scroll = wrap_popover_scroll(&combined_box, 224, combined_max_height);
+        let combined_search = build_model_search_entry(&self.combined_popover, show_model_search);
+        let combined_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        combined_outer.add_css_class("chat-pop-container");
+        combined_outer.append(&combined_search);
+        combined_outer.append(&combined_scroll);
+        let combined_state = Rc::new(ModelPopoverState {
+            search_entry: combined_search.clone(),
+            scroll: combined_scroll,
+            content_box: combined_box,
+            empty_label: combined_empty_label,
+            entries: combined_entries,
+            has_search: show_model_search,
+            show_generation: Cell::new(0),
+        });
+        let state_weak = Rc::downgrade(&combined_state);
+        combined_search.connect_changed(move |entry| {
+            if let Some(state) = state_weak.upgrade() {
+                state.apply_filter(&entry.text());
+            }
+        });
+        *self.combined_popover_state.borrow_mut() = Some(combined_state);
+        self.combined_popover.set_child(Some(&combined_outer));
     }
 
     fn rebuild_perm_popover(self: &Rc<Self>) {
@@ -801,7 +882,7 @@ impl ChatComposer {
         body.append(&popover_section_title(Key::ChatPermissionLabel));
 
         let ask_selected = !locked && mode == PermissionMode::Interactive;
-        let ask_item = build_popover_check_item(text(Key::ChatPermissionAsk), ask_selected);
+        let ask_item = build_popover_check_item(text(Key::ChatPermissionAsk), None, ask_selected);
         ask_item.set_sensitive(can_ask);
         let pop = self.perm_popover.downgrade();
         let cb = self.callbacks.on_select_permission.clone();
@@ -816,7 +897,8 @@ impl ChatComposer {
         body.append(&ask_item);
 
         let auto_selected = !locked && mode == PermissionMode::AutoApprove;
-        let auto_item = build_popover_check_item(text(Key::ChatPermissionAuto), auto_selected);
+        let auto_item =
+            build_popover_check_item(text(Key::ChatPermissionAuto), None, auto_selected);
         auto_item.set_sensitive(!locked);
         let pop = self.perm_popover.downgrade();
         let cb = self.callbacks.on_select_permission.clone();
@@ -903,6 +985,329 @@ impl ChatComposer {
     pub fn perm_popover(&self) -> &gtk4::Popover {
         &self.perm_popover
     }
+
+    #[cfg(test)]
+    pub fn model_search_entry(&self) -> Option<gtk4::SearchEntry> {
+        self.model_popover_state
+            .borrow()
+            .as_ref()
+            .map(|state| state.search_entry.clone())
+    }
+
+    #[cfg(test)]
+    pub fn combined_search_entry(&self) -> Option<gtk4::SearchEntry> {
+        self.combined_popover_state
+            .borrow()
+            .as_ref()
+            .map(|state| state.search_entry.clone())
+    }
+
+    #[cfg(test)]
+    pub fn model_popover_scroll(&self) -> Option<gtk4::ScrolledWindow> {
+        self.model_popover_state
+            .borrow()
+            .as_ref()
+            .map(|state| state.scroll.clone())
+    }
+
+    #[cfg(test)]
+    pub fn combined_popover_scroll(&self) -> Option<gtk4::ScrolledWindow> {
+        self.combined_popover_state
+            .borrow()
+            .as_ref()
+            .map(|state| state.scroll.clone())
+    }
+
+    #[cfg(test)]
+    pub fn model_empty_label(&self) -> Option<gtk4::Label> {
+        self.model_popover_state
+            .borrow()
+            .as_ref()
+            .map(|state| state.empty_label.clone())
+    }
+
+    #[cfg(test)]
+    pub fn combined_empty_label(&self) -> Option<gtk4::Label> {
+        self.combined_popover_state
+            .borrow()
+            .as_ref()
+            .map(|state| state.empty_label.clone())
+    }
+}
+
+struct ModelFilterEntry {
+    button: gtk4::Button,
+    name_lower: String,
+    id_lower: String,
+    selected: bool,
+}
+
+struct ModelPopoverState {
+    search_entry: gtk4::SearchEntry,
+    scroll: gtk4::ScrolledWindow,
+    content_box: gtk4::Box,
+    empty_label: gtk4::Label,
+    entries: Vec<ModelFilterEntry>,
+    has_search: bool,
+    show_generation: Cell<u64>,
+}
+
+impl ModelPopoverState {
+    fn apply_filter(&self, raw_query: &str) {
+        let query = raw_query.trim().to_lowercase();
+        let mut visible_count = 0usize;
+        for entry in &self.entries {
+            let matched = query.is_empty()
+                || entry.name_lower.contains(&query)
+                || entry.id_lower.contains(&query);
+            entry.button.set_visible(matched);
+            if matched {
+                visible_count += 1;
+            }
+        }
+        self.empty_label
+            .set_visible(!self.entries.is_empty() && !query.is_empty() && visible_count == 0);
+        let vadj = self.scroll.vadjustment();
+        vadj.set_value(vadj.lower());
+    }
+
+    fn selected_button(&self) -> Option<gtk4::Button> {
+        self.entries
+            .iter()
+            .find(|entry| entry.selected)
+            .map(|entry| entry.button.clone())
+    }
+}
+
+fn count_model_display_names(models: &[ModelOption]) -> HashMap<String, usize> {
+    let mut counts = HashMap::with_capacity(models.len());
+    for opt in models {
+        *counts
+            .entry(option_display(&opt.name, &opt.id))
+            .or_insert(0) += 1;
+    }
+    counts
+}
+
+fn provider_prefix(model_id: &str) -> Option<&str> {
+    let (prefix, _) = model_id.split_once('/')?;
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn build_model_empty_label() -> gtk4::Label {
+    let label = gtk4::Label::new(Some(text(Key::ChatModelNoMatchLabel)));
+    label.add_css_class("chat-pop-empty");
+    label.set_xalign(0.0);
+    label.set_visible(false);
+    label
+}
+
+fn build_model_search_entry(popover: &gtk4::Popover, visible: bool) -> gtk4::SearchEntry {
+    let entry = gtk4::SearchEntry::new();
+    entry.add_css_class("chat-pop-search");
+    entry.set_placeholder_text(Some(text(Key::ChatModelSearchPlaceholder)));
+    entry.set_hexpand(true);
+    entry.set_width_chars(18);
+    entry.set_max_width_chars(24);
+    entry.set_visible(visible);
+    let pop = popover.downgrade();
+    entry.connect_stop_search(move |_| {
+        if let Some(p) = pop.upgrade() {
+            p.popdown();
+        }
+    });
+    entry
+}
+
+fn append_model_items(
+    container: &gtk4::Box,
+    controls: &SessionControls,
+    display_counts: &HashMap<String, usize>,
+    popover: &gtk4::Popover,
+    on_select_model: &Rc<dyn Fn(String)>,
+) -> (Vec<ModelFilterEntry>, gtk4::Label) {
+    let mut entries = Vec::with_capacity(controls.models.len());
+    for opt in &controls.models {
+        let label = option_display(&opt.name, &opt.id);
+        let tag = if display_counts.get(&label).copied().unwrap_or(0) >= 2 {
+            provider_prefix(&opt.id)
+        } else {
+            None
+        };
+        let selected = controls.current_model_id.as_deref() == Some(opt.id.as_str());
+        let item = build_popover_check_item(&label, tag, selected);
+        item.set_tooltip_text(Some(&opt.id));
+        let id = opt.id.clone();
+        let pop = popover.downgrade();
+        let cb = on_select_model.clone();
+        item.connect_clicked(move |_| {
+            if let Some(p) = pop.upgrade() {
+                p.popdown();
+            }
+            if !selected {
+                cb(id.clone());
+            }
+        });
+        container.append(&item);
+        entries.push(ModelFilterEntry {
+            button: item,
+            name_lower: opt.name.to_lowercase(),
+            id_lower: opt.id.to_lowercase(),
+            selected,
+        });
+    }
+    let empty_label = build_model_empty_label();
+    container.append(&empty_label);
+    (entries, empty_label)
+}
+
+fn search_entry_has_focus(entry: &gtk4::SearchEntry) -> bool {
+    if entry.has_focus() {
+        return true;
+    }
+    entry
+        .root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focused| focused == *entry || focused.is_ancestor(entry))
+}
+
+fn focus_search_entry_gently(entry: &gtk4::SearchEntry) {
+    if !search_entry_has_focus(entry) {
+        entry.grab_focus();
+    }
+}
+
+fn reset_model_popover_state(state: &ModelPopoverState) {
+    state
+        .show_generation
+        .set(state.show_generation.get().wrapping_add(1));
+    if !state.search_entry.text().is_empty() {
+        state.search_entry.set_text("");
+    } else {
+        state.apply_filter("");
+    }
+    let vadj = state.scroll.vadjustment();
+    vadj.set_value(vadj.lower());
+}
+
+fn scroll_selected_into_view(
+    scroll: &gtk4::ScrolledWindow,
+    content_box: &gtk4::Box,
+    selected_btn: &gtk4::Button,
+) -> bool {
+    let vadj = scroll.vadjustment();
+    let page = vadj.page_size();
+    let upper = vadj.upper();
+    let lower = vadj.lower();
+    if page <= 1.0 || upper <= 1.0 {
+        return false;
+    }
+    let (_, nat_h, _, _) = content_box.measure(gtk4::Orientation::Vertical, -1);
+    if f64::from(nat_h) > page + 4.0 && upper < f64::from(nat_h) * 0.9 {
+        return false;
+    }
+    if upper <= page + 1.0 {
+        return true;
+    }
+    let Some(bounds) = selected_btn.compute_bounds(content_box) else {
+        return false;
+    };
+    if bounds.height() <= 0.0 {
+        return false;
+    }
+    let item_top = f64::from(bounds.y());
+    let item_bottom = item_top + f64::from(bounds.height());
+    if item_bottom > upper + 4.0 {
+        return false;
+    }
+    let view_top = vadj.value();
+    let view_bottom = view_top + page;
+    if item_top < view_top || item_bottom > view_bottom {
+        let centered = item_top - (page - f64::from(bounds.height())) * 0.5;
+        let max_val = (upper - page).max(lower);
+        vadj.set_value(centered.clamp(lower, max_val));
+    }
+    true
+}
+
+fn schedule_selected_scroll_retry(
+    popover: &gtk4::Popover,
+    state: &Rc<ModelPopoverState>,
+    selected_btn: &gtk4::Button,
+    generation: u64,
+    remaining_attempts: u8,
+) {
+    if remaining_attempts == 0 {
+        return;
+    }
+    let pop_weak = popover.downgrade();
+    let state_weak = Rc::downgrade(state);
+    let btn_weak = selected_btn.downgrade();
+    glib::timeout_add_local_once(Duration::from_millis(24), move || {
+        let (Some(popover), Some(state), Some(btn)) =
+            (pop_weak.upgrade(), state_weak.upgrade(), btn_weak.upgrade())
+        else {
+            return;
+        };
+        if state.show_generation.get() != generation
+            || !popover.is_visible()
+            || !state.search_entry.text().trim().is_empty()
+        {
+            return;
+        }
+        if state.has_search && state.search_entry.is_visible() {
+            focus_search_entry_gently(&state.search_entry);
+        }
+        if !scroll_selected_into_view(&state.scroll, &state.content_box, &btn) {
+            schedule_selected_scroll_retry(
+                &popover,
+                &state,
+                &btn,
+                generation,
+                remaining_attempts - 1,
+            );
+        }
+    });
+}
+
+fn prepare_model_popover_on_show(popover: &gtk4::Popover, state: &Rc<ModelPopoverState>) {
+    let generation = state.show_generation.get().wrapping_add(1);
+    state.show_generation.set(generation);
+    if !state.search_entry.text().is_empty() {
+        state.search_entry.set_text("");
+    } else {
+        state.apply_filter("");
+    }
+    let vadj = state.scroll.vadjustment();
+    vadj.set_value(vadj.lower());
+
+    let pop_weak = popover.downgrade();
+    let state_weak = Rc::downgrade(state);
+    glib::idle_add_local_once(move || {
+        let (Some(popover), Some(state)) = (pop_weak.upgrade(), state_weak.upgrade()) else {
+            return;
+        };
+        if state.show_generation.get() != generation || !popover.is_visible() {
+            return;
+        }
+        if state.has_search && state.search_entry.is_visible() {
+            focus_search_entry_gently(&state.search_entry);
+        }
+        let Some(selected_btn) = state.selected_button() else {
+            return;
+        };
+        if !state.search_entry.text().trim().is_empty() {
+            return;
+        }
+        if !scroll_selected_into_view(&state.scroll, &state.content_box, &selected_btn) {
+            schedule_selected_scroll_retry(&popover, &state, &selected_btn, generation, 3);
+        }
+    });
 }
 
 fn option_display<'a>(name: &'a str, id: &'a str) -> String {
@@ -1005,7 +1410,7 @@ fn popover_section_title(key: Key) -> gtk4::Label {
     label
 }
 
-fn build_popover_check_item(title: &str, selected: bool) -> gtk4::Button {
+fn build_popover_check_item(title: &str, tag: Option<&str>, selected: bool) -> gtk4::Button {
     let btn = gtk4::Button::new();
     btn.add_css_class("flat");
     btn.add_css_class("chat-pop-item");
@@ -1017,7 +1422,17 @@ fn build_popover_check_item(title: &str, selected: bool) -> gtk4::Button {
     label.set_hexpand(true);
     label.set_single_line_mode(true);
     label.set_ellipsize(pango::EllipsizeMode::End);
+    label.set_max_width_chars(POPOVER_ITEM_MAX_CHARS);
     row.append(&label);
+    if let Some(tag_text) = tag {
+        let tag_label = gtk4::Label::new(Some(tag_text));
+        tag_label.add_css_class("chat-pop-tag");
+        tag_label.set_single_line_mode(true);
+        tag_label.set_ellipsize(pango::EllipsizeMode::End);
+        tag_label.set_max_width_chars(POPOVER_TAG_MAX_CHARS);
+        tag_label.set_valign(gtk4::Align::Center);
+        row.append(&tag_label);
+    }
     if selected {
         let check = gtk4::Image::from_icon_name("object-select-symbolic");
         check.set_pixel_size(14);
@@ -1036,6 +1451,7 @@ fn wrap_popover_scroll(child: &gtk4::Box, min_width: i32, max_height: i32) -> gt
         .propagate_natural_height(true)
         .propagate_natural_width(true)
         .max_content_height(max_height)
+        .max_content_width(POPOVER_MAX_CONTENT_WIDTH)
         .child(child)
         .build()
 }
