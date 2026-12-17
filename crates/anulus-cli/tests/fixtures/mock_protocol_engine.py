@@ -40,6 +40,7 @@ total = 0
 approval = "approval"
 release = None
 item = None
+turn_model = None
 
 
 def confirmed_model(default):
@@ -163,7 +164,7 @@ def finish(cancelled=False):
         codex("turn/completed", turn={
             "id": item,
             "status": "interrupted" if cancelled else "completed",
-            "model": confirmed_model("confirmed-codex-turn"),
+            "model": "actual-live" if turn_model == "selected-live" else confirmed_model("confirmed-codex-turn"),
         })
     active = None
     release = None
@@ -336,6 +337,8 @@ def turn(text):
                 if task != "READY":
                     release = Path(env["ANULUS_EVIDENCE_DIR"]) / "release"
                     return
+            elif task == "CONTROL":
+                pass
             elif task in {"BATCH", "CHILD"} and role == "L3":
                 if task == "BATCH":
                     assert "--readonly" in sys.argv
@@ -358,6 +361,9 @@ def turn(text):
                     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                                     "commit", "-qm", "Fix result"], check=True)
                 report("delivered", path=env["ANULUS_REPORT_PATH"])
+    elif text == "deliver with selected controls":
+        assert turn_model == "selected-live" and active["params"]["effort"] == "high"
+        report("delivered", path=env["ANULUS_REPORT_PATH"])
     elif text.startswith("[ANULUS CLARIFICATION]"):
         say("CLARIFICATION " + text)
         report("delivered", path=env["ANULUS_REPORT_PATH"])
@@ -371,7 +377,7 @@ def turn(text):
 
 
 def handle(frame):
-    global mount, env, session, active, serial, item
+    global mount, env, session, active, serial, item, turn_model
     method = frame.get("method")
     params = frame.get("params", {})
     if method == "initialize":
@@ -389,6 +395,9 @@ def handle(frame):
             env = {entry["name"]: entry["value"] for entry in mount["env"]}
             session = params.get("sessionId", "engine-" + env["ANULUS_SESSION_ID"])
             dump_credentials()
+            if method == "session/load":
+                update("user_message_chunk", content={"type": "text", "text": "Prior question"})
+                update("agent_message_chunk", content={"type": "text", "text": "Prior answer"})
             reply(frame, {"sessionId": session, "models": {"currentModelId": confirmed_model("confirmed-acp")}})
         else:
             mount = params["config"]["mcp_servers"]["anulus"]
@@ -399,11 +408,25 @@ def handle(frame):
             if MODE != "interactive" and MODE != "desktop":
                 assert params.get("model") in {None, "requested-codex"}
                 assert params["sandbox"] == "workspace-write"
+            expected_approval = opt("--expect-approval")
+            if expected_approval is not None:
+                assert params["approvalPolicy"] == expected_approval
+            if MODE == "slow":
+                time.sleep(0.3)
             dump_credentials()
             reply(frame, {"thread": {"id": session}, "model": confirmed_model("confirmed-codex")})
+    elif method == "model/list" and MODE == "slow":
+        reply(frame, {"data": [
+            {"model": "confirmed-codex", "displayName": "Default example",
+             "supportedReasoningEfforts": [{"reasoningEffort": "medium"}], "defaultReasoningEffort": "medium"},
+            {"model": "selected-live", "displayName": "Selected example",
+             "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}],
+             "defaultReasoningEffort": "medium"},
+        ]})
     elif method in {"session/prompt", "turn/start"}:
         assert active is None
         active = frame
+        turn_model = params.get("model")
         serial += 1
         item = "turn-" + str(serial)
         if not ACP:

@@ -1,8 +1,8 @@
 use anulus_core::{
-    AnulusHost, Config, HostSessionEvent, Role,
+    AnulusHost, Config, HistorySessionStatus, HostSessionEvent, ProtocolPermissionMode, Role,
     agent::{
-        AgentEvent, ApprovalDecision, ApprovalDisposition, EngineSessionId, SessionState,
-        TurnStatus,
+        AgentEvent, ApprovalDecision, ApprovalDisposition, EngineSessionId, PermissionMode,
+        SessionState, TurnStatus,
     },
     orchestrator::{HostOptions, SessionRequest},
 };
@@ -54,6 +54,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_history(false)
+    }
+
+    fn with_history(enabled: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         for dir in [
@@ -93,6 +97,7 @@ impl Fixture {
                 "area",
                 &[
                     "SINGLE", "BATCH", "LOCK", "ABORT", "GAP", "READY", "EXIT", "FAIL", "READ",
+                    "CONTROL",
                 ][..],
             ),
             ("target", &["HAND", "CHILD"][..]),
@@ -162,11 +167,11 @@ fail = [{{engine = "fail"}}]
         );
         let config = root.join("config.toml");
         fs::write(&config, &source).unwrap();
-        let host = AnulusHost::new(
-            Config::load(&config, root).unwrap(),
-            HostOptions::new("offline", BIN.into(), root.join("skills")),
-        )
-        .unwrap();
+        let mut options = HostOptions::new("offline", BIN.into(), root.join("skills"));
+        if enabled {
+            options = options.with_data_dir(root.join("history"));
+        }
+        let host = AnulusHost::new(Config::load(&config, root).unwrap(), options).unwrap();
         let parent = host
             .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
             .unwrap();
@@ -628,4 +633,239 @@ fn isolated_acp_read_only_allows_the_reserved_report_but_denies_checkout_writes(
     assert!(fixture.has_text(&session, "WRITE_BLOCKED"));
     assert!(fixture.root().join("area/reports/READ-v1.md").exists());
     assert!(!fixture.root().join("checkout/write-must-fail").exists());
+}
+
+#[test]
+fn user_turns_can_be_withdrawn_during_opening_and_running() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    assert!(host.has_active_sessions());
+    assert!(!host.has_running_work());
+    let session = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "build"))
+        .unwrap();
+    fixture.state(&session, SessionState::Opening);
+    let (_, stream) = host.subscribe_session_events(&session).unwrap();
+    for text in ["hold", "withdraw opening middle", "withdraw opening last"] {
+        host.submit_turn(&session, text.into()).unwrap();
+    }
+    assert!(host.has_running_work());
+    let queued = host.session_protocol(&session).unwrap().queued_user_turns;
+    assert_eq!(queued.len(), 3);
+    for item in &queued[1..] {
+        assert_eq!(
+            host.cancel_queued_turn(&session, item.id).unwrap().as_ref(),
+            Some(&item.text)
+        );
+    }
+    wait(|| fixture.has_text(&session, "HELD").then_some(()));
+    assert!(host.has_running_work());
+    assert_eq!(
+        host.cancel_queued_turn(&session, queued[0].id).unwrap(),
+        None
+    );
+    for text in ["survives", "withdraw busy middle", "withdraw busy last"] {
+        host.submit_turn(&session, text.into()).unwrap();
+    }
+    let queued = host.session_protocol(&session).unwrap().queued_user_turns;
+    for item in &queued[1..] {
+        assert_eq!(
+            host.cancel_queued_turn(&session, item.id).unwrap().as_ref(),
+            Some(&item.text)
+        );
+        assert_eq!(host.cancel_queued_turn(&session, item.id).unwrap(), None);
+    }
+    host.cancel_turn(&session).unwrap();
+    wait(|| fixture.has_text(&session, "ECHO survives").then_some(()));
+    fixture.state(&session, SessionState::Ready);
+    assert!(!host.has_running_work());
+    assert!(
+        stream
+            .try_iter()
+            .any(|event| event == HostSessionEvent::QueueUpdated(Vec::new()))
+    );
+    assert!(
+        !fixture
+            .text(&session)
+            .iter()
+            .any(|text| text.contains("withdraw"))
+    );
+    assert!(host.list_session_history(None).unwrap().is_empty());
+    host.save_session_transcript(&session, "[]").unwrap();
+    assert!(host.load_session_transcript(&session).unwrap().is_none());
+    assert!(!fixture.root().join("history").exists());
+    assert!(!fixture.root().join(".local/share/anulus").exists());
+}
+
+#[test]
+fn permission_overrides_and_live_controls_follow_engine_and_governance() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let mut engines = host.configured_engines();
+    let codex = engines.get_mut("codex").unwrap();
+    codex.codex_approval_policy = Some("never".into());
+    codex
+        .protocol_args
+        .extend(["--expect-approval".into(), "never".into()]);
+    host.update_engines(engines.clone(), None).unwrap();
+    let locked = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "build"))
+        .unwrap();
+    fixture.state(&locked, SessionState::Ready);
+    assert!(
+        !host
+            .session_protocol(&locked)
+            .unwrap()
+            .can_switch_permission_live
+    );
+    assert!(
+        host.set_session_permission_mode(&locked, ProtocolPermissionMode::Interactive)
+            .unwrap_err()
+            .to_string()
+            .contains("never")
+    );
+
+    let codex = engines.get_mut("codex").unwrap();
+    *codex.protocol_args.last_mut().unwrap() = "on-request".into();
+    host.update_engines(engines.clone(), None).unwrap();
+    let mut request = SessionRequest::new(Role::L2Interactive, "area", "build");
+    request.permission_mode = Some(ProtocolPermissionMode::Interactive);
+    let session = host.open_session(request).unwrap();
+    fixture.state(&session, SessionState::Ready);
+    assert!(
+        host.session_protocol(&session)
+            .unwrap()
+            .can_switch_permission_live
+    );
+    wait(|| (host.session_controls(&session)?.models.len() == 2).then_some(()));
+    host.set_session_model(&session, "selected-live".into())
+        .unwrap();
+    host.set_session_thought_level(&session, "high".into())
+        .unwrap();
+    wait(|| {
+        (host
+            .session_controls(&session)?
+            .current_thought_level_id
+            .as_deref()
+            == Some("high"))
+        .then_some(())
+    });
+    assert!(fixture.events(&session).iter().any(|event| matches!(event,
+        HostSessionEvent::Agent(AgentEvent::ControlsUpdated(controls))
+        if controls.current_model_id.as_deref() == Some("selected-live")
+    )));
+    host.submit_turn(&session, "approval".into()).unwrap();
+    fixture.state(&session, SessionState::AwaitingApproval);
+    assert!(host.has_running_work());
+    host.set_session_permission_mode(&session, ProtocolPermissionMode::AutoApprove)
+        .unwrap();
+    assert_eq!(
+        host.session_protocol(&session).unwrap().permission_mode,
+        PermissionMode::AutoApprove
+    );
+    wait(|| fixture.has_text(&session, "accept").then_some(()));
+    fixture.state(&session, SessionState::Ready);
+    host.set_session_permission_mode(&session, ProtocolPermissionMode::Interactive)
+        .unwrap();
+    assert!(!host.has_running_work());
+
+    let mut request = SessionRequest::new(Role::L3, "area/checkout", "general");
+    request.permission_mode = Some(ProtocolPermissionMode::ReadOnly);
+    assert!(
+        host.open_session(request)
+            .unwrap_err()
+            .to_string()
+            .contains("ACP")
+    );
+    let mut request = SessionRequest::new(Role::Verify, "area/checkout", "general");
+    request.permission_mode = Some(ProtocolPermissionMode::AutoApprove);
+    let verify = host.open_session(request).unwrap();
+    fixture.state(&verify, SessionState::Ready);
+    let permissions = host.session_protocol(&verify).unwrap();
+    assert!(permissions.permission_locked);
+    assert_eq!(permissions.permission_mode, PermissionMode::ReadOnly);
+    assert!(
+        host.set_session_permission_mode(&verify, ProtocolPermissionMode::Interactive)
+            .is_err()
+    );
+
+    let codex = engines.get_mut("codex").unwrap();
+    codex.codex_approval_policy = None;
+    host.update_engines(engines, None).unwrap();
+    let receipt = fixture.dispatch("CONTROL", json!({"auto_verify":false}));
+    let job_session = id(&receipt, "session_id");
+    fixture.state(&job_session, SessionState::Ready);
+    wait(|| fixture.has_text(&job_session, "STARTED").then_some(()));
+    assert!(host.has_running_work());
+    wait(|| (host.session_controls(&job_session)?.models.len() == 2).then_some(()));
+    host.set_session_permission_mode(&job_session, ProtocolPermissionMode::AutoApprove)
+        .unwrap();
+    host.set_session_permission_mode(&job_session, ProtocolPermissionMode::Interactive)
+        .unwrap();
+    host.set_session_model(&job_session, "selected-live".into())
+        .unwrap();
+    host.set_session_thought_level(&job_session, "high".into())
+        .unwrap();
+    host.submit_turn(&job_session, "deliver with selected controls".into())
+        .unwrap();
+    let ledger = fixture.outcome("area", "CONTROL", "delivered");
+    assert_eq!(ledger["model"], "actual-live");
+    fixture.state(&fixture.parent, SessionState::Ready);
+    wait(|| (!host.has_running_work()).then_some(()));
+}
+
+#[test]
+fn persistent_history_resumes_the_same_directory_across_host_restarts() {
+    let mut fixture = Fixture::with_history(true);
+    let session = fixture.parent.clone();
+    let request = || SessionRequest::new(Role::L2Interactive, "area", "general");
+    fixture
+        .host()
+        .submit_turn(&session, "First question\nsecond line".into())
+        .unwrap();
+    wait(|| {
+        fixture
+            .has_text(&session, "ECHO First question")
+            .then_some(())
+    });
+    assert_eq!(
+        fixture.host().list_session_history(Some("area")).unwrap()[0].title,
+        "First question"
+    );
+    fixture
+        .host()
+        .save_session_transcript(&session, r#"[{"text":"Remember this"}]"#)
+        .unwrap();
+    let directory = fixture.root().join("history/sessions");
+    for _ in 0..2 {
+        drop(fixture.host.take());
+        let host = AnulusHost::new(
+            Config::load(&fixture.root().join("config.toml"), fixture.root()).unwrap(),
+            HostOptions::new("offline", BIN.into(), fixture.root().join("skills"))
+                .with_data_dir(fixture.root().join("history")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.list_session_history(None).unwrap()[0].status,
+            HistorySessionStatus::Exited
+        );
+        assert_eq!(
+            host.resume_history_session(&session, request()).unwrap(),
+            session
+        );
+        assert!(host.resume_history_session(&session, request()).is_err());
+        fixture.host = Some(host);
+        fixture.state(&session, SessionState::Ready);
+        let host = fixture.host();
+        assert_eq!(host.session_replayed_entries(&session).len(), 2);
+        assert_eq!(
+            host.load_session_transcript(&session).unwrap().unwrap(),
+            r#"[{"text":"Remember this"}]"#
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(
+            host.list_session_history(None).unwrap()[0].status,
+            HistorySessionStatus::Running
+        );
+    }
 }
