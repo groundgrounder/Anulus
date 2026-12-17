@@ -368,6 +368,22 @@ fn parallel_reads_block_writes_and_emit_one_batch_summary() {
     );
     for (job, session) in &jobs {
         wait(|| fixture.has_text(session, "STARTED").then_some(()));
+        let mode = fixture.host().session_protocol(session).unwrap();
+        assert!(mode.permission_locked);
+        assert!(!mode.can_switch_permission_live);
+        assert_eq!(mode.permission_mode, PermissionMode::ReadOnly);
+        for target in [
+            ProtocolPermissionMode::Interactive,
+            ProtocolPermissionMode::AutoApprove,
+        ] {
+            assert!(
+                fixture
+                    .host()
+                    .set_session_permission_mode(session, target)
+                    .is_err()
+            );
+        }
+        assert!(fixture.host().has_running_work());
         fs::write(
             fixture
                 .root()
@@ -401,6 +417,7 @@ fn hot_reply_queues_when_busy_and_abort_revokes_and_reaps() {
         fixture.outcome("area", task, "gap_blocked");
         if task == "READY" {
             fixture.state(&session, SessionState::Ready);
+            assert!(fixture.host().has_running_work());
         }
         if task == "ABORT" {
             fixture
