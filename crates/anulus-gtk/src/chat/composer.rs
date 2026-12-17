@@ -1214,10 +1214,13 @@ fn scroll_selected_into_view(
     if upper <= page + 1.0 {
         return true;
     }
+    if !selected_btn.is_mapped() || selected_btn.height() <= 0 || selected_btn.width() <= 0 {
+        return false;
+    }
     let Some(bounds) = selected_btn.compute_bounds(content_box) else {
         return false;
     };
-    if bounds.height() <= 0.0 {
+    if bounds.y() < 0.0 || bounds.height() <= 0.0 {
         return false;
     }
     let item_top = f64::from(bounds.y());
@@ -1305,7 +1308,7 @@ fn prepare_model_popover_on_show(popover: &gtk4::Popover, state: &Rc<ModelPopove
             return;
         }
         if !scroll_selected_into_view(&state.scroll, &state.content_box, &selected_btn) {
-            schedule_selected_scroll_retry(&popover, &state, &selected_btn, generation, 3);
+            schedule_selected_scroll_retry(&popover, &state, &selected_btn, generation, 5);
         }
     });
 }

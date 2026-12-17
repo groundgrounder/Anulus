@@ -4025,9 +4025,8 @@ fn xvfb_chat_composer_large_model_popover_search_disambiguation_bounds_and_esc()
             composer.model_popover().is_visible()
                 && composer
                     .model_popover_scroll()
-                    .is_some_and(|s| s.vadjustment().page_size() > 10.0)
+                    .is_some_and(|s| s.vadjustment().value() > 100.0)
         });
-        pump_gtk_for(std::time::Duration::from_millis(60));
         assert!(composer.model_popover().is_visible());
         let (pop_min_w, pop_nat_w, _, _) = composer
             .model_popover()
@@ -4189,19 +4188,15 @@ fn xvfb_chat_composer_large_model_popover_search_disambiguation_bounds_and_esc()
         // Re-opening model_popover automatically clears any stale query, restores all 120 items, and re-scrolls to selected #85.
         model_search.set_text("stale-before-show");
         composer.model_btn.popup();
-        pump_gtk_for(std::time::Duration::from_millis(80));
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            composer.model_popover().is_visible() && model_scroll.vadjustment().value() > 100.0
+        });
         assert!(composer.model_popover().is_visible());
         assert!(model_search.text().is_empty());
         assert_eq!(model_btns.iter().filter(|b| b.is_visible()).count(), 120);
         assert!(!model_empty.is_visible());
-        let reopen_vadj = model_scroll.vadjustment();
-        assert!(
-            reopen_vadj.value() > 100.0,
-            "re-opening popover after filter did not re-scroll selected model #85 into view (vadj={}, page={}, upper={})",
-            reopen_vadj.value(),
-            reopen_vadj.page_size(),
-            reopen_vadj.upper(),
-        );
+        assert!(model_scroll.vadjustment().value() > 100.0);
         composer.model_btn.popdown();
         pump_gtk_for(std::time::Duration::from_millis(30));
 
@@ -4212,8 +4207,10 @@ fn xvfb_chat_composer_large_model_popover_search_disambiguation_bounds_and_esc()
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(16));
             composer.combined_popover().is_visible()
+                && composer
+                    .combined_popover_scroll()
+                    .is_some_and(|s| s.vadjustment().value() > 100.0)
         });
-        pump_gtk_for(std::time::Duration::from_millis(60));
         let (comb_min_w, comb_nat_w, _, _) = composer
             .combined_popover()
             .measure(gtk4::Orientation::Horizontal, -1);
