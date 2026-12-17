@@ -5,8 +5,7 @@ use crate::{
     worker::{Outcome, problem},
 };
 use anulus_core::{
-    RuntimeSettings, StatsFilter, StatsReport,
-    config::ProxyConfig,
+    StatsFilter, StatsReport,
     stats::{Metrics, export_csv, export_json, export_markdown},
 };
 use gtk4::{gio, prelude::*};
@@ -14,19 +13,7 @@ use libadwaita::prelude::*;
 use std::{cell::RefCell, rc::Rc};
 
 pub fn settings(window: &Rc<Window>) {
-    window.worker.call::<Outcome<RuntimeSettings>>(
-        |state| state.host().map(|host| host.runtime_settings()),
-        glib::clone!(
-            #[weak]
-            window,
-            move |result| {
-                match result {
-                    Ok(settings) => settings_view(&window, settings),
-                    Err(error) => alert(&window.widget, Key::SettingsError, Some(&error)),
-                }
-            }
-        ),
-    );
+    crate::settings::open(window);
 }
 
 fn dialog(title: Key, width: i32, height: i32) -> libadwaita::Dialog {
@@ -52,197 +39,6 @@ fn section(parent: &gtk4::Box, title: Key) -> libadwaita::PreferencesGroup {
         .build();
     parent.append(&group);
     group
-}
-
-fn switch(group: &libadwaita::PreferencesGroup, key: Key, enabled: bool) -> libadwaita::SwitchRow {
-    let row = libadwaita::SwitchRow::builder()
-        .title(text(key))
-        .active(enabled)
-        .build();
-    group.add(&row);
-    row
-}
-
-fn text_editor(
-    group: &libadwaita::PreferencesGroup,
-    key: Key,
-    hint: Option<Key>,
-    value: &str,
-    min_height: i32,
-) -> gtk4::TextBuffer {
-    let row = libadwaita::ExpanderRow::builder().title(text(key)).build();
-    if let Some(hint) = hint {
-        row.set_subtitle(text(hint));
-    }
-    let view = gtk4::TextView::new();
-    view.set_monospace(true);
-    view.set_top_margin(8);
-    view.set_bottom_margin(8);
-    view.set_left_margin(10);
-    view.set_right_margin(10);
-    let viewport = scroll(&view);
-    viewport.set_min_content_height(min_height);
-    row.add_row(&viewport);
-    group.add(&row);
-    let buffer = view.buffer();
-    buffer.set_text(value);
-    buffer
-}
-
-fn settings_view(window: &Rc<Window>, settings: RuntimeSettings) {
-    let Ok(proxy_source) = settings.proxy_toml() else {
-        alert(&window.widget, Key::SettingsError, None);
-        return;
-    };
-    let dialog = dialog(Key::SettingsTitle, 620, 560);
-    let page = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
-    page.add_css_class("dialog-page");
-    let header = toolbar(&dialog, &scroll(&page));
-    header.set_show_start_title_buttons(false);
-    header.set_show_end_title_buttons(false);
-    let cancel = gtk4::Button::with_label(text(Key::CancelBtn));
-    let apply = gtk4::Button::with_label(text(Key::SaveBtn));
-    apply.add_css_class("suggested-action");
-    header.pack_start(&cancel);
-    header.pack_end(&apply);
-    cancel.connect_clicked(glib::clone!(
-        #[weak]
-        dialog,
-        move |_| {
-            dialog.close();
-        }
-    ));
-
-    let policy = section(&page, Key::DispatchSection);
-    let confirm = switch(
-        &policy,
-        Key::DispatchConfirmLabel,
-        settings.confirm_before_dispatch,
-    );
-
-    let network = section(&page, Key::ProxyLabel);
-    let direct = switch(&network, Key::DirectLabel, settings.proxy.strict_direct);
-    let proxy = text_editor(
-        &network,
-        Key::ProxyRulesLabel,
-        Some(Key::ProxyRulesHint),
-        &proxy_source,
-        170,
-    );
-    let files = section(&page, Key::FilesTitle);
-    let external = libadwaita::EntryRow::builder()
-        .title(text(Key::EditorLabel))
-        .build();
-    files.add(&external);
-    files.set_description(Some(text(Key::EditorHint)));
-    if let Some(command) = settings.external_editor {
-        external.set_text(&shell_words::join(command));
-    }
-    let fields = SettingsFields {
-        confirm,
-        direct,
-        proxy,
-        external,
-    };
-    let error = gtk4::Label::new(None);
-    error.add_css_class("error");
-    error.set_wrap(true);
-    error.set_xalign(0.0);
-    page.append(&error);
-    apply.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        #[weak]
-        dialog,
-        move |button| {
-            let input = fields.input();
-            let error = error.clone();
-            button.set_sensitive(false);
-            error.set_text("");
-            window.worker.call::<Result<(), (Key, String)>>(
-                move |state| {
-                    let settings = input.validate()?;
-                    state
-                        .host()
-                        .and_then(|host| {
-                            host.update_runtime_settings(settings, Some(&state.config_path))
-                                .map_err(problem)
-                        })
-                        .map_err(|detail| (Key::SettingsError, detail))
-                },
-                glib::clone!(
-                    #[weak]
-                    dialog,
-                    #[weak]
-                    button,
-                    move |result| {
-                        button.set_sensitive(true);
-                        match result {
-                            Ok(()) => {
-                                dialog.close();
-                            }
-                            Err((message, detail)) => {
-                                error.set_text(text(message));
-                                error.set_tooltip_text(Some(&detail));
-                            }
-                        }
-                    }
-                ),
-            );
-        }
-    ));
-    dialog.present(Some(&window.widget));
-}
-
-struct SettingsFields {
-    confirm: libadwaita::SwitchRow,
-    direct: libadwaita::SwitchRow,
-    proxy: gtk4::TextBuffer,
-    external: libadwaita::EntryRow,
-}
-
-struct SettingsInput {
-    confirm: bool,
-    direct: bool,
-    proxy: String,
-    external: String,
-}
-
-impl SettingsFields {
-    fn input(&self) -> SettingsInput {
-        let content = |buffer: &gtk4::TextBuffer| {
-            buffer
-                .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                .into()
-        };
-        SettingsInput {
-            confirm: self.confirm.is_active(),
-            direct: self.direct.is_active(),
-            proxy: content(&self.proxy),
-            external: self.external.text().into(),
-        }
-    }
-}
-
-impl SettingsInput {
-    fn validate(self) -> Result<RuntimeSettings, (Key, String)> {
-        let external_editor = if self.external.trim().is_empty() {
-            None
-        } else {
-            Some(
-                shell_words::split(&self.external)
-                    .map_err(|error| (Key::EditorError, problem(error)))?,
-            )
-        };
-        let mut proxy = toml::from_str::<ProxyConfig>(&self.proxy)
-            .map_err(|error| (Key::ProxyError, problem(error)))?;
-        proxy.strict_direct = self.direct;
-        Ok(RuntimeSettings {
-            confirm_before_dispatch: self.confirm,
-            proxy,
-            external_editor,
-        })
-    }
 }
 
 pub fn stats(window: &Rc<Window>) {
@@ -563,9 +359,10 @@ fn export(window: &Rc<Window>, report: StatsReport, format: Format) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::model::SettingsSubmission;
 
-    fn input() -> SettingsInput {
-        SettingsInput {
+    fn input() -> SettingsSubmission {
+        SettingsSubmission {
             confirm: true,
             direct: true,
             proxy: r#"
@@ -578,12 +375,13 @@ profile = "local"
 "#
             .into(),
             external: r#"editor --wait "one argument""#.into(),
+            drafts: Vec::new(),
         }
     }
 
     #[test]
     fn settings_parse_model_and_tool_rules_and_reject_invalid_fields() {
-        let settings = input().validate().unwrap();
+        let (settings, _) = input().validate().unwrap();
         assert!(settings.confirm_before_dispatch);
         assert!(settings.proxy.strict_direct);
         assert_eq!(settings.proxy.rules[0].engines, ["sample"]);

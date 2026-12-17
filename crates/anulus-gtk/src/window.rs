@@ -273,15 +273,26 @@ impl Window {
         self.widget.present();
     }
 
-    fn current(&self) -> Option<anulus_core::SessionOverview> {
-        let active = self.active.borrow();
+    pub fn refresh_engine_choices(&self, engines: Vec<String>) {
+        if let Some(choices) = self.choices.borrow_mut().as_mut() {
+            choices.engines = engines;
+        }
+    }
+
+    fn session_by_id(&self, id: &str) -> Option<anulus_core::SessionOverview> {
         self.overview
             .borrow()
             .as_ref()?
             .sessions
             .iter()
-            .find(|session| Some(&session.session_id) == active.as_ref())
+            .find(|session| session.session_id == id)
             .cloned()
+    }
+
+    fn current(&self) -> Option<anulus_core::SessionOverview> {
+        let active = self.active.borrow();
+        let id = active.as_deref()?;
+        self.session_by_id(id)
     }
 
     fn attach(self: &Rc<Self>, app: &adw::Application) {
@@ -686,8 +697,17 @@ impl Window {
     }
 
     fn render(self: &Rc<Self>, overview: HostOverview) {
-        for session in &overview.sessions {
-            self.stage.sync_overview(session);
+        {
+            let mut metas = self.launch_meta.borrow_mut();
+            for session in &overview.sessions {
+                self.stage.sync_overview(session);
+                if let Some(meta) = metas.get_mut(&session.session_id)
+                    && !session.protocol.permission_locked
+                {
+                    meta.permission_mode =
+                        resolve_latest_permission_mode(session, meta.permission_mode);
+                }
+            }
         }
         *self.overview.borrow_mut() = Some(overview);
         let request = self.selecting.borrow().clone();
@@ -820,15 +840,21 @@ impl Window {
             #[weak(rename_to = this)]
             self,
             move |external_id| {
-                this.resume_session(&template_resume, external_id);
+                let latest = this
+                    .session_by_id(&template_resume.session_id)
+                    .unwrap_or_else(|| template_resume.clone());
+                this.resume_session(&latest, external_id);
             }
         ));
         let template_retry = session.clone();
         let on_retry = Rc::new(glib::clone!(
             #[weak(rename_to = this)]
             self,
-            move |target| {
-                this.retry_session(&template_retry, target);
+            move |target: RetryTarget| {
+                let latest = this
+                    .session_by_id(&target.session_id)
+                    .unwrap_or_else(|| template_retry.clone());
+                this.retry_session(&latest, target);
             }
         ));
         let on_toast = Rc::new(glib::clone!(
@@ -854,30 +880,20 @@ impl Window {
 
     fn retry_session(self: &Rc<Self>, session: &anulus_core::SessionOverview, target: RetryTarget) {
         let saved_meta = self.launch_meta.borrow().get(&target.session_id).cloned();
-        let fallback_profile = self
-            .choices
-            .borrow()
-            .as_ref()
-            .map(|c| default_profile(&c.profiles))
-            .unwrap_or_else(|| "general".to_owned());
-        let profile = saved_meta
-            .as_ref()
-            .map(|m| m.profile.clone())
-            .unwrap_or(fallback_profile);
+        let profile = {
+            let choices = self.choices.borrow();
+            resolve_session_profile(
+                saved_meta.as_ref().map(|m| m.profile.as_str()),
+                choices.as_ref().map(|c| c.profiles.as_slice()),
+            )
+        };
         let proxy_override = saved_meta
             .as_ref()
             .map(|m| m.proxy_override.clone())
             .unwrap_or(ProxyOverride::FollowRules);
-        let permission_mode = saved_meta.as_ref().and_then(|m| m.permission_mode).or(
-            if session.protocol.permission_locked {
-                None
-            } else {
-                match session.protocol.permission_mode {
-                    PermissionMode::Interactive => Some(ProtocolPermissionMode::Interactive),
-                    PermissionMode::AutoApprove => Some(ProtocolPermissionMode::AutoApprove),
-                    PermissionMode::ReadOnly => None,
-                }
-            },
+        let permission_mode = resolve_latest_permission_mode(
+            session,
+            saved_meta.as_ref().and_then(|m| m.permission_mode),
         );
         let known_external = target.external_id.clone().or_else(|| {
             saved_meta
@@ -963,9 +979,27 @@ impl Window {
         session: &anulus_core::SessionOverview,
         external_id: anulus_core::agent::EngineSessionId,
     ) {
-        let mut request = SessionRequest::new(session.role, session.workspace.clone(), "general");
+        let saved_meta = self.launch_meta.borrow().get(&session.session_id).cloned();
+        let profile = {
+            let choices = self.choices.borrow();
+            resolve_session_profile(
+                saved_meta.as_ref().map(|m| m.profile.as_str()),
+                choices.as_ref().map(|c| c.profiles.as_slice()),
+            )
+        };
+        let proxy_override = saved_meta
+            .as_ref()
+            .map(|m| m.proxy_override.clone())
+            .unwrap_or(ProxyOverride::FollowRules);
+        let permission_mode = resolve_latest_permission_mode(
+            session,
+            saved_meta.as_ref().and_then(|m| m.permission_mode),
+        );
+        let mut request = SessionRequest::new(session.role, session.workspace.clone(), profile);
         request.label = session.label.clone();
         request.model_override = session.requested_model.clone();
+        request.proxy_override = proxy_override;
+        request.permission_mode = permission_mode;
         request.stack_override.push(StackCandidate {
             engine: session.engine.clone(),
             model: None,
@@ -1303,6 +1337,40 @@ fn default_profile(profiles: &[String]) -> String {
             .first()
             .cloned()
             .unwrap_or_else(|| "general".to_owned())
+    }
+}
+
+pub(crate) fn resolve_session_profile(
+    saved_profile: Option<&str>,
+    choices_profiles: Option<&[String]>,
+) -> String {
+    if let Some(profile) = saved_profile
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return profile.to_owned();
+    }
+    choices_profiles
+        .map(default_profile)
+        .unwrap_or_else(|| "general".to_owned())
+}
+
+pub(crate) fn resolve_latest_permission_mode(
+    session: &anulus_core::SessionOverview,
+    saved: Option<ProtocolPermissionMode>,
+) -> Option<ProtocolPermissionMode> {
+    if session.protocol.permission_locked {
+        return None;
+    }
+    match session.protocol.permission_mode {
+        PermissionMode::Interactive => Some(ProtocolPermissionMode::Interactive),
+        PermissionMode::AutoApprove => Some(ProtocolPermissionMode::AutoApprove),
+        PermissionMode::ReadOnly => match session.protocol.protocol {
+            anulus_core::ProtocolKind::Codex => Some(ProtocolPermissionMode::ReadOnly),
+            anulus_core::ProtocolKind::Acp => {
+                saved.filter(|mode| *mode != ProtocolPermissionMode::ReadOnly)
+            }
+        },
     }
 }
 

@@ -1,0 +1,506 @@
+use crate::i18n::{Key, text};
+use anulus_core::{
+    DiscoveredProtocolAgent, EngineAdapter, ProtocolKind, ProtocolPermissionMode, RuntimeSettings,
+    config::{EngineConfig, ProxyConfig, is_valid_engine_id},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnginePreset {
+    Agy,
+    Omp,
+    Codex,
+    Custom,
+}
+
+impl EnginePreset {
+    pub const ALL: [Self; 4] = [Self::Agy, Self::Omp, Self::Codex, Self::Custom];
+
+    pub fn base_id(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Omp => "omp",
+            Self::Codex => "codex",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn label_key(self) -> Key {
+        match self {
+            Self::Agy => Key::SettingsPresetAgyLabel,
+            Self::Omp => Key::SettingsPresetOmpLabel,
+            Self::Codex => Key::SettingsPresetCodexLabel,
+            Self::Custom => Key::SettingsCustomPresetLabel,
+        }
+    }
+
+    pub fn protocol_badge(self) -> Option<Key> {
+        match self {
+            Self::Agy | Self::Omp => Some(Key::ProtocolAcpLabel),
+            Self::Codex => Some(Key::ProtocolCodexLabel),
+            Self::Custom => None,
+        }
+    }
+
+    fn initial_config(self) -> EngineConfig {
+        let (program, adapter, protocol, args): (
+            &str,
+            Option<EngineAdapter>,
+            ProtocolKind,
+            &[&str],
+        ) = match self {
+            Self::Agy => ("agy", Some(EngineAdapter::Agy), ProtocolKind::Acp, &["acp"]),
+            Self::Omp => (
+                "omp",
+                Some(EngineAdapter::Omp),
+                ProtocolKind::Acp,
+                &["--mode=acp"],
+            ),
+            Self::Codex => (
+                "codex",
+                Some(EngineAdapter::Codex),
+                ProtocolKind::Codex,
+                &["app-server", "--stdio"],
+            ),
+            Self::Custom => ("", None, ProtocolKind::Acp, &[]),
+        };
+        EngineConfig {
+            program: program.to_owned(),
+            adapter,
+            home_mode: None,
+            read_only_args: Vec::new(),
+            enforce_landlock: None,
+            model_arg: None,
+            default_family: None,
+            protocol: Some(protocol),
+            protocol_args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            protocol_read_only_args: Vec::new(),
+            protocol_model_arg: None,
+            protocol_env: BTreeMap::new(),
+            protocol_env_unset: Vec::new(),
+            protocol_permission_mode: None,
+            codex_sandbox: None,
+            codex_approval_policy: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EngineDraft {
+    pub key: u64,
+    pub id: String,
+    pub protocol: ProtocolKind,
+    pub program: String,
+    pub args_text: String,
+    pub permission_mode: Option<ProtocolPermissionMode>,
+    pub env_add_text: String,
+    pub env_unset_text: String,
+    pub base: EngineConfig,
+}
+
+impl EngineDraft {
+    pub fn from_existing(key: u64, id: String, config: EngineConfig) -> Self {
+        let protocol = config.resolve_protocol(&id).unwrap_or(ProtocolKind::Acp);
+        let program = config.program.clone();
+        let args_text = shell_words::join(&config.protocol_args);
+        let permission_mode = if protocol == ProtocolKind::Acp
+            && config.protocol_permission_mode == Some(ProtocolPermissionMode::ReadOnly)
+        {
+            None
+        } else {
+            config.protocol_permission_mode
+        };
+        let env_add_text = config
+            .protocol_env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let env_unset_text = config.protocol_env_unset.join("\n");
+        Self {
+            key,
+            id,
+            protocol,
+            program,
+            args_text,
+            permission_mode,
+            env_add_text,
+            env_unset_text,
+            base: config,
+        }
+    }
+
+    pub fn from_preset(key: u64, id: String, preset: EnginePreset) -> Self {
+        Self::from_existing(key, id, preset.initial_config())
+    }
+
+    pub fn from_discovered(key: u64, id: String, agent: &DiscoveredProtocolAgent) -> Self {
+        let config = EngineConfig {
+            program: agent.command.clone(),
+            adapter: Some(agent.adapter),
+            home_mode: None,
+            read_only_args: Vec::new(),
+            enforce_landlock: None,
+            model_arg: None,
+            default_family: None,
+            protocol: Some(agent.protocol),
+            protocol_args: agent.default_args.clone(),
+            protocol_read_only_args: Vec::new(),
+            protocol_model_arg: None,
+            protocol_env: BTreeMap::new(),
+            protocol_env_unset: Vec::new(),
+            protocol_permission_mode: None,
+            codex_sandbox: None,
+            codex_approval_policy: None,
+        };
+        Self::from_existing(key, id, config)
+    }
+
+    pub fn display_id(&self) -> &str {
+        let trimmed = self.id.trim();
+        if trimmed.is_empty() {
+            text(Key::SettingsUnnamedTool)
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn subtitle(&self) -> String {
+        let cmd = self.program.trim();
+        let command_part = if cmd.is_empty() {
+            text(Key::SettingsCommandMissing)
+        } else {
+            cmd
+        };
+        format!("{} · {}", protocol_label(self.protocol), command_part)
+    }
+
+    pub fn has_codex_specific_options(&self) -> bool {
+        self.base.codex_sandbox.is_some() || self.base.codex_approval_policy.is_some()
+    }
+
+    pub fn env_entry_count(&self) -> usize {
+        let add = self
+            .env_add_text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        let unset = self
+            .env_unset_text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        add + unset
+    }
+
+    pub fn to_engine_config(&self) -> Result<(String, EngineConfig), (Key, String)> {
+        let id = self.id.trim();
+        if !is_valid_engine_id(id) {
+            return Err((
+                Key::SettingsEngineIdError,
+                format!("invalid engine id: {id:?}"),
+            ));
+        }
+        let program = self.program.trim();
+        if program.is_empty() || program.contains('\0') {
+            return Err((
+                Key::SettingsEngineCommandError,
+                format!("engine {id}: command must be nonempty"),
+            ));
+        }
+        let protocol_args = if self.args_text.trim().is_empty() {
+            Vec::new()
+        } else {
+            shell_words::split(&self.args_text).map_err(|error| {
+                (
+                    Key::SettingsEngineArgsError,
+                    format!("engine {id}: {error}"),
+                )
+            })?
+        };
+        if protocol_args.iter().any(|arg| arg.contains('\0')) {
+            return Err((
+                Key::SettingsEngineArgsError,
+                format!("engine {id}: arguments contain NUL byte"),
+            ));
+        }
+        let protocol_env = parse_env_add(&self.env_add_text)?;
+        let protocol_env_unset = parse_env_unset(&self.env_unset_text)?;
+
+        // Incrementally overlay form fields on a clone of the original EngineConfig
+        // so unexposed advanced fields remain intact.
+        let mut config = self.base.clone();
+        config.program = program.to_owned();
+        config.protocol = Some(self.protocol);
+        config.protocol_args = protocol_args;
+        config.protocol_env = protocol_env;
+        config.protocol_env_unset = protocol_env_unset;
+        config.protocol_permission_mode = if self.protocol == ProtocolKind::Acp
+            && self.permission_mode == Some(ProtocolPermissionMode::ReadOnly)
+        {
+            None
+        } else {
+            self.permission_mode
+        };
+        if self.protocol == ProtocolKind::Acp {
+            config.codex_sandbox = None;
+            config.codex_approval_policy = None;
+        }
+        Ok((id.to_owned(), config))
+    }
+}
+
+pub fn protocol_label(protocol: ProtocolKind) -> &'static str {
+    match protocol {
+        ProtocolKind::Acp => text(Key::ProtocolAcpLabel),
+        ProtocolKind::Codex => text(Key::ProtocolCodexLabel),
+    }
+}
+
+pub fn permission_options(protocol: ProtocolKind) -> &'static [Option<ProtocolPermissionMode>] {
+    const ACP_OPTIONS: [Option<ProtocolPermissionMode>; 3] = [
+        None,
+        Some(ProtocolPermissionMode::Interactive),
+        Some(ProtocolPermissionMode::AutoApprove),
+    ];
+    const CODEX_OPTIONS: [Option<ProtocolPermissionMode>; 4] = [
+        None,
+        Some(ProtocolPermissionMode::Interactive),
+        Some(ProtocolPermissionMode::AutoApprove),
+        Some(ProtocolPermissionMode::ReadOnly),
+    ];
+    match protocol {
+        ProtocolKind::Acp => &ACP_OPTIONS,
+        ProtocolKind::Codex => &CODEX_OPTIONS,
+    }
+}
+
+pub fn permission_option_label(mode: Option<ProtocolPermissionMode>) -> &'static str {
+    match mode {
+        None => text(Key::SettingsPermissionDefaultOption),
+        Some(ProtocolPermissionMode::Interactive) => text(Key::ChatPermissionAsk),
+        Some(ProtocolPermissionMode::AutoApprove) => text(Key::ChatPermissionAuto),
+        Some(ProtocolPermissionMode::ReadOnly) => text(Key::ChatPermissionReadOnly),
+    }
+}
+
+pub fn unique_engine_id(base: &str, drafts: &[EngineDraft]) -> String {
+    let used: BTreeSet<&str> = drafts.iter().map(|draft| draft.id.trim()).collect();
+    if !used.contains(base) {
+        return base.to_owned();
+    }
+    for suffix in 2u32.. {
+        let candidate = format!("{base}-{suffix}");
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+pub fn has_id_conflict(target_key: u64, drafts: &[EngineDraft]) -> bool {
+    let Some(target) = drafts.iter().find(|draft| draft.key == target_key) else {
+        return false;
+    };
+    let id = target.id.trim();
+    !is_valid_engine_id(id)
+        || drafts
+            .iter()
+            .any(|other| other.key != target_key && other.id.trim() == id)
+}
+
+fn valid_env_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.contains(char::is_whitespace)
+        && !key.contains(['=', '\0'])
+        && !key.starts_with("ANULUS_")
+}
+
+pub fn parse_env_add(input: &str) -> Result<BTreeMap<String, String>, (Key, String)> {
+    let mut map = BTreeMap::new();
+    for (index, raw_line) in input.lines().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err((
+                Key::SettingsEngineEnvError,
+                format!("line {}: expected KEY=VALUE", index + 1),
+            ));
+        };
+        if !valid_env_key(key) || value.contains('\0') {
+            return Err((
+                Key::SettingsEngineEnvError,
+                format!("line {}: invalid environment entry ({key})", index + 1),
+            ));
+        }
+        map.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(map)
+}
+
+pub fn parse_env_unset(input: &str) -> Result<Vec<String>, (Key, String)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, raw_line) in input.lines().enumerate() {
+        let key = raw_line.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if !valid_env_key(key) {
+            return Err((
+                Key::SettingsEngineEnvError,
+                format!("line {}: invalid unset variable ({key})", index + 1),
+            ));
+        }
+        if seen.insert(key.to_owned()) {
+            out.push(key.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandProbe {
+    Empty,
+    Found(PathBuf),
+    NotFound,
+}
+
+fn is_executable_file(path: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(path).ok()?;
+    (meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .then(|| path.canonicalize().ok())
+        .flatten()
+}
+
+pub fn probe_command_in_path(command: &str, path_env: Option<&OsStr>) -> CommandProbe {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return CommandProbe::Empty;
+    }
+    if trimmed.contains('/') {
+        return is_executable_file(Path::new(trimmed))
+            .map(CommandProbe::Found)
+            .unwrap_or(CommandProbe::NotFound);
+    }
+    let inherited;
+    let path = match path_env {
+        Some(path) => path,
+        None => {
+            inherited = std::env::var_os("PATH");
+            let Some(path) = inherited.as_deref() else {
+                return CommandProbe::NotFound;
+            };
+            path
+        }
+    };
+    for directory in std::env::split_paths(path) {
+        if let Some(resolved) = is_executable_file(&directory.join(trimmed)) {
+            return CommandProbe::Found(resolved);
+        }
+    }
+    CommandProbe::NotFound
+}
+
+pub fn filter_unconfigured_discovered(
+    discovered: &[DiscoveredProtocolAgent],
+    drafts: &[EngineDraft],
+    path_env: Option<&OsStr>,
+) -> Vec<DiscoveredProtocolAgent> {
+    let configured_ids: BTreeSet<&str> = drafts.iter().map(|draft| draft.id.trim()).collect();
+    let configured_programs: Vec<&str> = drafts
+        .iter()
+        .map(|draft| draft.program.trim())
+        .filter(|program| !program.is_empty())
+        .collect();
+    let program_basenames: BTreeSet<&str> = configured_programs
+        .iter()
+        .filter_map(|program| Path::new(program).file_name().and_then(OsStr::to_str))
+        .collect();
+    let resolved_programs: BTreeSet<PathBuf> = configured_programs
+        .iter()
+        .filter_map(|program| match probe_command_in_path(program, path_env) {
+            CommandProbe::Found(resolved) => Some(resolved),
+            _ => None,
+        })
+        .collect();
+
+    discovered
+        .iter()
+        .filter(|agent| {
+            !configured_ids.contains(agent.id.as_str())
+                && !configured_programs.contains(&agent.command.as_str())
+                && !program_basenames.contains(agent.command.as_str())
+                && !resolved_programs.contains(&agent.resolved_path)
+        })
+        .cloned()
+        .collect()
+}
+
+pub struct SettingsSubmission {
+    pub confirm: bool,
+    pub direct: bool,
+    pub proxy: String,
+    pub external: String,
+    pub drafts: Vec<EngineDraft>,
+}
+
+impl SettingsSubmission {
+    pub fn validate(
+        self,
+    ) -> Result<(RuntimeSettings, BTreeMap<String, EngineConfig>), (Key, String)> {
+        let external_editor = if self.external.trim().is_empty() {
+            None
+        } else {
+            Some(
+                shell_words::split(&self.external)
+                    .map_err(|error| (Key::EditorError, error.to_string()))?,
+            )
+        };
+        let mut proxy = toml::from_str::<ProxyConfig>(&self.proxy)
+            .map_err(|error| (Key::ProxyError, error.to_string()))?;
+        proxy.strict_direct = self.direct;
+        let settings = RuntimeSettings {
+            confirm_before_dispatch: self.confirm,
+            proxy,
+            external_editor,
+        };
+
+        let mut engines = BTreeMap::new();
+        for draft in &self.drafts {
+            let (id, config) = draft.to_engine_config()?;
+            if engines.insert(id.clone(), config).is_some() {
+                return Err((
+                    Key::SettingsEngineDuplicateError,
+                    format!("duplicate engine id: {id}"),
+                ));
+            }
+        }
+        Ok((settings, engines))
+    }
+}
+
+pub fn classify_host_save_error(detail: &str) -> Key {
+    if detail.contains("profile ") && detail.contains("references unknown engine") {
+        Key::SettingsEngineProfileRefError
+    } else if detail.contains("proxy rule")
+        || detail.contains("proxy.default_profile")
+        || detail.contains("invalid proxy")
+    {
+        Key::ProxyError
+    } else if detail.contains("protocol environment") {
+        Key::SettingsEngineEnvError
+    } else if detail.contains("external_editor") {
+        Key::EditorError
+    } else {
+        Key::SettingsError
+    }
+}
