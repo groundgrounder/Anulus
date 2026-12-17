@@ -108,6 +108,21 @@ def install_mock(root):
     return mock
 
 
+def install_mock_discovered_cli(root, mock, reports):
+    bin_dir = root / "mock-bin"
+    bin_dir.mkdir(exist_ok=True)
+    omp = bin_dir / "omp"
+    marker = root / "omp-launched"
+    omp.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s' \"$*\" > {json.dumps(str(marker))}\n"
+        f"exec python3 -u {json.dumps(str(mock))} acp desktop --cred-dir {json.dumps(str(reports))} --model omp-hot-v1\n",
+        encoding="utf-8",
+    )
+    omp.chmod(0o755)
+    return bin_dir
+
+
 def prepare(root):
     for folder in ("root/runs", "area/prompts", "area/reports", "checkout/a", "checkout/b"):
         (root / folder).mkdir(parents=True)
@@ -348,6 +363,22 @@ class Desktop:
         (root / "data").mkdir(exist_ok=True)
         env["ANULUS_CLI"] = str(self.cli)
         env["ANULUS_SKILLS"] = str(REPO / "workflow/skills")
+        mock_script = root / "mock_protocol_engine.py"
+        if mock_script.exists():
+            mock_bin = install_mock_discovered_cli(root, mock_script, self.reports)
+            host_home = os.environ.get("HOME", "")
+            path_parts = [
+                part
+                for part in env.get("PATH", "").split(os.pathsep)
+                if part and (not host_home or not part.startswith(host_home))
+            ]
+            # Filter out any preinstalled official CLIs from system PATH so discovery is deterministic.
+            filtered_parts = [
+                part
+                for part in path_parts
+                if not any((Path(part) / name).is_file() for name in ("agy", "omp", "codex"))
+            ]
+            env["PATH"] = os.pathsep.join([str(mock_bin), *filtered_parts])
         self.proc = subprocess.Popen(
             [target / "anulus-gtk", "--config", self.config, "--color-scheme", scheme],
             stdout=self.log,
@@ -1296,21 +1327,65 @@ def run(desktop, scheme):
     desktop.pause()
     print(f"{scheme}: parallel batch 1/2, automatic structured receipt, gap_blocked and L2 <-> L3 jump", flush=True)
 
-    # 8. Settings save (without PTY approval indicator), Stats drill-down + 3-format export, proxy overrides.
+    # 8. Dual-page Settings (General + Tools discovery/add/save/auto-close + hot-refresh New Session),
+    #    Stats drill-down + 3-format export, and proxy overrides.
     if scheme == "light":
         click(45, 775)
+        time.sleep(0.35)
         desktop.capture("settings.png")
-        click(894, 248)  # confirm_before_dispatch toggle
-        click(894, 362)  # strict_direct toggle (moved up after removing PTY approval switch)
-        click(915, 144)  # Save
+        click(875, 216)  # confirm_before_dispatch toggle
+        click(875, 336)  # strict_direct toggle
+
+        # Switch to Tools tab in ViewSwitcher, capture light Tools page, quick-add discovered `omp`, and save.
+        click(700, 104)
+        time.sleep(0.45)
+        desktop.capture("settings-engines-light.png")
+        click(873, 451)  # Quick-add `Oh My Pi` (`omp`) from discovered local CLIs
+        time.sleep(0.45)
+        command("xdotool", "mousemove", "--window", desktop.wid, "640", "500", "click", "--repeat", "6", "--delay", "30", "5")
+        time.sleep(0.35)
+        desktop.capture("settings-engines-detail-light.png")
+        click(932, 694)  # Save (auto-closes dialog)
         wait(
-            lambda: not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"],
-            "settings not saved",
+            lambda: (
+                not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"]
+                and "omp" in tomllib.loads(desktop.config.read_text())["engines"]
+            ),
+            "joint settings and new engine were not saved atomically",
         )
         settings = tomllib.loads(desktop.config.read_text())
         assert "approval" not in settings, settings
         assert settings["proxy"]["strict_direct"] is False
-        print("light: dispatch confirmation and direct mode saved atomically (zero PTY settings)", flush=True)
+        assert settings["engines"]["omp"]["program"] == "omp"
+        assert settings["engines"]["omp"]["protocol"] == "acp"
+        assert settings["engines"]["acp-mock"]["default_family"] == "sample"
+        print("light: dual-page settings, discovered CLI add, and joint atomic save passed", flush=True)
+
+        # Verify hot-refreshed New Session dialog immediately offers newly added `omp` (4th engine) without restart!
+        before_omp = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L1")}
+        click(250, 108)
+        click(640, 298)
+        desktop.type("hot-omp")
+        click(740, 406)
+        key("Down", "Down", "Down", "Down", "Return")
+        click(835, 200)
+        omp_sess = wait(
+            lambda: next(
+                (row for row in desktop.creds("L1") if row["ANULUS_SESSION_ID"] not in before_omp),
+                None,
+            ),
+            "hot-refreshed omp engine did not launch from New Session dialog",
+        )
+        wait(lambda: desktop.ready(omp_sess), "hot-refreshed omp session did not become ready")
+        omp_row = wait(
+            lambda: (r := desktop.session_row(omp_sess)) and r["protocol"]["state"] == "ready" and r,
+            "hot-refreshed omp session did not reach Ready",
+        )
+        assert omp_row["label"] == "hot-omp", omp_row
+        assert omp_row["protocol"]["controls"]["current_model_id"] == "omp-hot-v1", omp_row
+        launched_args = (desktop.root / "omp-launched").read_text(encoding="utf-8").strip()
+        assert launched_args.startswith("--mode=acp"), repr(launched_args)
+        print("light: hot-refreshed New Session launched newly added omp engine without restart", flush=True)
 
         click(118, 775)
         desktop.capture("stats.png")
@@ -1342,6 +1417,18 @@ def run(desktop, scheme):
         )
         assert hot["ok"] and hot["status"] == "running", hot
         print("light: existing host applied dispatch confirmation change without restart", flush=True)
+    else:
+        click(45, 775)
+        time.sleep(0.35)
+        click(700, 104)
+        time.sleep(0.45)
+        desktop.capture("settings-engines-dark.png")
+        command("xdotool", "mousemove", "--window", desktop.wid, "640", "500", "click", "--repeat", "7", "--delay", "30", "5")
+        time.sleep(0.35)
+        desktop.capture("settings-engines-detail-dark.png")
+        click(864, 694)  # Cancel
+        time.sleep(0.25)
+        print("dark: dual-page settings Tools tab captured cleanly", flush=True)
 
     # 9. Active-session close protection and clean teardown.
     click(1252, 26)
@@ -1356,6 +1443,70 @@ def run(desktop, scheme):
     print(f"{scheme}: active window exit confirmed, 0 leftover processes or sockets", flush=True)
 
 
+def run_settings_only(desktop, scheme):
+    click, key = desktop.click, desktop.key
+    click(45, 775)
+    time.sleep(0.35)
+    if scheme == "light":
+        desktop.capture("settings.png")
+        click(875, 216)
+        click(875, 336)
+    click(700, 104)
+    time.sleep(0.45)
+    desktop.capture(f"settings-engines-{scheme}.png")
+    if scheme == "light":
+        click(873, 451)
+        time.sleep(0.45)
+        command("xdotool", "mousemove", "--window", desktop.wid, "640", "500", "click", "--repeat", "6", "--delay", "30", "5")
+        time.sleep(0.35)
+        desktop.capture("settings-engines-detail-light.png")
+        click(932, 694)
+        wait(
+            lambda: (
+                not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"]
+                and "omp" in tomllib.loads(desktop.config.read_text())["engines"]
+            ),
+            "joint settings and new engine were not saved atomically",
+        )
+        settings = tomllib.loads(desktop.config.read_text())
+        assert settings["proxy"]["strict_direct"] is False
+        assert settings["engines"]["omp"]["program"] == "omp"
+        assert settings["engines"]["acp-mock"]["default_family"] == "sample"
+        before_omp = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L1")}
+        click(250, 108)
+        click(640, 298)
+        desktop.type("hot-omp")
+        click(740, 406)
+        key("Down", "Down", "Down", "Down", "Return")
+        click(835, 200)
+        omp_sess = wait(
+            lambda: next(
+                (row for row in desktop.creds("L1") if row["ANULUS_SESSION_ID"] not in before_omp),
+                None,
+            ),
+            "hot-refreshed omp engine did not launch from New Session dialog",
+        )
+        wait(lambda: desktop.ready(omp_sess), "hot-refreshed omp session did not become ready")
+        omp_row = wait(
+            lambda: (r := desktop.session_row(omp_sess)) and r["protocol"]["state"] == "ready" and r,
+            "hot-refreshed omp session did not reach Ready",
+        )
+        assert omp_row["label"] == "hot-omp", omp_row
+        assert omp_row["protocol"]["controls"]["current_model_id"] == "omp-hot-v1", omp_row
+        launched_args = (desktop.root / "omp-launched").read_text(encoding="utf-8").strip()
+        assert launched_args.startswith("--mode=acp"), repr(launched_args)
+    else:
+        command("xdotool", "mousemove", "--window", desktop.wid, "640", "500", "click", "--repeat", "7", "--delay", "30", "5")
+        time.sleep(0.35)
+        desktop.capture("settings-engines-detail-dark.png")
+        click(864, 694)
+        time.sleep(0.25)
+    click(1252, 26)
+    wait(lambda: desktop.proc.poll() is not None, "settings-only window did not exit cleanly")
+    assert desktop.proc.returncode == 0
+    print(f"{scheme}: settings-only verification passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
@@ -1363,9 +1514,19 @@ def main():
     parser.add_argument("--handoff-only", action="store_true")
     parser.add_argument("--preview-only", action="store_true")
     parser.add_argument("--chat-v2-only", action="store_true")
+    parser.add_argument("--settings-only", action="store_true")
     args = parser.parse_args()
     check_x11()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.settings_only:
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                desktop = Desktop(Path(root), scheme, args.output)
+                try:
+                    run_settings_only(desktop, scheme)
+                finally:
+                    desktop.close()
+        return
     if args.chat_v2_only:
         for scheme in ("light", "dark"):
             with tempfile.TemporaryDirectory() as root:

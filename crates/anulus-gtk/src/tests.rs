@@ -354,6 +354,12 @@ fn copy_lint_checks_resources_and_source_with_negative_cases() {
             .any(|path| path.components().any(|c| c.as_os_str() == "chat")),
         "copy lint must cover src/chat/**"
     );
+    assert!(
+        files
+            .iter()
+            .any(|path| path.components().any(|c| c.as_os_str() == "settings")),
+        "copy lint must cover src/settings/**"
+    );
     for path in files {
         visitor.visit_file(&syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap());
     }
@@ -3104,4 +3110,740 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
         fallback_view.teardown();
         pump_gtk_for(std::time::Duration::from_millis(40));
     });
+}
+
+#[test]
+fn settings_model_discovery_filter_args_env_probe_and_advanced_preservation() {
+    use anulus_core::{
+        DiscoveredProtocolAgent, EngineAdapter, HomeMode, ProtocolKind, ProtocolPermissionMode,
+        config::EngineConfig,
+    };
+    use settings::model::{
+        CommandProbe, EngineDraft, EnginePreset, filter_unconfigured_discovered, parse_env_add,
+        parse_env_unset, probe_command_in_path, unique_engine_id,
+    };
+    use std::{
+        collections::BTreeMap,
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let make_exec = |name: &str| {
+        let path = bin_dir.join(name);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.canonicalize().unwrap()
+    };
+    let agy_bin = make_exec("agy");
+    let omp_bin = make_exec("omp");
+    let codex_bin = make_exec("codex");
+    let alias_path = bin_dir.join("my-agy-alias");
+    symlink(&agy_bin, &alias_path).unwrap();
+    let non_exec = bin_dir.join("not-exec");
+    fs::write(&non_exec, "plain text").unwrap();
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // 1. Command probing covers PATH executables, absolute paths, non-executables, and missing commands.
+    let path_env = bin_dir.as_os_str();
+    assert_eq!(
+        probe_command_in_path("agy", Some(path_env)),
+        CommandProbe::Found(agy_bin.clone())
+    );
+    assert_eq!(
+        probe_command_in_path(omp_bin.to_str().unwrap(), Some(path_env)),
+        CommandProbe::Found(omp_bin.clone())
+    );
+    assert_eq!(
+        probe_command_in_path("not-exec", Some(path_env)),
+        CommandProbe::NotFound
+    );
+    assert_eq!(
+        probe_command_in_path("no-such-tool-xyz", Some(path_env)),
+        CommandProbe::NotFound
+    );
+    assert_eq!(
+        probe_command_in_path("   ", Some(path_env)),
+        CommandProbe::Empty
+    );
+
+    // 2. Discovery filtering checks matching ID, command name, basename, and canonicalized symlink target.
+    let discovered = vec![
+        DiscoveredProtocolAgent {
+            id: "agy".into(),
+            display_name: "Antigravity".into(),
+            command: "agy".into(),
+            resolved_path: agy_bin.clone(),
+            protocol: ProtocolKind::Acp,
+            adapter: EngineAdapter::Agy,
+            default_args: vec!["acp".into()],
+        },
+        DiscoveredProtocolAgent {
+            id: "omp".into(),
+            display_name: "Oh My Pi".into(),
+            command: "omp".into(),
+            resolved_path: omp_bin.clone(),
+            protocol: ProtocolKind::Acp,
+            adapter: EngineAdapter::Omp,
+            default_args: vec!["--mode=acp".into()],
+        },
+        DiscoveredProtocolAgent {
+            id: "codex".into(),
+            display_name: "Codex".into(),
+            command: "codex".into(),
+            resolved_path: codex_bin.clone(),
+            protocol: ProtocolKind::Codex,
+            adapter: EngineAdapter::Codex,
+            default_args: vec!["app-server".into(), "--stdio".into()],
+        },
+    ];
+    let mut alias_draft = EngineDraft::from_preset(1, "custom-agy".into(), EnginePreset::Custom);
+    alias_draft.program = alias_path.display().to_string();
+    let codex_draft = EngineDraft::from_preset(2, "codex-work".into(), EnginePreset::Codex);
+    let remaining = filter_unconfigured_discovered(
+        &discovered,
+        &[alias_draft.clone(), codex_draft.clone()],
+        Some(path_env),
+    );
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "omp");
+
+    // 3. Unique ID generation avoids collisions deterministically.
+    let d1 = EngineDraft::from_preset(1, "agy".into(), EnginePreset::Agy);
+    let d2 = EngineDraft::from_preset(2, "agy-2".into(), EnginePreset::Agy);
+    assert_eq!(unique_engine_id("agy", &[d1, d2]), "agy-3");
+    assert_eq!(unique_engine_id("custom", &[]), "custom");
+
+    // 4. Environment variable validation rejects blank keys, spaces, missing '=', NUL, and ANULUS_ prefix.
+    let parsed_add = parse_env_add("\nFOO=bar=baz\nEMPTY_VAL=\n").unwrap();
+    assert_eq!(parsed_add.get("FOO").map(String::as_str), Some("bar=baz"));
+    assert_eq!(parsed_add.get("EMPTY_VAL").map(String::as_str), Some(""));
+    for bad in [
+        "NO_EQUALS",
+        "=value",
+        "BAD KEY=1",
+        "ANULUS_SESSION_ID=1",
+        "KEY=bad\0val",
+    ] {
+        assert_eq!(
+            parse_env_add(bad).unwrap_err().0,
+            Key::SettingsEngineEnvError,
+            "expected reject for {bad:?}"
+        );
+    }
+    let parsed_unset = parse_env_unset("HTTP_PROXY\n\nHTTP_PROXY\nNO_COLOR\n").unwrap();
+    assert_eq!(parsed_unset, vec!["HTTP_PROXY", "NO_COLOR"]);
+    for bad in ["BAD NAME", "FOO=1", "ANULUS_ROLE", "BAD\0KEY"] {
+        assert_eq!(
+            parse_env_unset(bad).unwrap_err().0,
+            Key::SettingsEngineEnvError,
+            "expected unset reject for {bad:?}"
+        );
+    }
+
+    // 5. Editing preserves unexposed advanced fields 100%, and Codex -> ACP cleans only codex_* options.
+    let rich = EngineConfig {
+        program: "codex".into(),
+        adapter: Some(EngineAdapter::Codex),
+        home_mode: Some(HomeMode::Native),
+        read_only_args: vec!["--legacy-ro".into()],
+        enforce_landlock: Some(false),
+        model_arg: Some("--legacy-model".into()),
+        default_family: Some("codex".into()),
+        protocol: Some(ProtocolKind::Codex),
+        protocol_args: vec!["app-server".into(), "--note".into(), "with space".into()],
+        protocol_read_only_args: vec!["--ro-proto".into()],
+        protocol_model_arg: Some("--proto-model".into()),
+        protocol_env: BTreeMap::from([("NO_COLOR".into(), "1".into())]),
+        protocol_env_unset: vec!["HTTP_PROXY".into()],
+        protocol_permission_mode: Some(ProtocolPermissionMode::ReadOnly),
+        codex_sandbox: Some("workspace-write".into()),
+        codex_approval_policy: Some("on-request".into()),
+    };
+    let mut draft = EngineDraft::from_existing(1, "codex-main".into(), rich.clone());
+    assert_eq!(draft.args_text, "app-server --note 'with space'");
+    draft.args_text = "app-server --stdio \"arg with space\"".into();
+    let (id, saved_codex) = draft.to_engine_config().unwrap();
+    assert_eq!(id, "codex-main");
+    assert_eq!(
+        saved_codex.protocol_args,
+        vec!["app-server", "--stdio", "arg with space"]
+    );
+    assert_eq!(saved_codex.adapter, rich.adapter);
+    assert_eq!(saved_codex.home_mode, rich.home_mode);
+    assert_eq!(saved_codex.read_only_args, rich.read_only_args);
+    assert_eq!(saved_codex.enforce_landlock, rich.enforce_landlock);
+    assert_eq!(saved_codex.model_arg, rich.model_arg);
+    assert_eq!(saved_codex.default_family, rich.default_family);
+    assert_eq!(
+        saved_codex.protocol_read_only_args,
+        rich.protocol_read_only_args
+    );
+    assert_eq!(saved_codex.protocol_model_arg, rich.protocol_model_arg);
+    assert_eq!(saved_codex.codex_sandbox, rich.codex_sandbox);
+    assert_eq!(
+        saved_codex.codex_approval_policy,
+        rich.codex_approval_policy
+    );
+    assert_eq!(
+        saved_codex.protocol_permission_mode,
+        Some(ProtocolPermissionMode::ReadOnly)
+    );
+
+    // Unmatched quotes in args are rejected cleanly.
+    let mut bad_args = draft.clone();
+    bad_args.args_text = "app-server \"unclosed".into();
+    assert_eq!(
+        bad_args.to_engine_config().unwrap_err().0,
+        Key::SettingsEngineArgsError
+    );
+
+    // Switching Codex -> ACP clears mutually exclusive codex_* fields & ReadOnly mode while keeping others.
+    draft.protocol = ProtocolKind::Acp;
+    let (_, saved_acp) = draft.to_engine_config().unwrap();
+    assert_eq!(saved_acp.protocol, Some(ProtocolKind::Acp));
+    assert_eq!(saved_acp.codex_sandbox, None);
+    assert_eq!(saved_acp.codex_approval_policy, None);
+    assert_eq!(saved_acp.protocol_permission_mode, None);
+    assert_eq!(saved_acp.home_mode, rich.home_mode);
+    assert_eq!(saved_acp.default_family, rich.default_family);
+    assert_eq!(
+        saved_acp.protocol_read_only_args,
+        rich.protocol_read_only_args
+    );
+    assert_eq!(saved_acp.protocol_model_arg, rich.protocol_model_arg);
+}
+
+#[test]
+fn xvfb_settings_discovery_append_without_overwrite_probe_and_auto_hide() {
+    use anulus_core::{
+        DiscoveredProtocolAgent, EngineAdapter, ProtocolKind, RuntimeSettings, config::EngineConfig,
+    };
+    use libadwaita::prelude::AdwDialogExt;
+    use settings::{SettingsTestHandle, model::EnginePreset};
+    use std::collections::BTreeMap;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(720)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            win.is_mapped()
+        });
+
+        let worker = worker::Worker::new();
+        let mut engines = BTreeMap::new();
+        engines.insert(
+            "primary".into(),
+            EngineConfig {
+                program: "/bin/sh".into(),
+                adapter: None,
+                home_mode: None,
+                read_only_args: Vec::new(),
+                enforce_landlock: None,
+                model_arg: None,
+                default_family: Some("custom".into()),
+                protocol: Some(ProtocolKind::Codex),
+                protocol_args: vec!["--flag".into()],
+                protocol_read_only_args: Vec::new(),
+                protocol_model_arg: None,
+                protocol_env: BTreeMap::new(),
+                protocol_env_unset: Vec::new(),
+                protocol_permission_mode: None,
+                codex_sandbox: Some("workspace-write".into()),
+                codex_approval_policy: Some("on-request".into()),
+            },
+        );
+
+        let handle = SettingsTestHandle::open_with_host(
+            &win,
+            worker,
+            RuntimeSettings::default(),
+            engines,
+            |_| {},
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(40));
+
+        let ctrl = handle.controller().expect("controller alive");
+        ctrl.set_visible_page("engines");
+        assert!(ctrl.detail_group_visible());
+        assert_eq!(ctrl.detail_group_title(), "primary");
+        assert!(!ctrl.env_expanded(), "env section must start collapsed");
+        assert_eq!(
+            ctrl.perm_option_count(),
+            4,
+            "Codex exposes 4 permission options"
+        );
+        assert!(
+            ctrl.protocol_subtitle().contains("Codex"),
+            "Codex tool with codex_* options should advertise clear hint before switching"
+        );
+
+        // Edit `primary` unsaved command & args in form, and verify async inline command probe works.
+        ctrl.set_command_text("nonexistent-command-for-anulus-probe-test");
+        ctrl.set_args_text("--edited \"kept arg\"");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            ctrl.probe_text() == text(Key::SettingsProbeNotFound) && !ctrl.probe_is_ok()
+        });
+
+        ctrl.set_command_text("/bin/sh");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            ctrl.probe_is_ok() && !ctrl.probe_text().is_empty()
+        });
+
+        // Switch Codex -> ACP: permission choices drop ReadOnly (4 -> 3) and subtitle reflects clearing.
+        ctrl.set_protocol_index(0);
+        assert_eq!(
+            ctrl.perm_option_count(),
+            3,
+            "ACP must never expose ReadOnly"
+        );
+        assert!(ctrl.protocol_subtitle().contains("ACP"));
+        ctrl.set_protocol_index(1);
+        assert_eq!(ctrl.perm_option_count(), 4);
+
+        // Inject 2 discovered CLIs -> discovered group becomes visible.
+        let agy = DiscoveredProtocolAgent {
+            id: "agy".into(),
+            display_name: "Antigravity".into(),
+            command: "agy".into(),
+            resolved_path: std::path::PathBuf::from("/usr/local/bin/agy"),
+            protocol: ProtocolKind::Acp,
+            adapter: EngineAdapter::Agy,
+            default_args: vec!["acp".into()],
+        };
+        let omp = DiscoveredProtocolAgent {
+            id: "omp".into(),
+            display_name: "Oh My Pi".into(),
+            command: "omp".into(),
+            resolved_path: std::path::PathBuf::from("/usr/local/bin/omp"),
+            protocol: ProtocolKind::Acp,
+            adapter: EngineAdapter::Omp,
+            default_args: vec!["--mode=acp".into()],
+        };
+        ctrl.set_discovered_agents(vec![agy.clone(), omp.clone()]);
+        assert!(ctrl.discovered_group_visible());
+        assert_eq!(ctrl.discovered_row_count(), 2);
+
+        // Adding a preset appends a new item and selects it WITHOUT overwriting `primary`'s unsaved edits.
+        ctrl.add_preset(EnginePreset::Custom);
+        assert_eq!(ctrl.selected_id().as_deref(), Some("custom"));
+        ctrl.set_id_text("custom-renamed");
+        assert_eq!(ctrl.detail_group_title(), "custom-renamed");
+        assert_eq!(ctrl.selected_id().as_deref(), Some("custom-renamed"));
+        let snap = ctrl.drafts_snapshot();
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].id, "primary");
+        assert_eq!(snap[0].args_text, "--edited \"kept arg\"");
+
+        // Clicking Add on discovered `agy` appends without overwriting `custom`, shrinking discovered list to 1.
+        ctrl.add_discovered(&agy);
+        assert_eq!(ctrl.selected_id().as_deref(), Some("agy"));
+        assert_eq!(ctrl.drafts_snapshot().len(), 3);
+        assert!(ctrl.discovered_group_visible());
+        assert_eq!(ctrl.discovered_row_count(), 1);
+
+        // Clicking Add on remaining discovered `omp` auto-hides the entire discovered group!
+        ctrl.add_discovered(&omp);
+        assert_eq!(ctrl.selected_id().as_deref(), Some("omp"));
+        assert_eq!(ctrl.drafts_snapshot().len(), 4);
+        assert_eq!(ctrl.discovered_row_count(), 0);
+        assert!(
+            !ctrl.discovered_group_visible(),
+            "discovered group must auto-hide once all CLIs are added"
+        );
+
+        // Removing `omp` brings it back into the discovered group automatically.
+        let omp_key = ctrl.find_key_by_id("omp").unwrap();
+        ctrl.remove_engine(omp_key);
+        assert!(ctrl.discovered_group_visible());
+        assert_eq!(ctrl.discovered_row_count(), 1);
+
+        drop(ctrl);
+        if let Some(dialog) = handle.dialog() {
+            dialog.force_close();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle.controller().is_none()
+        });
+        win.close();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_settings_joint_save_profile_guard_auto_close_and_zero_leak() {
+    use anulus_core::{Config, HomeMode, ProtocolKind};
+    use libadwaita::prelude::AdwDialogExt;
+    use settings::{SettingsTestHandle, model::EnginePreset};
+    use std::{cell::Cell, fs};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::create_dir_all(root.join("root/runs")).unwrap();
+        fs::create_dir_all(root.join("area")).unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+confirm_before_dispatch = true
+
+[level1]
+id = "daily"
+path = "root"
+
+[[level2]]
+id = "studio"
+path = "area"
+
+[engines.primary]
+program = "/bin/sh"
+home_mode = "native"
+default_family = "gemini"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+protocol_read_only_args = ["--plan-only"]
+protocol_model_arg = "--model"
+
+[engines.secondary]
+program = "/bin/sh"
+protocol = "codex"
+protocol_args = ["-c", "true"]
+codex_sandbox = "workspace-write"
+codex_approval_policy = "on-request"
+
+[profiles]
+general = [{ engine = "primary" }]
+
+[proxy]
+strict_direct = true
+default_profile = "local"
+
+[proxy.profiles.local.env]
+HTTP_PROXY = "http://127.0.0.1:9"
+
+[[proxy.rules]]
+engines = ["secondary"]
+profile = "local"
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = root.join("home");
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host backend");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(720)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            win.is_mapped()
+        });
+
+        let load_pair = || {
+            let loaded = Config::load(&config_path, &root.join("home")).unwrap();
+            (loaded.runtime_settings(), loaded.engines)
+        };
+
+        // 1. Validation failures keep dialog open, surface errors, and leave disk untouched.
+        let (runtime, engines) = load_pair();
+        let refreshed = Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
+        let handle = SettingsTestHandle::open_with_host(
+            &win,
+            worker.clone(),
+            runtime,
+            engines,
+            {
+                let refreshed = refreshed.clone();
+                move |ids| refreshed.borrow_mut().push(ids)
+            },
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(40));
+
+        let initial_bytes = fs::read(&config_path).unwrap();
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.set_visible_page("engines");
+            ctrl.set_env_add_text("ANULUS_BLOCKED=1");
+            ctrl.trigger_save();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_saving() && c.footer_has_error())
+        });
+        {
+            let ctrl = handle.controller().unwrap();
+            assert_eq!(ctrl.footer_status_text(), text(Key::SettingsEngineEnvError));
+            assert!(handle.dialog().is_some());
+            assert_eq!(fs::read(&config_path).unwrap(), initial_bytes);
+
+            // Clear invalid env; now try deleting `primary` (referenced by profiles.general).
+            ctrl.set_env_add_text("NO_COLOR=1");
+            ctrl.set_env_unset_text("HTTP_PROXY");
+            let primary_key = ctrl.find_key_by_id("primary").unwrap();
+            ctrl.remove_engine(primary_key);
+            ctrl.trigger_save();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_saving() && c.footer_has_error())
+        });
+        {
+            let ctrl = handle.controller().unwrap();
+            assert_eq!(
+                ctrl.footer_status_text(),
+                text(Key::SettingsEngineProfileRefError)
+            );
+            assert_eq!(fs::read(&config_path).unwrap(), initial_bytes);
+            assert!(refreshed.borrow().is_empty());
+        }
+        if let Some(dialog) = handle.dialog() {
+            dialog.force_close();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle.controller().is_none() && handle.dialog().is_none()
+        });
+
+        // 2. Joint save: add `omp` + reference `omp` in proxy rules -> succeeds, preserves advanced fields,
+        //    refreshes engine choices, auto-closes dialog, and drops controller+dialog with 0 cycles!
+        let (runtime, engines) = load_pair();
+        let handle = SettingsTestHandle::open_with_host(
+            &win,
+            worker.clone(),
+            runtime,
+            engines,
+            {
+                let refreshed = refreshed.clone();
+                move |ids| refreshed.borrow_mut().push(ids)
+            },
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.add_preset(EnginePreset::Omp);
+            ctrl.set_command_text("/bin/sh");
+            ctrl.set_args_text("-c true");
+            ctrl.set_proxy_text(
+                r#"
+strict_direct = true
+default_profile = "local"
+
+[profiles.local.env]
+HTTP_PROXY = "http://127.0.0.1:9"
+
+[[rules]]
+engines = ["secondary"]
+profile = "local"
+
+[[rules]]
+engines = ["omp"]
+profile = "local"
+"#,
+            );
+            ctrl.trigger_save();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            handle.controller().is_none() && handle.dialog().is_none()
+        });
+        assert_eq!(
+            refreshed.borrow().last().unwrap(),
+            &vec![
+                "omp".to_owned(),
+                "primary".to_owned(),
+                "secondary".to_owned()
+            ]
+        );
+        let reloaded = Config::load(&config_path, &root.join("home")).unwrap();
+        assert!(reloaded.engines.contains_key("omp"));
+        assert_eq!(reloaded.proxy.rules.len(), 2);
+        assert_eq!(
+            reloaded.engines["primary"].home_mode,
+            Some(HomeMode::Native)
+        );
+        assert_eq!(
+            reloaded.engines["primary"].default_family.as_deref(),
+            Some("gemini")
+        );
+        assert_eq!(
+            reloaded.engines["primary"].protocol_read_only_args,
+            vec!["--plan-only"]
+        );
+        assert_eq!(
+            reloaded.engines["secondary"].codex_sandbox.as_deref(),
+            Some("workspace-write")
+        );
+
+        // 3. Joint save: delete `secondary` AND drop its proxy rule in one atomic save!
+        let (runtime, engines) = load_pair();
+        let handle = SettingsTestHandle::open_with_host(
+            &win,
+            worker.clone(),
+            runtime,
+            engines,
+            {
+                let refreshed = refreshed.clone();
+                move |ids| refreshed.borrow_mut().push(ids)
+            },
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        {
+            let ctrl = handle.controller().unwrap();
+            let sec_key = ctrl.find_key_by_id("secondary").unwrap();
+            ctrl.remove_engine(sec_key);
+            ctrl.set_proxy_text(
+                r#"
+strict_direct = true
+default_profile = "local"
+
+[profiles.local.env]
+HTTP_PROXY = "http://127.0.0.1:9"
+
+[[rules]]
+engines = ["omp"]
+profile = "local"
+"#,
+            );
+            ctrl.trigger_save();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            handle.controller().is_none() && handle.dialog().is_none()
+        });
+        assert_eq!(
+            refreshed.borrow().last().unwrap(),
+            &vec!["omp".to_owned(), "primary".to_owned()]
+        );
+        let final_cfg = Config::load(&config_path, &root.join("home")).unwrap();
+        assert!(!final_cfg.engines.contains_key("secondary"));
+        assert_eq!(final_cfg.engines["omp"].protocol, Some(ProtocolKind::Acp));
+        assert_eq!(final_cfg.proxy.rules.len(), 1);
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        win.close();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn window_resume_profile_and_retry_latest_permission_mode_follow_live_state() {
+    use anulus_core::{
+        ProtocolKind, ProtocolPermissionMode, ProtocolSessionOverview, Role, SessionOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+    };
+    use std::path::PathBuf;
+
+    // 1. Resume profile resolution avoids hardcoded "general" when saved or custom profiles exist.
+    assert_eq!(
+        window::resolve_session_profile(Some("coding"), Some(&["general".into(), "coding".into()]),),
+        "coding"
+    );
+    assert_eq!(
+        window::resolve_session_profile(None, Some(&["review".into(), "fast".into()])),
+        "review"
+    );
+    assert_eq!(
+        window::resolve_session_profile(Some("   "), Some(&["review".into(), "general".into()])),
+        "general"
+    );
+
+    // 2. Retry/resume reads live updated permission mode instead of stale initial launch permission.
+    let mut session = SessionOverview {
+        session_id: "sess-1".into(),
+        label: None,
+        role: Role::L2Interactive,
+        workspace: "studio".into(),
+        cwd: PathBuf::from("/tmp"),
+        engine: "acp-mock".into(),
+        model: None,
+        requested_model: None,
+        job_id: None,
+        task_id: None,
+        governance_workspace: None,
+        parent_session_id: None,
+        parent_job_id: None,
+        handoff_origin: None,
+        batch_id: None,
+        waiting_reply: false,
+        protocol: ProtocolSessionOverview {
+            protocol: ProtocolKind::Acp,
+            state: SessionState::Ready,
+            pending_approvals: Vec::new(),
+            pending_inbox_count: 0,
+            queued_user_turns: Vec::new(),
+            permission_mode: PermissionMode::AutoApprove,
+            permission_locked: false,
+            can_switch_permission_live: true,
+            controls: SessionControls::default(),
+            active_turn: None,
+            capabilities: None,
+            engine_session_id: None,
+            exit: None,
+        },
+    };
+    assert_eq!(
+        window::resolve_latest_permission_mode(&session, Some(ProtocolPermissionMode::Interactive)),
+        Some(ProtocolPermissionMode::AutoApprove)
+    );
+
+    session.protocol.permission_mode = PermissionMode::Interactive;
+    assert_eq!(
+        window::resolve_latest_permission_mode(&session, Some(ProtocolPermissionMode::AutoApprove)),
+        Some(ProtocolPermissionMode::Interactive)
+    );
+
+    // Locked read-only sessions (e.g. VERIFY) never emit an override permission mode.
+    session.protocol.permission_locked = true;
+    session.protocol.permission_mode = PermissionMode::ReadOnly;
+    assert_eq!(
+        window::resolve_latest_permission_mode(&session, Some(ProtocolPermissionMode::AutoApprove)),
+        None
+    );
 }
