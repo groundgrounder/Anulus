@@ -772,7 +772,7 @@ fn xvfb_chat_composer_centering_ime_guard_cancel_and_file_drop() {
         install_test_css_once();
         let submitted = Rc::new(RefCell::new(Vec::<String>::new()));
         let cancelled = Rc::new(std::cell::Cell::new(0usize));
-        let composer = chat::composer::ChatComposer::new(
+        let composer = chat::composer::ChatComposer::new(chat::composer::ComposerCallbacks::basic(
             Rc::new({
                 let submitted = submitted.clone();
                 move |text| submitted.borrow_mut().push(text)
@@ -781,7 +781,7 @@ fn xvfb_chat_composer_centering_ime_guard_cancel_and_file_drop() {
                 let cancelled = cancelled.clone();
                 move || cancelled.set(cancelled.get() + 1)
             }),
-        );
+        ));
 
         let win = gtk4::Window::builder()
             .default_width(680)
@@ -791,29 +791,34 @@ fn xvfb_chat_composer_centering_ime_guard_cancel_and_file_drop() {
         win.present();
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(16));
-            composer.card.width() > 300 && composer.card.height() > 28
+            composer.card.width() > 300 && composer.card.height() > 50
         });
         pump_gtk_for(std::time::Duration::from_millis(60));
 
-        // Single-line composer card must stay compact (no 40px scrollbar slider inflation) and vertically centered.
+        // Two-row libadwaita composer card stays compact (single-line input without 40px scrollbar inflation).
+        let input_h = composer.input_scroll.height();
         let card_h = composer.card.height();
         assert!(
-            (34..=56).contains(&card_h),
-            "single-line composer card height out of compact range: {card_h}px"
+            (24..=44).contains(&input_h),
+            "single-line input scroll height out of compact range: {input_h}px"
         );
-        let input_bounds = composer
-            .input_scroll
+        assert!(
+            (60..=104).contains(&card_h),
+            "composer card height out of compact range: {card_h}px"
+        );
+        let perm_bounds = composer
+            .perm_btn
             .compute_bounds(&composer.card)
-            .expect("input bounds");
+            .expect("perm button bounds");
         let btn_bounds = composer
             .send_stop_btn
             .compute_bounds(&composer.card)
             .expect("send button bounds");
-        let input_mid = input_bounds.y() + input_bounds.height() * 0.5;
+        let perm_mid = perm_bounds.y() + perm_bounds.height() * 0.5;
         let btn_mid = btn_bounds.y() + btn_bounds.height() * 0.5;
         assert!(
-            (input_mid - btn_mid).abs() <= 3.5,
-            "composer input ({input_mid:.1}) and action button ({btn_mid:.1}) are not vertically centered"
+            (perm_mid - btn_mid).abs() <= 4.0,
+            "composer permission ({perm_mid:.1}) and action button ({btn_mid:.1}) are not aligned"
         );
 
         // Placeholder hides on IME preedit and non-empty text.
@@ -1059,8 +1064,7 @@ fn xvfb_chat_session_view_replays_events_and_gates_cold_resume() {
                 "sess-unit".into(),
                 dir.path().to_path_buf(),
                 dir.path().to_path_buf(),
-                Rc::new(|_| {}),
-                Rc::new(|_| {}),
+                chat::ChatSessionCallbacks::noop(),
             );
             view.apply_event(HostSessionEvent::Agent(AgentEvent::Ready {
                 identity: SessionIdentity {
@@ -2156,8 +2160,7 @@ fn combine<'a>(left: &'a str, right: &'a str) -> bool {
                 format!("sess-code-height-{dark}"),
                 dir.path().to_path_buf(),
                 dir.path().to_path_buf(),
-                Rc::new(|_| {}),
-                Rc::new(|_| {}),
+                chat::ChatSessionCallbacks::noop(),
             );
             let win = gtk4::Window::builder()
                 .default_width(664)
@@ -2243,5 +2246,862 @@ fn combine<'a>(left: &'a str, right: &'a str) -> bool {
             win.close();
         }
         style_mgr.set_color_scheme(libadwaita::ColorScheme::Default);
+    });
+}
+
+fn collect_buttons_in_widget(root: &gtk4::Widget, out: &mut Vec<gtk4::Button>) {
+    if let Ok(btn) = root.clone().downcast::<gtk4::Button>() {
+        out.push(btn);
+    }
+    let mut child = root.first_child();
+    while let Some(next) = child {
+        collect_buttons_in_widget(&next, out);
+        child = next.next_sibling();
+    }
+}
+
+fn collect_labels_in_widget(root: &gtk4::Widget, out: &mut Vec<gtk4::Label>) {
+    if let Ok(lbl) = root.clone().downcast::<gtk4::Label>() {
+        out.push(lbl);
+    }
+    let mut child = root.first_child();
+    while let Some(next) = child {
+        collect_labels_in_widget(&next, out);
+        child = next.next_sibling();
+    }
+}
+
+#[test]
+fn xvfb_chat_composer_controls_thought_hide_busy_guard_narrow_merge_and_permissions() {
+    use anulus_core::{
+        ProtocolPermissionMode,
+        agent::{ModelOption, PermissionMode, SessionControls, ThoughtLevelOption},
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let selected_models = Rc::new(RefCell::new(Vec::<String>::new()));
+        let selected_thoughts = Rc::new(RefCell::new(Vec::<String>::new()));
+        let selected_perms = Rc::new(RefCell::new(Vec::<ProtocolPermissionMode>::new()));
+
+        let composer = chat::composer::ChatComposer::new(chat::composer::ComposerCallbacks {
+            on_submit: Rc::new(|_| {}),
+            on_cancel: Rc::new(|| {}),
+            on_escape: Rc::new(|_, _| glib::Propagation::Proceed),
+            on_select_model: Rc::new({
+                let selected_models = selected_models.clone();
+                move |id| selected_models.borrow_mut().push(id)
+            }),
+            on_select_thought: Rc::new({
+                let selected_thoughts = selected_thoughts.clone();
+                move |id| selected_thoughts.borrow_mut().push(id)
+            }),
+            on_select_permission: Rc::new({
+                let selected_perms = selected_perms.clone();
+                move |mode| selected_perms.borrow_mut().push(mode)
+            }),
+        });
+
+        let win = gtk4::Window::builder()
+            .default_width(660)
+            .default_height(220)
+            .child(&composer.widget)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            composer.card.width() > 450
+        });
+
+        // 1. Empty controls => model stays read-only and thought trigger is hidden.
+        composer.set_ready(true);
+        composer.set_controls(&SessionControls::default(), Some("fallback-model"));
+        assert_eq!(composer.model_label_text(), "fallback-model");
+        assert!(!composer.model_btn.is_sensitive());
+        assert!(!composer.thought_btn.is_visible());
+        assert!(!composer.combined_btn.is_visible());
+        assert!(composer.perm_label_visible());
+
+        // 2. Populated models + native thought levels => separate triggers active.
+        let controls = SessionControls {
+            models: vec![
+                ModelOption {
+                    id: "model-alpha".into(),
+                    name: "model-alpha".into(),
+                    description: None,
+                    thought_levels: vec![],
+                    default_thought_level_id: None,
+                },
+                ModelOption {
+                    id: "model-beta".into(),
+                    name: "model-beta".into(),
+                    description: None,
+                    thought_levels: vec![],
+                    default_thought_level_id: None,
+                },
+            ],
+            thought_levels: vec![
+                ThoughtLevelOption {
+                    id: "medium".into(),
+                    name: "medium".into(),
+                    description: None,
+                },
+                ThoughtLevelOption {
+                    id: "xhigh".into(),
+                    name: "xhigh".into(),
+                    description: None,
+                },
+            ],
+            current_model_id: Some("model-alpha".into()),
+            current_thought_level_id: Some("medium".into()),
+            model_config_id: None,
+            thought_level_config_id: None,
+        };
+        composer.set_controls(&controls, None);
+        assert_eq!(composer.model_label_text(), "model-alpha");
+        assert_eq!(composer.thought_label_text(), "medium");
+        assert!(composer.model_btn.is_visible());
+        assert!(composer.model_btn.is_sensitive());
+        assert!(composer.thought_btn.is_visible());
+        assert!(composer.thought_btn.is_sensitive());
+
+        // Click second model and second thought level in popovers.
+        let mut model_btns = Vec::new();
+        collect_buttons_in_widget(&composer.model_popover().child().unwrap(), &mut model_btns);
+        assert_eq!(model_btns.len(), 2);
+        model_btns[1].emit_clicked();
+        assert_eq!(selected_models.borrow().as_slice(), ["model-beta"]);
+
+        let mut thought_btns = Vec::new();
+        collect_buttons_in_widget(
+            &composer.thought_popover().child().unwrap(),
+            &mut thought_btns,
+        );
+        assert_eq!(thought_btns.len(), 2);
+        thought_btns[1].emit_clicked();
+        assert_eq!(selected_thoughts.borrow().as_slice(), ["xhigh"]);
+
+        // 3. Busy guard disables model/thought switches and shows Esc tooltip on Stop, while keeping live permission switch enabled.
+        composer.set_busy(true);
+        assert!(!composer.model_btn.is_sensitive());
+        assert!(!composer.thought_btn.is_sensitive());
+        assert!(!composer.combined_btn.is_sensitive());
+        assert!(composer.perm_btn.is_sensitive());
+        assert_eq!(
+            composer.send_stop_btn.tooltip_text().as_deref(),
+            Some("停止 (Esc)")
+        );
+        composer.set_busy(false);
+        assert!(composer.model_btn.is_sensitive());
+        assert!(composer.thought_btn.is_sensitive());
+
+        // 4. Narrow width (<= 420px) merges Model + Thought into combined menu and collapses permission label.
+        composer.set_stage_width(380);
+        assert!(composer.is_narrow());
+        assert!(!composer.model_btn.is_visible());
+        assert!(!composer.thought_btn.is_visible());
+        assert!(composer.combined_btn.is_visible());
+        assert!(composer.combined_btn.is_sensitive());
+        assert_eq!(composer.combined_label_text(), "model-alpha · medium");
+        assert!(!composer.perm_label_visible());
+
+        let mut combined_btns = Vec::new();
+        collect_buttons_in_widget(
+            &composer.combined_popover().child().unwrap(),
+            &mut combined_btns,
+        );
+        assert_eq!(combined_btns.len(), 4);
+        combined_btns[1].emit_clicked();
+        combined_btns[3].emit_clicked();
+        assert_eq!(selected_models.borrow().len(), 2);
+        assert_eq!(selected_thoughts.borrow().len(), 2);
+
+        // Real narrow GtkWindow allocation automatically triggers the DrawingArea width probe.
+        let narrow_composer = chat::composer::ChatComposer::new(
+            chat::composer::ComposerCallbacks::basic(Rc::new(|_| {}), Rc::new(|| {})),
+        );
+        narrow_composer.set_ready(true);
+        narrow_composer.set_controls(&controls, None);
+        let narrow_win = gtk4::Window::builder()
+            .default_width(360)
+            .default_height(180)
+            .child(&narrow_composer.widget)
+            .build();
+        narrow_win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            narrow_composer.is_narrow()
+        });
+        assert!(narrow_composer.combined_btn.is_visible());
+        assert!(!narrow_composer.model_btn.is_visible());
+        assert!(!narrow_composer.perm_label_visible());
+        narrow_win.close();
+
+        // Restore wide mode.
+        composer.set_stage_width(640);
+        assert!(!composer.is_narrow());
+        assert!(composer.model_btn.is_visible());
+        assert!(composer.thought_btn.is_visible());
+        assert!(!composer.combined_btn.is_visible());
+        assert!(composer.perm_label_visible());
+
+        // 5. Permission modes: Interactive <-> AutoApprove, locked read-only, and !can_switch_permission_live.
+        composer.set_permission_state(PermissionMode::Interactive, false, true);
+        assert_eq!(composer.perm_label_text(), "询问");
+        assert!(composer.perm_btn.is_sensitive());
+        let mut perm_btns = Vec::new();
+        collect_buttons_in_widget(&composer.perm_popover().child().unwrap(), &mut perm_btns);
+        assert_eq!(perm_btns.len(), 2);
+        assert!(perm_btns[0].is_sensitive());
+        assert!(perm_btns[1].is_sensitive());
+        perm_btns[1].emit_clicked();
+        assert_eq!(
+            selected_perms.borrow().as_slice(),
+            [ProtocolPermissionMode::AutoApprove]
+        );
+
+        composer.set_permission_state(PermissionMode::AutoApprove, false, true);
+        assert_eq!(composer.perm_label_text(), "自动放行");
+        perm_btns.clear();
+        collect_buttons_in_widget(&composer.perm_popover().child().unwrap(), &mut perm_btns);
+        perm_btns[0].emit_clicked();
+        assert_eq!(
+            selected_perms.borrow().as_slice(),
+            [
+                ProtocolPermissionMode::AutoApprove,
+                ProtocolPermissionMode::Interactive,
+            ]
+        );
+
+        // Locked read-only (e.g. Role::Verify on ACP where protocol mode is Interactive but permission_locked = true).
+        composer.set_permission_state(PermissionMode::Interactive, true, false);
+        assert_eq!(composer.perm_label_text(), "只读");
+        assert!(!composer.perm_btn.is_sensitive());
+        assert!(
+            composer
+                .perm_btn
+                .tooltip_text()
+                .is_some_and(|t| t.contains("只读"))
+        );
+
+        // Non-live-switchable (!can_switch_permission_live, e.g. Codex approval_policy = "never").
+        composer.set_permission_state(PermissionMode::AutoApprove, false, false);
+        assert!(composer.perm_btn.is_sensitive());
+        perm_btns.clear();
+        collect_buttons_in_widget(&composer.perm_popover().child().unwrap(), &mut perm_btns);
+        assert!(!perm_btns[0].is_sensitive(), "Ask item must be disabled");
+        assert!(perm_btns[1].is_sensitive(), "Auto item must stay enabled");
+        let mut perm_labels = Vec::new();
+        collect_labels_in_widget(&composer.perm_popover().child().unwrap(), &mut perm_labels);
+        assert!(
+            perm_labels
+                .iter()
+                .any(|l| l.text().contains("禁止回切询问")),
+            "hint explaining disabled Ask item must appear"
+        );
+
+        win.close();
+    });
+}
+
+#[test]
+fn xvfb_chat_queued_turns_withdraw_refill_preserve_and_system_hiding() {
+    use anulus_core::{
+        HostSessionEvent, ProtocolKind, ProtocolSessionOverview, QueuedUserTurn, Role,
+        SessionOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+        let toasts = Rc::new(RefCell::new(Vec::<String>::new()));
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-queue".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks {
+                on_toast: Rc::new({
+                    let toasts = toasts.clone();
+                    move |msg| toasts.borrow_mut().push(msg)
+                }),
+                ..chat::ChatSessionCallbacks::noop()
+            },
+        );
+
+        // 1. User queued turns render visibly with withdraw buttons.
+        view.apply_event(HostSessionEvent::QueueUpdated(vec![
+            QueuedUserTurn {
+                id: 1,
+                text: "第一条排队消息".into(),
+            },
+            QueuedUserTurn {
+                id: 2,
+                text: "第二条排队消息".into(),
+            },
+        ]));
+        assert!(view.queued_panel_visible());
+        assert_eq!(view.queued_user_row_count(), 2);
+        assert!(!view.system_queued_bar_visible());
+
+        // 2. Withdrawing when composer is empty refills composer text cleanly.
+        view.handle_withdraw_result(1, Some("第一条排队消息".into()));
+        assert_eq!(view.composer().text(), "第一条排队消息");
+        assert_eq!(view.queued_user_row_count(), 1);
+        assert!(toasts.borrow().is_empty());
+
+        // 3. Withdrawing when composer already has user input preserves composer and emits toast.
+        view.handle_withdraw_result(2, Some("第二条排队消息".into()));
+        assert_eq!(view.composer().text(), "第一条排队消息");
+        assert_eq!(view.queued_user_row_count(), 0);
+        assert!(!view.queued_panel_visible());
+        assert_eq!(toasts.borrow().as_slice(), ["已撤回排队消息"]);
+
+        // 4. Withdrawing an item that already began sending (Ok(None)) silently syncs.
+        view.handle_withdraw_result(99, None);
+        assert_eq!(view.composer().text(), "第一条排队消息");
+        assert_eq!(toasts.borrow().len(), 1);
+
+        // 5. System-only queued items (Dispatch/Receipt/Reply) never expose withdraw rows.
+        let overview = SessionOverview {
+            session_id: "sess-queue".into(),
+            label: None,
+            role: Role::L2Interactive,
+            workspace: "area".into(),
+            cwd: dir.path().to_path_buf(),
+            engine: "mock".into(),
+            model: None,
+            requested_model: None,
+            job_id: None,
+            task_id: None,
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state: SessionState::Running,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 2,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::Interactive,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: SessionControls::default(),
+                active_turn: Some(1),
+                capabilities: None,
+                engine_session_id: None,
+                exit: None,
+            },
+        };
+        view.sync_overview(&overview);
+        assert!(view.queued_panel_visible());
+        assert_eq!(view.queued_user_row_count(), 0);
+        assert!(view.system_queued_bar_visible());
+
+        view.teardown();
+    });
+}
+
+#[test]
+fn xvfb_chat_precision_escape_guard_ime_states_popover_dialog_and_editor() {
+    use anulus_core::agent::SessionState;
+    use gtk4::gdk;
+    use libadwaita::prelude::{AdwDialogExt, AlertDialogExt};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-esc".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        let right_editor = gtk4::TextView::new();
+        let split = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        split.append(&view.widget);
+        split.append(&right_editor);
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(820)
+            .default_height(520)
+            .content(&split)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            view.widget.is_mapped()
+        });
+
+        let esc = gdk::Key::Escape;
+        let none = gdk::ModifierType::empty();
+
+        // 1. Non-cancellable states (Starting, Ready, Cancelling, Exited) do not intercept Esc.
+        for state in [
+            SessionState::Starting,
+            SessionState::Ready,
+            SessionState::Cancelling,
+            SessionState::Exited,
+        ] {
+            view.set_session_state_for_test(state);
+            assert_eq!(
+                view.handle_escape_key(esc, none),
+                glib::Propagation::Proceed
+            );
+            assert_eq!(view.cancel_count(), 0);
+        }
+
+        // 2. Modified Esc (Ctrl+Esc / Shift+Esc) never cancels.
+        view.set_session_state_for_test(SessionState::Running);
+        assert_eq!(
+            view.handle_escape_key(esc, gdk::ModifierType::CONTROL_MASK),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(
+            view.handle_escape_key(esc, gdk::ModifierType::SHIFT_MASK),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(view.cancel_count(), 0);
+
+        // 3. IME preediting active -> Esc must proceed to IME, never cancel turn.
+        view.composer().set_ime_preediting_for_test(true);
+        assert_eq!(
+            view.handle_escape_key(esc, none),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(view.cancel_count(), 0);
+        view.composer().set_ime_preediting_for_test(false);
+
+        // 4. Running state without IME preedit -> unmodified Esc cancels and transitions to Cancelling.
+        view.composer().input_view.grab_focus();
+        assert_eq!(view.handle_escape_key(esc, none), glib::Propagation::Stop);
+        assert_eq!(view.cancel_count(), 1);
+        // Second Esc while Cancelling does not double-fire.
+        assert_eq!(
+            view.handle_escape_key(esc, none),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(view.cancel_count(), 1);
+
+        // 5. AwaitingApproval state -> Esc cancels when focus is on message/control area inside view.
+        view.set_session_state_for_test(SessionState::AwaitingApproval);
+        view.composer().send_stop_btn.grab_focus();
+        assert_eq!(view.handle_escape_key(esc, none), glib::Propagation::Stop);
+        assert_eq!(view.cancel_count(), 2);
+
+        // 6. Visible popover blocks Esc interception so popover closes first.
+        view.composer().set_ready(true);
+        view.set_session_state_for_test(SessionState::Running);
+        view.composer().perm_btn.popup();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(view.has_visible_popover());
+        assert_eq!(
+            view.handle_escape_key(esc, none),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(view.cancel_count(), 2);
+        view.composer().perm_btn.popdown();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(!view.has_visible_popover());
+
+        // 7. Visible AdwAlertDialog blocks Esc interception.
+        let alert = libadwaita::AlertDialog::new(Some("确认"), None);
+        alert.add_response("close", "关闭");
+        alert.present(Some(&win));
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert_eq!(
+            view.handle_escape_key(esc, none),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(view.cancel_count(), 2);
+        alert.force_close();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        // 8. Right-pane sibling editor is outside ChatSessionView subtree.
+        assert!(!right_editor.is_ancestor(&view.widget));
+        assert!(!view.widget.is_ancestor(&right_editor));
+        right_editor.grab_focus();
+        assert!(right_editor.has_focus());
+
+        view.teardown();
+        win.close();
+        pump_gtk_for(std::time::Duration::from_millis(60));
+    });
+}
+
+#[test]
+fn xvfb_chat_error_humanization_and_retry_callback() {
+    use anulus_core::{
+        HostSessionEvent,
+        agent::{AgentEvent, ErrorCode, ExitOutcome, RuntimeError},
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+        let retries = Rc::new(RefCell::new(Vec::<chat::RetryTarget>::new()));
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-err".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks {
+                on_retry: Rc::new({
+                    let retries = retries.clone();
+                    move |target| retries.borrow_mut().push(target)
+                }),
+                ..chat::ChatSessionCallbacks::noop()
+            },
+        );
+
+        let forbidden_raw = [
+            "SpawnFailed",
+            "TransportClosed",
+            "Timeout",
+            "ResumeUnavailable",
+            "TurnBusy",
+            "UnsupportedCapability",
+            "ProtocolError",
+            "InvalidFrame",
+        ];
+
+        for (code, expect_retryable) in [
+            (ErrorCode::SpawnFailed, true),
+            (ErrorCode::TransportClosed, true),
+            (ErrorCode::Timeout, true),
+            (ErrorCode::ResumeUnavailable, true),
+            (ErrorCode::ProtocolError, true),
+            (ErrorCode::InvalidFrame, true),
+            (ErrorCode::TurnBusy, false),
+            (ErrorCode::UnsupportedCapability, false),
+        ] {
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::Error(
+                RuntimeError::new(code, "opening"),
+            )));
+            assert!(view.error_banner_visible());
+            let body = view.error_banner_text();
+            for raw in forbidden_raw {
+                assert!(
+                    !body.contains(raw),
+                    "error banner leaked raw enum '{raw}' in '{body}'"
+                );
+            }
+            assert!(
+                view.error_banner_tooltip()
+                    .is_some_and(|tip| tip.contains("opening")),
+                "technical detail should remain available in tooltip"
+            );
+            assert_eq!(view.retry_banner_button().is_visible(), expect_retryable);
+        }
+
+        // Trigger retry from banner on retryable TransportClosed error.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::Error(
+            RuntimeError::new(ErrorCode::TransportClosed, "opening"),
+        )));
+        assert!(view.retry_banner_button().is_visible());
+        view.retry_banner_button().emit_clicked();
+        assert_eq!(retries.borrow().len(), 1);
+        assert_eq!(retries.borrow()[0].session_id, "sess-err");
+        assert!(retries.borrow()[0].external_id.is_none());
+
+        // Abnormal exit shows retry button on exited bar and invokes retry callback.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::Exited(ExitOutcome {
+            code: Some(1),
+            signal: None,
+            requested: false,
+            group_reaped: true,
+        })));
+        assert!(view.exited_bar_visible());
+        assert!(view.retry_exited_button().is_visible());
+        assert!(!view.resume_button_visible());
+        view.retry_exited_button().emit_clicked();
+        assert_eq!(retries.borrow().len(), 2);
+
+        // Host string error mapping also stays humanized.
+        let host_loc = chat::errors::localize_host_error("TurnBusy (set_model)");
+        assert!(!host_loc.message.contains("TurnBusy"));
+        assert!(!host_loc.retryable);
+        assert!(host_loc.technical_detail.contains("TurnBusy"));
+
+        view.teardown();
+    });
+}
+
+#[test]
+fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
+    use anulus_core::{
+        HistorySessionStatus, HostSessionEvent, TurnOrigin,
+        agent::{
+            AgentEvent, ApprovalDisposition, ItemId, ReplayedEntry, ReplayedEntryKind, TurnId,
+            TurnStatus,
+        },
+    };
+    use chat::transcript::{
+        TranscriptApproval, TranscriptAssistant, TranscriptEntry, TranscriptTool,
+        deserialize_transcript, serialize_transcript,
+    };
+
+    // 1. Transcript serialization round-trip & sidebar history formatting.
+    let sample = vec![
+        TranscriptEntry::User {
+            text: "请检查源码".into(),
+        },
+        TranscriptEntry::Governance {
+            origin: TurnOrigin::Receipt,
+            text: "[ANULUS OUTCOME] status=passed".into(),
+        },
+        TranscriptEntry::Assistant(Box::new(TranscriptAssistant {
+            text: "## 总结\n\n已完成检查。\n".into(),
+            thoughts: vec!["先读取文件".into()],
+            tools: vec![TranscriptTool {
+                title: Some("read_file src/main.rs".into()),
+                kind: Some("read".into()),
+                status: Some("completed".into()),
+                output: Some("ok".into()),
+            }],
+            approvals: vec![TranscriptApproval {
+                title: "git status".into(),
+                disposition: ApprovalDisposition::Allowed,
+            }],
+            status: TurnStatus::Completed,
+            model: Some("confirmed-v1".into()),
+            usage: None,
+        })),
+    ];
+    let encoded = serialize_transcript(&sample);
+    assert_eq!(deserialize_transcript(&encoded), sample);
+    assert_eq!(
+        sidebar::history_status_text(HistorySessionStatus::Running),
+        "运行中"
+    );
+    assert_eq!(
+        sidebar::history_status_text(HistorySessionStatus::Exited),
+        "已退出"
+    );
+    assert_eq!(
+        sidebar::history_status_text(HistorySessionStatus::Interrupted),
+        "已中断"
+    );
+    assert_eq!(
+        sidebar::history_status_text(HistorySessionStatus::Failed),
+        "失败"
+    );
+    let now_ms = 1_766_040_000_000_i64;
+    assert_eq!(
+        sidebar::format_history_time(now_ms - 15_000, now_ms),
+        "刚刚"
+    );
+    assert_eq!(
+        sidebar::format_history_time(now_ms - 10 * 60_000, now_ms),
+        "10 分钟前"
+    );
+    assert_eq!(
+        sidebar::format_history_time(now_ms - 2 * 3_600_000, now_ms),
+        "2 小时前"
+    );
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+
+        // 2. Long 16-turn local transcript restore -> no ACP duplication, lands at bottom, manual scroll up stays put.
+        let mut long_entries = Vec::new();
+        for idx in 1..=16 {
+            long_entries.push(TranscriptEntry::User {
+                text: format!("第 {idx} 轮提问：说明模块 {idx} 的核心职责与边界条件。"),
+            });
+            long_entries.push(TranscriptEntry::Assistant(Box::new(TranscriptAssistant {
+                text: format!(
+                    "### 模块 {idx} 说明\n\n这是第 {idx} 轮回复正文，包含多段文字以撑开超视口滚动高度。\n\n- 要点 {idx}.1\n- 要点 {idx}.2\n"
+                ),
+                thoughts: vec![],
+                tools: vec![],
+                approvals: vec![],
+                status: TurnStatus::Completed,
+                model: Some("sample-v2".into()),
+                usage: None,
+            })));
+        }
+        let long_json = serialize_transcript(&long_entries);
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-long-history".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        let win = gtk4::Window::builder()
+            .default_width(660)
+            .default_height(460)
+            .child(&view.widget)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            view.widget.width() > 400
+        });
+
+        assert!(view.restore_from_transcript_json(&long_json));
+        assert_eq!(view.user_bubble_count(), 16);
+        assert_eq!(view.restored_card_count(), 16);
+
+        // ACP replay MUST NOT duplicate already-restored local transcript entries.
+        let acp_entries = vec![
+            ReplayedEntry {
+                kind: ReplayedEntryKind::UserMessage,
+                id: "u1".into(),
+                text: Some("ACP 重复提问".into()),
+                tool_kind: None,
+                title: None,
+                status: None,
+                content: vec![],
+            },
+            ReplayedEntry {
+                kind: ReplayedEntryKind::AgentMessage,
+                id: "a1".into(),
+                text: Some("ACP 重复回答".into()),
+                tool_kind: None,
+                title: None,
+                status: None,
+                content: vec![],
+            },
+        ];
+        assert!(!view.apply_acp_replay(&acp_entries));
+        assert_eq!(view.user_bubble_count(), 16);
+        assert_eq!(view.restored_card_count(), 16);
+
+        // Wait until all 16 async Markdown surfaces converge and confirm scroll landed at the bottom.
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            let cards = view.restored_cards();
+            cards.len() == 16 && cards.iter().all(|c| c.surface().is_some())
+        });
+        pump_gtk_for(std::time::Duration::from_millis(140));
+        let vadj = view.scroll_window().vadjustment();
+        assert!(
+            vadj.upper() > vadj.page_size() + 300.0,
+            "16-turn history must exceed viewport height (upper={}, page={})",
+            vadj.upper(),
+            vadj.page_size()
+        );
+        assert!(view.sticky_bottom_enabled());
+        assert!(
+            vadj.value() + vadj.page_size() >= vadj.upper() - 36.0,
+            "restored long history did not auto-anchor to bottom (val={}, page={}, upper={})",
+            vadj.value(),
+            vadj.page_size(),
+            vadj.upper()
+        );
+
+        // Manual scroll up immediately disengages sticky_bottom; streaming deltas must NOT yank back down.
+        vadj.set_value(0.0);
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(!view.sticky_bottom_enabled());
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnStarted {
+            turn: TurnId(1),
+        }));
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+            turn: TurnId(1),
+            item: ItemId(1),
+            text: "流式增量不应该强拉滚动条。".into(),
+        }));
+        pump_gtk_for(std::time::Duration::from_millis(60));
+        assert!(!view.sticky_bottom_enabled());
+        assert!(
+            vadj.value() < 40.0,
+            "streaming delta yanked user away from manual scroll position: {}",
+            vadj.value()
+        );
+
+        // Submitting a new user turn re-engages sticky_bottom and scrolls to bottom.
+        view.apply_event(HostSessionEvent::TurnSubmitted {
+            turn: TurnId(2),
+            text: "新消息重新落底".into(),
+            origin: TurnOrigin::User,
+        });
+        pump_gtk_for(std::time::Duration::from_millis(120));
+        assert!(view.sticky_bottom_enabled());
+        assert!(
+            vadj.value() + vadj.page_size() >= vadj.upper() - 36.0,
+            "submitting user turn did not scroll back to bottom"
+        );
+        assert!(view.transcript_json_snapshot().contains("新消息重新落底"));
+
+        view.teardown();
+        win.close();
+
+        // 3. Missing local transcript falls back to ACP replayed_entries cleanly.
+        let fallback_view = chat::ChatSessionView::new(
+            &worker,
+            "sess-acp-replay".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        assert!(fallback_view.apply_acp_replay(&[
+            ReplayedEntry {
+                kind: ReplayedEntryKind::UserMessage,
+                id: "u1".into(),
+                text: Some("Prior question".into()),
+                tool_kind: None,
+                title: None,
+                status: None,
+                content: vec![],
+            },
+            ReplayedEntry {
+                kind: ReplayedEntryKind::AgentThought,
+                id: "t1".into(),
+                text: Some("Checking state".into()),
+                tool_kind: None,
+                title: None,
+                status: None,
+                content: vec![],
+            },
+            ReplayedEntry {
+                kind: ReplayedEntryKind::Tool,
+                id: "tool1".into(),
+                text: None,
+                tool_kind: Some("command".into()),
+                title: Some("git status".into()),
+                status: Some("completed".into()),
+                content: vec!["clean".into()],
+            },
+            ReplayedEntry {
+                kind: ReplayedEntryKind::AgentMessage,
+                id: "a1".into(),
+                text: Some("Prior answer".into()),
+                tool_kind: None,
+                title: None,
+                status: None,
+                content: vec![],
+            },
+        ]));
+        assert_eq!(fallback_view.user_bubble_count(), 1);
+        assert_eq!(fallback_view.restored_card_count(), 1);
+        assert!(!fallback_view.apply_acp_replay(&acp_entries));
+        let snap = fallback_view.transcript_json_snapshot();
+        assert!(snap.contains("Prior question") && snap.contains("Prior answer"));
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            fallback_view
+                .restored_cards()
+                .first()
+                .is_some_and(|card| card.surface().is_some())
+        });
+        fallback_view.teardown();
+        pump_gtk_for(std::time::Duration::from_millis(40));
     });
 }

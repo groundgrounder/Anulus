@@ -1,5 +1,6 @@
 use crate::{
     Options,
+    chat::{ChatSessionCallbacks, RetryTarget},
     editor::Editor,
     i18n::{self, Key, text},
     sidebar,
@@ -8,18 +9,29 @@ use crate::{
     worker::{Choices, Outcome, Worker, problem},
 };
 use anulus_core::{
-    EventKind, HostOverview, Role, WorkspaceOverview, config::ProxyOverride,
-    orchestrator::SessionRequest, routing::StackCandidate,
+    EventKind, HostOverview, ProtocolPermissionMode, Role, SessionHistoryEntry, WorkspaceOverview,
+    agent::{EngineSessionId, PermissionMode},
+    config::ProxyOverride,
+    orchestrator::SessionRequest,
+    routing::StackCandidate,
 };
-use gtk4::{gdk, prelude::*};
+use gtk4::{gdk, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     rc::Rc,
     time::Duration,
 };
+
+#[derive(Clone)]
+struct SessionLaunchMeta {
+    profile: String,
+    proxy_override: ProxyOverride,
+    permission_mode: Option<ProtocolPermissionMode>,
+    known_external_id: Option<EngineSessionId>,
+}
 
 pub struct Window {
     pub widget: adw::ApplicationWindow,
@@ -38,6 +50,8 @@ pub struct Window {
     toast: adw::ToastOverlay,
     overview: RefCell<Option<HostOverview>>,
     choices: RefCell<Option<Choices>>,
+    launch_meta: RefCell<BTreeMap<String, SessionLaunchMeta>>,
+    active_history_popover: RefCell<Option<gtk4::Popover>>,
     tree_state: RefCell<String>,
     selecting: RefCell<Option<String>>,
     refreshing: Cell<bool>,
@@ -191,6 +205,8 @@ impl Window {
             toast,
             overview: RefCell::new(None),
             choices: RefCell::new(None),
+            launch_meta: RefCell::new(BTreeMap::new()),
+            active_history_popover: RefCell::new(None),
             tree_state: RefCell::new(String::new()),
             selecting: RefCell::new(None),
             refreshing: Cell::new(false),
@@ -332,7 +348,7 @@ impl Window {
                             state
                                 .host
                                 .as_ref()
-                                .is_some_and(|host| host.has_active_sessions())
+                                .is_some_and(|host| host.has_running_work())
                         },
                         glib::clone!(
                             #[weak]
@@ -376,6 +392,7 @@ impl Window {
     }
 
     fn shutdown(&self, app: &adw::Application) {
+        self.dismiss_history_popover();
         self.stage.teardown();
         self.worker.call(
             |state| state.clear_host(),
@@ -389,6 +406,252 @@ impl Window {
 
     pub fn notice(&self, key: Key) {
         self.toast.add_toast(adw::Toast::new(text(key)));
+    }
+
+    pub fn show_toast(&self, message: &str) {
+        self.toast.add_toast(adw::Toast::new(message));
+    }
+
+    pub fn dismiss_history_popover(&self) {
+        if let Some(popover) = self.active_history_popover.borrow_mut().take() {
+            popover.popdown();
+            popover.unparent();
+        }
+    }
+
+    pub fn open_workspace_history(
+        self: &Rc<Self>,
+        workspace: &WorkspaceOverview,
+        anchor: &gtk4::Button,
+    ) {
+        self.dismiss_history_popover();
+        let workspace_id = workspace.id.clone();
+        let anchor_weak = anchor.downgrade();
+        self.worker.call::<Outcome<Vec<SessionHistoryEntry>>>(
+            move |state| {
+                state
+                    .host()?
+                    .list_session_history(Some(&workspace_id))
+                    .map_err(problem)
+            },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    let Some(anchor) = anchor_weak.upgrade() else {
+                        return;
+                    };
+                    if anchor.root().is_none() {
+                        return;
+                    }
+                    let entries = match result {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            alert(&this.widget, Key::GenericError, Some(&error));
+                            return;
+                        }
+                    };
+                    this.show_history_popover(&anchor, entries);
+                }
+            ),
+        );
+    }
+
+    fn show_history_popover(
+        self: &Rc<Self>,
+        anchor: &gtk4::Button,
+        entries: Vec<SessionHistoryEntry>,
+    ) {
+        self.dismiss_history_popover();
+        let popover = gtk4::Popover::new();
+        popover.add_css_class("history-popover");
+        popover.set_autohide(true);
+        popover.set_has_arrow(true);
+        popover.set_position(gtk4::PositionType::Right);
+        popover.set_parent(anchor);
+
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        body.add_css_class("history-pop-body");
+        body.set_width_request(280);
+
+        let heading = gtk4::Label::new(Some(text(Key::HistoryBtn)));
+        heading.add_css_class("chat-pop-section");
+        heading.set_xalign(0.0);
+        body.append(&heading);
+
+        if entries.is_empty() {
+            let empty = gtk4::Label::new(Some(text(Key::HistoryEmpty)));
+            empty.add_css_class("history-pop-empty");
+            empty.set_halign(gtk4::Align::Center);
+            body.append(&empty);
+        } else {
+            let now_ms = glib::DateTime::now_utc()
+                .map(|dt| dt.to_unix() * 1_000)
+                .unwrap_or(0);
+            let list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            for entry in entries {
+                let item = gtk4::Button::new();
+                item.add_css_class("flat");
+                item.add_css_class("history-pop-item");
+                item.set_hexpand(true);
+
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                row.set_hexpand(true);
+
+                let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                col.set_hexpand(true);
+
+                let title_text = if !entry.title.trim().is_empty() {
+                    entry.title.trim().to_owned()
+                } else if let Some(lbl) = entry
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    lbl.to_owned()
+                } else {
+                    entry.session_id.clone()
+                };
+                let title = gtk4::Label::new(Some(&title_text));
+                title.add_css_class("history-pop-title");
+                title.set_xalign(0.0);
+                title.set_hexpand(true);
+                title.set_single_line_mode(true);
+                title.set_ellipsize(pango::EllipsizeMode::End);
+                col.append(&title);
+
+                let time_str = sidebar::format_history_time(entry.updated_at_ms, now_ms);
+                let status_str = sidebar::history_status_text(entry.status);
+                let sub = gtk4::Label::new(Some(&format!("{time_str} · {status_str}")));
+                sub.add_css_class("history-pop-sub");
+                sub.set_xalign(0.0);
+                sub.set_single_line_mode(true);
+                sub.set_ellipsize(pango::EllipsizeMode::End);
+                col.append(&sub);
+
+                row.append(&col);
+
+                let badge = gtk4::Label::new(Some(&entry.engine));
+                badge.add_css_class("history-pop-tag");
+                badge.set_valign(gtk4::Align::Center);
+                row.append(&badge);
+
+                item.set_child(Some(&row));
+
+                let pop_weak = popover.downgrade();
+                item.connect_clicked(glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |_| {
+                        if let Some(p) = pop_weak.upgrade() {
+                            p.popdown();
+                        }
+                        this.activate_history_entry(entry.clone());
+                    }
+                ));
+                list.append(&item);
+            }
+            let scroller = gtk4::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk4::PolicyType::Never)
+                .vscrollbar_policy(gtk4::PolicyType::Automatic)
+                .propagate_natural_height(true)
+                .max_content_height(340)
+                .child(&list)
+                .build();
+            body.append(&scroller);
+        }
+
+        popover.set_child(Some(&body));
+        popover.connect_closed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |pop| {
+                let mut slot = this.active_history_popover.borrow_mut();
+                if slot.as_ref().is_some_and(|current| current == pop) {
+                    slot.take();
+                }
+                pop.unparent();
+            }
+        ));
+        *self.active_history_popover.borrow_mut() = Some(popover.clone());
+        popover.popup();
+    }
+
+    fn activate_history_entry(self: &Rc<Self>, entry: SessionHistoryEntry) {
+        let live = self.overview.borrow().as_ref().is_some_and(|overview| {
+            overview
+                .sessions
+                .iter()
+                .any(|s| s.session_id == entry.session_id && s.protocol.exit.is_none())
+        });
+        if live {
+            self.select(&entry.session_id);
+            return;
+        }
+        let external_id = entry
+            .external_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if external_id.is_none() {
+            alert(&self.widget, Key::ChatHistoryResumeNoExternalError, None);
+            return;
+        }
+        let (engine_exists, profile) = {
+            let choices = self.choices.borrow();
+            let Some(choices) = choices.as_ref() else {
+                return;
+            };
+            let exists = choices.engines.iter().any(|e| e == &entry.engine);
+            let profile = default_profile(&choices.profiles);
+            (exists, profile)
+        };
+        if !engine_exists {
+            alert(
+                &self.widget,
+                Key::ChatHistoryResumeMissingEngineError,
+                Some(&entry.engine),
+            );
+            return;
+        }
+
+        let mut request = SessionRequest::new(entry.role, entry.workspace.clone(), profile.clone());
+        request.label = entry.label.clone();
+        request.stack_override.push(StackCandidate {
+            engine: entry.engine.clone(),
+            model: None,
+            model_family: None,
+        });
+        let meta = SessionLaunchMeta {
+            profile,
+            proxy_override: ProxyOverride::FollowRules,
+            permission_mode: None,
+            known_external_id: external_id.map(EngineSessionId),
+        };
+        let history_id = entry.session_id.clone();
+        self.worker.call::<Outcome<String>>(
+            move |state| {
+                state
+                    .host()?
+                    .resume_history_session(&history_id, request)
+                    .map_err(problem)
+            },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| match result {
+                    Ok(id) => {
+                        this.launch_meta.borrow_mut().insert(id.clone(), meta);
+                        this.stage.replace_session_view(&id);
+                        *this.selecting.borrow_mut() = Some(id);
+                        this.refresh();
+                    }
+                    Err(error) => alert(&this.widget, Key::StartError, Some(&error)),
+                }
+            ),
+        );
     }
 
     fn refresh(self: &Rc<Self>) {
@@ -544,12 +807,27 @@ impl Window {
                 this.editor.open(location);
             }
         ));
-        let template = session.clone();
+        let template_resume = session.clone();
         let on_resume = Rc::new(glib::clone!(
             #[weak(rename_to = this)]
             self,
             move |external_id| {
-                this.resume_session(&template, external_id);
+                this.resume_session(&template_resume, external_id);
+            }
+        ));
+        let template_retry = session.clone();
+        let on_retry = Rc::new(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |target| {
+                this.retry_session(&template_retry, target);
+            }
+        ));
+        let on_toast = Rc::new(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |message: String| {
+                this.show_toast(&message);
             }
         ));
         self.stage.open_session_view(
@@ -557,9 +835,119 @@ impl Window {
             &session.session_id,
             session.cwd.clone(),
             self.home.clone(),
-            on_open,
-            on_resume,
+            ChatSessionCallbacks {
+                on_open,
+                on_resume,
+                on_retry,
+                on_toast,
+            },
         );
+    }
+
+    fn retry_session(self: &Rc<Self>, session: &anulus_core::SessionOverview, target: RetryTarget) {
+        let saved_meta = self.launch_meta.borrow().get(&target.session_id).cloned();
+        let fallback_profile = self
+            .choices
+            .borrow()
+            .as_ref()
+            .map(|c| default_profile(&c.profiles))
+            .unwrap_or_else(|| "general".to_owned());
+        let profile = saved_meta
+            .as_ref()
+            .map(|m| m.profile.clone())
+            .unwrap_or(fallback_profile);
+        let proxy_override = saved_meta
+            .as_ref()
+            .map(|m| m.proxy_override.clone())
+            .unwrap_or(ProxyOverride::FollowRules);
+        let permission_mode = saved_meta.as_ref().and_then(|m| m.permission_mode).or(
+            if session.protocol.permission_locked {
+                None
+            } else {
+                match session.protocol.permission_mode {
+                    PermissionMode::Interactive => Some(ProtocolPermissionMode::Interactive),
+                    PermissionMode::AutoApprove => Some(ProtocolPermissionMode::AutoApprove),
+                    PermissionMode::ReadOnly => None,
+                }
+            },
+        );
+        let known_external = target.external_id.clone().or_else(|| {
+            saved_meta
+                .as_ref()
+                .and_then(|m| m.known_external_id.clone())
+        });
+
+        let build_request = || {
+            let mut request =
+                SessionRequest::new(session.role, session.workspace.clone(), profile.clone());
+            request.label = session.label.clone();
+            request.model_override = session.requested_model.clone();
+            request.proxy_override = proxy_override.clone();
+            request.permission_mode = permission_mode;
+            request.stack_override.push(StackCandidate {
+                engine: session.engine.clone(),
+                model: None,
+                model_family: None,
+            });
+            request
+        };
+
+        let next_meta = SessionLaunchMeta {
+            profile: profile.clone(),
+            proxy_override: proxy_override.clone(),
+            permission_mode,
+            known_external_id: known_external.clone(),
+        };
+        let session_id = target.session_id.clone();
+        let should_resume = known_external.is_some()
+            && (target.can_resume
+                || saved_meta
+                    .as_ref()
+                    .is_some_and(|m| m.known_external_id.is_some()));
+
+        if should_resume && let Some(ext_id) = known_external {
+            let req_history = build_request();
+            let req_fallback = build_request();
+            self.worker.call::<Outcome<String>>(
+                move |state| {
+                    let host = state.host()?;
+                    match host.resume_history_session(&session_id, req_history) {
+                        Ok(id) => Ok(id),
+                        Err(_) => host.resume_session(req_fallback, ext_id).map_err(problem),
+                    }
+                },
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |result| match result {
+                        Ok(id) => {
+                            this.launch_meta.borrow_mut().insert(id.clone(), next_meta);
+                            this.stage.replace_session_view(&id);
+                            *this.selecting.borrow_mut() = Some(id);
+                            this.refresh();
+                        }
+                        Err(error) => alert(&this.widget, Key::StartError, Some(&error)),
+                    }
+                ),
+            );
+        } else {
+            let request = build_request();
+            self.worker.call::<Outcome<String>>(
+                move |state| state.host()?.open_session(request).map_err(problem),
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |result| match result {
+                        Ok(id) => {
+                            this.launch_meta.borrow_mut().insert(id.clone(), next_meta);
+                            *this.selecting.borrow_mut() = Some(id);
+                            this.refresh();
+                        }
+                        Err(error) => alert(&this.widget, Key::StartError, Some(&error)),
+                    }
+                ),
+            );
+        }
     }
 
     fn resume_session(
@@ -575,18 +963,38 @@ impl Window {
             model: None,
             model_family: None,
         });
+        let session_id = session.session_id.clone();
+        let req_history = SessionRequest {
+            role: request.role,
+            workspace: request.workspace.clone(),
+            profile: request.profile.clone(),
+            stack_override: request.stack_override.clone(),
+            model_override: request.model_override.clone(),
+            proxy_override: request.proxy_override.clone(),
+            label: request.label.clone(),
+            permission_mode: request.permission_mode,
+        };
+        let meta = SessionLaunchMeta {
+            profile: request.profile.clone(),
+            proxy_override: request.proxy_override.clone(),
+            permission_mode: request.permission_mode,
+            known_external_id: Some(external_id.clone()),
+        };
         self.worker.call::<Outcome<String>>(
             move |state| {
-                state
-                    .host()?
-                    .resume_session(request, external_id)
-                    .map_err(problem)
+                let host = state.host()?;
+                match host.resume_history_session(&session_id, req_history) {
+                    Ok(id) => Ok(id),
+                    Err(_) => host.resume_session(request, external_id).map_err(problem),
+                }
             },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |result| match result {
                     Ok(id) => {
+                        this.launch_meta.borrow_mut().insert(id.clone(), meta);
+                        this.stage.replace_session_view(&id);
                         *this.selecting.borrow_mut() = Some(id);
                         this.refresh();
                     }
@@ -741,6 +1149,15 @@ impl Window {
                 text(Key::ForceDisable),
             ],
         );
+        let permission = combo(
+            &content,
+            Key::ChatPermissionLabel,
+            &[
+                text(Key::ChatPermissionDefaultOption),
+                text(Key::ChatPermissionAsk),
+                text(Key::ChatPermissionAuto),
+            ],
+        );
         page.append(&content);
         toolbar.set_content(Some(&page));
         dialog.set_child(Some(&toolbar));
@@ -770,13 +1187,15 @@ impl Window {
                 if submitted.replace(true) {
                     return;
                 }
+                let chosen_profile = profiles
+                    .get(profile.selected() as usize)
+                    .map(String::as_str)
+                    .unwrap_or("general")
+                    .to_owned();
                 let mut request = SessionRequest::new(
                     workspace.role,
                     workspace.id.clone(),
-                    profiles
-                        .get(profile.selected() as usize)
-                        .map(String::as_str)
-                        .unwrap_or("general"),
+                    chosen_profile.clone(),
                 );
                 let custom_name = session_name.text();
                 if !custom_name.trim().is_empty() {
@@ -802,6 +1221,17 @@ impl Window {
                     2 => ProxyOverride::ForceDisable,
                     _ => ProxyOverride::FollowRules,
                 };
+                request.permission_mode = match permission.selected() {
+                    1 => Some(ProtocolPermissionMode::Interactive),
+                    2 => Some(ProtocolPermissionMode::AutoApprove),
+                    _ => None,
+                };
+                let meta = SessionLaunchMeta {
+                    profile: chosen_profile,
+                    proxy_override: request.proxy_override.clone(),
+                    permission_mode: request.permission_mode,
+                    known_external_id: None,
+                };
                 dialog.close();
                 this.worker.call::<Outcome<String>>(
                     move |state| state.host()?.open_session(request).map_err(problem),
@@ -810,6 +1240,7 @@ impl Window {
                         this,
                         move |result| match result {
                             Ok(id) => {
+                                this.launch_meta.borrow_mut().insert(id.clone(), meta);
                                 *this.selecting.borrow_mut() = Some(id);
                                 this.refresh();
                             }
@@ -854,6 +1285,17 @@ pub fn header_title(current: &anulus_core::SessionOverview) -> (String, String) 
 
 pub fn can_sign_off(session: &anulus_core::SessionOverview) -> bool {
     session.task_id.is_some() && session.role != Role::L2Handoff
+}
+
+fn default_profile(profiles: &[String]) -> String {
+    if profiles.iter().any(|p| p == "general") {
+        "general".to_owned()
+    } else {
+        profiles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "general".to_owned())
+    }
 }
 
 fn combo(group: &adw::PreferencesGroup, name: Key, items: &[&str]) -> adw::ComboRow {

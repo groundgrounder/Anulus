@@ -2,11 +2,15 @@ use crate::{
     i18n::{self, Key, text},
     window::{Window, clear, icon_button},
 };
-use anulus_core::{HostOverview, Role, SessionOverview, WorkspaceOverview, ledger::TaskStatus};
-use gtk4::prelude::*;
+use anulus_core::{
+    HistorySessionStatus, HostOverview, Role, SessionOverview, WorkspaceOverview,
+    ledger::TaskStatus,
+};
+use gtk4::{glib, pango, prelude::*};
 use std::rc::Rc;
 
 pub fn render(window: &Rc<Window>, overview: &HostOverview) {
+    window.dismiss_history_popover();
     clear(&window.tree);
     for pending in &overview.pending_dispatches {
         let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
@@ -106,6 +110,19 @@ fn workspace_rows(
         }
     ));
     head.append(&row);
+    let history = icon_button("document-open-recent-symbolic", Key::HistoryBtn);
+    history.add_css_class("workspace-history-btn");
+    history.set_valign(gtk4::Align::Center);
+    history.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        #[weak]
+        history,
+        #[strong]
+        workspace,
+        move |_| window.open_workspace_history(&workspace, &history)
+    ));
+    head.append(&history);
     let add = icon_button("list-add-symbolic", Key::NewSessionBtn);
     add.add_css_class("workspace-add-btn");
     add.set_valign(gtk4::Align::Center);
@@ -354,4 +371,60 @@ pub fn session_display_name(session: &SessionOverview, child: bool) -> String {
 
 pub fn batch_caption(completed: usize, total: usize) -> String {
     format!("{} {completed}/{total}", text(Key::BatchLabel))
+}
+
+pub fn history_status_text(status: HistorySessionStatus) -> &'static str {
+    match status {
+        HistorySessionStatus::Running => text(Key::RunningLabel),
+        HistorySessionStatus::Exited => text(Key::ExitedLabel),
+        HistorySessionStatus::Interrupted => text(Key::HistoryStatusInterrupted),
+        HistorySessionStatus::Failed => text(Key::HistoryStatusFailed),
+    }
+}
+
+pub fn format_history_time(updated_at_ms: i64, now_ms: i64) -> String {
+    let diff_secs = (now_ms.saturating_sub(updated_at_ms)).max(0) / 1_000;
+    if diff_secs < 60 {
+        return text(Key::HistoryTimeJustNow).to_owned();
+    }
+    if diff_secs < 3_600 {
+        return format!("{} {}", diff_secs / 60, text(Key::HistoryTimeMinutesAgo));
+    }
+    let dt = glib::DateTime::from_unix_utc(updated_at_ms / 1_000)
+        .ok()
+        .and_then(|utc| utc.to_local().ok());
+    let now = glib::DateTime::from_unix_utc(now_ms / 1_000)
+        .ok()
+        .and_then(|utc| utc.to_local().ok());
+    if let (Some(dt), Some(now)) = (dt, now) {
+        let same_year = dt.year() == now.year();
+        let same_day = same_year && dt.day_of_year() == now.day_of_year();
+        if same_day {
+            if diff_secs < 3 * 3_600 {
+                return format!("{} {}", diff_secs / 3_600, text(Key::HistoryTimeHoursAgo));
+            }
+            return format!(
+                "{} {:02}:{:02}",
+                text(Key::HistoryTimeToday),
+                dt.hour(),
+                dt.minute()
+            );
+        }
+        let yesterday = now.add_days(-1).ok();
+        if let Some(yest) = yesterday
+            && dt.year() == yest.year()
+            && dt.day_of_year() == yest.day_of_year()
+        {
+            return text(Key::HistoryTimeYesterday).to_owned();
+        }
+        if same_year {
+            return format!("{:02}-{:02}", dt.month(), dt.day_of_month());
+        }
+        return format!("{}-{:02}-{:02}", dt.year(), dt.month(), dt.day_of_month());
+    }
+    format!(
+        "{} {}",
+        (diff_secs / 3_600).max(1),
+        text(Key::HistoryTimeHoursAgo)
+    )
 }

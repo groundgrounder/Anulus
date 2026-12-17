@@ -1,3 +1,4 @@
+use super::transcript::{TranscriptApproval, TranscriptAssistant, TranscriptTool};
 use crate::{
     i18n::{Key, text},
     location::{self, Location},
@@ -12,7 +13,7 @@ use anulus_core::{
     TurnOrigin,
     agent::{
         ApprovalDecision, ApprovalDisposition, ApprovalId, ApprovalOptionKind, ApprovalRequest,
-        ItemId, ToolUpdate, TurnStatus, TurnUsage,
+        ItemId, StructuredContent, ToolUpdate, TurnId, TurnStatus, TurnUsage,
     },
 };
 use gtk4::{gdk, gio, glib, pango, prelude::*};
@@ -400,6 +401,10 @@ impl ThoughtRow {
         raw.push_str(delta);
         self.body_label.set_text(&raw);
     }
+
+    pub fn raw_text(&self) -> String {
+        self.raw.borrow().clone()
+    }
 }
 
 pub struct ToolRow {
@@ -408,6 +413,9 @@ pub struct ToolRow {
     title_label: gtk4::Label,
     output_label: gtk4::Label,
     output_scroll: gtk4::ScrolledWindow,
+    title: RefCell<Option<String>>,
+    kind: RefCell<Option<String>>,
+    status: RefCell<Option<String>>,
     raw_output: RefCell<String>,
     cwd: PathBuf,
     dark: Cell<bool>,
@@ -498,6 +506,9 @@ impl ToolRow {
             title_label,
             output_label,
             output_scroll,
+            title: RefCell::new(None),
+            kind: RefCell::new(None),
+            status: RefCell::new(None),
             raw_output: RefCell::new(String::new()),
             cwd,
             dark: Cell::new(dark),
@@ -513,6 +524,7 @@ impl ToolRow {
             .map(str::trim)
             .filter(|t| !t.is_empty())
         {
+            *self.title.borrow_mut() = Some(title.to_owned());
             self.title_label.set_text(title);
             self.title_label.set_tooltip_text(Some(title));
         } else if let Some(kind) = update
@@ -522,6 +534,22 @@ impl ToolRow {
             .filter(|k| !k.is_empty())
         {
             self.title_label.set_text(kind);
+        }
+        if let Some(kind) = update
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            *self.kind.borrow_mut() = Some(kind.to_owned());
+        }
+        if let Some(status) = update
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self.status.borrow_mut() = Some(status.to_owned());
         }
 
         self.status_dot.remove_css_class("running");
@@ -540,6 +568,16 @@ impl ToolRow {
                 self.refresh_output_markup();
                 self.output_scroll.set_visible(true);
             }
+        }
+    }
+
+    pub fn snapshot(&self) -> TranscriptTool {
+        let output = self.raw_output.borrow();
+        TranscriptTool {
+            title: self.title.borrow().clone(),
+            kind: self.kind.borrow().clone(),
+            status: self.status.borrow().clone(),
+            output: (!output.is_empty()).then(|| output.clone()),
         }
     }
 
@@ -716,6 +754,23 @@ impl TraceGroup {
         }
     }
 
+    pub fn snapshot(&self) -> (Vec<String>, Vec<TranscriptTool>) {
+        let thoughts = self
+            .thoughts
+            .borrow()
+            .values()
+            .map(|row| row.raw_text())
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        let tools = self
+            .tools
+            .borrow()
+            .values()
+            .map(|row| row.snapshot())
+            .collect();
+        (thoughts, tools)
+    }
+
     fn refresh_summary(&self) {
         let count = self.step_count.get();
         if self.finalized.get() {
@@ -755,7 +810,7 @@ pub struct ApprovalRow {
     buttons: Vec<gtk4::Button>,
     command_text: String,
     decided: Rc<Cell<bool>>,
-    resolved: Cell<bool>,
+    disposition: Cell<Option<ApprovalDisposition>>,
 }
 
 impl ApprovalRow {
@@ -863,13 +918,43 @@ impl ApprovalRow {
             buttons,
             command_text,
             decided,
-            resolved: Cell::new(false),
+            disposition: Cell::new(None),
         })
+    }
+
+    pub fn new_resolved(command_text: &str, disposition: ApprovalDisposition) -> Rc<Self> {
+        let widget = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        widget.add_css_class("chat-approval-row");
+        widget.set_hexpand(true);
+        widget.set_vexpand(false);
+
+        let command_label = gtk4::Label::new(Some(command_text));
+        command_label.add_css_class("chat-approval-cmd");
+        command_label.set_xalign(0.0);
+        command_label.set_hexpand(true);
+        command_label.set_valign(gtk4::Align::Center);
+        widget.append(&command_label);
+
+        let actions_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        actions_box.set_visible(false);
+        widget.append(&actions_box);
+
+        let row = Rc::new(Self {
+            widget,
+            command_label,
+            actions_box,
+            buttons: Vec::new(),
+            command_text: command_text.to_owned(),
+            decided: Rc::new(Cell::new(true)),
+            disposition: Cell::new(None),
+        });
+        row.resolve(disposition);
+        row
     }
 
     pub fn resolve(&self, disposition: ApprovalDisposition) {
         self.decided.set(true);
-        self.resolved.set(true);
+        self.disposition.set(Some(disposition));
         for btn in &self.buttons {
             btn.set_sensitive(false);
         }
@@ -887,6 +972,15 @@ impl ApprovalRow {
             .set_text(&format!("{} · {}", text(status_key), self.command_text));
     }
 
+    pub fn resolved_snapshot(&self) -> Option<TranscriptApproval> {
+        self.disposition
+            .get()
+            .map(|disposition| TranscriptApproval {
+                title: self.command_text.clone(),
+                disposition,
+            })
+    }
+
     #[cfg(test)]
     pub fn buttons(&self) -> &[gtk4::Button] {
         &self.buttons
@@ -894,7 +988,7 @@ impl ApprovalRow {
 
     #[cfg(test)]
     pub fn is_resolved(&self) -> bool {
-        self.resolved.get()
+        self.disposition.get().is_some()
     }
 
     #[cfg(test)]
@@ -917,6 +1011,7 @@ pub struct AssistantTurnCard {
     trace: RefCell<Option<Rc<TraceGroup>>>,
     approvals_box: gtk4::Box,
     approvals: RefCell<BTreeMap<ApprovalId, Rc<ApprovalRow>>>,
+    resolved_approvals: RefCell<Vec<Rc<ApprovalRow>>>,
     body_slot: gtk4::Box,
     stream_label: gtk4::Label,
     surface: RefCell<Option<Rc<MarkdownSurface>>>,
@@ -929,8 +1024,12 @@ pub struct AssistantTurnCard {
     content_width: Cell<f64>,
     render_gen: Cell<u64>,
     finalized: Cell<bool>,
+    final_status: Cell<TurnStatus>,
+    final_model: RefCell<Option<String>>,
+    final_usage: RefCell<Option<TurnUsage>>,
     on_open: OpenLocationCallback,
     on_decide: ApprovalDecisionCallback,
+    on_rendered: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl AssistantTurnCard {
@@ -1012,6 +1111,7 @@ impl AssistantTurnCard {
             trace: RefCell::new(None),
             approvals_box,
             approvals: RefCell::new(BTreeMap::new()),
+            resolved_approvals: RefCell::new(Vec::new()),
             body_slot,
             stream_label,
             surface: RefCell::new(None),
@@ -1024,8 +1124,12 @@ impl AssistantTurnCard {
             content_width: Cell::new(content_width.max(240.0)),
             render_gen: Cell::new(0),
             finalized: Cell::new(false),
+            final_status: Cell::new(TurnStatus::Completed),
+            final_model: RefCell::new(None),
+            final_usage: RefCell::new(None),
             on_open,
             on_decide,
+            on_rendered: RefCell::new(None),
         });
 
         copy_btn.connect_clicked(glib::clone!(
@@ -1114,6 +1218,74 @@ impl AssistantTurnCard {
         self.stream_label.set_visible(true);
     }
 
+    pub fn set_on_rendered(&self, callback: Rc<dyn Fn()>) {
+        *self.on_rendered.borrow_mut() = Some(callback);
+    }
+
+    pub fn populate_from_transcript(self: &Rc<Self>, entry: &TranscriptAssistant) {
+        for (idx, thought) in entry.thoughts.iter().enumerate() {
+            self.append_thought(ItemId(idx as u64 + 1), thought);
+        }
+        for (idx, tool) in entry.tools.iter().enumerate() {
+            let structured_content = tool
+                .output
+                .as_ref()
+                .map(|o| {
+                    vec![StructuredContent(
+                        serde_json::Value::String(o.clone()).to_string(),
+                    )]
+                })
+                .unwrap_or_default();
+            self.upsert_tool(&ToolUpdate {
+                turn: TurnId(0),
+                item: ItemId(10_000 + idx as u64),
+                kind: tool.kind.clone(),
+                title: tool.title.clone(),
+                status: tool.status.clone(),
+                structured_content,
+            });
+        }
+        for appr in &entry.approvals {
+            let row = ApprovalRow::new_resolved(&appr.title, appr.disposition);
+            self.approvals_box.append(&row.widget);
+            self.approvals_box.set_visible(true);
+            self.resolved_approvals.borrow_mut().push(row);
+        }
+        if !entry.text.is_empty() {
+            self.append_text(&entry.text);
+        }
+        self.finalize(entry.status, entry.model.as_deref(), entry.usage.as_ref());
+    }
+
+    pub fn snapshot(&self) -> TranscriptAssistant {
+        let (thoughts, tools) = self
+            .trace
+            .borrow()
+            .as_ref()
+            .map_or_else(|| (Vec::new(), Vec::new()), |trace| trace.snapshot());
+        let mut approvals: Vec<TranscriptApproval> = self
+            .resolved_approvals
+            .borrow()
+            .iter()
+            .filter_map(|row| row.resolved_snapshot())
+            .collect();
+        approvals.extend(
+            self.approvals
+                .borrow()
+                .values()
+                .filter_map(|row| row.resolved_snapshot()),
+        );
+        TranscriptAssistant {
+            text: self.raw_text.borrow().clone(),
+            thoughts,
+            tools,
+            approvals,
+            status: self.final_status.get(),
+            model: self.final_model.borrow().clone(),
+            usage: self.final_usage.borrow().clone(),
+        }
+    }
+
     pub fn finalize(
         self: &Rc<Self>,
         status: TurnStatus,
@@ -1121,6 +1293,12 @@ impl AssistantTurnCard {
         usage: Option<&TurnUsage>,
     ) {
         self.finalized.set(true);
+        self.final_status.set(status);
+        *self.final_model.borrow_mut() = resolved_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        *self.final_usage.borrow_mut() = usage.cloned();
         if let Some(trace) = self.trace.borrow().as_ref() {
             trace.finalize();
         }
@@ -1196,6 +1374,9 @@ impl AssistantTurnCard {
                 clear(&this.body_slot);
                 this.body_slot.append(&surface.widget);
                 *this.surface.borrow_mut() = Some(surface);
+                if let Some(cb) = this.on_rendered.borrow().as_ref() {
+                    cb();
+                }
             }
         ));
     }
@@ -1223,6 +1404,8 @@ impl AssistantTurnCard {
         self.surface.borrow_mut().take();
         self.trace.borrow_mut().take();
         self.approvals.borrow_mut().clear();
+        self.resolved_approvals.borrow_mut().clear();
+        self.on_rendered.borrow_mut().take();
     }
 
     #[cfg(test)]

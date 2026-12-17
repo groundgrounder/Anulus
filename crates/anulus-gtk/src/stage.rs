@@ -1,5 +1,5 @@
 use crate::{
-    chat::{ChatSessionView, cards::OpenLocationCallback, session_view::ResumeSessionCallback},
+    chat::{ChatSessionCallbacks, ChatSessionView},
     i18n::{Key, text},
     worker::Worker,
 };
@@ -76,15 +76,21 @@ impl SessionStage {
         id: &str,
         cwd: PathBuf,
         home: PathBuf,
-        on_open: OpenLocationCallback,
-        on_resume: ResumeSessionCallback,
+        callbacks: ChatSessionCallbacks,
     ) {
         if self.sessions.borrow().contains_key(id) {
             return;
         }
-        let view = ChatSessionView::new(worker, id.to_owned(), cwd, home, on_open, on_resume);
+        let view = ChatSessionView::new(worker, id.to_owned(), cwd, home, callbacks);
         self.stack.add_named(&view.widget, Some(id));
         self.sessions.borrow_mut().insert(id.to_owned(), view);
+    }
+
+    pub fn replace_session_view(&self, id: &str) {
+        if let Some(old) = self.sessions.borrow_mut().remove(id) {
+            old.teardown();
+            self.stack.remove(&old.widget);
+        }
     }
 
     pub fn select_session(&self, id: &str) {

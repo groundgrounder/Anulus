@@ -139,7 +139,8 @@ button.stop-action:hover {
   opacity: 0.74;
 }
 
-button.workspace-add-btn {
+button.workspace-add-btn,
+button.workspace-history-btn {
   min-width: 28px;
   min-height: 28px;
   padding: 2px;
@@ -149,9 +150,56 @@ button.workspace-add-btn {
 }
 
 button.workspace-add-btn:hover,
-button.workspace-add-btn:focus-visible {
+button.workspace-add-btn:focus-visible,
+button.workspace-history-btn:hover,
+button.workspace-history-btn:focus-visible {
   opacity: 1.0;
   background-color: alpha(currentColor, 0.07);
+}
+
+/* Workspace history popover */
+popover.history-popover > contents {
+  padding: 6px;
+  border-radius: 12px;
+}
+
+.history-pop-body {
+  padding: 2px;
+}
+
+.history-pop-empty {
+  font-size: 0.86em;
+  opacity: 0.62;
+  padding: 14px 10px;
+}
+
+button.history-pop-item {
+  border-radius: 8px;
+  padding: 6px 8px;
+  min-height: 36px;
+}
+
+button.history-pop-item:hover {
+  background-color: alpha(currentColor, 0.06);
+}
+
+.history-pop-title {
+  font-size: 0.90em;
+  font-weight: 500;
+}
+
+.history-pop-sub {
+  font-size: 0.78em;
+  opacity: 0.62;
+}
+
+.history-pop-tag {
+  font-size: 0.74em;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.07);
+  opacity: 0.80;
 }
 
 .session-row {
@@ -923,9 +971,53 @@ button.chat-copy-btn:hover {
   background-color: alpha(currentColor, 0.07);
 }
 
-/* Queued messages hint and exited status bar */
+/* Queued messages strip and exited status bar */
+.chat-queued-panel {
+  padding: 2px 16px 4px;
+}
+
+.chat-queued-list {
+  background-color: alpha(currentColor, 0.035);
+  border: 1px solid alpha(currentColor, 0.10);
+  border-radius: 10px;
+  padding: 4px 8px;
+}
+
+.chat-queued-row {
+  min-height: 26px;
+  padding: 2px 2px;
+}
+
+.chat-queued-pill {
+  font-size: 0.74em;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background-color: alpha(@accent_bg_color, 0.14);
+  color: @accent_color;
+}
+
+.chat-queued-preview {
+  font-size: 0.86em;
+  opacity: 0.86;
+}
+
+button.chat-queued-withdraw-btn {
+  min-height: 24px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  font-size: 0.80em;
+  opacity: 0.78;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+button.chat-queued-withdraw-btn:hover {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.07);
+}
+
 .chat-queued-bar {
-  padding: 2px 10px 4px;
+  padding: 2px 10px 2px;
 }
 
 .chat-queued-label {
@@ -950,24 +1042,31 @@ button.chat-copy-btn:hover {
   opacity: 0.76;
 }
 
-/* Compact vertically centered bottom composer */
+button.chat-retry-btn {
+  min-height: 24px;
+  padding: 2px 10px;
+  border-radius: 6px;
+  font-size: 0.82em;
+  font-weight: 600;
+}
+
+/* Upgraded Linux libadwaita bottom composer card */
 .chat-composer {
   padding: 4px 16px 12px;
   background-color: transparent;
 }
 
 .chat-composer-card {
-  background-color: alpha(currentColor, 0.035);
-  border: 1px solid alpha(currentColor, 0.14);
+  background-color: alpha(currentColor, 0.042);
+  border: 1px solid alpha(currentColor, 0.12);
   border-radius: 14px;
-  min-height: 42px;
-  padding: 6px 8px 6px 14px;
-  transition: border-color 120ms ease, background-color 120ms ease;
+  padding: 8px 10px 7px 12px;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .chat-composer-card:focus-within {
-  border-color: alpha(@accent_bg_color, 0.68);
-  background-color: alpha(currentColor, 0.025);
+  border-color: alpha(@accent_bg_color, 0.62);
+  background-color: alpha(currentColor, 0.032);
 }
 
 .chat-composer-card.disabled {
@@ -975,7 +1074,7 @@ button.chat-copy-btn:hover {
 }
 
 .chat-input-scroll {
-  min-height: 28px;
+  min-height: 26px;
 }
 
 /* Override libadwaita default 40px vertical scrollbar slider so single-line inputs stay compact. */
@@ -994,21 +1093,111 @@ button.chat-copy-btn:hover {
 }
 
 .chat-input-placeholder {
-  font-size: 0.95em;
-  opacity: 0.48;
+  font-size: 0.94em;
+  opacity: 0.46;
   margin-left: 2px;
 }
 
+.chat-composer-controls {
+  margin-top: 2px;
+  min-height: 28px;
+}
+
+menubutton.chat-mt-btn > button,
+menubutton.chat-perm-btn > button {
+  min-height: 24px;
+  min-width: 24px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background-color: transparent;
+  opacity: 0.74;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+menubutton.chat-mt-btn > button:hover,
+menubutton.chat-perm-btn > button:hover {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.06);
+}
+
+menubutton.chat-mt-btn > button:disabled,
+menubutton.chat-perm-btn > button:disabled {
+  opacity: 0.48;
+}
+
+.chat-mt-label,
+.chat-perm-label {
+  font-size: 0.84em;
+  font-weight: 500;
+}
+
+.chat-mt-chevron {
+  opacity: 0.68;
+}
+
+menubutton.chat-perm-btn.perm-auto > button {
+  color: @accent_color;
+  opacity: 0.92;
+}
+
+menubutton.chat-perm-btn.perm-readonly > button {
+  color: @warning_color;
+  opacity: 0.86;
+}
+
+popover.chat-control-popover > contents {
+  padding: 6px;
+  border-radius: 12px;
+}
+
+.chat-pop-body {
+  padding: 2px;
+}
+
+.chat-pop-section {
+  font-size: 0.78em;
+  font-weight: 600;
+  opacity: 0.54;
+  padding: 3px 8px 3px;
+}
+
+button.chat-pop-item {
+  border-radius: 7px;
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 0.88em;
+}
+
+button.chat-pop-item:hover {
+  background-color: alpha(currentColor, 0.06);
+}
+
+.chat-pop-check {
+  color: @accent_color;
+}
+
+.chat-pop-sep {
+  margin: 4px 6px;
+  background-color: alpha(currentColor, 0.10);
+}
+
+.chat-pop-hint {
+  font-size: 0.78em;
+  opacity: 0.62;
+  padding: 4px 8px 2px;
+  line-height: 1.38;
+}
+
 button.chat-send-btn {
-  min-width: 30px;
-  min-height: 30px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
   border-radius: 999px;
 }
 
 button.chat-stop-btn {
-  min-width: 30px;
-  min-height: 30px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
   border-radius: 999px;
 }
