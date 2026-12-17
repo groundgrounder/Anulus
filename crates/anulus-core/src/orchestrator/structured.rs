@@ -5,11 +5,12 @@ use crate::{
         proxy::{apply_proxy_to_protocol, launch_program},
     },
     ledger::Usage,
+    session_history::HistoryStore,
 };
 use anulus_agent::{
     Adapter, AgentEvent, AgentRuntime, ApprovalDecision, ApprovalId, Capabilities, EngineSessionId,
-    ErrorCode, ExitOutcome, McpServer, PermissionMode, RuntimeError, SessionConfig, SessionHandle,
-    SessionState, TurnId, TurnInput, TurnUsage, UsageScope,
+    ErrorCode, ExitOutcome, McpServer, PermissionMode, ReplayedEntry, RuntimeError, SessionConfig,
+    SessionControls, SessionHandle, SessionState, TurnId, TurnInput, TurnUsage, UsageScope,
 };
 use serde::Serialize;
 use std::{
@@ -38,8 +39,15 @@ pub enum TurnOrigin {
     Reply,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct QueuedUserTurn {
+    pub id: u64,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostSessionEvent {
+    QueueUpdated(Vec<QueuedUserTurn>),
     TurnSubmitted {
         turn: TurnId,
         text: String,
@@ -54,6 +62,11 @@ pub struct ProtocolSessionOverview {
     pub state: SessionState,
     pub pending_approvals: Vec<u64>,
     pub pending_inbox_count: usize,
+    pub queued_user_turns: Vec<QueuedUserTurn>,
+    pub permission_mode: PermissionMode,
+    pub permission_locked: bool,
+    pub can_switch_permission_live: bool,
+    pub controls: SessionControls,
     pub active_turn: Option<u64>,
     pub capabilities: Option<Capabilities>,
     pub engine_session_id: Option<String>,
@@ -61,6 +74,7 @@ pub struct ProtocolSessionOverview {
 }
 
 struct QueuedTurn {
+    id: u64,
     text: String,
     origin: TurnOrigin,
 }
@@ -145,15 +159,35 @@ impl ProtocolLaunch {
             &parent,
             env,
         );
-        let permission_mode = if read_only && adapter == Adapter::Codex {
+        if !read_only
+            && adapter == Adapter::Acp
+            && launch.permission_mode == Some(ProtocolPermissionMode::ReadOnly)
+        {
+            return Err(HostError::invalid(
+                "ACP does not support a read-only session override; use protocol_read_only_args for read-only jobs",
+            ));
+        }
+        let permission_mode = if read_only {
             PermissionMode::ReadOnly
         } else {
-            match engine.protocol_permission_mode.unwrap_or_default() {
-                ProtocolPermissionMode::Interactive => PermissionMode::Interactive,
-                ProtocolPermissionMode::AutoApprove => PermissionMode::AutoApprove,
-                ProtocolPermissionMode::ReadOnly => PermissionMode::ReadOnly,
-            }
+            launch
+                .permission_mode
+                .or(engine.protocol_permission_mode)
+                .unwrap_or_default()
+                .into()
         };
+        let mut codex_approval_policy = engine.codex_approval_policy.clone();
+        let mut codex_sandbox = engine.codex_sandbox.clone();
+        if adapter == Adapter::Codex {
+            if permission_mode == PermissionMode::ReadOnly {
+                codex_approval_policy = Some("never".into());
+                codex_sandbox = Some("read-only".into());
+            } else if launch.permission_mode == Some(ProtocolPermissionMode::Interactive)
+                && codex_approval_policy.as_deref() == Some("never")
+            {
+                codex_approval_policy = None;
+            }
+        }
         let writable: Vec<PathBuf> = launch
             .job
             .filter(|job| job.role != Role::L2Handoff)
@@ -199,8 +233,8 @@ impl ProtocolLaunch {
                 permission_mode,
                 mcp: vec![mcp],
                 model: launch.stack.model.clone(),
-                codex_sandbox: engine.codex_sandbox.clone(),
-                codex_approval_policy: engine.codex_approval_policy.clone(),
+                codex_sandbox,
+                codex_approval_policy,
                 codex_extra_config,
             },
             external_id: launch.external_id.cloned(),
@@ -323,9 +357,15 @@ pub(super) struct ProtocolSession {
 struct SessionView {
     state: SessionState,
     observed: Observability,
+    session_confirmed_model: Option<String>,
     capabilities: Option<Capabilities>,
     approvals: BTreeSet<ApprovalId>,
-    pending: usize,
+    inbox: VecDeque<QueuedTurn>,
+    next_queued_id: u64,
+    permission_mode: PermissionMode,
+    can_switch_permission_live: bool,
+    controls: SessionControls,
+    replay: Vec<ReplayedEntry>,
     active: bool,
     active_turn: Option<TurnId>,
     closing: bool,
@@ -341,9 +381,15 @@ impl Default for SessionView {
         Self {
             state: SessionState::Starting,
             observed: Observability::default(),
+            session_confirmed_model: None,
             capabilities: None,
             approvals: BTreeSet::new(),
-            pending: 0,
+            inbox: VecDeque::new(),
+            next_queued_id: 1,
+            permission_mode: PermissionMode::Interactive,
+            can_switch_permission_live: true,
+            controls: SessionControls::default(),
+            replay: Vec::new(),
             active: false,
             active_turn: None,
             closing: false,
@@ -368,6 +414,11 @@ impl SessionView {
         };
         match &mut event {
             HostSessionEvent::TurnSubmitted { text, .. } => scrub(text),
+            HostSessionEvent::QueueUpdated(items) => {
+                for item in items {
+                    scrub(&mut item.text);
+                }
+            }
             HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. })
             | HostSessionEvent::Agent(AgentEvent::ThoughtDelta { text, .. }) => scrub(text),
             HostSessionEvent::Agent(AgentEvent::ToolUpdated(update)) => {
@@ -390,6 +441,10 @@ impl SessionView {
 
     fn publish(&mut self, event: HostSessionEvent) {
         let event = self.redact(event);
+        if matches!(event, HostSessionEvent::QueueUpdated(_)) {
+            self.history
+                .retain(|past| !matches!(past, HostSessionEvent::QueueUpdated(_)));
+        }
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
         }
@@ -397,28 +452,150 @@ impl SessionView {
             .retain(|sender| sender.send(event.clone()).is_ok());
         self.history.push_back(event);
     }
+
+    fn queued_user_turns(&self) -> Vec<QueuedUserTurn> {
+        self.inbox
+            .iter()
+            .filter(|item| item.origin == TurnOrigin::User)
+            .map(|item| {
+                let text = self
+                    .secret_token
+                    .as_deref()
+                    .filter(|token| !token.is_empty())
+                    .map_or_else(
+                        || item.text.clone(),
+                        |token| item.text.replace(token, "[redacted]"),
+                    );
+                QueuedUserTurn { id: item.id, text }
+            })
+            .collect()
+    }
+
+    fn queue_updated(&mut self) {
+        self.publish(HostSessionEvent::QueueUpdated(self.queued_user_turns()));
+    }
+
+    fn clear_inbox(&mut self) {
+        if self
+            .inbox
+            .iter()
+            .any(|item| item.origin == TurnOrigin::User)
+        {
+            self.inbox.clear();
+            self.queue_updated();
+        } else {
+            self.inbox.clear();
+        }
+    }
+
+    fn validate(&self, text: &str) -> Result<()> {
+        if self.closing || self.exit.is_some() {
+            return Err(HostError::invalid("protocol session is closing"));
+        }
+        if text.trim().is_empty()
+            || text.len() > MAX_PROMPT_BYTES
+            || self.inbox.len() >= INBOX_LIMIT
+        {
+            return Err(HostError::invalid("invalid protocol input or full inbox"));
+        }
+        Ok(())
+    }
+
+    fn claim_submission(&mut self) -> Option<QueuedTurn> {
+        if self.closing || self.outcome_pending || self.capabilities.is_none() {
+            return None;
+        }
+        let item = self.inbox.pop_front()?;
+        self.active = true;
+        if item.origin == TurnOrigin::User {
+            self.queue_updated();
+        }
+        Some(item)
+    }
+}
+
+pub(super) enum SessionChange {
+    Model(String),
+    ThoughtLevel(String),
+    PermissionMode(PermissionMode),
 }
 
 enum Control {
     Start,
-    Queue(QueuedTurn),
+    Change(SessionChange, Sender<anulus_agent::RuntimeResult<()>>),
     Cancel,
     Decide(ApprovalId, ApprovalDecision),
     Close { cancel: bool },
 }
 
+pub(super) struct HistorySession {
+    pub store: Arc<HistoryStore>,
+    pub id: String,
+}
+
+impl HistorySession {
+    fn record(&self, event: &HostSessionEvent, observed_model: Option<String>) -> Result<()> {
+        match event {
+            HostSessionEvent::Agent(AgentEvent::Ready { identity, .. }) => self.store.ready(
+                &self.id,
+                identity.engine_session_id.0.clone(),
+                identity
+                    .model
+                    .session_confirmed
+                    .as_ref()
+                    .map(|model| model.0.clone()),
+            ),
+            HostSessionEvent::TurnSubmitted {
+                text,
+                origin: TurnOrigin::User,
+                ..
+            } => self.store.first_user_message(&self.id, text),
+            HostSessionEvent::Agent(AgentEvent::TurnFinished { resolved_model, .. }) => {
+                self.store.turn_finished(
+                    &self.id,
+                    resolved_model
+                        .as_ref()
+                        .map(|model| model.0.clone())
+                        .or(observed_model),
+                )
+            }
+            HostSessionEvent::Agent(AgentEvent::Exited(exit)) => self
+                .store
+                .exit(&self.id, exit.requested || exit.code == Some(0)),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl ProtocolSession {
-    pub fn spawn(runtime: Arc<AgentRuntime>, mut launch: ProtocolLaunch) -> Result<Self> {
+    pub fn spawn(
+        runtime: Arc<AgentRuntime>,
+        mut launch: ProtocolLaunch,
+        history: Option<HistorySession>,
+    ) -> Result<Self> {
+        let permission_mode = launch.config.permission_mode;
+        let can_switch_permission_live = permission_mode != PermissionMode::ReadOnly
+            && launch.config.codex_approval_policy.as_deref() != Some("never");
+        let inbox = launch
+            .initial_prompt
+            .take()
+            .into_iter()
+            .map(|text| QueuedTurn {
+                id: 0,
+                text,
+                origin: TurnOrigin::Dispatch,
+            })
+            .collect();
         let view = Arc::new(Mutex::new(SessionView {
             secret_token: launch.secret_token.clone(),
+            inbox,
+            permission_mode,
+            can_switch_permission_live,
             ..SessionView::default()
         }));
         let shared = view.clone();
         let kind = launch.kind;
         let (control, commands) = mpsc::channel();
-        if launch.initial_prompt.is_some() {
-            view.lock().unwrap().pending = 1;
-        }
         let worker = thread::Builder::new()
             .name("anulus-protocol".into())
             .spawn(move || {
@@ -430,14 +607,22 @@ impl ProtocolSession {
                     Err(_) => {
                         fail_start(
                             &shared,
+                            history.as_ref(),
                             RuntimeError::new(ErrorCode::InvalidConfig, "session_environment"),
                         );
                         return;
                     }
                 };
-                match runtime.start_background(launch.config, launch.external_id) {
-                    Ok(handle) => run_session(handle, &commands, &shared, launch.initial_prompt),
-                    Err(error) => fail_start(&shared, error),
+                let opened = if launch.kind == ProtocolKind::Acp
+                    && launch.config.permission_mode == PermissionMode::ReadOnly
+                {
+                    runtime.start_background_read_only(launch.config, launch.external_id)
+                } else {
+                    runtime.start_background(launch.config, launch.external_id)
+                };
+                match opened {
+                    Ok(handle) => run_session(handle, &commands, &shared, history.as_ref()),
+                    Err(error) => fail_start(&shared, history.as_ref(), error),
                 }
                 drop(paths);
             })
@@ -459,25 +644,73 @@ impl ProtocolSession {
     }
 
     pub fn validate(&self, text: &str) -> Result<()> {
-        let view = self.view.lock().unwrap();
-        if view.closing || view.exit.is_some() {
-            return Err(HostError::invalid("protocol session is closing"));
-        }
-        if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || view.pending >= INBOX_LIMIT {
-            return Err(HostError::invalid("invalid protocol input or full inbox"));
+        self.view.lock().unwrap().validate(text)
+    }
+
+    pub fn enqueue(&self, text: String, origin: TurnOrigin) -> Result<()> {
+        let mut view = self.view.lock().unwrap();
+        view.validate(&text)?;
+        let id = view.next_queued_id;
+        view.next_queued_id = id
+            .checked_add(1)
+            .ok_or_else(|| HostError::invalid("protocol queue ID space exhausted"))?;
+        view.inbox.push_back(QueuedTurn { id, text, origin });
+        if origin == TurnOrigin::User {
+            view.queue_updated();
         }
         Ok(())
     }
 
-    pub fn enqueue(&self, text: String, origin: TurnOrigin) -> Result<()> {
-        self.validate(&text)?;
+    pub fn cancel_queued_turn(&self, id: u64) -> Option<String> {
         let mut view = self.view.lock().unwrap();
-        if view.closing || view.exit.is_some() {
-            return Err(HostError::invalid("protocol session is closing"));
+        let index = view
+            .inbox
+            .iter()
+            .position(|item| item.id == id && item.origin == TurnOrigin::User)?;
+        let item = view.inbox.remove(index)?;
+        view.queue_updated();
+        Some(item.text)
+    }
+
+    pub fn change_session(
+        &self,
+        change: SessionChange,
+    ) -> Result<Receiver<anulus_agent::RuntimeResult<()>>> {
+        {
+            let view = self.view.lock().unwrap();
+            if let SessionChange::PermissionMode(mode) = &change {
+                if view.permission_mode == PermissionMode::ReadOnly
+                    || *mode == PermissionMode::ReadOnly
+                {
+                    return Err(HostError::invalid(
+                        "read-only session permission cannot be changed",
+                    ));
+                }
+                if !view.can_switch_permission_live && *mode == PermissionMode::Interactive {
+                    return Err(HostError::invalid(
+                        "engine approval policy is set to never; start a new session with interactive permission",
+                    ));
+                }
+            }
+            if view.closing || view.exit.is_some() || view.capabilities.is_none() {
+                return Err(HostError::invalid("protocol session is not ready"));
+            }
         }
-        self.send(Control::Queue(QueuedTurn { text, origin }))?;
-        view.pending += 1;
-        Ok(())
+        let (reply, result) = mpsc::channel();
+        self.send(Control::Change(change, reply))?;
+        Ok(result)
+    }
+
+    pub fn has_running_work(&self) -> bool {
+        let view = self.view.lock().unwrap();
+        view.active
+            || view.state == SessionState::Cancelling
+            || !view.approvals.is_empty()
+            || !view.inbox.is_empty()
+    }
+
+    pub fn replayed_entries(&self) -> Vec<ReplayedEntry> {
+        self.view.lock().unwrap().replay.clone()
     }
 
     pub fn cancel(&self) -> Result<()> {
@@ -505,7 +738,7 @@ impl ProtocolSession {
         if !view.closing && view.exit.is_none() {
             view.closing = true;
             view.state = SessionState::Closing;
-            view.pending = 0;
+            view.clear_inbox();
             let _ = self.control.send(Control::Close { cancel });
         }
     }
@@ -534,7 +767,12 @@ impl ProtocolSession {
             protocol: self.kind,
             state: view.state,
             pending_approvals: view.approvals.iter().map(|id| id.0).collect(),
-            pending_inbox_count: view.pending,
+            pending_inbox_count: view.inbox.len(),
+            queued_user_turns: view.queued_user_turns(),
+            permission_mode: view.permission_mode,
+            permission_locked: view.permission_mode == PermissionMode::ReadOnly,
+            can_switch_permission_live: view.can_switch_permission_live,
+            controls: view.controls.clone(),
             active_turn: view.active_turn.map(|id| id.0),
             capabilities: view.capabilities.clone(),
             engine_session_id: view.observed.engine_session_id.clone(),
@@ -565,11 +803,13 @@ impl ProtocolSession {
     }
 }
 
-fn fail_start(view: &Mutex<SessionView>, error: RuntimeError) {
-    let mut view = view.lock().unwrap();
-    view.publish(HostSessionEvent::Agent(AgentEvent::Error(error)));
+fn fail_start(view: &Mutex<SessionView>, history: Option<&HistorySession>, error: RuntimeError) {
+    view.lock()
+        .unwrap()
+        .publish(HostSessionEvent::Agent(AgentEvent::Error(error)));
     session_exit(
-        &mut view,
+        view,
+        history,
         ExitOutcome {
             group_reaped: true,
             ..ExitOutcome::default()
@@ -577,17 +817,48 @@ fn fail_start(view: &Mutex<SessionView>, error: RuntimeError) {
     );
 }
 
-fn session_exit(view: &mut SessionView, exit: ExitOutcome) {
+fn record_history(
+    view: &Mutex<SessionView>,
+    history: Option<&HistorySession>,
+    event: &HostSessionEvent,
+) {
+    let Some(history) = history else {
+        return;
+    };
+    let observed_model = if matches!(
+        event,
+        HostSessionEvent::Agent(AgentEvent::TurnFinished {
+            resolved_model: None,
+            ..
+        })
+    ) {
+        view.lock().unwrap().observed.model.clone()
+    } else {
+        None
+    };
+    if history.record(event, observed_model).is_err() {
+        view.lock()
+            .unwrap()
+            .publish(HostSessionEvent::Agent(AgentEvent::Error(
+                RuntimeError::new(ErrorCode::InvalidConfig, "session_history"),
+            )));
+    }
+}
+
+fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exit: ExitOutcome) {
+    let event = HostSessionEvent::Agent(AgentEvent::Exited(exit));
+    record_history(view, history, &event);
+    let mut view = view.lock().unwrap();
     view.state = SessionState::Exited;
     view.active = false;
     view.active_turn = None;
-    view.pending = 0;
+    view.clear_inbox();
     view.approvals.clear();
     view.exit = Some(SessionExit {
         exit_code: exit.code,
         signal: exit.signal,
     });
-    view.publish(HostSessionEvent::Agent(AgentEvent::Exited(exit)));
+    view.publish(event);
     view.subscribers.clear();
 }
 
@@ -595,34 +866,59 @@ fn run_session(
     handle: SessionHandle,
     commands: &Receiver<Control>,
     view: &Mutex<SessionView>,
-    initial: Option<String>,
+    history: Option<&HistorySession>,
 ) {
-    let mut inbox: VecDeque<QueuedTurn> = initial
-        .into_iter()
-        .map(|text| QueuedTurn {
-            text,
-            origin: TurnOrigin::Dispatch,
-        })
-        .collect();
     let mut active = None;
     let mut usage = UsageAccumulator::default();
     let mut command = None;
     let mut closing = false;
     loop {
-        {
+        loop {
+            let event = match handle.events().try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    session_exit(view, history, ExitOutcome::default());
+                    return;
+                }
+            };
+            if let AgentEvent::Exited(exit) = event {
+                session_exit(view, history, exit);
+                return;
+            }
+            let event = HostSessionEvent::Agent(event);
+            record_history(view, history, &event);
             let mut view = view.lock().unwrap();
-            loop {
-                let event = match handle.events().try_recv() {
-                    Ok(event) => event,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        session_exit(&mut view, ExitOutcome::default());
-                        return;
+            if let HostSessionEvent::Agent(event) = &event {
+                match event {
+                    AgentEvent::Ready {
+                        identity,
+                        capabilities,
+                    } => {
+                        view.capabilities = Some(capabilities.clone());
+                        view.observed.engine_session_id =
+                            Some(identity.engine_session_id.0.clone());
+                        view.observed.model = identity
+                            .model
+                            .session_confirmed
+                            .as_ref()
+                            .map(|model| model.0.clone());
+                        view.session_confirmed_model = view.observed.model.clone();
+                        view.controls = handle.controls();
+                        view.replay = handle.replayed_entries();
                     }
-                };
-                match &event {
-                    AgentEvent::Ready { capabilities, .. } => {
-                        view.capabilities = Some(capabilities.clone())
+                    AgentEvent::ControlsUpdated(controls) => {
+                        if handle
+                            .confirmed_identity()
+                            .is_some_and(|identity| identity.adapter == Adapter::Acp)
+                        {
+                            if view.session_confirmed_model != controls.current_model_id {
+                                view.observed.model.clone_from(&controls.current_model_id);
+                            }
+                            view.session_confirmed_model
+                                .clone_from(&controls.current_model_id);
+                        }
+                        view.controls.clone_from(controls);
                     }
                     AgentEvent::ApprovalRequested(request) => {
                         view.approvals.insert(request.id);
@@ -647,23 +943,20 @@ fn run_session(
                         view.active = false;
                         view.active_turn = None;
                         if let Some(model) = resolved_model {
-                            usage.latest_model = Some(model.0.clone());
+                            view.observed.model = Some(model.0.clone());
                         }
                         if let Some(update) = update {
                             usage.update(Some(*turn), update.clone());
                             view.observed.usage = usage.total();
                         }
                     }
-                    AgentEvent::Exited(exit) => {
-                        refresh_identity(&handle, &mut view, &usage);
-                        session_exit(&mut view, *exit);
-                        return;
-                    }
                     _ => {}
                 }
-                view.publish(HostSessionEvent::Agent(event));
             }
-            refresh_identity(&handle, &mut view, &usage);
+            view.publish(event);
+        }
+        {
+            let mut view = view.lock().unwrap();
             if !view.closing {
                 view.state = handle.state();
             }
@@ -671,14 +964,23 @@ fn run_session(
         while let Some(control) = command.take().or_else(|| commands.try_recv().ok()) {
             let result = match control {
                 Control::Start => continue,
-                Control::Queue(item) => {
-                    inbox.push_back(item);
+                Control::Change(change, reply) => {
+                    let result = match change {
+                        SessionChange::Model(model) => handle.set_model(model),
+                        SessionChange::ThoughtLevel(level) => handle.set_thought_level(level),
+                        SessionChange::PermissionMode(mode) => handle.set_permission_mode(mode),
+                    };
+                    {
+                        let mut view = view.lock().unwrap();
+                        view.permission_mode = handle.permission_mode();
+                        view.controls = handle.controls();
+                    }
+                    let _ = reply.send(result);
                     continue;
                 }
                 Control::Cancel => active.map_or(Ok(()), |turn| handle.cancel(turn)),
                 Control::Decide(id, decision) => handle.decide(id, decision),
                 Control::Close { cancel } => {
-                    inbox.clear();
                     closing = true;
                     if cancel && let Some(turn) = active {
                         let _ = handle.cancel(turn);
@@ -692,33 +994,53 @@ fn run_session(
                     .publish(HostSessionEvent::Agent(AgentEvent::Error(error)));
             }
         }
-        if !closing
-            && active.is_none()
-            && handle.state() == SessionState::Ready
-            && let Some(item) = inbox.front()
-            && claim_submission(view)
-        {
-            let text = item.text.clone();
-            let origin = item.origin;
-            let submitted = handle.submit(TurnInput { text: text.clone() });
-            let mut view = view.lock().unwrap();
-            match submitted {
+        let claimed = if !closing && active.is_none() && handle.state() == SessionState::Ready {
+            view.lock().unwrap().claim_submission()
+        } else {
+            None
+        };
+        if let Some(item) = claimed {
+            match handle.submit(TurnInput {
+                text: item.text.clone(),
+            }) {
                 Ok(turn) => {
                     active = Some(turn);
-                    inbox.pop_front();
-                    view.pending = view.pending.saturating_sub(1);
+                    let event = HostSessionEvent::TurnSubmitted {
+                        turn,
+                        text: item.text,
+                        origin: item.origin,
+                    };
+                    let event = view.lock().unwrap().redact(event);
+                    record_history(view, history, &event);
+                    let mut view = view.lock().unwrap();
+                    let target = view.controls.current_model_id.as_deref();
+                    if handle
+                        .confirmed_identity()
+                        .is_some_and(|identity| identity.adapter == Adapter::Acp)
+                        || target == view.session_confirmed_model.as_deref()
+                    {
+                        view.observed.model = view.session_confirmed_model.clone();
+                    } else {
+                        // A Codex selection is a request until the engine identifies the turn's model.
+                        view.observed.model = None;
+                    }
                     view.active_turn = Some(turn);
                     if !view.closing {
                         view.state = SessionState::Running;
                     }
-                    view.publish(HostSessionEvent::TurnSubmitted { turn, text, origin });
+                    view.publish(event);
                 }
                 Err(error) => {
+                    let mut view = view.lock().unwrap();
                     view.active = false;
                     view.active_turn = None;
-                    if error.code != ErrorCode::TurnBusy {
-                        inbox.pop_front();
-                        view.pending = view.pending.saturating_sub(1);
+                    if error.code == ErrorCode::TurnBusy && !view.closing {
+                        let user = item.origin == TurnOrigin::User;
+                        view.inbox.push_front(item);
+                        if user {
+                            view.queue_updated();
+                        }
+                    } else {
                         view.publish(HostSessionEvent::Agent(AgentEvent::Error(error)));
                     }
                 }
@@ -729,30 +1051,17 @@ fn run_session(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = handle.close();
+                session_exit(
+                    view,
+                    history,
+                    ExitOutcome {
+                        requested: true,
+                        ..ExitOutcome::default()
+                    },
+                );
                 return;
             }
         }
-    }
-}
-
-fn claim_submission(view: &Mutex<SessionView>) -> bool {
-    let mut view = view.lock().unwrap();
-    if view.closing || view.outcome_pending || view.capabilities.is_none() {
-        return false;
-    }
-    view.active = true;
-    true
-}
-
-fn refresh_identity(handle: &SessionHandle, view: &mut SessionView, usage: &UsageAccumulator) {
-    if let Some(identity) = handle.confirmed_identity() {
-        view.observed.engine_session_id = Some(identity.engine_session_id.0);
-        view.observed.model = identity
-            .model
-            .turn_confirmed
-            .map(|id| id.0)
-            .or_else(|| usage.latest_model.clone())
-            .or_else(|| identity.model.session_confirmed.map(|id| id.0));
     }
 }
 
@@ -761,7 +1070,6 @@ struct UsageAccumulator {
     cumulative: Option<TurnUsage>,
     turns: BTreeMap<TurnId, TurnUsage>,
     unspecified: BTreeMap<Option<TurnId>, TurnUsage>,
-    latest_model: Option<String>,
 }
 
 impl UsageAccumulator {
@@ -948,8 +1256,7 @@ mod tests {
         assert!(!total.cost_estimated);
     }
 
-    #[test]
-    fn closing_before_handshake_joins_without_starting_the_child() {
+    fn dormant_session() -> ProtocolSession {
         let launch = ProtocolLaunch {
             kind: ProtocolKind::Acp,
             config: SessionConfig {
@@ -975,8 +1282,53 @@ mod tests {
             writable: Vec::new(),
             secret_token: None,
         };
-        let session = ProtocolSession::spawn(Arc::new(AgentRuntime::new()), launch).unwrap();
+        ProtocolSession::spawn(Arc::new(AgentRuntime::new()), launch, None).unwrap()
+    }
+
+    #[test]
+    fn closing_before_handshake_joins_without_starting_the_child() {
+        let session = dormant_session();
         session.close(true);
         assert!(session.join().is_empty());
+    }
+
+    #[test]
+    fn queue_cancellation_never_exposes_or_removes_system_turns() {
+        let session = dormant_session();
+        let (_, stream) = session.subscribe();
+        for (text, origin) in [
+            ("dispatch", TurnOrigin::Dispatch),
+            ("reply", TurnOrigin::Reply),
+            ("first", TurnOrigin::User),
+            ("receipt", TurnOrigin::Receipt),
+            ("second", TurnOrigin::User),
+        ] {
+            session.enqueue(text.into(), origin).unwrap();
+        }
+        let overview = session.overview();
+        assert_eq!(overview.pending_inbox_count, 5);
+        assert_eq!(
+            overview
+                .queued_user_turns
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [3, 5]
+        );
+        for id in [0, 1, 2, 4, 6] {
+            assert_eq!(session.cancel_queued_turn(id), None);
+        }
+        assert_eq!(session.cancel_queued_turn(3).as_deref(), Some("first"));
+        assert_eq!(session.cancel_queued_turn(5).as_deref(), Some("second"));
+        assert_eq!(session.overview().pending_inbox_count, 3);
+        assert!(session.overview().queued_user_turns.is_empty());
+        assert!(
+            stream
+                .try_iter()
+                .any(|event| event == HostSessionEvent::QueueUpdated(Vec::new()))
+        );
+        session.close(true);
+        assert!(session.overview().queued_user_turns.is_empty());
+        session.join();
     }
 }

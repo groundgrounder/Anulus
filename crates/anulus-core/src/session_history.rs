@@ -1,0 +1,554 @@
+//! Private, local storage for protocol session metadata and transcripts.
+
+use crate::{ProtocolKind, Role, orchestrator::HostError, paths::identifier};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, DirBuilder, File},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+type Result<T> = std::result::Result<T, HostError>;
+
+const MAX_TRANSCRIPT: usize = 4 * 1024 * 1024;
+const FORMAT: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySessionStatus {
+    Running,
+    Exited,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionHistoryEntry {
+    pub format: u32,
+    pub session_id: String,
+    pub workspace: String,
+    pub role: Role,
+    pub engine: String,
+    pub adapter: ProtocolKind,
+    pub external_session_id: Option<String>,
+    pub label: Option<String>,
+    pub title: String,
+    pub model: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub status: HistorySessionStatus,
+    pub has_transcript: bool,
+}
+
+pub(crate) struct HistoryStore {
+    root: PathBuf,
+    records: Mutex<BTreeMap<String, Record>>,
+    next_version: AtomicU64,
+}
+
+struct Record {
+    entry: SessionHistoryEntry,
+    needs_title: bool,
+    transcript_version: u64,
+}
+
+impl HistoryStore {
+    pub(crate) fn open(root: PathBuf) -> Result<Self> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .map_err(operation)?;
+        let root = root.join("sessions");
+        create_directory(&root)?;
+        let mut records = BTreeMap::new();
+        for file in fs::read_dir(&root).map_err(operation)? {
+            let file = file.map_err(operation)?;
+            let Ok(id) = file.file_name().into_string() else {
+                continue;
+            };
+            if !identifier(&id) || !file.file_type().map_err(operation)?.is_dir() {
+                continue;
+            }
+            let directory = file.path();
+            let meta = directory.join("meta.json");
+            let Ok(source) = read_regular(&meta, MAX_TRANSCRIPT) else {
+                continue;
+            };
+            let Ok(mut entry) = serde_json::from_str::<SessionHistoryEntry>(&source) else {
+                continue;
+            };
+            if entry.format != FORMAT || entry.session_id != id {
+                continue;
+            }
+            entry.has_transcript = regular_file(&directory.join("transcript.json"));
+            if entry.status == HistorySessionStatus::Running {
+                entry.status = HistorySessionStatus::Interrupted;
+                write_meta(&directory, &entry)?;
+            }
+            records.insert(
+                id,
+                Record {
+                    entry,
+                    needs_title: false,
+                    transcript_version: 0,
+                },
+            );
+        }
+        Ok(Self {
+            root,
+            records: Mutex::new(records),
+            next_version: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn start(&self, mut entry: SessionHistoryEntry, resume: bool) -> Result<()> {
+        let mut records = self.records.lock().unwrap();
+        if resume {
+            let record = records.get_mut(&entry.session_id).ok_or_else(unknown)?;
+            if record.entry.status == HistorySessionStatus::Running {
+                return Err(HostError::invalid("history session is already running"));
+            }
+            entry = record.entry.clone();
+            entry.status = HistorySessionStatus::Running;
+            touch(&mut entry);
+            write_meta(&self.directory(&entry.session_id)?, &entry)?;
+            record.entry = entry;
+            return Ok(());
+        }
+        if records.contains_key(&entry.session_id) {
+            return Err(HostError::invalid("session ID already exists"));
+        }
+        let directory = self.directory(&entry.session_id)?;
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(operation)?;
+        entry.format = FORMAT;
+        entry.created_at_ms = now();
+        entry.updated_at_ms = entry.created_at_ms;
+        entry.title = title(entry.label.as_deref().unwrap_or(&entry.session_id));
+        if let Err(error) = write_meta(&directory, &entry) {
+            let _ = fs::remove_dir(&directory);
+            return Err(error);
+        }
+        records.insert(
+            entry.session_id.clone(),
+            Record {
+                entry,
+                needs_title: true,
+                transcript_version: 0,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Result<SessionHistoryEntry> {
+        self.records
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|record| record.entry.clone())
+            .ok_or_else(unknown)
+    }
+
+    pub(crate) fn list(&self, workspace: Option<&str>) -> Vec<SessionHistoryEntry> {
+        let mut seen = HashSet::new();
+        let mut entries = self
+            .records
+            .lock()
+            .unwrap()
+            .values()
+            .map(|record| &record.entry)
+            .filter(|entry| workspace.is_none_or(|workspace| entry.workspace == workspace))
+            .filter(|entry| entry.has_transcript || usable_id(entry).is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| std::cmp::Reverse((entry.has_transcript, entry.updated_at_ms)));
+        entries.retain(|entry| {
+            usable_id(entry).is_none_or(|id| seen.insert((entry.adapter, id.to_owned())))
+        });
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at_ms));
+        entries
+    }
+
+    pub(crate) fn ready(&self, id: &str, external_id: String, model: Option<String>) -> Result<()> {
+        self.update(id, |entry, _| {
+            entry.external_session_id = Some(external_id);
+            if model.is_some() {
+                entry.model = model;
+            }
+            true
+        })
+        .map(drop)
+    }
+
+    pub(crate) fn first_user_message(&self, id: &str, message: &str) -> Result<()> {
+        self.update(id, |entry, needs_title| {
+            if !*needs_title {
+                return false;
+            }
+            let first_line = title(message);
+            if !first_line.is_empty() {
+                entry.title = first_line;
+            }
+            *needs_title = false;
+            true
+        })
+        .map(drop)
+    }
+
+    pub(crate) fn turn_finished(&self, id: &str, model: Option<String>) -> Result<()> {
+        self.update(id, |entry, _| {
+            entry.model = model;
+            true
+        })
+        .map(drop)
+    }
+
+    pub(crate) fn exit(&self, id: &str, clean: bool) -> Result<()> {
+        self.update(id, |entry, _| {
+            entry.status = if clean {
+                HistorySessionStatus::Exited
+            } else {
+                HistorySessionStatus::Failed
+            };
+            true
+        })
+        .map(drop)
+    }
+
+    pub(crate) fn update_title(&self, id: &str, new_title: &str) -> Result<SessionHistoryEntry> {
+        self.update(id, |entry, needs_title| {
+            entry.title = title(new_title);
+            *needs_title = entry.title.is_empty();
+            if *needs_title {
+                entry.title = title(entry.label.as_deref().unwrap_or(&entry.session_id));
+            }
+            true
+        })
+    }
+
+    pub(crate) fn save_transcript(&self, id: &str, json: &str) -> Result<()> {
+        let version = self.next_version.fetch_add(1, Ordering::Relaxed) + 1;
+        if json.len() > MAX_TRANSCRIPT {
+            return Err(HostError::invalid("transcript exceeds 4 MiB"));
+        }
+        serde_json::from_str::<serde::de::IgnoredAny>(json)
+            .map_err(|error| HostError::invalid(format!("invalid transcript JSON: {error}")))?;
+        self.write_transcript(id, json, version)
+    }
+
+    fn write_transcript(&self, id: &str, json: &str, version: u64) -> Result<()> {
+        let directory = self.directory(id)?;
+        let mut records = self.records.lock().unwrap();
+        let record = records.get_mut(id).ok_or_else(unknown)?;
+        if version <= record.transcript_version {
+            return Ok(());
+        }
+        atomic_write(&directory.join("transcript.json"), json.as_bytes())?;
+        record.transcript_version = version;
+        record.entry.has_transcript = true;
+        touch(&mut record.entry);
+        write_meta(&directory, &record.entry)
+    }
+
+    pub(crate) fn load_transcript(&self, id: &str) -> Result<Option<String>> {
+        let path = self.directory(id)?.join("transcript.json");
+        if !self.get(id)?.has_transcript {
+            return Ok(None);
+        }
+        read_regular(&path, MAX_TRANSCRIPT)
+            .map(Some)
+            .map_err(operation)
+    }
+
+    fn update(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut SessionHistoryEntry, &mut bool) -> bool,
+    ) -> Result<SessionHistoryEntry> {
+        let mut records = self.records.lock().unwrap();
+        let record = records.get_mut(id).ok_or_else(unknown)?;
+        let mut entry = record.entry.clone();
+        let mut needs_title = record.needs_title;
+        if change(&mut entry, &mut needs_title) {
+            touch(&mut entry);
+            write_meta(&self.directory(id)?, &entry)?;
+            record.entry = entry;
+            record.needs_title = needs_title;
+        }
+        Ok(record.entry.clone())
+    }
+
+    fn directory(&self, id: &str) -> Result<PathBuf> {
+        if !identifier(id) {
+            return Err(HostError::invalid("invalid history session ID"));
+        }
+        let directory = self.root.join(id);
+        match fs::symlink_metadata(&directory) {
+            Ok(meta) if meta.is_dir() => Ok(directory),
+            Ok(_) => Err(HostError::invalid("invalid history session directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(directory),
+            Err(error) => Err(operation(error)),
+        }
+    }
+}
+
+pub(crate) fn usable_id(entry: &SessionHistoryEntry) -> Option<&str> {
+    entry
+        .external_session_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+}
+
+fn unknown() -> HostError {
+    HostError::invalid("unknown history session")
+}
+
+fn operation(error: impl std::fmt::Display) -> HostError {
+    HostError::operation(format!("session history: {error}"))
+}
+
+fn title(value: &str) -> String {
+    value
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(120)
+        .collect()
+}
+
+fn now() -> i64 {
+    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp_millis()
+}
+
+fn touch(entry: &mut SessionHistoryEntry) {
+    entry.updated_at_ms = now().max(entry.updated_at_ms);
+}
+
+fn create_directory(path: &Path) -> Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) =>
+        {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(operation)
+        }
+        Err(error) => Err(operation(error)),
+    }
+}
+
+fn regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+fn read_regular(path: &Path, limit: usize) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid history file",
+        ));
+    }
+    let mut source = String::new();
+    File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_string(&mut source)?;
+    if source.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "history file exceeds size limit",
+        ));
+    }
+    Ok(source)
+}
+
+fn write_meta(directory: &Path, entry: &SessionHistoryEntry) -> Result<()> {
+    let bytes = serde_json::to_vec(entry).map_err(operation)?;
+    atomic_write(&directory.join("meta.json"), &bytes)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = path
+        .parent()
+        .expect("history file lives in a session directory");
+    let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(operation)?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(operation)?;
+    staged.write_all(bytes).map_err(operation)?;
+    staged.as_file().sync_all().map_err(operation)?;
+    staged
+        .persist(path)
+        .map_err(|error| operation(error.error))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn entry(id: &str, workspace: &str, adapter: ProtocolKind) -> SessionHistoryEntry {
+        SessionHistoryEntry {
+            format: FORMAT,
+            session_id: id.into(),
+            workspace: workspace.into(),
+            role: Role::L3,
+            engine: "example".into(),
+            adapter,
+            external_session_id: None,
+            label: Some("Local session".into()),
+            title: String::new(),
+            model: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            status: HistorySessionStatus::Running,
+            has_transcript: false,
+        }
+    }
+
+    #[test]
+    fn history_loads_valid_records_and_repairs_unclean_shutdowns() {
+        let root = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(root.path().into()).unwrap();
+        store
+            .start(entry("one", "first", ProtocolKind::Acp), false)
+            .unwrap();
+        store.ready("one", "engine-one".into(), None).unwrap();
+        let title = format!("{}\nsecond line", "界".repeat(150));
+        store.first_user_message("one", &title).unwrap();
+        store
+            .first_user_message("one", "Ignore once a title exists")
+            .unwrap();
+        assert_eq!(store.get("one").unwrap().title, "界".repeat(120));
+        assert_eq!(
+            store
+                .update_title("one", &title)
+                .unwrap()
+                .title
+                .chars()
+                .count(),
+            120
+        );
+
+        let exact = format!("\"{}\"", "a".repeat(MAX_TRANSCRIPT - 2));
+        store.save_transcript("one", &exact).unwrap();
+        assert!(
+            store
+                .save_transcript("one", &format!("{exact} "))
+                .unwrap_err()
+                .to_string()
+                .contains("4 MiB")
+        );
+        assert!(
+            store
+                .save_transcript("one", "[}")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid transcript JSON")
+        );
+        assert_eq!(
+            store.load_transcript("one").unwrap().as_deref(),
+            Some(exact.as_str())
+        );
+        let directory = root.path().join("sessions/one");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&directory), 0o700);
+        for name in ["meta.json", "transcript.json"] {
+            assert_eq!(mode(&directory.join(name)), 0o600);
+        }
+        let broken = root.path().join("sessions/broken");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join("meta.json"), "invalid metadata").unwrap();
+        drop(store);
+        let store = HistoryStore::open(root.path().into()).unwrap();
+        let entries = store.list(None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, HistorySessionStatus::Interrupted);
+        let disk: SessionHistoryEntry =
+            serde_json::from_slice(&fs::read(directory.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(disk, entries[0]);
+        assert_eq!(
+            store.load_transcript("one").unwrap().as_deref(),
+            Some(exact.as_str())
+        );
+    }
+
+    #[test]
+    fn late_older_transcript_cannot_overwrite_a_committed_version() {
+        let root = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(root.path().into()).unwrap();
+        store
+            .start(entry("one", "first", ProtocolKind::Acp), false)
+            .unwrap();
+        let older = store.next_version.fetch_add(1, Ordering::Relaxed) + 1;
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                store.write_transcript("one", "[1]", older).unwrap();
+            });
+            store.save_transcript("one", "[2]").unwrap();
+            barrier.wait();
+        });
+        assert_eq!(
+            store.load_transcript("one").unwrap().as_deref(),
+            Some("[2]")
+        );
+    }
+
+    #[test]
+    fn deduplication_prefers_transcripts_within_each_adapter_and_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(root.path().into()).unwrap();
+        for (id, workspace, kind) in [
+            ("with-transcript", "first", ProtocolKind::Acp),
+            ("newer", "first", ProtocolKind::Acp),
+            ("codex", "first", ProtocolKind::Codex),
+            ("another-workspace", "second", ProtocolKind::Acp),
+        ] {
+            store.start(entry(id, workspace, kind), false).unwrap();
+            store.ready(id, "shared".into(), None).unwrap();
+        }
+        store.save_transcript("with-transcript", "[]").unwrap();
+        store
+            .start(entry("unusable", "first", ProtocolKind::Acp), false)
+            .unwrap();
+        store
+            .update("newer", |entry, _| {
+                entry.updated_at_ms += 1_000;
+                true
+            })
+            .unwrap();
+        store
+            .update("codex", |entry, _| {
+                entry.updated_at_ms += 2_000;
+                true
+            })
+            .unwrap();
+        let list = |workspace| {
+            store
+                .list(workspace)
+                .into_iter()
+                .map(|entry| entry.session_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(list(None), ["codex", "with-transcript"]);
+        assert_eq!(list(Some("first")), ["codex", "with-transcript"]);
+        assert_eq!(list(Some("second")), ["another-workspace"]);
+        assert!(list(Some("other")).is_empty());
+    }
+}

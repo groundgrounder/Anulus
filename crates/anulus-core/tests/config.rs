@@ -317,3 +317,141 @@ protocol_env = { EXAMPLE = "value" }
         );
     }
 }
+
+#[test]
+fn discovers_protocol_commands_without_launching_them() {
+    use anulus_core::discover_protocol_agents;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let marker = root.path().join("must-not-run");
+    for (command, mode) in [
+        ("agy", 0o755),
+        ("omp", 0o700),
+        ("codex", 0o755),
+        ("skip", 0o644),
+    ] {
+        let program = bin.join(command);
+        fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let agents = discover_protocol_agents(Some(bin.as_os_str()));
+    assert_eq!(agents.len(), 3);
+    for (index, id, protocol, adapter, args) in [
+        (
+            0,
+            "agy",
+            ProtocolKind::Acp,
+            EngineAdapter::Agy,
+            &["acp"][..],
+        ),
+        (
+            1,
+            "omp",
+            ProtocolKind::Acp,
+            EngineAdapter::Omp,
+            &["--mode=acp"][..],
+        ),
+        (
+            2,
+            "codex",
+            ProtocolKind::Codex,
+            EngineAdapter::Codex,
+            &["app-server", "--stdio"][..],
+        ),
+    ] {
+        let agent = &agents[index];
+        assert_eq!(agent.id, id);
+        assert_eq!(agent.command, id);
+        assert_eq!(agent.protocol, protocol);
+        assert_eq!(agent.adapter, adapter);
+        assert_eq!(agent.default_args, args);
+        assert_eq!(agent.resolved_path, bin.join(id).canonicalize().unwrap());
+    }
+    fs::remove_file(bin.join("omp")).unwrap();
+    symlink("agy", bin.join("omp")).unwrap();
+    fs::remove_file(bin.join("codex")).unwrap();
+    symlink("skip", bin.join("codex")).unwrap();
+    let agents = discover_protocol_agents(Some(bin.as_os_str()));
+    assert_eq!(
+        agents
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["agy"]
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn engine_updates_preserve_other_config_values_and_reject_broken_references() {
+    use anulus_core::{AnulusHost, orchestrator::HostOptions};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let source = EXAMPLE_TOML.replace(
+        "[profiles]",
+        "[engines.proxy-only]\nprogram = 'proxy-only'\nprotocol = 'acp'\n\n[profiles]",
+    ) + "\n[proxy]\nstrict_direct = true\n[[proxy.rules]]\nengines = ['proxy-only']\nenabled = false\n";
+    fs::write(&path, &source).unwrap();
+    let config = Config::load(&path, root.path()).unwrap();
+    let host = AnulusHost::new(
+        config,
+        HostOptions::new(
+            "offline",
+            root.path().join("anulus"),
+            root.path().join("skills"),
+        ),
+    )
+    .unwrap();
+    let mut engines = host.configured_engines();
+    engines
+        .get_mut("engine-a")
+        .unwrap()
+        .protocol_env
+        .insert("SAMPLE".into(), "VALUE".into());
+    engines.insert("new-engine".into(), engines["engine-b"].clone());
+    Config::save_engines(&path, root.path(), &engines).unwrap();
+    let mut before: toml::Table = toml::from_str(&source).unwrap();
+    let mut after: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    before.remove("engines");
+    after.remove("engines");
+    assert_eq!(before, after);
+    engines.get_mut("new-engine").unwrap().program = "example".into();
+    host.update_engines(engines.clone(), Some(&path)).unwrap();
+    assert_eq!(Config::load(&path, root.path()).unwrap().engines, engines);
+    assert_eq!(host.configured_engines(), engines);
+    let bytes = fs::read(&path).unwrap();
+    for (removed, expected) in [
+        ("engine-a", "profile general"),
+        ("proxy-only", "proxy rule"),
+    ] {
+        let mut invalid = engines.clone();
+        invalid.remove(removed);
+        assert!(
+            host.update_engines(invalid.clone(), Some(&path))
+                .unwrap_err()
+                .to_string()
+                .contains(expected)
+        );
+        assert!(
+            Config::save_engines(&path, root.path(), &invalid)
+                .unwrap_err()
+                .to_string()
+                .contains(expected)
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    let mut invalid = engines.clone();
+    invalid.get_mut("engine-a").unwrap().codex_approval_policy = Some("never".into());
+    assert!(host.update_engines(invalid.clone(), Some(&path)).is_err());
+    assert!(Config::save_engines(&path, root.path(), &invalid).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(host.configured_engines(), engines);
+}

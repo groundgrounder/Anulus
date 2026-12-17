@@ -125,6 +125,8 @@ impl State {
                 job: Some(job),
                 label: None,
                 external_id: None,
+                permission_mode: None,
+                reuse_history: false,
             })?;
             let mut event = self.job_event(job, EventKind::HandoffStarted, None)?;
             event.summary = job.summary.clone().or_else(|| {

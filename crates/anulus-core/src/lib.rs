@@ -10,19 +10,24 @@ pub mod ledger;
 pub mod orchestrator;
 mod paths;
 pub mod routing;
+pub mod session_history;
 pub mod stats;
 
 pub use anulus_agent as agent;
-pub use config::{Config, HomeMode, ProtocolKind, ProtocolPermissionMode, RuntimeSettings};
+pub use config::{
+    Config, DiscoveredProtocolAgent, HomeMode, ProtocolKind, ProtocolPermissionMode,
+    RuntimeSettings, discover_protocol_agents,
+};
 pub use engines::EngineAdapter;
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
 pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
 pub use orchestrator::{
     AnulusHost, BatchOverview, HostOverview, HostSessionEvent, PendingDispatch,
-    ProtocolSessionOverview, SessionExit, SessionOverview, TaskOverview, TurnOrigin,
-    WorkspaceOverview,
+    ProtocolSessionOverview, QueuedUserTurn, SessionExit, SessionOverview, TaskOverview,
+    TurnOrigin, WorkspaceOverview,
 };
 pub use routing::StackCandidate;
+pub use session_history::{HistorySessionStatus, SessionHistoryEntry};
 pub use stats::{StatsFilter, StatsReport};
 
 use serde::{Deserialize, Serialize};

@@ -12,11 +12,14 @@ pub use overview::{
     BatchOverview, HostOverview, PendingDispatch, SessionOverview, TaskOverview, WorkspaceOverview,
 };
 pub use status::read_configured_ledgers;
-pub use structured::{HostSessionEvent, ProtocolSessionOverview, SessionExit, TurnOrigin};
-use structured::{ProtocolLaunch, ProtocolSession};
+use structured::{HistorySession, ProtocolLaunch, ProtocolSession, SessionChange};
+pub use structured::{
+    HostSessionEvent, ProtocolSessionOverview, QueuedUserTurn, SessionExit, TurnOrigin,
+};
 
 use crate::{
-    Config, GuardrailError, Role,
+    Config, GuardrailError, HistorySessionStatus, ProtocolPermissionMode, Role,
+    SessionHistoryEntry,
     bus::{Bus, Credentials, Identity, Registry, random_hex, unauthorized},
     config::{ProxyOverride, TaskPaths, resolve_proxy_plan},
     engines::{Observability, build_session_prompt},
@@ -24,8 +27,9 @@ use crate::{
         BriefVersion, DispatchKind, OutcomeStatus, Tool, WorkspaceLockTable, check_permission,
     },
     ledger::{AccessMode, Event, EventKind, ReasonCode, Tier},
-    paths::{identifier, resolve_under},
+    paths::{identifier, resolve_absolute, resolve_under},
     routing::{SelectedStack, StackCandidate, classify_model_family, select_l3_candidate},
+    session_history::{HistoryStore, usable_id},
 };
 use chrono::{DateTime, Utc};
 use protocol::{Dispatch, Handoff, NotifyMode, Outcome, Record, Reply, Status};
@@ -53,6 +57,7 @@ pub struct HostOptions {
     pub mcp_program: PathBuf,
     /// Root containing the installed level1-core, level2-core, level3-core and verify-core skills.
     pub skills_root: PathBuf,
+    pub data_dir: Option<PathBuf>,
 }
 
 impl HostOptions {
@@ -61,7 +66,13 @@ impl HostOptions {
             host: host.into(),
             mcp_program,
             skills_root,
+            data_dir: None,
         }
+    }
+
+    pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self
     }
 }
 
@@ -73,6 +84,7 @@ pub struct SessionRequest {
     pub model_override: Option<String>,
     pub proxy_override: ProxyOverride,
     pub label: Option<String>,
+    pub permission_mode: Option<ProtocolPermissionMode>,
 }
 
 impl SessionRequest {
@@ -85,6 +97,7 @@ impl SessionRequest {
             model_override: None,
             proxy_override: ProxyOverride::FollowRules,
             label: None,
+            permission_mode: None,
         }
     }
 }
@@ -100,11 +113,11 @@ pub enum HostError {
 }
 
 impl HostError {
-    fn invalid(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::Invalid(message.into())
     }
 
-    fn operation(error: impl std::fmt::Display) -> Self {
+    pub(crate) fn operation(error: impl std::fmt::Display) -> Self {
         Self::Operation(error.to_string())
     }
 
@@ -134,6 +147,7 @@ pub struct AnulusHost {
     state: Arc<Mutex<State>>,
     stopping: Arc<AtomicBool>,
     supervisor: Option<JoinHandle<()>>,
+    history: Option<Arc<HistoryStore>>,
 }
 
 impl AnulusHost {
@@ -146,6 +160,29 @@ impl AnulusHost {
                 "host requires a valid host ID and absolute executable and skills paths",
             ));
         }
+        let history = options
+            .data_dir
+            .as_deref()
+            .map(|path| {
+                let path = resolve_absolute(path)
+                    .map_err(|error| HostError::invalid(format!("data directory: {error}")))?;
+                let sessions = path.join("sessions");
+                let workspaces = std::iter::once(&config.level1)
+                    .chain(&config.level2)
+                    .chain(config.level3.iter().map(|entry| &entry.workspace));
+                if path.ancestors().any(|ancestor| {
+                    let marker = ancestor.join(".git");
+                    marker.is_file() || marker.join("HEAD").is_file()
+                }) || workspaces.into_iter().any(|workspace| {
+                    path.starts_with(&workspace.path) || workspace.path.starts_with(&sessions)
+                }) {
+                    return Err(HostError::invalid(
+                        "data directory must be outside repositories and configured workspaces",
+                    ));
+                }
+                HistoryStore::open(path).map(Arc::new)
+            })
+            .transpose()?;
         let registry = Arc::new(Registry::default());
         let state = Arc::new(Mutex::new(State {
             config,
@@ -155,6 +192,7 @@ impl AnulusHost {
             locks: WorkspaceLockTable::default(),
             protocols: BTreeMap::new(),
             agent_runtime: Arc::new(anulus_agent::AgentRuntime::new()),
+            history: history.clone(),
             discarded_protocols: Vec::new(),
             pending_outcomes: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -191,6 +229,7 @@ impl AnulusHost {
             state,
             stopping,
             supervisor: Some(supervisor),
+            history,
         })
     }
 
@@ -199,7 +238,7 @@ impl AnulusHost {
     }
 
     pub fn open_session(&self, request: SessionRequest) -> Result<String> {
-        self.open_or_resume(request, None)
+        self.open_or_resume(request, None, None)
     }
 
     pub fn resume_session(
@@ -210,13 +249,55 @@ impl AnulusHost {
         if external_id.0.trim().is_empty() {
             return Err(HostError::invalid("external session ID must not be blank"));
         }
-        self.open_or_resume(request, Some(external_id))
+        self.open_or_resume(request, Some(external_id), None)
+    }
+
+    pub fn list_session_history(
+        &self,
+        workspace: Option<&str>,
+    ) -> Result<Vec<SessionHistoryEntry>> {
+        Ok(self
+            .history
+            .as_ref()
+            .map_or_else(Vec::new, |history| history.list(workspace)))
+    }
+
+    pub fn save_session_transcript(&self, session_id: &str, json: &str) -> Result<()> {
+        self.history
+            .as_ref()
+            .map_or(Ok(()), |history| history.save_transcript(session_id, json))
+    }
+
+    pub fn load_session_transcript(&self, session_id: &str) -> Result<Option<String>> {
+        self.history
+            .as_ref()
+            .map_or(Ok(None), |history| history.load_transcript(session_id))
+    }
+
+    pub fn update_session_title(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<SessionHistoryEntry> {
+        self.history
+            .as_ref()
+            .ok_or_else(|| HostError::invalid("session history is disabled"))?
+            .update_title(session_id, title)
+    }
+
+    pub fn resume_history_session(
+        &self,
+        history_session_id: &str,
+        request: SessionRequest,
+    ) -> Result<String> {
+        self.open_or_resume(request, None, Some(history_session_id))
     }
 
     fn open_or_resume(
         &self,
         request: SessionRequest,
-        external_id: Option<anulus_agent::EngineSessionId>,
+        mut external_id: Option<anulus_agent::EngineSessionId>,
+        history_id: Option<&str>,
     ) -> Result<String> {
         let mut state = self.state.lock().unwrap();
         let cwd = match request.role {
@@ -253,7 +334,31 @@ impl AnulusHost {
             request.model_override.as_deref(),
         )
         .map_err(HostError::operation)?;
-        let id = new_id("sess")?;
+        let id = if let Some(id) = history_id {
+            let store = self
+                .history
+                .as_ref()
+                .ok_or_else(|| HostError::invalid("session history is disabled"))?;
+            let entry = store.get(id)?;
+            if entry.status == HistorySessionStatus::Running || state.sessions.contains_key(id) {
+                return Err(HostError::invalid("history session is already running"));
+            }
+            if entry.workspace != request.workspace
+                || entry.role != request.role
+                || entry.engine != stack.engine
+                || entry.adapter != state.config.effective_protocol(&stack.engine)
+            {
+                return Err(HostError::invalid(
+                    "resume requires the saved workspace, role and engine",
+                ));
+            }
+            let external = usable_id(&entry)
+                .ok_or_else(|| HostError::invalid("history session has no external session ID"))?;
+            external_id = Some(anulus_agent::EngineSessionId(external.into()));
+            id.to_owned()
+        } else {
+            new_id("sess")?
+        };
         let chain = vec![request.workspace.clone()];
         let label = normalize_label(request.label);
         state.spawn(SessionLaunch {
@@ -267,7 +372,13 @@ impl AnulusHost {
             job: None,
             label: label.as_deref(),
             external_id: external_id.as_ref(),
+            permission_mode: request.permission_mode,
+            reuse_history: history_id.is_some(),
         })?;
+        if history_id.is_some() {
+            state.exited.remove(&id);
+            state.exited_order.retain(|old| old != &id);
+        }
         state.activate_protocol(&id);
         Ok(id)
     }
@@ -278,6 +389,60 @@ impl AnulusHost {
             .unwrap()
             .protocol_session(session_id)?
             .enqueue(text, TurnOrigin::User)
+    }
+
+    pub fn cancel_queued_turn(&self, session_id: &str, queued_id: u64) -> Result<Option<String>> {
+        let state = self.state.lock().unwrap();
+        if let Some(session) = state.protocols.get(session_id) {
+            return Ok(session.cancel_queued_turn(queued_id));
+        }
+        if state.exited.contains_key(session_id) {
+            return Ok(None);
+        }
+        Err(HostError::invalid("unknown protocol session"))
+    }
+
+    pub fn set_session_model(&self, session_id: &str, model_id: String) -> Result<()> {
+        self.change_session(session_id, SessionChange::Model(model_id))
+    }
+
+    pub fn set_session_thought_level(&self, session_id: &str, level_id: String) -> Result<()> {
+        self.change_session(session_id, SessionChange::ThoughtLevel(level_id))
+    }
+
+    pub fn set_session_permission_mode(
+        &self,
+        session_id: &str,
+        mode: ProtocolPermissionMode,
+    ) -> Result<()> {
+        self.change_session(session_id, SessionChange::PermissionMode(mode.into()))
+    }
+
+    fn change_session(&self, id: &str, change: SessionChange) -> Result<()> {
+        let reply = self
+            .state
+            .lock()
+            .unwrap()
+            .protocol_session(id)?
+            .change_session(change)?;
+        reply
+            .recv()
+            .map_err(HostError::operation)?
+            .map_err(HostError::operation)
+    }
+
+    pub fn session_controls(&self, session_id: &str) -> Option<anulus_agent::SessionControls> {
+        self.session_protocol(session_id)
+            .map(|overview| overview.controls)
+    }
+
+    pub fn session_replayed_entries(&self, session_id: &str) -> Vec<anulus_agent::ReplayedEntry> {
+        self.state
+            .lock()
+            .unwrap()
+            .protocols
+            .get(session_id)
+            .map_or_else(Vec::new, ProtocolSession::replayed_entries)
     }
 
     pub fn cancel_turn(&self, session_id: &str) -> Result<()> {
@@ -381,6 +546,8 @@ struct SessionLaunch<'a> {
     job: Option<&'a Job>,
     label: Option<&'a str>,
     external_id: Option<&'a anulus_agent::EngineSessionId>,
+    permission_mode: Option<ProtocolPermissionMode>,
+    reuse_history: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -472,6 +639,7 @@ struct State {
     locks: WorkspaceLockTable,
     protocols: BTreeMap<String, ProtocolSession>,
     agent_runtime: Arc<anulus_agent::AgentRuntime>,
+    history: Option<Arc<HistoryStore>>,
     discarded_protocols: Vec<ProtocolSession>,
     pending_outcomes: BTreeMap<String, JobResult>,
     sessions: BTreeMap<String, Session>,
@@ -514,9 +682,11 @@ impl State {
             chain,
             job,
             label,
-            external_id: _,
+            ..
         } = launch;
-        let engine = &self.config.engines[&stack.engine];
+        let engine = self.config.engines.get(&stack.engine).ok_or_else(|| {
+            HostError::invalid(format!("engine {} is no longer configured", stack.engine))
+        })?;
         let credentials = Credentials::issue(id, role, workspace).map_err(HostError::operation)?;
         let mut env = credentials.environment(&self.bus_address);
         let skill = match role {
@@ -603,7 +773,41 @@ impl State {
         });
         let protocol_launch =
             ProtocolLaunch::from_session(self, &launch, env, &proxy, prompt, is_read_only)?;
-        let protocol = ProtocolSession::spawn(self.agent_runtime.clone(), protocol_launch)?;
+        let history_recorder = self.history.as_ref().map(|store| HistorySession {
+            store: store.clone(),
+            id: id.into(),
+        });
+        let protocol_kind = protocol_launch.kind;
+        let protocol = ProtocolSession::spawn(
+            self.agent_runtime.clone(),
+            protocol_launch,
+            history_recorder,
+        )?;
+        if let Some(history) = &self.history
+            && let Err(error) = history.start(
+                SessionHistoryEntry {
+                    format: 1,
+                    session_id: id.into(),
+                    workspace: workspace.into(),
+                    role,
+                    engine: stack.engine.clone(),
+                    adapter: protocol_kind,
+                    external_session_id: None,
+                    label: label.map(str::to_owned),
+                    title: String::new(),
+                    model: None,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                    status: HistorySessionStatus::Running,
+                    has_transcript: false,
+                },
+                launch.reuse_history,
+            )
+        {
+            protocol.close(true);
+            self.discarded_protocols.push(protocol);
+            return Err(error);
+        }
         self.registry.register(credentials);
         self.protocols.insert(id.into(), protocol);
         self.sessions.insert(
@@ -726,6 +930,11 @@ impl State {
             self.discarded_protocols.push(protocol);
         }
         self.sessions.remove(id);
+        if let Some(history) = &self.history
+            && let Err(error) = history.exit(id, false)
+        {
+            self.diagnostics.insert(id.into(), error.to_string());
+        }
     }
 
     fn kill_live_session(&mut self, id: &str) -> Result<()> {
@@ -867,9 +1076,10 @@ impl State {
         classify_model_family(
             Some(model),
             configured,
-            self.config.engines[&job.stack.engine]
-                .default_family
-                .as_deref(),
+            self.config
+                .engines
+                .get(&job.stack.engine)
+                .and_then(|engine| engine.default_family.as_deref()),
             &self.config.family_rules,
         )
     }

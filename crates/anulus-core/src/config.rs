@@ -1,6 +1,9 @@
 //! Local TOML configuration and paths rooted in the configured workspace topology.
 
+mod discovery;
 pub mod proxy;
+
+pub use discovery::{DiscoveredProtocolAgent, discover_protocol_agents};
 
 pub use proxy::{
     ProtocolProxyLaunch, ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile, ProxyRule,
@@ -147,14 +150,14 @@ struct RawExecutionWorkspace {
     level2: String,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolKind {
     Acp,
     Codex,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolPermissionMode {
     #[default]
@@ -163,32 +166,49 @@ pub enum ProtocolPermissionMode {
     ReadOnly,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+impl From<ProtocolPermissionMode> for anulus_agent::PermissionMode {
+    fn from(mode: ProtocolPermissionMode) -> Self {
+        match mode {
+            ProtocolPermissionMode::Interactive => Self::Interactive,
+            ProtocolPermissionMode::AutoApprove => Self::AutoApprove,
+            ProtocolPermissionMode::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     pub program: String,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<EngineAdapter>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub home_mode: Option<HomeMode>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_only_args: Vec<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enforce_landlock: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_arg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<ProtocolKind>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protocol_args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protocol_read_only_args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_model_arg: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub protocol_env: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protocol_env_unset: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_permission_mode: Option<ProtocolPermissionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_sandbox: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_approval_policy: Option<String>,
 }
 
@@ -317,6 +337,59 @@ fn validate_editor(editor: Option<&[String]>) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_engines(
+    engines: &BTreeMap<String, EngineConfig>,
+    profiles: &Profiles,
+    proxy: &ProxyConfig,
+) -> Result<(), ConfigError> {
+    for (id, engine) in engines {
+        if !identifier(id)
+            || !nonblank(&engine.program)
+            || engine
+                .default_family
+                .as_deref()
+                .is_some_and(|family| !nonblank(family))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "invalid engine template: {id}"
+            )));
+        }
+        engine.validate_protocol(id)?;
+    }
+    for (profile, candidates) in profiles {
+        if let Some(candidate) = candidates
+            .iter()
+            .find(|candidate| !engines.contains_key(&candidate.engine))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "profile {profile} references unknown engine {}",
+                candidate.engine
+            )));
+        }
+        if !identifier(profile)
+            || candidates.is_empty()
+            || candidates
+                .iter()
+                .any(|candidate| !id_and_candidate_valid(engines, candidate))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "invalid profile candidate chain: {profile}"
+            )));
+        }
+    }
+    if let Some(engine) = proxy
+        .rules
+        .iter()
+        .flat_map(|rule| &rule.engines)
+        .find(|engine| !engines.contains_key(*engine))
+    {
+        return Err(ConfigError::Invalid(format!(
+            "proxy rule references unknown engine {engine}"
+        )));
+    }
+    proxy.validate(engines)
+}
+
 impl Config {
     /// Load a file. Relative workspace roots are relative to the configuration file.
     pub fn load(path: &Path, home_dir: &Path) -> Result<Self, ConfigError> {
@@ -374,32 +447,7 @@ impl Config {
                 })
             })
             .collect::<Result<_, _>>()?;
-        for (id, engine) in &raw.engines {
-            if !identifier(id)
-                || !nonblank(&engine.program)
-                || engine
-                    .default_family
-                    .as_deref()
-                    .is_some_and(|family| !nonblank(family))
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "invalid engine template: {id}"
-                )));
-            }
-            engine.validate_protocol(id)?;
-        }
-        for (profile, candidates) in &raw.profiles {
-            if !identifier(profile)
-                || candidates.is_empty()
-                || candidates
-                    .iter()
-                    .any(|candidate| !id_and_candidate_valid(&raw.engines, candidate))
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "invalid profile candidate chain: {profile}"
-                )));
-            }
-        }
+        validate_engines(&raw.engines, &raw.profiles, &raw.proxy)?;
         if raw
             .family_rules
             .iter()
@@ -410,7 +458,6 @@ impl Config {
             ));
         }
         let evidence_root = raw.evidence_root.as_deref().map(resolve_root).transpose()?;
-        raw.proxy.validate(&raw.engines)?;
         validate_editor(raw.external_editor.as_deref())?;
         let config = Self {
             level1,
@@ -501,6 +548,41 @@ impl Config {
         home: &Path,
         settings: &RuntimeSettings,
     ) -> Result<(), ConfigError> {
+        Self::save_table(path, home, |document| {
+            let keys = toml::Value::try_from(settings).map_err(ConfigError::Serialize)?;
+            let toml::Value::Table(keys) = keys else {
+                return Err(ConfigError::Invalid("settings must be a table".into()));
+            };
+            document.remove("external_editor");
+            document.extend(keys);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn validate_engine_update(
+        &self,
+        engines: &BTreeMap<String, EngineConfig>,
+    ) -> Result<(), ConfigError> {
+        validate_engines(engines, &self.profiles, &self.proxy)
+    }
+
+    pub fn save_engines(
+        path: &Path,
+        home: &Path,
+        engines: &BTreeMap<String, EngineConfig>,
+    ) -> Result<(), ConfigError> {
+        Self::save_table(path, home, |document| {
+            let table = toml::Value::try_from(engines)?;
+            document.insert("engines".to_owned(), table);
+            Ok(())
+        })
+    }
+
+    fn save_table(
+        path: &Path,
+        home: &Path,
+        update: impl FnOnce(&mut toml::Table) -> Result<(), ConfigError>,
+    ) -> Result<(), ConfigError> {
         let location = std::path::absolute(path).map_err(path_error("configuration file"))?;
         let base = location
             .parent()
@@ -513,12 +595,7 @@ impl Config {
             .ok_or_else(|| ConfigError::Invalid("configuration target needs a parent".into()))?;
         let original = fs::read_to_string(&path).map_err(path_error("read configuration"))?;
         let mut document: toml::Table = toml::from_str(&original)?;
-        let keys = toml::Value::try_from(settings).map_err(ConfigError::Serialize)?;
-        let toml::Value::Table(keys) = keys else {
-            return Err(ConfigError::Invalid("settings must be a table".into()));
-        };
-        document.remove("external_editor");
-        document.extend(keys);
+        update(&mut document)?;
         let source = toml::to_string_pretty(&document)?;
         Self::parse(&source, base, home)?;
         let mut staged = tempfile::NamedTempFile::new_in(destination)

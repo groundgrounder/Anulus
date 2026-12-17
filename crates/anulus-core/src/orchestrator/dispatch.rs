@@ -408,6 +408,8 @@ impl State {
                 job: Some(job),
                 label: None,
                 external_id: None,
+                permission_mode: None,
+                reuse_history: false,
             })?;
             let kind = if job.role == Role::Verify {
                 EventKind::VerifyStarted

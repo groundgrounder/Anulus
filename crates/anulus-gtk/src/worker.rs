@@ -69,6 +69,27 @@ impl Backend {
             local_path("ANULUS_CLI", "anulus")?,
             local_path("ANULUS_SKILLS", "workflow/skills")?,
         );
+        let data_dir =
+            if std::env::var_os("ANULUS_GTK_ISOLATED_TEST").as_deref() == Some("1".as_ref()) {
+                std::env::var_os("XDG_DATA_HOME").map(|path| PathBuf::from(path).join("anulus"))
+            } else if cfg!(test) {
+                None
+            } else {
+                Some(
+                    std::env::var_os("ANULUS_DATA_DIR")
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            std::env::var_os("XDG_DATA_HOME")
+                                .map(|path| PathBuf::from(path).join("anulus"))
+                        })
+                        .unwrap_or_else(|| home.join(".local/share/anulus")),
+                )
+            };
+        let options = if let Some(dir) = data_dir {
+            options.with_data_dir(dir)
+        } else {
+            options
+        };
         let host = Arc::new(AnulusHost::new(config, options).map_err(problem)?);
         self.host = Some(host);
         Ok(choices)

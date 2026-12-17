@@ -440,6 +440,7 @@ impl ChatSessionView {
                 self.composer.set_busy(true);
                 self.scroll_to_bottom_if_sticky();
             }
+            HostSessionEvent::QueueUpdated(_) => {}
             HostSessionEvent::Agent(agent_event) => self.apply_agent_event(agent_event),
         }
     }
@@ -455,6 +456,7 @@ impl ChatSessionView {
                 self.welcome_label.set_text(text(Key::ChatWelcomeHint));
                 self.refresh_exited_bar();
             }
+            AgentEvent::ControlsUpdated(_) => {}
             AgentEvent::TurnStarted { turn } => {
                 self.welcome_box.set_visible(false);
                 self.ensure_turn_card(turn);

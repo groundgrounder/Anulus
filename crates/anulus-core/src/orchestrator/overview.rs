@@ -84,6 +84,42 @@ impl AnulusHost {
         !self.state.lock().unwrap().protocols.is_empty()
     }
 
+    pub fn has_running_work(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .protocols
+            .values()
+            .any(ProtocolSession::has_running_work)
+            || state.jobs.values().any(|job| {
+                matches!(
+                    job.phase,
+                    Phase::AwaitingApproval | Phase::Running | Phase::Verifying | Phase::GapBlocked
+                )
+            })
+    }
+
+    pub fn configured_engines(&self) -> BTreeMap<String, crate::config::EngineConfig> {
+        self.state.lock().unwrap().config.engines.clone()
+    }
+
+    pub fn update_engines(
+        &self,
+        engines: BTreeMap<String, crate::config::EngineConfig>,
+        path: Option<&Path>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .config
+            .validate_engine_update(&engines)
+            .map_err(HostError::operation)?;
+        if let Some(path) = path {
+            Config::save_engines(path, state.config.home_dir(), &engines)
+                .map_err(HostError::operation)?;
+        }
+        state.config.engines = engines;
+        Ok(())
+    }
+
     pub fn runtime_settings(&self) -> RuntimeSettings {
         self.state.lock().unwrap().config.runtime_settings()
     }
