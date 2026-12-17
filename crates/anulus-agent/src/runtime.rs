@@ -70,7 +70,7 @@ impl AgentRuntime {
 
     /// Open and negotiate a session. Call this on a worker if the host owns a UI thread.
     pub fn start(&self, config: SessionConfig) -> RuntimeResult<SessionHandle> {
-        self.open(config, None, false, false)
+        self.open(config, None, false)
     }
 
     /// Negotiate a fresh process for the supplied engine identity.
@@ -82,7 +82,7 @@ impl AgentRuntime {
         if external_id.0.trim().is_empty() {
             return Err(RuntimeError::new(ErrorCode::InvalidInput, "resume_id"));
         }
-        self.open(config, Some(external_id), false, false)
+        self.open(config, Some(external_id), false)
     }
 
     /// Spawn a session with cancellable negotiation and deliver any opening failure as an event.
@@ -91,33 +91,13 @@ impl AgentRuntime {
         config: SessionConfig,
         external_id: Option<EngineSessionId>,
     ) -> RuntimeResult<SessionHandle> {
-        self.start_background_with_policy(config, external_id, false)
-    }
-
-    /// Start a session whose launcher enforces read-only access outside the protocol.
-    /// The caller is responsible for that enforcement on ACP engines.
-    pub fn start_background_read_only(
-        &self,
-        mut config: SessionConfig,
-        external_id: Option<EngineSessionId>,
-    ) -> RuntimeResult<SessionHandle> {
-        config.permission_mode = PermissionMode::ReadOnly;
-        self.start_background_with_policy(config, external_id, true)
-    }
-
-    fn start_background_with_policy(
-        &self,
-        config: SessionConfig,
-        external_id: Option<EngineSessionId>,
-        externally_read_only: bool,
-    ) -> RuntimeResult<SessionHandle> {
         if external_id
             .as_ref()
             .is_some_and(|id| id.0.trim().is_empty())
         {
             return Err(RuntimeError::new(ErrorCode::InvalidInput, "resume_id"));
         }
-        self.open(config, external_id, true, externally_read_only)
+        self.open(config, external_id, true)
     }
 
     fn open(
@@ -125,9 +105,8 @@ impl AgentRuntime {
         config: SessionConfig,
         resume: Option<EngineSessionId>,
         background: bool,
-        externally_read_only: bool,
     ) -> RuntimeResult<SessionHandle> {
-        let protocol = Protocol::new(&config, externally_read_only)?;
+        let protocol = Protocol::new(&config)?;
         let transport = self.factory.lock().unwrap().spawn(&config)?;
         let shared = Arc::new(Shared {
             info: Mutex::new(Info {
@@ -579,6 +558,11 @@ impl Worker {
             .any(|choice| choice.option.kind == ApprovalOptionKind::AllowOnce)
         {
             ApprovalDecision::AllowOnce
+        } else if choices
+            .iter()
+            .any(|choice| choice.option.kind == ApprovalOptionKind::AllowAlways)
+        {
+            ApprovalDecision::AllowAlways
         } else {
             ApprovalDecision::Deny
         };
@@ -780,14 +764,22 @@ impl Worker {
     }
 
     fn resolve(&mut self, id: ApprovalId, disposition: ApprovalDisposition) {
-        let active = self.active.as_mut().unwrap();
-        if let Some(pending) = active.approvals.remove(&id) {
-            active.answered.push(pending.wire_id);
+        let (resolved, empty) = {
+            let active = self.active.as_mut().unwrap();
+            let resolved = active.approvals.remove(&id);
+            if let Some(pending) = resolved {
+                active.answered.push(pending.wire_id);
+                (true, active.approvals.is_empty())
+            } else {
+                (false, active.approvals.is_empty())
+            }
+        };
+        if empty && self.state() == SessionState::AwaitingApproval {
+            self.set_state(SessionState::Running);
+        }
+        if resolved {
             self.events
                 .emit(AgentEvent::ApprovalResolved { id, disposition });
-        }
-        if active.approvals.is_empty() && self.state() == SessionState::AwaitingApproval {
-            self.set_state(SessionState::Running);
         }
     }
 

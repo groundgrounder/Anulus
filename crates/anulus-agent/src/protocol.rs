@@ -115,11 +115,8 @@ impl Choice {
 }
 
 impl Protocol {
-    pub fn new(config: &SessionConfig, externally_read_only: bool) -> RuntimeResult<Self> {
-        if config.adapter == Adapter::Acp
-            && config.permission_mode == PermissionMode::ReadOnly
-            && !externally_read_only
-        {
+    pub fn new(config: &SessionConfig) -> RuntimeResult<Self> {
+        if config.adapter == Adapter::Acp && config.permission_mode == PermissionMode::ReadOnly {
             // ACP does not declare a portable sandbox or promise to ask approval
             // before mutations. Denying requests alone cannot enforce read-only.
             return Err(RuntimeError::new(

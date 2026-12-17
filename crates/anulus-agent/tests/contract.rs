@@ -1592,6 +1592,33 @@ fn permissions_switch_live_and_resolve_an_existing_prompt() {
         }
     );
     assert_eq!(session.state(), SessionState::Running);
+    peer.frame(json!({
+        "jsonrpc":"2.0","method":"session/request_permission","id":"always-only","params":{
+            "sessionId":"acp-engine","toolCall":{"toolCallId":"tool-always","title":"Always only"},
+            "options":[
+                {"optionId":"allow-always","kind":"allow_always","name":"Allow always"},
+                {"optionId":"deny-always","kind":"reject_once","name":"Deny"}
+            ]
+        }
+    }));
+    let AgentEvent::ApprovalRequested(always_request) = next(&session) else {
+        panic!("expected always-only approval");
+    };
+    assert_eq!(always_request.turn, turn);
+    let reply = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(reply["id"], "always-only");
+    assert_eq!(
+        reply["result"]["outcome"],
+        json!({"outcome":"selected","optionId":"allow-always"})
+    );
+    assert_eq!(
+        next(&session),
+        AgentEvent::ApprovalResolved {
+            id: always_request.id,
+            disposition: ApprovalDisposition::Allowed,
+        }
+    );
+    assert_eq!(session.state(), SessionState::Running);
     session
         .set_permission_mode(PermissionMode::Interactive)
         .unwrap();
@@ -1640,4 +1667,22 @@ fn read_only_permission_cannot_be_changed() {
         );
     }
     assert_eq!(session.permission_mode(), PermissionMode::ReadOnly);
+
+    let mut acp_read_only = config(Adapter::Acp);
+    acp_read_only.permission_mode = PermissionMode::ReadOnly;
+    let acp_runtime = runtime([]);
+    assert_eq!(
+        acp_runtime.start(acp_read_only.clone()).err(),
+        Some(RuntimeError::new(
+            ErrorCode::UnsupportedCapability,
+            "acp_read_only"
+        ))
+    );
+    assert_eq!(
+        acp_runtime.start_background(acp_read_only, None).err(),
+        Some(RuntimeError::new(
+            ErrorCode::UnsupportedCapability,
+            "acp_read_only"
+        ))
+    );
 }
