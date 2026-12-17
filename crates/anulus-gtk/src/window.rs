@@ -52,6 +52,7 @@ pub struct Window {
     choices: RefCell<Option<Choices>>,
     launch_meta: RefCell<BTreeMap<String, SessionLaunchMeta>>,
     active_history_popover: RefCell<Option<gtk4::Popover>>,
+    active_toast: RefCell<Option<adw::Toast>>,
     tree_state: RefCell<String>,
     selecting: RefCell<Option<String>>,
     refreshing: Cell<bool>,
@@ -207,6 +208,7 @@ impl Window {
             choices: RefCell::new(None),
             launch_meta: RefCell::new(BTreeMap::new()),
             active_history_popover: RefCell::new(None),
+            active_toast: RefCell::new(None),
             tree_state: RefCell::new(String::new()),
             selecting: RefCell::new(None),
             refreshing: Cell::new(false),
@@ -409,7 +411,13 @@ impl Window {
     }
 
     pub fn show_toast(&self, message: &str) {
-        self.toast.add_toast(adw::Toast::new(message));
+        if let Some(previous) = self.active_toast.borrow_mut().take() {
+            previous.dismiss();
+        }
+        let toast = adw::Toast::new(message);
+        toast.set_timeout(2);
+        *self.active_toast.borrow_mut() = Some(toast.clone());
+        self.toast.add_toast(toast);
     }
 
     pub fn dismiss_history_popover(&self) {
@@ -467,7 +475,7 @@ impl Window {
         popover.add_css_class("history-popover");
         popover.set_autohide(true);
         popover.set_has_arrow(true);
-        popover.set_position(gtk4::PositionType::Right);
+        popover.set_position(gtk4::PositionType::Bottom);
         popover.set_parent(anchor);
 
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);

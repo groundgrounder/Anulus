@@ -1176,6 +1176,10 @@ impl ChatSessionView {
             text(Key::ChatSessionExitedLabel).to_owned()
         };
         self.exited_label.set_text(&detail);
+        if self.timeline.borrow().is_empty() {
+            self.welcome_label
+                .set_text(text(Key::ChatSessionExitedLabel));
+        }
         self.refresh_exited_bar();
         if self.transcript_dirty.get() {
             self.persist_transcript();
@@ -1257,7 +1261,10 @@ impl ChatSessionView {
             session.protocol.state,
             SessionState::Starting | SessionState::Handshaking | SessionState::Opening
         );
-        if starting {
+        if self.exited.get() || session.protocol.exit.is_some() {
+            self.welcome_label
+                .set_text(text(Key::ChatSessionExitedLabel));
+        } else if starting {
             self.welcome_label
                 .set_text(text(Key::ChatSessionStartingLabel));
         } else {
