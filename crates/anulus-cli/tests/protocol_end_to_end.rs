@@ -371,7 +371,7 @@ fn parallel_reads_block_writes_and_emit_one_batch_summary() {
         let mode = fixture.host().session_protocol(session).unwrap();
         assert!(mode.permission_locked);
         assert!(!mode.can_switch_permission_live);
-        assert_eq!(mode.permission_mode, PermissionMode::ReadOnly);
+        assert_eq!(mode.permission_mode, PermissionMode::Interactive);
         for target in [
             ProtocolPermissionMode::Interactive,
             ProtocolPermissionMode::AutoApprove,
@@ -800,13 +800,119 @@ fn permission_overrides_and_live_controls_follow_engine_and_governance() {
     fixture.state(&verify, SessionState::Ready);
     let permissions = host.session_protocol(&verify).unwrap();
     assert!(permissions.permission_locked);
-    assert_eq!(permissions.permission_mode, PermissionMode::ReadOnly);
+    assert!(!permissions.can_switch_permission_live);
+    assert_eq!(permissions.permission_mode, PermissionMode::Interactive);
+    for target in [
+        ProtocolPermissionMode::Interactive,
+        ProtocolPermissionMode::AutoApprove,
+        ProtocolPermissionMode::ReadOnly,
+    ] {
+        assert!(host.set_session_permission_mode(&verify, target).is_err());
+    }
+    let (_, verify_stream) = host.subscribe_session_events(&verify).unwrap();
+    host.submit_turn(&verify, "approval".into()).unwrap();
+    let verify_request = loop {
+        if let HostSessionEvent::Agent(AgentEvent::ApprovalRequested(request)) =
+            verify_stream.recv_timeout(Duration::from_secs(3)).unwrap()
+        {
+            break request;
+        }
+    };
+    host.decide_approval(&verify, verify_request.id, ApprovalDecision::AllowOnce)
+        .unwrap();
+    wait(|| {
+        fixture
+            .events(&verify)
+            .contains(&HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+                id: verify_request.id,
+                disposition: ApprovalDisposition::Allowed,
+            }))
+            .then_some(())
+    });
+    wait(|| {
+        fixture
+            .text(&verify)
+            .iter()
+            .any(|text| {
+                text.contains("APPROVAL ") && text.contains("selected") && text.contains("yes")
+            })
+            .then_some(())
+    });
+    fixture.state(&verify, SessionState::Ready);
+
+    engines.get_mut("acp").unwrap().protocol_permission_mode =
+        Some(ProtocolPermissionMode::AutoApprove);
+    host.update_engines(engines.clone(), None).unwrap();
+    let mut request = SessionRequest::new(Role::Verify, "area/checkout", "general");
+    request.permission_mode = Some(ProtocolPermissionMode::Interactive);
+    let auto_verify = host.open_session(request).unwrap();
+    fixture.state(&auto_verify, SessionState::Ready);
+    let auto_permissions = host.session_protocol(&auto_verify).unwrap();
+    assert!(auto_permissions.permission_locked);
+    assert!(!auto_permissions.can_switch_permission_live);
+    assert_eq!(
+        auto_permissions.permission_mode,
+        PermissionMode::AutoApprove
+    );
     assert!(
-        host.set_session_permission_mode(&verify, ProtocolPermissionMode::Interactive)
+        host.set_session_permission_mode(&auto_verify, ProtocolPermissionMode::Interactive)
             .is_err()
     );
+    host.submit_turn(&auto_verify, "approval".into()).unwrap();
+    wait(|| {
+        fixture
+            .events(&auto_verify)
+            .iter()
+            .any(|event| {
+                matches!(
+                    event,
+                    HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+                        disposition: ApprovalDisposition::Allowed,
+                        ..
+                    })
+                )
+            })
+            .then_some(())
+    });
+    wait(|| {
+        fixture
+            .text(&auto_verify)
+            .iter()
+            .any(|text| {
+                text.contains("APPROVAL ") && text.contains("selected") && text.contains("yes")
+            })
+            .then_some(())
+    });
+    fixture.state(&auto_verify, SessionState::Ready);
+    engines.get_mut("acp").unwrap().protocol_permission_mode = None;
+
+    let saved_codex_args = engines["codex"].protocol_args.clone();
+    {
+        let codex = engines.get_mut("codex").unwrap();
+        codex.protocol_args[3] = "interactive".into();
+        *codex.protocol_args.last_mut().unwrap() = "never".into();
+    }
+    host.update_engines(engines.clone(), None).unwrap();
+    let mut request = SessionRequest::new(Role::Verify, "area/checkout", "build");
+    request.permission_mode = Some(ProtocolPermissionMode::Interactive);
+    let codex_verify = host.open_session(request).unwrap();
+    fixture.state(&codex_verify, SessionState::Ready);
+    let codex_verify_perms = host.session_protocol(&codex_verify).unwrap();
+    assert!(codex_verify_perms.permission_locked);
+    assert!(!codex_verify_perms.can_switch_permission_live);
+    assert_eq!(codex_verify_perms.permission_mode, PermissionMode::ReadOnly);
+    for target in [
+        ProtocolPermissionMode::Interactive,
+        ProtocolPermissionMode::AutoApprove,
+    ] {
+        assert!(
+            host.set_session_permission_mode(&codex_verify, target)
+                .is_err()
+        );
+    }
 
     let codex = engines.get_mut("codex").unwrap();
+    codex.protocol_args = saved_codex_args;
     codex.codex_approval_policy = None;
     host.update_engines(engines, None).unwrap();
     let receipt = fixture.dispatch("CONTROL", json!({"auto_verify":false}));

@@ -86,6 +86,7 @@ pub(super) struct ProtocolLaunch {
     pub initial_prompt: Option<String>,
     pub home_mode: HomeMode,
     pub isolate_omp: bool,
+    pub permission_locked: bool,
     pub read_only_launcher: Option<PathBuf>,
     pub writable: Vec<PathBuf>,
     pub secret_token: Option<String>,
@@ -167,8 +168,10 @@ impl ProtocolLaunch {
                 "ACP does not support a read-only session override; use protocol_read_only_args for read-only jobs",
             ));
         }
-        let permission_mode = if read_only {
+        let permission_mode = if read_only && adapter == Adapter::Codex {
             PermissionMode::ReadOnly
+        } else if read_only {
+            engine.protocol_permission_mode.unwrap_or_default().into()
         } else {
             launch
                 .permission_mode
@@ -242,6 +245,7 @@ impl ProtocolLaunch {
             home_mode: state.config.effective_home_mode(engine_id),
             isolate_omp: adapter == Adapter::Acp
                 && state.config.effective_adapter(engine_id) == crate::EngineAdapter::Omp,
+            permission_locked: read_only || permission_mode == PermissionMode::ReadOnly,
             read_only_launcher: (read_only
                 && adapter == Adapter::Acp
                 && state.config.should_enforce_landlock(engine_id))
@@ -363,6 +367,7 @@ struct SessionView {
     inbox: VecDeque<QueuedTurn>,
     next_queued_id: u64,
     permission_mode: PermissionMode,
+    permission_locked: bool,
     can_switch_permission_live: bool,
     controls: SessionControls,
     replay: Vec<ReplayedEntry>,
@@ -387,6 +392,7 @@ impl Default for SessionView {
             inbox: VecDeque::new(),
             next_queued_id: 1,
             permission_mode: PermissionMode::Interactive,
+            permission_locked: false,
             can_switch_permission_live: true,
             controls: SessionControls::default(),
             replay: Vec::new(),
@@ -574,8 +580,10 @@ impl ProtocolSession {
         history: Option<HistorySession>,
     ) -> Result<Self> {
         let permission_mode = launch.config.permission_mode;
-        let can_switch_permission_live = permission_mode != PermissionMode::ReadOnly
-            && launch.config.codex_approval_policy.as_deref() != Some("never");
+        let permission_locked =
+            launch.permission_locked || permission_mode == PermissionMode::ReadOnly;
+        let can_switch_permission_live =
+            !permission_locked && launch.config.codex_approval_policy.as_deref() != Some("never");
         let inbox = launch
             .initial_prompt
             .take()
@@ -590,6 +598,7 @@ impl ProtocolSession {
             secret_token: launch.secret_token.clone(),
             inbox,
             permission_mode,
+            permission_locked,
             can_switch_permission_live,
             ..SessionView::default()
         }));
@@ -613,14 +622,7 @@ impl ProtocolSession {
                         return;
                     }
                 };
-                let opened = if launch.kind == ProtocolKind::Acp
-                    && launch.config.permission_mode == PermissionMode::ReadOnly
-                {
-                    runtime.start_background_read_only(launch.config, launch.external_id)
-                } else {
-                    runtime.start_background(launch.config, launch.external_id)
-                };
-                match opened {
+                match runtime.start_background(launch.config, launch.external_id) {
                     Ok(handle) => run_session(handle, &commands, &shared, history.as_ref()),
                     Err(error) => fail_start(&shared, history.as_ref(), error),
                 }
@@ -679,7 +681,8 @@ impl ProtocolSession {
         {
             let view = self.view.lock().unwrap();
             if let SessionChange::PermissionMode(mode) = &change {
-                if view.permission_mode == PermissionMode::ReadOnly
+                if view.permission_locked
+                    || view.permission_mode == PermissionMode::ReadOnly
                     || *mode == PermissionMode::ReadOnly
                 {
                     return Err(HostError::invalid(
@@ -770,7 +773,7 @@ impl ProtocolSession {
             pending_inbox_count: view.inbox.len(),
             queued_user_turns: view.queued_user_turns(),
             permission_mode: view.permission_mode,
-            permission_locked: view.permission_mode == PermissionMode::ReadOnly,
+            permission_locked: view.permission_locked,
             can_switch_permission_live: view.can_switch_permission_live,
             controls: view.controls.clone(),
             active_turn: view.active_turn.map(|id| id.0),
@@ -1278,6 +1281,7 @@ mod tests {
             initial_prompt: None,
             home_mode: HomeMode::Isolated,
             isolate_omp: false,
+            permission_locked: false,
             read_only_launcher: None,
             writable: Vec::new(),
             secret_token: None,
