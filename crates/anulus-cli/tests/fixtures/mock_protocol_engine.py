@@ -24,6 +24,7 @@ def opt(flag, default=None):
 NATIVE = "--native" in ARGS
 CRED_DIR = opt("--cred-dir")
 MODEL_OVERRIDE = opt("--model")
+FAIL_ONCE = opt("--fail-once")
 
 assert not os.isatty(0) and not os.isatty(1)
 if not NATIVE:
@@ -41,6 +42,33 @@ approval = "approval"
 release = None
 item = None
 turn_model = None
+desktop_model = MODEL_OVERRIDE if MODEL_OVERRIDE else "sample-v2"
+desktop_thought = "medium"
+
+
+def desktop_acp_config_options():
+    return [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": desktop_model,
+            "options": [
+                {"value": "sample-v2", "name": "sample-v2"},
+                {"value": "sample-pro", "name": "sample-pro"},
+            ],
+        },
+        {
+            "id": "thought_level",
+            "category": "thought_level",
+            "currentValue": desktop_thought,
+            "options": [
+                {"value": "low", "name": "low"},
+                {"value": "medium", "name": "medium"},
+                {"value": "high", "name": "high"},
+                {"value": "xhigh", "name": "xhigh"},
+            ],
+        },
+    ]
 
 
 def confirmed_model(default):
@@ -153,7 +181,7 @@ def finish(cancelled=False):
     if ACP:
         reply(active, {
             "stopReason": "cancelled" if cancelled else "end_turn",
-            "modelId": confirmed_model("confirmed-acp"),
+            "modelId": desktop_model if MODE == "desktop" else confirmed_model("confirmed-acp"),
             "usage": {"inputTokens": 10, "outputTokens": 2, "cachedWriteTokens": 1},
         })
     else:
@@ -377,12 +405,17 @@ def turn(text):
 
 
 def handle(frame):
-    global mount, env, session, active, serial, item, turn_model
+    global mount, env, session, active, serial, item, turn_model, desktop_model, desktop_thought
     method = frame.get("method")
     params = frame.get("params", {})
     if method == "initialize":
         if MODE == "fail":
             sys.exit(0)
+        if MODE == "desktop" and FAIL_ONCE:
+            marker = Path(FAIL_ONCE)
+            if not marker.exists():
+                marker.write_text("failed-once", encoding="utf-8")
+                sys.exit(1)
         if MODE == "slow":
             time.sleep(0.6)
         assert params["clientInfo"]["name"] == "anulus-agent"
@@ -398,7 +431,14 @@ def handle(frame):
             if method == "session/load":
                 update("user_message_chunk", content={"type": "text", "text": "Prior question"})
                 update("agent_message_chunk", content={"type": "text", "text": "Prior answer"})
-            reply(frame, {"sessionId": session, "models": {"currentModelId": confirmed_model("confirmed-acp")}})
+            if MODE == "desktop":
+                reply(frame, {
+                    "sessionId": session,
+                    "models": {"currentModelId": desktop_model},
+                    "configOptions": desktop_acp_config_options(),
+                })
+            else:
+                reply(frame, {"sessionId": session, "models": {"currentModelId": confirmed_model("confirmed-acp")}})
         else:
             mount = params["config"]["mcp_servers"]["anulus"]
             assert mount["required"] and mount["default_tools_approval_mode"] == "approve"
@@ -415,6 +455,21 @@ def handle(frame):
                 time.sleep(0.3)
             dump_credentials()
             reply(frame, {"thread": {"id": session}, "model": confirmed_model("confirmed-codex")})
+    elif method == "session/set_config_option" and ACP and MODE == "desktop":
+        if params.get("configId") == "model":
+            desktop_model = params["value"]
+        elif params.get("configId") == "thought_level":
+            desktop_thought = params["value"]
+        reply(frame, {"configOptions": desktop_acp_config_options()})
+    elif method == "model/list" and MODE == "desktop":
+        reply(frame, {"data": [
+            {"model": "review-v1", "displayName": "review-v1",
+             "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}],
+             "defaultReasoningEffort": "medium"},
+            {"model": "review-pro", "displayName": "review-pro",
+             "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}],
+             "defaultReasoningEffort": "high"},
+        ]})
     elif method == "model/list" and MODE == "slow":
         reply(frame, {"data": [
             {"model": "confirmed-codex", "displayName": "Default example",

@@ -180,6 +180,12 @@ protocol = "codex"
 protocol_args = ["-u", {json.dumps(str(mock))}, "codex", "desktop", "--cred-dir", {json.dumps(str(reports))}, "--model", "review-v1"]
 default_family = "review"
 
+[engines.flaky-mock]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {json.dumps(str(mock))}, "acp", "desktop", "--cred-dir", {json.dumps(str(reports))}, "--model", "sample-v2", "--fail-once", {json.dumps(str(root / "flaky.once"))}]
+default_family = "sample"
+
 [profiles]
 general = [{{engine = "acp-mock"}}]
 verify_cross = [{{engine = "codex-mock"}}]
@@ -308,10 +314,13 @@ general = [{{engine = "acp-mock"}}]
 
 
 class Desktop:
-    def __init__(self, root, scheme, output, fallback=False, handoff=False, preview=False):
+    def __init__(self, root, scheme, output, fallback=False, handoff=False, preview=False, reuse_root=False):
         self.root = root
         self.output = output
-        if preview:
+        if reuse_root:
+            self.reports = root / "area/reports"
+            self.config = root / "config.toml"
+        elif preview:
             self.reports = root / "area/reports"
             self.config = prepare_preview(root)
         elif handoff:
@@ -333,8 +342,10 @@ class Desktop:
         env = {key: value for key, value in os.environ.items() if not key.lower().endswith("_proxy")}
         env["HOME"] = str(root / "home")
         env["TMPDIR"] = str(root / "runtime")
-        (root / "home").mkdir()
-        (root / "runtime").mkdir()
+        env["ANULUS_DATA_DIR"] = str(root / "data")
+        (root / "home").mkdir(exist_ok=True)
+        (root / "runtime").mkdir(exist_ok=True)
+        (root / "data").mkdir(exist_ok=True)
         env["ANULUS_CLI"] = str(self.cli)
         env["ANULUS_SKILLS"] = str(REPO / "workflow/skills")
         self.proc = subprocess.Popen(
@@ -387,15 +398,21 @@ class Desktop:
             self.key("Return")
 
     def send_chat(self, message):
-        # Click bottom composer text input (centered around y=762 in middle pane 272..936).
-        self.click(560, 762)
+        # Click bottom composer text input (top row inside upgraded 2-row card in middle pane 272..936).
+        self.click(560, 728)
         self.type(message, submit=True)
 
-    def capture(self, filename):
+    def capture(self, filename, include_popups=False):
         self.pause()
         command("xdotool", "mousemove", "1520", "900")
         path = self.output / filename
-        command("magick", "import", "-window", self.wid, str(path))
+        if include_popups:
+            geom = command("xdotool", "getwindowgeometry", "--shell", self.wid)
+            vals = dict(line.split("=", 1) for line in geom.splitlines() if "=" in line)
+            crop = f"{vals['WIDTH']}x{vals['HEIGHT']}+{vals['X']}+{vals['Y']}"
+            command("magick", "import", "-window", "root", "-crop", crop, "+repage", str(path))
+        else:
+            command("magick", "import", "-window", self.wid, str(path))
         geometry = command("magick", "identify", "-format", "%wx%h %[fx:standard_deviation]", str(path))
         size, variance = geometry.split()
         assert size == "1280x800" and float(variance) > 0.02, geometry
@@ -661,12 +678,18 @@ def assert_chat_code_card_unclipped(path, scheme):
     )
 
 
-def open_named_l2(desktop, add_x, add_y, label, expected_workspace):
+def open_named_l2(desktop, add_x, add_y, label, expected_workspace, engine_steps=0, perm_steps=0):
     before = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L2_INTERACTIVE")}
     desktop.click(add_x, add_y)
-    desktop.click(640, 326)
+    desktop.click(640, 298)
     desktop.type(label)
-    desktop.click(835, 228)
+    if engine_steps:
+        desktop.click(740, 406)
+        desktop.key(*(["Down"] * engine_steps), "Return")
+    if perm_steps:
+        desktop.click(740, 568)
+        desktop.key(*(["Down"] * perm_steps), "Return")
+    desktop.click(835, 200)
     info = wait(
         lambda: next(
             (row for row in desktop.creds("L2_INTERACTIVE")
@@ -744,12 +767,12 @@ def run_preview(desktop, scheme):
         "clicking 01-preview.md:9 in chat reply did not jump to source line 9 and save",
     )
 
+    # Idle session closes smoothly without a confirmation dialog.
     click(1252, 26)
-    click(705, 452)
-    wait(lambda: desktop.proc.poll() is not None, "preview window did not confirm exit")
+    wait(lambda: desktop.proc.poll() is not None, "idle preview window did not exit cleanly without dialog")
     assert desktop.proc.returncode == 0
     desktop.assert_clean_shutdown(parent)
-    print(f"{scheme}: markdown default preview, dirty toggle, standalone .mmd and chat path link jump", flush=True)
+    print(f"{scheme}: markdown default preview, dirty toggle, standalone .mmd, chat path jump and idle exit", flush=True)
 
 
 def run_handoff(desktop, scheme):
@@ -843,14 +866,14 @@ def launch_override(desktop, role, force, engine, expected, label=None):
     before = {info["ANULUS_SESSION_ID"] for info in desktop.creds(role)}
     desktop.click(250, 108)
     if label:
-        desktop.click(640, 326)
+        desktop.click(640, 298)
         desktop.type(label)
     if engine:
-        desktop.click(740, 434)
+        desktop.click(740, 406)
         desktop.key(*(["Down"] * engine), "Return")
-    desktop.click(740, 542)
+    desktop.click(740, 514)
     desktop.key(*(["Down"] * force), "Return")
-    desktop.click(835, 228)
+    desktop.click(835, 200)
     child = wait(
         lambda: next((info for info in desktop.creds(role)
                       if info["ANULUS_SESSION_ID"] not in before), None),
@@ -863,6 +886,220 @@ def launch_override(desktop, role, force, engine, expected, label=None):
         assert row and row["label"] == label, row
 
 
+def run_chat_v2(root, scheme, output):
+    """End-to-end verification of ANL-CHAT-02B controls, queue/withdraw, Esc, history restart, retry, and close guard."""
+    desktop = Desktop(root, scheme, output)
+    try:
+        click, key = desktop.click, desktop.key
+
+        # 1. Create L2 session with Permission = AutoApprove (option index 2 in New Session dialog).
+        session = open_named_l2(desktop, 250, 252, "controls-l2", "studio", perm_steps=2)
+        row = desktop.session_row(session)
+        assert row and row["protocol"]["permission_mode"] == "auto_approve", row
+
+        # 2. Switch Model (sample-v2 -> sample-pro), Thought (medium -> high), and Permission (Auto -> Ask) from composer bar.
+        click(344, 762)
+        key("Down", "Return")
+        wait(
+            lambda: (r := desktop.session_row(session))
+            and r["protocol"]["controls"]["current_model_id"] == "sample-pro",
+            "composer model dropdown did not switch to sample-pro",
+        )
+
+        click(432, 762)
+        key("Down", "Down", "Return")
+        wait(
+            lambda: (r := desktop.session_row(session))
+            and r["protocol"]["controls"]["current_thought_level_id"] == "high",
+            "composer thought dropdown did not switch to high",
+        )
+
+        click(835, 762)
+        key("Return")
+        wait(
+            lambda: (r := desktop.session_row(session))
+            and r["protocol"]["permission_mode"] == "interactive",
+            "composer permission popover did not switch back to interactive",
+        )
+
+        # Send rich turn and capture upgraded light/dark controls screenshots + CodeBlockCard unclipped gate.
+        desktop.send_chat("DEMO_RICH")
+        wait(
+            lambda: any(item.get("kind") == "rich" for item in desktop.turns(session)),
+            "DEMO_RICH turn did not complete in controls suite",
+        )
+        time.sleep(2.2)
+        controls_shot = desktop.capture(f"chat-controls-{scheme}.png")
+        assert_chat_code_card_unclipped(controls_shot, scheme)
+
+        # 3. Narrow stage width (<= 420px) merges Model + Thought and collapses Permission label to shield icon.
+        if scheme == "light":
+            desktop.drag(274, 420, 450)
+            desktop.drag(934, 420, 830)
+            time.sleep(0.35)
+            desktop.capture("chat-narrow-controls-light.png")
+            desktop.drag(830, 420, 934)
+            desktop.drag(450, 420, 274)
+            time.sleep(0.25)
+
+        # 4. Busy-state queuing -> withdraw into empty composer -> withdraw preserving non-empty composer -> Esc cancel -> submit refilled text.
+        desktop.send_chat("DEMO_HOLD")
+        wait(
+            lambda: (r := desktop.session_row(session)) and r["protocol"]["state"] == "running",
+            "DEMO_HOLD did not enter running state",
+        )
+        desktop.send_chat("QUEUED_ONE")
+        desktop.send_chat("QUEUED_TWO")
+        wait(
+            lambda: (r := desktop.session_row(session)) and len(r["protocol"]["queued_user_turns"]) == 2,
+            "queued_user_turns did not reach 2",
+        )
+        if scheme == "light":
+            desktop.capture("chat-queue-withdraw-light.png")
+
+        # Click first withdraw button -> refills empty composer with QUEUED_ONE.
+        click(882, 640)
+        wait(
+            lambda: (r := desktop.session_row(session)) and len(r["protocol"]["queued_user_turns"]) == 1,
+            "first queued turn was not withdrawn",
+        )
+        # Click remaining withdraw button -> composer already holds QUEUED_ONE, must not overwrite!
+        click(882, 672)
+        wait(
+            lambda: (r := desktop.session_row(session)) and len(r["protocol"]["queued_user_turns"]) == 0,
+            "second queued turn was not withdrawn",
+        )
+
+        # Cancel active DEMO_HOLD via precision Esc (focus is in composer input_view, non-IME).
+        click(560, 724)
+        key("Escape")
+        wait(
+            lambda: any(item.get("kind") == "cancel" for item in desktop.turns(session)),
+            "Esc key did not cancel active DEMO_HOLD turn",
+        )
+        wait(
+            lambda: (r := desktop.session_row(session)) and r["protocol"]["state"] == "ready",
+            "session did not return to Ready after Esc cancel",
+        )
+
+        # Press Return to submit the refilled QUEUED_ONE text still sitting in composer!
+        click(560, 724)
+        key("Return")
+        wait(
+            lambda: any(item.get("text") == "QUEUED_ONE" for item in desktop.turns(session)),
+            "refilled QUEUED_ONE text was not preserved/submitted cleanly",
+        )
+
+        # 5. Close guard: running turn triggers AdwAlertDialog (Cancel keeps alive); idle exits with 0 dialogs.
+        desktop.send_chat("DEMO_HOLD")
+        wait(
+            lambda: (r := desktop.session_row(session)) and r["protocol"]["state"] == "running",
+            "second DEMO_HOLD did not start",
+        )
+        click(1252, 26)
+        click(573, 452)  # Cancel exit
+        assert desktop.proc.poll() is None, "window exited despite clicking Cancel"
+        row_alive = desktop.session_row(session)
+        assert row_alive and row_alive["protocol"]["state"] == "running", row_alive
+
+        click(560, 724)
+        key("Escape")
+        wait(
+            lambda: (r := desktop.session_row(session)) and r["protocol"]["state"] == "ready",
+            "session did not return to Ready before idle exit",
+        )
+        # Idle close -> zero confirmation dialog, flushes transcript.json cleanly!
+        click(1252, 26)
+        wait(lambda: desktop.proc.poll() is not None, "idle window did not exit without dialog")
+        assert desktop.proc.returncode == 0
+        desktop.assert_clean_shutdown(session)
+    finally:
+        desktop.close()
+
+    # Verify transcript.json persisted across shutdown.
+    saved_sid = session["ANULUS_SESSION_ID"]
+    old_bus = session["ANULUS_BUS_ADDR"]
+    transcript_path = root / "data/sessions" / saved_sid / "transcript.json"
+    assert transcript_path.is_file(), f"transcript.json missing at {transcript_path}"
+    assert "QUEUED_ONE" in transcript_path.read_text(encoding="utf-8")
+
+    # 6. Restart app with same ANULUS_DATA_DIR -> open left-sidebar History Popover -> resume same session_id in-place!
+    restarted = Desktop(root, scheme, output, reuse_root=True)
+    try:
+        click, key = restarted.click, restarted.key
+        # Click history icon button beside `studio` workspace row.
+        click(218, 252)
+        time.sleep(0.45)
+        if scheme == "light":
+            restarted.capture("chat-history-popover-light.png", include_popups=True)
+        # Click first history entry inside bottom Popover (below y=268, centered around x=218, y=322).
+        click(218, 322)
+        resumed = wait(
+            lambda: next(
+                (row for row in restarted.creds(session=saved_sid)
+                 if row["ANULUS_BUS_ADDR"] != old_bus),
+                None,
+            ),
+            "clicking history entry did not resume the same session_id in-place",
+        )
+        wait(lambda: restarted.ready(resumed), "resumed history session did not become ready")
+        wait(
+            lambda: (r := restarted.session_row(resumed, session_id=saved_sid))
+            and r["protocol"]["state"] == "ready",
+            "resumed history session did not reach Ready",
+        )
+        restarted.send_chat("AFTER_RESTART")
+        wait(
+            lambda: any(item.get("text") == "AFTER_RESTART" for item in restarted.turns(resumed)),
+            "turn after history resume did not complete under original session_id",
+        )
+
+        # 7. Connection failure humanized error banner + Retry recovery (light mode).
+        if scheme == "light":
+            # Open new session on `studio` choosing `flaky-mock` (3rd engine: acp-mock=1, codex-mock=2, flaky-mock=3).
+            before_ids = {info["ANULUS_SESSION_ID"] for info in restarted.creds("L2_INTERACTIVE")}
+            click(250, 252)
+            click(640, 298)
+            restarted.type("retry-l2")
+            click(740, 406)
+            key("Down", "Down", "Down", "Return")
+            click(835, 200)
+            wait(lambda: (root / "flaky.once").exists(), "flaky-mock did not execute its fail-once attempt")
+            time.sleep(0.8)
+            restarted.capture("chat-error-retry-light.png")
+            # Click '重试连接' button inside error banner (right side of top error banner, x~848, y~72).
+            for rx in (848, 862, 834):
+                click(rx, 72)
+                if any(info["ANULUS_SESSION_ID"] not in before_ids for info in restarted.creds("L2_INTERACTIVE")):
+                    break
+            recovered = wait(
+                lambda: next(
+                    (row for row in restarted.creds("L2_INTERACTIVE")
+                     if row["ANULUS_SESSION_ID"] not in before_ids),
+                    None,
+                ),
+                "clicking Retry Connect did not launch a recovered session",
+            )
+            wait(lambda: restarted.ready(recovered), "recovered session did not become ready")
+            wait(
+                lambda: (r := restarted.session_row(recovered)) and r["protocol"]["state"] == "ready",
+                "recovered session did not reach Ready",
+            )
+
+        # Idle clean exit without confirmation dialog.
+        click(1252, 26)
+        wait(lambda: restarted.proc.poll() is not None, "restarted idle window did not exit cleanly")
+        assert restarted.proc.returncode == 0
+        restarted.assert_clean_shutdown(resumed)
+        print(
+            f"{scheme}: chat v2 controls, narrow merge, queue/withdraw refill, Esc cancel, "
+            "history restart resume, retry recovery and idle close passed",
+            flush=True,
+        )
+    finally:
+        restarted.close()
+
+
 def run(desktop, scheme):
     click, key = desktop.click, desktop.key
     if scheme == "light":
@@ -870,11 +1107,11 @@ def run(desktop, scheme):
 
     # 1. Create named L2 session.
     click(250, 252)
-    click(640, 326)
+    click(640, 298)
     desktop.type("custom-l2")
     if scheme == "light":
         desktop.capture("new-session.png")
-    click(835, 228)
+    click(835, 200)
     parent = wait(lambda: next(desktop.creds("L2_INTERACTIVE"), None), "session did not open")
     process = wait(lambda: desktop.ready(parent), "session did not become ready")
     assert process["proxy"] is None
@@ -963,10 +1200,8 @@ def run(desktop, scheme):
     time.sleep(0.45)
     desktop.capture(f"chat-approval-{scheme}.png")
 
-    # Click Deny (×) button on inline hairline ApprovalRow (just above composer, left of '始终允许').
-    # Inside middle pane (272..936), right padding=20 -> x=916; '始终允许' ~74px (842..916); × at ~824; ✓ at ~792.
-    # ApprovalRow sits at the bottom of the scroll area right above composer (y~698..716).
-    for y in (704, 694, 712, 682):
+    # Click Deny (×) button on inline hairline ApprovalRow (above upgraded 2-row composer).
+    for y in (664, 674, 654, 684):
         click(824, y)
         if any(item.get("approval") == "no" for item in desktop.turns(parent)):
             break
@@ -986,7 +1221,7 @@ def run(desktop, scheme):
         "second inline approval request did not appear",
     )
     time.sleep(0.45)
-    for y in (704, 694, 712, 682):
+    for y in (664, 674, 654, 684):
         click(792, y)
         if any(item.get("approval") == "yes" for item in desktop.turns(parent)):
             break
@@ -1002,7 +1237,7 @@ def run(desktop, scheme):
         lambda: (row := desktop.session_row(parent)) and row["protocol"]["state"] == "running",
         "DEMO_HOLD did not enter Running state",
     )
-    click(897, 762)  # Bottom composer circular Stop button.
+    click(890, 762)  # Bottom composer circular Stop button.
     wait(
         lambda: any(item.get("kind") == "cancel" for item in desktop.turns(parent)),
         "composer Stop button did not cancel the active turn",
@@ -1127,9 +1362,15 @@ def main():
     parser.add_argument("--default-editor-only", action="store_true")
     parser.add_argument("--handoff-only", action="store_true")
     parser.add_argument("--preview-only", action="store_true")
+    parser.add_argument("--chat-v2-only", action="store_true")
     args = parser.parse_args()
     check_x11()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.chat_v2_only:
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                run_chat_v2(Path(root), scheme, args.output)
+        return
     if args.preview_only:
         for scheme in ("light", "dark"):
             with tempfile.TemporaryDirectory() as root:
@@ -1149,6 +1390,9 @@ def main():
                     desktop.close()
         return
     if not args.default_editor_only:
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                run_chat_v2(Path(root), scheme, args.output)
         for scheme in ("light", "dark"):
             with tempfile.TemporaryDirectory() as root:
                 desktop = Desktop(Path(root), scheme, args.output)
