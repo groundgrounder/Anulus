@@ -3847,3 +3847,653 @@ fn window_resume_profile_and_retry_latest_permission_mode_follow_live_state() {
         None
     );
 }
+
+fn collect_separators_in_widget(root: &gtk4::Widget, out: &mut Vec<gtk4::Separator>) {
+    if let Ok(sep) = root.clone().downcast::<gtk4::Separator>() {
+        out.push(sep);
+    }
+    let mut child = root.first_child();
+    while let Some(next) = child {
+        collect_separators_in_widget(&next, out);
+        child = next.next_sibling();
+    }
+}
+
+fn widget_has_focus_within(target: &gtk4::Widget) -> bool {
+    if target.has_focus() {
+        return true;
+    }
+    target
+        .root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focused| focused == *target || focused.is_ancestor(target))
+}
+
+fn build_large_model_controls_fixture() -> anulus_core::agent::SessionControls {
+    use anulus_core::agent::{ModelOption, SessionControls, ThoughtLevelOption};
+
+    let mut models = Vec::with_capacity(120);
+
+    // 3 duplicate-display pairs near the top + 1 duplicate-display pair near index 85 (including multi-slash ID).
+    let top_duplicate_pairs = [
+        ("alpha-cloud/nova-pro", "Nova Pro"),
+        ("beta-api/nova-pro", "Nova Pro"),
+        ("beta-api/atlas-fast", "Atlas Fast"),
+        ("gamma-hub/atlas-fast", "Atlas Fast"),
+        ("gamma-hub/org/prism-mini", "Prism Mini"),
+        ("delta-lab/prism-mini", "Prism Mini"),
+    ];
+    for (id, name) in top_duplicate_pairs {
+        models.push(ModelOption {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            thought_levels: vec![],
+            default_thought_level_id: None,
+        });
+    }
+
+    // Ultra-long 84-character display name + long ID to stress popover width bounds.
+    let ultra_long_name =
+        "Enterprise Reasoning Model With Extended Context Window And Multimodal Pipeline V4.2";
+    assert!(ultra_long_name.chars().count() >= 80);
+    models.push(ModelOption {
+        id: "delta-lab/enterprise-reasoning-model-with-extended-context-window-and-multimodal-pipeline-v4-2".into(),
+        name: ultra_long_name.into(),
+        description: None,
+        thought_levels: vec![],
+        default_thought_level_id: None,
+    });
+
+    // Fill 111 unique models, placing the 4th duplicate pair around index 85 so the selected item tests
+    // both post-layout auto-scroll AND [label, .chat-pop-tag, .chat-pop-check] ordering together.
+    let providers = ["alpha-cloud", "beta-api", "gamma-hub", "delta-lab"];
+    for idx in 1..=111 {
+        if idx == 79 {
+            models.push(ModelOption {
+                id: "alpha-cloud/vega-ultra".into(),
+                name: "Vega Ultra".into(),
+                description: None,
+                thought_levels: vec![],
+                default_thought_level_id: None,
+            });
+            models.push(ModelOption {
+                id: "delta-lab/vega-ultra".into(),
+                name: "Vega Ultra".into(),
+                description: None,
+                thought_levels: vec![],
+                default_thought_level_id: None,
+            });
+        }
+        let provider = providers[idx % providers.len()];
+        models.push(ModelOption {
+            id: format!("{provider}/catalog-model-{idx:03}"),
+            name: format!("Catalog Model {idx:03}"),
+            description: None,
+            thought_levels: vec![],
+            default_thought_level_id: None,
+        });
+    }
+    assert_eq!(models.len(), 120);
+    assert_eq!(models[85].id, "alpha-cloud/vega-ultra");
+
+    let thought_levels = ["minimal", "low", "medium", "high", "xhigh"]
+        .into_iter()
+        .map(|level| ThoughtLevelOption {
+            id: level.into(),
+            name: level.into(),
+            description: None,
+        })
+        .collect();
+
+    SessionControls {
+        current_model_id: Some(models[85].id.clone()),
+        current_thought_level_id: Some("medium".into()),
+        models,
+        thought_levels,
+        model_config_id: None,
+        thought_level_config_id: None,
+    }
+}
+
+#[test]
+fn xvfb_chat_composer_large_model_popover_search_disambiguation_bounds_and_esc() {
+    use anulus_core::{
+        HostSessionEvent,
+        agent::{AgentEvent, ModelOption, SessionControls, SessionState},
+    };
+    use gtk4::{gdk, pango};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let large_controls = build_large_model_controls_fixture();
+        let selected_models = Rc::new(RefCell::new(Vec::<String>::new()));
+        let selected_thoughts = Rc::new(RefCell::new(Vec::<String>::new()));
+
+        let composer = chat::composer::ChatComposer::new(chat::composer::ComposerCallbacks {
+            on_submit: Rc::new(|_| {}),
+            on_cancel: Rc::new(|| {}),
+            on_escape: Rc::new(|_, _| glib::Propagation::Proceed),
+            on_select_model: Rc::new({
+                let selected_models = selected_models.clone();
+                move |id| selected_models.borrow_mut().push(id)
+            }),
+            on_select_thought: Rc::new({
+                let selected_thoughts = selected_thoughts.clone();
+                move |id| selected_thoughts.borrow_mut().push(id)
+            }),
+            on_select_permission: Rc::new(|_| {}),
+        });
+        let weak_composer = Rc::downgrade(&composer);
+
+        let win = gtk4::Window::builder()
+            .default_width(720)
+            .default_height(520)
+            .child(&composer.widget)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            composer.card.width() > 450 && win.is_mapped()
+        });
+
+        composer.set_ready(true);
+        composer.set_controls(&large_controls, None);
+
+        // ① Measure popover child before popup (120 models + 84-char model name) to verify strict bounds.
+        for (label, pop) in [
+            ("model_popover", composer.model_popover()),
+            ("combined_popover", composer.combined_popover()),
+        ] {
+            let child = pop.child().expect("popover child");
+            let (min_w, nat_w, _, _) = child.measure(gtk4::Orientation::Horizontal, -1);
+            let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, -1);
+            assert!(
+                min_h > 0 && min_h <= 420 && nat_h > 0 && nat_h <= 420,
+                "{label} child measured height out of bounds: min_h={min_h}, nat_h={nat_h}"
+            );
+            assert!(
+                min_w > 0 && nat_w > 0 && nat_w <= 380,
+                "{label} child measured width out of bounds: min_w={min_w}, nat_w={nat_w}"
+            );
+        }
+
+        // Pop up model_popover in wide mode and verify visibility, measured + allocated bounds, focus, and auto-scroll to model #85.
+        composer.model_btn.popup();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            composer.model_popover().is_visible()
+                && composer
+                    .model_popover_scroll()
+                    .is_some_and(|s| s.vadjustment().page_size() > 10.0)
+        });
+        pump_gtk_for(std::time::Duration::from_millis(60));
+        assert!(composer.model_popover().is_visible());
+        let (pop_min_w, pop_nat_w, _, _) = composer
+            .model_popover()
+            .measure(gtk4::Orientation::Horizontal, -1);
+        let (pop_min_h, pop_nat_h, _, _) = composer
+            .model_popover()
+            .measure(gtk4::Orientation::Vertical, -1);
+        assert!(
+            pop_min_h > 0 && pop_min_h <= 420 && pop_nat_h > 0 && pop_nat_h <= 420,
+            "model_popover measured height out of bounds: min_h={pop_min_h}, nat_h={pop_nat_h}"
+        );
+        assert!(
+            pop_min_w > 0 && pop_nat_w > 0 && pop_nat_w <= 380,
+            "model_popover measured width out of bounds: min_w={pop_min_w}, nat_w={pop_nat_w}"
+        );
+        assert!(
+            composer.model_popover().height() <= 420 && composer.model_popover().width() <= 380,
+            "model_popover allocated size exceeded cap: {}x{}",
+            composer.model_popover().width(),
+            composer.model_popover().height()
+        );
+
+        let model_search = composer.model_search_entry().expect("model search entry");
+        let model_empty = composer.model_empty_label().expect("model empty label");
+        let model_scroll = composer.model_popover_scroll().expect("model scroll");
+        assert!(model_search.is_visible());
+        assert!(!model_search.is_ancestor(&model_scroll));
+        assert_eq!(
+            model_search.placeholder_text().as_deref(),
+            Some(i18n::text(i18n::Key::ChatModelSearchPlaceholder))
+        );
+        assert!(widget_has_focus_within(model_search.upcast_ref()));
+        assert!(!model_empty.is_visible());
+        assert!(
+            model_scroll.vadjustment().value() > 100.0,
+            "opening popover did not scroll selected model #85 into view (vadj={})",
+            model_scroll.vadjustment().value()
+        );
+
+        // ③ Verify tooltips, ellipsization, max_width_chars, and duplicate provider tags across all 120 buttons.
+        let mut model_btns = Vec::new();
+        collect_buttons_in_widget(&composer.model_popover().child().unwrap(), &mut model_btns);
+        assert_eq!(model_btns.len(), 120);
+        let expected_tags: std::collections::HashMap<&str, &str> = [
+            ("alpha-cloud/nova-pro", "alpha-cloud"),
+            ("beta-api/nova-pro", "beta-api"),
+            ("beta-api/atlas-fast", "beta-api"),
+            ("gamma-hub/atlas-fast", "gamma-hub"),
+            ("gamma-hub/org/prism-mini", "gamma-hub"),
+            ("delta-lab/prism-mini", "delta-lab"),
+            ("delta-lab/vega-ultra", "delta-lab"),
+            ("alpha-cloud/vega-ultra", "alpha-cloud"),
+        ]
+        .into_iter()
+        .collect();
+        for (opt, btn) in large_controls.models.iter().zip(model_btns.iter()) {
+            assert_eq!(btn.tooltip_text().as_deref(), Some(opt.id.as_str()));
+            let row = btn
+                .child()
+                .expect("item row")
+                .downcast::<gtk4::Box>()
+                .expect("item row box");
+            let mut row_children = Vec::new();
+            let mut child = row.first_child();
+            while let Some(c) = child {
+                row_children.push(c.clone());
+                child = c.next_sibling();
+            }
+            let title_label = row_children[0]
+                .clone()
+                .downcast::<gtk4::Label>()
+                .expect("title label first");
+            assert_eq!(title_label.ellipsize(), pango::EllipsizeMode::End);
+            assert_eq!(title_label.max_width_chars(), 28);
+
+            let tag_labels: Vec<gtk4::Label> = row_children
+                .iter()
+                .filter_map(|w| w.clone().downcast::<gtk4::Label>().ok())
+                .filter(|l| l.has_css_class("chat-pop-tag"))
+                .collect();
+            if let Some(&expected_provider) = expected_tags.get(opt.id.as_str()) {
+                assert_eq!(
+                    tag_labels.len(),
+                    1,
+                    "duplicate display model {} missing provider tag",
+                    opt.id
+                );
+                assert_eq!(tag_labels[0].text(), expected_provider);
+                // Tag sits right after title label and before any checkmark icon.
+                assert_eq!(
+                    row_children[1],
+                    tag_labels[0].clone().upcast::<gtk4::Widget>()
+                );
+                if large_controls.current_model_id.as_deref() == Some(opt.id.as_str()) {
+                    assert_eq!(
+                        row_children.len(),
+                        3,
+                        "selected duplicate model {} must render [label, tag, check]",
+                        opt.id
+                    );
+                    assert!(row_children[2].has_css_class("chat-pop-check"));
+                }
+            } else {
+                assert!(
+                    tag_labels.is_empty(),
+                    "unique display model {} must not show provider tag",
+                    opt.id
+                );
+            }
+        }
+
+        // ② Filter by model display name (case-insensitive), provider prefix, no-match empty hint, clear, click, and reopen reset.
+        model_search.set_text("NOVA PRO");
+        let visible_nova: Vec<&gtk4::Button> =
+            model_btns.iter().filter(|b| b.is_visible()).collect();
+        assert_eq!(visible_nova.len(), 2);
+        assert_eq!(
+            visible_nova[0].tooltip_text().as_deref(),
+            Some("alpha-cloud/nova-pro")
+        );
+        assert_eq!(
+            visible_nova[1].tooltip_text().as_deref(),
+            Some("beta-api/nova-pro")
+        );
+        assert!(!model_empty.is_visible());
+
+        model_search.set_text("GAMMA-HUB/ORG/PRISM");
+        let visible_prefix: Vec<&gtk4::Button> =
+            model_btns.iter().filter(|b| b.is_visible()).collect();
+        assert_eq!(visible_prefix.len(), 1);
+        assert_eq!(
+            visible_prefix[0].tooltip_text().as_deref(),
+            Some("gamma-hub/org/prism-mini")
+        );
+        assert!(!model_empty.is_visible());
+
+        model_search.set_text("definitely-no-matching-model-999");
+        assert_eq!(model_btns.iter().filter(|b| b.is_visible()).count(), 0);
+        assert!(model_empty.is_visible());
+        assert_eq!(
+            model_empty.text(),
+            i18n::text(i18n::Key::ChatModelNoMatchLabel)
+        );
+
+        model_search.set_text("");
+        assert_eq!(model_btns.iter().filter(|b| b.is_visible()).count(), 120);
+        assert!(!model_empty.is_visible());
+
+        // Filter to a specific duplicate model via provider prefix, click it -> callback receives exact ID & popover closes.
+        model_search.set_text("beta-api/atlas");
+        let visible_target: Vec<&gtk4::Button> =
+            model_btns.iter().filter(|b| b.is_visible()).collect();
+        assert_eq!(visible_target.len(), 1);
+        visible_target[0].emit_clicked();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert_eq!(selected_models.borrow().as_slice(), ["beta-api/atlas-fast"]);
+        assert!(!composer.model_popover().is_visible());
+
+        // Re-opening model_popover automatically clears any stale query, restores all 120 items, and re-scrolls to selected #85.
+        model_search.set_text("stale-before-show");
+        composer.model_btn.popup();
+        pump_gtk_for(std::time::Duration::from_millis(80));
+        assert!(composer.model_popover().is_visible());
+        assert!(model_search.text().is_empty());
+        assert_eq!(model_btns.iter().filter(|b| b.is_visible()).count(), 120);
+        assert!(!model_empty.is_visible());
+        let reopen_vadj = model_scroll.vadjustment();
+        assert!(
+            reopen_vadj.value() > 100.0,
+            "re-opening popover after filter did not re-scroll selected model #85 into view (vadj={}, page={}, upper={})",
+            reopen_vadj.value(),
+            reopen_vadj.page_size(),
+            reopen_vadj.upper(),
+        );
+        composer.model_btn.popdown();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        // Narrow mode combined_popover: model search filters ONLY models and leaves separator + thought section intact.
+        composer.set_stage_width(360);
+        assert!(composer.is_narrow());
+        composer.combined_btn.popup();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            composer.combined_popover().is_visible()
+        });
+        pump_gtk_for(std::time::Duration::from_millis(60));
+        let (comb_min_w, comb_nat_w, _, _) = composer
+            .combined_popover()
+            .measure(gtk4::Orientation::Horizontal, -1);
+        let (comb_min_h, comb_nat_h, _, _) = composer
+            .combined_popover()
+            .measure(gtk4::Orientation::Vertical, -1);
+        let comb_search_h = composer
+            .combined_search_entry()
+            .unwrap()
+            .measure(gtk4::Orientation::Vertical, -1)
+            .1;
+        let comb_scroll_h = composer
+            .combined_popover_scroll()
+            .unwrap()
+            .measure(gtk4::Orientation::Vertical, -1)
+            .1;
+        let comb_child_h = composer
+            .combined_popover()
+            .child()
+            .unwrap()
+            .measure(gtk4::Orientation::Vertical, -1)
+            .1;
+        assert!(
+            comb_min_h > 0 && comb_min_h <= 420 && comb_nat_h > 0 && comb_nat_h <= 420,
+            "combined_popover measured height out of bounds: min_h={comb_min_h}, nat_h={comb_nat_h} (search={comb_search_h}, scroll={comb_scroll_h}, outer={comb_child_h})"
+        );
+        assert!(
+            comb_min_w > 0 && comb_nat_w > 0 && comb_nat_w <= 380,
+            "combined_popover measured width out of bounds: min_w={comb_min_w}, nat_w={comb_nat_w}"
+        );
+        assert!(
+            composer.combined_popover().height() <= 420
+                && composer.combined_popover().width() <= 380,
+            "combined_popover allocated size exceeded cap: {}x{}",
+            composer.combined_popover().width(),
+            composer.combined_popover().height()
+        );
+
+        let combined_search = composer
+            .combined_search_entry()
+            .expect("combined search entry");
+        let combined_empty = composer
+            .combined_empty_label()
+            .expect("combined empty label");
+        let combined_scroll = composer.combined_popover_scroll().expect("combined scroll");
+        assert!(combined_search.is_visible());
+        assert!(
+            combined_scroll.vadjustment().value() > 100.0,
+            "opening combined_popover did not scroll selected model #85 into view (vadj={})",
+            combined_scroll.vadjustment().value()
+        );
+
+        let mut combined_btns = Vec::new();
+        collect_buttons_in_widget(
+            &composer.combined_popover().child().unwrap(),
+            &mut combined_btns,
+        );
+        assert_eq!(combined_btns.len(), 125);
+        let (combined_model_btns, combined_thought_btns) = combined_btns.split_at(120);
+        for (opt, btn) in large_controls.models.iter().zip(combined_model_btns.iter()) {
+            assert_eq!(btn.tooltip_text().as_deref(), Some(opt.id.as_str()));
+        }
+        let mut combined_seps = Vec::new();
+        collect_separators_in_widget(
+            &composer.combined_popover().child().unwrap(),
+            &mut combined_seps,
+        );
+        assert_eq!(combined_seps.len(), 1);
+        let mut combined_labels = Vec::new();
+        collect_labels_in_widget(
+            &composer.combined_popover().child().unwrap(),
+            &mut combined_labels,
+        );
+        let thought_header = combined_labels
+            .iter()
+            .find(|l| l.text() == i18n::text(i18n::Key::ChatThoughtSectionTitle))
+            .expect("thought section header")
+            .clone();
+
+        combined_search.set_text("no-match-in-narrow-popover");
+        assert_eq!(
+            combined_model_btns
+                .iter()
+                .filter(|b| b.is_visible())
+                .count(),
+            0
+        );
+        assert!(combined_empty.is_visible());
+        assert!(combined_seps[0].is_visible());
+        assert!(thought_header.is_visible());
+        assert!(combined_thought_btns.iter().all(|b| b.is_visible()));
+
+        combined_search.set_text("delta-lab/vega");
+        let visible_narrow: Vec<&gtk4::Button> = combined_model_btns
+            .iter()
+            .filter(|b| b.is_visible())
+            .collect();
+        assert_eq!(visible_narrow.len(), 1);
+        assert_eq!(
+            visible_narrow[0].tooltip_text().as_deref(),
+            Some("delta-lab/vega-ultra")
+        );
+        assert!(combined_thought_btns.iter().all(|b| b.is_visible()));
+        visible_narrow[0].emit_clicked();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert_eq!(
+            selected_models.borrow().as_slice(),
+            ["beta-api/atlas-fast", "delta-lab/vega-ultra"]
+        );
+        assert!(!composer.combined_popover().is_visible());
+
+        // Re-opening combined_popover clears old query; clicking thought option still works.
+        composer.combined_btn.popup();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(combined_search.text().is_empty());
+        assert_eq!(
+            combined_model_btns
+                .iter()
+                .filter(|b| b.is_visible())
+                .count(),
+            120
+        );
+        combined_thought_btns[4].emit_clicked();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert_eq!(selected_thoughts.borrow().as_slice(), ["xhigh"]);
+        assert!(!composer.combined_popover().is_visible());
+
+        // ⑤ Short list (3 models) hides search entry; repeated identical set_controls does NOT rebuild buttons.
+        let short_controls = SessionControls {
+            models: (1..=3)
+                .map(|i| ModelOption {
+                    id: format!("short-provider/model-{i}"),
+                    name: format!("Short Model {i}"),
+                    description: None,
+                    thought_levels: vec![],
+                    default_thought_level_id: None,
+                })
+                .collect(),
+            thought_levels: vec![],
+            current_model_id: Some("short-provider/model-1".into()),
+            current_thought_level_id: None,
+            model_config_id: None,
+            thought_level_config_id: None,
+        };
+        composer.set_controls(&short_controls, None);
+        assert!(
+            !composer
+                .model_search_entry()
+                .expect("short model search")
+                .is_visible()
+        );
+        assert!(
+            !composer
+                .combined_search_entry()
+                .expect("short combined search")
+                .is_visible()
+        );
+        let mut short_before = Vec::new();
+        collect_buttons_in_widget(
+            &composer.model_popover().child().unwrap(),
+            &mut short_before,
+        );
+        assert_eq!(short_before.len(), 3);
+        let mut short_combined_before = Vec::new();
+        collect_buttons_in_widget(
+            &composer.combined_popover().child().unwrap(),
+            &mut short_combined_before,
+        );
+        assert_eq!(short_combined_before.len(), 3);
+
+        composer.set_controls(&short_controls, None);
+        let mut short_after = Vec::new();
+        collect_buttons_in_widget(&composer.model_popover().child().unwrap(), &mut short_after);
+        let mut short_combined_after = Vec::new();
+        collect_buttons_in_widget(
+            &composer.combined_popover().child().unwrap(),
+            &mut short_combined_after,
+        );
+        assert_eq!(short_before, short_after);
+        assert_eq!(short_combined_before, short_combined_after);
+
+        drop(short_before);
+        drop(short_after);
+        drop(short_combined_before);
+        drop(short_combined_after);
+        drop(model_btns);
+        drop(combined_btns);
+        drop(combined_seps);
+        drop(combined_labels);
+        drop(thought_header);
+        drop(model_search);
+        drop(model_empty);
+        drop(model_scroll);
+        drop(combined_search);
+        drop(combined_empty);
+        drop(combined_scroll);
+        win.close();
+        drop(composer);
+        pump_gtk_for(std::time::Duration::from_millis(50));
+        assert!(
+            weak_composer.upgrade().is_none(),
+            "ChatComposer leaked strong reference cycle after popover rebuild and close"
+        );
+
+        // ④ SearchEntry focused while ChatSessionView is Running: Esc must NOT cancel turn, stop-search closes popover.
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-popover-esc".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        let app_win = libadwaita::ApplicationWindow::builder()
+            .default_width(760)
+            .default_height(520)
+            .content(&view.widget)
+            .build();
+        app_win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            view.widget.is_mapped()
+        });
+
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ControlsUpdated(
+            large_controls.clone(),
+        )));
+        view.composer().set_ready(true);
+
+        // Wide model_popover Esc & stop-search check.
+        view.composer().model_btn.popup();
+        let esc_search = view
+            .composer()
+            .model_search_entry()
+            .expect("view model search");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            view.composer().model_popover().is_visible()
+                && widget_has_focus_within(esc_search.upcast_ref())
+        });
+        view.set_session_state_for_test(SessionState::Running);
+        assert!(view.has_visible_popover());
+        assert_eq!(
+            view.handle_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(view.cancel_count(), 0);
+        esc_search.emit_by_name::<()>("stop-search", &[]);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(!view.composer().model_popover().is_visible());
+        assert!(!view.has_visible_popover());
+        assert_eq!(view.cancel_count(), 0);
+
+        // Narrow combined_popover Esc & stop-search check.
+        view.composer().set_stage_width(360);
+        view.composer().combined_btn.popup();
+        let narrow_esc_search = view
+            .composer()
+            .combined_search_entry()
+            .expect("view combined search");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            view.composer().combined_popover().is_visible()
+                && widget_has_focus_within(narrow_esc_search.upcast_ref())
+        });
+        assert!(view.has_visible_popover());
+        assert_eq!(
+            view.handle_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(view.cancel_count(), 0);
+        narrow_esc_search.emit_by_name::<()>("stop-search", &[]);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(!view.composer().combined_popover().is_visible());
+        assert!(!view.has_visible_popover());
+        assert_eq!(view.cancel_count(), 0);
+
+        view.teardown();
+        app_win.close();
+        pump_gtk_for(std::time::Duration::from_millis(50));
+    });
+}
