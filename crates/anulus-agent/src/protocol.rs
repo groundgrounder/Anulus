@@ -1,5 +1,6 @@
 mod acp;
 mod codex;
+pub(crate) mod controls;
 
 use crate::*;
 use serde_json::{Map, Value, json};
@@ -37,7 +38,6 @@ pub(crate) enum Update {
     },
     Usage(TurnUsage),
     Finished(Finish),
-    Model(ModelId),
 }
 
 #[derive(Default)]
@@ -115,8 +115,11 @@ impl Choice {
 }
 
 impl Protocol {
-    pub fn new(config: &SessionConfig) -> RuntimeResult<Self> {
-        if config.adapter == Adapter::Acp && config.permission_mode == PermissionMode::ReadOnly {
+    pub fn new(config: &SessionConfig, externally_read_only: bool) -> RuntimeResult<Self> {
+        if config.adapter == Adapter::Acp
+            && config.permission_mode == PermissionMode::ReadOnly
+            && !externally_read_only
+        {
             // ACP does not declare a portable sandbox or promise to ask approval
             // before mutations. Denying requests alone cannot enforce read-only.
             return Err(RuntimeError::new(
@@ -214,7 +217,7 @@ impl Protocol {
         resume: Option<&EngineSessionId>,
     ) -> RuntimeResult<SessionIdentity> {
         let (id, model) = match self.adapter {
-            Adapter::Acp => (string(&result["sessionId"]), acp::model(result)),
+            Adapter::Acp => (string(&result["sessionId"]), None),
             Adapter::Codex => (string(&result["thread"]["id"]), model_id(&result["model"])),
         };
         let id = id
@@ -282,13 +285,6 @@ pub(crate) fn acp_finished(result: &Value) -> RuntimeResult<Finish> {
     acp::finished(result)
 }
 
-pub(crate) fn acp_model(result: &Value) -> Option<ModelId> {
-    acp::model(result).or_else(|| model_id(&result["currentModelId"]))
-}
-
-pub(crate) fn acp_model_config_id(result: &Value) -> Option<String> {
-    acp::model_config_id(result)
-}
 pub(crate) fn codex_updates(method: &str, params: &Value) -> RuntimeResult<Vec<Update>> {
     codex::updates(method, params)
 }

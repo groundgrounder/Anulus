@@ -1,0 +1,137 @@
+use super::{MAX_ITEMS, MAX_TEXT};
+use crate::{ReplayedEntry, ReplayedEntryKind};
+use serde_json::Value;
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct Replay {
+    pub entries: Vec<ReplayedEntry>,
+    tools: HashMap<String, usize>,
+    bytes: usize,
+    tool_blocks: usize,
+    text_open: bool,
+}
+
+impl Replay {
+    pub fn capture(&mut self, update: &Value) {
+        let kind = match update["sessionUpdate"].as_str() {
+            Some("user_message_chunk") => ReplayedEntryKind::UserMessage,
+            Some("agent_message_chunk") => ReplayedEntryKind::AgentMessage,
+            Some("agent_thought_chunk") => ReplayedEntryKind::AgentThought,
+            Some("tool_call" | "tool_call_update") => {
+                self.text_open = false;
+                self.tool(update);
+                return;
+            }
+            _ => return,
+        };
+        let Some(text) = text_content(&update["content"]) else {
+            return;
+        };
+        if self.text_open
+            && let Some(last) = self.entries.last_mut()
+            && last.kind == kind
+            && let Some(body) = last.text.as_mut()
+        {
+            append(body, text, &mut self.bytes);
+            return;
+        }
+        if self.entries.len() >= MAX_ITEMS {
+            return;
+        }
+        let id = format!("message-{}", self.entries.len());
+        if self.bytes + id.len() >= MAX_TEXT {
+            return;
+        }
+        let mut body = String::new();
+        let mut bytes = self.bytes + id.len();
+        append(&mut body, text, &mut bytes);
+        if !body.is_empty() {
+            self.bytes = bytes;
+            self.text_open = true;
+            self.entries.push(ReplayedEntry {
+                kind,
+                id,
+                text: Some(body),
+                tool_kind: None,
+                title: None,
+                status: None,
+                content: vec![],
+            });
+        }
+    }
+
+    fn tool(&mut self, update: &Value) {
+        let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let index = match self.tools.get(id) {
+            Some(index) => *index,
+            None => {
+                let id_bytes = id.len() * 2;
+                if self.entries.len() >= MAX_ITEMS || self.bytes + id_bytes > MAX_TEXT {
+                    return;
+                }
+                let index = self.entries.len();
+                self.tools.insert(id.to_owned(), index);
+                self.bytes += id_bytes;
+                self.entries.push(ReplayedEntry {
+                    kind: ReplayedEntryKind::Tool,
+                    id: id.to_owned(),
+                    text: None,
+                    tool_kind: None,
+                    title: None,
+                    status: None,
+                    content: vec![],
+                });
+                index
+            }
+        };
+        let entry = &mut self.entries[index];
+        for (field, target) in [
+            ("kind", &mut entry.tool_kind),
+            ("title", &mut entry.title),
+            ("status", &mut entry.status),
+        ] {
+            if let Some(value) = update[field].as_str() {
+                self.bytes -= target.as_ref().map_or(0, String::len);
+                let mut bounded = String::new();
+                append(&mut bounded, value, &mut self.bytes);
+                *target = (!bounded.is_empty()).then_some(bounded);
+            }
+        }
+        if let Some(content) = update["content"].as_array() {
+            self.bytes -= entry.content.iter().map(String::len).sum::<usize>();
+            self.tool_blocks -= entry.content.len();
+            entry.content = Vec::new();
+            for text in content
+                .iter()
+                .filter_map(|block| text_content(&block["content"]))
+                .filter(|text| !text.is_empty())
+                .take(MAX_ITEMS - self.tool_blocks)
+            {
+                let mut bounded = String::new();
+                append(&mut bounded, text, &mut self.bytes);
+                if bounded.is_empty() {
+                    break;
+                }
+                entry.content.push(bounded);
+                self.tool_blocks += 1;
+            }
+        }
+    }
+}
+
+fn text_content(content: &Value) -> Option<&str> {
+    if content["type"] == "text" {
+        content["text"].as_str()
+    } else {
+        None
+    }
+}
+
+fn append(target: &mut String, text: &str, bytes: &mut usize) {
+    let end = text.floor_char_boundary(text.len().min(MAX_TEXT - *bytes));
+    target.push_str(&text[..end]);
+    *bytes += end;
+}

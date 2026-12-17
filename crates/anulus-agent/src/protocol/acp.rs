@@ -52,23 +52,6 @@ pub(super) fn open(
     Ok((method, params))
 }
 
-pub(super) fn model(result: &Value) -> Option<ModelId> {
-    model_id(&result["models"]["currentModelId"])
-        .or_else(|| model_options(result).find_map(|option| model_id(&option["currentValue"])))
-}
-
-fn model_options(result: &Value) -> impl Iterator<Item = &Value> {
-    result["configOptions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|option| option["category"] == "model")
-}
-
-pub(super) fn model_config_id(result: &Value) -> Option<String> {
-    model_options(result).find_map(|option| string(&option["id"]))
-}
-
 pub(super) fn updates(params: &Value) -> Vec<Update> {
     let update = &params["update"];
     match update["sessionUpdate"].as_str() {
@@ -116,7 +99,6 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
                 .into_iter()
                 .collect()
         }
-        Some("config_option_update") => model(update).map(Update::Model).into_iter().collect(),
         _ => vec![],
     }
 }
