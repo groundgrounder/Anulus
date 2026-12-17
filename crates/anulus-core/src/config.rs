@@ -578,6 +578,35 @@ impl Config {
         })
     }
 
+    pub(crate) fn validate_settings_and_engines(
+        &self,
+        settings: &RuntimeSettings,
+        engines: &BTreeMap<String, EngineConfig>,
+    ) -> Result<(), ConfigError> {
+        validate_editor(settings.external_editor.as_deref())?;
+        validate_engines(engines, &self.profiles, &settings.proxy)
+    }
+
+    /// Atomically update runtime settings and engine configurations together after full validation.
+    pub fn save_settings_and_engines(
+        path: &Path,
+        home: &Path,
+        settings: &RuntimeSettings,
+        engines: &BTreeMap<String, EngineConfig>,
+    ) -> Result<(), ConfigError> {
+        Self::save_table(path, home, |document| {
+            let keys = toml::Value::try_from(settings).map_err(ConfigError::Serialize)?;
+            let toml::Value::Table(keys) = keys else {
+                return Err(ConfigError::Invalid("settings must be a table".into()));
+            };
+            let engines_table = toml::Value::try_from(engines)?;
+            document.remove("external_editor");
+            document.extend(keys);
+            document.insert("engines".to_owned(), engines_table);
+            Ok(())
+        })
+    }
+
     fn save_table(
         path: &Path,
         home: &Path,
@@ -712,6 +741,10 @@ impl Config {
     }
 }
 
+pub fn is_valid_engine_id(value: &str) -> bool {
+    identifier(value)
+}
+
 pub(crate) fn nonblank(value: &str) -> bool {
     !value.trim().is_empty() && !value.contains('\0')
 }
@@ -723,4 +756,153 @@ fn id_and_candidate_valid(
     engines.contains_key(&candidate.engine)
         && candidate.model.as_deref().is_none_or(nonblank)
         && candidate.model_family.as_deref().is_none_or(nonblank)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config_toml() -> &'static str {
+        r#"
+confirm_before_dispatch = true
+
+[level1]
+id = "daily"
+path = "root"
+
+[[level2]]
+id = "studio"
+path = "area"
+
+[engines.primary]
+program = "agy"
+adapter = "agy"
+home_mode = "native"
+read_only_args = ["--ro"]
+enforce_landlock = false
+model_arg = "--legacy-model"
+default_family = "gemini"
+protocol = "acp"
+protocol_args = ["acp"]
+protocol_read_only_args = ["--plan-only"]
+protocol_model_arg = "--model"
+protocol_permission_mode = "interactive"
+
+[engines.secondary]
+program = "codex"
+protocol = "codex"
+protocol_args = ["app-server", "--stdio"]
+codex_sandbox = "workspace-write"
+codex_approval_policy = "on-request"
+
+[profiles]
+general = [{ engine = "primary" }]
+
+[proxy]
+strict_direct = true
+default_profile = "local"
+
+[proxy.profiles.local.env]
+HTTP_PROXY = "http://127.0.0.1:9"
+
+[[proxy.rules]]
+engines = ["secondary"]
+profile = "local"
+"#
+    }
+
+    #[test]
+    fn save_settings_and_engines_handles_joint_add_remove_profile_guard_and_advanced_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, sample_config_toml()).unwrap();
+
+        let loaded = Config::load(&path, &home).unwrap();
+        assert!(is_valid_engine_id("my_tool-1.0"));
+        assert!(!is_valid_engine_id(""));
+        assert!(!is_valid_engine_id(".."));
+        assert!(!is_valid_engine_id("bad/name"));
+        assert!(!is_valid_engine_id("bad name"));
+
+        // 1. Jointly add a new engine AND reference it from a new proxy rule in one atomic save.
+        let mut settings = loaded.runtime_settings();
+        let mut engines = loaded.engines.clone();
+        engines.insert(
+            "omp".into(),
+            EngineConfig {
+                program: "omp".into(),
+                adapter: Some(EngineAdapter::Omp),
+                home_mode: None,
+                read_only_args: Vec::new(),
+                enforce_landlock: None,
+                model_arg: None,
+                default_family: None,
+                protocol: Some(ProtocolKind::Acp),
+                protocol_args: vec!["--mode=acp".into()],
+                protocol_read_only_args: Vec::new(),
+                protocol_model_arg: None,
+                protocol_env: BTreeMap::new(),
+                protocol_env_unset: Vec::new(),
+                protocol_permission_mode: None,
+                codex_sandbox: None,
+                codex_approval_policy: None,
+            },
+        );
+        settings.proxy.rules.push(ProxyRule {
+            engines: vec!["omp".into()],
+            model_families: Vec::new(),
+            models: Vec::new(),
+            profile: Some("local".into()),
+            enabled: true,
+        });
+        settings.confirm_before_dispatch = false;
+        loaded
+            .validate_settings_and_engines(&settings, &engines)
+            .unwrap();
+        Config::save_settings_and_engines(&path, &home, &settings, &engines).unwrap();
+
+        let after_add = Config::load(&path, &home).unwrap();
+        assert!(!after_add.confirm_before_dispatch);
+        assert!(after_add.engines.contains_key("omp"));
+        assert_eq!(after_add.proxy.rules.len(), 2);
+        // Unexposed advanced fields on `primary` and `secondary` remained intact.
+        assert_eq!(after_add.engines["primary"], loaded.engines["primary"]);
+        assert_eq!(after_add.engines["secondary"], loaded.engines["secondary"]);
+
+        // 2. Jointly delete `secondary` AND remove its proxy rule in one atomic save.
+        let mut settings = after_add.runtime_settings();
+        let mut engines = after_add.engines.clone();
+        engines.remove("secondary");
+        settings
+            .proxy
+            .rules
+            .retain(|rule| !rule.engines.iter().any(|name| name == "secondary"));
+        after_add
+            .validate_settings_and_engines(&settings, &engines)
+            .unwrap();
+        Config::save_settings_and_engines(&path, &home, &settings, &engines).unwrap();
+
+        let after_remove = Config::load(&path, &home).unwrap();
+        assert!(!after_remove.engines.contains_key("secondary"));
+        assert_eq!(after_remove.proxy.rules.len(), 1);
+        assert_eq!(after_remove.proxy.rules[0].engines, ["omp"]);
+
+        // 3. Removing `primary` (still referenced by `profiles.general`) fails with 0 disk mutation.
+        let before_bytes = fs::read(&path).unwrap();
+        let mut broken_engines = after_remove.engines.clone();
+        broken_engines.remove("primary");
+        let broken_settings = after_remove.runtime_settings();
+        assert!(
+            after_remove
+                .validate_settings_and_engines(&broken_settings, &broken_engines)
+                .is_err()
+        );
+        assert!(
+            Config::save_settings_and_engines(&path, &home, &broken_settings, &broken_engines)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before_bytes);
+    }
 }

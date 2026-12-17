@@ -143,6 +143,27 @@ impl AnulusHost {
         Ok(())
     }
 
+    /// Jointly validate and atomically persist runtime settings and engine configurations.
+    pub fn update_settings_and_engines(
+        &self,
+        settings: RuntimeSettings,
+        engines: BTreeMap<String, crate::config::EngineConfig>,
+        path: Option<&Path>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .config
+            .validate_settings_and_engines(&settings, &engines)
+            .map_err(HostError::operation)?;
+        if let Some(path) = path {
+            Config::save_settings_and_engines(path, state.config.home_dir(), &settings, &engines)
+                .map_err(HostError::operation)?;
+        }
+        state.config.engines = engines;
+        state.config.apply_runtime_settings(settings);
+        Ok(())
+    }
+
     pub fn record_human_event(
         &self,
         workspace: &str,
