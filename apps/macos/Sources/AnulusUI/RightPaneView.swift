@@ -1,8 +1,10 @@
 import AnulusCore
+import AppKit
 import SwiftUI
 
 /// Right pane: single-file workspace browser, pure-icon `pencil`↔`book` mode toggle + external open
-/// inside one Liquid Glass capsule, and clean preview/source slots with target-line navigation.
+/// inside one Liquid Glass capsule, mirrored `sidebar.right` collapse button, native Core Text/Mermaid
+/// preview, and lightweight AppKit source editor with external modification conflict detection.
 public struct RightPaneView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -46,6 +48,41 @@ public struct RightPaneView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxHeight: .infinity)
+        .task(id: inspector.document?.url) {
+            guard inspector.document != nil else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { break }
+                _ = inspector.checkForExternalChanges()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            _ = inspector.checkForExternalChanges()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            _ = inspector.checkForExternalChanges()
+        }
+        .alert(
+            L10n.string("inspector.unsaved.title"),
+            isPresented: Binding(
+                get: { inspector.pendingUnsavedAction != nil },
+                set: { presented in
+                    if !presented { inspector.cancelPendingAction() }
+                }
+            )
+        ) {
+            Button(L10n.string("action.save")) {
+                inspector.resolvePendingAction(saveFirst: true)
+            }
+            Button(L10n.string("action.discard"), role: .destructive) {
+                inspector.resolvePendingAction(saveFirst: false)
+            }
+            Button(L10n.string("action.cancel"), role: .cancel) {
+                inspector.cancelPendingAction()
+            }
+        } message: {
+            Text(L10n.string("inspector.unsaved.message"))
+        }
     }
 
     private var topBar: some View {
@@ -53,8 +90,14 @@ public struct RightPaneView: View {
             HStack(spacing: 5) {
                 if inspector.showsBackButton {
                     InspectorBackButton(dark: dark, increasedContrast: increasedContrast) {
-                        inspector.navigateBack()
+                        inspector.requestNavigateBack()
                     }
+                }
+                if inspector.isDirty {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6.5, height: 6.5)
+                        .accessibilityLabel(L10n.string("inspector.unsaved_badge"))
                 }
                 Text(inspector.headerTitle)
                     .font(.system(size: 12.5, weight: .semibold))
@@ -141,7 +184,7 @@ public struct RightPaneView: View {
                             dark: dark,
                             increasedContrast: increasedContrast
                         ) {
-                            inspector.openEntry(entry)
+                            inspector.requestOpenEntry(entry)
                         }
                     }
                 }
@@ -158,14 +201,16 @@ public struct RightPaneView: View {
             if let error = inspector.errorMessage {
                 inspectorErrorPlaceholder(error)
             } else if let doc = inspector.document {
-                let ext = doc.url.pathExtension.lowercased()
-                let isMermaid = ext == "mmd" || ext == "mermaid"
+                let previewText = inspector.draftText.isEmpty ? doc.text : inspector.draftText
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 12) {
-                        if doc.isMarkdown || isMermaid {
+                        if inspector.hasExternalConflict {
+                            externalConflictBanner
+                        }
+                        if doc.isMarkdown || doc.isMermaid {
                             MarkdownSurfaceView(
-                                source: doc.text,
-                                mmd: isMermaid,
+                                source: previewText,
+                                mmd: doc.isMermaid,
                                 dark: dark,
                                 increasedContrast: increasedContrast,
                                 compact: false,
@@ -175,7 +220,7 @@ public struct RightPaneView: View {
                             )
                         } else {
                             ScrollView(.horizontal, showsIndicators: true) {
-                                Text(SyntaxHighlighterBridge.attributedCode(doc.text, language: doc.language, dark: dark))
+                                Text(SyntaxHighlighterBridge.attributedCode(previewText, language: doc.language, dark: dark))
                                     .font(.system(size: 12, design: .monospaced))
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -191,7 +236,7 @@ public struct RightPaneView: View {
         }
     }
 
-    // MARK: - View 3: Source View Slot (Line-Numbered + Syntax Tokens + Target Line Highlight)
+    // MARK: - View 3: Lightweight AppKit Source Editor & Conflict Banner
 
     private var fileSourceSlotView: some View {
         Group {
@@ -199,18 +244,40 @@ public struct RightPaneView: View {
                 inspectorErrorPlaceholder(error)
             } else if let doc = inspector.document {
                 VStack(spacing: 0) {
-                    HStack {
-                        Text(L10n.format("inspector.source_meta", Int64(doc.lines.count)))
+                    HStack(spacing: 8) {
+                        Text(L10n.format("inspector.source_meta", Int64(inspector.draftLineCount)))
                             .font(.system(size: 11))
                             .monospacedDigit()
                             .foregroundStyle(.tertiary)
-                        Spacer()
+
+                        if inspector.isDirty {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(Color.accentColor)
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(L10n.string("inspector.unsaved_badge"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .accessibilityIdentifier("inspector-dirty-indicator")
+                        }
+
                         if let line = doc.highlightedLine {
                             Text(L10n.format("inspector.line_indicator", Int64(line)))
                                 .font(.system(size: 11, weight: .medium))
                                 .monospacedDigit()
                                 .foregroundStyle(Color.accentColor)
                         }
+
+                        Spacer(minLength: 4)
+
+                        Button(L10n.string("action.save")) {
+                            _ = inspector.saveCurrentDocument()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(!inspector.canSave)
+                        .accessibilityIdentifier("inspector-save-button")
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
@@ -220,48 +287,111 @@ public struct RightPaneView: View {
                             .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
                     }
 
-                    ScrollViewReader { proxy in
-                        ScrollView([.vertical, .horizontal]) {
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                ForEach(Array(doc.lines.enumerated()), id: \.offset) { idx, lineText in
-                                    let lineNumber = idx + 1
-                                    let highlighted = doc.highlightedLine == lineNumber
-                                    HStack(alignment: .firstTextBaseline, spacing: 0) {
-                                        Text("\(lineNumber)")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .monospacedDigit()
-                                            .foregroundStyle(highlighted ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.tertiary))
-                                            .frame(width: 38, alignment: .trailing)
-                                            .padding(.trailing, 10)
-
-                                        Text(SyntaxHighlighterBridge.attributedCode(lineText, language: doc.language, dark: dark))
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                            .textSelection(.enabled)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.trailing, 16)
-                                    .padding(.vertical, 2)
-                                    .background(highlighted ? Color.accentColor.opacity(dark ? 0.18 : 0.11) : .clear)
-                                    .id("source-line-\(lineNumber)")
-                                }
+                    if let saveError = inspector.saveErrorMessage {
+                        HStack(spacing: 7) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(ChromePalette.danger(dark: dark))
+                            Text(saveError)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                inspector.dismissSaveError()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
                             }
-                            .frame(minWidth: 320, alignment: .leading)
-                            .padding(.vertical, 8)
+                            .buttonStyle(.plain)
+                            .help(L10n.string("action.dismiss"))
+                            .accessibilityLabel(L10n.string("action.dismiss"))
                         }
-                        .defaultScrollAnchor(.topLeading)
-                        .task(id: inspector.scrollRequestCounter) {
-                            if let line = doc.highlightedLine, doc.lines.count > 30 {
-                                await Task.yield()
-                                proxy.scrollTo("source-line-\(line)", anchor: .center)
-                            }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
+                        .overlay(alignment: .bottom) {
+                            Rectangle()
+                                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
                         }
                     }
+
+                    if inspector.hasExternalConflict {
+                        externalConflictBanner
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .overlay(alignment: .bottom) {
+                                Rectangle()
+                                    .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                                    .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+                            }
+                    }
+
+                    SourceEditorTextView(
+                        text: $inspector.draftText,
+                        language: doc.language,
+                        highlightedLine: doc.highlightedLine,
+                        documentLoadToken: inspector.documentLoadToken,
+                        scrollRequestCounter: inspector.scrollRequestCounter,
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        onSave: {
+                            _ = inspector.saveCurrentDocument()
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .background(ChromePalette.canvasBackground(dark: dark))
             }
         }
+    }
+
+    private var externalConflictBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(ChromePalette.amber(dark: dark))
+                    .padding(.top, 1)
+                Text(L10n.string("inspector.conflict.message"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack(spacing: 8) {
+                Button(L10n.string("inspector.conflict.reload")) {
+                    inspector.reloadFromDisk()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .accessibilityIdentifier("inspector-conflict-reload")
+
+                Button(L10n.string("inspector.conflict.overwrite")) {
+                    _ = inspector.overwriteSave()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityIdentifier("inspector-conflict-overwrite")
+            }
+            .padding(.leading, 19)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                .fill(ChromePalette.amber(dark: dark).opacity(dark ? 0.16 : 0.09))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                .strokeBorder(
+                    ChromePalette.amber(dark: dark).opacity(dark ? 0.34 : 0.24),
+                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                )
+        )
+        .accessibilityIdentifier("inspector-conflict-banner")
     }
 
     private func inspectorErrorPlaceholder(_ message: String) -> some View {

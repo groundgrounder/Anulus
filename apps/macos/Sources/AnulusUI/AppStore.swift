@@ -85,6 +85,9 @@ public final class AppStore {
         if let lang = launchOptions.language, !lang.isEmpty {
             L10n.configure(language: lang)
         }
+        self.inspector.onSaved = { [weak self] in
+            self?.showToast(L10n.string("toast.saved"))
+        }
     }
 
     public var activeSession: SessionStore? {
@@ -422,15 +425,24 @@ public final class AppStore {
 
     public func browseWorkspace(_ workspace: WorkspaceOverviewInfo) {
         rightInspectorVisible = true
-        inspector.browseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
+        inspector.requestBrowseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
     }
 
     public func openWorkspaceLink(_ destination: String, relativeTo baseDirOverride: String? = nil) {
         let baseDir = baseDirOverride ?? activeSessionOverview?.cwd ?? inspector.rootURL?.path
         rightInspectorVisible = true
-        if !inspector.openLink(destination: destination, baseDir: baseDir, homeDir: launchOptions.homeDir) {
+        if !inspector.openLink(
+            destination: destination,
+            baseDir: baseDir,
+            homeDir: launchOptions.homeDir,
+            respectUnsavedGuard: true
+        ) {
             showToast(L10n.string("inspector.file_read_error"))
         }
+    }
+
+    public func saveInspectedFile() {
+        _ = inspector.saveCurrentDocument()
     }
 
     public func openCurrentFileExternally() {

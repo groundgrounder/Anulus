@@ -37,6 +37,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "拒绝" } }
       }
     },
+    "action.discard": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Discard Changes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "放弃更改" } }
+      }
+    },
     "action.dismiss": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Dismiss" } },
@@ -77,6 +83,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Return to Parent" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "返回上级" } }
+      }
+    },
+    "action.save": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Save" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "保存" } }
       }
     },
     "action.send": {
@@ -607,10 +619,34 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "返回文件夹" } }
       }
     },
+    "inspector.conflict.message": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This file changed on disk. Reload from disk or overwrite with your edits." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件已在磁盘上被修改。请从磁盘重新加载，或覆盖保存当前编辑。" } }
+      }
+    },
+    "inspector.conflict.overwrite": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Overwrite Save" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "覆盖保存" } }
+      }
+    },
+    "inspector.conflict.reload": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reload from Disk" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "从磁盘重新加载" } }
+      }
+    },
     "inspector.edit_source": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Edit Source" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "编辑源码" } }
+      }
+    },
+    "inspector.editor.accessibility_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Source editor" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "源码编辑器" } }
       }
     },
     "inspector.external_open": {
@@ -629,6 +665,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Could not read file. Check the path and permissions." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法读取文件。请检查路径和权限。" } }
+      }
+    },
+    "inspector.file_save_error": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Could not save file. Check file permissions." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存文件。请检查文件权限。" } }
       }
     },
     "inspector.file_too_large": {
@@ -671,6 +713,24 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "UTF-8 · %lld lines" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "UTF-8 · %lld 行" } }
+      }
+    },
+    "inspector.unsaved.message": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This file has unsaved edits. Save before leaving?" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "当前文件有未保存的编辑。是否先保存再离开？" } }
+      }
+    },
+    "inspector.unsaved.title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unsaved Changes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未保存的更改" } }
+      }
+    },
+    "inspector.unsaved_badge": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Edited" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未保存" } }
       }
     },
     "inspector.collapse": {
@@ -767,6 +827,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Reload Configuration" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新加载配置" } }
+      }
+    },
+    "menu.save_file": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Save File" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "保存文件" } }
       }
     },
     "menu.settings": {
@@ -923,6 +989,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Quit Anulus?" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "退出 Anulus" } }
+      }
+    },
+    "quit.alert.unsaved_message": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "There are unsaved file edits or running tasks. Quitting will discard unsaved changes and terminate active tasks." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仍有未保存的文件编辑或运行中的任务。退出会放弃未保存内容并中止正在进行的任务。" } }
       }
     },
     "role.handoff": {
@@ -1253,6 +1325,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Queued message withdrawn" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "已撤回排队消息" } }
+      }
+    },
+    "toast.saved": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Saved" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已保存" } }
       }
     },
     "toast.session_created": {

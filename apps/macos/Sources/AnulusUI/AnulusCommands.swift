@@ -38,7 +38,7 @@ public struct AnulusCommands: Commands {
             .keyboardShortcut("q", modifiers: .command)
         }
 
-        // 2. File Menu (New Session Cmd+N, Reload Cmd+R, Close Window Cmd+W)
+        // 2. File Menu (New Session Cmd+N, Reload Cmd+R, Save File Cmd+S, Close Window Cmd+W)
         CommandGroup(replacing: .newItem) {
             Button(L10n.string("menu.new_session")) {
                 store.presentNewSessionSheet()
@@ -52,6 +52,14 @@ public struct AnulusCommands: Commands {
             .keyboardShortcut("r", modifiers: .command)
         }
         CommandGroup(replacing: .saveItem) {
+            Button(L10n.string("menu.save_file")) {
+                store.saveInspectedFile()
+            }
+            .keyboardShortcut("s", modifiers: .command)
+            .disabled(!store.inspector.canSave)
+
+            Divider()
+
             Button(L10n.string("menu.close_window")) {
                 NSApp.keyWindow?.performClose(nil)
             }
@@ -105,8 +113,11 @@ public struct AnulusCommands: Commands {
 
 /// Pure close/termination confirmation decision helper (testable without UI popups).
 public enum WindowCloseGuard {
-    public nonisolated static func requiresConfirmation(hasRunningWork: Bool) -> Bool {
-        hasRunningWork
+    public nonisolated static func requiresConfirmation(
+        hasRunningWork: Bool,
+        hasUnsavedFile: Bool = false
+    ) -> Bool {
+        hasRunningWork || hasUnsavedFile
     }
 }
 
@@ -162,11 +173,17 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard !confirmedTermination,
               let store,
-              WindowCloseGuard.requiresConfirmation(hasRunningWork: store.hasRunningWork()) else {
+              WindowCloseGuard.requiresConfirmation(
+                hasRunningWork: store.hasRunningWork(),
+                hasUnsavedFile: store.inspector.isDirty
+              ) else {
             store?.shutdown()
             return true
         }
-        if presentRunningWorkAlert(attachedTo: sender) {
+        if presentCloseWarningAlert(
+            hasUnsavedFile: store.inspector.isDirty,
+            attachedTo: sender
+        ) {
             confirmedTermination = true
             store.shutdown()
             return true
@@ -182,11 +199,17 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         guard let store else {
             return .terminateNow
         }
-        if !WindowCloseGuard.requiresConfirmation(hasRunningWork: store.hasRunningWork()) {
+        if !WindowCloseGuard.requiresConfirmation(
+            hasRunningWork: store.hasRunningWork(),
+            hasUnsavedFile: store.inspector.isDirty
+        ) {
             store.shutdown()
             return .terminateNow
         }
-        if presentRunningWorkAlert(attachedTo: mainWindow) {
+        if presentCloseWarningAlert(
+            hasUnsavedFile: store.inspector.isDirty,
+            attachedTo: mainWindow
+        ) {
             confirmedTermination = true
             store.shutdown()
             return .terminateNow
@@ -198,11 +221,13 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         true
     }
 
-    private func presentRunningWorkAlert(attachedTo window: NSWindow?) -> Bool {
+    private func presentCloseWarningAlert(hasUnsavedFile: Bool, attachedTo window: NSWindow?) -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L10n.string("quit.alert.title")
-        alert.informativeText = L10n.string("quit.alert.message")
+        alert.informativeText = hasUnsavedFile
+            ? L10n.string("quit.alert.unsaved_message")
+            : L10n.string("quit.alert.message")
         alert.addButton(withTitle: L10n.string("action.quit"))
         alert.addButton(withTitle: L10n.string("action.cancel"))
         _ = window

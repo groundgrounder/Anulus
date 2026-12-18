@@ -187,7 +187,7 @@ public final class ChatEscapeRouter: NSObject {
     }
 
     private static func isExternalControl(_ view: NSView) -> Bool {
-        if view is NSSearchField || view is NSTextField {
+        if view is NSSearchField || view is NSTextField || view is SourceEditorNSTextView {
             return true
         }
         if let textView = view as? NSTextView,

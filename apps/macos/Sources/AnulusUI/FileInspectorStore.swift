@@ -14,9 +14,56 @@ public struct FileDirectoryEntry: Identifiable, Equatable, Sendable {
     public let name: String
     public let isDirectory: Bool
     public let sizeBytes: Int64
+
+    public init(url: URL, name: String, isDirectory: Bool, sizeBytes: Int64) {
+        self.url = url
+        self.name = name
+        self.isDirectory = isDirectory
+        self.sizeBytes = sizeBytes
+    }
 }
 
-/// Extension slot for rich Core Text / Core Graphics reading preview (completed in the next milestone).
+/// Disk fingerprint combining modification time, byte size, and FNV-1a 64-bit content hash.
+public struct FileDiskFingerprint: Equatable, Sendable {
+    public let modificationDate: Date?
+    public let sizeBytes: Int64
+    public let contentHash: UInt64
+
+    public init(modificationDate: Date?, sizeBytes: Int64, contentHash: UInt64) {
+        self.modificationDate = modificationDate
+        self.sizeBytes = sizeBytes
+        self.contentHash = contentHash
+    }
+
+    public nonisolated static func compute(data: Data, modificationDate: Date?) -> FileDiskFingerprint {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return FileDiskFingerprint(
+            modificationDate: modificationDate,
+            sizeBytes: Int64(data.count),
+            contentHash: hash
+        )
+    }
+}
+
+public enum ExternalFileChangeResult: Equatable, Sendable {
+    case unchanged
+    case silentlyReloaded
+    case conflictDetected
+    case unavailable
+}
+
+public enum PendingInspectorAction: Equatable, Sendable {
+    case navigateBack
+    case openEntry(FileDirectoryEntry)
+    case openFile(url: URL, line: Int?, preferredMode: InspectorViewMode?)
+    case browseWorkspace(path: String, displayName: String, switchToFiles: Bool)
+}
+
+/// Snapshot of an inspected file with baseline disk fingerprint for external-change detection.
 public struct FileDocumentSnapshot: Equatable, Sendable {
     public let url: URL
     public let displayName: String
@@ -25,6 +72,30 @@ public struct FileDocumentSnapshot: Equatable, Sendable {
     public let language: String?
     public let highlightedLine: Int?
     public let isMarkdown: Bool
+    public let isMermaid: Bool
+    public let fingerprint: FileDiskFingerprint?
+
+    public init(
+        url: URL,
+        displayName: String,
+        text: String,
+        lines: [String],
+        language: String?,
+        highlightedLine: Int?,
+        isMarkdown: Bool,
+        isMermaid: Bool = false,
+        fingerprint: FileDiskFingerprint? = nil
+    ) {
+        self.url = url
+        self.displayName = displayName
+        self.text = text
+        self.lines = lines
+        self.language = language
+        self.highlightedLine = highlightedLine
+        self.isMarkdown = isMarkdown
+        self.isMermaid = isMermaid
+        self.fingerprint = fingerprint
+    }
 }
 
 @Observable
@@ -38,10 +109,39 @@ public final class FileInspectorStore {
     public var currentDirectoryURL: URL?
     public var entries: [FileDirectoryEntry] = []
     public var document: FileDocumentSnapshot?
+    public var draftText: String = ""
     public var errorMessage: String?
+    public var saveErrorMessage: String?
+    public var externalConflictText: String?
+    public var externalConflictFingerprint: FileDiskFingerprint?
+    public var pendingUnsavedAction: PendingInspectorAction?
     public var scrollRequestCounter: Int = 0
+    public var documentLoadToken: UUID = UUID()
+    public var onSaved: (() -> Void)?
 
     public init() {}
+
+    public var isEditableDocument: Bool {
+        document != nil && errorMessage == nil
+    }
+
+    public var isDirty: Bool {
+        guard let document, errorMessage == nil else { return false }
+        return draftText != document.text
+    }
+
+    public var hasExternalConflict: Bool {
+        externalConflictText != nil
+    }
+
+    public var canSave: Bool {
+        isEditableDocument && (isDirty || hasExternalConflict)
+    }
+
+    public var draftLineCount: Int {
+        guard !draftText.isEmpty else { return 1 }
+        return draftText.split(separator: "\n", omittingEmptySubsequences: false).count
+    }
 
     public var headerTitle: String {
         if mode != .files, let document {
@@ -80,6 +180,91 @@ public final class FileInspectorStore {
         return false
     }
 
+    // MARK: - Guarded Navigation (Protects Unsaved Edits)
+
+    public func requestNavigateBack() {
+        if mode != .files && isDirty {
+            pendingUnsavedAction = .navigateBack
+            return
+        }
+        navigateBack()
+    }
+
+    public func requestOpenEntry(_ entry: FileDirectoryEntry) {
+        if !entry.isDirectory, isDirty, document?.url.standardizedFileURL != entry.url.standardizedFileURL {
+            pendingUnsavedAction = .openEntry(entry)
+            return
+        }
+        openEntry(entry)
+    }
+
+    public func requestOpenFile(at url: URL, line: Int?, preferredMode: InspectorViewMode?) {
+        let stdURL = url.standardizedFileURL
+        if let current = document, current.url.standardizedFileURL == stdURL, errorMessage == nil {
+            if let line {
+                let clamped = min(max(1, line), max(1, draftLineCount))
+                document = FileDocumentSnapshot(
+                    url: current.url,
+                    displayName: current.displayName,
+                    text: current.text,
+                    lines: current.lines,
+                    language: current.language,
+                    highlightedLine: clamped,
+                    isMarkdown: current.isMarkdown,
+                    isMermaid: current.isMermaid,
+                    fingerprint: current.fingerprint
+                )
+                mode = preferredMode ?? .source
+                scrollRequestCounter += 1
+            } else if let preferredMode {
+                mode = preferredMode
+            }
+            _ = checkForExternalChanges()
+            return
+        }
+        if isDirty {
+            pendingUnsavedAction = .openFile(url: stdURL, line: line, preferredMode: preferredMode)
+            return
+        }
+        openFile(at: stdURL, line: line, preferredMode: preferredMode)
+    }
+
+    public func requestBrowseWorkspace(path: String, displayName: String, switchToFiles: Bool = true) {
+        if switchToFiles && isDirty {
+            pendingUnsavedAction = .browseWorkspace(path: path, displayName: displayName, switchToFiles: switchToFiles)
+            return
+        }
+        browseWorkspace(path: path, displayName: displayName, switchToFiles: switchToFiles)
+    }
+
+    public func resolvePendingAction(saveFirst: Bool) {
+        guard let action = pendingUnsavedAction else { return }
+        if saveFirst {
+            guard saveCurrentDocument(forceOverwrite: false) else {
+                // Save was blocked (e.g. disk conflict or I/O error): keep current document open.
+                pendingUnsavedAction = nil
+                return
+            }
+        }
+        pendingUnsavedAction = nil
+        switch action {
+        case .navigateBack:
+            navigateBack()
+        case let .openEntry(entry):
+            openEntry(entry)
+        case let .openFile(url, line, preferredMode):
+            openFile(at: url, line: line, preferredMode: preferredMode)
+        case let .browseWorkspace(path, displayName, switchToFiles):
+            browseWorkspace(path: path, displayName: displayName, switchToFiles: switchToFiles)
+        }
+    }
+
+    public func cancelPendingAction() {
+        pendingUnsavedAction = nil
+    }
+
+    // MARK: - Direct Navigation & File I/O
+
     public func browseWorkspace(path: String, displayName: String, switchToFiles: Bool = true) {
         let url = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
         rootURL = url
@@ -88,7 +273,7 @@ public final class FileInspectorStore {
         errorMessage = nil
         if switchToFiles {
             mode = .files
-            document = nil
+            clearDocumentState()
         }
         reloadDirectoryEntries()
     }
@@ -96,6 +281,7 @@ public final class FileInspectorStore {
     public func navigateBack() {
         if mode != .files {
             mode = .files
+            clearDocumentState()
             errorMessage = nil
             reloadDirectoryEntries()
             return
@@ -113,6 +299,7 @@ public final class FileInspectorStore {
         if entry.isDirectory {
             currentDirectoryURL = entry.url
             mode = .files
+            clearDocumentState()
             errorMessage = nil
             reloadDirectoryEntries()
         } else {
@@ -122,6 +309,7 @@ public final class FileInspectorStore {
 
     public func togglePreviewAndSource() {
         guard document != nil else { return }
+        _ = checkForExternalChanges()
         mode = (mode == .source) ? .preview : .source
     }
 
@@ -130,7 +318,8 @@ public final class FileInspectorStore {
     public func openLink(
         destination: String,
         baseDir: String?,
-        homeDir: String
+        homeDir: String,
+        respectUnsavedGuard: Bool = false
     ) -> Bool {
         guard let resolved = resolveLinkTarget(
             destination: destination,
@@ -150,16 +339,20 @@ public final class FileInspectorStore {
             let url = URL(fileURLWithPath: path).standardizedFileURL
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                rootURL = url
-                rootDisplayName = url.lastPathComponent
-                currentDirectoryURL = url
-                mode = .files
-                reloadDirectoryEntries()
+                if respectUnsavedGuard {
+                    requestBrowseWorkspace(path: url.path, displayName: url.lastPathComponent, switchToFiles: true)
+                } else {
+                    browseWorkspace(path: url.path, displayName: url.lastPathComponent, switchToFiles: true)
+                }
                 return true
             }
             let targetLine = line.map { Int($0) }
             let preferred: InspectorViewMode? = targetLine != nil ? .source : nil
-            openFile(at: url, line: targetLine, preferredMode: preferred)
+            if respectUnsavedGuard {
+                requestOpenFile(at: url, line: targetLine, preferredMode: preferred)
+            } else {
+                openFile(at: url, line: targetLine, preferredMode: preferred)
+            }
             return true
         }
     }
@@ -177,12 +370,18 @@ public final class FileInspectorStore {
             currentDirectoryURL = rootURL
         }
         let ext = stdURL.pathExtension.lowercased()
-        let isMarkdown = ext == "md" || ext == "markdown" || ext == "mmd" || ext == "mermaid"
+        let isMermaid = ext == "mmd" || ext == "mermaid"
+        let isMarkdown = ext == "md" || ext == "markdown" || isMermaid
         let displayName = stdURL.lastPathComponent
+
+        externalConflictText = nil
+        externalConflictFingerprint = nil
+        saveErrorMessage = nil
 
         do {
             let attrs = try fm.attributesOfItem(atPath: stdURL.path)
             let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let mtime = attrs[.modificationDate] as? Date
             if size > Self.maxFileSizeBytes {
                 document = FileDocumentSnapshot(
                     url: stdURL,
@@ -191,10 +390,14 @@ public final class FileInspectorStore {
                     lines: [],
                     language: Self.syntaxLanguage(forExtension: ext),
                     highlightedLine: nil,
-                    isMarkdown: isMarkdown
+                    isMarkdown: isMarkdown,
+                    isMermaid: isMermaid,
+                    fingerprint: nil
                 )
+                draftText = ""
                 errorMessage = L10n.string("inspector.file_too_large")
                 mode = preferredMode ?? (isMarkdown ? .preview : .source)
+                documentLoadToken = UUID()
                 return
             }
             let data = try Data(contentsOf: stdURL)
@@ -206,10 +409,14 @@ public final class FileInspectorStore {
                     lines: [],
                     language: nil,
                     highlightedLine: nil,
-                    isMarkdown: false
+                    isMarkdown: false,
+                    isMermaid: false,
+                    fingerprint: nil
                 )
+                draftText = ""
                 errorMessage = L10n.string("inspector.file_read_error")
                 mode = .source
+                documentLoadToken = UUID()
                 return
             }
             let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -217,6 +424,7 @@ public final class FileInspectorStore {
                 guard !lines.isEmpty else { return nil }
                 return min(max(1, value), lines.count)
             }
+            let fingerprint = FileDiskFingerprint.compute(data: data, modificationDate: mtime)
             document = FileDocumentSnapshot(
                 url: stdURL,
                 displayName: displayName,
@@ -224,10 +432,14 @@ public final class FileInspectorStore {
                 lines: lines,
                 language: Self.syntaxLanguage(forExtension: ext),
                 highlightedLine: clampedLine,
-                isMarkdown: isMarkdown
+                isMarkdown: isMarkdown,
+                isMermaid: isMermaid,
+                fingerprint: fingerprint
             )
+            draftText = text
             errorMessage = nil
             mode = preferredMode ?? (isMarkdown ? .preview : .source)
+            documentLoadToken = UUID()
             scrollRequestCounter += 1
         } catch {
             document = FileDocumentSnapshot(
@@ -237,11 +449,146 @@ public final class FileInspectorStore {
                 lines: [],
                 language: nil,
                 highlightedLine: nil,
-                isMarkdown: isMarkdown
+                isMarkdown: isMarkdown,
+                isMermaid: isMermaid,
+                fingerprint: nil
             )
+            draftText = ""
             errorMessage = L10n.string("inspector.file_read_error")
             mode = preferredMode ?? .source
+            documentLoadToken = UUID()
         }
+    }
+
+    // MARK: - Atomic Save & External Modification Conflict Detection
+
+    /// Atomically saves `draftText` to disk, updating the disk fingerprint and preview snapshot.
+    /// When `forceOverwrite` is `false`, detects external disk changes first and surfaces an inline conflict banner.
+    @discardableResult
+    public func saveCurrentDocument(forceOverwrite: Bool = false) -> Bool {
+        guard let doc = document, errorMessage == nil else { return false }
+        if !forceOverwrite {
+            let check = checkForExternalChanges()
+            if check == .conflictDetected {
+                return false
+            }
+        }
+        let data = Data(draftText.utf8)
+        do {
+            try data.write(to: doc.url, options: .atomic)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: doc.url.path)
+            let mtime = attrs?[.modificationDate] as? Date
+            let newFingerprint = FileDiskFingerprint.compute(data: data, modificationDate: mtime)
+            let lines = draftText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let clampedLine = doc.highlightedLine.map { min(max(1, $0), max(1, lines.count)) }
+            document = FileDocumentSnapshot(
+                url: doc.url,
+                displayName: doc.displayName,
+                text: draftText,
+                lines: lines,
+                language: doc.language,
+                highlightedLine: clampedLine,
+                isMarkdown: doc.isMarkdown,
+                isMermaid: doc.isMermaid,
+                fingerprint: newFingerprint
+            )
+            externalConflictText = nil
+            externalConflictFingerprint = nil
+            saveErrorMessage = nil
+            onSaved?()
+            return true
+        } catch {
+            saveErrorMessage = L10n.string("inspector.file_save_error")
+            return false
+        }
+    }
+
+    /// Compares on-disk fingerprint against the loaded baseline.
+    /// Clean local state reloads silently; dirty local state surfaces a non-destructive conflict banner.
+    @discardableResult
+    public func checkForExternalChanges() -> ExternalFileChangeResult {
+        guard let doc = document, errorMessage == nil else { return .unavailable }
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: doc.url.path) else {
+            return .unavailable
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = attrs[.modificationDate] as? Date
+        if size > Self.maxFileSizeBytes {
+            return .unavailable
+        }
+        // Fast-path: identical mtime and size with an established fingerprint.
+        if let baseline = doc.fingerprint,
+           let mtime, let baseMtime = baseline.modificationDate,
+           abs(mtime.timeIntervalSince(baseMtime)) < 0.0001,
+           size == baseline.sizeBytes,
+           !hasExternalConflict {
+            return .unchanged
+        }
+        guard let data = try? Data(contentsOf: doc.url),
+              let diskText = String(data: data, encoding: .utf8) else {
+            return .unavailable
+        }
+        let diskFingerprint = FileDiskFingerprint.compute(data: data, modificationDate: mtime)
+        if let baseline = doc.fingerprint,
+           diskFingerprint.contentHash == baseline.contentHash,
+           diskText == doc.text {
+            externalConflictText = nil
+            externalConflictFingerprint = nil
+            return .unchanged
+        }
+
+        if isDirty {
+            externalConflictText = diskText
+            externalConflictFingerprint = diskFingerprint
+            return .conflictDetected
+        }
+
+        let lines = diskText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let clampedLine = doc.highlightedLine.map { min(max(1, $0), max(1, lines.count)) }
+        document = FileDocumentSnapshot(
+            url: doc.url,
+            displayName: doc.displayName,
+            text: diskText,
+            lines: lines,
+            language: doc.language,
+            highlightedLine: clampedLine,
+            isMarkdown: doc.isMarkdown,
+            isMermaid: doc.isMermaid,
+            fingerprint: diskFingerprint
+        )
+        draftText = diskText
+        externalConflictText = nil
+        externalConflictFingerprint = nil
+        saveErrorMessage = nil
+        return .silentlyReloaded
+    }
+
+    /// Discards local unsaved edits and reloads the latest disk version cleanly.
+    public func reloadFromDisk() {
+        guard let doc = document else { return }
+        let keepMode = mode
+        let keepLine = doc.highlightedLine
+        openFile(at: doc.url, line: keepLine, preferredMode: keepMode)
+    }
+
+    /// Forces saving local edits over the externally modified disk version.
+    @discardableResult
+    public func overwriteSave() -> Bool {
+        saveCurrentDocument(forceOverwrite: true)
+    }
+
+    public func dismissSaveError() {
+        saveErrorMessage = nil
+    }
+
+    private func clearDocumentState() {
+        document = nil
+        draftText = ""
+        externalConflictText = nil
+        externalConflictFingerprint = nil
+        saveErrorMessage = nil
+        pendingUnsavedAction = nil
     }
 
     @discardableResult
@@ -305,18 +652,21 @@ public final class FileInspectorStore {
         case "rs": return "rust"
         case "swift": return "swift"
         case "py": return "python"
-        case "js", "mjs", "cjs": return "javascript"
+        case "js", "mjs", "cjs", "jsx": return "javascript"
         case "ts", "tsx": return "typescript"
-        case "json", "jsonl": return "json"
+        case "json", "jsonl", "jsonc": return "json"
         case "toml": return "toml"
         case "yaml", "yml": return "yaml"
         case "sh", "bash", "zsh": return "bash"
         case "md", "markdown": return "markdown"
+        case "mmd", "mermaid": return "mermaid"
+        case "sql": return "sql"
+        case "nix": return "nix"
         case "c", "h": return "c"
-        case "cpp", "cc", "hpp": return "cpp"
+        case "cpp", "cc", "cxx", "hpp": return "cpp"
         case "go": return "go"
-        case "html", "htm", "xml": return "html"
-        case "css": return "css"
+        case "html", "htm", "xml", "svg": return "html"
+        case "css", "scss": return "css"
         default: return nil
         }
     }
