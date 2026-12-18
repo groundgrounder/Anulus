@@ -1341,8 +1341,8 @@
     },
     "showcase.doc.markdown": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "---\nstage: v0.3.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: Three-Pane Native\n---\n\n## Native Three-Pane Baseline\n\nLeft pane renders monochrome workspace tiers and semantic verification batches. Center pane keeps a frameless hairline conversation surface, and the right pane handles single-file inspection and source line jumps.\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "---\nstage: v0.3.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: 原生三栏\n---\n\n## 原生三栏基座\n\n左栏承载无彩色工作区层级与独立验收批次，中栏保持无边框细线对话流，右栏负责单文件预览与源码行号跳转。\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```" } }
+        "en": { "stringUnit": { "state": "translated", "value": "---\nstage: v0.3.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: Three-Pane Native\n---\n\n## Native Rendering Engine\n\n> [!TIP]\n> Both center timeline and inspector preview share one Core Text and Core Graphics pipeline.\n\n| Pane | Responsibility | Status |\n| :--- | :---: | ---: |\n| Left | Workspace tiers & batches | Ready |\n| Center | Frameless conversation | Active |\n| Right | Preview & source editor | Ready |\n\n```mermaid\nmindmap\n  root((Anulus UI))\n    Timeline\n      Rich Text\n      Callout\n    Inspector\n      Mermaid 22\n      Source Editor\n```\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "---\nstage: v0.3.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: 原生三栏\n---\n\n## 原生渲染引擎\n\n> [!TIP]\n> 中栏对话流与右栏预览共享同一套 Core Text 排版与 Core Graphics 绘图管线。\n\n| 分栏 | 职责 | 状态 |\n| :--- | :---: | ---: |\n| 左栏 | 工作区层级与批次 | 就绪 |\n| 中栏 | 无边框对话流 | 运行中 |\n| 右栏 | 预览与源码编辑 | 就绪 |\n\n```mermaid\nmindmap\n  root((Anulus 界面))\n    对话流\n      富文本\n      提示卡\n    检视区\n      Mermaid 22 类\n      源码编辑\n```\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```" } }
       }
     },
     "showcase.effort.high": {
@@ -1377,8 +1377,8 @@
     },
     "showcase.l2.assistant_reply": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "## Integration Summary\n\nLocal socket transport is ready at bus_transport.rs:12 and notes are in architecture-notes.md. The desktop shell consumes `AnulusHostHandle` and `SessionEventStream` directly.\n\n```rust\npub fn connect(path: &Path) -> Result<UnixStream> {\n    UnixStream::connect(path)\n}\n```" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "## 接入结果\n\n本地总线已在 bus_transport.rs:12 完成并发回收，说明见 architecture-notes.md。桌面端直接消费 `AnulusHostHandle` 与 `SessionEventStream`。\n\n```rust\npub fn connect(path: &Path) -> Result<UnixStream> {\n    UnixStream::connect(path)\n}\n```" } }
+        "en": { "stringUnit": { "state": "translated", "value": "## Integration Summary\n\nLocal socket transport is ready at bus_transport.rs:12 and notes are in architecture-notes.md.\n\n> [!NOTE]\n> Center timeline and inspector preview both render natively via `MarkdownEngineHandle`.\n\n| Check | Target | Result |\n| :--- | :---: | ---: |\n| Transport | `bus_transport.rs` | Pass |\n| Diagram | 22 Mermaid kinds | Pass |\n\n```mermaid\nflowchart LR\n    A[Host Event] --> B{Renderer}\n    B --> C[Core Text]\n    B --> D[Core Graphics]\n```\n\n```rust\npub fn connect(path: &Path) -> Result<UnixStream> {\n    UnixStream::connect(path)\n}\n```" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "## 接入结果\n\n本地总线已在 bus_transport.rs:12 完成并发回收，说明见 architecture-notes.md。\n\n> [!NOTE]\n> 中栏与右栏均直接由 `MarkdownEngineHandle` 原生排版渲染。\n\n| 检查项 | 目标 | 结果 |\n| :--- | :---: | ---: |\n| 本地总线 | `bus_transport.rs` | 通过 |\n| 图表渲染 | 22 类 Mermaid | 通过 |\n\n```mermaid\nflowchart LR\n    A[事件流] --> B{原生引擎}\n    B --> C[Core Text]\n    B --> D[Core Graphics]\n```\n\n```rust\npub fn connect(path: &Path) -> Result<UnixStream> {\n    UnixStream::connect(path)\n}\n```" } }
       }
     },
     "showcase.l2.thought": {

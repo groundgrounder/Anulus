@@ -92,6 +92,19 @@ struct WindowPolicyAndLayoutTests {
         #expect(cliOpts.snapshotOutputPath == "/tmp/out.png")
         #expect(cliOpts.inspectScene == .verify)
         #expect(cliOpts.windowSize == CGSize(width: 1280, height: 800))
+
+        #expect(
+            LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=editor-conflict"], environment: [:], homeDir: home).inspectScene
+                == .editorConflict
+        )
+        #expect(
+            LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=settings"], environment: [:], homeDir: home).inspectScene
+                == .settings
+        )
+        #expect(
+            LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=stats"], environment: [:], homeDir: home).inspectScene
+                == .stats
+        )
     }
 
     @Test("LoginShellEnvironment parses sentinel block ignoring noisy shell output")

@@ -1,0 +1,1202 @@
+import AnulusCore
+import AppKit
+import CoreGraphics
+import Foundation
+import SwiftUI
+import Testing
+@testable import AnulusUI
+
+@Suite("Topbar Symmetry, Markdown/Mermaid Engine, Editor Conflict, Settings & Stats")
+@MainActor
+struct MarkdownEditorSettingsStatsTests {
+    // MARK: - 1. V1-ui Topbar Mirror Symmetry & Context Menu Termination
+
+    @Test("Topbar mirrors sidebar.right across panes, never shows center stop button, and sidebar context menu terminates active sessions")
+    func topBarSymmetryAndContextMenuTermination() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        // Exhaustive layout state matrix across all 8 (leftVisible, rightVisible, isChild) combinations.
+        for leftVisible in [false, true] {
+            for rightVisible in [false, true] {
+                for isChild in [false, true] {
+                    let state = TopBarSymmetryLayout.resolve(
+                        leftSidebarVisible: leftVisible,
+                        rightInspectorVisible: rightVisible,
+                        isChildSession: isChild
+                    )
+                    #expect(!state.showsCenterStopSessionButton)
+                    #expect(state.showsLeftExpandInCenter == !leftVisible)
+                    #expect(state.showsRightExpandInCenter == !rightVisible)
+                    #expect(state.showsRightCollapseInInspector == rightVisible)
+                    #expect(state.showsReturnParentInCenter == isChild)
+                }
+            }
+        }
+
+        // Verify mounted MainShellView never renders topbar-stop-session and moves sidebar.right across panes.
+        let stubHost = KillTrackingStubHost()
+        let runningMain = makeSampleSession(id: "sess-main", role: .l2Interactive, workspace: "ws-a", state: .running)
+        let runningChild = makeSampleSession(
+            id: "sess-child",
+            role: .l3,
+            workspace: "ws-a/code",
+            parentId: "sess-main",
+            taskId: "T-01",
+            state: .running
+        )
+        let exitedVerify = makeSampleSession(
+            id: "sess-exited",
+            role: .verify,
+            workspace: "ws-a/code",
+            parentId: "sess-main",
+            batchId: "batch-1",
+            taskId: "T-02",
+            state: .exited,
+            exit: SessionExitInfo(exitCode: 0, signal: nil)
+        )
+        let activeVerify = makeSampleSession(
+            id: "sess-verify-live",
+            role: .verify,
+            workspace: "ws-a/code",
+            parentId: "sess-main",
+            batchId: "batch-1",
+            taskId: "T-02",
+            state: .awaitingApproval
+        )
+
+        let overview = HostOverviewInfo(
+            workspaces: [
+                WorkspaceOverviewInfo(id: "ws-a", path: "/tmp/ws-a", role: .l2Interactive, parent: nil),
+                WorkspaceOverviewInfo(id: "ws-a/code", path: "/tmp/ws-a-code", role: .l3, parent: "ws-a"),
+            ],
+            tasks: [],
+            sessions: [runningMain, runningChild, activeVerify, exitedVerify],
+            pendingDispatches: [],
+            batches: [
+                BatchOverviewInfo(
+                    batchId: "batch-1",
+                    parentSessionId: "sess-main",
+                    workspace: "ws-a",
+                    taskId: "T-02",
+                    completed: 1,
+                    total: 2
+                ),
+            ],
+            locks: [],
+            diagnostics: [:]
+        )
+
+        // Check sidebar termination eligibility on main, flat child, and semantic batch children.
+        let sections = SidebarProjection.buildSections(from: overview)
+        let l2Node = try #require(sections.first(where: { $0.role == .l2Interactive })?.workspaces.first?.sessions.first)
+        #expect(l2Node.canTerminate)
+        #expect(l2Node.directChildren.first?.id == "sess-child")
+        #expect(l2Node.directChildren.first?.canTerminate == true)
+        let batchChildren = l2Node.batches.first?.children ?? []
+        #expect(batchChildren.first(where: { $0.id == "sess-verify-live" })?.canTerminate == true)
+        #expect(batchChildren.first(where: { $0.id == "sess-exited" })?.canTerminate == false)
+
+        let appStore = AppStore(
+            launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp")
+        )
+        appStore.attachOpenedHost(
+            stubHost,
+            choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]),
+            initialOverview: overview
+        )
+        defer { appStore.shutdown() }
+        appStore.selectSession("sess-main")
+        appStore.rightInspectorVisible = true
+
+        let window = NonIntrusiveTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 780),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.close() }
+        let hostingView = NSHostingView(rootView: MainShellView(store: appStore))
+        hostingView.frame = NSRect(x: 0, y: 0, width: 1280, height: 780)
+        window.contentView = hostingView
+        TestWindowSupport.present(window)
+
+        func countVisualEffectViews(in root: NSView?) -> Int {
+            guard let root else { return 0 }
+            var total = (root is NSVisualEffectView) ? 1 : 0
+            for child in root.subviews {
+                total += countVisualEffectViews(in: child)
+            }
+            return total
+        }
+
+        hostingView.layoutSubtreeIfNeeded()
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        hostingView.layoutSubtreeIfNeeded()
+
+        // Expanded state: both left sidebar and right inspector panes are mounted (2 edge backdrops),
+        // sidebar.right lives in the right inspector, and center top-right stays clean (no stop button).
+        #expect(countVisualEffectViews(in: window.contentView) >= 2)
+        let expandedSymmetry = TopBarSymmetryLayout.resolve(
+            leftSidebarVisible: appStore.leftSidebarVisible,
+            rightInspectorVisible: appStore.rightInspectorVisible,
+            isChildSession: appStore.activeSessionOverview?.parentSessionId != nil
+        )
+        #expect(!expandedSymmetry.showsCenterStopSessionButton)
+        #expect(expandedSymmetry.showsRightCollapseInInspector)
+        #expect(!expandedSymmetry.showsRightExpandInCenter)
+        #expect(!expandedSymmetry.showsReturnParentInCenter)
+
+        // Collapse right inspector: right pane unmounts (1 edge backdrop), sidebar.right moves to center top-right.
+        appStore.rightInspectorVisible = false
+        hostingView.layoutSubtreeIfNeeded()
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        hostingView.layoutSubtreeIfNeeded()
+
+        #expect(countVisualEffectViews(in: window.contentView) == 1)
+        let collapsedSymmetry = TopBarSymmetryLayout.resolve(
+            leftSidebarVisible: appStore.leftSidebarVisible,
+            rightInspectorVisible: appStore.rightInspectorVisible,
+            isChildSession: appStore.activeSessionOverview?.parentSessionId != nil
+        )
+        #expect(!collapsedSymmetry.showsCenterStopSessionButton)
+        #expect(!collapsedSymmetry.showsRightCollapseInInspector)
+        #expect(collapsedSymmetry.showsRightExpandInCenter)
+
+        // Selecting a child session surfaces only the return-to-parent button in center top-right (still no stop button).
+        appStore.selectSession("sess-child")
+        let childSymmetry = TopBarSymmetryLayout.resolve(
+            leftSidebarVisible: appStore.leftSidebarVisible,
+            rightInspectorVisible: true,
+            isChildSession: appStore.activeSessionOverview?.parentSessionId != nil
+        )
+        #expect(childSymmetry.showsReturnParentInCenter)
+        #expect(!childSymmetry.showsCenterStopSessionButton)
+        #expect(childSymmetry.showsRightCollapseInInspector)
+
+        // Triggering sidebar context menu termination calls host.killSession(sessionId:).
+        appStore.killSession("sess-main")
+        try await waitUntilAsync(timeout: .seconds(3)) {
+            stubHost.killedSessionIds.contains("sess-main")
+        }
+        #expect(stubHost.killedSessionIds == ["sess-main"])
+    }
+
+    // MARK: - 2. Shared MarkdownSurface & 22-Type Mermaid Rendering Engine
+
+    @Test("Shared Markdown pipeline prepares all block types, preserves Unicode scalar safety, and wires link/copy callbacks")
+    func markdownAllBlocksRichTextAndLinkCopyCallbacks() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-md-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetNote = tempDir.appending(path: "notes.md")
+        try "# Line One\nTarget line two\nLine three\n".write(to: targetNote, atomically: true, encoding: .utf8)
+
+        let markdown = """
+        ---
+        stage: v0.3.0
+        owner: desktop
+        ---
+
+        # Heading 1
+
+        ## Heading 2
+
+        ### Heading 3
+
+        #### Heading 4
+
+        ##### Heading 5
+
+        ###### Heading 6
+
+        Regular **bold** *italic* ~~strike~~ `inline_code` [Local Note](notes.md:2) and [External](https://example.com/docs).
+
+        > Quoted observation with Unicode 中文与 🚀.
+
+        - Bullet item
+          - Nested bullet
+        - [x] Completed task
+        - [ ] Open task
+
+        > [!NOTE]
+        > Note callout body.
+
+        > [!TIP]
+        > Tip callout body.
+
+        > [!IMPORTANT]
+        > Important callout body.
+
+        > [!WARNING]
+        > Warning callout body.
+
+        > [!CAUTION]
+        > Caution callout body.
+
+        ```rust
+        // 中文注释 🚀
+        pub fn greet(name: &str) -> String {
+            format!("你好 {}", name)
+        }
+        ```
+
+        | Left | Center | Right |
+        | :--- | :---: | ---: |
+        | alpha | middle | 100 |
+        | beta | value | 200 |
+
+        ---
+
+        ```mermaid
+        flowchart LR
+          A[输入] --> B[渲染]
+        ```
+        """
+
+        let pipeline = MarkdownRenderPipeline.shared
+        pipeline.clearCache()
+
+        let prepared = await pipeline.prepare(
+            source: markdown,
+            mmd: false,
+            dark: false,
+            contentWidth: 640,
+            compact: false,
+            baseDir: tempDir.path
+        )
+        #expect(!prepared.blocks.isEmpty)
+
+        let sawFrontmatter = prepared.frontmatter.contains { $0.key == "stage" && $0.value == "v0.3.0" }
+        var sawRichText = false
+        var calloutKinds: Set<CalloutKind> = []
+        var sawCodeWithTokens = false
+        var sawTableWithAlignments = false
+        var sawRule = false
+        var sawDiagramReady = false
+        var foundLocalLink: String?
+        var foundExternalLink: URL?
+
+        for block in prepared.blocks {
+            switch block {
+            case let .richText(rich):
+                sawRichText = true
+                let slices = RichTextAttributedBuilder.slices(from: rich)
+                #expect(!slices.isEmpty)
+                for slice in slices {
+                    let attr = RichTextAttributedBuilder.attributedString(
+                        for: slice,
+                        compact: false,
+                        dark: false,
+                        increasedContrast: false
+                    )
+                    #expect(attr.length > 0)
+                }
+                for link in rich.links {
+                    switch RichTextAttributedBuilder.resolveClickAction(for: link) {
+                    case let .localDestination(dest):
+                        if dest.contains("notes.md:2") {
+                            foundLocalLink = dest
+                        }
+                    case let .externalURL(url):
+                        if url.absoluteString == "https://example.com/docs" {
+                            foundExternalLink = url
+                        }
+                    }
+                }
+            case let .callout(kind, _, body):
+                calloutKinds.insert(kind)
+                let slices = RichTextAttributedBuilder.slices(from: body)
+                #expect(!slices.isEmpty)
+            case let .code(_, code, _, syntaxTokens):
+                let mapper = ScalarUTF16Mapper(code)
+                for token in syntaxTokens {
+                    let range = try #require(mapper.nsRange(scalarStart: Int(token.start), scalarEnd: Int(token.end)))
+                    #expect(range.location >= 0)
+                    #expect(range.location + range.length <= (code as NSString).length)
+                }
+                if !syntaxTokens.isEmpty {
+                    sawCodeWithTokens = true
+                }
+            case let .table(alignments, _, rows):
+                sawTableWithAlignments = alignments == [.left, .center, .right] && rows.count == 2
+            case .rule:
+                sawRule = true
+            case let .diagram(_, _, _, rendering):
+                if case let .scene(data) = rendering {
+                    sawDiagramReady = data.width > 0 && data.height > 0
+                }
+            }
+        }
+
+        #expect(sawFrontmatter)
+        #expect(sawRichText)
+        #expect(calloutKinds == Set([.note, .tip, .important, .warning, .caution]))
+        #expect(sawCodeWithTokens)
+        #expect(sawTableWithAlignments)
+        #expect(sawRule)
+        #expect(sawDiagramReady)
+        #expect(foundLocalLink != nil)
+        #expect(foundExternalLink?.absoluteString == "https://example.com/docs")
+
+        // Verify hot LRU cache returns cached result and theme toggle produces a separate entry.
+        let cached = pipeline.cachedSync(
+            source: markdown,
+            mmd: false,
+            dark: false,
+            contentWidth: 640,
+            compact: false,
+            baseDir: tempDir.path
+        )
+        #expect(cached == prepared)
+        #expect(
+            pipeline.cachedSync(
+                source: markdown,
+                mmd: false,
+                dark: true,
+                contentWidth: 640,
+                compact: false,
+                baseDir: tempDir.path
+            ) == nil
+        )
+        let darkPrepared = await pipeline.prepare(
+            source: markdown,
+            mmd: false,
+            dark: true,
+            contentWidth: 640,
+            compact: false,
+            baseDir: tempDir.path
+        )
+        #expect(darkPrepared.blocks.count == prepared.blocks.count)
+
+        // Verify standalone .mmd document mode (`mmd: true`).
+        let mmdPrepared = await pipeline.prepare(
+            source: "mindmap\n  root((Anulus))\n    Timeline\n    Inspector\n",
+            mmd: true,
+            dark: false,
+            contentWidth: 520,
+            compact: false,
+            baseDir: tempDir.path
+        )
+        #expect(mmdPrepared.blocks.count == 1)
+        if case let .diagram(_, _, _, rendering) = mmdPrepared.blocks.first,
+           case let .scene(data) = rendering {
+            #expect(!data.primitives.isEmpty)
+        } else {
+            Issue.record("Expected standalone .mmd to produce ready diagram block")
+        }
+
+        // Verify onOpenLink callback jumps FileInspectorStore to the target line and onCopiedCode triggers callback.
+        let inspector = FileInspectorStore()
+        var openedLinks: [String] = []
+        var copiedCount = 0
+        let onOpenLink: (String) -> Void = { dest in
+            openedLinks.append(dest)
+            _ = inspector.openLink(destination: dest, baseDir: tempDir.path, homeDir: tempDir.path)
+        }
+        let onCopiedCode: () -> Void = { copiedCount += 1 }
+        let localTarget = try #require(foundLocalLink)
+        onOpenLink(localTarget)
+        onCopiedCode()
+        #expect(openedLinks == [localTarget])
+        #expect(inspector.document?.displayName == "notes.md")
+        #expect(inspector.document?.highlightedLine == 2)
+        #expect(copiedCount == 1)
+    }
+
+    @Test("All 22 Mermaid diagram types render cleanly in Light & Dark themes, support node collapse, and localize syntax failures")
+    func mermaidAll22DiagramTypesLightDarkCollapseAndFallback() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let pipeline = MarkdownRenderPipeline.shared
+        let all22Samples: [(kind: String, source: String)] = [
+            ("mindmap", "mindmap\n  root((系统))\n    解析\n      词法\n      语法\n    渲染\n"),
+            ("flowchart", "flowchart TD\n  A[输入] --> B{校验}\n  B -->|通过| C[输出]\n"),
+            ("sequence", "sequenceDiagram\n  Alice->>Bob: 发起请求\n  Bob-->>Alice: 返回结果\n"),
+            ("state", "stateDiagram-v2\n  [*] --> 待命\n  待命 --> 运行\n  运行 --> [*]\n"),
+            ("class", "classDiagram\n  class Engine {\n    +render()\n  }\n  class Scene\n  Engine --> Scene\n"),
+            ("er", "erDiagram\n  WORKSPACE ||--o{ SESSION : contains\n"),
+            ("pie", "pie title 分布\n  \"阅读\" : 60\n  \"编辑\" : 40\n"),
+            ("timeline", "timeline\n  title 里程碑\n  2026 Q1 : 基座\n  2026 Q2 : 预览\n"),
+            ("quadrant", "quadrantChart\n  title 优先级\n  x-axis 低成本 --> 高成本\n  y-axis 低收益 --> 高收益\n  核心能力: [0.25, 0.85]\n"),
+            ("gantt", "gantt\n  title 计划\n  section 阶段\n  设计 :a1, 2026-01-01, 2d\n  实现 :after a1, 3d\n"),
+            ("gitGraph", "gitGraph\n  commit id: \"init\"\n  branch feat\n  commit id: \"preview\"\n  checkout main\n  merge feat\n"),
+            ("xychart", "xychart-beta\n  x-axis [A, B, C]\n  bar [10, 25, 18]\n"),
+            ("journey", "journey\n  title Demo\n  section S1\n    任务甲: 5: 用户\n    任务乙: 4: 系统\n"),
+            ("kanban", "kanban\n  todo[待办]\n    task1[构建预览]\n  done[已完成]\n    task2[矢量引擎]\n"),
+            ("radar", "radar-beta\n  axis a, b, c\n  curve s1{1, 2, 3}\n"),
+            ("sankey", "sankey-beta\nA,B,10\nB,C,6\n"),
+            ("treemap", "treemap-beta\n  \"Root\"\n    \"LeafA\": 12\n    \"LeafB\": 8\n"),
+            ("packet", "packet-beta\n  0-15: \"Port\"\n  16-31: \"Length\"\n"),
+            ("block", "block-beta\n  columns 2\n  a[\"A\"] b[\"B\"]\n"),
+            ("requirement", "requirementDiagram\n  requirement r1 {\n    id: R1\n    text: \"Render natively\"\n  }\n"),
+            ("architecture", "architecture-beta\n  service api(server)[API]\n"),
+            ("c4", "C4Context\n  Person(u, \"User\")\n"),
+        ]
+        #expect(all22Samples.count == 22)
+
+        for sample in all22Samples {
+            for isDark in [false, true] {
+                let rendered = await pipeline.renderMermaid(
+                    source: sample.source,
+                    width: 560,
+                    dark: isDark,
+                    collapsed: []
+                )
+                guard case let .scene(sceneData) = rendered else {
+                    Issue.record("Mermaid kind '\(sample.kind)' failed in dark=\(isDark): \(rendered)")
+                    continue
+                }
+                #expect(sceneData.width > 0, "Zero width for \(sample.kind)")
+                #expect(sceneData.height > 0, "Zero height for \(sample.kind)")
+                #expect(!sceneData.primitives.isEmpty, "Empty primitives for \(sample.kind)")
+
+                let prepared = PreparedMermaidScene(scene: sceneData)
+                let bitmap = MermaidSceneRenderer.renderOffscreenBitmap(prepared, scale: 2.0, dark: isDark)
+                #expect(bitmap != nil, "Offscreen bitmap nil for \(sample.kind) dark=\(isDark)")
+                if let bitmap {
+                    #expect(bitmap.width > 0 && bitmap.height > 0)
+                }
+            }
+        }
+
+        // Verify interactive node collapse/expand re-layout on mindmap.
+        let mindmapSource = """
+        mindmap
+          root((工作区))
+            前端
+              视图
+              主题
+            后端
+              协议
+              存储
+        """
+        let expandedResult = await pipeline.renderMermaid(
+            source: mindmapSource,
+            width: 560,
+            dark: false,
+            collapsed: []
+        )
+        guard case let .scene(expandedScene) = expandedResult else {
+            Issue.record("Expected expanded mindmap to render")
+            return
+        }
+        let collapsibleHit = try #require(expandedScene.hitRegions.first { $0.canCollapse && !$0.collapsed })
+        let collapsedResult = await pipeline.renderMermaid(
+            source: mindmapSource,
+            width: 560,
+            dark: false,
+            collapsed: [collapsibleHit.nodeId]
+        )
+        guard case let .scene(collapsedScene) = collapsedResult else {
+            Issue.record("Expected collapsed mindmap to render")
+            return
+        }
+        #expect(collapsedScene.hitRegions.contains { $0.nodeId == collapsibleHit.nodeId && $0.collapsed })
+        #expect(MermaidSceneRenderer.renderOffscreenBitmap(PreparedMermaidScene(scene: collapsedScene)) != nil)
+
+        // Verify syntax error & unsupported diagram fallback localization (zh-Hans and en).
+        let syntaxFail = await pipeline.renderMermaid(
+            source: "flowchart TD\n  A -->\n",
+            width: 480,
+            dark: false,
+            collapsed: []
+        )
+        guard case let .failure(syntaxErr) = syntaxFail else {
+            Issue.record("Expected broken flowchart to return failure")
+            return
+        }
+        let localizedSyntaxZh = MermaidErrorLocalizer.localize(syntaxErr)
+        #expect(!localizedSyntaxZh.isEmpty)
+        #expect(!localizedSyntaxZh.contains("DiagramError"))
+
+        let unsupportedFail = await pipeline.renderMermaid(
+            source: "unknownDiagram\n  A -> B\n",
+            width: 480,
+            dark: false,
+            collapsed: []
+        )
+        guard case let .failure(unsupportedErr) = unsupportedFail else {
+            Issue.record("Expected unknown diagram to return failure")
+            return
+        }
+        let localizedUnsupportedZh = MermaidErrorLocalizer.localize(unsupportedErr)
+        #expect(!localizedUnsupportedZh.isEmpty)
+        L10n.configure(language: "en")
+        let localizedUnsupportedEn = MermaidErrorLocalizer.localize(unsupportedErr)
+        #expect(!localizedUnsupportedEn.isEmpty)
+    }
+
+    // MARK: - 3. Right-Pane Lightweight Source Editor & Conflict Detection
+
+    @Test("Source editor supports atomic save, Cmd+S shortcut, silent clean reload, dirty conflict dual resolution, unsaved guard, and 2 MB limit")
+    func sourceEditorAtomicSaveCmdSExternalReloadConflictAndGuards() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-editor-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sourceFile = tempDir.appending(path: "sample.rs")
+        let initialText = "fn one() {}\nfn two() {}\nfn three() {}\n"
+        try initialText.write(to: sourceFile, atomically: true, encoding: .utf8)
+
+        let hugeFile = tempDir.appending(path: "huge.txt")
+        try Data(repeating: 0x42, count: Int(FileInspectorStore.maxFileSizeBytes) + 128).write(to: hugeFile)
+
+        let binaryFile = tempDir.appending(path: "binary.bin")
+        try Data([0xFF, 0xFE, 0x00, 0x80]).write(to: binaryFile)
+
+        let inspector = FileInspectorStore()
+        var savedCount = 0
+        inspector.onSaved = { savedCount += 1 }
+        inspector.browseWorkspace(path: tempDir.path, displayName: "editor-ws")
+        inspector.openFile(at: sourceFile, line: 2, preferredMode: .source)
+
+        #expect(inspector.mode == .source)
+        #expect(inspector.document?.highlightedLine == 2)
+        #expect(!inspector.isDirty)
+        #expect(!inspector.hasExternalConflict)
+
+        // Mount SourceEditorTextView in background window and test Cmd+S key equivalent triggering atomic save.
+        let window = NonIntrusiveTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.close() }
+
+        let editorBinding = Binding<String>(
+            get: { inspector.draftText },
+            set: { inspector.draftText = $0 }
+        )
+        let editorRoot = SourceEditorTextView(
+            text: editorBinding,
+            language: "rust",
+            highlightedLine: inspector.document?.highlightedLine,
+            documentLoadToken: inspector.documentLoadToken,
+            scrollRequestCounter: 0,
+            dark: false,
+            increasedContrast: false,
+            onSave: { _ = inspector.saveCurrentDocument() }
+        )
+        let hosting = NSHostingView(rootView: editorRoot)
+        hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
+        window.contentView = hosting
+        TestWindowSupport.present(window)
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+
+        func findSourceTextView(in view: NSView?) -> SourceEditorNSTextView? {
+            guard let view else { return nil }
+            if let tv = view as? SourceEditorNSTextView { return tv }
+            for sub in view.subviews {
+                if let found = findSourceTextView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let editorView = try #require(findSourceTextView(in: window.contentView))
+        _ = window.makeFirstResponder(editorView)
+        let editedText = "fn one_saved() {}\nfn two() {}\nfn three() {}\n"
+        editorView.insertText(editedText, replacementRange: NSRange(location: 0, length: (editorView.string as NSString).length))
+        #expect(inspector.draftText == editedText)
+        #expect(inspector.isDirty)
+        #expect(inspector.canSave)
+
+        let cmdSEvent = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "s",
+                charactersIgnoringModifiers: "s",
+                isARepeat: false,
+                keyCode: 1
+            )
+        )
+        #expect(editorView.performKeyEquivalent(with: cmdSEvent))
+        #expect(!inspector.isDirty)
+        #expect(savedCount == 1)
+        let diskSaved = try String(contentsOf: sourceFile, encoding: .utf8)
+        #expect(diskSaved == editedText)
+
+        // 1. External modification while clean -> silent reload without conflict banner.
+        let externalCleanText = "fn external_v1() {}\nfn two() {}\n"
+        try externalCleanText.write(to: sourceFile, atomically: true, encoding: .utf8)
+        let cleanResult = inspector.checkForExternalChanges()
+        #expect(cleanResult == .silentlyReloaded)
+        #expect(inspector.draftText == externalCleanText)
+        #expect(inspector.document?.text == externalCleanText)
+        #expect(!inspector.isDirty)
+        #expect(!inspector.hasExternalConflict)
+
+        // 2. External modification while dirty -> conflict banner + Path A (reload from disk).
+        inspector.draftText = "fn local_unsaved_a() {}\n"
+        #expect(inspector.isDirty)
+        let externalDirtyA = "fn external_v2() {}\n"
+        try externalDirtyA.write(to: sourceFile, atomically: true, encoding: .utf8)
+        let conflictResult = inspector.checkForExternalChanges()
+        #expect(conflictResult == .conflictDetected)
+        #expect(inspector.hasExternalConflict)
+        #expect(try String(contentsOf: sourceFile, encoding: .utf8) == externalDirtyA)
+
+        inspector.reloadFromDisk()
+        #expect(inspector.draftText == externalDirtyA)
+        #expect(inspector.document?.text == externalDirtyA)
+        #expect(!inspector.isDirty)
+        #expect(!inspector.hasExternalConflict)
+
+        // 3. External modification while dirty -> pre-save conflict gate + Path B (overwrite save).
+        let localDraftB = "fn local_overwrite_b() {}\n"
+        inspector.draftText = localDraftB
+        let externalDirtyB = "fn external_v3() {}\n"
+        try externalDirtyB.write(to: sourceFile, atomically: true, encoding: .utf8)
+
+        let normalSaveSucceeded = inspector.saveCurrentDocument(forceOverwrite: false)
+        #expect(!normalSaveSucceeded)
+        #expect(inspector.hasExternalConflict)
+        #expect(try String(contentsOf: sourceFile, encoding: .utf8) == externalDirtyB)
+
+        let overwriteSucceeded = inspector.overwriteSave()
+        #expect(overwriteSucceeded)
+        #expect(!inspector.hasExternalConflict)
+        #expect(!inspector.isDirty)
+        #expect(try String(contentsOf: sourceFile, encoding: .utf8) == localDraftB)
+
+        // 4. Unsaved changes guard & WindowCloseGuard integration.
+        inspector.draftText = "fn unsaved_guard() {}\n"
+        #expect(WindowCloseGuard.requiresConfirmation(hasRunningWork: false, hasUnsavedFile: inspector.isDirty))
+        #expect(!WindowCloseGuard.requiresConfirmation(hasRunningWork: false, hasUnsavedFile: false))
+
+        inspector.requestNavigateBack()
+        #expect(inspector.pendingUnsavedAction == .navigateBack)
+        #expect(inspector.mode == .source)
+        inspector.cancelPendingAction()
+        #expect(inspector.pendingUnsavedAction == nil)
+
+        inspector.requestNavigateBack()
+        inspector.resolvePendingAction(saveFirst: false)
+        #expect(inspector.mode == .files)
+        #expect(!inspector.isDirty)
+
+        // 5. 2 MB size cap and non-UTF-8 read-only error fallback.
+        inspector.openFile(at: hugeFile, line: nil, preferredMode: .source)
+        #expect(inspector.errorMessage == L10n.string("inspector.file_too_large"))
+
+        inspector.openFile(at: binaryFile, line: nil, preferredMode: .source)
+        #expect(inspector.errorMessage == L10n.string("inspector.file_read_error"))
+    }
+
+    // MARK: - 4. Master-Detail Settings (Real Host, Discovery, Probe, Validation, Round-Trip & Redaction)
+
+    @Test("Master-Detail settings load, deduplicate discovered tools, probe executables, validate quotes/IDs, preserve advanced fields, and redact errors")
+    func settingsMasterDetailDiscoveryValidationRoundTripAndRedaction() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let fixture = try SettingsAndStatsHostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let appStore = AppStore(
+            launchOptions: LaunchOptions(
+                configPath: fixture.config.path,
+                dataDir: fixture.dataDir.path,
+                homeDir: fixture.root.path
+            )
+        )
+        defer { appStore.shutdown() }
+        appStore.attachOpenedHost(host, choices: try host.choices(), initialOverview: try host.overview())
+
+        let settingsStore = SettingsStore(host: host, pathEnv: fixture.pathEnv)
+        defer { settingsStore.teardown() }
+
+        await settingsStore.load()
+        #expect(settingsStore.errorMessage == nil)
+        #expect(settingsStore.drafts.count == 2)
+        #expect(settingsStore.confirmBeforeDispatch == false)
+        #expect(settingsStore.strictDirect == false)
+        #expect(settingsStore.externalEditorText.contains("zed"))
+
+        // Discovery deduplication by ID, command, basename, and resolved path.
+        let binPath = fixture.root.appending(path: "bin/example-agent").path
+        let syntheticDiscovered: [DiscoveredAgentInfo] = [
+            DiscoveredAgentInfo(
+                id: "sample",
+                displayName: "Duplicate by ID",
+                command: "other-cmd",
+                resolvedPath: "/opt/bin/other-cmd",
+                protocol: .acp,
+                adapter: .configured,
+                defaultArgs: []
+            ),
+            DiscoveredAgentInfo(
+                id: "alias-agent",
+                displayName: "Duplicate by Command",
+                command: "example-agent",
+                resolvedPath: binPath,
+                protocol: .acp,
+                adapter: .configured,
+                defaultArgs: []
+            ),
+            DiscoveredAgentInfo(
+                id: "gemini",
+                displayName: "Gemini CLI",
+                command: "gemini",
+                resolvedPath: "/opt/homebrew/bin/gemini",
+                protocol: .acp,
+                adapter: .configured,
+                defaultArgs: ["--experimental-acp"]
+            ),
+        ]
+        let filtered = SettingsValidation.filterUnconfiguredDiscovered(
+            syntheticDiscovered,
+            configured: settingsStore.drafts,
+            probe: { cmd in
+                probeCommandExecutable(command: cmd, pathEnv: fixture.pathEnv)
+            }
+        )
+        #expect(filtered.map(\.id) == ["gemini"])
+
+        // Unique ID collision avoidance.
+        #expect(SettingsValidation.uniqueEngineId(base: "codex-tool", existing: settingsStore.drafts) == "codex-tool-2")
+        #expect(SettingsValidation.uniqueEngineId(base: "fresh", existing: settingsStore.drafts) == "fresh")
+
+        // Live executable probe: found executable vs missing binary.
+        let foundProbe = probeCommandExecutable(command: "example-agent", pathEnv: fixture.pathEnv)
+        #expect(foundProbe.executable)
+        let canonicalBinPath = URL(fileURLWithPath: binPath).resolvingSymlinksInPath().path
+        let canonicalResolved = foundProbe.resolvedPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+        #expect(canonicalResolved == canonicalBinPath)
+        let missingProbe = probeCommandExecutable(command: "anulus-nonexistent-binary-xyz", pathEnv: fixture.pathEnv)
+        #expect(!missingProbe.executable)
+
+        // Validation: unbalanced external editor quotes.
+        let bytesBeforeInvalid = try Data(contentsOf: fixture.config)
+        settingsStore.externalEditorText = "zed --wait \"unclosed"
+        let badEditorSave = await settingsStore.save()
+        #expect(badEditorSave == nil)
+        #expect(settingsStore.errorMessage == L10n.string("settings.error.editor_quotes"))
+        #expect(try Data(contentsOf: fixture.config) == bytesBeforeInvalid)
+        settingsStore.externalEditorText = "zed --wait"
+
+        // Validation: invalid ID & duplicate ID.
+        #expect(!SettingsValidation.isValidEngineId(""))
+        #expect(!SettingsValidation.isValidEngineId(".."))
+        #expect(!SettingsValidation.isValidEngineId("bad/id"))
+        #expect(SettingsValidation.isValidEngineId("tool_1.a-b"))
+        #expect(!SettingsValidation.isValidEnvKey("ANULUS_SESSION_TOKEN"))
+        #expect(SettingsValidation.isValidEnvKey("CUSTOM_FLAG"))
+
+        let dupId = settingsStore.addCustomTool()
+        settingsStore.updateSelectedDraft { draft in
+            draft.engineId = "sample"
+            draft.program = "example-agent"
+        }
+        #expect(SettingsValidation.hasIdConflict(for: dupId, in: settingsStore.drafts))
+        #expect(await settingsStore.save() == nil)
+        #expect(settingsStore.errorMessage == L10n.string("settings.error.engine_duplicate"))
+
+        // Validation: unbalanced argument quotes.
+        settingsStore.updateSelectedDraft { draft in
+            draft.engineId = "extra-cli"
+            draft.argsText = "--flag \"unterminated"
+        }
+        #expect(await settingsStore.save() == nil)
+        #expect(settingsStore.errorMessage == L10n.string("settings.error.engine_args"))
+
+        // Validation: reserved ANULUS_* env key.
+        settingsStore.updateSelectedDraft { draft in
+            draft.argsText = "--acp"
+            draft.envEntries = [EnvEntryDraft(key: "ANULUS_SESSION_TOKEN", value: "forbidden")]
+        }
+        #expect(await settingsStore.save() == nil)
+        #expect(settingsStore.errorMessage == L10n.string("settings.error.engine_env"))
+
+        // Secret redaction on FFI save error (NUL byte in secret env value must never echo back).
+        let secretCandidate = "top-secret-candidate-value-9942"
+        settingsStore.updateSelectedDraft { draft in
+            draft.envEntries = [EnvEntryDraft(key: "EXAMPLE_SECRET_KEY", value: "\(secretCandidate)\0")]
+        }
+        #expect(await settingsStore.save() == nil)
+        let saveErr = try #require(settingsStore.errorMessage)
+        #expect(!saveErr.contains(secretCandidate))
+        #expect(!saveErr.contains(SettingsAndStatsHostFixture.engineSecret))
+        #expect(!saveErr.contains(SettingsAndStatsHostFixture.proxySecret))
+        #expect(!saveErr.contains("ANULUS_SESSION_TOKEN"))
+
+        let syntheticRedacted = SettingsValidation.localizeSaveError(
+            AnulusFfiError.Invalid(message: "proxy \(SettingsAndStatsHostFixture.proxySecret) parse failure")
+        )
+        #expect(!syntheticRedacted.contains(SettingsAndStatsHostFixture.proxySecret))
+
+        // Valid atomic save: updates choices and preserves all unexposed advanced fields across round-trip.
+        settingsStore.updateSelectedDraft { draft in
+            draft.envEntries = [EnvEntryDraft(key: "DEMO_MODE", value: "1")]
+        }
+        settingsStore.confirmBeforeDispatch = true
+        settingsStore.strictDirect = true
+        let saved = try #require(await settingsStore.save())
+        #expect(saved.choices.engines.contains("extra-cli"))
+        appStore.applySavedSettings(choices: saved.choices, externalEditor: saved.externalEditor)
+        #expect(appStore.choices.engines.contains("extra-cli"))
+
+        let reloadedSettings = try host.runtimeSettings()
+        #expect(reloadedSettings.confirmBeforeDispatch)
+        #expect(reloadedSettings.strictDirect)
+        #expect(reloadedSettings.externalEditor == ["zed", "--wait"])
+
+        let reloadedEngines = try host.configuredEngines()
+        let preservedSample = try #require(reloadedEngines.first { $0.id == "sample" })
+        #expect(preservedSample.adapter == .configured)
+        #expect(preservedSample.homeMode == .isolated)
+        #expect(preservedSample.enforceLandlock == false)
+        #expect(preservedSample.modelArg == "--model")
+        #expect(preservedSample.defaultFamily == "sample-family")
+        #expect(preservedSample.protocolModelArg == "--proto-model")
+        #expect(preservedSample.readOnlyArgs == ["--legacy-ro"])
+        #expect(preservedSample.protocolReadOnlyArgs == ["--ro"])
+        #expect(preservedSample.protocolEnv["EXAMPLE_API_KEY"] == SettingsAndStatsHostFixture.engineSecret)
+        #expect(preservedSample.protocolEnvUnset == ["OLD_VAR"])
+
+        let preservedCodex = try #require(reloadedEngines.first { $0.id == "codex-tool" })
+        #expect(preservedCodex.codexSandbox == "workspace-write")
+        #expect(preservedCodex.codexApprovalPolicy == "on-request")
+    }
+
+    // MARK: - 5. Statistics Filtering, 3-Format Decoupled Export & Diagnostics
+
+    @Test("StatsStore loads multi-dimensional metrics, filters by workspace/host, exports JSON/CSV/Markdown, and DiagnosticsFormatter summarizes cleanly")
+    func statsFilteringThreeFormatExportAndDiagnostics() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let fixture = try SettingsAndStatsHostFixture()
+        try fixture.seedLedgerRuns()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let statsStore = StatsStore(
+            host: host,
+            knownWorkspaces: [SettingsAndStatsHostFixture.workspaceAlpha, SettingsAndStatsHostFixture.workspaceBeta]
+        )
+        await statsStore.reload()
+        #expect(statsStore.errorMessage == nil)
+        let fullReport = try #require(statsStore.report)
+        #expect(fullReport.overall.totalRuns >= 2)
+        #expect(!fullReport.byModelFamily.isEmpty)
+        #expect(!fullReport.byEngine.isEmpty)
+        #expect(!fullReport.byWorkspace.isEmpty)
+        #expect(statsStore.availableWorkspaces.contains(SettingsAndStatsHostFixture.workspaceAlpha))
+        #expect(statsStore.availableWorkspaces.contains(SettingsAndStatsHostFixture.workspaceBeta))
+        #expect(statsStore.availableHosts.contains("host-mac-a"))
+        #expect(statsStore.availableHosts.contains("host-mac-b"))
+
+        // Filter by workspace.
+        statsStore.selectedWorkspace = SettingsAndStatsHostFixture.workspaceAlpha
+        await statsStore.reload()
+        let wsReport = try #require(statsStore.report)
+        #expect(!wsReport.runs.isEmpty)
+        #expect(wsReport.runs.allSatisfy { $0.workspace == SettingsAndStatsHostFixture.workspaceAlpha })
+
+        // Filter by host.
+        statsStore.selectedWorkspace = nil
+        statsStore.selectedHost = "host-mac-b"
+        await statsStore.reload()
+        let hostReport = try #require(statsStore.report)
+        #expect(!hostReport.runs.isEmpty)
+        #expect(hostReport.runs.allSatisfy { $0.host == "host-mac-b" })
+
+        // Decoupled 3-format export + atomic file write verification.
+        statsStore.selectedHost = nil
+        let exportDir = fixture.root.appending(path: "exports", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+
+        let jsonText = try await statsStore.generateExportContent(format: .json)
+        let jsonURL = exportDir.appending(path: StatsFormatter.defaultExportFilename(for: .json))
+        try statsStore.writeExport(jsonText, to: jsonURL)
+        let parsedJson = try JSONSerialization.jsonObject(with: Data(contentsOf: jsonURL)) as? [String: Any]
+        #expect(parsedJson?["overall"] != nil)
+
+        let csvText = try await statsStore.generateExportContent(format: .csv)
+        let csvURL = exportDir.appending(path: StatsFormatter.defaultExportFilename(for: .csv))
+        try statsStore.writeExport(csvText, to: csvURL)
+        #expect(try String(contentsOf: csvURL, encoding: .utf8).hasPrefix("view,group,"))
+
+        let mdText = try await statsStore.generateExportContent(format: .markdown)
+        let mdURL = exportDir.appending(path: StatsFormatter.defaultExportFilename(for: .markdown))
+        try statsStore.writeExport(mdText, to: mdURL)
+        let mdSaved = try String(contentsOf: mdURL, encoding: .utf8)
+        #expect(mdSaved.contains("#"))
+        #expect(mdSaved.contains("|"))
+
+        // Diagnostics summary (empty and populated).
+        let emptyDiag = DiagnosticsFormatter.summary(from: [:])
+        #expect(emptyDiag == L10n.string("diagnostics.empty"))
+
+        let populatedDiag = DiagnosticsFormatter.summary(from: ["mcp.status": "ready", "config.mode": "valid"])
+        #expect(populatedDiag == "config.mode: valid\nmcp.status: ready")
+    }
+
+    // MARK: - Helpers
+
+    private func makeSampleSession(
+        id: String,
+        role: RoleInfo,
+        workspace: String,
+        parentId: String? = nil,
+        batchId: String? = nil,
+        taskId: String? = nil,
+        state: SessionStateInfo = .ready,
+        exit: SessionExitInfo? = nil
+    ) -> SessionOverviewInfo {
+        SessionOverviewInfo(
+            sessionId: id,
+            label: id,
+            role: role,
+            workspace: workspace,
+            cwd: "/tmp/ws",
+            engine: "sample",
+            model: "sample-v2",
+            requestedModel: nil,
+            jobId: nil,
+            taskId: taskId,
+            governanceWorkspace: nil,
+            parentSessionId: parentId,
+            parentJobId: nil,
+            handoffOrigin: nil,
+            batchId: batchId,
+            waitingReply: false,
+            protocol: ProtocolSessionOverviewInfo(
+                protocol: .acp,
+                state: state,
+                pendingApprovals: state == .awaitingApproval ? [1] : [],
+                pendingInboxCount: 0,
+                queuedUserTurns: [],
+                permissionMode: role == .verify ? .readOnly : .interactive,
+                permissionLocked: role == .verify,
+                canSwitchPermissionLive: role != .verify,
+                controls: SessionControlsInfo(
+                    models: [],
+                    thoughtLevels: [],
+                    currentModelId: nil,
+                    currentThoughtLevelId: nil,
+                    modelConfigId: nil,
+                    thoughtLevelConfigId: nil
+                ),
+                activeTurn: state == .running ? 1 : nil,
+                capabilities: nil,
+                engineSessionId: nil,
+                exit: exit
+            )
+        )
+    }
+}
+
+@MainActor
+private func waitUntilAsync(
+    timeout: Duration,
+    poll: Duration = .milliseconds(15),
+    condition: @MainActor () -> Bool
+) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if condition() { return }
+        try await Task.sleep(for: poll)
+    }
+    Issue.record("Timed out waiting for async condition")
+    throw CancellationError()
+}
+
+private final class KillTrackingStubHost: AnulusHostHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _killed: [String] = []
+
+    init() {
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+
+    var killedSessionIds: [String] {
+        lock.withLock { _killed }
+    }
+
+    override func overview() throws -> HostOverviewInfo {
+        HostOverviewInfo(
+            workspaces: [],
+            tasks: [],
+            sessions: [],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+    }
+
+    override func hasRunningWork() -> Bool { false }
+    override func closeHost() {}
+    override func loadSessionTranscript(sessionId: String) throws -> String? { nil }
+    override func subscribeSessionEvents(sessionId: String) throws -> SessionEventStream {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+    override func sessionReplayedEntries(sessionId: String) throws -> [ReplayedEntryInfo] { [] }
+    override func saveSessionTranscript(sessionId: String, json: String) throws {}
+    override func killSession(sessionId: String) throws {
+        lock.withLock { _killed.append(sessionId) }
+    }
+}
+
+private final class SettingsAndStatsHostFixture {
+    static let engineSecret = "fixture-settings-secret-6612"
+    static let proxySecret = "fixture-proxy-secret-8844"
+    static let workspaceAlpha = "ws-alpha"
+    static let workspaceBeta = "ws-beta"
+
+    let root: URL
+    let dataDir: URL
+    let config: URL
+    let repository: URL
+    let pathEnv: String
+
+    init() throws {
+        repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+            url.deletingLastPathComponent()
+        }
+        root = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-settings-stats-\(UUID().uuidString)", directoryHint: .isDirectory)
+            .resolvingSymlinksInPath()
+        dataDir = root.appending(path: "data", directoryHint: .isDirectory)
+        config = root.appending(path: "config.toml")
+
+        for rel in ["root", Self.workspaceAlpha, Self.workspaceBeta, "skills", "bin", "data"] {
+            try FileManager.default.createDirectory(
+                at: root.appending(path: rel),
+                withIntermediateDirectories: true
+            )
+        }
+
+        let runner = root.appending(path: "bin/example-agent")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: runner)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runner.path)
+
+        pathEnv = effectiveAgentPath(
+            loginPath: root.appending(path: "bin").path,
+            currentPath: ProcessInfo.processInfo.environment["PATH"],
+            homeDir: root.path
+        )
+
+        let toml = """
+        confirm_before_dispatch = false
+        external_editor = ["zed", "--wait"]
+
+        [level1]
+        id = "root"
+        path = "root"
+
+        [[level2]]
+        id = "\(Self.workspaceAlpha)"
+        path = "\(Self.workspaceAlpha)"
+
+        [[level2]]
+        id = "\(Self.workspaceBeta)"
+        path = "\(Self.workspaceBeta)"
+
+        [engines.sample]
+        program = "example-agent"
+        adapter = "generic"
+        home_mode = "isolated"
+        protocol = "acp"
+        protocol_args = ["--acp"]
+        read_only_args = ["--legacy-ro"]
+        protocol_read_only_args = ["--ro"]
+        model_arg = "--model"
+        protocol_model_arg = "--proto-model"
+        default_family = "sample-family"
+        enforce_landlock = false
+        protocol_permission_mode = "interactive"
+        protocol_env_unset = ["OLD_VAR"]
+
+        [engines.sample.protocol_env]
+        EXAMPLE_API_KEY = "\(Self.engineSecret)"
+
+        [engines.codex-tool]
+        program = "example-agent"
+        adapter = "codex"
+        protocol = "codex"
+        protocol_args = ["app-server"]
+        protocol_permission_mode = "interactive"
+        codex_sandbox = "workspace-write"
+        codex_approval_policy = "on-request"
+
+        [profiles]
+        general = [{engine = "sample"}]
+
+        [proxy]
+        strict_direct = false
+        default_profile = "fixture"
+
+        [proxy.profiles.fixture.env]
+        HTTP_PROXY = "http://user:\(Self.proxySecret)@127.0.0.1:9"
+
+        [[proxy.rules]]
+        engines = ["sample"]
+        profile = "fixture"
+        """
+        try Data(toml.utf8).write(to: config)
+    }
+
+    func seedLedgerRuns() throws {
+        let alphaRunsDir = root.appending(path: "\(Self.workspaceAlpha)/runs", directoryHint: .isDirectory)
+        let betaRunsDir = root.appending(path: "\(Self.workspaceBeta)/runs", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: alphaRunsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: betaRunsDir, withIntermediateDirectories: true)
+
+        let alphaLines = [
+            #"{"ts":"2026-12-19T03:00:00Z","event_id":"ev-a1","host":"host-mac-a","task_id":"TASK-A1","job_id":"job-a1","role":"L3","event":"delivered","engine":"sample","model":"claude-sonnet-4","model_family":"claude","profile":"general","duration_sec":32,"usage":{"input_tokens":4000,"output_tokens":900,"cost_usd":0.04,"cost_estimated":false},"summary":"Delivered alpha"}"#,
+            #"{"ts":"2026-12-19T03:02:00Z","event_id":"ev-a2","host":"host-mac-a","task_id":"TASK-A1","job_id":"job-a2","role":"VERIFY","event":"verify_passed","engine":"sample","model":"claude-sonnet-4","model_family":"claude","profile":"general","duration_sec":18,"reason_code":"ok","summary":"Passed alpha"}"#,
+        ].joined(separator: "\n") + "\n"
+        try Data(alphaLines.utf8).write(to: alphaRunsDir.appending(path: "runs.jsonl"))
+
+        let betaLines = [
+            #"{"ts":"2026-12-19T03:10:00Z","event_id":"ev-b1","host":"host-mac-b","task_id":"TASK-B1","job_id":"job-b1","role":"L3","event":"delivered","engine":"codex-tool","model":"gpt-5.4","model_family":"gpt","profile":"general","duration_sec":48,"usage":{"input_tokens":5200,"output_tokens":1100,"cost_usd":0.05,"cost_estimated":false},"summary":"Delivered beta"}"#,
+            #"{"ts":"2026-12-19T03:12:00Z","event_id":"ev-b2","host":"host-mac-b","task_id":"TASK-B1","job_id":"job-b2","role":"VERIFY","event":"verify_rework","engine":"codex-tool","model":"gpt-5.4","model_family":"gpt","profile":"general","duration_sec":25,"reason_code":"tech_bug","summary":"Needs fix"}"#,
+        ].joined(separator: "\n") + "\n"
+        try Data(betaLines.utf8).write(to: betaRunsDir.appending(path: "runs.jsonl"))
+    }
+
+    func open() throws -> AnulusHostHandle {
+        try AnulusHostHandle.open(
+            configPath: config.path,
+            homeDir: root.path,
+            hostId: "host-mac-a",
+            mcpProgram: repository.appending(path: "target/release/anulus").path,
+            skillsRoot: root.appending(path: "skills").path,
+            dataDir: dataDir.path,
+            pathEnv: pathEnv
+        )
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: root)
+    }
+}

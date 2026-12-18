@@ -33,9 +33,9 @@ public enum SnapshotRunner {
 
         store.applyAppearanceToApplication()
         InspectionWindowPolicy.present(window)
-        try await Task.sleep(for: .milliseconds(650))
+        try await Task.sleep(for: .milliseconds(950))
 
-        // If a popover scene was requested, open it after the window layout settles.
+        // If a popover or sheet scene was requested, open it after the window layout settles.
         if let scene = store.launchOptions.inspectScene {
             switch scene {
             case .modelPopover:
@@ -45,7 +45,13 @@ public enum SnapshotRunner {
                 store.loadingHistory = false
                 store.historyWorkspaceId = "workspace-app"
                 try await Task.sleep(for: .milliseconds(450))
-            case .l2, .verify:
+            case .settings:
+                store.openSettingsSheet(seeded: makeShowcaseSettingsStore())
+                try await Task.sleep(for: .milliseconds(550))
+            case .stats:
+                store.openStatsSheet(seeded: makeShowcaseStatsStore())
+                try await Task.sleep(for: .milliseconds(550))
+            case .l2, .verify, .editorConflict:
                 break
             }
         }
@@ -63,15 +69,20 @@ public enum SnapshotRunner {
             throw CocoaError(.fileWriteUnknown)
         }
 
-        let filter = SCContentFilter(desktopIndependentWindow: baseWindow)
-        let scale = max(2.0, CGFloat(filter.pointPixelScale))
-        let config = SCStreamConfiguration()
-        config.width = max(1, Int((baseWindow.frame.width * scale).rounded()))
-        config.height = max(1, Int((baseWindow.frame.height * scale).rounded()))
-        config.showsCursor = false
-        config.ignoreGlobalClipSingleWindow = true
-
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let baseImage = try await captureSingleSCWindow(baseWindow)
+        let finalImage: CGImage
+        if let sheet = window.attachedSheet,
+           let sheetWindow = content.windows.first(where: { $0.windowID == CGWindowID(sheet.windowNumber) }) {
+            let sheetImage = try await captureSingleSCWindow(sheetWindow)
+            finalImage = compositeSheet(
+                sheetImage: sheetImage,
+                sheetFrame: sheetWindow.frame,
+                onto: baseImage,
+                baseFrame: baseWindow.frame
+            ) ?? baseImage
+        } else {
+            finalImage = baseImage
+        }
 
         let outputURL = URL(fileURLWithPath: outputPath)
         try FileManager.default.createDirectory(
@@ -79,11 +90,58 @@ public enum SnapshotRunner {
             withIntermediateDirectories: true
         )
 
-        let rep = NSBitmapImageRep(cgImage: image)
+        let rep = NSBitmapImageRep(cgImage: finalImage)
         guard let png = rep.representation(using: .png, properties: [:]) else {
             throw CocoaError(.fileWriteUnknown)
         }
         try png.write(to: outputURL, options: .atomic)
+    }
+
+    private static func captureSingleSCWindow(_ scWindow: SCWindow) async throws -> CGImage {
+        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let scale = max(2.0, CGFloat(filter.pointPixelScale))
+        let config = SCStreamConfiguration()
+        config.width = max(1, Int((scWindow.frame.width * scale).rounded()))
+        config.height = max(1, Int((scWindow.frame.height * scale).rounded()))
+        config.showsCursor = false
+        config.ignoreGlobalClipSingleWindow = true
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+
+    private static func compositeSheet(
+        sheetImage: CGImage,
+        sheetFrame: CGRect,
+        onto baseImage: CGImage,
+        baseFrame: CGRect
+    ) -> CGImage? {
+        guard baseFrame.width > 0, baseFrame.height > 0 else { return nil }
+        let scaleX = CGFloat(baseImage.width) / baseFrame.width
+        let scaleY = CGFloat(baseImage.height) / baseFrame.height
+        let colorSpace = baseImage.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: baseImage.width,
+            height: baseImage.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        let fullRect = CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height)
+        ctx.draw(baseImage, in: fullRect)
+        ctx.setFillColor(CGColor(gray: 0, alpha: 0.16))
+        ctx.fill(fullRect)
+
+        let drawRect = CGRect(
+            x: (sheetFrame.minX - baseFrame.minX) * scaleX,
+            y: (baseFrame.maxY - sheetFrame.maxY) * scaleY,
+            width: sheetFrame.width * scaleX,
+            height: sheetFrame.height * scaleY
+        )
+        ctx.draw(sheetImage, in: drawRect)
+        return ctx.makeImage()
     }
 
     /// Populates a clean, secret-free offline showcase scene for deterministic Retina visual verification.
@@ -500,11 +558,297 @@ public enum SnapshotRunner {
             store.selectSession("sess-verify-1")
             store.inspector.browseWorkspace(path: wsCheckout.path, displayName: "workspace-app/checkout", switchToFiles: false)
             store.inspector.openFile(at: busFile, line: 12, preferredMode: .source)
-        case .l2, .modelPopover, .historyPopover:
+        case .editorConflict:
+            store.selectSession("sess-l2")
+            store.inspector.browseWorkspace(path: wsCheckout.path, displayName: "workspace-app/checkout", switchToFiles: false)
+            store.inspector.openFile(at: busFile, line: 12, preferredMode: .source)
+            // Create a realistic local edit followed by an external on-disk change so both dirty indicator and conflict banner display.
+            let localEdit = busContent.replacingOccurrences(
+                of: "const RETRY_DELAY: Duration = Duration::from_millis(15);",
+                with: "const RETRY_DELAY: Duration = Duration::from_millis(25);"
+            )
+            store.inspector.draftText = localEdit
+            let externalEdit = busContent.replacingOccurrences(
+                of: "const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);",
+                with: "const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);"
+            )
+            try? externalEdit.write(to: busFile, atomically: true, encoding: .utf8)
+            _ = store.inspector.checkForExternalChanges()
+        case .l2, .modelPopover, .historyPopover, .settings, .stats:
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: false)
             store.inspector.openFile(at: specFile, line: nil, preferredMode: .preview)
         }
         return baseDir
+    }
+
+    private static func makeShowcaseSettingsStore() -> SettingsStore {
+        let store = SettingsStore(host: nil, pathEnv: nil)
+        let settings = RuntimeSettingsInfo(
+            confirmBeforeDispatch: true,
+            strictDirect: false,
+            proxyToml: "# [proxy]\n# http = \"http://127.0.0.1:7890\"\n",
+            externalEditor: ["zed", "--wait"]
+        )
+        let engines: [EngineConfigEntryInfo] = [
+            EngineConfigEntryInfo(
+                id: "codex",
+                program: "codex",
+                adapter: .codex,
+                homeMode: nil,
+                readOnlyArgs: [],
+                enforceLandlock: nil,
+                modelArg: nil,
+                defaultFamily: "gpt",
+                protocol: .codex,
+                protocolArgs: ["app-server"],
+                protocolReadOnlyArgs: [],
+                protocolModelArg: nil,
+                protocolEnv: ["RUST_LOG": "info"],
+                protocolEnvUnset: [],
+                protocolPermissionMode: .interactive,
+                codexSandbox: "workspace-write",
+                codexApprovalPolicy: "on-request"
+            ),
+            EngineConfigEntryInfo(
+                id: "claude",
+                program: "claude-agent-acp",
+                adapter: .configured,
+                homeMode: nil,
+                readOnlyArgs: [],
+                enforceLandlock: nil,
+                modelArg: nil,
+                defaultFamily: "claude",
+                protocol: .acp,
+                protocolArgs: [],
+                protocolReadOnlyArgs: ["--permission-mode", "plan"],
+                protocolModelArg: nil,
+                protocolEnv: [:],
+                protocolEnvUnset: [],
+                protocolPermissionMode: .interactive,
+                codexSandbox: nil,
+                codexApprovalPolicy: nil
+            ),
+        ]
+        let discovered: [DiscoveredAgentInfo] = [
+            DiscoveredAgentInfo(
+                id: "gemini",
+                displayName: "Gemini CLI",
+                command: "gemini",
+                resolvedPath: "/opt/homebrew/bin/gemini",
+                protocol: .acp,
+                adapter: .configured,
+                defaultArgs: ["--experimental-acp"]
+            ),
+            DiscoveredAgentInfo(
+                id: "omp",
+                displayName: "OMP",
+                command: "omp",
+                resolvedPath: "/opt/homebrew/bin/omp",
+                protocol: .acp,
+                adapter: .omp,
+                defaultArgs: ["acp"]
+            ),
+        ]
+        store.seedOfflineShowcase(
+            tab: .tools,
+            settings: settings,
+            engines: engines,
+            discovered: discovered,
+            probeState: .found("/opt/homebrew/bin/codex")
+        )
+        return store
+    }
+
+    private static func makeShowcaseStatsStore() -> StatsStore {
+        let store = StatsStore(host: nil, knownWorkspaces: ["workspace-app", "workspace-app/checkout"])
+        let claudeSonnetMetrics = StatsMetricsInfo(
+            totalRuns: 18,
+            deliveries: 16,
+            verifyPassed: 15,
+            verifyRework: 1,
+            reworkRate: 1.0 / 16.0,
+            techBugReworkRate: 1.0 / 16.0,
+            reasonCodes: ["ok": 15, "tech_bug": 1],
+            failures: 0,
+            envIssues: 0,
+            meanDurationSec: 42.6,
+            medianDurationSec: 38.0,
+            p90DurationSec: 74,
+            tokens: StatsTokenTotalsInfo(input: "124800", output: "28400", cacheRead: "86200", cacheWrite: "11200", reasoning: "6400"),
+            cost: StatsCostTotalsInfo(actualUsd: 1.248, estimatedUsd: 0.140, actualSamples: 16, estimatedSamples: 2)
+        )
+        let gptMetrics = StatsMetricsInfo(
+            totalRuns: 16,
+            deliveries: 14,
+            verifyPassed: 12,
+            verifyRework: 2,
+            reworkRate: 2.0 / 14.0,
+            techBugReworkRate: 1.0 / 14.0,
+            reasonCodes: ["ok": 12, "tech_bug": 1, "spec_gap": 1],
+            failures: 1,
+            envIssues: 0,
+            meanDurationSec: 51.2,
+            medianDurationSec: 44.5,
+            p90DurationSec: 89,
+            tokens: StatsTokenTotalsInfo(input: "118200", output: "24900", cacheRead: "54100", cacheWrite: "0", reasoning: "19800"),
+            cost: StatsCostTotalsInfo(actualUsd: 0.962, estimatedUsd: 0.085, actualSamples: 14, estimatedSamples: 2)
+        )
+        let geminiMetrics = StatsMetricsInfo(
+            totalRuns: 4,
+            deliveries: 3,
+            verifyPassed: 3,
+            verifyRework: 0,
+            reworkRate: 0.0,
+            techBugReworkRate: 0.0,
+            reasonCodes: ["ok": 3],
+            failures: 0,
+            envIssues: 1,
+            meanDurationSec: 33.4,
+            medianDurationSec: 31.0,
+            p90DurationSec: 48,
+            tokens: StatsTokenTotalsInfo(input: "32600", output: "7900", cacheRead: "9400", cacheWrite: "0", reasoning: "3100"),
+            cost: StatsCostTotalsInfo(actualUsd: 0.214, estimatedUsd: 0.032, actualSamples: 3, estimatedSamples: 1)
+        )
+        let overall = StatsMetricsInfo(
+            totalRuns: 38,
+            deliveries: 33,
+            verifyPassed: 30,
+            verifyRework: 3,
+            reworkRate: 3.0 / 33.0,
+            techBugReworkRate: 2.0 / 33.0,
+            reasonCodes: ["ok": 30, "tech_bug": 2, "spec_gap": 1],
+            failures: 1,
+            envIssues: 1,
+            meanDurationSec: 45.2,
+            medianDurationSec: 39.5,
+            p90DurationSec: 82,
+            tokens: StatsTokenTotalsInfo(input: "275600", output: "61200", cacheRead: "149700", cacheWrite: "11200", reasoning: "29300"),
+            cost: StatsCostTotalsInfo(actualUsd: 2.424, estimatedUsd: 0.257, actualSamples: 33, estimatedSamples: 5)
+        )
+
+        let report = StatsReportInfo(
+            overall: overall,
+            byModelFamily: [
+                StatsFamilyStatsInfo(
+                    name: "claude",
+                    metrics: claudeSonnetMetrics,
+                    models: [
+                        StatsModelStatsInfo(name: "claude-sonnet-4", isTrial: false, metrics: claudeSonnetMetrics),
+                    ]
+                ),
+                StatsFamilyStatsInfo(
+                    name: "gpt",
+                    metrics: gptMetrics,
+                    models: [
+                        StatsModelStatsInfo(name: "gpt-5.4", isTrial: false, metrics: gptMetrics),
+                    ]
+                ),
+                StatsFamilyStatsInfo(
+                    name: "gemini",
+                    metrics: geminiMetrics,
+                    models: [
+                        StatsModelStatsInfo(name: "gemini-2.5-pro", isTrial: true, metrics: geminiMetrics),
+                    ]
+                ),
+            ],
+            byModel: [
+                StatsModelStatsInfo(name: "claude-sonnet-4", isTrial: false, metrics: claudeSonnetMetrics),
+                StatsModelStatsInfo(name: "gpt-5.4", isTrial: false, metrics: gptMetrics),
+                StatsModelStatsInfo(name: "gemini-2.5-pro", isTrial: true, metrics: geminiMetrics),
+            ],
+            byEngine: [
+                StatsGroupStatsInfo(name: "claude", metrics: claudeSonnetMetrics),
+                StatsGroupStatsInfo(name: "codex", metrics: gptMetrics),
+                StatsGroupStatsInfo(name: "gemini", metrics: geminiMetrics),
+            ],
+            byProfile: [
+                StatsGroupStatsInfo(name: "general", metrics: claudeSonnetMetrics),
+                StatsGroupStatsInfo(name: "verify_cross", metrics: gptMetrics),
+            ],
+            byWorkspace: [
+                StatsGroupStatsInfo(name: "workspace-app", metrics: claudeSonnetMetrics),
+                StatsGroupStatsInfo(name: "workspace-app/checkout", metrics: gptMetrics),
+            ],
+            runs: [
+                StatsRunInfo(
+                    workspace: "workspace-app",
+                    host: "mac-studio",
+                    taskId: "CORE-01",
+                    jobId: "job-01",
+                    eventId: "ev-01",
+                    ts: "2026-12-19T04:42:10Z",
+                    latestEvent: .verifyPassed,
+                    engine: "claude",
+                    model: "claude-sonnet-4",
+                    modelFamily: "claude",
+                    profile: "verify_cross",
+                    durationSec: 41,
+                    reasonCode: .ok,
+                    usage: LedgerUsageInfo(
+                        inputTokens: 8420,
+                        outputTokens: 1920,
+                        cacheReadTokens: 4200,
+                        cacheWriteTokens: 0,
+                        reasoningTokens: 480,
+                        costUsd: 0.084,
+                        costEstimated: false
+                    ),
+                    summary: nil
+                ),
+                StatsRunInfo(
+                    workspace: "workspace-app/checkout",
+                    host: "mac-studio",
+                    taskId: "UI-02",
+                    jobId: "job-02",
+                    eventId: "ev-02",
+                    ts: "2026-12-19T04:28:05Z",
+                    latestEvent: .delivered,
+                    engine: "codex",
+                    model: "gpt-5.4",
+                    modelFamily: "gpt",
+                    profile: "general",
+                    durationSec: 53,
+                    reasonCode: .ok,
+                    usage: LedgerUsageInfo(
+                        inputTokens: 9150,
+                        outputTokens: 2140,
+                        cacheReadTokens: 3100,
+                        cacheWriteTokens: 0,
+                        reasoningTokens: 1320,
+                        costUsd: 0.068,
+                        costEstimated: false
+                    ),
+                    summary: nil
+                ),
+            ],
+            l3AttributedQuality: [
+                StatsAttributedQualityInfo(
+                    modelFamily: "claude",
+                    model: "claude-sonnet-4",
+                    verifyPassed: 15,
+                    verifyRework: 1,
+                    techBug: 1,
+                    reworkRate: 1.0 / 16.0,
+                    techBugReworkRate: 1.0 / 16.0
+                ),
+                StatsAttributedQualityInfo(
+                    modelFamily: "gpt",
+                    model: "gpt-5.4",
+                    verifyPassed: 12,
+                    verifyRework: 2,
+                    techBug: 1,
+                    reworkRate: 2.0 / 14.0,
+                    techBugReworkRate: 1.0 / 14.0
+                ),
+            ]
+        )
+
+        store.seedOfflineShowcase(
+            report: report,
+            workspaces: ["workspace-app", "workspace-app/checkout"],
+            hosts: ["mac-studio"]
+        )
+        return store
     }
 }

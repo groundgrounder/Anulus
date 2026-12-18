@@ -12,6 +12,9 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case verify
     case modelPopover = "model-popover"
     case historyPopover = "history-popover"
+    case editorConflict = "editor-conflict"
+    case settings
+    case stats
 }
 
 /// Parsed command-line and environment startup options.
