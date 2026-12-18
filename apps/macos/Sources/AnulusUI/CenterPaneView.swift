@@ -2,6 +2,24 @@ import AnulusCore
 import AppKit
 import SwiftUI
 
+/// Composite trigger key combining session identity and force-scroll counter so
+/// switching between sessions with equal counters always resets stick-to-bottom and scrolls down.
+public struct SessionScrollTriggerKey: Equatable, Hashable, Sendable {
+    public let sessionId: String
+    public let counter: Int
+
+    public init(sessionId: String, counter: Int) {
+        self.sessionId = sessionId
+        self.counter = counter
+    }
+
+    @MainActor
+    public init(session: SessionStore) {
+        self.sessionId = session.sessionId
+        self.counter = session.forceScrollToBottomCounter
+    }
+}
+
 /// Center pane: soft-edged floating pure-icon top bar, borderless hairline conversation timeline,
 /// and docked hairline frameless composer with zero card chrome or text bleed.
 public struct CenterPaneView: View {
@@ -36,12 +54,16 @@ public struct CenterPaneView: View {
                     dark: dark,
                     increasedContrast: increasedContrast
                 )
+                .id(session.sessionId)
             }
         }
         .background(canvasColor)
         .background {
             ChatEscapeAnchor(router: escapeRouter, store: store)
                 .ignoresSafeArea(edges: .top)
+        }
+        .background {
+            WindowUndoSessionResetter(sessionId: store.activeSessionId)
         }
     }
 
@@ -202,6 +224,7 @@ public struct CenterPaneView: View {
                 onOpenLink: { dest in store.openWorkspaceLink(dest) },
                 onCopied: { store.showToast(L10n.string("toast.copied")) }
             )
+            .id(session.sessionId)
         } else {
             emptyWorkspacePrompt
         }
@@ -280,9 +303,10 @@ private struct SessionTimelineStreamView: View {
     let onCopied: () -> Void
 
     @State private var stickToBottom = true
-    @State private var lastForcedScrollHandled = 0
+    @State private var lastForcedScrollHandled: SessionScrollTriggerKey?
 
     var body: some View {
+        let forceScrollKey = SessionScrollTriggerKey(session: session)
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -346,10 +370,9 @@ private struct SessionTimelineStreamView: View {
                     stickToBottom = new.nearBottom
                 }
             }
-            .task(id: session.forceScrollToBottomCounter) {
-                let req = session.forceScrollToBottomCounter
-                guard req > 0 else { return }
-                lastForcedScrollHandled = req
+            .task(id: forceScrollKey) {
+                guard forceScrollKey.counter > 0 else { return }
+                lastForcedScrollHandled = forceScrollKey
                 stickToBottom = true
                 proxy.scrollTo("anulus-timeline-bottom", anchor: .bottom)
                 await Task.yield()
@@ -358,7 +381,10 @@ private struct SessionTimelineStreamView: View {
                 proxy.scrollTo("anulus-timeline-bottom", anchor: .bottom)
             }
             .onChange(of: session.softScrollToBottomCounter) { _, _ in
-                guard stickToBottom, lastForcedScrollHandled == session.forceScrollToBottomCounter else { return }
+                guard stickToBottom,
+                      forceScrollKey.counter == 0 || lastForcedScrollHandled == forceScrollKey else {
+                    return
+                }
                 withAnimation(.easeOut(duration: 0.12)) {
                     proxy.scrollTo("anulus-timeline-bottom", anchor: .bottom)
                 }
@@ -842,5 +868,37 @@ private struct DockedComposerView: View {
         .help(label)
         .accessibilityLabel(label)
         .accessibilityIdentifier("composer-send-stop-button")
+    }
+}
+
+private final class PassiveUndoResetAnchorView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Clears the hosting window's `UndoManager` whenever the active session changes so
+/// Cmd+Z in a newly selected session never replays edits from a prior session.
+private struct WindowUndoSessionResetter: NSViewRepresentable {
+    let sessionId: String?
+
+    @MainActor
+    final class Coordinator {
+        var lastSessionId: String?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = PassiveUndoResetAnchorView(frame: .zero)
+        view.setAccessibilityElement(false)
+        context.coordinator.lastSessionId = sessionId
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard context.coordinator.lastSessionId != sessionId else { return }
+        context.coordinator.lastSessionId = sessionId
+        nsView.window?.undoManager?.removeAllActions()
     }
 }

@@ -807,12 +807,12 @@ public final class SessionStore {
     @discardableResult
     public func submitComposerPrompt() -> Bool {
         guard !exited else { return false }
-        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        let originalText = composerText
+        let trimmed = originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let host else { return false }
         composerText = ""
         forceScrollToBottomCounter += 1
 
-        guard let host else { return false }
         let sid = sessionId
         let shouldUpdateTitle = !titleUpdatedFromUser
         if shouldUpdateTitle {
@@ -837,8 +837,16 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
+            guard let self else { return }
             if case let .failure(error) = result {
-                self?.showLocalizedError(ErrorLocalizer.localizeHostError(error))
+                if shouldUpdateTitle && self.timeline.isEmpty {
+                    self.titleUpdatedFromUser = false
+                }
+                if self.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.composerText = originalText
+                    self.focusInputCounter += 1
+                }
+                self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
             }
         }
         return true

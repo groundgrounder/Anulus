@@ -76,6 +76,7 @@ public final class AppStore {
     private var refreshInFlight: Bool = false
     private var toastTask: Task<Void, Never>?
     private var launchMetaBySession: [String: SessionRequestInput] = [:]
+    private var seenBatches: Set<String> = []
     private var isShutDown: Bool = false
 
     public init(launchOptions: LaunchOptions = .parse()) {
@@ -226,10 +227,11 @@ public final class AppStore {
         refreshTask?.cancel()
         refreshTask = nil
         for store in sessionStores.values {
-            store.persistTranscriptNow()
             store.teardown()
         }
         sessionStores.removeAll()
+        seenBatches.removeAll()
+        expandedBatches.removeAll()
         host?.closeHost()
         host = nil
     }
@@ -259,12 +261,18 @@ public final class AppStore {
 
     public func applyOverview(_ next: HostOverviewInfo) {
         overview = next
+        var activeBatchKeys: Set<String> = []
+        activeBatchKeys.reserveCapacity(next.batches.count)
         for batch in next.batches {
             let key = "\(batch.parentSessionId)::\(batch.batchId)"
-            if !expandedBatches.contains(key) && batch.total > 0 {
+            activeBatchKeys.insert(key)
+            if batch.total > 0 && !seenBatches.contains(key) {
+                seenBatches.insert(key)
                 expandedBatches.insert(key)
             }
         }
+        seenBatches.formIntersection(activeBatchKeys)
+        expandedBatches.formIntersection(activeBatchKeys)
         for session in next.sessions {
             if let existing = sessionStores[session.sessionId] {
                 existing.syncOverview(session)
@@ -613,6 +621,7 @@ public final class AppStore {
     }
 
     public func toggleBatchExpanded(_ batchKey: String) {
+        seenBatches.insert(batchKey)
         if expandedBatches.contains(batchKey) {
             expandedBatches.remove(batchKey)
         } else {

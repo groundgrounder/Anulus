@@ -50,9 +50,8 @@ public struct AnulusCommands: Commands {
                 Task { await store.reloadConfiguration() }
             }
             .keyboardShortcut("r", modifiers: .command)
-
-            Divider()
-
+        }
+        CommandGroup(replacing: .saveItem) {
             Button(L10n.string("menu.close_window")) {
                 NSApp.keyWindow?.performClose(nil)
             }
@@ -79,16 +78,16 @@ public struct AnulusCommands: Commands {
 
             Divider()
 
-            Menu(L10n.string("menu.appearance")) {
-                Button(L10n.string("appearance.system")) {
-                    store.setColorScheme(.system)
-                }
-                Button(L10n.string("appearance.light")) {
-                    store.setColorScheme(.light)
-                }
-                Button(L10n.string("appearance.dark")) {
-                    store.setColorScheme(.dark)
-                }
+            Picker(
+                L10n.string("menu.appearance"),
+                selection: Binding(
+                    get: { store.colorSchemePreference },
+                    set: { store.setColorScheme($0) }
+                )
+            ) {
+                Text(L10n.string("appearance.system")).tag(AppColorSchemePreference.system)
+                Text(L10n.string("appearance.light")).tag(AppColorSchemePreference.light)
+                Text(L10n.string("appearance.dark")).tag(AppColorSchemePreference.dark)
             }
         }
 

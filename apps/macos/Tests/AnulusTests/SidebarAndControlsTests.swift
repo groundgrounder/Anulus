@@ -1,6 +1,7 @@
 import AnulusCore
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import AnulusUI
 
@@ -332,5 +333,320 @@ struct SidebarAndControlsTests {
         let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         #expect(process.terminationStatus == 0, "copy gate failed: \(output)")
         #expect(output.contains("PASS:"))
+    }
+
+    @Test("Sidebar batch collapse persists across repeated overview polls and prunes stale keys")
+    func batchCollapsePersistsAcrossOverviewPolls() {
+        let appStore = AppStore(
+            launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp")
+        )
+        let l2 = makeSession(id: "s-l2", role: .l2Interactive, workspace: "app", state: .running)
+        let v1 = makeSession(id: "s-v1", role: .verify, workspace: "app/code", parentId: "s-l2", batchId: "b-ver", taskId: "TASK-01")
+        let v2 = makeSession(id: "s-v2", role: .verify, workspace: "app/code", parentId: "s-l2", batchId: "b-ver", taskId: "TASK-01")
+        let p1 = makeSession(id: "s-p1", role: .l3, workspace: "app/code", parentId: "s-l2", batchId: "b-par", taskId: "TASK-02")
+        let p2 = makeSession(id: "s-p2", role: .l3, workspace: "app/code", parentId: "s-l2", batchId: "b-par", taskId: "TASK-02")
+
+        let batchVer = BatchOverviewInfo(batchId: "b-ver", parentSessionId: "s-l2", workspace: "app", taskId: "TASK-01", completed: 1, total: 2)
+        let batchPar = BatchOverviewInfo(batchId: "b-par", parentSessionId: "s-l2", workspace: "app", taskId: "TASK-02", completed: 0, total: 2)
+        let verKey = "s-l2::b-ver"
+        let parKey = "s-l2::b-par"
+
+        func makeOverview(sessions: [SessionOverviewInfo], batches: [BatchOverviewInfo]) -> HostOverviewInfo {
+            HostOverviewInfo(
+                workspaces: [
+                    WorkspaceOverviewInfo(id: "app", path: "/tmp/a", role: .l2Interactive, parent: nil),
+                    WorkspaceOverviewInfo(id: "app/code", path: "/tmp/c", role: .l3, parent: "app"),
+                ],
+                tasks: [],
+                sessions: sessions,
+                pendingDispatches: [],
+                batches: batches,
+                locks: [],
+                diagnostics: [:]
+            )
+        }
+
+        let firstOverview = makeOverview(sessions: [l2, v1, v2], batches: [batchVer])
+        appStore.applyOverview(firstOverview)
+        #expect(appStore.expandedBatches.contains(verKey))
+
+        // Collapse manually and verify repeated 350ms polling refreshes keep it collapsed.
+        appStore.toggleBatchExpanded(verKey)
+        #expect(!appStore.expandedBatches.contains(verKey))
+        for _ in 0..<5 {
+            appStore.applyOverview(firstOverview)
+            #expect(!appStore.expandedBatches.contains(verKey))
+        }
+
+        // Introducing a new batch expands only the new batch while keeping the collapsed batch folded.
+        let secondOverview = makeOverview(sessions: [l2, v1, v2, p1, p2], batches: [batchVer, batchPar])
+        appStore.applyOverview(secondOverview)
+        #expect(appStore.expandedBatches.contains(parKey))
+        #expect(!appStore.expandedBatches.contains(verKey))
+
+        // Re-expanding persists across subsequent refreshes.
+        appStore.toggleBatchExpanded(verKey)
+        appStore.applyOverview(secondOverview)
+        #expect(appStore.expandedBatches.contains(verKey))
+        #expect(appStore.expandedBatches.contains(parKey))
+
+        // Removing a finished batch prunes stale keys so a future batch starts clean.
+        let thirdOverview = makeOverview(sessions: [l2, p1, p2], batches: [batchPar])
+        appStore.applyOverview(thirdOverview)
+        #expect(!appStore.expandedBatches.contains(verKey))
+        #expect(appStore.expandedBatches.contains(parKey))
+
+        appStore.applyOverview(secondOverview)
+        #expect(appStore.expandedBatches.contains(verKey))
+    }
+
+    @Test("Cross-session switching isolates force-scroll trigger keys, drafts, and AppKit undo stack")
+    func crossSessionScrollTriggerAndComposerUndoIsolation() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let appStore = AppStore(
+            launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp")
+        )
+        appStore.isLoading = false
+        let sessA = makeSession(id: "sess-a", role: .l2Interactive, workspace: "app", state: .ready)
+        let sessB = makeSession(id: "sess-b", role: .l2Interactive, workspace: "app", state: .ready)
+        let overview = HostOverviewInfo(
+            workspaces: [WorkspaceOverviewInfo(id: "app", path: "/tmp/a", role: .l2Interactive, parent: nil)],
+            tasks: [],
+            sessions: [sessA, sessB],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+        appStore.applyOverview(overview)
+
+        let storeA = try #require(appStore.sessionStores["sess-a"])
+        let storeB = try #require(appStore.sessionStores["sess-b"])
+
+        // Selecting both sessions once produces equal counters (1 == 1) but distinct composite trigger keys.
+        #expect(storeA.forceScrollToBottomCounter == 1)
+        appStore.selectSession("sess-b")
+        #expect(storeB.forceScrollToBottomCounter == 1)
+        #expect(SessionScrollTriggerKey(session: storeA) != SessionScrollTriggerKey(session: storeB))
+
+        appStore.selectSession("sess-a")
+        #expect(storeA.forceScrollToBottomCounter == 2)
+        #expect(
+            SessionScrollTriggerKey(session: storeA)
+                != SessionScrollTriggerKey(sessionId: storeA.sessionId, counter: 1)
+        )
+
+        // Mount CenterPaneView in a non-intrusive background test window and verify ComposerNSTextView & undo isolation.
+        storeA.composerText = ""
+        storeB.composerText = "Draft kept for session B"
+
+        let window = NonIntrusiveTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.close() }
+        let hostingView = NSHostingView(rootView: CenterPaneView(store: appStore))
+        hostingView.frame = NSRect(x: 0, y: 0, width: 920, height: 640)
+        window.contentView = hostingView
+        TestWindowSupport.present(window)
+
+        func pumpLayout() async {
+            hostingView.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+            try? await Task.sleep(for: .milliseconds(40))
+            hostingView.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+        }
+
+        func findComposerTextView(in root: NSView?) -> ComposerNSTextView? {
+            guard let root else { return nil }
+            if let tv = root as? ComposerNSTextView {
+                return tv
+            }
+            for child in root.subviews {
+                if let found = findComposerTextView(in: child) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        await pumpLayout()
+        let textViewA = try #require(findComposerTextView(in: window.contentView))
+        #expect(NSApplication.shared.activationPolicy() == .prohibited)
+        #expect(window.level == TestWindowSupport.backgroundWindowLevel)
+
+        _ = window.makeFirstResponder(textViewA)
+        textViewA.insertText("Draft typed in session A", replacementRange: NSRange(location: 0, length: 0))
+        await pumpLayout()
+        #expect(textViewA.string == "Draft typed in session A")
+        #expect(storeA.composerText == "Draft typed in session A")
+        #expect(textViewA.undoManager?.canUndo == true)
+
+        // Switch to session B: composer view is recreated and prior session's undo stack is cleared.
+        appStore.selectSession("sess-b")
+        await pumpLayout()
+        let textViewB = try #require(findComposerTextView(in: window.contentView))
+        #expect(textViewB !== textViewA)
+        #expect(textViewB.string == "Draft kept for session B")
+        #expect(storeA.composerText == "Draft typed in session A")
+        #expect(textViewB.undoManager?.canUndo == false)
+
+        textViewB.undoManager?.undo()
+        await pumpLayout()
+        #expect(textViewB.string == "Draft kept for session B")
+        #expect(storeB.composerText == "Draft kept for session B")
+
+        // Switch back to session A: session A's draft remains intact without leaking undo history.
+        appStore.selectSession("sess-a")
+        await pumpLayout()
+        let textViewA2 = try #require(findComposerTextView(in: window.contentView))
+        #expect(textViewA2 !== textViewB)
+        #expect(textViewA2.string == "Draft typed in session A")
+        #expect(textViewA2.undoManager?.canUndo == false)
+    }
+
+    @Test("Failed prompt submission restores original draft without clobbering new edits, and shutdown persists once")
+    func submitFailureRollbackAndSingleShutdownPersist() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let stubHost = StubTestHostHandle()
+        let sessionOverview = makeSession(id: "s-fail", role: .l2Interactive, workspace: "app", state: .ready)
+        let session = SessionStore(overview: sessionOverview, host: stubHost)
+
+        // 1. Failing submit with empty composer restores exact original input and focuses input.
+        stubHost.setSubmitHandler { _, _ in
+            throw AnulusFfiError.Operation(message: "TransportClosed")
+        }
+        session.composerText = "  Original unsent prompt  "
+        #expect(session.submitComposerPrompt())
+        #expect(session.composerText.isEmpty)
+
+        try await waitUntilCondition(timeout: .seconds(3)) {
+            session.errorBanner != nil
+        }
+        #expect(session.composerText == "  Original unsent prompt  ")
+        #expect(session.focusInputCounter == 1)
+
+        // 2. Failing submit does NOT overwrite text typed by the user while the request was in flight.
+        session.dismissErrorBanner()
+        let gate = DispatchSemaphore(value: 0)
+        stubHost.setSubmitHandler { _, _ in
+            _ = gate.wait(timeout: .now() + 2.0)
+            throw AnulusFfiError.Operation(message: "Timeout")
+        }
+        session.composerText = "First failed prompt"
+        #expect(session.submitComposerPrompt())
+        #expect(session.composerText.isEmpty)
+        session.composerText = "Fresh user draft"
+        gate.signal()
+
+        try await waitUntilCondition(timeout: .seconds(3)) {
+            session.errorBanner != nil
+        }
+        #expect(session.composerText == "Fresh user draft")
+
+        // 3. AppStore.shutdown() persists each non-empty session transcript exactly once (no duplicate write).
+        let appStore = AppStore(
+            launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp")
+        )
+        let overview = HostOverviewInfo(
+            workspaces: [WorkspaceOverviewInfo(id: "app", path: "/tmp/a", role: .l2Interactive, parent: nil)],
+            tasks: [],
+            sessions: [sessionOverview],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+        appStore.attachOpenedHost(
+            stubHost,
+            choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]),
+            initialOverview: overview
+        )
+        let managed = try #require(appStore.sessionStores["s-fail"])
+        managed.timeline = [.user(id: UUID(), text: "Persist once check")]
+        stubHost.resetSaveCount()
+        appStore.shutdown()
+        #expect(stubHost.saveTranscriptCallCount == 1)
+    }
+}
+
+@MainActor
+private func waitUntilCondition(
+    timeout: Duration,
+    poll: Duration = .milliseconds(15),
+    condition: @MainActor () -> Bool
+) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if condition() {
+            return
+        }
+        try await Task.sleep(for: poll)
+    }
+    Issue.record("Timed out waiting for async test condition")
+    throw CancellationError()
+}
+
+private final class StubTestHostHandle: AnulusHostHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private var submitHandler: (@Sendable (String, String) throws -> Void)?
+    private var _saveTranscriptCallCount: Int = 0
+
+    init() {
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+
+    var saveTranscriptCallCount: Int {
+        lock.withLock { _saveTranscriptCallCount }
+    }
+
+    func resetSaveCount() {
+        lock.withLock { _saveTranscriptCallCount = 0 }
+    }
+
+    func setSubmitHandler(_ handler: @escaping @Sendable (String, String) throws -> Void) {
+        lock.withLock { submitHandler = handler }
+    }
+
+    override func overview() throws -> HostOverviewInfo {
+        HostOverviewInfo(
+            workspaces: [],
+            tasks: [],
+            sessions: [],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+    }
+
+    override func hasRunningWork() -> Bool { false }
+
+    override func closeHost() {}
+
+    override func loadSessionTranscript(sessionId: String) throws -> String? { nil }
+
+    override func subscribeSessionEvents(sessionId: String) throws -> SessionEventStream {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+
+    override func sessionReplayedEntries(sessionId: String) throws -> [ReplayedEntryInfo] { [] }
+
+    override func submitTurn(sessionId: String, text: String) throws {
+        let handler = lock.withLock { submitHandler }
+        try handler?(sessionId, text)
+    }
+
+    override func saveSessionTranscript(sessionId: String, json: String) throws {
+        lock.withLock { _saveTranscriptCallCount += 1 }
     }
 }
