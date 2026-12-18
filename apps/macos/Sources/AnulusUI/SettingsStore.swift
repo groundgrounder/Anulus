@@ -397,7 +397,8 @@ public final class SettingsStore {
     private let pathEnv: String?
     private let discoverProvider: @Sendable (String?) -> [DiscoveredAgentInfo]
     private let probeProvider: @Sendable (String, String?) -> CommandProbeInfo
-    private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var probeGeneration: UInt64 = 0
     private var scanTask: Task<Void, Never>?
     private var cachedResolvedByCommand: [String: CommandProbeInfo] = [:]
 
@@ -468,16 +469,11 @@ public final class SettingsStore {
     }
 
     public var unconfiguredDiscoveredAgents: [DiscoveredAgentInfo] {
-        let pathEnv = self.pathEnv
-        let provider = self.probeProvider
-        return SettingsValidation.filterUnconfiguredDiscovered(
+        SettingsValidation.filterUnconfiguredDiscovered(
             discoveredAgents,
             configured: drafts
         ) { command in
-            if let cached = cachedResolvedByCommand[command] {
-                return cached
-            }
-            return provider(command, pathEnv)
+            cachedResolvedByCommand[command] ?? CommandProbeInfo(executable: false, resolvedPath: nil)
         }
     }
 
@@ -537,7 +533,7 @@ public final class SettingsStore {
         applyLoaded(settings: settings, engines: engines)
         discoveredAgents = discovered
         isScanningDiscovered = false
-        probeTask?.cancel()
+        invalidateCommandProbe()
         commandProbeState = probeState
     }
 
@@ -573,6 +569,7 @@ public final class SettingsStore {
 
     @discardableResult
     public func addDiscoveredAgent(_ agent: DiscoveredAgentInfo) -> UUID {
+        invalidateCommandProbe()
         let nextId = SettingsValidation.uniqueEngineId(base: agent.id, existing: drafts)
         let draft = EngineDraftItem.fromDiscovered(agent, assignedId: nextId)
         drafts.append(draft)
@@ -589,14 +586,8 @@ public final class SettingsStore {
     public func deleteSelectedTool() {
         guard let idx = selectedDraftIndex else { return }
         drafts.remove(at: idx)
-        if drafts.isEmpty {
-            selectedDraftId = nil
-            commandProbeState = .idle
-        } else {
-            let nextIdx = min(idx, drafts.count - 1)
-            selectedDraftId = drafts[nextIdx].id
-            scheduleCommandProbe(immediate: true)
-        }
+        selectedDraftId = drafts.isEmpty ? nil : drafts[min(idx, drafts.count - 1)].id
+        scheduleCommandProbe(immediate: true)
         errorMessage = nil
     }
 
@@ -637,7 +628,7 @@ public final class SettingsStore {
     }
 
     public func scheduleCommandProbe(immediate: Bool = false) {
-        probeTask?.cancel()
+        invalidateCommandProbe()
         guard let draft = selectedDraft else {
             commandProbeState = .idle
             return
@@ -648,17 +639,24 @@ public final class SettingsStore {
             return
         }
         commandProbeState = .probing
+        let generation = probeGeneration
+        let draftId = draft.id
+        let program = draft.program
         let pathEnv = self.pathEnv
         let probe = self.probeProvider
         probeTask = Task { [weak self] in
             if !immediate {
                 try? await Task.sleep(for: .milliseconds(180))
-                guard !Task.isCancelled else { return }
             }
+            guard !Task.isCancelled else { return }
             let info = await Task.detached(priority: .utility) {
                 probe(command, pathEnv)
             }.value
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled,
+                  self.probeGeneration == generation,
+                  self.selectedDraftId == draftId,
+                  self.selectedDraft?.program == program else { return }
+            self.probeTask = nil
             self.cachedResolvedByCommand[command] = info
             if info.executable, let resolved = info.resolvedPath {
                 self.commandProbeState = .found(resolved)
@@ -666,6 +664,12 @@ public final class SettingsStore {
                 self.commandProbeState = .notFound
             }
         }
+    }
+
+    private func invalidateCommandProbe() {
+        probeTask?.cancel()
+        probeTask = nil
+        probeGeneration &+= 1
     }
 
     /// Validates all drafts and atomically persists settings and engines via `host.saveSettingsAndEngines`.
@@ -734,7 +738,7 @@ public final class SettingsStore {
     }
 
     public func teardown() {
-        probeTask?.cancel()
+        invalidateCommandProbe()
         scanTask?.cancel()
     }
 }

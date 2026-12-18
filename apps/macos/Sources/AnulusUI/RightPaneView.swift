@@ -196,20 +196,22 @@ public struct RightPaneView: View {
 
     // MARK: - View 2: Native Core Text / Core Graphics Reading Preview
 
+    var previewText: String { inspector.draftText }
+
     private var filePreviewSlotView: some View {
         Group {
             if let error = inspector.errorMessage {
                 inspectorErrorPlaceholder(error)
             } else if let doc = inspector.document {
-                let previewText = inspector.draftText.isEmpty ? doc.text : inspector.draftText
+                let text = previewText
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 12) {
                         if inspector.hasExternalConflict {
                             externalConflictBanner
                         }
-                        if doc.isMarkdown || doc.isMermaid {
+                        if !text.isEmpty && (doc.isMarkdown || doc.isMermaid) {
                             MarkdownSurfaceView(
-                                source: previewText,
+                                source: text,
                                 mmd: doc.isMermaid,
                                 dark: dark,
                                 increasedContrast: increasedContrast,
@@ -218,9 +220,9 @@ public struct RightPaneView: View {
                                 onOpenLink: onOpenLink,
                                 onCopiedCode: onCopiedCode
                             )
-                        } else {
+                        } else if !text.isEmpty {
                             ScrollView(.horizontal, showsIndicators: true) {
-                                Text(SyntaxHighlighterBridge.attributedCode(previewText, language: doc.language, dark: dark))
+                                Text(SyntaxHighlighterBridge.attributedCode(text, language: doc.language, dark: dark))
                                     .font(.system(size: 12, design: .monospaced))
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)

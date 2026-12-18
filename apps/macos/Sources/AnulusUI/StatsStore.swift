@@ -132,6 +132,8 @@ public final class StatsStore {
 
     private let host: (any AnulusHostHandleProtocol)?
     private let knownWorkspaces: [String]
+    @ObservationIgnored private var reloadGeneration: UInt64 = 0
+    @ObservationIgnored private var reloadTask: Task<Result<StatsReportInfo, Error>, Never>?
 
     public init(host: (any AnulusHostHandleProtocol)?, knownWorkspaces: [String] = []) {
         self.host = host
@@ -141,19 +143,28 @@ public final class StatsStore {
 
     public func reload() async {
         guard let host else { return }
+        reloadTask?.cancel()
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
         isLoading = true
         errorMessage = nil
         let wsFilter = selectedWorkspace
         let hostFilter = selectedHost
 
-        let result: Result<StatsReportInfo, Error> = await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) { () -> Result<StatsReportInfo, Error> in
             do {
+                try Task.checkCancellation()
                 return .success(try host.statsReport(workspace: wsFilter, hostFilter: hostFilter))
             } catch {
                 return .failure(error)
             }
-        }.value
+        }
+        reloadTask = task
+        let result = await task.value
 
+        guard generation == reloadGeneration else { return }
+        reloadTask = nil
+        guard selectedWorkspace == wsFilter, selectedHost == hostFilter else { return }
         isLoading = false
         switch result {
         case let .success(loaded):

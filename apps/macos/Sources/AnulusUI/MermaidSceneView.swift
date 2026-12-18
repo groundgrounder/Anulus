@@ -763,6 +763,52 @@ public final class MermaidCanvasNSView: NSView {
     }
 }
 
+@Observable
+@MainActor
+final class MermaidRelayoutState {
+    private(set) var collapsedNodes: Set<String> = []
+    private(set) var overriddenRendering: DiagramRenderingInfo?
+    @ObservationIgnored private(set) var relayoutTask: Task<Void, Never>?
+    @ObservationIgnored private var relayoutGeneration: UInt64 = 0
+
+    func toggleCollapse(_ nodeId: String) {
+        if collapsedNodes.remove(nodeId) == nil {
+            collapsedNodes.insert(nodeId)
+        }
+    }
+
+    func reset() {
+        cancelRelayout()
+        collapsedNodes.removeAll()
+        overriddenRendering = nil
+    }
+
+    func cancelRelayout() {
+        relayoutTask?.cancel()
+        relayoutTask = nil
+        relayoutGeneration &+= 1
+    }
+
+    func rerender(_ render: @escaping ([String]) async -> DiagramRenderingInfo) {
+        cancelRelayout()
+        guard !collapsedNodes.isEmpty else {
+            overriddenRendering = nil
+            return
+        }
+        let generation = relayoutGeneration
+        let collapsed = collapsedNodes.sorted()
+        relayoutTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let result = await render(collapsed)
+            guard let self, !Task.isCancelled,
+                  self.relayoutGeneration == generation,
+                  !self.collapsedNodes.isEmpty else { return }
+            self.overriddenRendering = result
+            self.relayoutTask = nil
+        }
+    }
+}
+
 /// Interactive Mermaid diagram card supporting node collapse/expand, horizontal overflow scrolling,
 /// source copy, and humanized syntax-error fallback.
 public struct MermaidDiagramCardView: View {
@@ -774,12 +820,10 @@ public struct MermaidDiagramCardView: View {
     let onOpenLink: (String) -> Void
     let onCopiedCode: () -> Void
 
-    @State private var collapsedNodes: Set<String> = []
-    @State private var overriddenRendering: DiagramRenderingInfo?
+    @State private var relayout = MermaidRelayoutState()
     @State private var preparedCache: PreparedMermaidScene?
     @State private var lastPreparedScene: SceneData?
     @State private var copied = false
-    @State private var relayoutTask: Task<Void, Never>?
 
     public init(
         source: String,
@@ -800,7 +844,7 @@ public struct MermaidDiagramCardView: View {
     }
 
     private var activeRendering: DiagramRenderingInfo {
-        overriddenRendering ?? initialRendering
+        relayout.overriddenRendering ?? initialRendering
     }
 
     public var body: some View {
@@ -869,19 +913,13 @@ public struct MermaidDiagramCardView: View {
                 )
         )
         .onChange(of: source) { _, _ in
-            collapsedNodes.removeAll()
-            overriddenRendering = nil
-            relayoutTask?.cancel()
+            relayout.reset()
         }
         .onChange(of: dark) { _, _ in
-            if !collapsedNodes.isEmpty {
-                rerenderWithCollapsedState()
-            } else {
-                overriddenRendering = nil
-            }
+            rerenderWithCollapsedState()
         }
         .onDisappear {
-            relayoutTask?.cancel()
+            relayout.cancelRelayout()
         }
     }
 
@@ -901,10 +939,9 @@ public struct MermaidDiagramCardView: View {
 
             Spacer(minLength: 4)
 
-            if !collapsedNodes.isEmpty {
+            if !relayout.collapsedNodes.isEmpty {
                 Button(L10n.string("diagram.reset_collapsed")) {
-                    collapsedNodes.removeAll()
-                    overriddenRendering = nil
+                    relayout.reset()
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .medium))
@@ -954,29 +991,21 @@ public struct MermaidDiagramCardView: View {
     }
 
     private func toggleNodeCollapse(_ nodeId: String) {
-        if collapsedNodes.contains(nodeId) {
-            collapsedNodes.remove(nodeId)
-        } else {
-            collapsedNodes.insert(nodeId)
-        }
+        relayout.toggleCollapse(nodeId)
         rerenderWithCollapsedState()
     }
 
     private func rerenderWithCollapsedState() {
-        relayoutTask?.cancel()
         let src = source
         let width = max(200.0, Double(availableWidth) - 24.0)
         let isDark = dark
-        let collapsed = collapsedNodes.sorted()
-        relayoutTask = Task {
-            let result = await MarkdownRenderPipeline.shared.renderMermaid(
+        relayout.rerender { collapsed in
+            await MarkdownRenderPipeline.shared.renderMermaid(
                 source: src,
                 width: width,
                 dark: isDark,
                 collapsed: collapsed
             )
-            guard !Task.isCancelled else { return }
-            overriddenRendering = result
         }
     }
 }

@@ -36,7 +36,6 @@ struct MarkdownEditorSettingsStatsTests {
         }
 
         // Verify mounted MainShellView never renders topbar-stop-session and moves sidebar.right across panes.
-        let stubHost = KillTrackingStubHost()
         let runningMain = makeSampleSession(id: "sess-main", role: .l2Interactive, workspace: "ws-a", state: .running)
         let runningChild = makeSampleSession(
             id: "sess-child",
@@ -101,6 +100,7 @@ struct MarkdownEditorSettingsStatsTests {
         let appStore = AppStore(
             launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp")
         )
+        let stubHost = KillTrackingStubHost(initialOverview: overview)
         appStore.attachOpenedHost(
             stubHost,
             choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]),
@@ -165,6 +165,9 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(!collapsedSymmetry.showsCenterStopSessionButton)
         #expect(!collapsedSymmetry.showsRightCollapseInInspector)
         #expect(collapsedSymmetry.showsRightExpandInCenter)
+
+        // Exercise a host refresh before switching sessions, independent of the polling interval.
+        await appStore.refreshOverview()
 
         // Selecting a child session surfaces only the return-to-parent button in center top-right (still no stop button).
         appStore.selectSession("sess-child")
@@ -536,7 +539,73 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(!localizedUnsupportedEn.isEmpty)
     }
 
+    @Test("Resetting Mermaid collapse cancels an in-flight render and ignores its late result")
+    func mermaidResetIgnoresLateCollapsedRendering() async throws {
+        let source = "flowchart TD\n  A --> B\n  B --> C\n"
+        let pipeline = MarkdownRenderPipeline.shared
+        let collapsedA = await pipeline.renderMermaid(source: source, width: 480, dark: false, collapsed: ["A"])
+        let collapsedB = await pipeline.renderMermaid(source: source, width: 480, dark: false, collapsed: ["B"])
+        try #require(collapsedA != collapsedB)
+
+        for collapseAgain in [false, true] {
+            let gate = BackgroundCallGate()
+            defer { gate.release() }
+            let state = MermaidRelayoutState()
+            state.toggleCollapse("A")
+            state.rerender { nodes in
+                #expect(nodes == ["A"])
+                await Task.detached { gate.waitForRelease() }.value
+                return collapsedA
+            }
+            let oldRender = try #require(state.relayoutTask)
+            try await waitUntilAsync(timeout: .seconds(3)) { gate.hasStarted }
+
+            state.reset()
+            #expect(oldRender.isCancelled)
+            #expect(state.collapsedNodes.isEmpty)
+            #expect(state.overriddenRendering == nil)
+
+            if collapseAgain {
+                state.toggleCollapse("B")
+                state.rerender { nodes in
+                    #expect(nodes == ["B"])
+                    return collapsedB
+                }
+                await state.relayoutTask?.value
+            }
+            gate.release()
+            await oldRender.value
+            #expect(state.overriddenRendering == (collapseAgain ? collapsedB : nil))
+        }
+    }
+
     // MARK: - 3. Right-Pane Lightweight Source Editor & Conflict Detection
+
+    @Test("Right-pane preview stays blank after clearing an unsaved draft")
+    func rightPanePreviewsEmptyUnsavedDraft() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-empty-preview-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let original = "flowchart TD\n  A --> B\n"
+        for fileName in ["sample.md", "sample.mmd", "sample.txt"] {
+            let file = folder.appending(path: fileName)
+            try original.write(to: file, atomically: true, encoding: .utf8)
+            let inspector = FileInspectorStore()
+            inspector.openFile(at: file, line: nil, preferredMode: .source)
+            let pane = RightPaneView(inspector: inspector, onExternalOpen: {})
+            #expect(pane.previewText == original)
+
+            inspector.draftText = ""
+            inspector.togglePreviewAndSource()
+
+            #expect(inspector.mode == .preview)
+            #expect(inspector.isDirty)
+            #expect(pane.previewText.isEmpty)
+            #expect(try String(contentsOf: file, encoding: .utf8) == original)
+        }
+    }
 
     @Test("Source editor supports atomic save, Cmd+S shortcut, silent clean reload, dirty conflict dual resolution, unsaved guard, and 2 MB limit")
     func sourceEditorAtomicSaveCmdSExternalReloadConflictAndGuards() async throws {
@@ -881,7 +950,150 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(preservedCodex.codexApprovalPolicy == "on-request")
     }
 
+    @Test("Late command probes cannot replace the state of an edited, switched, added or deleted tool")
+    func settingsIgnoreLateCommandProbes() async throws {
+        enum Change: CaseIterable {
+            case edit, select, addDiscovered, deleteLast, deleteWithRemaining
+        }
+        let fastPath = "/fixtures/fast-tool"
+        let discovered = DiscoveredAgentInfo(
+            id: "discovered", displayName: "Discovered Tool", command: "discovered-tool",
+            resolvedPath: "/fixtures/discovered-tool", protocol: .acp, adapter: .configured, defaultArgs: []
+        )
+
+        for change in Change.allCases {
+            let gate = BackgroundCallGate()
+            defer { gate.release() }
+            let store = SettingsStore(host: nil, probeProvider: { command, _ in
+                if command == "slow-tool" {
+                    gate.waitForRelease()
+                    return CommandProbeInfo(executable: true, resolvedPath: "/fixtures/slow-tool")
+                }
+                return CommandProbeInfo(executable: true, resolvedPath: fastPath)
+            })
+            defer { store.teardown() }
+            var slow = EngineDraftItem.custom(assignedId: "slow")
+            slow.program = "slow-tool"
+            var fast = EngineDraftItem.custom(assignedId: "fast")
+            fast.program = "fast-tool"
+            store.drafts = change == .select || change == .deleteWithRemaining ? [slow, fast] : [slow]
+            store.selectDraft(slow.id)
+            let oldProbe = try #require(store.probeTask)
+            try await waitUntilAsync(timeout: .seconds(3)) { gate.hasStarted }
+
+            let expected: CommandProbeState
+            switch change {
+            case .edit:
+                store.updateSelectedDraft { $0.program = "fast-tool" }
+                expected = .found(fastPath)
+            case .select:
+                store.selectDraft(fast.id)
+                expected = .found(fastPath)
+            case .addDiscovered:
+                store.addDiscoveredAgent(discovered)
+                expected = .found(discovered.resolvedPath)
+            case .deleteLast:
+                store.deleteSelectedTool()
+                expected = .idle
+            case .deleteWithRemaining:
+                store.deleteSelectedTool()
+                expected = .found(fastPath)
+            }
+            #expect(oldProbe.isCancelled)
+            await store.probeTask?.value
+            #expect(store.commandProbeState == expected)
+            gate.release()
+            await oldProbe.value
+            #expect(store.commandProbeState == expected)
+        }
+    }
+
+    @Test("Discovery deduplication reads the executable cache without probing on the main thread")
+    func settingsDiscoveryUsesCachedCommandPaths() async throws {
+        let gate = BackgroundCallGate()
+        defer { gate.release() }
+        let agent = DiscoveredAgentInfo(
+            id: "discovered", displayName: "Discovered Tool", command: "discovered-tool",
+            resolvedPath: "/fixtures/discovered-tool", protocol: .acp, adapter: .configured, defaultArgs: []
+        )
+        let store = SettingsStore(host: nil, probeProvider: { _, _ in
+            if Thread.isMainThread {
+                Issue.record("Reading the discovered list must not probe executables synchronously")
+            } else {
+                gate.waitForRelease()
+            }
+            return CommandProbeInfo(executable: true, resolvedPath: agent.resolvedPath)
+        })
+        var configured = EngineDraftItem.custom(assignedId: "configured")
+        configured.program = "alias-tool"
+        store.drafts = [configured]
+        store.discoveredAgents = [agent]
+        store.selectDraft(configured.id)
+        let probe = try #require(store.probeTask)
+        try await waitUntilAsync(timeout: .seconds(3)) { gate.hasStarted }
+        #expect(store.unconfiguredDiscoveredAgents == [agent])
+        gate.release()
+        await probe.value
+        #expect(store.unconfiguredDiscoveredAgents.isEmpty)
+    }
+
     // MARK: - 5. Statistics Filtering, 3-Format Decoupled Export & Diagnostics
+
+    @Test("Only the latest statistics request can publish its result or end loading")
+    func statsIgnoreOutOfOrderReloads() async throws {
+        let fixture = try SettingsAndStatsHostFixture()
+        try fixture.seedLedgerRuns()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let previousReport = try host.statsReport(workspace: SettingsAndStatsHostFixture.workspaceAlpha, hostFilter: nil)
+        let currentReport = try host.statsReport(workspace: nil, hostFilter: "host-mac-b")
+        try #require(previousReport != currentReport)
+
+        for oldRequestFails in [false, true] {
+            let oldGate = BackgroundCallGate()
+            let newGate = BackgroundCallGate()
+            defer {
+                oldGate.release()
+                newGate.release()
+            }
+            let stub = StatsReloadStubHost { workspace, hostFilter in
+                switch (workspace, hostFilter) {
+                case (SettingsAndStatsHostFixture.workspaceAlpha, nil):
+                    oldGate.waitForRelease()
+                    if oldRequestFails { throw AnulusFfiError.Closed }
+                    return previousReport
+                case (nil, "host-mac-b"):
+                    newGate.waitForRelease()
+                    return currentReport
+                default:
+                    Issue.record("Unexpected statistics filters")
+                    throw AnulusFfiError.Closed
+                }
+            }
+            let store = StatsStore(host: stub)
+            store.selectedWorkspace = SettingsAndStatsHostFixture.workspaceAlpha
+            let old = Task { await store.reload() }
+            try await waitUntilAsync(timeout: .seconds(3)) { oldGate.hasStarted }
+            store.selectedWorkspace = nil
+            store.selectedHost = "host-mac-b"
+            let latest = Task { await store.reload() }
+            try await waitUntilAsync(timeout: .seconds(3)) { newGate.hasStarted }
+
+            if oldRequestFails {
+                oldGate.release()
+                await old.value
+                #expect(store.isLoading)
+                #expect(store.errorMessage == nil)
+            }
+            newGate.release()
+            await latest.value
+            oldGate.release()
+            await old.value
+            #expect(store.report == currentReport)
+            #expect(store.errorMessage == nil)
+            #expect(!store.isLoading)
+        }
+    }
 
     @Test("StatsStore loads multi-dimensional metrics, filters by workspace/host, exports JSON/CSV/Markdown, and DiagnosticsFormatter summarizes cleanly")
     func statsFilteringThreeFormatExportAndDiagnostics() async throws {
@@ -1027,14 +1239,16 @@ private func waitUntilAsync(
 
 private final class KillTrackingStubHost: AnulusHostHandle, @unchecked Sendable {
     private let lock = NSLock()
+    private let initialOverview: HostOverviewInfo
     private var _killed: [String] = []
 
-    init() {
+    init(initialOverview: HostOverviewInfo) {
+        self.initialOverview = initialOverview
         super.init(noHandle: .init())
     }
 
     required init(unsafeFromHandle handle: UInt64) {
-        super.init(unsafeFromHandle: handle)
+        fatalError("Use init(initialOverview:) for this stub")
     }
 
     var killedSessionIds: [String] {
@@ -1042,15 +1256,7 @@ private final class KillTrackingStubHost: AnulusHostHandle, @unchecked Sendable 
     }
 
     override func overview() throws -> HostOverviewInfo {
-        HostOverviewInfo(
-            workspaces: [],
-            tasks: [],
-            sessions: [],
-            pendingDispatches: [],
-            batches: [],
-            locks: [],
-            diagnostics: [:]
-        )
+        initialOverview
     }
 
     override func hasRunningWork() -> Bool { false }
@@ -1063,6 +1269,40 @@ private final class KillTrackingStubHost: AnulusHostHandle, @unchecked Sendable 
     override func saveSessionTranscript(sessionId: String, json: String) throws {}
     override func killSession(sessionId: String) throws {
         lock.withLock { _killed.append(sessionId) }
+    }
+}
+
+private final class BackgroundCallGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let completion = DispatchSemaphore(value: 0)
+    private var started = false
+
+    var hasStarted: Bool { lock.withLock { started } }
+
+    func waitForRelease() {
+        lock.withLock { started = true }
+        completion.wait()
+    }
+
+    func release() {
+        completion.signal()
+    }
+}
+
+private final class StatsReloadStubHost: AnulusHostHandle, @unchecked Sendable {
+    private let loadReport: @Sendable (String?, String?) throws -> StatsReportInfo
+
+    init(loadReport: @escaping @Sendable (String?, String?) throws -> StatsReportInfo) {
+        self.loadReport = loadReport
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        fatalError("Use init(loadReport:) for this stub")
+    }
+
+    override func statsReport(workspace: String?, hostFilter: String?) throws -> StatsReportInfo {
+        try loadReport(workspace, hostFilter)
     }
 }
 
