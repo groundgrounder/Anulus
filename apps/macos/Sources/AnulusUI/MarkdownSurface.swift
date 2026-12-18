@@ -1,0 +1,715 @@
+import AnulusCore
+import AppKit
+import Foundation
+import SwiftUI
+
+/// Bounded cache key for prepared Markdown/Mermaid documents (width bucketed at 12pt).
+public struct MarkdownCacheKey: Hashable, Sendable {
+    public let sourceHash: UInt64
+    public let sourceUTF8Count: Int
+    public let mmd: Bool
+    public let dark: Bool
+    public let widthBucket: Int
+    public let compact: Bool
+    public let baseDir: String
+
+    public nonisolated init(
+        source: String,
+        mmd: Bool,
+        dark: Bool,
+        contentWidth: Double,
+        compact: Bool,
+        baseDir: String?
+    ) {
+        self.sourceHash = Self.fnv1a64(source)
+        self.sourceUTF8Count = source.utf8.count
+        self.mmd = mmd
+        self.dark = dark
+        let clampedWidth = max(220.0, contentWidth.isFinite ? contentWidth : 480.0)
+        self.widthBucket = Int((clampedWidth / 12.0).rounded())
+        self.compact = compact
+        self.baseDir = baseDir ?? ""
+    }
+
+    public nonisolated static func fnv1a64(_ text: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return hash
+    }
+}
+
+private final class MarkdownHotCache: @unchecked Sendable {
+    private static let capacity = 64
+    private let lock = NSLock()
+    private var entries: [MarkdownCacheKey: (source: String, prepared: PreparedMarkdownInfo)] = [:]
+    private var lruOrder: [MarkdownCacheKey] = []
+
+    func lookup(_ key: MarkdownCacheKey, source: String) -> PreparedMarkdownInfo? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let hit = entries[key], hit.source == source else { return nil }
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        return hit.prepared
+    }
+
+    func store(_ key: MarkdownCacheKey, source: String, prepared: PreparedMarkdownInfo) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[key] = (source, prepared)
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        while lruOrder.count > Self.capacity {
+            let evicted = lruOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+    }
+
+    func clear() {
+        lock.lock()
+        entries.removeAll()
+        lruOrder.removeAll()
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+}
+
+/// Shared, zero-WebView Markdown & 22-type Mermaid preparation pipeline backed by `AnulusCore.MarkdownEngineHandle`.
+public final class MarkdownRenderPipeline: @unchecked Sendable {
+    public static let shared = MarkdownRenderPipeline()
+
+    private let engineLock = NSLock()
+    private var cachedEngine: (any MarkdownEngineHandleProtocol)?
+    private var engineInitAttempted = false
+    private let hotCache = MarkdownHotCache()
+
+    public init(engine: (any MarkdownEngineHandleProtocol)? = nil) {
+        if let engine {
+            self.cachedEngine = engine
+            self.engineInitAttempted = true
+        }
+    }
+
+    public func cachedSync(
+        source: String,
+        mmd: Bool,
+        dark: Bool,
+        contentWidth: Double,
+        compact: Bool,
+        baseDir: String?
+    ) -> PreparedMarkdownInfo? {
+        let key = MarkdownCacheKey(
+            source: source,
+            mmd: mmd,
+            dark: dark,
+            contentWidth: contentWidth,
+            compact: compact,
+            baseDir: baseDir
+        )
+        return hotCache.lookup(key, source: source)
+    }
+
+    public var cachedEntryCount: Int {
+        hotCache.count
+    }
+
+    public func clearCache() {
+        hotCache.clear()
+    }
+
+    private func resolveEngine() -> (any MarkdownEngineHandleProtocol)? {
+        engineLock.lock()
+        if engineInitAttempted {
+            let existing = cachedEngine
+            engineLock.unlock()
+            return existing
+        }
+        engineLock.unlock()
+
+        let created = try? MarkdownEngineHandle()
+        engineLock.lock()
+        if !engineInitAttempted {
+            cachedEngine = created
+            engineInitAttempted = true
+        }
+        let result = cachedEngine
+        engineLock.unlock()
+        return result
+    }
+
+    public func prepare(
+        source: String,
+        mmd: Bool,
+        dark: Bool,
+        contentWidth: Double,
+        compact: Bool,
+        baseDir: String?
+    ) async -> PreparedMarkdownInfo {
+        let key = MarkdownCacheKey(
+            source: source,
+            mmd: mmd,
+            dark: dark,
+            contentWidth: contentWidth,
+            compact: compact,
+            baseDir: baseDir
+        )
+        if let hit = hotCache.lookup(key, source: source) {
+            return hit
+        }
+        let clampedWidth = max(220.0, contentWidth.isFinite ? contentWidth : 480.0)
+        return await Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self, let engine = self.resolveEngine() else {
+                return PreparedMarkdownInfo(
+                    frontmatter: [],
+                    blocks: source.isEmpty ? [] : [
+                        .richText(block: RichTextBlockInfo(text: source, spans: [], links: [], paragraphs: [])),
+                    ]
+                )
+            }
+            let prepared = engine.prepareMarkdown(
+                source: source,
+                mmd: mmd,
+                dark: dark,
+                contentWidth: clampedWidth,
+                compact: compact,
+                baseDir: baseDir
+            )
+            self.hotCache.store(key, source: source, prepared: prepared)
+            return prepared
+        }.value
+    }
+
+    public func renderMermaid(
+        source: String,
+        width: Double,
+        dark: Bool,
+        collapsed: [String]
+    ) async -> DiagramRenderingInfo {
+        let clampedWidth = max(200.0, width.isFinite ? width : 480.0)
+        return await Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self, let engine = self.resolveEngine() else {
+                return .failure(error: .Engine(kind: "unavailable"))
+            }
+            do {
+                let scene = try engine.renderMermaidDiagram(
+                    source: source,
+                    width: clampedWidth,
+                    dark: dark,
+                    collapsed: collapsed
+                )
+                return .scene(data: scene)
+            } catch let failure as DiagramFailureInfo {
+                return .failure(error: failure)
+            } catch {
+                return .failure(error: .Engine(kind: "render"))
+            }
+        }.value
+    }
+}
+
+/// Shared native zero-WebView Markdown & 22-type Mermaid reading surface serving both
+/// the center conversation timeline (`compact: true`) and right inspector preview (`compact: false`).
+public struct MarkdownSurfaceView: View {
+    let source: String
+    let mmd: Bool
+    let dark: Bool
+    let increasedContrast: Bool
+    let compact: Bool
+    let baseDir: String?
+    let isStreaming: Bool
+    let pipeline: MarkdownRenderPipeline
+    let onOpenLink: (String) -> Void
+    let onCopiedCode: () -> Void
+    var onOpenExternalURL: ((URL) -> Void)?
+
+    @State private var measuredWidth: CGFloat = 0
+    @State private var prepared: PreparedMarkdownInfo?
+
+    public init(
+        source: String,
+        mmd: Bool = false,
+        dark: Bool,
+        increasedContrast: Bool,
+        compact: Bool,
+        baseDir: String? = nil,
+        isStreaming: Bool = false,
+        pipeline: MarkdownRenderPipeline = .shared,
+        onOpenLink: @escaping (String) -> Void,
+        onCopiedCode: @escaping () -> Void,
+        onOpenExternalURL: ((URL) -> Void)? = nil
+    ) {
+        self.source = source
+        self.mmd = mmd
+        self.dark = dark
+        self.increasedContrast = increasedContrast
+        self.compact = compact
+        self.baseDir = baseDir
+        self.isStreaming = isStreaming
+        self.pipeline = pipeline
+        self.onOpenLink = onOpenLink
+        self.onCopiedCode = onCopiedCode
+        self.onOpenExternalURL = onOpenExternalURL
+    }
+
+    private var effectiveWidth: Double {
+        if measuredWidth >= 180 {
+            return Double(measuredWidth)
+        }
+        return compact ? 640.0 : 340.0
+    }
+
+    private var requestKey: MarkdownCacheKey {
+        MarkdownCacheKey(
+            source: source,
+            mmd: mmd,
+            dark: dark,
+            contentWidth: effectiveWidth,
+            compact: compact,
+            baseDir: baseDir
+        )
+    }
+
+    public var body: some View {
+        let active = pipeline.cachedSync(
+            source: source,
+            mmd: mmd,
+            dark: dark,
+            contentWidth: effectiveWidth,
+            compact: compact,
+            baseDir: baseDir
+        ) ?? prepared
+
+        VStack(alignment: .leading, spacing: compact ? 10 : 14) {
+            if let active {
+                if !active.frontmatter.isEmpty {
+                    MarkdownFrontmatterCardView(
+                        entries: active.frontmatter,
+                        dark: dark,
+                        increasedContrast: increasedContrast
+                    )
+                }
+
+                ForEach(Array(active.blocks.enumerated()), id: \.offset) { _, block in
+                    renderBlock(block)
+                }
+            } else if !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(source)
+                    .font(.system(size: compact ? 13.5 : 14.0))
+                    .foregroundStyle(.primary)
+                    .lineSpacing(3.5)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            guard newWidth.isFinite, newWidth >= 180 else { return }
+            if abs(newWidth - measuredWidth) >= 8 {
+                measuredWidth = newWidth
+            }
+        }
+        .task(id: requestKey) {
+            if let cached = pipeline.cachedSync(
+                source: source,
+                mmd: mmd,
+                dark: dark,
+                contentWidth: effectiveWidth,
+                compact: compact,
+                baseDir: baseDir
+            ) {
+                prepared = cached
+                return
+            }
+            if isStreaming && prepared != nil {
+                try? await Task.sleep(for: .milliseconds(55))
+                guard !Task.isCancelled else { return }
+            }
+            let result = await pipeline.prepare(
+                source: source,
+                mmd: mmd,
+                dark: dark,
+                contentWidth: effectiveWidth,
+                compact: compact,
+                baseDir: baseDir
+            )
+            guard !Task.isCancelled else { return }
+            prepared = result
+        }
+    }
+
+    @ViewBuilder
+    private func renderBlock(_ block: MarkdownBlockInfo) -> some View {
+        switch block {
+        case let .richText(rich):
+            RichTextBlockView(
+                block: rich,
+                compact: compact,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                onOpenLink: onOpenLink,
+                onOpenExternalURL: onOpenExternalURL
+            )
+
+        case let .callout(kind, customTitle, body):
+            MarkdownCalloutView(
+                kind: kind,
+                customTitle: customTitle,
+                bodyBlock: body,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                onOpenLink: onOpenLink,
+                onOpenExternalURL: onOpenExternalURL
+            )
+
+        case let .code(language, code, _, syntaxTokens):
+            MarkdownCodeBlockView(
+                language: language,
+                code: code,
+                syntaxTokens: syntaxTokens,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                onCopied: onCopiedCode
+            )
+
+        case let .table(alignments, headers, rows):
+            MarkdownTableView(
+                alignments: alignments,
+                headers: headers,
+                rows: rows,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                onOpenLink: onOpenLink,
+                onOpenExternalURL: onOpenExternalURL
+            )
+
+        case let .diagram(_, diagramSource, _, rendering):
+            MermaidDiagramCardView(
+                source: diagramSource,
+                initialRendering: rendering,
+                availableWidth: CGFloat(effectiveWidth),
+                dark: dark,
+                increasedContrast: increasedContrast,
+                onOpenLink: onOpenLink,
+                onCopiedCode: onCopiedCode
+            )
+
+        case .rule:
+            Rectangle()
+                .fill(ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast))
+                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+                .padding(.vertical, compact ? 4 : 6)
+        }
+    }
+}
+
+/// Restrained Frontmatter summary card.
+public struct MarkdownFrontmatterCardView: View {
+    let entries: [FrontmatterEntryInfo]
+    let dark: Bool
+    let increasedContrast: Bool
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(entries.enumerated()), id: \.offset) { _, pair in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(pair.key)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .frame(minWidth: 56, alignment: .leading)
+                    Text(pair.value)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: ChromeMetrics.codeBlockRadius, style: .continuous)
+                .fill(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ChromeMetrics.codeBlockRadius, style: .continuous)
+                .strokeBorder(
+                    ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast),
+                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                )
+        )
+    }
+}
+
+/// Restrained Callout block covering all 5 `CalloutKind` variants.
+public struct MarkdownCalloutView: View {
+    let kind: CalloutKind
+    let customTitle: String?
+    let bodyBlock: RichTextBlockInfo
+    let dark: Bool
+    let increasedContrast: Bool
+    let onOpenLink: (String) -> Void
+    var onOpenExternalURL: ((URL) -> Void)?
+
+    public var body: some View {
+        let accent = MarkdownVisualPalette.calloutAccent(for: kind, dark: dark)
+        let titleText = (customTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? customTitle!
+            : MarkdownVisualPalette.calloutDefaultTitle(for: kind)
+
+        HStack(alignment: .top, spacing: 0) {
+            Rectangle()
+                .fill(accent)
+                .frame(width: 2.5)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: MarkdownVisualPalette.calloutIcon(for: kind))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text(titleText)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !bodyBlock.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    RichTextBlockView(
+                        block: bodyBlock,
+                        compact: true,
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        onOpenLink: onOpenLink,
+                        onOpenExternalURL: onOpenExternalURL
+                    )
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                .fill(accent.opacity(dark ? (increasedContrast ? 0.14 : 0.09) : (increasedContrast ? 0.10 : 0.055)))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                .strokeBorder(
+                    accent.opacity(dark ? (increasedContrast ? 0.42 : 0.22) : (increasedContrast ? 0.36 : 0.18)),
+                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                )
+        )
+    }
+}
+
+/// Syntax-highlighted fenced code card directly consuming Rust Unicode-scalar `SyntaxTokenInfo` spans.
+public struct MarkdownCodeBlockView: View {
+    let language: String?
+    let code: String
+    let syntaxTokens: [SyntaxTokenInfo]
+    let dark: Bool
+    let increasedContrast: Bool
+    let onCopied: () -> Void
+    @State private var copied = false
+
+    public init(
+        language: String?,
+        code: String,
+        syntaxTokens: [SyntaxTokenInfo],
+        dark: Bool,
+        increasedContrast: Bool,
+        onCopied: @escaping () -> Void
+    ) {
+        self.language = language
+        self.code = code
+        self.syntaxTokens = syntaxTokens
+        self.dark = dark
+        self.increasedContrast = increasedContrast
+        self.onCopied = onCopied
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text((language?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                     ? language!
+                     : L10n.string("code.plain_text"))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                    copied = true
+                    onCopied()
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(1200))
+                        copied = false
+                    }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(L10n.string("chat.copy_code"))
+                .accessibilityLabel(L10n.string("chat.copy_code"))
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .frame(height: 29)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                    .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+            }
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(SyntaxHighlighterBridge.attributedCode(code, tokens: syntaxTokens, dark: dark))
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: ChromeMetrics.codeBlockRadius, style: .continuous)
+                .fill(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ChromeMetrics.codeBlockRadius, style: .continuous)
+                .strokeBorder(
+                    ChromePalette.codeBorder(dark: dark, increasedContrast: increasedContrast),
+                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                )
+        )
+    }
+}
+
+/// Horizontally scrollable GFM table supporting alignment, rich inline cells, and hairline dividers.
+public struct MarkdownTableView: View {
+    let alignments: [TableAlignmentInfo]
+    let headers: [RichTextBlockInfo]
+    let rows: [[RichTextBlockInfo]]
+    let dark: Bool
+    let increasedContrast: Bool
+    let onOpenLink: (String) -> Void
+    var onOpenExternalURL: ((URL) -> Void)?
+
+    private var columnCount: Int {
+        max(headers.count, rows.map(\.count).max() ?? 0)
+    }
+
+    public var body: some View {
+        let cols = columnCount
+        let hairline = ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+        let border = ChromePalette.codeBorder(dark: dark, increasedContrast: increasedContrast)
+        let divider = ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast)
+
+        if cols > 0 {
+            ScrollView(.horizontal, showsIndicators: true) {
+                Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+                    if !headers.isEmpty {
+                        GridRow {
+                            ForEach(0..<cols, id: \.self) { col in
+                                let cell = col < headers.count
+                                    ? headers[col]
+                                    : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
+                                tableCellView(cell, column: col, isHeader: true, isLastColumn: col + 1 == cols)
+                            }
+                        }
+                        .background(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
+                    }
+
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                        GridRow {
+                            ForEach(0..<cols, id: \.self) { col in
+                                let cell = col < row.count
+                                    ? row[col]
+                                    : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
+                                tableCellView(cell, column: col, isHeader: false, isLastColumn: col + 1 == cols)
+                            }
+                        }
+                        .background(
+                            rowIdx % 2 == 1
+                                ? ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast).opacity(0.45)
+                                : .clear
+                        )
+                        .overlay(alignment: .top) {
+                            Rectangle().fill(divider).frame(height: hairline)
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                        .strokeBorder(border, lineWidth: hairline)
+                )
+            }
+        }
+    }
+
+    private func tableCellView(
+        _ cell: RichTextBlockInfo,
+        column: Int,
+        isHeader: Bool,
+        isLastColumn: Bool
+    ) -> some View {
+        let align = column < alignments.count ? alignments[column] : .left
+        let frameAlignment: Alignment = {
+            switch align {
+            case .left: return .leading
+            case .center: return .center
+            case .right: return .trailing
+            }
+        }()
+        let nsAlign: NSTextAlignment = {
+            switch align {
+            case .left: return .left
+            case .center: return .center
+            case .right: return .right
+            }
+        }()
+        let hairline = ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+        let divider = ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast)
+
+        return Group {
+            if cell.text.isEmpty {
+                Color.clear.frame(minWidth: 72, minHeight: 18)
+            } else {
+                RichTextBlockView(
+                    block: cell,
+                    compact: true,
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    alignment: nsAlign,
+                    forceBold: isHeader,
+                    onOpenLink: onOpenLink,
+                    onOpenExternalURL: onOpenExternalURL
+                )
+                .frame(minWidth: 84, maxWidth: 320, alignment: frameAlignment)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, isHeader ? 7 : 6)
+        .overlay(alignment: .trailing) {
+            if !isLastColumn {
+                Rectangle().fill(divider).frame(width: hairline)
+            }
+        }
+    }
+}

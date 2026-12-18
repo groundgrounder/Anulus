@@ -48,7 +48,14 @@ public struct MainShellView: View {
                     RightPaneView(
                         inspector: store.inspector,
                         onExternalOpen: { store.openCurrentFileExternally() },
-                        onCollapseInspector: { store.rightInspectorVisible = false }
+                        onCollapseInspector: { store.rightInspectorVisible = false },
+                        onOpenLink: { dest in
+                            store.openWorkspaceLink(
+                                dest,
+                                relativeTo: store.inspector.document?.url.deletingLastPathComponent().path
+                            )
+                        },
+                        onCopiedCode: { store.showToast(L10n.string("toast.copied")) }
                     )
                     .frame(width: store.rightInspectorWidth)
                     .background {

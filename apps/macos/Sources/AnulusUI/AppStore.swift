@@ -425,8 +425,8 @@ public final class AppStore {
         inspector.browseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
     }
 
-    public func openWorkspaceLink(_ destination: String) {
-        let baseDir = activeSessionOverview?.cwd ?? inspector.rootURL?.path
+    public func openWorkspaceLink(_ destination: String, relativeTo baseDirOverride: String? = nil) {
+        let baseDir = baseDirOverride ?? activeSessionOverview?.cwd ?? inspector.rootURL?.path
         rightInspectorVisible = true
         if !inspector.openLink(destination: destination, baseDir: baseDir, homeDir: launchOptions.homeDir) {
             showToast(L10n.string("inspector.file_read_error"))

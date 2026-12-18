@@ -9,15 +9,21 @@ public struct RightPaneView: View {
     @Bindable var inspector: FileInspectorStore
     let onExternalOpen: () -> Void
     let onCollapseInspector: () -> Void
+    let onOpenLink: (String) -> Void
+    let onCopiedCode: () -> Void
 
     public init(
         inspector: FileInspectorStore,
         onExternalOpen: @escaping () -> Void,
-        onCollapseInspector: @escaping () -> Void = {}
+        onCollapseInspector: @escaping () -> Void = {},
+        onOpenLink: @escaping (String) -> Void = { _ in },
+        onCopiedCode: @escaping () -> Void = {}
     ) {
         self.inspector = inspector
         self.onExternalOpen = onExternalOpen
         self.onCollapseInspector = onCollapseInspector
+        self.onOpenLink = onOpenLink
+        self.onCopiedCode = onCopiedCode
     }
 
     private var dark: Bool { colorScheme == .dark }
@@ -145,60 +151,35 @@ public struct RightPaneView: View {
         }
     }
 
-    // MARK: - View 2: Reading Preview Slot (Reserved for Core Text / Mermaid in Next Phase)
+    // MARK: - View 2: Native Core Text / Core Graphics Reading Preview
 
     private var filePreviewSlotView: some View {
         Group {
             if let error = inspector.errorMessage {
                 inspectorErrorPlaceholder(error)
             } else if let doc = inspector.document {
+                let ext = doc.url.pathExtension.lowercased()
+                let isMermaid = ext == "mmd" || ext == "mermaid"
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 12) {
-                        let parsed = parseFrontmatterAndBody(doc.text)
-                        if !parsed.frontmatter.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(Array(parsed.frontmatter.enumerated()), id: \.offset) { _, pair in
-                                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                        Text(pair.key)
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(.tertiary)
-                                            .frame(width: 54, alignment: .leading)
-                                        Text(pair.value)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(.primary)
-                                            .textSelection(.enabled)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 9)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(
-                                        ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast),
-                                        lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
-                                    )
-                            )
-                        }
-
-                        if doc.isMarkdown {
-                            AssistantRichContentSlot(
-                                markdown: parsed.body,
+                        if doc.isMarkdown || isMermaid {
+                            MarkdownSurfaceView(
+                                source: doc.text,
+                                mmd: isMermaid,
                                 dark: dark,
                                 increasedContrast: increasedContrast,
-                                onOpenLink: { _ in },
-                                onCopiedCode: {}
+                                compact: false,
+                                baseDir: doc.url.deletingLastPathComponent().path,
+                                onOpenLink: onOpenLink,
+                                onCopiedCode: onCopiedCode
                             )
                         } else {
-                            Text(SyntaxHighlighterBridge.attributedCode(doc.text, language: doc.language, dark: dark))
-                                .font(.system(size: 12, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            ScrollView(.horizontal, showsIndicators: true) {
+                                Text(SyntaxHighlighterBridge.attributedCode(doc.text, language: doc.language, dark: dark))
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
                     }
                     .padding(.horizontal, 18)
@@ -296,29 +277,6 @@ public struct RightPaneView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ChromePalette.canvasBackground(dark: dark))
-    }
-
-    private func parseFrontmatterAndBody(_ text: String) -> (frontmatter: [(key: String, value: String)], body: String) {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else {
-            return ([], text)
-        }
-        var pairs: [(key: String, value: String)] = []
-        for idx in 1..<lines.count {
-            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
-            if trimmed == "---" {
-                let remaining = lines.dropFirst(idx + 1).joined(separator: "\n")
-                return (pairs, remaining)
-            }
-            if let colon = lines[idx].firstIndex(of: ":") {
-                let k = String(lines[idx][..<colon]).trimmingCharacters(in: .whitespaces)
-                let v = String(lines[idx][lines[idx].index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                if !k.isEmpty {
-                    pairs.append((k, v))
-                }
-            }
-        }
-        return ([], text)
     }
 }
 

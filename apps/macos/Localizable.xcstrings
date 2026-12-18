@@ -409,6 +409,54 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行诊断" } }
       }
     },
+    "diagram.copy_source": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Copy Source" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "复制源码" } }
+      }
+    },
+    "diagram.error.render": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Could not draw this diagram. Check the diagram source." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法绘制图表。请检查图表源码。" } }
+      }
+    },
+    "diagram.error.syntax": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Diagram syntax error. Check the diagram source." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "图表语法有误。请检查图表源码。" } }
+      }
+    },
+    "diagram.error.unsupported": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This diagram type is not supported yet. Check the diagram source." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂不支持此图表类型。请查看源码。" } }
+      }
+    },
+    "diagram.reset_collapsed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Expand All" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "全部展开" } }
+      }
+    },
+    "diagram.tooltip.collapse": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Collapse branch" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "折叠子分支" } }
+      }
+    },
+    "diagram.tooltip.expand": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Expand branch" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "展开子分支" } }
+      }
+    },
+    "diagram.tooltip.open_link": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Open linked target" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "打开关联目标" } }
+      }
+    },
     "dispatch.awaiting_approval": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Pending Approval" } },
@@ -635,6 +683,36 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Expand Files" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "展开文件栏" } }
+      }
+    },
+    "markdown.callout.caution": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Caution" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "警示" } }
+      }
+    },
+    "markdown.callout.important": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Important" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重要" } }
+      }
+    },
+    "markdown.callout.note": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Note" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "说明" } }
+      }
+    },
+    "markdown.callout.tip": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tip" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "提示" } }
+      }
+    },
+    "markdown.callout.warning": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Warning" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "注意" } }
       }
     },
     "menu.about": {

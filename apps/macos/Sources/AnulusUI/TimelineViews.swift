@@ -414,12 +414,13 @@ public struct InlineApprovalRowView: View {
     }
 }
 
-/// Borderless assistant reply with trace group, approvals, basic structured markdown/code blocks,
-/// clickable workspace path links, and a clean renderer slot reserved for rich Core Text / Mermaid.
+/// Borderless assistant reply with trace group, approvals, native Core Text rich Markdown,
+/// 22-type Mermaid diagrams, syntax-highlighted code blocks, and clickable workspace links.
 public struct AssistantTurnRowView: View {
     let model: AssistantTurnModel
     let engineName: String
     let isReadOnlyVerify: Bool
+    var baseDir: String?
     let dark: Bool
     let increasedContrast: Bool
     let onToggleTraceGroup: () -> Void
@@ -459,6 +460,8 @@ public struct AssistantTurnRowView: View {
                     markdown: model.text,
                     dark: dark,
                     increasedContrast: increasedContrast,
+                    baseDir: baseDir,
+                    isStreaming: model.isStreaming,
                     onOpenLink: onOpenLink,
                     onCopiedCode: onCopied
                 )
@@ -505,222 +508,87 @@ public struct AssistantTurnRowView: View {
     }
 }
 
-/// Clean renderer slot for assistant replies (supports headings, paragraphs, inline code,
-/// syntax-highlighted fenced code blocks, and clickable workspace file links; ready for full
-/// Core Text / Core Graphics rich Markdown & 22-type Mermaid upgrade in the next phase).
+/// Shared native Core Text / Core Graphics rich Markdown & 22-type Mermaid content slot.
 public struct AssistantRichContentSlot: View {
     let markdown: String
     let dark: Bool
     let increasedContrast: Bool
+    var baseDir: String?
+    var isStreaming: Bool
     let onOpenLink: (String) -> Void
     let onCopiedCode: () -> Void
 
+    public init(
+        markdown: String,
+        dark: Bool,
+        increasedContrast: Bool,
+        baseDir: String? = nil,
+        isStreaming: Bool = false,
+        onOpenLink: @escaping (String) -> Void,
+        onCopiedCode: @escaping () -> Void
+    ) {
+        self.markdown = markdown
+        self.dark = dark
+        self.increasedContrast = increasedContrast
+        self.baseDir = baseDir
+        self.isStreaming = isStreaming
+        self.onOpenLink = onOpenLink
+        self.onCopiedCode = onCopiedCode
+    }
+
     public var body: some View {
-        let blocks = LightweightMarkdownParser.parse(markdown)
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case let .heading(level, text):
-                    LinkifiedTextView(
-                        text: text,
-                        font: .system(size: level == 1 ? 16 : 14.5, weight: .semibold),
-                        dark: dark,
-                        onOpenLink: onOpenLink
-                    )
-                    .padding(.top, 3)
-
-                case let .paragraph(text):
-                    LinkifiedTextView(
-                        text: text,
-                        font: .system(size: 13.5),
-                        dark: dark,
-                        onOpenLink: onOpenLink
-                    )
-
-                case let .code(language, code):
-                    CodeBlockSurfaceView(
-                        language: language,
-                        code: code,
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        onCopied: onCopiedCode
-                    )
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-public enum LightweightMarkdownBlock: Equatable, Sendable {
-    case heading(level: Int, text: String)
-    case paragraph(String)
-    case code(language: String?, code: String)
-}
-
-public enum LightweightMarkdownParser {
-    public nonisolated static func parse(_ source: String) -> [LightweightMarkdownBlock] {
-        let lines = source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        var blocks: [LightweightMarkdownBlock] = []
-        var paragraphBuffer: [String] = []
-        var inCode = false
-        var codeLang: String?
-        var codeLines: [String] = []
-
-        func flushParagraph() {
-            let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty {
-                blocks.append(.paragraph(joined))
-            }
-            paragraphBuffer.removeAll()
-        }
-
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
-                if inCode {
-                    blocks.append(.code(language: codeLang, code: codeLines.joined(separator: "\n")))
-                    inCode = false
-                    codeLang = nil
-                    codeLines.removeAll()
-                } else {
-                    flushParagraph()
-                    inCode = true
-                    let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                    codeLang = lang.isEmpty ? nil : lang
-                    codeLines.removeAll()
-                }
-                continue
-            }
-            if inCode {
-                codeLines.append(line)
-                continue
-            }
-            if trimmed.isEmpty {
-                flushParagraph()
-                continue
-            }
-            if trimmed.hasPrefix("#") {
-                let hashes = trimmed.prefix { $0 == "#" }
-                if hashes.count >= 1 && hashes.count <= 6,
-                   trimmed.dropFirst(hashes.count).first == " " {
-                    flushParagraph()
-                    let title = String(trimmed.dropFirst(hashes.count + 1)).trimmingCharacters(in: .whitespaces)
-                    blocks.append(.heading(level: hashes.count, text: title))
-                    continue
-                }
-            }
-            paragraphBuffer.append(line)
-        }
-        if inCode {
-            blocks.append(.code(language: codeLang, code: codeLines.joined(separator: "\n")))
-        } else {
-            flushParagraph()
-        }
-        return blocks
-    }
-}
-
-private struct CodeBlockSurfaceView: View {
-    let language: String?
-    let code: String
-    let dark: Bool
-    let increasedContrast: Bool
-    let onCopied: () -> Void
-    @State private var copied = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text((language?.isEmpty == false) ? language! : L10n.string("code.plain_text"))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                Spacer()
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    copied = true
-                    onCopied()
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(1200))
-                        copied = false
-                    }
-                } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help(L10n.string("chat.copy_code"))
-                .accessibilityLabel(L10n.string("chat.copy_code"))
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 6)
-            .frame(height: 29)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                    .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(SyntaxHighlighterBridge.attributedCode(code, language: language, dark: dark))
-                    .font(.system(size: 12, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: ChromeMetrics.codeBlockRadius, style: .continuous)
-                .fill(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ChromeMetrics.codeBlockRadius, style: .continuous)
-                .strokeBorder(
-                    ChromePalette.codeBorder(dark: dark, increasedContrast: increasedContrast),
-                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
-                )
+        MarkdownSurfaceView(
+            source: markdown,
+            mmd: false,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            compact: true,
+            baseDir: baseDir,
+            isStreaming: isStreaming,
+            onOpenLink: onOpenLink,
+            onCopiedCode: onCopiedCode
         )
     }
 }
 
 public enum SyntaxHighlighterBridge {
-    public static func attributedCode(_ source: String, language: String?, dark: Bool) -> AttributedString {
-        var result = AttributedString(source)
+    public nonisolated static func attributedCode(_ source: String, language: String?, dark: Bool) -> AttributedString {
         let tokens = highlightSyntax(language: language ?? "", source: source)
+        return attributedCode(source, tokens: tokens, dark: dark)
+    }
+
+    public nonisolated static func attributedCode(
+        _ source: String,
+        tokens: [SyntaxTokenInfo],
+        dark: Bool
+    ) -> AttributedString {
+        var result = AttributedString(source)
+        guard !tokens.isEmpty, !source.isEmpty else { return result }
         let scalars = source.unicodeScalars
+        var scalarIndices: [String.UnicodeScalarView.Index] = []
+        scalarIndices.reserveCapacity(scalars.count + 1)
+        var cursor = scalars.startIndex
+        while cursor < scalars.endIndex {
+            scalarIndices.append(cursor)
+            cursor = scalars.index(after: cursor)
+        }
+        scalarIndices.append(scalars.endIndex)
+        let scalarCount = scalarIndices.count - 1
+        let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: false)
+
         for token in tokens {
             let startOffset = Int(token.start)
             let endOffset = Int(token.end)
-            guard startOffset >= 0, endOffset <= scalars.count, startOffset < endOffset else { continue }
-            guard let sIdx = scalars.index(scalars.startIndex, offsetBy: startOffset, limitedBy: scalars.endIndex),
-                  let eIdx = scalars.index(scalars.startIndex, offsetBy: endOffset, limitedBy: scalars.endIndex),
-                  let attrStart = AttributedString.Index(sIdx, within: result),
+            guard startOffset >= 0, endOffset <= scalarCount, startOffset < endOffset else { continue }
+            let sIdx = scalarIndices[startOffset]
+            let eIdx = scalarIndices[endOffset]
+            guard let attrStart = AttributedString.Index(sIdx, within: result),
                   let attrEnd = AttributedString.Index(eIdx, within: result) else {
                 continue
             }
-            result[attrStart..<attrEnd].foregroundColor = color(for: token.kind, dark: dark)
+            result[attrStart..<attrEnd].foregroundColor = palette.swiftUIColor(for: token.kind)
         }
         return result
-    }
-
-    private static func color(for kind: SyntaxTokenKind, dark: Bool) -> Color {
-        switch kind {
-        case .keyword:
-            return dark ? Color(red: 0.824, green: 0.580, blue: 0.969) : Color(red: 0.545, green: 0.192, blue: 0.722)
-        case .string:
-            return dark ? Color(red: 0.518, green: 0.839, blue: 0.592) : Color(red: 0.137, green: 0.478, blue: 0.231)
-        case .comment:
-            return dark ? Color(red: 0.494, green: 0.533, blue: 0.600) : Color(red: 0.486, green: 0.525, blue: 0.592)
-        case .number:
-            return dark ? Color(red: 0.941, green: 0.694, blue: 0.439) : Color(red: 0.690, green: 0.353, blue: 0.063)
-        case .heading:
-            return dark ? Color(red: 0.490, green: 0.706, blue: 1.000) : Color(red: 0.114, green: 0.341, blue: 0.722)
-        }
     }
 }
 

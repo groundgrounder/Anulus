@@ -454,6 +454,7 @@ private struct SessionTimelineStreamView: View {
                 model: model,
                 engineName: session.overview.engine,
                 isReadOnlyVerify: session.overview.role == .verify,
+                baseDir: session.overview.cwd,
                 dark: dark,
                 increasedContrast: increasedContrast,
                 onToggleTraceGroup: { session.toggleTraceGroup(turnItemId: model.id) },
