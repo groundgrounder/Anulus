@@ -2,7 +2,8 @@ use anulus_core::{
     AccessMode, BriefVersion, ErrorCode, GuardrailError, ReasonCode, Role, WorkspaceLockTable,
     guardrails::{
         DispatchKind, DispatchRecord, DispatchRequest, OutcomeStatus, Tool, check_permission,
-        check_retry_limit, validate_brief_version, validate_call_chain, validate_outcome,
+        check_retry_limit, validate_brief_document, validate_brief_version, validate_call_chain,
+        validate_outcome,
     },
 };
 use std::{
@@ -12,6 +13,92 @@ use std::{
     sync::{Barrier, Mutex},
     thread,
 };
+
+#[test]
+fn brief_document_checks_regular_file_utf8_and_body() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("brief.md");
+    let validate = |path: &Path| validate_brief_document(path, Role::Verify, DispatchKind::Verify);
+    for invalid in [&path, root.path()] {
+        assert_eq!(
+            validate(invalid).unwrap_err(),
+            "brief must be an existing regular file"
+        );
+    }
+    symlink(root.path().join("missing.md"), &path).unwrap();
+    assert_eq!(
+        validate(&path).unwrap_err(),
+        "brief must be an existing regular file"
+    );
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, [0xff]).unwrap();
+    assert_eq!(validate(&path).unwrap_err(), "brief must be valid UTF-8");
+    for body in [
+        "",
+        "\u{feff}  \r\n\r\n",
+        "\u{feff}\r\n> TASK · v1 · standard · 2026-05-12\r\n \r\n",
+        "> TASK · v1 · standard · 2026-05-12\n\n# Heading\n",
+        "# Heading\n",
+    ] {
+        fs::write(&path, body).unwrap();
+        assert!(validate(&path).unwrap_err().contains("empty brief body"));
+    }
+    fs::write(&path, "# Check\n\nCompare both outputs.").unwrap();
+    assert!(validate(&path).is_ok());
+}
+
+#[test]
+fn initial_and_rework_briefs_require_both_elements() {
+    use DispatchKind::{Initial, Rework};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("brief.md");
+    for (kind, body, missing) in [
+        (
+            Initial,
+            "A1: rerun the tests.",
+            "missing scope/deliverables/whitelist",
+        ),
+        (Initial, "范围：配置文件。", "missing acceptance criteria"),
+        (Rework, "R1: rerun the tests.", "missing rework gap/repro"),
+        (
+            Rework,
+            "复现：执行测试。",
+            "missing re-verification criteria",
+        ),
+    ] {
+        fs::write(&path, body).unwrap();
+        assert_eq!(
+            validate_brief_document(&path, Role::L3, kind).unwrap_err(),
+            missing
+        );
+    }
+    fs::write(&path, "Compare both outputs.").unwrap();
+    assert_eq!(
+        validate_brief_document(&path, Role::L3, Initial).unwrap_err(),
+        "missing scope/deliverables/whitelist; missing acceptance criteria",
+    );
+    for (kind, body) in [
+        (
+            Initial,
+            "> TASK · v1 · 标准 · 2026-05-12\n\n交付物：配置文件。\n验收：运行测试。",
+        ),
+        (
+            Initial,
+            "# Brief\n\nEDITABLE file list.\nAcceptance CRITERIA.",
+        ),
+        (Rework, "差距：遗漏空值。\n继承之前的验收记录。"),
+        (
+            Rework,
+            "> TASK · v2 · strict · 2026-05-12\n\nREPRODUCTION steps.\nREGRESSION checks.",
+        ),
+    ] {
+        fs::write(&path, body).unwrap();
+        assert!(
+            validate_brief_document(&path, Role::L3, kind).is_ok(),
+            "{body}"
+        );
+    }
+}
 
 #[test]
 fn all_nine_errors_use_the_protocol_envelope() {

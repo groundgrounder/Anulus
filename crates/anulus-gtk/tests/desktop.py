@@ -151,7 +151,10 @@ def prepare(root):
         encoding="utf-8",
     )
     for task in ("DEMO", "REVIEW"):
-        (root / "area/prompts" / f"{task}-v1.md").write_text("# Offline fixture\n", encoding="utf-8")
+        (root / "area/prompts" / f"{task}-v1.md").write_text(
+            "# Offline fixture\n\nScope: fixture checkout.\nA1: run the mock protocol.\n",
+            encoding="utf-8",
+        )
     stats = [
         event("SAMPLE", "delivered", "delivery", 1, engine="acp-mock", model="sample-v2",
               model_family="sample", profile="general", duration_sec=24,
@@ -255,7 +258,10 @@ def prepare_handoff(root):
     (root / "origin/handoffs/2026-12-14-to-target-repro.md").write_text(
         "# 现象报告\n\n跨区复现步骤与观察。\n", encoding="utf-8"
     )
-    (root / "target/prompts/FIX-01-v1.md").write_text("# 跨区修复任务书\n", encoding="utf-8")
+    (root / "target/prompts/FIX-01-v1.md").write_text(
+        "# 跨区修复任务书\n\n范围：测试仓库。\nA1：验证修复。\n",
+        encoding="utf-8",
+    )
     mock = install_mock(root)
     reports = root / "target/reports"
     editor = root / "mock-editor.sh"

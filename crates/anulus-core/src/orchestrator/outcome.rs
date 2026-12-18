@@ -134,7 +134,7 @@ impl State {
                 live.phase = Phase::GapBlocked;
                 live.result = Some(result.clone());
             }
-            self.notify(&job.caller_session, outcome_envelope(job, &result));
+            self.notify_outcome(job, &result);
         } else if result.status == OutcomeStatus::Delivered && job.auto_verify {
             self.retire(job);
             match self.auto_verify(job, &result) {
@@ -492,7 +492,7 @@ impl State {
             }
         }
         if !batch_only || result.missing_outcome {
-            self.notify(&job.caller_session, outcome_envelope(&job, &result));
+            self.notify_outcome(&job, &result);
         }
         if let Some(message) = batch_message {
             self.notify(&job.caller_session, message);
@@ -531,6 +531,13 @@ impl State {
                 }
                 let _ = self.append(&child.workspace, &event);
             }
+        }
+    }
+
+    fn notify_outcome(&mut self, job: &Job, result: &JobResult) {
+        if let Some(caller) = self.sessions.get(&job.caller_session) {
+            let envelope = outcome_envelope(job, result, &self.skill_path(caller.role));
+            self.notify(&job.caller_session, envelope);
         }
     }
 
@@ -656,7 +663,7 @@ fn outcome_event(role: Role, status: OutcomeStatus) -> EventKind {
     }
 }
 
-fn outcome_envelope(job: &Job, result: &JobResult) -> String {
+fn outcome_envelope(job: &Job, result: &JobResult, parent_skill: &Path) -> String {
     let mut details = result.details.to_string();
     if !result.missing_outcome {
         details = line_text(&details);
@@ -678,7 +685,7 @@ fn outcome_envelope(job: &Job, result: &JobResult) -> String {
             line_text(&result.summary),
         );
     }
-    format!(
+    let mut envelope = format!(
         "[ANULUS OUTCOME] job={} role={} task={} brief={} status={} reason={} engine={} model={} report={} artifact={} l3_report={} verify_report={} details={} | 摘要：{}",
         job.id,
         job.role,
@@ -694,5 +701,57 @@ fn outcome_envelope(job: &Job, result: &JobResult) -> String {
         json!(result.verify_report),
         details,
         line_text(&result.summary),
-    )
+    );
+    if let Some(hint) = outcome_hint(result) {
+        envelope.push_str(&format!(
+            "\nNext step: {hint} Reread {}.",
+            json!(parent_skill)
+        ));
+    }
+    envelope
+}
+
+fn outcome_hint(result: &JobResult) -> Option<&'static str> {
+    if result.aborted {
+        return None;
+    }
+    match result.status {
+        OutcomeStatus::Rework => Some(
+            "Increment brief_version, save a short incremental brief, and call anulus_dispatch(kind=\"rework\").",
+        ),
+        OutcomeStatus::GapBlocked => {
+            Some("Resolve the blocked job with anulus_reply(action=\"resume\" or \"abort\").")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guidance_only_applies_to_outcomes_with_an_l2_action() {
+        use OutcomeStatus::*;
+        let mut result = JobResult::internal(ReasonCode::SpecGap, "example");
+        for status in [
+            Delivered,
+            ExternalBlocked,
+            Passed,
+            NeedsHuman,
+            Escalated,
+            Failed,
+        ] {
+            result.status = status;
+            assert!(outcome_hint(&result).is_none(), "{status:?}");
+        }
+        result.status = Rework;
+        let hint = outcome_hint(&result).unwrap();
+        assert!(hint.contains("brief_version") && hint.contains("anulus_dispatch"));
+        result.status = GapBlocked;
+        let hint = outcome_hint(&result).unwrap();
+        assert!(hint.contains("anulus_reply") && hint.contains("resume") && hint.contains("abort"));
+        result.aborted = true;
+        assert!(outcome_hint(&result).is_none());
+    }
 }

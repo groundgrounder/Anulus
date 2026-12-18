@@ -8,7 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fmt,
+    fmt, fs, io,
     num::NonZeroU64,
     path::{Path, PathBuf},
     str::FromStr,
@@ -268,6 +268,117 @@ pub enum DispatchKind {
     Initial,
     Rework,
     Verify,
+}
+
+/// Read a task brief and check its minimum body without modifying the file.
+pub fn validate_brief_document(path: &Path, role: Role, kind: DispatchKind) -> Result<(), String> {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err("brief must be an existing regular file".into());
+    }
+    let text = fs::read_to_string(path).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => "brief must be valid UTF-8",
+        io::ErrorKind::NotFound => "brief must be an existing regular file",
+        _ => "brief could not be read",
+    })?;
+    validate_brief_body(&text, role, kind)
+}
+
+fn validate_brief_body(text: &str, role: Role, kind: DispatchKind) -> Result<(), String> {
+    let mut lines = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .skip_while(|line| is_brief_header(line));
+    let first = lines.next().ok_or("empty brief body")?;
+    let heading = first.trim_start_matches('#');
+    if first.len() > heading.len()
+        && first.len() - heading.len() <= 6
+        && (heading.is_empty() || heading.starts_with(char::is_whitespace))
+        && lines.clone().next().is_none()
+    {
+        return Err("empty brief body (heading only)".into());
+    }
+    if role != Role::L3 {
+        return Ok(());
+    }
+    let required: &[(&str, &[&str])] = match kind {
+        DispatchKind::Initial => &[
+            (
+                "missing scope/deliverables/whitelist",
+                &[
+                    "白名单",
+                    "可改",
+                    "交付物",
+                    "范围",
+                    "允许修改",
+                    "whitelist",
+                    "deliverable",
+                    "editable",
+                    "scope",
+                ],
+            ),
+            (
+                "missing acceptance criteria",
+                &["a1", "r1", "验收", "acceptance", "verification", "criteria"],
+            ),
+        ],
+        DispatchKind::Rework => &[
+            (
+                "missing rework gap/repro",
+                &[
+                    "差距", "阻断", "缺陷", "复现", "修复", "返工", "gap", "rework", "repro",
+                    "fix", "defect", "issue",
+                ],
+            ),
+            (
+                "missing re-verification criteria",
+                &[
+                    "重验",
+                    "验收",
+                    "继承",
+                    "r1",
+                    "a1",
+                    "verify",
+                    "acceptance",
+                    "inherit",
+                    "regression",
+                ],
+            ),
+        ],
+        DispatchKind::Verify => &[],
+    };
+    let body = std::iter::once(first)
+        .chain(lines)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    let missing: Vec<_> = required
+        .iter()
+        .filter(|(_, keywords)| !keywords.iter().any(|word| body.contains(word)))
+        .map(|(message, _)| *message)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing.join("; "))
+    }
+}
+
+fn is_brief_header(line: &str) -> bool {
+    let Some(line) = line.strip_prefix("> ") else {
+        return false;
+    };
+    let mut fields = line.split(" · ");
+    matches!(
+        (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()),
+        (Some(task), Some(version), Some(tier), Some(date), None)
+            if crate::paths::identifier(task)
+                && version.parse::<BriefVersion>().is_ok()
+                && !tier.trim().is_empty()
+                && date.len() == 10
+                && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+    )
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -87,7 +87,11 @@ impl Fixture {
         ] {
             fs::create_dir_all(root.path().join(path)).unwrap();
         }
-        fs::write(root.path().join("area/prompts/TASK-v1.md"), "# Fixture\n").unwrap();
+        fs::write(
+            root.path().join("area/prompts/TASK-v1.md"),
+            "# Fixture\n\nScope: fixture checkout.\nA1: run the mock protocol.\n",
+        )
+        .unwrap();
         fs::write(
             root.path().join("area/plan.yaml"),
             "tasks:\n  - id: TASK\n    title: Example task\n",

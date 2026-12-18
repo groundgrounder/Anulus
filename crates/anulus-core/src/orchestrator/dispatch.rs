@@ -1,10 +1,10 @@
 use super::{git, *};
 use crate::{
     ErrorCode,
-    config::ExecutionWorkspace,
+    config::{ConfigError, ExecutionWorkspace},
     guardrails::{
-        DispatchRecord, DispatchRequest, check_retry_limit, validate_brief_version,
-        validate_call_chain,
+        DispatchRecord, DispatchRequest, check_retry_limit, validate_brief_document,
+        validate_brief_version, validate_call_chain,
     },
     ledger::{HeaderKind, LightHeader, ScopedEvent, ensure_light_header},
     routing::{UNKNOWN_FAMILY, select_verify_candidate},
@@ -71,9 +71,23 @@ impl State {
                 &request.task_id,
                 version.unwrap_or(BriefVersion::FIRST),
             )
-            .map_err(HostError::operation)?;
+            .map_err(|error| match &error {
+                ConfigError::Path { context, .. } if context == &self.config.paths.brief => self
+                    .invalid_brief(
+                        identity.role,
+                        "brief must resolve to a regular workspace file",
+                    ),
+                _ => HostError::operation(error),
+            })?;
         if let Some(path) = &request.brief_path {
-            paths.brief = self.artifact_path(&workspace, path, &paths.brief)?;
+            paths.brief = self
+                .artifact_path(&workspace, path, &paths.brief)
+                .map_err(|_| {
+                    self.invalid_brief(
+                    identity.role,
+                    "brief must name a regular file using the configured directory and extension",
+                )
+                })?;
         }
         if let Some(path) = &request.report_path {
             if request.role == Role::Verify {
@@ -115,6 +129,8 @@ impl State {
             verify_parent.and_then(|parent| parent.brief_version),
             &root,
         )?;
+        validate_brief_document(&paths.brief, request.role, kind)
+            .map_err(|message| self.invalid_brief(identity.role, &message))?;
         if self.jobs.values().any(|job| {
             job.workspace == workspace
                 && job.role != Role::L2Handoff
@@ -297,11 +313,7 @@ impl State {
             worktree_plan,
             worktree_branch,
         };
-        if self.config.confirm_before_dispatch {
-            if !job.paths.brief.is_file() {
-                return Err(HostError::invalid("task brief must be an existing file"));
-            }
-        } else {
+        if !self.config.confirm_before_dispatch {
             self.start_job(&mut job)?;
         }
         if let Some(key) = batch_key {
@@ -339,6 +351,9 @@ impl State {
                 self.start_handoff_job(&mut job)?;
                 self.handoff_receipt(&job)
             } else {
+                validate_brief_document(&job.paths.brief, job.role, job.kind).map_err(
+                    |message| self.invalid_brief(self.sessions[&job.caller_session].role, &message),
+                )?;
                 self.start_job(&mut job)?;
                 self.dispatch_receipt(&job)
             };
@@ -361,15 +376,19 @@ impl State {
         Ok(json!({"ok":true,"job_id":job_id,"status":"rejected"}))
     }
 
+    fn invalid_brief(&self, caller: Role, message: &str) -> HostError {
+        HostError::invalid(format!(
+            "{message}. Reread {} and fix the brief before retrying.",
+            self.skill_path(caller).display()
+        ))
+    }
+
     pub(super) fn start_job(&mut self, job: &mut Job) -> Result<()> {
         let original_cwd = job.cwd.clone();
         let original_branch = job.worktree_branch.clone();
         let mut created_worktree = None;
         match job.worktree_plan.clone() {
             Some(git::WorktreePlan::CreateIsolated { repo_root, subdir }) => {
-                if !job.paths.brief.is_file() {
-                    return Err(HostError::invalid("task brief must be an existing file"));
-                }
                 let created = git::create_isolated_worktree(
                     self.options.path_env.as_deref(),
                     &repo_root,

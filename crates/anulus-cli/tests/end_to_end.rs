@@ -111,6 +111,32 @@ fn call(env: &BTreeMap<String, String>, name: &str, args: Value) -> Value {
     result
 }
 
+fn assert_caller(
+    credentials: &BTreeMap<String, String>,
+    skills: &Path,
+    role: &str,
+    workspace: &str,
+    skill: &str,
+    job: Option<&str>,
+) {
+    let status = call(credentials, "anulus_status", json!({}));
+    assert_eq!(status["ok"], true, "{status}");
+    let caller = &status["caller"];
+    assert_eq!(
+        *caller,
+        json!({
+            "session_id": credentials["ANULUS_SESSION_ID"],
+            "role": role,
+            "workspace": workspace,
+            "skill_path": skills.join(skill).join("SKILL.md"),
+            "job_id": job,
+        })
+    );
+    for key in ["ANULUS_SESSION_TOKEN", "ANULUS_BUS_ADDR"] {
+        assert!(!caller.to_string().contains(&credentials[key]));
+    }
+}
+
 struct Fixture {
     host: Option<AnulusHost>,
     l2: String,
@@ -143,7 +169,7 @@ impl Fixture {
         for task in ["TASK", "LOCK", "PENDING", "EXIT", "ABORT"] {
             fs::write(
                 root.join(format!("workspace/prompts/{task}-v1.md")),
-                "# Example brief\n",
+                "# Example brief\n\nScope: fixture checkout.\nA1: run the mock protocol.\n",
             )
             .unwrap();
         }
@@ -375,6 +401,22 @@ fn a7_l1_reads_locks_and_denies_control_tools_before_argument_validation() {
         .unwrap();
     let cred = fixture.credentials(&l1);
     let (job, _) = fixture.run_job(&fixture.dispatch("TASK", json!({"auto_verify":false})));
+    assert_caller(
+        &cred,
+        &fixture.root().join("skills"),
+        "L1",
+        "global",
+        "level1-core",
+        None,
+    );
+    assert_caller(
+        &fixture.credentials(&fixture.l2),
+        &fixture.root().join("skills"),
+        "L2_INTERACTIVE",
+        "workspace",
+        "level2-core",
+        None,
+    );
     let status = call(&cred, "anulus_status", json!({"stats":true}));
     assert_eq!(status["ok"], true, "{status}");
     assert_eq!(status["locks"][0]["job_id"], job);
@@ -399,6 +441,14 @@ fn a7_l1_reads_locks_and_denies_control_tools_before_argument_validation() {
 fn a7_single_dispatch_auto_verifies_and_wakes_l2_once() {
     let fixture = Fixture::new(false);
     let (job, session) = fixture.run_job(&fixture.dispatch("TASK", json!({})));
+    assert_caller(
+        &fixture.credentials(&session),
+        &fixture.root().join("skills"),
+        "L3",
+        "workspace/checkout",
+        "level3-core",
+        Some(&job),
+    );
     fixture.key(&session, "DELIVER");
     let mut verify = Value::Null;
     wait(|| {
@@ -419,6 +469,14 @@ fn a7_single_dispatch_auto_verifies_and_wakes_l2_once() {
     #[cfg(not(target_os = "linux"))]
     fixture.wait_for(verify_session, "READONLY_ARG_ENFORCED");
     fixture.wait_for(verify_session, "[ANULUS START]");
+    assert_caller(
+        &fixture.credentials(verify_session),
+        &fixture.root().join("skills"),
+        "VERIFY",
+        "workspace/checkout",
+        "verify-core",
+        verify["job_id"].as_str(),
+    );
     assert_eq!(fixture.status()["locks"][0]["access_mode"], "read_only");
     assert!(!fixture.transcript(&fixture.l2).contains("[ANULUS OUTCOME]"));
     fixture.key(verify_session, "PASS");
@@ -427,6 +485,7 @@ fn a7_single_dispatch_auto_verifies_and_wakes_l2_once() {
     assert_eq!(notification.matches("[ANULUS OUTCOME]").count(), 1);
     assert!(notification.contains("l3_report=") && notification.contains("TASK-v1.md"));
     assert!(notification.contains("verify_report=") && notification.contains("TASK-v1-verify.md"));
+    assert!(!notification.contains("Next step:"));
     let status = fixture.status();
     assert!(status["locks"].as_array().unwrap().is_empty());
     let parent = status["jobs"]
@@ -453,6 +512,64 @@ fn a7_single_dispatch_auto_verifies_and_wakes_l2_once() {
     }
     assert!(fixture.ledger().contains("\"event\":\"verify_passed\""));
     assert!(!fixture.root().join("checkout/unexpected-write").exists());
+}
+
+#[test]
+fn rework_receipt_keeps_the_header_and_guides_the_dispatching_session() {
+    let fixture = Fixture::new(false);
+    let (parent_job, l3) = fixture.run_job(&fixture.dispatch("TASK", json!({})));
+    fixture.key(&l3, "DELIVER");
+    let mut verification = Value::Null;
+    wait(|| {
+        if let Some(job) = fixture.status()["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["role"] == "VERIFY" && job["parent_job_id"] == parent_job)
+        {
+            verification = job.clone();
+        }
+        !verification.is_null()
+    });
+    let session = verification["session_id"].as_str().unwrap();
+    fixture.wait_for(session, "[ANULUS START]");
+    let report = fixture.root().join("workspace/reports/TASK-v1-verify.md");
+    let delivery = fixture.root().join("workspace/reports/TASK-v1.md");
+    let skill = fixture.root().join("skills/level2-core/SKILL.md");
+    fs::write(&report, "# Verification found a failed check\n").unwrap();
+    fixture.key(
+        session,
+        &format!(
+            "MCP {}",
+            json!(["anulus_report_outcome", {
+                "job_id":verification["job_id"],
+                "status":"rework", "reason_code":"tech_bug", "report_path":report,
+                "artifact_version":"sample-artifact", "summary":"Output differs",
+                "details":{"failed_checks":["A1"]}
+            }])
+        ),
+    );
+    fixture.wait_for(&fixture.l2, "Next step:");
+    let transcript = fixture.transcript(&fixture.l2);
+    let receipt = &transcript[transcript.find("[ANULUS OUTCOME]").unwrap()..];
+    let (head, summary) = receipt.split_once(" | 摘要：").unwrap();
+    assert_eq!(
+        head,
+        format!(
+            "[ANULUS OUTCOME] job={} role=VERIFY task=TASK brief=v1 status=rework reason=tech_bug engine=engine-b model=\"family-b-mini\" report={} artifact=\"sample-artifact\" l3_report={} verify_report={} details={{\"failed_checks\":[\"A1\"]}}",
+            verification["job_id"].as_str().unwrap(),
+            json!(&report),
+            json!(delivery),
+            json!(&report)
+        )
+    );
+    assert_eq!(
+        summary.trim_end(),
+        format!(
+            "Output differs\nNext step: Increment brief_version, save a short incremental brief, and call anulus_dispatch(kind=\"rework\"). Reread {}.",
+            json!(skill)
+        )
+    );
 }
 
 #[test]
@@ -589,6 +706,104 @@ fn a7_dispatch_confirmation_and_zero_exit_without_receipt() {
 }
 
 #[test]
+fn brief_gate_accepts_bilingual_initial_and_rework_and_base_only_verify() {
+    for confirm in [false, true] {
+        let fixture = Fixture::new(confirm);
+        let prompts = fixture.root().join("workspace/prompts");
+        let skill = fixture.root().join("skills/level2-core/SKILL.md");
+        let launch = |receipt: Value| {
+            assert_eq!(receipt["ok"], true, "{receipt}");
+            let receipt = if confirm {
+                assert_eq!(receipt["status"], "awaiting_approval");
+                fixture
+                    .host()
+                    .confirm_dispatch(receipt["job_id"].as_str().unwrap(), true)
+                    .unwrap()
+            } else {
+                receipt
+            };
+            fixture.run_job(&receipt)
+        };
+        let brief = prompts.join("TASK-v1.md");
+        let initial = if confirm {
+            "> TASK · v1 · strict · 2026-05-12\n\n范围：测试目录。\n验收：运行检查。\n"
+        } else {
+            "EDITABLE files: fixture checkout.\nACCEPTANCE: run the recorded checks.\n"
+        };
+        fs::write(&brief, initial).unwrap();
+        let (_, l3) = launch(fixture.dispatch("TASK", json!({"auto_verify":false})));
+        let prepared = fs::read_to_string(&brief).unwrap();
+        assert_eq!(
+            prepared
+                .lines()
+                .filter(|line| line.starts_with("> TASK · v1"))
+                .count(),
+            1
+        );
+        assert!(prepared.ends_with(initial));
+        fixture.key(&l3, "DELIVER");
+        fixture.wait_for(&fixture.l2, "status=delivered");
+
+        fs::write(
+            prompts.join("verify.md"),
+            "# Compare output\n\nCompare both recorded results.\n",
+        )
+        .unwrap();
+        let (_, verify) = launch(fixture.dispatch(
+            "TASK",
+            json!({"role":"VERIFY","brief_path":"prompts/verify.md"}),
+        ));
+        fixture.key(&verify, "PASS");
+        fixture.wait_for(&fixture.l2, "status=passed");
+
+        let rework = prompts.join("TASK-v2.md");
+        let dispatch_rework = || {
+            fixture.dispatch(
+                "TASK",
+                json!({
+                    "brief_version":"v2", "kind":"rework", "auto_verify":false
+                }),
+            )
+        };
+        let ledger_before = fixture.ledger();
+        let jobs_before = fixture.status()["jobs"].as_array().unwrap().len();
+        for (text, error) in [
+            ("R1: rerun the checks.\n", "missing rework gap/repro"),
+            ("复现：等候回执。\n", "missing re-verification criteria"),
+        ] {
+            fs::write(&rework, text).unwrap();
+            let result = dispatch_rework();
+            assert_eq!(result["error_code"], "ERR_INVALID_ARGUMENT", "{result}");
+            let message = result["message"].as_str().unwrap();
+            assert!(
+                message.contains(error) && message.contains(skill.to_str().unwrap()),
+                "{message}"
+            );
+            let status = fixture.status();
+            assert_eq!(status["jobs"].as_array().unwrap().len(), jobs_before);
+            assert_eq!(status["locks"], json!([]));
+            assert_eq!(fixture.ledger(), ledger_before);
+        }
+        let delta = if confirm {
+            "> TASK · v2 · strict · 2026-05-12\n\n差距：回执不完整。\n继承：已有检查。\n"
+        } else {
+            "REPRODUCTION: run a complete turn.\nREGRESSION: compare the output.\n"
+        };
+        fs::write(&rework, delta).unwrap();
+        let _ = launch(dispatch_rework());
+        let prepared = fs::read_to_string(&rework).unwrap();
+        assert_eq!(
+            prepared
+                .lines()
+                .filter(|line| line.starts_with("> TASK · v2"))
+                .count(),
+            1
+        );
+        assert!(prepared.ends_with(delta));
+    }
+}
+
+#[test]
 fn a8_cli_protocol_configuration_and_deterministic_statistics() {
     let fixture = Fixture::new(false);
     let creds = fixture.credentials(&fixture.l2);
@@ -699,6 +914,7 @@ fn a3_mcp_external_silent_mode_returns_empty_tools_and_rejects_calls() {
         );
         assert_eq!(response.len(), 4);
         assert_eq!(response[0]["result"]["protocolVersion"], "2025-11-25");
+        assert!(response[0]["result"].get("instructions").is_none());
         assert_eq!(response[1]["result"], json!({}));
         assert_eq!(response[2]["result"]["tools"], json!([]));
         assert_eq!(response[3]["result"]["isError"], true);
@@ -709,6 +925,185 @@ fn a3_mcp_external_silent_mode_returns_empty_tools_and_rejects_calls() {
         )
         .unwrap();
         assert_eq!(payload["error_code"], "ERR_UNAUTHORIZED");
+    }
+}
+
+#[test]
+fn mcp_initialize_exposes_role_contracts_without_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let bus_sentinel = "unix:///synthetic-bus-sentinel";
+    let token_sentinel = "synthetic-token-sentinel";
+    for (role, skill, contract) in [
+        (
+            "L1",
+            "level1-core",
+            &["active write locks", "Never dispatch"][..],
+        ),
+        (
+            "L2_INTERACTIVE",
+            "level2-core",
+            &[
+                "before drafting a brief or dispatching",
+                "Context & Pointers",
+                "Deliverables & Editable Whitelist",
+                "A1..An",
+                "Delegate implementation to L3",
+                "increment vN",
+                "reproduction",
+                "re-verification",
+                "inherited acceptance records",
+                "anulus_reply only for gap_blocked",
+                "one hop maximum",
+                "anulus_record_event",
+                "next_brief_version",
+                "plan.yaml",
+            ][..],
+        ),
+        (
+            "L2_HANDOFF",
+            "level2-core",
+            &[
+                "handoff_path: handoff.md",
+                "original handoff as read-only",
+                "Never call anulus_handoff again",
+                "auto_verify=true",
+                "anulus_report_outcome (delivered or escalated)",
+            ][..],
+        ),
+        (
+            "L3",
+            "level3-core",
+            &[
+                "editable whitelist",
+                "access_mode: write",
+                "brief_path: brief.md",
+                "report_path: report.md",
+                "change nothing and report gap_blocked",
+                "anulus_report_outcome",
+            ][..],
+        ),
+        (
+            "VERIFY",
+            "verify-core",
+            &[
+                "read-only",
+                "Never modify target code",
+                "brief_path: brief.md",
+                "report_path: report.md",
+                "verify_report_path: verify.md",
+                "independent acceptance record",
+                "anulus_report_outcome",
+            ][..],
+        ),
+        (
+            "unrecognized",
+            "fallback",
+            &["role: unknown", "Use only tools authorized"][..],
+        ),
+        (
+            "",
+            "fallback",
+            &["role: unknown", "Use only tools authorized"][..],
+        ),
+    ] {
+        let path = root.path().join(skill).join("SKILL.md");
+        let env = BTreeMap::from([
+            ("ANULUS_BUS_ADDR".into(), bus_sentinel.into()),
+            ("ANULUS_SESSION_TOKEN".into(), token_sentinel.into()),
+            ("ANULUS_ROLE".into(), role.into()),
+            ("ANULUS_WORKSPACE".into(), "example".into()),
+            ("ANULUS_SKILL_PATH".into(), path.to_str().unwrap().into()),
+            ("ANULUS_JOB_ID".into(), "job-example".into()),
+            ("ANULUS_BRIEF_PATH".into(), "brief.md".into()),
+            ("ANULUS_REPORT_PATH".into(), "report.md".into()),
+            ("ANULUS_VERIFY_REPORT_PATH".into(), "verify.md".into()),
+            ("ANULUS_HANDOFF_PATH".into(), "handoff.md".into()),
+            ("ANULUS_ACCESS_MODE".into(), "write".into()),
+        ]);
+        let response = rpc(
+            &env,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            ],
+        );
+        let instructions = response[0]["result"]["instructions"].as_str().unwrap();
+        let role_label = if role == "unrecognized" || role.is_empty() {
+            "unknown"
+        } else {
+            role
+        };
+        assert!(instructions.starts_with(&format!("Anulus role: {role_label}\n")));
+        assert!(instructions.contains(&format!("skill_path: {}", path.display())));
+        assert!(instructions.contains("workspace: example"));
+        assert!(instructions.contains("context compaction"));
+        for required in contract {
+            assert!(
+                instructions.contains(required),
+                "{role}: missing {required}"
+            );
+        }
+        if matches!(role, "L2_HANDOFF" | "L3" | "VERIFY") {
+            assert!(instructions.contains("job_id: job-example"));
+        }
+        for forbidden in [
+            token_sentinel,
+            bus_sentinel,
+            "ANULUS_SESSION_TOKEN",
+            "ANULUS_BUS_ADDR",
+        ] {
+            assert!(
+                !instructions.contains(forbidden),
+                "{role}: leaked {forbidden}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mcp_tools_list_retains_six_tools_and_describes_their_contracts() {
+    let response = rpc(
+        &BTreeMap::from([("ANULUS_BUS_ADDR".into(), "synthetic-bus".into())]),
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})],
+    );
+    let tools = response[0]["result"]["tools"].as_array().unwrap();
+    let expected: &[(_, &[_], _, &[_])] = &[
+        (
+            "anulus_dispatch",
+            &["brief_path", "brief_version", "kind"],
+            "caller.skill_path",
+            &["role", "task_id", "brief_version", "execution_cwd"],
+        ),
+        ("anulus_reply", &["action"], "gap_blocked", &["job_id"]),
+        (
+            "anulus_report_outcome",
+            &["status", "reason_code"],
+            "their own job",
+            &["job_id", "status", "reason_code"],
+        ),
+        (
+            "anulus_record_event",
+            &[],
+            "human sign-offs",
+            &["task_id", "event"],
+        ),
+        ("anulus_status", &[], "caller.skill_path", &[]),
+        (
+            "anulus_handoff",
+            &["handoff_path"],
+            "one hop",
+            &["target_workspace", "handoff_path", "kind"],
+        ),
+    ];
+    assert_eq!(tools.len(), expected.len());
+    for (tool, (name, fields, description, required)) in tools.iter().zip(expected) {
+        assert_eq!(tool["name"], *name);
+        assert!(tool["description"].as_str().unwrap().contains(description));
+        assert_eq!(tool["inputSchema"]["required"], json!(required));
+        for field in *fields {
+            let property = &tool["inputSchema"]["properties"][field];
+            assert_eq!(property["type"], "string");
+            assert!(!property["description"].as_str().unwrap().is_empty());
+        }
     }
 }
 
@@ -730,7 +1125,7 @@ fn a3_native_read_only_skips_landlock_while_passing_read_only_args() {
     fs::write(&mock, MOCK).unwrap();
     fs::write(
         root.join("workspace/prompts/RO-v1.md"),
-        "# Native read only\n",
+        "# Native read only\n\nScope: fixture checkout.\nA1: check read-only arguments.\n",
     )
     .unwrap();
     let config_path = root.join("config.toml");
@@ -901,7 +1296,11 @@ impl HandoffFixture {
         )
         .unwrap();
         fs::write(root.join("origin/handoffs/note.txt"), "not markdown\n").unwrap();
-        fs::write(root.join("origin/prompts/ORIG-v1.md"), "# origin brief\n").unwrap();
+        fs::write(
+            root.join("origin/prompts/ORIG-v1.md"),
+            "# Origin brief\n\nScope: origin fixture.\nA1: check origin state.\n",
+        )
+        .unwrap();
         for task in [
             "FIX-01",
             "REWORK-01",
@@ -920,18 +1319,26 @@ impl HandoffFixture {
         ] {
             fs::write(
                 root.join(format!("target/prompts/{task}-v1.md")),
-                format!("# Brief {task} v1\n"),
+                format!(
+                    "# Brief {task} v1\n\nScope: fixture checkout.\nA1: run the mock protocol.\n"
+                ),
             )
             .unwrap();
         }
         for task in ["REWORK-01", "R1"] {
             fs::write(
                 root.join(format!("target/prompts/{task}-v2.md")),
-                format!("# Brief {task} v2\n"),
+                format!(
+                    "# Brief {task} v2\n\nGap: repeat the failed scenario.\nR1: verify the fix.\n"
+                ),
             )
             .unwrap();
         }
-        fs::write(root.join("target/prompts/R1-v3.md"), "# Brief R1 v3\n").unwrap();
+        fs::write(
+            root.join("target/prompts/R1-v3.md"),
+            "# Brief R1 v3\n\nGap: repeat the failed scenario.\nR1: verify the fix.\n",
+        )
+        .unwrap();
         let mock = root.join("mock_protocol_engine.py");
         let creds_dir = root.join("target/reports");
         fs::write(&mock, MOCK).unwrap();
@@ -1145,6 +1552,132 @@ impl Drop for HandoffFixture {
 }
 
 #[test]
+fn brief_gate_rejects_invalid_handoff_dispatches_before_side_effects() {
+    for confirm in [false, true] {
+        let fixture = HandoffFixture::new(confirm, 2);
+        let handoff = fixture.origin(
+            "anulus_handoff",
+            json!({
+                "target_workspace":"target", "kind":"bug_report",
+                "handoff_path":"handoffs/2026-12-14-to-target-bug.md"
+            }),
+        );
+        assert_eq!(handoff["ok"], true, "{handoff}");
+        if confirm {
+            fixture
+                .host()
+                .confirm_dispatch(handoff["job_id"].as_str().unwrap(), true)
+                .unwrap();
+        }
+        let session = handoff["session_id"].as_str().unwrap();
+        let cred = fixture.credentials(session);
+        let skill = fixture.root().join("skills/level2-core/SKILL.md");
+        let ledger_before = fixture.target_ledger();
+        let branches_before = git_cmd(&fixture.repo, &["branch", "--list"]);
+        let dispatch = || {
+            call(
+                &cred,
+                "anulus_dispatch",
+                json!({
+                    "role":"L3", "task_id":"GATE", "brief_version":"v1",
+                    "execution_cwd": fixture.repo, "auto_verify":true,
+                    "batch_id":"brief-gate"
+                }),
+            )
+        };
+        let assert_no_effects = |expected_jobs: usize| {
+            let status = call(&cred, "anulus_status", json!({}));
+            assert_eq!(status["ok"], true, "{status}");
+            assert_eq!(
+                status["jobs"].as_array().unwrap().len(),
+                expected_jobs,
+                "{status}"
+            );
+            assert_eq!(status["locks"], json!([]));
+            assert!(sibling_worktrees(&fixture.repo).is_empty());
+            assert_eq!(
+                git_cmd(&fixture.repo, &["branch", "--list"]),
+                branches_before
+            );
+            assert_eq!(fixture.target_ledger(), ledger_before);
+            assert!(!fixture.root().join("target/evidence/GATE-v1").exists());
+            if expected_jobs == 1 {
+                assert_eq!(status["batches"], json!([]));
+            }
+        };
+        let assert_rejected = |message: &str, expected: &str| {
+            assert!(
+                message.contains(expected) && message.contains(skill.to_str().unwrap()),
+                "{message}"
+            );
+        };
+        let brief = fixture.root().join("target/prompts/GATE-v1.md");
+        for (case, body, expected) in [
+            ("missing", None, "regular file"),
+            ("directory", None, "regular file"),
+            ("dangling", None, "regular workspace file"),
+            ("invalid UTF-8", Some(&b"\xff"[..]), "valid UTF-8"),
+            ("empty", Some(&b""[..]), "empty brief body"),
+            (
+                "header",
+                Some(&b"> GATE \xc2\xb7 v1 \xc2\xb7 standard \xc2\xb7 2026-05-12\n"[..]),
+                "empty brief body",
+            ),
+            ("title", Some(&b"# Title\n"[..]), "empty brief body"),
+            (
+                "no scope",
+                Some(&b"A1: check output.\n"[..]),
+                "missing scope/deliverables/whitelist",
+            ),
+            (
+                "no acceptance",
+                Some(&b"Scope: fixture checkout.\n"[..]),
+                "missing acceptance criteria",
+            ),
+        ] {
+            match (case, body) {
+                ("directory", _) => fs::create_dir(&brief).unwrap(),
+                ("dangling", _) => {
+                    std::os::unix::fs::symlink(brief.with_extension("missing"), &brief).unwrap()
+                }
+                (_, Some(body)) => fs::write(&brief, body).unwrap(),
+                _ => (),
+            }
+            let rejected = dispatch();
+            assert_eq!(
+                rejected["error_code"], "ERR_INVALID_ARGUMENT",
+                "{case}: {rejected}"
+            );
+            assert_rejected(rejected["message"].as_str().unwrap(), expected);
+            assert_no_effects(1);
+            match case {
+                "directory" => fs::remove_dir(&brief).unwrap(),
+                "missing" => (),
+                _ => fs::remove_file(&brief).unwrap(),
+            }
+        }
+        if confirm {
+            fs::write(&brief, "Scope: fixture checkout.\nA1: check output.\n").unwrap();
+            let pending = dispatch();
+            assert_eq!(pending["status"], "awaiting_approval", "{pending}");
+            let job = pending["job_id"].as_str().unwrap();
+            fs::write(&brief, "# Title\n").unwrap();
+            let error = fixture.host().confirm_dispatch(job, true).unwrap_err();
+            assert!(matches!(
+                error,
+                anulus_core::orchestrator::HostError::Invalid(_)
+            ));
+            assert_rejected(&error.to_string(), "empty brief body");
+            assert_no_effects(2);
+            fs::write(&brief, "Scope: fixture checkout.\nA1: check output.\n").unwrap();
+            let approved = fixture.host().confirm_dispatch(job, true).unwrap();
+            assert_eq!(approved["status"], "running");
+            assert_eq!(sibling_worktrees(&fixture.repo).len(), 1);
+        }
+    }
+}
+
+#[test]
 fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
     let fixture = HandoffFixture::new(false, 2);
     let handoff_file = fixture
@@ -1176,6 +1709,14 @@ fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
     );
 
     let env = fixture.env_snapshot(&handoff_session);
+    assert_caller(
+        &fixture.credentials(&handoff_session),
+        &fixture.root().join("skills"),
+        "L2_HANDOFF",
+        "target",
+        "level2-core",
+        Some(&handoff_job),
+    );
     assert_eq!(env["ANULUS_ROLE"], "L2_HANDOFF");
     assert_eq!(env["ANULUS_WORKSPACE"], "target");
     assert_eq!(env["ANULUS_JOB_ID"], handoff_job);
@@ -1300,6 +1841,7 @@ fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
     assert!(origin_out.contains("target_workspace=target"));
     assert!(origin_out.contains("status=delivered"));
     assert!(origin_out.contains(&fix_sha));
+    assert!(!origin_out.contains("Next step:"));
 
     // Main repo untouched; isolated worktree and commit preserved; origin handoff file untouched.
     assert_eq!(

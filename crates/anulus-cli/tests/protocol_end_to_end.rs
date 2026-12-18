@@ -140,7 +140,7 @@ impl Fixture {
             for task in tasks {
                 fs::write(
                     root.join(format!("{area}/prompts/{task}-v1.md")),
-                    "# Mock brief\n",
+                    "# Mock brief\n\nScope: fixture checkout.\nA1: run the mock protocol.\n",
                 )
                 .unwrap();
             }
@@ -422,6 +422,22 @@ fn l3_completed_without_receipt_waits_for_reply_and_resumes() {
     );
     let receipt = fixture.receipt("STOP", "gap_blocked", "Need the release criteria");
     assert!(receipt.contains(r#""output":"#), "{receipt}");
+    let (header, summary) = receipt.split_once(" | 摘要：").unwrap();
+    let details = header.split_once(" details=").unwrap().1;
+    assert_eq!(
+        header,
+        format!(
+            "[ANULUS OUTCOME] job={job_id} role=L3 task=STOP brief=v1 status=gap_blocked reason=spec_gap engine=acp model=\"confirmed-acp\" report=null artifact=null l3_report=null verify_report=null details={details}"
+        )
+    );
+    assert!(summary.contains("Need the release criteria"));
+    assert_eq!(
+        summary.lines().last().unwrap(),
+        format!(
+            "Next step: Resolve the blocked job with anulus_reply(action=\"resume\" or \"abort\"). Reread {}.",
+            json!(fixture.root().join("skills/level2-core/SKILL.md"))
+        )
+    );
     let overview = fixture.host().overview_status().unwrap();
     assert!(
         overview
