@@ -316,6 +316,7 @@ struct Active {
     interrupt: Option<u64>,
     external: Option<String>,
     begun: Instant,
+    last_activity: Instant,
     heard: bool,
     cancelling: Option<Instant>,
     usage: Option<TurnUsage>,
@@ -350,7 +351,7 @@ impl Worker {
                 "initialize",
                 |_, _, _| {},
             )?
-            .map_err(|code| remote_error(ErrorCode::ProtocolError, "initialize", code))?;
+            .map_err(|error| error.at(ErrorCode::ProtocolError, "initialize"))?;
         self.caps = self.protocol.capabilities(&result)?;
         if self.protocol.adapter == Adapter::Codex {
             self.send(json!({"method":"initialized"}))?;
@@ -374,13 +375,13 @@ impl Worker {
                     }
                 },
             )?
-            .map_err(|code| {
+            .map_err(|error| {
                 let kind = if resume.is_some() {
                     ErrorCode::ResumeUnavailable
                 } else {
                     ErrorCode::ProtocolError
                 };
-                remote_error(kind, method, code)
+                error.at(kind, method)
             })?;
         let mut identity = self.protocol.identity(&result, resume)?;
         match self.protocol.adapter {
@@ -442,13 +443,9 @@ impl Worker {
                     self.acp_controls.read(&result);
                     return Ok(());
                 }
-                Err(-32601) => {}
-                Err(code) => {
-                    return Err(remote_error(
-                        ErrorCode::ProtocolError,
-                        "session/set_config_option",
-                        code,
-                    ));
+                Err(error) if error.code == -32601 => {}
+                Err(error) => {
+                    return Err(error.at(ErrorCode::ProtocolError, "session/set_config_option"));
                 }
             }
         } else if !opening["models"].is_object() {
@@ -461,7 +458,7 @@ impl Worker {
         let params = json!({"sessionId":self.session().0,"modelId":model});
         let result = self
             .acp_control_response(method, params, self.timeouts.opening)?
-            .map_err(|code| remote_error(ErrorCode::ProtocolError, method, code))?;
+            .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
         self.acp_controls.read_legacy_response(&result);
         Ok(())
     }
@@ -471,7 +468,7 @@ impl Worker {
         method: &'static str,
         params: Value,
         timeout: Duration,
-    ) -> RuntimeResult<Result<Value, i64>> {
+    ) -> RuntimeResult<Result<Value, wire::RemoteError>> {
         let id = self.request(method, params)?;
         self.wait_response(id, timeout, method, |worker, name, params| {
             worker.acp_controls_notification(name, params);
@@ -579,13 +576,13 @@ impl Worker {
                     self.acp_controls.request(control, self.session(), &value)?;
                 let result = self
                     .acp_control_response(method, params, self.timeouts.handshake)?
-                    .map_err(|code| {
-                        let kind = if code == -32601 {
+                    .map_err(|error| {
+                        let kind = if error.code == -32601 {
                             ErrorCode::UnsupportedCapability
                         } else {
                             ErrorCode::ProtocolError
                         };
-                        remote_error(kind, method, code)
+                        error.at(kind, method)
                     })?;
                 if method == "session/set_model" {
                     self.acp_controls.read_legacy_response(&result);
@@ -672,12 +669,14 @@ impl Worker {
         let prompt = self.request(method, params)?;
         self.turn_serial += 1;
         let id = TurnId(self.turn_serial);
+        let now = self.clock.now();
         self.active = Some(Active {
             id,
             prompt,
             interrupt: None,
             external: None,
-            begun: self.clock.now(),
+            begun: now,
+            last_activity: now,
             heard: false,
             cancelling: None,
             usage: None,
@@ -769,6 +768,7 @@ impl Worker {
             let resolved = active.approvals.remove(&id);
             if let Some(pending) = resolved {
                 active.answered.push(pending.wire_id);
+                active.last_activity = self.clock.now();
                 (true, active.approvals.is_empty())
             } else {
                 (false, active.approvals.is_empty())
@@ -826,6 +826,10 @@ impl Worker {
             return Ok(());
         };
         let now = self.clock.now();
+        let elapsed = now.duration_since(active.begun);
+        if elapsed >= self.timeouts.turn {
+            return Err(timeout("turn"));
+        }
         if let Some(cancelled) = active.cancelling {
             return if now.duration_since(cancelled) >= self.timeouts.cancel {
                 Err(timeout("cancel"))
@@ -839,16 +843,18 @@ impl Worker {
             .filter(|(_, pending)| now.duration_since(pending.begun) >= self.timeouts.approval)
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
-        let elapsed = now.duration_since(active.begun);
         let heard = active.heard;
         for id in expired {
             self.reject(id, ApprovalDisposition::Expired, true)?;
         }
-        if !heard && elapsed >= self.timeouts.first_response {
-            return Err(timeout("first_response"));
-        }
-        if elapsed >= self.timeouts.turn {
-            return Err(timeout("turn"));
+        let active = self.active.as_ref().unwrap();
+        if active.approvals.is_empty() {
+            if now.saturating_duration_since(active.last_activity) >= self.timeouts.turn_idle {
+                return Err(timeout("turn_idle"));
+            }
+            if !heard && elapsed >= self.timeouts.first_response {
+                return Err(timeout("first_response"));
+            }
         }
         Ok(())
     }
@@ -861,13 +867,11 @@ impl Worker {
             } => self.response(id, result),
             Message::Response {
                 id: None,
-                result: Err(code),
+                result: Err(error),
             } => {
-                self.events.emit(AgentEvent::Error(remote_error(
-                    ErrorCode::ProtocolError,
-                    "response",
-                    code,
-                )));
+                self.events.emit(AgentEvent::Error(
+                    error.at(ErrorCode::ProtocolError, "response"),
+                ));
                 Ok(())
             }
             Message::Response { .. } => Ok(()),
@@ -876,7 +880,7 @@ impl Worker {
         }
     }
 
-    fn response(&mut self, id: u64, result: Result<Value, i64>) -> RuntimeResult<()> {
+    fn response(&mut self, id: u64, result: Result<Value, wire::RemoteError>) -> RuntimeResult<()> {
         if self.codex_model_list == Some(id) {
             self.codex_model_list = None;
             if let Ok(result) = result
@@ -911,12 +915,10 @@ impl Worker {
             return Ok(());
         };
         if active.interrupt == Some(id) {
-            if let Err(code) = result {
-                self.events.emit(AgentEvent::Error(remote_error(
-                    ErrorCode::ProtocolError,
-                    "interrupt",
-                    code,
-                )));
+            if let Err(error) = result {
+                self.events.emit(AgentEvent::Error(
+                    error.at(ErrorCode::ProtocolError, "interrupt"),
+                ));
             }
             return Ok(());
         }
@@ -924,16 +926,16 @@ impl Worker {
             return Ok(());
         }
         active.heard = true;
+        active.last_activity = self.clock.now();
         match (self.protocol.adapter, result) {
-            (_, Err(code)) => {
-                self.events.emit(AgentEvent::Error(remote_error(
-                    ErrorCode::ProtocolError,
-                    "prompt",
-                    code,
-                )));
+            (_, Err(error)) => {
+                self.events.emit(AgentEvent::Error(
+                    error.at(ErrorCode::ProtocolError, "prompt"),
+                ));
                 self.finish(
                     Finish {
                         status: TurnStatus::Failed,
+                        error: None,
                         usage: None,
                         model: None,
                     },
@@ -971,6 +973,27 @@ impl Worker {
             }
             Adapter::Acp => return Ok(()),
             Adapter::Codex => {
+                if method == "error" {
+                    let id = params["turnId"].as_str();
+                    if id.is_none()
+                        || self.active.as_ref().is_some_and(|active| {
+                            active.external.as_deref() == id
+                                || (active.external.is_none()
+                                    && !self
+                                        .previous_turns
+                                        .iter()
+                                        .any(|past| Some(past.as_str()) == id))
+                        })
+                    {
+                        let detail = wire::error_text(&params["error"]["message"])
+                            .or_else(|| wire::error_text(&params["message"]));
+                        self.events.emit(AgentEvent::Error(
+                            protocol::error("codex_notification")
+                                .with_detail(detail.unwrap_or_default()),
+                        ));
+                    }
+                    return Ok(());
+                }
                 let Some(active) = self.active.as_mut() else {
                     return Ok(());
                 };
@@ -988,14 +1011,15 @@ impl Worker {
                 {
                     active.external = Some(id.into());
                     active.heard = true;
+                    active.last_activity = self.clock.now();
                     return self.interrupt();
                 }
                 if active.external.as_deref() != Some(id) {
                     return Ok(());
                 }
-                if method == "error" {
-                    self.events
-                        .emit(AgentEvent::Error(protocol::error("codex_notification")));
+                if method == "turn/started" {
+                    active.heard = true;
+                    active.last_activity = self.clock.now();
                     return Ok(());
                 }
                 protocol::codex_updates(method, params)?
@@ -1005,6 +1029,7 @@ impl Worker {
             && let Some(active) = self.active.as_mut()
         {
             active.heard = true;
+            active.last_activity = self.clock.now();
         }
         for update in updates.drain(..) {
             self.update(update)?;
@@ -1051,6 +1076,7 @@ impl Worker {
             return self.respond(&id, route.result(None));
         };
         active.heard = true;
+        active.last_activity = self.clock.now();
         let can_allow = approval.choices.iter().any(allowed);
         if !can_allow
             || active.cancelling.is_some()
@@ -1198,6 +1224,9 @@ impl Worker {
             self.usage(usage);
         }
         if let Some(active) = self.active.take() {
+            if let Some(error) = finish.error {
+                self.events.emit(AgentEvent::Error(error));
+            }
             if let Some(external) = active.external {
                 if self.previous_turns.len() == MAX_EVENTS {
                     self.previous_turns.pop_front();
@@ -1230,6 +1259,7 @@ impl Worker {
             close_result = self.finish(
                 Finish {
                     status,
+                    error: None,
                     usage: None,
                     model: None,
                 },
@@ -1274,7 +1304,7 @@ impl Worker {
             "session/close",
             |_, _, _| {},
         )?
-        .map_err(|code| remote_error(ErrorCode::ProtocolError, "session/close", code))?;
+        .map_err(|error| error.at(ErrorCode::ProtocolError, "session/close"))?;
         Ok(())
     }
 
@@ -1284,7 +1314,7 @@ impl Worker {
         duration: Duration,
         stage: &'static str,
         mut on_notification: impl FnMut(&mut Self, &str, &Value),
-    ) -> RuntimeResult<Result<Value, i64>> {
+    ) -> RuntimeResult<Result<Value, wire::RemoteError>> {
         let start = self.clock.now();
         loop {
             if stage != "session/close" && self.shared.closing.load(Ordering::Acquire) {
@@ -1305,13 +1335,10 @@ impl Worker {
                     }) if response == id => return Ok(result),
                     Ok(Message::Response {
                         id: None,
-                        result: Err(code),
+                        result: Err(error),
                     }) => {
-                        self.events.emit(AgentEvent::Error(remote_error(
-                            ErrorCode::ProtocolError,
-                            stage,
-                            code,
-                        )));
+                        self.events
+                            .emit(AgentEvent::Error(error.at(ErrorCode::ProtocolError, stage)));
                     }
                     Ok(Message::Request { id, method, .. }) => {
                         let refusal = match method.as_str() {
@@ -1415,10 +1442,6 @@ fn closed(stage: &'static str) -> RuntimeError {
 }
 fn expired() -> RuntimeError {
     RuntimeError::new(ErrorCode::ApprovalExpired, "decision")
-}
-
-fn remote_error(kind: ErrorCode, stage: &'static str, code: i64) -> RuntimeError {
-    RuntimeError::protocol(kind, stage, Some(code))
 }
 
 fn option(choices: &[Choice], kind: ApprovalOptionKind) -> RuntimeResult<&Choice> {

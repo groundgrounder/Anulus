@@ -45,7 +45,7 @@ impl Lines {
 pub(crate) enum Message {
     Response {
         id: Option<u64>,
-        result: Result<Value, i64>,
+        result: Result<Value, RemoteError>,
     },
     Request {
         id: Value,
@@ -56,6 +56,25 @@ pub(crate) enum Message {
         method: String,
         params: Value,
     },
+}
+
+pub(crate) struct RemoteError {
+    pub code: i64,
+    detail: Option<String>,
+}
+
+impl RemoteError {
+    pub fn at(self, kind: ErrorCode, stage: &'static str) -> RuntimeError {
+        RuntimeError::protocol(kind, stage, Some(self.code))
+            .with_detail(self.detail.as_deref().unwrap_or_default())
+    }
+}
+
+pub(crate) fn error_text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| {
+        text.chars()
+            .any(|ch| !ch.is_whitespace() && !ch.is_control())
+    })
 }
 
 pub(crate) fn invalid() -> RuntimeError {
@@ -105,7 +124,13 @@ pub(crate) fn parse(adapter: Adapter, line: &[u8]) -> RuntimeResult<Message> {
         .ok_or_else(invalid)?;
     let result = match (result, error) {
         (Some(result), None) if !id.is_null() => Ok(result),
-        (None, Some(error)) => Err(error["code"].as_i64().ok_or_else(invalid)?),
+        (None, Some(error)) => Err(RemoteError {
+            code: error["code"].as_i64().ok_or_else(invalid)?,
+            detail: error_text(&error["message"])
+                .or_else(|| error_text(&error["data"]["message"]))
+                .or_else(|| error_text(&error["data"]))
+                .map(str::to_owned),
+        }),
         _ => return Err(invalid()),
     };
     Ok(Message::Response {

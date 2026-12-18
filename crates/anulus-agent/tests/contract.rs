@@ -394,7 +394,11 @@ impl ManualClock {
         }
     }
     fn advance(&self) {
-        *self.elapsed.lock().unwrap() += Duration::from_secs(120);
+        self.advance_by(120);
+    }
+
+    fn advance_by(&self, seconds: u64) {
+        *self.elapsed.lock().unwrap() += Duration::from_secs(seconds);
     }
 }
 
@@ -440,6 +444,191 @@ fn silent_handshake_and_first_turn_frame_expire_by_manual_clock() {
     assert!(matches!(next(&session), AgentEvent::Error(error)
         if error.code == ErrorCode::Timeout && error.stage == "first_response"));
     assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
+}
+
+#[test]
+fn acp_rpc_errors_preserve_and_bound_remote_details() {
+    let (session, peer) = acp();
+    let cases = [
+        (
+            json!({"code":429,"message":"Quota exhausted","data":{"message":"ignored"}}),
+            "Quota exhausted".to_owned(),
+        ),
+        (
+            json!({"code":429,"data":{"message":"Retry later"}}),
+            "Retry later".to_owned(),
+        ),
+        (
+            json!({"code":429,"data":"Capacity unavailable"}),
+            "Capacity unavailable".to_owned(),
+        ),
+        (
+            json!({"code":429,"message":format!("  quota\r\n\t\u{7}{}", "界".repeat(500))}),
+            format!("quota {}", "界".repeat(168)),
+        ),
+    ];
+    for (remote, expected) in cases {
+        let turn = started(&session, "Fail");
+        let prompt = peer.call("session/prompt");
+        peer.frame(json!({"jsonrpc":"2.0","id":prompt["id"],"error":remote}));
+        let AgentEvent::Error(error) = next(&session) else {
+            panic!("expected ACP error before turn completion");
+        };
+        assert_eq!(error.protocol_code, Some(429));
+        assert_eq!(error.detail.as_deref(), Some(expected.as_str()));
+        assert!(expected.len() <= 512);
+        assert!(!expected.chars().any(char::is_control));
+        assert_eq!(
+            error.to_string(),
+            format!("ProtocolError (prompt) [429]: {expected}")
+        );
+        finished(&session, turn, TurnStatus::Failed);
+    }
+    peer.close_acp(&session);
+}
+
+#[test]
+fn codex_errors_preserve_notification_and_failed_turn_details() {
+    let (session, peer) = codex();
+    for (number, remote, expected) in [
+        (
+            1,
+            json!({"message":"Usage limit reached"}),
+            "Usage limit reached",
+        ),
+        (
+            2,
+            json!({"codexErrorInfo":"usageLimitExceeded"}),
+            "usageLimitExceeded",
+        ),
+        (3, json!("Provider unavailable"), "Provider unavailable"),
+    ] {
+        let turn = started(&session, "Fail");
+        let prompt = peer.call("turn/start");
+        let id = number.to_string();
+        peer.codex_ack(&prompt, &id);
+        for (params, expected) in [
+            (
+                json!({"error":{"message":"Retrying after HTTP 429"}}),
+                "Retrying after HTTP 429",
+            ),
+            (
+                json!({"message":"Retry budget exhausted"}),
+                "Retry budget exhausted",
+            ),
+        ] {
+            let mut params = params;
+            params["threadId"] = json!("codex-engine");
+            params["turnId"] = json!(id);
+            peer.frame(json!({"method":"error","params":params}));
+            assert!(matches!(next(&session), AgentEvent::Error(error)
+                if error.stage == "codex_notification" && error.detail.as_deref() == Some(expected)));
+        }
+        peer.frame(json!({"method":"turn/completed","params":{
+            "threadId":"codex-engine","turn":{"id":id,"status":"failed","error":remote}
+        }}));
+        assert!(matches!(next(&session), AgentEvent::Error(error)
+            if error.stage == "codex_turn" && error.detail.as_deref() == Some(expected)));
+        finished(&session, turn, TurnStatus::Failed);
+    }
+    session.close().unwrap();
+}
+
+fn timed_acp() -> (SessionHandle, Peer, ManualClock, TurnId) {
+    let (mock, peer) = mock(ACP);
+    let clock = ManualClock::new();
+    let session = runtime([mock])
+        .with_clock(clock.clone())
+        .with_timeouts(Timeouts {
+            turn_idle: Duration::from_secs(10),
+            turn: Duration::from_secs(40),
+            approval: Duration::from_secs(25),
+            ..Timeouts::default()
+        })
+        .start(config(Adapter::Acp))
+        .unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    let turn = started(&session, "Timed");
+    (session, peer, clock, turn)
+}
+
+fn expect_turn_timeout(session: &SessionHandle, turn: TurnId, stage: &str) {
+    assert!(matches!(next(session), AgentEvent::TurnFinished {
+        turn: actual, status: TurnStatus::Failed, ..
+    } if actual == turn));
+    assert!(matches!(next(session), AgentEvent::Error(error)
+        if error.code == ErrorCode::Timeout && error.stage == stage));
+    assert!(matches!(next(session), AgentEvent::Exited(outcome) if !outcome.requested));
+}
+
+fn activity(session: &SessionHandle, peer: &Peer) {
+    peer.text("progress");
+    assert!(matches!(next(session), AgentEvent::TextDelta { text, .. } if text == "progress"));
+}
+
+#[test]
+fn active_output_can_continue_past_the_idle_timeout() {
+    let (session, peer, clock, turn) = timed_acp();
+    let prompt = peer.call("session/prompt");
+    for _ in 0..3 {
+        clock.advance_by(8);
+        activity(&session, &peer);
+    }
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn silent_turn_expires_at_the_idle_limit() {
+    let (session, peer, clock, turn) = timed_acp();
+    peer.call("session/prompt");
+    activity(&session, &peer);
+    clock.advance_by(10);
+    expect_turn_timeout(&session, turn, "turn_idle");
+}
+
+#[test]
+fn active_turn_is_still_bounded_by_the_total_limit() {
+    let (session, peer, clock, turn) = timed_acp();
+    peer.call("session/prompt");
+    for _ in 0..4 {
+        clock.advance_by(8);
+        activity(&session, &peer);
+    }
+    clock.advance_by(8);
+    expect_turn_timeout(&session, turn, "turn");
+}
+
+#[test]
+fn pending_approval_uses_its_own_deadline_and_resets_idle() {
+    let (session, peer, clock, turn) = timed_acp();
+    peer.call("session/prompt");
+    peer.approval(json!("approval"), "command");
+    let request = approval(&session, turn);
+    clock.advance_by(15);
+    assert!(
+        session
+            .events()
+            .recv_timeout(Duration::from_millis(30))
+            .is_err()
+    );
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+    clock.advance_by(10);
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap()["result"]["outcome"]["optionId"],
+        "deny-example"
+    );
+    assert_eq!(
+        next(&session),
+        AgentEvent::ApprovalResolved {
+            id: request.id,
+            disposition: ApprovalDisposition::Expired
+        }
+    );
+    clock.advance_by(10);
+    expect_turn_timeout(&session, turn, "turn_idle");
 }
 
 #[test]

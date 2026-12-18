@@ -367,6 +367,7 @@ pub struct RuntimeError {
     pub code: ErrorCode,
     pub stage: &'static str,
     pub protocol_code: Option<i64>,
+    pub detail: Option<String>,
 }
 
 impl RuntimeError {
@@ -375,6 +376,7 @@ impl RuntimeError {
             code,
             stage,
             protocol_code: None,
+            detail: None,
         }
     }
 
@@ -387,7 +389,30 @@ impl RuntimeError {
             code,
             stage,
             protocol_code,
+            detail: None,
         }
+    }
+
+    pub fn with_detail(mut self, detail: &str) -> Self {
+        const LIMIT: usize = 512;
+        let mut text = String::new();
+        let mut space = false;
+        for ch in detail.chars() {
+            if ch.is_whitespace() || ch.is_control() {
+                space = !text.is_empty();
+                continue;
+            }
+            if text.len() + usize::from(space) + ch.len_utf8() > LIMIT {
+                break;
+            }
+            if space {
+                text.push(' ');
+                space = false;
+            }
+            text.push(ch);
+        }
+        self.detail = (!text.is_empty()).then_some(text);
+        self
     }
 }
 
@@ -396,6 +421,9 @@ impl fmt::Display for RuntimeError {
         write!(f, "{:?} ({})", self.code, self.stage)?;
         if let Some(code) = self.protocol_code {
             write!(f, " [{code}]")?;
+        }
+        if let Some(detail) = self.detail.as_deref().filter(|detail| !detail.is_empty()) {
+            write!(f, ": {detail}")?;
         }
         Ok(())
     }
@@ -410,6 +438,7 @@ pub struct Timeouts {
     pub opening: Duration,
     pub first_response: Duration,
     pub turn: Duration,
+    pub turn_idle: Duration,
     pub approval: Duration,
     pub cancel: Duration,
     pub protocol_close: Duration,
@@ -423,7 +452,8 @@ impl Default for Timeouts {
             handshake: Duration::from_secs(15),
             opening: Duration::from_secs(45),
             first_response: Duration::from_secs(60),
-            turn: Duration::from_secs(600),
+            turn: Duration::from_secs(3600),
+            turn_idle: Duration::from_secs(600),
             approval: Duration::from_secs(120),
             cancel: Duration::from_secs(5),
             protocol_close: Duration::from_secs(2),

@@ -50,6 +50,7 @@ pub(crate) struct ToolFields {
 
 pub(crate) struct Finish {
     pub status: TurnStatus,
+    pub error: Option<RuntimeError>,
     pub usage: Option<TurnUsage>,
     pub model: Option<ModelId>,
 }

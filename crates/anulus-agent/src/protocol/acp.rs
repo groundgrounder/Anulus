@@ -136,6 +136,7 @@ pub(super) fn finished(result: &Value) -> RuntimeResult<Finish> {
     };
     Ok(Finish {
         status,
+        error: None,
         usage: usage(
             &result["usage"],
             usage_scope(&result["usage"]["scope"], UsageScope::Turn),

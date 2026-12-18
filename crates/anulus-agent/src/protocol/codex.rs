@@ -82,8 +82,21 @@ pub(super) fn updates(method: &str, params: &Value) -> RuntimeResult<Vec<Update>
                 Some("failed") => TurnStatus::Failed,
                 _ => return Err(error("codex_turn_status")),
             };
+            let failure = &turn["error"];
+            let error = if status == TurnStatus::Failed {
+                let info = &failure["codexErrorInfo"];
+                let detail = crate::wire::error_text(&failure["message"])
+                    .or_else(|| crate::wire::error_text(info))
+                    .or_else(|| crate::wire::error_text(failure))
+                    .map(str::to_owned)
+                    .or_else(|| (!info.is_null()).then(|| info.to_string()));
+                detail.map(|detail| error("codex_turn").with_detail(&detail))
+            } else {
+                None
+            };
             vec![Update::Finished(Finish {
                 status,
+                error,
                 usage: None,
                 model: model_id(&turn["model"]),
             })]
