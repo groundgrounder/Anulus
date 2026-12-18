@@ -381,6 +381,13 @@ pub(super) struct SessionFeedback {
     pub error: Option<String>,
 }
 
+struct PendingDelta {
+    thought: bool,
+    turn: TurnId,
+    item: ItemId,
+    text: String,
+}
+
 struct SessionView {
     state: SessionState,
     observed: Observability,
@@ -401,7 +408,7 @@ struct SessionView {
     exit: Option<SessionExit>,
     secret_token: Option<String>,
     output_filter: Arc<RuntimeOutputFilter>,
-    pending_deltas: BTreeMap<(bool, TurnId, ItemId), String>,
+    pending_delta: Option<PendingDelta>,
     completed_turns: u64,
     // Each dispatched session belongs to one job, including across resumes.
     last_handled_turn: u64,
@@ -435,7 +442,7 @@ impl Default for SessionView {
             exit: None,
             secret_token: None,
             output_filter: Arc::default(),
-            pending_deltas: BTreeMap::new(),
+            pending_delta: None,
             completed_turns: 0,
             last_handled_turn: 0,
             last_turn_status: None,
@@ -517,20 +524,30 @@ impl SessionView {
     }
 
     fn delta(&mut self, thought: bool, turn: TurnId, item: ItemId, text: String) {
-        let key = (thought, turn, item);
-        let mut pending = self.pending_deltas.remove(&key).unwrap_or_default();
-        pending.push_str(&text);
-        let safe = self.output_filter.take_text(&mut pending, false);
-        if !pending.is_empty() {
-            self.pending_deltas.insert(key, pending);
+        if self.pending_delta.as_ref().is_some_and(|pending| {
+            (pending.thought, pending.turn, pending.item) != (thought, turn, item)
+        }) {
+            // Release the prior item's suffix before publishing the new item.
+            self.flush_delta();
+        }
+        let mut pending = self.pending_delta.take().unwrap_or(PendingDelta {
+            thought,
+            turn,
+            item,
+            text: String::new(),
+        });
+        pending.text.push_str(&text);
+        let safe = self.output_filter.take_text(&mut pending.text, false);
+        if !pending.text.is_empty() {
+            self.pending_delta = Some(pending);
         }
         self.publish_delta(thought, turn, item, safe);
     }
 
-    fn flush_deltas(&mut self) {
-        for ((thought, turn, item), mut pending) in std::mem::take(&mut self.pending_deltas) {
-            let safe = self.output_filter.take_text(&mut pending, true);
-            self.publish_delta(thought, turn, item, safe);
+    fn flush_delta(&mut self) {
+        if let Some(pending) = self.pending_delta.take() {
+            let safe = self.output_filter.text(pending.text);
+            self.publish_delta(pending.thought, pending.turn, pending.item, safe);
         }
     }
 
@@ -989,7 +1006,7 @@ fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exi
     let event = HostSessionEvent::Agent(AgentEvent::Exited(exit));
     record_history(view, history, &event);
     let mut view = view.lock().unwrap();
-    view.flush_deltas();
+    view.flush_delta();
     view.state = SessionState::Exited;
     view.active = false;
     view.active_turn = None;
@@ -1090,7 +1107,7 @@ fn drain_handle_events(
                     usage: update,
                     resolved_model,
                 } => {
-                    view.flush_deltas();
+                    view.flush_delta();
                     view.completed_turns = view.completed_turns.saturating_add(1);
                     view.last_turn_status = Some(*status);
                     if !view.closing {
