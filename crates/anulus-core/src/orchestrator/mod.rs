@@ -898,6 +898,16 @@ impl State {
         result.unwrap_or_else(|error| error.response())
     }
 
+    fn skill_path(&self, role: Role) -> PathBuf {
+        let skill = match role {
+            Role::L1 => "level1-core",
+            Role::L2Interactive | Role::L2Handoff => "level2-core",
+            Role::L3 => "level3-core",
+            Role::Verify => "verify-core",
+        };
+        self.options.skills_root.join(skill).join("SKILL.md")
+    }
+
     fn spawn(&mut self, launch: SessionLaunch<'_>) -> Result<()> {
         let SessionLaunch {
             id,
@@ -922,15 +932,9 @@ impl State {
             .unwrap()
             .insert(credentials.token().into());
         let mut env = credentials.environment(&self.bus_address);
-        let skill = match role {
-            Role::L1 => "level1-core",
-            Role::L2Interactive | Role::L2Handoff => "level2-core",
-            Role::L3 => "level3-core",
-            Role::Verify => "verify-core",
-        };
         env.insert(
             "ANULUS_SKILL_PATH".into(),
-            path_value(&self.options.skills_root.join(skill).join("SKILL.md"))?,
+            path_value(&self.skill_path(role))?,
         );
         env.insert(
             "ANULUS_JOB_ID".into(),

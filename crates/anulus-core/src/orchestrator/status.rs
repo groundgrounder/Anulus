@@ -347,6 +347,10 @@ impl State {
             "ok":true, "workspace":scope,"sessions":sessions,"jobs":snapshots,"batches":batches,
             "locks":locks,"projects":projects,"next_brief_version":next_brief_version,
             "events":filtered_events,
+            "caller":{
+                "session_id":identity.session_id,"role":identity.role,"workspace":own,
+                "skill_path":self.skill_path(identity.role),"job_id":own_job
+            },
         });
         if global {
             response["unauthorized_requests"] = json!(self.registry.denied());

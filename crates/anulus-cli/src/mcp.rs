@@ -62,10 +62,27 @@ fn handle(request: &Value) -> Option<Value> {
             } else {
                 VERSIONS[VERSIONS.len() - 1]
             };
-            json!({
+            let mut result = json!({
                 "protocolVersion":negotiated, "capabilities":{"tools":{}},
                 "serverInfo":{"name":"anulus","version":env!("CARGO_PKG_VERSION")}
-            })
+            });
+            if bus_address().is_some() {
+                let read = |key| env::var(key).unwrap_or_default();
+                result["instructions"] = json!(schema::session_instructions(
+                    &schema::SessionInstructionContext {
+                        role: read("ANULUS_ROLE").parse().ok(),
+                        workspace: read("ANULUS_WORKSPACE"),
+                        skill_path: read("ANULUS_SKILL_PATH"),
+                        job_id: read("ANULUS_JOB_ID"),
+                        brief_path: read("ANULUS_BRIEF_PATH"),
+                        report_path: read("ANULUS_REPORT_PATH"),
+                        verify_report_path: read("ANULUS_VERIFY_REPORT_PATH"),
+                        handoff_path: read("ANULUS_HANDOFF_PATH"),
+                        access_mode: read("ANULUS_ACCESS_MODE"),
+                    }
+                ));
+            }
+            result
         }
         "ping" => json!({}),
         "tools/list" => {

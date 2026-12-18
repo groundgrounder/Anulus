@@ -1,6 +1,95 @@
 //! MCP descriptions shared with the stdio binary.
 
+use crate::Role;
 use serde_json::{Value, json};
+
+#[derive(Default)]
+pub struct SessionInstructionContext {
+    pub role: Option<Role>,
+    pub workspace: String,
+    pub skill_path: String,
+    pub job_id: String,
+    pub brief_path: String,
+    pub report_path: String,
+    pub verify_report_path: String,
+    pub handoff_path: String,
+    pub access_mode: String,
+}
+
+pub fn session_instructions(context: &SessionInstructionContext) -> String {
+    let (contract, fields): (&str, &[(&str, &str)]) = match context.role {
+        Some(Role::L1) => (
+            "Use anulus_status for read-only governance queries. Check active write locks before editing files and avoid locked directories. Never dispatch or start downstream agents.",
+            &[],
+        ),
+        Some(Role::L2Interactive) => (
+            concat!(
+                "Reread skill_path before drafting a brief or dispatching. ",
+                "For standard or strict work, save a brief with Context & Pointers, Deliverables & Editable Whitelist, ",
+                "and a Verifiable Acceptance Checklist (A1..An) before calling anulus_dispatch. Delegate implementation to L3. ",
+                "For rework, increment vN and save the gaps and reproduction steps, required re-verification checks, and pointers to inherited acceptance records. ",
+                "Use anulus_reply only for gap_blocked; anulus_handoff for symptoms and reproduction only (one hop maximum); ",
+                "and anulus_record_event for lightweight completion or human sign-off. ",
+                "Use anulus_status for caller, next_brief_version and active locks. The host derives runtime state from the run ledger, so do not edit it in plan.yaml."
+            ),
+            &[],
+        ),
+        Some(Role::L2Handoff) => (
+            concat!(
+                "Treat the original handoff as read-only. Never call anulus_handoff again. ",
+                "Save a compliant brief before dispatching a write-mode L3 and set auto_verify=true. ",
+                "Close the handoff with anulus_report_outcome (delivered or escalated)."
+            ),
+            &[
+                ("job_id", &context.job_id),
+                ("handoff_path", &context.handoff_path),
+            ],
+        ),
+        Some(Role::L3) => (
+            concat!(
+                "Follow the brief's editable whitelist and access_mode. ",
+                "If prerequisites are missing before starting, change nothing and report gap_blocked. ",
+                "Always report the job outcome with anulus_report_outcome."
+            ),
+            &[
+                ("job_id", &context.job_id),
+                ("brief_path", &context.brief_path),
+                ("report_path", &context.report_path),
+                ("access_mode", &context.access_mode),
+            ],
+        ),
+        Some(Role::Verify) => (
+            concat!(
+                "The target checkout is read-only. Never modify target code. ",
+                "Write an independent acceptance record at verify_report_path and close the job with anulus_report_outcome."
+            ),
+            &[
+                ("job_id", &context.job_id),
+                ("brief_path", &context.brief_path),
+                ("report_path", &context.report_path),
+                ("verify_report_path", &context.verify_report_path),
+            ],
+        ),
+        None => ("Use only tools authorized for your session.", &[]),
+    };
+    let role = context.role.map_or("unknown", Role::as_str);
+    let mut instructions = format!("Anulus role: {role}");
+    for (name, value) in [
+        ("workspace", context.workspace.as_str()),
+        ("skill_path", context.skill_path.as_str()),
+    ]
+    .iter()
+    .chain(fields)
+    {
+        if !value.trim().is_empty() {
+            instructions.push_str(&format!("\n{name}: {value}"));
+        }
+    }
+    instructions.push('\n');
+    instructions.push_str(contract);
+    instructions.push_str(" Find your role skill via anulus_status.caller.skill_path and reread it after context compaction.");
+    instructions
+}
 
 pub fn tools() -> Vec<Value> {
     let text = || json!({"type":"string","minLength":1});
@@ -16,6 +105,10 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name":name, "description":description, "inputSchema":input_schema
         })
+    };
+    let describe = |mut schema: Value, description: &str| {
+        schema["description"] = json!(description);
+        schema
     };
     let stack = object(
         json!({
@@ -36,14 +129,17 @@ pub fn tools() -> Vec<Value> {
     vec![
         tool(
             "anulus_dispatch",
-            "Dispatch a local execution or verification job.",
+            "Dispatch L3 execution or VERIFY as L2. Save the standard or strict brief before dispatching and delegate implementation to L3. After context compaction, locate and reread the role skill via anulus_status.caller.skill_path.",
             object(
                 json!({
-                    "role":choices(&["L3","VERIFY"]), "task_id":text(), "brief_version":{"type":"string","pattern":"^v[1-9][0-9]*$"},
-                    "tier":choices(&["standard","strict"]), "brief_path":text(), "execution_cwd":text(),
+                    "role":choices(&["L3","VERIFY"]), "task_id":text(), "brief_version":describe(json!({"type":"string","pattern":"^v[1-9][0-9]*$"}),
+                        "Start at v1. Increment vN for rework and use a new brief and report path. Query anulus_status for next_brief_version."),
+                    "tier":choices(&["standard","strict"]), "brief_path":describe(text(),
+                        "Save a UTF-8 brief before dispatch. Initial L3 needs context and pointers, deliverables and an editable whitelist, and a verifiable A1..An checklist. VERIFY may reuse a brief with a nonempty body."), "execution_cwd":text(),
                     "target_workspace":text(), "report_path":text(), "access_mode":choices(&["write","read_only"]),
                     "profile":text(), "stack_override":{"type":["array","null"],"items":stack},
-                    "model_override":{"type":["string","null"]}, "kind":choices(&["initial","rework","verify"]),
+                    "model_override":{"type":["string","null"]}, "kind":describe(choices(&["initial","rework","verify"]),
+                        "Use initial for new L3 work, rework with a higher version and a brief covering gaps, reproduction, required re-verification and inherited acceptance records, or verify for independent read-only verification."),
                     "auto_verify":boolean(), "verify_profile":text(), "batch_id":{"type":["string","null"]},
                     "notify_mode":choices(&["each","on_batch_complete"]), "summary":text(), "parent_job_id":text(),
                     "proxy_override":{"oneOf":[choices(&["follow_rules","force_disable"]),
@@ -54,10 +150,11 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_reply",
-            "Resume or abort a live blocked L3 job.",
+            "Resolve a live L3 job in gap_blocked from its dispatching L2 session. Send clarification or abort and release its lock.",
             object(
                 json!({
-                    "job_id":text(), "action":choices(&["resume","abort"]), "message":text(),
+                    "job_id":text(), "action":describe(choices(&["resume","abort"]),
+                        "Resume in place with clarification or whitelist additions at the same version, or abort the blocked job. Use a new dispatch for verification rework."), "message":text(),
                     "whitelist_additions":strings()
                 }),
                 &["job_id"],
@@ -65,11 +162,13 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_report_outcome",
-            "Submit a structured result for the caller's job.",
+            "L3, VERIFY and L2_HANDOFF must report the outcome of their own job. A gap_blocked result leaves L3 active for an L2 reply.",
             object(
                 json!({
-                    "job_id":text(), "status":choices(&["delivered","gap_blocked","external_blocked","passed","rework","needs_human","escalated","failed"]),
-                    "reason_code":reason_codes, "report_path":text(), "artifact_version":text(), "summary":text(),
+                    "job_id":text(), "status":describe(choices(&["delivered","gap_blocked","external_blocked","passed","rework","needs_human","escalated","failed"]),
+                        "L3: delivered, gap_blocked before edits, external_blocked or failed. VERIFY: passed, rework, needs_human or failed. L2_HANDOFF: delivered, escalated or failed."),
+                    "reason_code":describe(reason_codes,
+                        "Use ok for delivered/passed, spec_gap or whitelist_gap for gap_blocked, external_dep for external_blocked, tech_bug/spec_gap/env_issue for rework, human_gate for needs_human, and a non-ok reason for escalated/failed."), "report_path":text(), "artifact_version":text(), "summary":text(),
                     "details":object(json!({
                         "missing_items":strings(), "failed_checks":strings(), "human_gates":strings(), "blocker_scope":{"type":"string"}
                     }), &[])
@@ -79,7 +178,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_record_event",
-            "Record a lightweight completion or human decision.",
+            "L2_INTERACTIVE records lightweight completions, human sign-offs or manual overrides in the run ledger. The host derives runtime state from recorded events.",
             object(
                 json!({
                     "task_id":text(), "event":choices(&["light_done","human_signed_off","manual_override"]),
@@ -90,7 +189,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_status",
-            "Read authorized planning, runtime and statistics data.",
+            "Read authorized planning, runtime and statistics data. After context compaction, locate and reread your role skill via caller.skill_path. Check active locks before editing and use next_brief_version when preparing rework.",
             object(
                 json!({
                     "workspace":text(), "job_id":text(), "batch_id":text(), "task_id":text(), "host":text(),
@@ -101,14 +200,69 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_handoff",
-            "Hand off an issue or delivery request to another level2 workspace as an isolated L2_HANDOFF session.",
+            "Only L2_INTERACTIVE can hand off symptoms and reproduction to an isolated L2_HANDOFF session in another workspace. A handoff can travel at most one hop.",
             object(
                 json!({
-                    "target_workspace":text(), "handoff_path":text(),
+                    "target_workspace":text(), "handoff_path":describe(text(),
+                        "An existing Markdown file in the origin workspace's configured handoff directory. Describe observed symptoms and reproduction. The recipient treats the original as read-only."),
                     "kind":choices(&["bug_report","delivery_request"]), "summary":text()
                 }),
                 &["target_workspace", "handoff_path", "kind"],
             ),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instructions_show_only_the_fields_for_the_role() {
+        let mut context = SessionInstructionContext {
+            workspace: "workspace-example".into(),
+            skill_path: "skill-example".into(),
+            job_id: "job-example".into(),
+            brief_path: "brief-example".into(),
+            report_path: "report-example".into(),
+            verify_report_path: "verification-example".into(),
+            handoff_path: "handoff-example".into(),
+            access_mode: "access-example".into(),
+            ..Default::default()
+        };
+        let job_fields = [
+            ("job_id", "job-example"),
+            ("brief_path", "brief-example"),
+            ("report_path", "report-example"),
+            ("verify_report_path", "verification-example"),
+            ("handoff_path", "handoff-example"),
+            ("access_mode", "access-example"),
+        ];
+        for (role, expected) in [
+            (Some(Role::L1), &[][..]),
+            (Some(Role::L2Interactive), &[][..]),
+            (Some(Role::L2Handoff), &["job_id", "handoff_path"][..]),
+            (
+                Some(Role::L3),
+                &["job_id", "brief_path", "report_path", "access_mode"][..],
+            ),
+            (
+                Some(Role::Verify),
+                &["job_id", "brief_path", "report_path", "verify_report_path"][..],
+            ),
+            (None, &[][..]),
+        ] {
+            context.role = role;
+            let instructions = session_instructions(&context);
+            assert!(instructions.contains("workspace: workspace-example"));
+            assert!(instructions.contains("skill_path: skill-example"));
+            assert!(instructions.contains("anulus_status.caller.skill_path"));
+            for (key, value) in job_fields {
+                assert_eq!(
+                    instructions.contains(&format!("{key}: {value}")),
+                    expected.contains(&key)
+                );
+            }
+        }
+    }
 }
