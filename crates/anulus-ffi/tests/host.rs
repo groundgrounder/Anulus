@@ -1,0 +1,425 @@
+use anulus_ffi::*;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Barrier},
+    thread,
+    time::{Duration, Instant},
+};
+
+const ENGINE_VALUE: &str = "offline-engine-secret";
+const PROXY_URL: &str = "http://offline-user:offline-proxy-secret@127.0.0.1:9";
+
+struct Fixture {
+    _owned: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        for name in ["root", "area", "skills", "credentials"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let mock = root.join("mock_protocol_engine.py");
+        fs::write(
+            &mock,
+            include_str!("../../anulus-cli/tests/fixtures/mock_protocol_engine.py"),
+        )
+        .unwrap();
+        let credentials = root.join("credentials");
+        let config = format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.example]
+program = "python3"
+adapter = "generic"
+home_mode = "isolated"
+protocol = "acp"
+protocol_args = ["-u", {mock:?}, "acp", "desktop", "--ffi", "--cred-dir", {credentials:?}]
+protocol_read_only_args = ["--readonly"]
+read_only_args = ["--legacy-read-only"]
+protocol_model_arg = "--model"
+model_arg = "--legacy-model"
+default_family = "offline"
+protocol_permission_mode = "interactive"
+protocol_env_unset = ["EXAMPLE_UNSET"]
+enforce_landlock = false
+
+[engines.example.protocol_env]
+EXAMPLE_ENGINE_VALUE = "{ENGINE_VALUE}"
+
+[engines.review]
+program = "python3"
+protocol = "codex"
+codex_sandbox = "workspace-write"
+codex_approval_policy = "on-request"
+
+[profiles]
+general = [{{engine = "example"}}]
+
+[proxy]
+default_profile = "example"
+
+[proxy.profiles.example.env]
+HTTP_PROXY = "{PROXY_URL}"
+
+[[proxy.rules]]
+engines = ["example"]
+profile = "example"
+"#,
+        );
+        fs::write(root.join("config.toml"), config).unwrap();
+        Self {
+            _owned: directory,
+            root,
+        }
+    }
+
+    fn host(&self) -> Arc<AnulusHostHandle> {
+        let path = |name| self.root.join(name).into_os_string().into_string().unwrap();
+        AnulusHostHandle::open(
+            path("config.toml"),
+            path(""),
+            "contract".into(),
+            "/usr/bin/false".into(),
+            path("skills"),
+            Some(path("data")),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn request() -> SessionRequestInput {
+        SessionRequestInput {
+            role: RoleInfo::L2Interactive,
+            workspace: "area".into(),
+            profile: "general".into(),
+            stack_override: Vec::new(),
+            model_override: None,
+            proxy_override: ProxyOverrideInput::FollowRules,
+            label: None,
+            permission_mode: None,
+        }
+    }
+}
+
+fn eventually(mut predicate: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !predicate() {
+        assert!(Instant::now() < deadline, "protocol state timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_state(host: &AnulusHostHandle, session: &str, state: SessionStateInfo) {
+    eventually(|| {
+        host.session_protocol(session.into())
+            .unwrap()
+            .is_some_and(|session| session.state == state)
+    });
+}
+
+fn finish(stream: &SessionEventStream) -> Vec<HostSessionEventInfo> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut events = Vec::new();
+    loop {
+        let batch = stream.poll_events(100);
+        assert!(
+            !batch.disconnected && Instant::now() < deadline,
+            "turn did not finish"
+        );
+        let finished = batch
+            .events
+            .iter()
+            .any(|event| matches!(event, HostSessionEventInfo::TurnFinished { .. }));
+        events.extend(batch.events);
+        if finished {
+            return events;
+        }
+    }
+}
+
+#[test]
+fn lifecycle_controls_approvals_queue_and_history_survive_reopen() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let bus = host.bus_address().unwrap();
+    let socket = Path::new(bus.strip_prefix("unix://").unwrap());
+    assert!(socket.exists());
+    assert!(!host.has_active_sessions());
+    assert_eq!(host.choices().unwrap().engines, ["example", "review"]);
+    let session = host.open_session(Fixture::request()).unwrap();
+    let stream = host.subscribe_session_events(session.clone()).unwrap();
+    let mut observed = stream.initial_events();
+    assert!(stream.initial_events().is_empty());
+
+    wait_state(&host, &session, SessionStateInfo::Ready);
+    assert!(host.has_active_sessions());
+    assert!(!host.has_running_work());
+    host.submit_turn(session.clone(), "FFI_CHUNKS".into())
+        .unwrap();
+    observed.extend(finish(&stream));
+    assert_eq!(
+        observed
+            .iter()
+            .filter(|event| matches!(event, HostSessionEventInfo::Ready { .. }))
+            .count(),
+        1
+    );
+    assert!(observed.iter().any(|event| matches!(event, HostSessionEventInfo::TextDelta { text, .. } if text == "first fragment, second fragment")));
+
+    host.set_session_model(session.clone(), "sample-pro".into())
+        .unwrap();
+    host.set_session_thought_level(session.clone(), "high".into())
+        .unwrap();
+    let controls = host.session_controls(session.clone()).unwrap().unwrap();
+    assert_eq!(controls.current_model_id.as_deref(), Some("sample-pro"));
+    assert_eq!(controls.current_thought_level_id.as_deref(), Some("high"));
+
+    host.submit_turn(session.clone(), "DEMO_APPROVAL".into())
+        .unwrap();
+    let mut approval = None;
+    eventually(|| {
+        approval = stream
+            .poll_events(100)
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                HostSessionEventInfo::ApprovalRequested { request } => Some(request.id),
+                _ => None,
+            });
+        approval.is_some()
+    });
+    host.decide_approval(
+        session.clone(),
+        approval.unwrap(),
+        ApprovalDecisionInput::Deny,
+    )
+    .unwrap();
+    assert!(finish(&stream).iter().any(|event| matches!(
+        event,
+        HostSessionEventInfo::ApprovalResolved {
+            disposition: ApprovalDispositionInfo::Denied,
+            ..
+        }
+    )));
+
+    wait_state(&host, &session, SessionStateInfo::Ready);
+    host.set_session_permission_mode(session.clone(), PermissionModeInfo::AutoApprove)
+        .unwrap();
+    assert_eq!(
+        host.session_protocol(session.clone())
+            .unwrap()
+            .unwrap()
+            .permission_mode,
+        PermissionModeInfo::AutoApprove
+    );
+    host.submit_turn(session.clone(), "DEMO_HOLD".into())
+        .unwrap();
+    wait_state(&host, &session, SessionStateInfo::Running);
+    assert!(host.has_running_work());
+    host.submit_turn(session.clone(), "queued to remove".into())
+        .unwrap();
+    let queued = host
+        .session_protocol(session.clone())
+        .unwrap()
+        .unwrap()
+        .queued_user_turns
+        .remove(0);
+    assert_eq!(
+        host.cancel_queued_turn(session.clone(), queued.id).unwrap(),
+        Some(queued.text)
+    );
+    host.cancel_turn(session.clone()).unwrap();
+    finish(&stream);
+
+    let transcript = encode_transcript_json(vec![TranscriptEntryInfo::User {
+        text: "stored transcript".into(),
+    }]);
+    host.save_session_transcript(session.clone(), transcript.clone())
+        .unwrap();
+    host.update_session_title(session.clone(), "Saved title".into())
+        .unwrap();
+    host.close_host();
+    host.close_host();
+    assert!(stream.poll_events(0).disconnected);
+    assert!(matches!(host.choices(), Err(AnulusFfiError::Closed)));
+    assert!(!socket.exists() && !socket.parent().unwrap().exists());
+
+    let host = fixture.host();
+    let history = host.list_session_history(Some("area".into())).unwrap();
+    assert!(history.iter().any(|entry| entry.session_id == session
+        && entry.title == "Saved title"
+        && entry.has_transcript));
+    assert_eq!(
+        host.load_session_transcript(session.clone()).unwrap(),
+        Some(transcript)
+    );
+    assert_eq!(
+        host.resume_history_session(session.clone(), Fixture::request())
+            .unwrap(),
+        session
+    );
+    wait_state(&host, &session, SessionStateInfo::Ready);
+    assert!(
+        host.session_replayed_entries(session.clone())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.text.as_deref() == Some("Prior answer"))
+    );
+    host.kill_session(session.clone()).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Exited);
+    host.close_host();
+}
+
+#[test]
+fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let session = host.open_session(Fixture::request()).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Ready);
+    let stream = host.subscribe_session_events(session.clone()).unwrap();
+    let credentials: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.root.join(format!("credentials/{session}.cred"))).unwrap(),
+    )
+    .unwrap();
+    let token = credentials["ANULUS_SESSION_TOKEN"].as_str().unwrap();
+    let secrets = [token, ENGINE_VALUE, PROXY_URL, "offline-proxy-secret"];
+    let clean = |content: &str| secrets.iter().all(|secret| !content.contains(secret));
+
+    host.submit_turn(session.clone(), "FFI_SECRETS".into())
+        .unwrap();
+    let events = finish(&stream);
+    let visible = format!("{events:?}");
+    assert!(clean(&visible));
+    assert!(visible.matches("[redacted]").count() >= 2);
+    assert!(events.iter().any(|event| matches!(event, HostSessionEventInfo::TextDelta { text, .. } if text.contains("synthetic output complete"))));
+    let overview = format!(
+        "{:?}{:?}{:?}{:?}",
+        host.overview().unwrap(),
+        host.session_protocol(session.clone()).unwrap(),
+        host.session_observability(session.clone()).unwrap(),
+        host.session_replayed_entries(session.clone()).unwrap()
+    );
+    assert!(clean(&overview));
+    let snapshot = host
+        .subscribe_session_events(session.clone())
+        .unwrap()
+        .initial_events();
+    assert!(clean(&format!("{snapshot:?}")));
+
+    let secret_text = secrets.join(" ");
+    let transcript = encode_transcript_json(vec![TranscriptEntryInfo::User {
+        text: secret_text.clone(),
+    }]);
+    host.save_session_transcript(session.clone(), transcript)
+        .unwrap();
+    let stored = host
+        .load_session_transcript(session.clone())
+        .unwrap()
+        .unwrap();
+    assert!(clean(&stored) && stored.contains("[redacted]"));
+    host.update_session_title(session.clone(), secret_text.clone())
+        .unwrap();
+    assert!(clean(&format!(
+        "{:?}",
+        host.list_session_history(None).unwrap()
+    )));
+    host.record_human_event(
+        "area".into(),
+        "RECEIPT".into(),
+        EventKindInfo::ManualOverride,
+        None,
+        None,
+        secret_text,
+    )
+    .unwrap();
+    let run = serde_json::json!({
+        "ts": "2026-01-01T00:00:00Z", "event_id": "fixture-run",
+        "host": "contract", "task_id": "RECEIPT", "role": "L3", "event": "delivered",
+        "engine": "example", "model": "sample-v2", "summary": secrets.join(" "),
+    });
+    fs::write(
+        fixture.root.join("area/runs/fixture.jsonl"),
+        format!("{run}\n"),
+    )
+    .unwrap();
+    let report = host
+        .stats_report(Some("area".into()), Some("contract".into()))
+        .unwrap();
+    assert!(report.runs.iter().any(|run| run.task_id == "RECEIPT"));
+    for format in [StatsFormat::Json, StatsFormat::Csv, StatsFormat::Markdown] {
+        let exported = host.export_stats(format, None, None).unwrap();
+        assert!(clean(&exported));
+    }
+
+    let settings = host.runtime_settings().unwrap();
+    let engines = host.configured_engines().unwrap();
+    assert!(settings.proxy_toml.contains(PROXY_URL));
+    assert!(
+        engines[0]
+            .protocol_env
+            .values()
+            .any(|value| value == ENGINE_VALUE)
+    );
+    let update = RuntimeSettingsUpdateInput {
+        confirm_before_dispatch: true,
+        strict_direct: true,
+        proxy_toml: settings.proxy_toml,
+        external_editor: Some(vec!["sample-editor".into()]),
+    };
+    host.save_settings_and_engines(update.clone(), engines.clone())
+        .unwrap();
+    assert!(host.configured_engines().unwrap() == engines);
+    assert!(host.runtime_settings().unwrap().strict_direct);
+    let config = fixture.root.join("config.toml");
+    let before = fs::read(&config).unwrap();
+    assert!(
+        host.save_settings_and_engines(update.clone(), Vec::new())
+            .is_err()
+    );
+    let mut invalid = engines;
+    invalid[0]
+        .protocol_env
+        .insert("RESERVED".into(), "incoming-secret\0".into());
+    let error = host
+        .save_settings_and_engines(update, invalid)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("protocol_env") && !error.contains("incoming-secret"));
+    assert_eq!(fs::read(config).unwrap(), before);
+    host.close_host();
+}
+
+#[test]
+fn closing_an_idle_subscription_wakes_a_waiting_client() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let session = host.open_session(Fixture::request()).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Ready);
+    let stream = host.subscribe_session_events(session).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    thread::scope(|scope| {
+        let started = barrier.clone();
+        let stream = stream.clone();
+        let receiver = scope.spawn(move || {
+            started.wait();
+            stream.poll_events(5_000)
+        });
+        barrier.wait();
+        thread::sleep(Duration::from_millis(20));
+        let close = Instant::now();
+        host.close_host();
+        assert!(receiver.join().unwrap().disconnected);
+        assert!(close.elapsed() < Duration::from_secs(1));
+    });
+}

@@ -1,0 +1,4 @@
+[crates.anulus_ffi.bindings.swift]
+module_name = "AnulusCore"
+ffi_module_name = "AnulusFFI"
+generate_module_map = true

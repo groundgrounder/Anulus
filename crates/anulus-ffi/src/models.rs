@@ -1,0 +1,631 @@
+use crate::{PermissionModeInfo, ProtocolKindInfo, settings::mapped_enum};
+use anulus_core::{
+    AccessMode, BatchOverview, BriefVersion, HistorySessionStatus, HostOverview, PendingDispatch,
+    ProtocolSessionOverview, QueuedUserTurn, Role, SessionExit, SessionHistoryEntry,
+    SessionOverview, TaskOverview, TurnOrigin, WorkspaceOverview,
+    agent::{
+        ApprovalDisposition, ApprovalOptionKind, Capabilities, ModelOption, PermissionMode,
+        ReplayedEntry, ReplayedEntryKind, SessionControls, SessionState, ThoughtLevelOption,
+        TurnStatus, TurnUsage, UsageScope,
+    },
+    engines::Observability,
+    guardrails::WorkspaceLock,
+    ledger::{DerivedTaskState, TaskStatus},
+    orchestrator::RuntimeOutputFilter,
+};
+use std::collections::HashMap;
+
+mapped_enum!(RoleInfo, Role, L1, L2Interactive, L2Handoff, L3, Verify);
+mapped_enum!(AccessModeInfo, AccessMode, Write, ReadOnly);
+mapped_enum!(
+    HistorySessionStatusInfo,
+    HistorySessionStatus,
+    Running,
+    Exited,
+    Interrupted,
+    Failed
+);
+mapped_enum!(TurnOriginInfo, TurnOrigin, User, Dispatch, Receipt, Reply);
+mapped_enum!(
+    TaskStatusInfo,
+    TaskStatus,
+    Pending,
+    Running,
+    PendingVerification,
+    Rework,
+    NeedsHuman,
+    Blocked,
+    Completed
+);
+mapped_enum!(
+    SessionStateInfo,
+    SessionState,
+    Starting,
+    Handshaking,
+    Opening,
+    Ready,
+    Running,
+    AwaitingApproval,
+    Cancelling,
+    Closing,
+    Exited
+);
+mapped_enum!(
+    ReplayedEntryKindInfo,
+    ReplayedEntryKind,
+    UserMessage,
+    AgentMessage,
+    AgentThought,
+    Tool
+);
+mapped_enum!(TurnStatusInfo, TurnStatus, Completed, Cancelled, Failed);
+mapped_enum!(UsageScopeInfo, UsageScope, Turn, Session, Unspecified);
+mapped_enum!(
+    ApprovalDispositionInfo,
+    ApprovalDisposition,
+    Allowed,
+    Denied,
+    Cancelled,
+    Expired
+);
+mapped_enum!(
+    ApprovalOptionKindInfo,
+    ApprovalOptionKind,
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways
+);
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct SessionExitInfo {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl From<SessionExit> for SessionExitInfo {
+    fn from(value: SessionExit) -> Self {
+        Self {
+            exit_code: value.exit_code,
+            signal: value.signal,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct QueuedUserTurnInfo {
+    pub id: u64,
+    pub text: String,
+}
+
+impl QueuedUserTurnInfo {
+    pub(crate) fn from_core(value: QueuedUserTurn, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            id: value.id,
+            text: filter.text(value.text),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ProtocolSessionOverviewInfo {
+    pub protocol: ProtocolKindInfo,
+    pub state: SessionStateInfo,
+    pub pending_approvals: Vec<u64>,
+    pub pending_inbox_count: u64,
+    pub queued_user_turns: Vec<QueuedUserTurnInfo>,
+    pub permission_mode: PermissionModeInfo,
+    pub permission_locked: bool,
+    pub can_switch_permission_live: bool,
+    pub controls: SessionControlsInfo,
+    pub active_turn: Option<u64>,
+    pub capabilities: Option<CapabilitiesInfo>,
+    pub engine_session_id: Option<String>,
+    pub exit: Option<SessionExitInfo>,
+}
+
+impl ProtocolSessionOverviewInfo {
+    pub(crate) fn from_core(value: ProtocolSessionOverview, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            protocol: value.protocol.into(),
+            state: value.state.into(),
+            pending_approvals: value.pending_approvals,
+            pending_inbox_count: value.pending_inbox_count as u64,
+            queued_user_turns: value
+                .queued_user_turns
+                .into_iter()
+                .map(|item| QueuedUserTurnInfo::from_core(item, filter))
+                .collect(),
+            permission_mode: permission_mode(value.permission_mode),
+            permission_locked: value.permission_locked,
+            can_switch_permission_live: value.can_switch_permission_live,
+            controls: SessionControlsInfo::from_core(value.controls, filter),
+            active_turn: value.active_turn,
+            capabilities: value.capabilities.map(|item| item.into()),
+            engine_session_id: value.engine_session_id.map(|item| filter.text(item)),
+            exit: value.exit.map(|item| item.into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct BatchOverviewInfo {
+    pub batch_id: String,
+    pub parent_session_id: String,
+    pub workspace: String,
+    pub task_id: String,
+    pub completed: u64,
+    pub total: u64,
+}
+
+impl BatchOverviewInfo {
+    pub(crate) fn from_core(value: BatchOverview, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            batch_id: filter.text(value.batch_id),
+            parent_session_id: filter.text(value.parent_session_id),
+            workspace: filter.text(value.workspace),
+            task_id: filter.text(value.task_id),
+            completed: value.completed as u64,
+            total: value.total as u64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct HostOverviewInfo {
+    pub workspaces: Vec<WorkspaceOverviewInfo>,
+    pub tasks: Vec<TaskOverviewInfo>,
+    pub sessions: Vec<SessionOverviewInfo>,
+    pub pending_dispatches: Vec<PendingDispatchInfo>,
+    pub batches: Vec<BatchOverviewInfo>,
+    pub locks: Vec<WorkspaceLockInfo>,
+    pub diagnostics: HashMap<String, String>,
+}
+
+impl HostOverviewInfo {
+    pub(crate) fn from_core(value: HostOverview, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            workspaces: value
+                .workspaces
+                .into_iter()
+                .map(|item| WorkspaceOverviewInfo::from_core(item, filter))
+                .collect(),
+            tasks: value
+                .tasks
+                .into_iter()
+                .map(|item| TaskOverviewInfo::from_core(item, filter))
+                .collect(),
+            sessions: value
+                .sessions
+                .into_iter()
+                .map(|item| SessionOverviewInfo::from_core(item, filter))
+                .collect(),
+            pending_dispatches: value
+                .pending_dispatches
+                .into_iter()
+                .map(|item| PendingDispatchInfo::from_core(item, filter))
+                .collect(),
+            batches: value
+                .batches
+                .into_iter()
+                .map(|item| BatchOverviewInfo::from_core(item, filter))
+                .collect(),
+            locks: value
+                .locks
+                .into_iter()
+                .map(|item| WorkspaceLockInfo::from_core(item, filter))
+                .collect(),
+            diagnostics: value
+                .diagnostics
+                .into_iter()
+                .map(|(key, value)| (filter.text(key), filter.text(value)))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PendingDispatchInfo {
+    pub job_id: String,
+    pub task_id: String,
+    pub target: String,
+    pub role: RoleInfo,
+    pub parent_session_id: String,
+}
+
+impl PendingDispatchInfo {
+    pub(crate) fn from_core(value: PendingDispatch, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            job_id: filter.text(value.job_id),
+            task_id: filter.text(value.task_id),
+            target: filter.text(value.target),
+            role: value.role.into(),
+            parent_session_id: filter.text(value.parent_session_id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct SessionOverviewInfo {
+    pub session_id: String,
+    pub label: Option<String>,
+    pub role: RoleInfo,
+    pub workspace: String,
+    pub cwd: String,
+    pub engine: String,
+    pub model: Option<String>,
+    pub requested_model: Option<String>,
+    pub job_id: Option<String>,
+    pub task_id: Option<String>,
+    pub governance_workspace: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub parent_job_id: Option<String>,
+    pub handoff_origin: Option<String>,
+    pub batch_id: Option<String>,
+    pub waiting_reply: bool,
+    pub protocol: ProtocolSessionOverviewInfo,
+}
+
+impl SessionOverviewInfo {
+    pub(crate) fn from_core(value: SessionOverview, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            session_id: filter.text(value.session_id),
+            label: value.label.map(|item| filter.text(item)),
+            role: value.role.into(),
+            workspace: filter.text(value.workspace),
+            cwd: filter.text(value.cwd.to_string_lossy().into_owned()),
+            engine: filter.text(value.engine),
+            model: value.model.map(|item| filter.text(item)),
+            requested_model: value.requested_model.map(|item| filter.text(item)),
+            job_id: value.job_id.map(|item| filter.text(item)),
+            task_id: value.task_id.map(|item| filter.text(item)),
+            governance_workspace: value.governance_workspace.map(|item| filter.text(item)),
+            parent_session_id: value.parent_session_id.map(|item| filter.text(item)),
+            parent_job_id: value.parent_job_id.map(|item| filter.text(item)),
+            handoff_origin: value.handoff_origin.map(|item| filter.text(item)),
+            batch_id: value.batch_id.map(|item| filter.text(item)),
+            waiting_reply: value.waiting_reply,
+            protocol: ProtocolSessionOverviewInfo::from_core(value.protocol, filter),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct TaskOverviewInfo {
+    pub workspace: String,
+    pub task_id: String,
+    pub title: String,
+    pub derived: DerivedTaskStateInfo,
+}
+
+impl TaskOverviewInfo {
+    pub(crate) fn from_core(value: TaskOverview, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            workspace: filter.text(value.workspace),
+            task_id: filter.text(value.task_id),
+            title: filter.text(value.title),
+            derived: value.derived.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct WorkspaceOverviewInfo {
+    pub id: String,
+    pub path: String,
+    pub role: RoleInfo,
+    pub parent: Option<String>,
+}
+
+impl WorkspaceOverviewInfo {
+    pub(crate) fn from_core(value: WorkspaceOverview, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            id: filter.text(value.id),
+            path: filter.text(value.path.to_string_lossy().into_owned()),
+            role: value.role.into(),
+            parent: value.parent.map(|item| filter.text(item)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct WorkspaceLockInfo {
+    pub path: String,
+    pub job_id: String,
+    pub role: RoleInfo,
+    pub access_mode: AccessModeInfo,
+}
+
+impl WorkspaceLockInfo {
+    pub(crate) fn from_core(value: WorkspaceLock, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            path: filter.text(value.path.to_string_lossy().into_owned()),
+            job_id: filter.text(value.job_id),
+            role: value.role.into(),
+            access_mode: value.access_mode.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DerivedTaskStateInfo {
+    pub status: TaskStatusInfo,
+    pub awaiting_approval: bool,
+    pub current_brief_version: Option<u64>,
+    pub next_brief_version: Option<u64>,
+    pub pending_verify_version: Option<u64>,
+}
+
+impl From<DerivedTaskState> for DerivedTaskStateInfo {
+    fn from(value: DerivedTaskState) -> Self {
+        Self {
+            status: value.status.into(),
+            awaiting_approval: value.awaiting_approval,
+            current_brief_version: value.current_brief_version.map(brief_version),
+            next_brief_version: value.next_brief_version.map(brief_version),
+            pending_verify_version: value.pending_verify_version.map(brief_version),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct SessionHistoryEntryInfo {
+    pub format: u32,
+    pub session_id: String,
+    pub workspace: String,
+    pub role: RoleInfo,
+    pub engine: String,
+    pub adapter: ProtocolKindInfo,
+    pub external_session_id: Option<String>,
+    pub label: Option<String>,
+    pub title: String,
+    pub model: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub status: HistorySessionStatusInfo,
+    pub has_transcript: bool,
+}
+
+impl SessionHistoryEntryInfo {
+    pub(crate) fn from_core(value: SessionHistoryEntry, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            format: value.format,
+            session_id: filter.text(value.session_id),
+            workspace: filter.text(value.workspace),
+            role: value.role.into(),
+            engine: filter.text(value.engine),
+            adapter: value.adapter.into(),
+            external_session_id: value.external_session_id.map(|item| filter.text(item)),
+            label: value.label.map(|item| filter.text(item)),
+            title: filter.text(value.title),
+            model: value.model.map(|item| filter.text(item)),
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
+            status: value.status.into(),
+            has_transcript: value.has_transcript,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct CapabilitiesInfo {
+    pub load_session: bool,
+    pub resume_session: bool,
+    pub close_session: bool,
+    pub mcp_stdio: bool,
+    pub mcp_http: bool,
+    pub mcp_sse: bool,
+    pub interactive_approval: bool,
+    pub read_only: bool,
+}
+
+impl From<Capabilities> for CapabilitiesInfo {
+    fn from(value: Capabilities) -> Self {
+        Self {
+            load_session: value.load_session,
+            resume_session: value.resume_session,
+            close_session: value.close_session,
+            mcp_stdio: value.mcp_stdio,
+            mcp_http: value.mcp_http,
+            mcp_sse: value.mcp_sse,
+            interactive_approval: value.interactive_approval,
+            read_only: value.read_only,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct SessionControlsInfo {
+    pub models: Vec<ModelOptionInfo>,
+    pub thought_levels: Vec<ThoughtLevelOptionInfo>,
+    pub current_model_id: Option<String>,
+    pub current_thought_level_id: Option<String>,
+    pub model_config_id: Option<String>,
+    pub thought_level_config_id: Option<String>,
+}
+
+impl SessionControlsInfo {
+    pub(crate) fn from_core(value: SessionControls, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            models: value
+                .models
+                .into_iter()
+                .map(|item| ModelOptionInfo::from_core(item, filter))
+                .collect(),
+            thought_levels: value
+                .thought_levels
+                .into_iter()
+                .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
+                .collect(),
+            current_model_id: value.current_model_id.map(|item| filter.text(item)),
+            current_thought_level_id: value.current_thought_level_id.map(|item| filter.text(item)),
+            model_config_id: value.model_config_id.map(|item| filter.text(item)),
+            thought_level_config_id: value.thought_level_config_id.map(|item| filter.text(item)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ModelOptionInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub thought_levels: Vec<ThoughtLevelOptionInfo>,
+    pub default_thought_level_id: Option<String>,
+}
+
+impl ModelOptionInfo {
+    pub(crate) fn from_core(value: ModelOption, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            id: filter.text(value.id),
+            name: filter.text(value.name),
+            description: value.description.map(|item| filter.text(item)),
+            thought_levels: value
+                .thought_levels
+                .into_iter()
+                .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
+                .collect(),
+            default_thought_level_id: value.default_thought_level_id.map(|item| filter.text(item)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ThoughtLevelOptionInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+impl ThoughtLevelOptionInfo {
+    pub(crate) fn from_core(value: ThoughtLevelOption, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            id: filter.text(value.id),
+            name: filter.text(value.name),
+            description: value.description.map(|item| filter.text(item)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ReplayedEntryInfo {
+    pub kind: ReplayedEntryKindInfo,
+    pub id: String,
+    pub text: Option<String>,
+    pub tool_kind: Option<String>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub content: Vec<String>,
+}
+
+impl ReplayedEntryInfo {
+    pub(crate) fn from_core(value: ReplayedEntry, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            kind: value.kind.into(),
+            id: filter.text(value.id),
+            text: value.text.map(|item| filter.text(item)),
+            tool_kind: value.tool_kind.map(|item| filter.text(item)),
+            title: value.title.map(|item| filter.text(item)),
+            status: value.status.map(|item| filter.text(item)),
+            content: value
+                .content
+                .into_iter()
+                .map(|item| filter.text(item))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ObservabilityInfo {
+    pub model: Option<String>,
+    pub engine_session_id: Option<String>,
+    pub usage: Option<LedgerUsageInfo>,
+}
+
+impl ObservabilityInfo {
+    pub(crate) fn from_core(value: Observability, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            model: value.model.map(|item| filter.text(item)),
+            engine_session_id: value.engine_session_id.map(|item| filter.text(item)),
+            usage: value.usage.map(|item| item.into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct TurnUsageInfo {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub total: Option<u64>,
+    pub cost: Option<ReportedCostInfo>,
+    pub scope: UsageScopeInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ReportedCostInfo {
+    pub amount: f64,
+    pub currency: String,
+    pub scope: UsageScopeInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct LedgerUsageInfo {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub cost_estimated: bool,
+}
+
+impl From<anulus_core::Usage> for LedgerUsageInfo {
+    fn from(value: anulus_core::Usage) -> Self {
+        Self {
+            input_tokens: value.input_tokens,
+            output_tokens: value.output_tokens,
+            cache_read_tokens: value.cache_read_tokens,
+            cache_write_tokens: value.cache_write_tokens,
+            reasoning_tokens: value.reasoning_tokens,
+            cost_usd: value.cost_usd,
+            cost_estimated: value.cost_estimated,
+        }
+    }
+}
+
+pub(crate) fn brief_version(value: BriefVersion) -> u64 {
+    value.to_string()[1..]
+        .parse()
+        .expect("canonical nonzero brief version")
+}
+
+pub(crate) fn permission_mode(value: PermissionMode) -> PermissionModeInfo {
+    match value {
+        PermissionMode::ReadOnly => PermissionModeInfo::ReadOnly,
+        PermissionMode::Interactive => PermissionModeInfo::Interactive,
+        PermissionMode::AutoApprove => PermissionModeInfo::AutoApprove,
+    }
+}
+
+impl TurnUsageInfo {
+    pub(crate) fn from_core(value: TurnUsage, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            input: value.input,
+            output: value.output,
+            cache_read: value.cache_read,
+            cache_write: value.cache_write,
+            reasoning: value.reasoning,
+            total: value.total,
+            cost: value.cost.map(|cost| ReportedCostInfo {
+                amount: cost.amount,
+                currency: filter.text(cost.currency),
+                scope: cost.scope.into(),
+            }),
+            scope: value.scope.into(),
+        }
+    }
+}

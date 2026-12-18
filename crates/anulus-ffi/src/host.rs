@@ -1,0 +1,595 @@
+use crate::{
+    AnulusFfiError, EngineConfigEntryInfo, EventKindInfo, HostOverviewInfo, ObservabilityInfo,
+    PermissionModeInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo, RoleInfo,
+    RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo, SessionEventStream,
+    SessionHistoryEntryInfo, StatsFormat, StatsReportInfo, models::brief_version,
+    scrub::scrub_json, settings::load_config, stats,
+};
+use anulus_core::{
+    AnulusHost, StackCandidate, StatsFilter, StatsReport,
+    agent::{ApprovalDecision, ApprovalId, EngineSessionId},
+    config::proxy::ProxyOverride,
+    orchestrator::{HostError, HostOptions, RuntimeOutputFilter, SessionRequest},
+    stats::{export_csv, export_json, export_markdown},
+};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HostChoicesInfo {
+    pub profiles: Vec<String>,
+    pub engines: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct StackCandidateInput {
+    pub engine: String,
+    pub model: Option<String>,
+    pub model_family: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ProxyOverrideInput {
+    FollowRules,
+    ForceEnable { profile: Option<String> },
+    ForceDisable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SessionRequestInput {
+    pub role: RoleInfo,
+    pub workspace: String,
+    pub profile: String,
+    pub stack_override: Vec<StackCandidateInput>,
+    pub model_override: Option<String>,
+    pub proxy_override: ProxyOverrideInput,
+    pub label: Option<String>,
+    pub permission_mode: Option<PermissionModeInfo>,
+}
+
+impl From<SessionRequestInput> for SessionRequest {
+    fn from(value: SessionRequestInput) -> Self {
+        Self {
+            role: value.role.into(),
+            workspace: value.workspace,
+            profile: value.profile,
+            stack_override: value
+                .stack_override
+                .into_iter()
+                .map(|candidate| StackCandidate {
+                    engine: candidate.engine,
+                    model: candidate.model,
+                    model_family: candidate.model_family,
+                })
+                .collect(),
+            model_override: value.model_override,
+            proxy_override: match value.proxy_override {
+                ProxyOverrideInput::FollowRules => ProxyOverride::FollowRules,
+                ProxyOverrideInput::ForceEnable { profile } => ProxyOverride::ForceEnable(profile),
+                ProxyOverrideInput::ForceDisable => ProxyOverride::ForceDisable,
+            },
+            label: value.label,
+            permission_mode: value.permission_mode.map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ApprovalDecisionInput {
+    AllowOnce,
+    AllowAlways,
+    Deny,
+    Select { option: u32 },
+}
+
+impl From<ApprovalDecisionInput> for ApprovalDecision {
+    fn from(value: ApprovalDecisionInput) -> Self {
+        match value {
+            ApprovalDecisionInput::AllowOnce => Self::AllowOnce,
+            ApprovalDecisionInput::AllowAlways => Self::AllowAlways,
+            ApprovalDecisionInput::Deny => Self::Deny,
+            ApprovalDecisionInput::Select { option } => Self::Select(option as usize),
+        }
+    }
+}
+
+struct OpenHost {
+    host: AnulusHost,
+    config_path: PathBuf,
+    profiles: Vec<String>,
+    filter: Arc<RuntimeOutputFilter>,
+    streams: Vec<Weak<SessionEventStream>>,
+}
+
+impl OpenHost {
+    fn choices(&self) -> HostChoicesInfo {
+        HostChoicesInfo {
+            profiles: self
+                .profiles
+                .iter()
+                .cloned()
+                .map(|text| self.filter.text(text))
+                .collect(),
+            engines: self
+                .host
+                .configured_engines()
+                .into_keys()
+                .map(|text| self.filter.text(text))
+                .collect(),
+        }
+    }
+
+    fn error(&self, error: HostError) -> AnulusFfiError {
+        convert_error(error, &self.filter)
+    }
+
+    fn stats(
+        &self,
+        workspace: Option<String>,
+        host_filter: Option<String>,
+    ) -> Result<StatsReport, AnulusFfiError> {
+        let mut report = self
+            .host
+            .stats_report(&StatsFilter {
+                workspace: workspace.as_deref(),
+                host: host_filter.as_deref(),
+                ..StatsFilter::default()
+            })
+            .map_err(|error| self.error(error))?;
+        stats::scrub(&mut report, &self.filter);
+        Ok(report)
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct AnulusHostHandle {
+    inner: Mutex<Option<OpenHost>>,
+}
+
+#[uniffi::export]
+impl AnulusHostHandle {
+    #[uniffi::constructor]
+    pub fn open(
+        config_path: String,
+        home_dir: String,
+        host_id: String,
+        mcp_program: String,
+        skills_root: String,
+        data_dir: Option<String>,
+        path_env: Option<String>,
+    ) -> Result<Arc<Self>, AnulusFfiError> {
+        let config_path = std::path::absolute(config_path)
+            .map_err(|_| AnulusFfiError::invalid("invalid config_path"))?;
+        let config = load_config(&config_path, Path::new(&home_dir))?;
+        let profiles = config.profiles.keys().cloned().collect();
+        let mut options = HostOptions::new(host_id, mcp_program.into(), skills_root.into());
+        if let Some(data_dir) = data_dir {
+            options = options.with_data_dir(data_dir.into());
+        }
+        if let Some(path) = path_env {
+            options = options.with_path_env(path.into());
+        }
+        let host = AnulusHost::new(config, options).map_err(|error| match error {
+            HostError::Invalid(_) => {
+                AnulusFfiError::invalid("invalid host_id, mcp_program, skills_root or data_dir")
+            }
+            _ => AnulusFfiError::operation("could not start the local host"),
+        })?;
+        let filter = host.runtime_output_filter();
+        Ok(Arc::new(Self {
+            inner: Mutex::new(Some(OpenHost {
+                host,
+                config_path,
+                profiles,
+                filter,
+                streams: Vec::new(),
+            })),
+        }))
+    }
+
+    pub fn close_host(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(open) = inner.take() {
+            for stream in open
+                .streams
+                .into_iter()
+                .filter_map(|stream| stream.upgrade())
+            {
+                stream.close_stream();
+            }
+            drop(open.host);
+        }
+    }
+
+    pub fn bus_address(&self) -> Result<String, AnulusFfiError> {
+        self.with_open(|open| Ok(open.host.bus_address()))
+    }
+
+    pub fn choices(&self) -> Result<HostChoicesInfo, AnulusFfiError> {
+        self.with_open(|open| Ok(open.choices()))
+    }
+
+    pub fn overview(&self) -> Result<HostOverviewInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .overview_status()
+                .map(|overview| HostOverviewInfo::from_core(overview, &open.filter))
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    pub fn has_active_sessions(&self) -> bool {
+        self.with_host(|host| Ok(host.has_active_sessions()))
+            .unwrap_or_default()
+    }
+
+    pub fn has_running_work(&self) -> bool {
+        self.with_host(|host| Ok(host.has_running_work()))
+            .unwrap_or_default()
+    }
+
+    pub fn confirm_dispatch(&self, job_id: String, allow: bool) -> Result<String, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .confirm_dispatch(&job_id, allow)
+                .map(|result| scrub_json(result.to_string(), &open.filter))
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    pub fn record_human_event(
+        &self,
+        workspace: String,
+        task_id: String,
+        kind: EventKindInfo,
+        report_path: Option<String>,
+        artifact_version: Option<String>,
+        summary: String,
+    ) -> Result<String, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .record_human_event(
+                    &workspace,
+                    &task_id,
+                    kind.into(),
+                    report_path.as_deref(),
+                    artifact_version.as_deref(),
+                    &open.filter.text(summary),
+                )
+                .map(|value| scrub_json(value.to_string(), &open.filter))
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    pub fn open_session(&self, request: SessionRequestInput) -> Result<String, AnulusFfiError> {
+        self.with_host(|host| host.open_session(request.into()))
+    }
+
+    pub fn resume_session(
+        &self,
+        request: SessionRequestInput,
+        external_session_id: String,
+    ) -> Result<String, AnulusFfiError> {
+        self.with_host(|host| {
+            host.resume_session(request.into(), EngineSessionId(external_session_id))
+        })
+    }
+
+    pub fn resume_history_session(
+        &self,
+        history_session_id: String,
+        request: SessionRequestInput,
+    ) -> Result<String, AnulusFfiError> {
+        self.with_host(|host| host.resume_history_session(&history_session_id, request.into()))
+    }
+
+    pub fn submit_turn(&self, session_id: String, text: String) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| host.submit_turn(&session_id, text))
+    }
+
+    pub fn cancel_queued_turn(
+        &self,
+        session_id: String,
+        queued_id: u64,
+    ) -> Result<Option<String>, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .cancel_queued_turn(&session_id, queued_id)
+                .map(|text| text.map(|text| open.filter.text(text)))
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    pub fn cancel_turn(&self, session_id: String) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| host.cancel_turn(&session_id))
+    }
+
+    pub fn decide_approval(
+        &self,
+        session_id: String,
+        approval_id: u64,
+        decision: ApprovalDecisionInput,
+    ) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| {
+            host.decide_approval(&session_id, ApprovalId(approval_id), decision.into())
+        })
+    }
+
+    pub fn set_session_model(
+        &self,
+        session_id: String,
+        model_id: String,
+    ) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| host.set_session_model(&session_id, model_id))
+    }
+
+    pub fn set_session_thought_level(
+        &self,
+        session_id: String,
+        level_id: String,
+    ) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| host.set_session_thought_level(&session_id, level_id))
+    }
+
+    pub fn set_session_permission_mode(
+        &self,
+        session_id: String,
+        mode: PermissionModeInfo,
+    ) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| host.set_session_permission_mode(&session_id, mode.into()))
+    }
+
+    pub fn session_controls(
+        &self,
+        session_id: String,
+    ) -> Result<Option<SessionControlsInfo>, AnulusFfiError> {
+        self.with_open(|open| {
+            Ok(open
+                .host
+                .session_controls(&session_id)
+                .map(|controls| SessionControlsInfo::from_core(controls, &open.filter)))
+        })
+    }
+
+    pub fn session_replayed_entries(
+        &self,
+        session_id: String,
+    ) -> Result<Vec<ReplayedEntryInfo>, AnulusFfiError> {
+        self.with_open(|open| {
+            Ok(open
+                .host
+                .session_replayed_entries(&session_id)
+                .into_iter()
+                .map(|entry| ReplayedEntryInfo::from_core(entry, &open.filter))
+                .collect())
+        })
+    }
+
+    pub fn session_protocol(
+        &self,
+        session_id: String,
+    ) -> Result<Option<ProtocolSessionOverviewInfo>, AnulusFfiError> {
+        self.with_open(|open| {
+            Ok(open
+                .host
+                .session_protocol(&session_id)
+                .map(|state| ProtocolSessionOverviewInfo::from_core(state, &open.filter)))
+        })
+    }
+
+    pub fn session_observability(
+        &self,
+        session_id: String,
+    ) -> Result<Option<ObservabilityInfo>, AnulusFfiError> {
+        self.with_open(|open| {
+            Ok(open
+                .host
+                .session_observability(&session_id)
+                .map(|state| ObservabilityInfo::from_core(state, &open.filter)))
+        })
+    }
+
+    pub fn kill_session(&self, session_id: String) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| host.kill_session(&session_id))
+    }
+
+    pub fn subscribe_session_events(
+        &self,
+        session_id: String,
+    ) -> Result<Arc<SessionEventStream>, AnulusFfiError> {
+        let mut inner = self.inner.lock().unwrap();
+        let open = inner.as_mut().ok_or(AnulusFfiError::Closed)?;
+        let (initial, receiver) = open
+            .host
+            .subscribe_session_events(&session_id)
+            .ok_or_else(|| AnulusFfiError::invalid("unknown session_id"))?;
+        let stream = Arc::new(SessionEventStream::new(
+            initial,
+            receiver,
+            open.filter.clone(),
+        ));
+        open.streams.retain(|stream| stream.strong_count() != 0);
+        open.streams.push(Arc::downgrade(&stream));
+        Ok(stream)
+    }
+
+    pub fn list_session_history(
+        &self,
+        workspace: Option<String>,
+    ) -> Result<Vec<SessionHistoryEntryInfo>, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .list_session_history(workspace.as_deref())
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|entry| SessionHistoryEntryInfo::from_core(entry, &open.filter))
+                        .collect()
+                })
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    pub fn save_session_transcript(
+        &self,
+        session_id: String,
+        json: String,
+    ) -> Result<(), AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .save_session_transcript(&session_id, &scrub_json(json, &open.filter))
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    pub fn load_session_transcript(
+        &self,
+        session_id: String,
+    ) -> Result<Option<String>, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .load_session_transcript(&session_id)
+                .map(|json| json.map(|json| scrub_json(json, &open.filter)))
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    pub fn update_session_title(
+        &self,
+        session_id: String,
+        title: String,
+    ) -> Result<SessionHistoryEntryInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .update_session_title(&session_id, &open.filter.text(title))
+                .map(|entry| SessionHistoryEntryInfo::from_core(entry, &open.filter))
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    /// Local settings, including values needed by the editor.
+    pub fn runtime_settings(&self) -> Result<RuntimeSettingsInfo, AnulusFfiError> {
+        self.with_open(|open| open.host.runtime_settings().try_into())
+    }
+
+    /// Local engine settings, including the configured environment overrides.
+    pub fn configured_engines(&self) -> Result<Vec<EngineConfigEntryInfo>, AnulusFfiError> {
+        self.with_open(|open| {
+            Ok(open
+                .host
+                .configured_engines()
+                .into_iter()
+                .map(Into::into)
+                .collect())
+        })
+    }
+
+    pub fn save_settings_and_engines(
+        &self,
+        settings: RuntimeSettingsUpdateInput,
+        engines: Vec<EngineConfigEntryInfo>,
+    ) -> Result<HostChoicesInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            let settings = settings.try_into()?;
+            let mut entries = BTreeMap::new();
+            for entry in engines {
+                let (id, engine) = entry.into();
+                if entries.insert(id, engine).is_some() {
+                    return Err(AnulusFfiError::invalid("duplicate engines.id"));
+                }
+            }
+            open.host
+                .update_settings_and_engines(settings, entries, Some(&open.config_path))
+                .map_err(settings_error)?;
+            open.host.runtime_output_filter();
+            Ok(open.choices())
+        })
+    }
+
+    pub fn stats_report(
+        &self,
+        workspace: Option<String>,
+        host_filter: Option<String>,
+    ) -> Result<StatsReportInfo, AnulusFfiError> {
+        self.with_open(|open| open.stats(workspace, host_filter).map(Into::into))
+    }
+
+    pub fn export_stats(
+        &self,
+        format: StatsFormat,
+        workspace: Option<String>,
+        host_filter: Option<String>,
+    ) -> Result<String, AnulusFfiError> {
+        self.with_open(|open| {
+            let report = open.stats(workspace, host_filter)?;
+            let error = || AnulusFfiError::operation("could not export statistics");
+            match format {
+                StatsFormat::Json => export_json(&report).map_err(|_| error()),
+                StatsFormat::Csv => export_csv(&report).map_err(|_| error()),
+                StatsFormat::Markdown => Ok(export_markdown(&report)),
+            }
+        })
+    }
+}
+
+impl AnulusHostHandle {
+    fn with_open<T>(
+        &self,
+        run: impl FnOnce(&OpenHost) -> Result<T, AnulusFfiError>,
+    ) -> Result<T, AnulusFfiError> {
+        let guard = self.inner.lock().unwrap();
+        run(guard.as_ref().ok_or(AnulusFfiError::Closed)?)
+    }
+
+    fn with_host<T>(
+        &self,
+        run: impl FnOnce(&AnulusHost) -> Result<T, HostError>,
+    ) -> Result<T, AnulusFfiError> {
+        self.with_open(|open| run(&open.host).map_err(|error| open.error(error)))
+    }
+}
+
+impl Drop for AnulusHostHandle {
+    fn drop(&mut self) {
+        self.close_host();
+    }
+}
+
+fn convert_error(error: HostError, filter: &RuntimeOutputFilter) -> AnulusFfiError {
+    match error {
+        HostError::Invalid(message) => AnulusFfiError::invalid(filter.text(message)),
+        HostError::Operation(message) => AnulusFfiError::operation(filter.text(message)),
+        HostError::Guardrail(error) => AnulusFfiError::Guardrail {
+            code: serde_json::to_value(error.error_code)
+                .expect("guardrail code is serializable")
+                .as_str()
+                .expect("guardrail code is a string")
+                .into(),
+            message: filter.text(error.message),
+            next_brief_version: error.next_brief_version.map(brief_version),
+        },
+    }
+}
+
+fn settings_error(error: HostError) -> AnulusFfiError {
+    let detail = error.to_string();
+    if ["profile", "references", "unknown engine"]
+        .iter()
+        .any(|part| detail.contains(part))
+    {
+        AnulusFfiError::invalid("invalid engines, profiles or proxy_toml")
+    } else if detail.contains("environment") {
+        AnulusFfiError::invalid("invalid engines.protocol_env or engines.protocol_env_unset")
+    } else if detail.contains("external_editor") {
+        AnulusFfiError::invalid("invalid external_editor")
+    } else if detail.contains("codex_sandbox") {
+        AnulusFfiError::invalid("invalid engines.codex_sandbox")
+    } else if detail.contains("codex_approval_policy") {
+        AnulusFfiError::invalid("invalid engines.codex_approval_policy")
+    } else {
+        AnulusFfiError::operation("could not save config_path settings")
+    }
+}

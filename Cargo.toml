@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/anulus-agent", "crates/anulus-core", "crates/anulus-cli", "crates/anulus-diagram", "crates/anulus-gtk"]
+members = ["crates/anulus-agent", "crates/anulus-core", "crates/anulus-cli", "crates/anulus-diagram", "crates/anulus-gtk", "crates/anulus-ffi"]
 resolver = "2"
 
 [workspace.package]

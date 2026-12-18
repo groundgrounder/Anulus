@@ -1,0 +1,169 @@
+use crate::AnulusFfiError;
+use anulus_core::{
+    Config, EngineAdapter, HomeMode, ProtocolKind, ProtocolPermissionMode, RuntimeSettings,
+    config::{ConfigError, EngineConfig, proxy::ProxyConfig},
+};
+use std::{collections::HashMap, path::Path};
+
+macro_rules! mapped_enum {
+    ($name:ident, $source:ident, $($variant:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+        pub enum $name { $($variant),+ }
+        impl From<$source> for $name {
+            fn from(value: $source) -> Self {
+                match value { $($source::$variant => Self::$variant),+ }
+            }
+        }
+        impl From<$name> for $source {
+            fn from(value: $name) -> Self {
+                match value { $($name::$variant => Self::$variant),+ }
+            }
+        }
+    };
+}
+pub(crate) use mapped_enum;
+
+mapped_enum!(ProtocolKindInfo, ProtocolKind, Acp, Codex);
+mapped_enum!(
+    EngineAdapterInfo,
+    EngineAdapter,
+    Agy,
+    Codex,
+    Omp,
+    Configured
+);
+mapped_enum!(HomeModeInfo, HomeMode, Native, Isolated);
+mapped_enum!(
+    PermissionModeInfo,
+    ProtocolPermissionMode,
+    Interactive,
+    AutoApprove,
+    ReadOnly
+);
+
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct RuntimeSettingsInfo {
+    pub confirm_before_dispatch: bool,
+    pub strict_direct: bool,
+    pub proxy_toml: String,
+    pub external_editor: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct RuntimeSettingsUpdateInput {
+    pub confirm_before_dispatch: bool,
+    pub strict_direct: bool,
+    pub proxy_toml: String,
+    pub external_editor: Option<Vec<String>>,
+}
+
+impl TryFrom<RuntimeSettings> for RuntimeSettingsInfo {
+    type Error = AnulusFfiError;
+
+    fn try_from(value: RuntimeSettings) -> Result<Self, Self::Error> {
+        Ok(Self {
+            confirm_before_dispatch: value.confirm_before_dispatch,
+            strict_direct: value.proxy.strict_direct,
+            proxy_toml: value
+                .proxy_toml()
+                .map_err(|_| AnulusFfiError::operation("could not serialize proxy settings"))?,
+            external_editor: value.external_editor,
+        })
+    }
+}
+
+impl TryFrom<RuntimeSettingsUpdateInput> for RuntimeSettings {
+    type Error = AnulusFfiError;
+
+    fn try_from(value: RuntimeSettingsUpdateInput) -> Result<Self, Self::Error> {
+        let mut proxy: ProxyConfig = toml::from_str(&value.proxy_toml)
+            .map_err(|_| AnulusFfiError::invalid("invalid proxy_toml"))?;
+        proxy.strict_direct = value.strict_direct;
+        Ok(Self {
+            confirm_before_dispatch: value.confirm_before_dispatch,
+            proxy,
+            external_editor: value.external_editor,
+        })
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, uniffi::Record)]
+pub struct EngineConfigEntryInfo {
+    pub id: String,
+    pub program: String,
+    pub adapter: Option<EngineAdapterInfo>,
+    pub home_mode: Option<HomeModeInfo>,
+    pub read_only_args: Vec<String>,
+    pub enforce_landlock: Option<bool>,
+    pub model_arg: Option<String>,
+    pub default_family: Option<String>,
+    pub protocol: Option<ProtocolKindInfo>,
+    pub protocol_args: Vec<String>,
+    pub protocol_read_only_args: Vec<String>,
+    pub protocol_model_arg: Option<String>,
+    pub protocol_env: HashMap<String, String>,
+    pub protocol_env_unset: Vec<String>,
+    pub protocol_permission_mode: Option<PermissionModeInfo>,
+    pub codex_sandbox: Option<String>,
+    pub codex_approval_policy: Option<String>,
+}
+
+impl From<(String, EngineConfig)> for EngineConfigEntryInfo {
+    fn from((id, value): (String, EngineConfig)) -> Self {
+        Self {
+            id,
+            program: value.program,
+            adapter: value.adapter.map(Into::into),
+            home_mode: value.home_mode.map(Into::into),
+            read_only_args: value.read_only_args,
+            enforce_landlock: value.enforce_landlock,
+            model_arg: value.model_arg,
+            default_family: value.default_family,
+            protocol: value.protocol.map(Into::into),
+            protocol_args: value.protocol_args,
+            protocol_read_only_args: value.protocol_read_only_args,
+            protocol_model_arg: value.protocol_model_arg,
+            protocol_env: value.protocol_env.into_iter().collect(),
+            protocol_env_unset: value.protocol_env_unset,
+            protocol_permission_mode: value.protocol_permission_mode.map(Into::into),
+            codex_sandbox: value.codex_sandbox,
+            codex_approval_policy: value.codex_approval_policy,
+        }
+    }
+}
+
+impl From<EngineConfigEntryInfo> for (String, EngineConfig) {
+    fn from(value: EngineConfigEntryInfo) -> Self {
+        (
+            value.id,
+            EngineConfig {
+                program: value.program,
+                adapter: value.adapter.map(Into::into),
+                home_mode: value.home_mode.map(Into::into),
+                read_only_args: value.read_only_args,
+                enforce_landlock: value.enforce_landlock,
+                model_arg: value.model_arg,
+                default_family: value.default_family,
+                protocol: value.protocol.map(Into::into),
+                protocol_args: value.protocol_args,
+                protocol_read_only_args: value.protocol_read_only_args,
+                protocol_model_arg: value.protocol_model_arg,
+                protocol_env: value.protocol_env.into_iter().collect(),
+                protocol_env_unset: value.protocol_env_unset,
+                protocol_permission_mode: value.protocol_permission_mode.map(Into::into),
+                codex_sandbox: value.codex_sandbox,
+                codex_approval_policy: value.codex_approval_policy,
+            },
+        )
+    }
+}
+
+pub(crate) fn load_config(path: &Path, home: &Path) -> Result<Config, AnulusFfiError> {
+    Config::load(path, home).map_err(|error| match error {
+        ConfigError::Path { .. } => {
+            AnulusFfiError::operation("could not read config_path or resolve its configured paths")
+        }
+        ConfigError::Toml(_) => AnulusFfiError::invalid("invalid config_path TOML"),
+        _ => AnulusFfiError::invalid("invalid config_path settings"),
+    })
+}
