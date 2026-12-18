@@ -47,12 +47,22 @@ fn process_has_argument(marker: &Path) -> bool {
     })
 }
 
+#[track_caller]
 fn wait(mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !check() {
         assert!(Instant::now() < deadline, "mock condition timed out");
         thread::sleep(Duration::from_millis(15));
     }
+}
+
+// Dispatched mock agents execute test commands in the running protocol turn.
+fn engine_command(directory: &Path, session: &str, text: &str) {
+    let path = directory.join(format!("{session}.command"));
+    let temporary = path.with_extension("command.tmp");
+    assert!(!path.exists(), "previous mock command is still pending");
+    fs::write(&temporary, text).unwrap();
+    fs::rename(temporary, path).unwrap();
 }
 
 fn rpc(env: &BTreeMap<String, String>, requests: &[Value]) -> Vec<Value> {
@@ -269,7 +279,11 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn key(&self, session: &str, key: &str) {
-        self.host().submit_turn(session, key.into()).unwrap();
+        if session == self.l2 {
+            self.host().submit_turn(session, key.into()).unwrap();
+        } else {
+            engine_command(&self.root().join("workspace/reports"), session, key);
+        }
     }
 
     fn run_job(&self, receipt: &Value) -> (String, String) {
@@ -1079,7 +1093,30 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn key(&self, session: &str, key: &str) {
-        self.host().submit_turn(session, key.into()).unwrap();
+        if session == self.origin_l2 || session == self.target_l2 {
+            self.host().submit_turn(session, key.into()).unwrap();
+        } else {
+            engine_command(&self.root().join("target/reports"), session, key);
+        }
+    }
+
+    fn wait_for_handoff_receipt(&self, session: &str, text: &str) {
+        let mut released = self.host().session_protocol(session).unwrap().active_turn;
+        self.key(session, "FINISH");
+        wait(|| {
+            if self.transcript(session).contains(text) {
+                return true;
+            }
+            if let Some(protocol) = self.host().session_protocol(session)
+                && protocol.active_turn.is_some()
+                && protocol.active_turn != released
+                && protocol.pending_inbox_count > 0
+            {
+                released = protocol.active_turn;
+                self.key(session, "FINISH");
+            }
+            false
+        });
     }
 
     fn origin(&self, tool: &str, args: Value) -> Value {
@@ -1233,7 +1270,7 @@ fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
     );
     fixture.wait_for(&verify_session, "MOCK INPUT [ANULUS START]");
     fixture.key(&verify_session, "PASS");
-    fixture.wait_for(&handoff_session, "[ANULUS OUTCOME]");
+    fixture.wait_for_handoff_receipt(&handoff_session, "[ANULUS OUTCOME]");
     assert!(
         fixture
             .transcript(&handoff_session)
@@ -1254,6 +1291,7 @@ fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
         }),
     );
     assert_eq!(deliver["ok"], true, "{deliver}");
+    fixture.key(&handoff_session, "FINISH");
 
     fixture.wait_for(&fixture.origin_l2, "[ANULUS OUTCOME]");
     let origin_out = fixture.transcript(&fixture.origin_l2);
@@ -1352,7 +1390,7 @@ fn a3_handoff_reuses_prebuilt_linked_worktree_for_rework_v2() {
     fixture.wait_for(&v1_session, "MOCK INPUT [ANULUS START]");
     assert_eq!(sibling_worktrees(&fixture.repo).len(), 1);
     fixture.key(&v1_session, "DELIVER");
-    fixture.wait_for(&handoff_session, "status=delivered");
+    fixture.wait_for_handoff_receipt(&handoff_session, "status=delivered");
 
     // Rework v2 passes the existing clean linked worktree -> Track 2 reuses without creating a second worktree.
     let v2 = call(
@@ -1391,6 +1429,7 @@ fn a3_handoff_escalation_and_unreceipted_exit_cascade_cleanup() {
     let h1_job = h1["job_id"].as_str().unwrap().to_owned();
     let h1_session = h1["session_id"].as_str().unwrap().to_owned();
     let h1_cred = fixture.credentials(&h1_session);
+    fixture.wait_for(&h1_session, "MOCK INPUT [ANULUS START]");
     let esc = call(
         &h1_cred,
         "anulus_report_outcome",
@@ -1402,6 +1441,7 @@ fn a3_handoff_escalation_and_unreceipted_exit_cascade_cleanup() {
         }),
     );
     assert_eq!(esc["ok"], true, "{esc}");
+    fixture.key(&h1_session, "FINISH");
     fixture.wait_for(&fixture.origin_l2, "status=escalated");
     assert!(
         fixture
@@ -1682,7 +1722,7 @@ fn a3_handoff_guardrails_roles_cycle_paths_limits_confirm_status_and_rollback() 
         let s = ok["session_id"].as_str().unwrap().to_owned();
         fixture.wait_for(&s, "MOCK INPUT [ANULUS START]");
         fixture.key(&s, "DELIVER");
-        fixture.wait_for(&handoff_session, &format!("task={task}"));
+        fixture.wait_for_handoff_receipt(&handoff_session, &format!("task={task}"));
     }
     let fourth = call(
         &handoff_cred,
@@ -1733,7 +1773,7 @@ fn a3_handoff_guardrails_roles_cycle_paths_limits_confirm_status_and_rollback() 
 
     // Gap hot-reply #1 allowed, #2 hits ERR_RETRY_LIMIT.
     fixture.key(&r1_session, "GAP");
-    fixture.wait_for(&h_session, "status=gap_blocked");
+    fixture.wait_for_handoff_receipt(&h_session, "status=gap_blocked");
     let reply1 = call(
         &h_cred,
         "anulus_reply",
@@ -1779,7 +1819,7 @@ fn a3_handoff_guardrails_roles_cycle_paths_limits_confirm_status_and_rollback() 
     let r1_v2_session = r1_v2["session_id"].as_str().unwrap().to_owned();
     fixture.wait_for(&r1_v2_session, "MOCK INPUT [ANULUS START]");
     fixture.key(&r1_v2_session, "DELIVER");
-    fixture.wait_for(&h_session, "brief=v2 status=delivered");
+    fixture.wait_for_handoff_receipt(&h_session, "brief=v2 status=delivered");
     let r1_v3 = call(
         &h_cred,
         "anulus_dispatch",
@@ -1973,7 +2013,7 @@ fn a4_global_dirty_worktree_gate_and_clean_or_readonly_allowances() {
     let clean_ho_session = clean_handoff["session_id"].as_str().unwrap().to_owned();
     fixture.wait_for(&clean_ho_session, "MOCK INPUT [ANULUS START]");
     fixture.key(&clean_ho_session, "DELIVER");
-    fixture.wait_for(&handoff_session, "task=FIX-01");
+    fixture.wait_for_handoff_receipt(&handoff_session, "task=FIX-01");
 
     // 5. Non-Git directory: L2_INTERACTIVE write allowed, L2_HANDOFF write rejected with ERR_DIRTY_WORKTREE.
     let plain_dir = fixture.root().join("plain");

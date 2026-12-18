@@ -1,11 +1,13 @@
 use super::dispatch::{result_path, verify_profile};
 use super::protocol::ReplyAction;
+use super::structured::SessionFeedback;
 use super::*;
 use crate::{
     guardrails::{check_retry_limit, validate_outcome},
     ledger::{HeaderKind, LightHeader, ensure_light_header},
     routing::{UNKNOWN_FAMILY, select_verify_candidate},
 };
+use anulus_agent::TurnStatus;
 
 impl State {
     pub(super) fn outcome(&mut self, identity: &Identity, request: Outcome) -> Result<Value> {
@@ -83,6 +85,7 @@ impl State {
             details: request.details,
             l3_report: None,
             verify_report: None,
+            missing_outcome: false,
             passed: matches!(
                 request.status,
                 OutcomeStatus::Delivered | OutcomeStatus::Passed
@@ -154,6 +157,77 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn submit_user_turn(&mut self, session_id: &str, text: String) -> Result<()> {
+        let blocked = self
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.job_id.as_ref())
+            .and_then(|id| self.jobs.get(id))
+            .filter(|job| job.role == Role::L3 && job.phase == Phase::GapBlocked);
+        let protocol = self.protocol_session(session_id)?;
+        if let Some(job) = blocked {
+            let mut event = self.job_event(job, EventKind::Replied, None)?;
+            event.summary = Some("Resumed from the session by the user".into());
+            protocol.enqueue_after(text, TurnOrigin::User, || {
+                self.append(&job.workspace, &event)
+            })?;
+            let id = job.id.clone();
+            let job = self.jobs.get_mut(&id).expect("job exists");
+            job.phase = Phase::Running;
+            job.result = None;
+        } else {
+            protocol.enqueue(text, TurnOrigin::User)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_unreported_turn(
+        &mut self,
+        id: &str,
+        status: TurnStatus,
+        feedback: SessionFeedback,
+    ) {
+        let job = &self.jobs[id];
+        if job.role == Role::L2Handoff
+            && status == TurnStatus::Completed
+            && self.jobs.values().any(|child| {
+                child.caller_session == job.session_id && child.phase != Phase::Complete
+            })
+        {
+            return;
+        }
+        let (state, reason) = match status {
+            TurnStatus::Completed if job.role == Role::L3 => ("completed", ReasonCode::SpecGap),
+            TurnStatus::Completed => ("completed", ReasonCode::EnvIssue),
+            TurnStatus::Failed => ("failed", ReasonCode::EnvIssue),
+            TurnStatus::Cancelled => ("cancelled", ReasonCode::EnvIssue),
+        };
+        let mut result = JobResult::internal(
+            reason,
+            &format!("Protocol turn {state} without a valid terminal outcome"),
+        );
+        if job.role == Role::L3 {
+            result.status = OutcomeStatus::GapBlocked;
+        }
+        result.missing_outcome = true;
+        result.details = json!({"turn_status":state});
+        self.add_feedback(&mut result, feedback);
+        self.commit_pending_outcome(id, result);
+    }
+
+    fn add_feedback(&self, result: &mut JobResult, feedback: SessionFeedback) {
+        for (key, value) in [("error", feedback.error), ("output", Some(feedback.text))] {
+            let Some(value) = value else { continue };
+            let value = line_text(&self.output_filter.text(value));
+            let value = value.trim();
+            if !value.is_empty() {
+                result.summary.push_str(" | ");
+                result.summary.push_str(value);
+                result.details[key] = json!(value);
+            }
+        }
+    }
+
     pub(super) fn reply(&mut self, identity: &Identity, request: Reply) -> Result<Value> {
         let workspace = self.governance(identity)?;
         let job = self
@@ -190,14 +264,13 @@ impl State {
                     json!(request.whitelist_additions),
                     line_text(&request.message)
                 );
-                self.protocols
-                    .get(&job.session_id)
-                    .ok_or_else(|| HostError::invalid("blocked session is no longer available"))?
-                    .validate(&envelope)?;
                 let mut event = self.job_event(&job, EventKind::Replied, None)?;
                 event.summary = Some(request.message);
-                self.append(&job.workspace, &event)?;
-                self.enqueue_message(&job.session_id, envelope, TurnOrigin::Reply)?;
+                self.protocol_session(&job.session_id)?.enqueue_after(
+                    envelope,
+                    TurnOrigin::Reply,
+                    || self.append(&job.workspace, &event),
+                )?;
                 let live = self.jobs.get_mut(&job.id).expect("job exists");
                 live.phase = Phase::Running;
                 live.result = None;
@@ -239,18 +312,22 @@ impl State {
         };
         let observed = self.observed(&job);
         let summary = "Protocol session exited without a valid terminal outcome";
-        let mut event = self.job_event(&job, EventKind::Failed, Some(observed.clone()))?;
+        let mut result = JobResult::internal(ReasonCode::EnvIssue, summary);
+        result.observed = observed.clone();
+        result.missing_outcome = true;
+        result.details = json!({"exit_code":exit.exit_code,"signal":exit.signal});
+        if let Some(signal) = exit.signal {
+            result.summary.push_str(&format!(" (signal {signal})"));
+        }
+        if let Some(protocol) = self.protocols.get(id) {
+            self.add_feedback(&mut result, protocol.exit_feedback());
+        }
+        let mut event = self.job_event(&job, EventKind::Failed, Some(observed))?;
         event.exit_code = exit.exit_code;
         event.signal = exit.signal;
         event.reason_code = Some(ReasonCode::EnvIssue);
-        event.summary = Some(match exit.signal {
-            Some(signal) => format!("{summary} (signal {signal})"),
-            None => summary.into(),
-        });
+        event.summary = Some(result.summary.clone());
         self.append(&job.workspace, &event)?;
-        let mut result = JobResult::internal(ReasonCode::EnvIssue, summary);
-        result.observed = observed;
-        result.details = json!({"exit_code":event.exit_code,"signal":event.signal});
         self.finish(&job.id, result);
         Ok(())
     }
@@ -369,6 +446,7 @@ impl State {
         stored.result = Some(result.clone());
 
         let mut batch_message = None;
+        let mut batch_only = false;
         if let Some(batch_id) = &job.batch
             && let Some(batch) = self
                 .batches
@@ -379,6 +457,7 @@ impl State {
                 .iter()
                 .any(|member| member == id || job.parent.as_ref() == Some(member));
             if listed && batch.mode == NotifyMode::OnBatchComplete {
+                batch_only = true;
                 if !batch.notified
                     && batch
                         .members
@@ -410,15 +489,14 @@ impl State {
                         json!(reports)
                     ));
                 }
-                if batch_message.is_none() {
-                    return;
-                }
             }
         }
-        self.notify(
-            &job.caller_session,
-            batch_message.unwrap_or_else(|| outcome_envelope(&job, &result)),
-        );
+        if !batch_only || result.missing_outcome {
+            self.notify(&job.caller_session, outcome_envelope(&job, &result));
+        }
+        if let Some(message) = batch_message {
+            self.notify(&job.caller_session, message);
+        }
     }
 
     fn abort_handoff_children(&mut self, handoff_session_id: &str) {
@@ -540,6 +618,7 @@ impl JobResult {
             l3_report: None,
             verify_report: None,
             passed: false,
+            missing_outcome: false,
         }
     }
 }
@@ -578,6 +657,10 @@ fn outcome_event(role: Role, status: OutcomeStatus) -> EventKind {
 }
 
 fn outcome_envelope(job: &Job, result: &JobResult) -> String {
+    let mut details = result.details.to_string();
+    if !result.missing_outcome {
+        details = line_text(&details);
+    }
     if job.role == Role::L2Handoff {
         return format!(
             "[ANULUS OUTCOME] job={} role={} target_workspace={} task={} status={} reason={} engine={} model={} report={} artifact={} details={} | 摘要：{}",
@@ -591,7 +674,7 @@ fn outcome_envelope(job: &Job, result: &JobResult) -> String {
             json!(result.observed.model),
             json!(result.report),
             json!(result.artifact),
-            line_text(&result.details.to_string()),
+            details,
             line_text(&result.summary),
         );
     }
@@ -609,7 +692,7 @@ fn outcome_envelope(job: &Job, result: &JobResult) -> String {
         json!(result.artifact),
         json!(result.l3_report),
         json!(result.verify_report),
-        line_text(&result.details.to_string()),
+        details,
         line_text(&result.summary),
     )
 }

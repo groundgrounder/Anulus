@@ -73,6 +73,8 @@ pub struct Config {
     pub interactive_retry_limit: u32,
     pub handoff_retry_limit: u32,
     pub trial_min_samples: usize,
+    pub turn_idle_timeout_sec: Option<u64>,
+    pub turn_timeout_sec: Option<u64>,
     pub paths: PathTemplates,
     pub evidence_dir_template: String,
     home_dir: PathBuf,
@@ -95,6 +97,8 @@ struct RawConfig {
     interactive_retry_limit: u32,
     handoff_retry_limit: u32,
     trial_min_samples: usize,
+    turn_idle_timeout_sec: Option<u64>,
+    turn_timeout_sec: Option<u64>,
     paths: PathTemplates,
     evidence_root: Option<String>,
     evidence_dir_template: String,
@@ -116,6 +120,8 @@ impl Default for RawConfig {
             interactive_retry_limit: 20,
             handoff_retry_limit: 2,
             trial_min_samples: 5,
+            turn_idle_timeout_sec: None,
+            turn_timeout_sec: None,
             paths: PathTemplates::default(),
             evidence_root: None,
             evidence_dir_template: "{task_id}-{brief_version}".into(),
@@ -404,6 +410,16 @@ impl Config {
     /// Parse and validate TOML using explicit absolute base and home directories.
     pub fn parse(source: &str, base_dir: &Path, home_dir: &Path) -> Result<Self, ConfigError> {
         let raw: RawConfig = toml::from_str(source)?;
+        for (name, value) in [
+            ("turn_idle_timeout_sec", raw.turn_idle_timeout_sec),
+            ("turn_timeout_sec", raw.turn_timeout_sec),
+        ] {
+            if value == Some(0) {
+                return Err(ConfigError::Invalid(format!(
+                    "{name} must be greater than 0"
+                )));
+            }
+        }
         let base_dir = resolve_absolute(base_dir).map_err(path_error("configuration base"))?;
         let home_dir = resolve_absolute(home_dir).map_err(path_error("home directory"))?;
         let resolve_root = |value: &str| {
@@ -475,6 +491,8 @@ impl Config {
             interactive_retry_limit: raw.interactive_retry_limit,
             handoff_retry_limit: raw.handoff_retry_limit,
             trial_min_samples: raw.trial_min_samples,
+            turn_idle_timeout_sec: raw.turn_idle_timeout_sec,
+            turn_timeout_sec: raw.turn_timeout_sec,
             paths: raw.paths,
             evidence_dir_template: raw.evidence_dir_template,
         };

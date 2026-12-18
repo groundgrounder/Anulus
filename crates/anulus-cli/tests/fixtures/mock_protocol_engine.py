@@ -175,10 +175,12 @@ def log_desktop_turn(entry):
         handle.write(json.dumps(entry) + "\n")
 
 
-def finish(cancelled=False):
+def finish(cancelled=False, error=None):
     global active, total, release
     total += 10
-    if ACP:
+    if ACP and error is not None:
+        emit({"id": active["id"], "error": {"code": 429, "message": error}})
+    elif ACP:
         reply(active, {
             "stopReason": "cancelled" if cancelled else "end_turn",
             "modelId": desktop_model if MODE == "desktop" else confirmed_model("confirmed-acp"),
@@ -191,7 +193,8 @@ def finish(cancelled=False):
         })
         codex("turn/completed", turn={
             "id": item,
-            "status": "interrupted" if cancelled else "completed",
+            "status": "failed" if error else "interrupted" if cancelled else "completed",
+            "error": {"message": error} if error else None,
             "model": "actual-live" if turn_model == "selected-live" else confirmed_model("confirmed-codex-turn"),
         })
     active = None
@@ -222,6 +225,7 @@ def report(status, reason="ok", path=None, version="mock-artifact"):
 
 def turn_interactive(text):
     role = env["ANULUS_ROLE"]
+    dispatched = env["ANULUS_JOB_ID"] and role in {"L2_HANDOFF", "L3", "VERIFY"}
     if text.startswith("MCP "):
         name, arguments = json.loads(text[4:])
         say("RESULT " + json.dumps(tool(name, arguments)))
@@ -238,6 +242,8 @@ def turn_interactive(text):
         say("MOCK GAP")
     elif text == "EXIT0":
         sys.exit(0)
+    elif text == "FINISH":
+        pass
     elif text.startswith("[ANULUS START]"):
         if role == "VERIFY" or env.get("ANULUS_ACCESS_MODE") == "read_only":
             if NATIVE:
@@ -252,6 +258,11 @@ def turn_interactive(text):
             else:
                 say("READONLY_ARG_ENFORCED")
         say("MOCK INPUT " + text)
+        if dispatched:
+            return
+    elif dispatched and text.startswith(("[ANULUS CLARIFICATION]", "[ANULUS OUTCOME]", "[ANULUS BATCH OUTCOME]")):
+        say("MOCK INPUT " + text + "\n")
+        return
     else:
         say("MOCK INPUT " + text)
     finish()
@@ -373,16 +384,46 @@ def turn(text):
         say("STARTED")
         if role == "L2_HANDOFF":
             recipe = json.loads(Path(env["ANULUS_HANDOFF_PATH"]).read_text(encoding="utf-8"))
-            result = tool("anulus_dispatch", recipe["dispatch"])
-            assert result["ok"], result
-            say("CHILD " + json.dumps(result))
+            if "dispatch" in recipe:
+                result = tool("anulus_dispatch", recipe["dispatch"])
+                assert result["ok"], result
+                say("CHILD " + json.dumps(result))
+            else:
+                say("Cannot route this handoff")
+            if recipe.get("error"):
+                finish(error=recipe["error"])
+                return
             if recipe.get("exit"):
                 sys.exit(0)
         else:
             task = Path(env["ANULUS_BRIEF_PATH"]).name.split("-")[0]
+            if task == "STOP":
+                say("Need the release criteria")
+                finish()
+                return
+            if task == "ERROR":
+                token = env["ANULUS_SESSION_TOKEN"]
+                credential = os.environ.get("EXAMPLE_API_TOKEN", "synthetic-key")
+                proxy = os.environ.get("HTTP_PROXY", "synthetic-proxy")
+                say("Provider context " + "界" * 1000 + " " + token[:16])
+                time.sleep(0.04)
+                say(token[16:] + " " + credential + " " + proxy + "\nEnd of provider output")
+                finish(error="Quota exhausted: " + token + " " + credential + " " + proxy)
+                return
             if task == "EXIT":
                 sys.exit(0)
-            if task in {"GAP", "READY", "ABORT"}:
+            if task == "CRASH":
+                say("Last output before process exit")
+                codex("error", error={"message": "Provider connection lost"})
+                sys.exit(7)
+            if task == "ABORT":
+                release = Path(env["ANULUS_EVIDENCE_DIR"]) / "gap"
+                return
+            if task == "CHECK" and role == "VERIFY":
+                say("Verification was unable to finish")
+                release = Path(env["ANULUS_EVIDENCE_DIR"]) / "verify-stop"
+                return
+            if task in {"GAP", "READY"}:
                 report("gap_blocked", "spec_gap")
                 if task != "READY":
                     release = Path(env["ANULUS_EVIDENCE_DIR"]) / "release"
@@ -414,6 +455,11 @@ def turn(text):
                     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                                     "commit", "-qm", "Fix result"], check=True)
                 report("delivered", path=env["ANULUS_REPORT_PATH"])
+    elif text == "recover after quota":
+        assert turn_model == "selected-live"
+        say("Running after model change\n")
+        release = Path(env["ANULUS_EVIDENCE_DIR"]) / "recover"
+        return
     elif text == "deliver with selected controls":
         assert turn_model == "selected-live" and active["params"]["effort"] == "high"
         report("delivered", path=env["ANULUS_REPORT_PATH"])
@@ -534,9 +580,22 @@ def handle(frame):
 buffer = b""
 while True:
     if release is not None and release.exists():
-        if Path(env["ANULUS_BRIEF_PATH"]).name.startswith("BATCH"):
-            report("delivered", path=env["ANULUS_REPORT_PATH"])
-        finish()
+        task = Path(env["ANULUS_BRIEF_PATH"]).name.split("-")[0]
+        if task == "ABORT":
+            report("gap_blocked", "spec_gap")
+            release = None
+        elif task == "CHECK":
+            finish(error="Verifier unavailable" if "--verify-error" in ARGS else None)
+        else:
+            if task in {"BATCH", "CHILD", "ERROR"}:
+                report("delivered", path=env["ANULUS_REPORT_PATH"])
+            finish()
+    if MODE == "interactive" and CRED_DIR and active is not None and env["ANULUS_JOB_ID"]:
+        control = Path(CRED_DIR) / f'{env["ANULUS_SESSION_ID"]}.command'
+        if control.exists():
+            text = control.read_text(encoding="utf-8")
+            control.unlink()
+            turn_interactive(text)
     readers, _, _ = select.select([0], [], [], 0.01)
     if not readers:
         continue

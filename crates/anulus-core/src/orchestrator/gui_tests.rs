@@ -5,6 +5,16 @@ use std::sync::mpsc::RecvTimeoutError;
 
 const MOCK_ACP: &str = r#"import json, sys, time
 session = "engine-gui-mock"
+env = {}
+pending = None
+
+def reply(frame, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}), flush=True)
+
+def finish(frame, reason):
+    reply(frame, {"stopReason": reason, "modelId": "confirmed-mock",
+                  "usage": {"inputTokens": 4, "outputTokens": 2}})
+
 for raw in sys.stdin:
     frame = json.loads(raw)
     method = frame.get("method")
@@ -15,6 +25,7 @@ for raw in sys.stdin:
             "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}},
         }}), flush=True)
     elif method in ("session/new", "session/load"):
+        env = {item["name"]: item["value"] for item in params["mcpServers"][0]["env"]}
         print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
             "sessionId": params.get("sessionId", session),
             "models": {"currentModelId": "confirmed-mock"},
@@ -38,13 +49,15 @@ for raw in sys.stdin:
                 "sessionId": session,
                 "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "RX " + text}},
             }}), flush=True)
-        print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
-            "stopReason": "end_turn",
-            "modelId": "confirmed-mock",
-            "usage": {"inputTokens": 4, "outputTokens": 2},
-        }}), flush=True)
+        if text.startswith("[ANULUS START]") and env.get("ANULUS_JOB_ID"):
+            pending = frame
+        else:
+            finish(frame, "end_turn")
+    elif method == "session/cancel" and pending is not None:
+        finish(pending, "cancelled")
+        pending = None
     elif method == "session/close":
-        print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {}}), flush=True)
+        reply(frame, {})
         break
 "#;
 

@@ -9,8 +9,9 @@ use crate::{
 };
 use anulus_agent::{
     Adapter, AgentEvent, AgentRuntime, ApprovalDecision, ApprovalId, Capabilities, EngineSessionId,
-    ErrorCode, ExitOutcome, McpServer, PermissionMode, ReplayedEntry, RuntimeError, SessionConfig,
-    SessionControls, SessionHandle, SessionState, TurnId, TurnInput, TurnUsage, UsageScope,
+    ErrorCode, ExitOutcome, ItemId, McpServer, PermissionMode, ReplayedEntry, RuntimeError,
+    SessionConfig, SessionControls, SessionHandle, SessionState, TurnId, TurnInput, TurnStatus,
+    TurnUsage, UsageScope,
 };
 use serde::Serialize;
 use std::{
@@ -19,6 +20,7 @@ use std::{
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
 };
 
+const TURN_TEXT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 4096;
 const INBOX_LIMIT: usize = 256;
 const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -373,6 +375,12 @@ pub(super) struct ProtocolSession {
     started: bool,
 }
 
+#[derive(Default)]
+pub(super) struct SessionFeedback {
+    pub text: String,
+    pub error: Option<String>,
+}
+
 struct SessionView {
     state: SessionState,
     observed: Observability,
@@ -392,6 +400,15 @@ struct SessionView {
     outcome_pending: bool,
     exit: Option<SessionExit>,
     secret_token: Option<String>,
+    output_filter: Arc<RuntimeOutputFilter>,
+    pending_deltas: BTreeMap<(bool, TurnId, ItemId), String>,
+    completed_turns: u64,
+    // Each dispatched session belongs to one job, including across resumes.
+    last_handled_turn: u64,
+    last_turn_status: Option<TurnStatus>,
+    last_turn_text: String,
+    last_turn_error: Option<String>,
+    last_session_error: Option<String>,
     history: VecDeque<HostSessionEvent>,
     subscribers: Vec<Sender<HostSessionEvent>>,
 }
@@ -417,6 +434,14 @@ impl Default for SessionView {
             outcome_pending: false,
             exit: None,
             secret_token: None,
+            output_filter: Arc::default(),
+            pending_deltas: BTreeMap::new(),
+            completed_turns: 0,
+            last_handled_turn: 0,
+            last_turn_status: None,
+            last_turn_text: String::new(),
+            last_turn_error: None,
+            last_session_error: None,
             history: VecDeque::new(),
             subscribers: Vec::new(),
         }
@@ -425,13 +450,13 @@ impl Default for SessionView {
 
 impl SessionView {
     fn redact(&self, mut event: HostSessionEvent) -> HostSessionEvent {
-        let Some(token) = self.secret_token.as_deref().filter(|t| !t.is_empty()) else {
-            return event;
-        };
         let scrub = |text: &mut String| {
-            if text.contains(token) {
+            if let Some(token) = self.secret_token.as_deref().filter(|t| !t.is_empty())
+                && text.contains(token)
+            {
                 *text = text.replace(token, "[redacted]");
             }
+            *text = self.output_filter.text(std::mem::take(text));
         };
         match &mut event {
             HostSessionEvent::TurnSubmitted { text, .. } => scrub(text),
@@ -440,8 +465,12 @@ impl SessionView {
                     scrub(&mut item.text);
                 }
             }
-            HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. })
-            | HostSessionEvent::Agent(AgentEvent::ThoughtDelta { text, .. }) => scrub(text),
+            HostSessionEvent::Agent(AgentEvent::Error(error)) => {
+                self.output_filter.redact_error(error);
+                if let Some(detail) = &mut error.detail {
+                    scrub(detail);
+                }
+            }
             HostSessionEvent::Agent(AgentEvent::ToolUpdated(update)) => {
                 if let Some(title) = &mut update.title {
                     scrub(title);
@@ -462,6 +491,19 @@ impl SessionView {
 
     fn publish(&mut self, event: HostSessionEvent) {
         let event = self.redact(event);
+        if let HostSessionEvent::Agent(AgentEvent::Error(error)) = &event {
+            // EOF and teardown errors can follow the provider error that explains the exit.
+            if error.code != ErrorCode::TransportClosed || self.last_session_error.is_none() {
+                self.last_session_error = Some(error.to_string());
+            }
+            if error.code != ErrorCode::TransportClosed || self.last_turn_error.is_none() {
+                self.last_turn_error = Some(error.to_string());
+            }
+        }
+        self.publish_redacted(event);
+    }
+
+    fn publish_redacted(&mut self, event: HostSessionEvent) {
         if matches!(event, HostSessionEvent::QueueUpdated(_)) {
             self.history
                 .retain(|past| !matches!(past, HostSessionEvent::QueueUpdated(_)));
@@ -472,6 +514,40 @@ impl SessionView {
         self.subscribers
             .retain(|sender| sender.send(event.clone()).is_ok());
         self.history.push_back(event);
+    }
+
+    fn delta(&mut self, thought: bool, turn: TurnId, item: ItemId, text: String) {
+        let key = (thought, turn, item);
+        let mut pending = self.pending_deltas.remove(&key).unwrap_or_default();
+        pending.push_str(&text);
+        let safe = self.output_filter.take_text(&mut pending, false);
+        if !pending.is_empty() {
+            self.pending_deltas.insert(key, pending);
+        }
+        self.publish_delta(thought, turn, item, safe);
+    }
+
+    fn flush_deltas(&mut self) {
+        for ((thought, turn, item), mut pending) in std::mem::take(&mut self.pending_deltas) {
+            let safe = self.output_filter.take_text(&mut pending, true);
+            self.publish_delta(thought, turn, item, safe);
+        }
+    }
+
+    fn publish_delta(&mut self, thought: bool, turn: TurnId, item: ItemId, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let event = if thought {
+            AgentEvent::ThoughtDelta { turn, item, text }
+        } else {
+            self.last_turn_text.push_str(&text);
+            let excess = self.last_turn_text.len().saturating_sub(TURN_TEXT_LIMIT);
+            let start = self.last_turn_text.ceil_char_boundary(excess);
+            self.last_turn_text.drain(..start);
+            AgentEvent::TextDelta { turn, item, text }
+        };
+        self.publish_redacted(HostSessionEvent::Agent(event));
     }
 
     fn queued_user_turns(&self) -> Vec<QueuedUserTurn> {
@@ -487,7 +563,10 @@ impl SessionView {
                         || item.text.clone(),
                         |token| item.text.replace(token, "[redacted]"),
                     );
-                QueuedUserTurn { id: item.id, text }
+                QueuedUserTurn {
+                    id: item.id,
+                    text: self.output_filter.text(text),
+                }
             })
             .collect()
     }
@@ -593,6 +672,7 @@ impl ProtocolSession {
         runtime: Arc<AgentRuntime>,
         mut launch: ProtocolLaunch,
         history: Option<HistorySession>,
+        output_filter: Arc<RuntimeOutputFilter>,
     ) -> Result<Self> {
         let permission_mode = launch.config.permission_mode;
         let permission_locked =
@@ -611,6 +691,7 @@ impl ProtocolSession {
             .collect();
         let view = Arc::new(Mutex::new(SessionView {
             secret_token: launch.secret_token.clone(),
+            output_filter,
             inbox,
             permission_mode,
             permission_locked,
@@ -660,17 +741,24 @@ impl ProtocolSession {
         }
     }
 
-    pub fn validate(&self, text: &str) -> Result<()> {
-        self.view.lock().unwrap().validate(text)
+    pub fn enqueue(&self, text: String, origin: TurnOrigin) -> Result<()> {
+        self.enqueue_after(text, origin, || Ok(()))
     }
 
-    pub fn enqueue(&self, text: String, origin: TurnOrigin) -> Result<()> {
+    pub fn enqueue_after(
+        &self,
+        text: String,
+        origin: TurnOrigin,
+        before_enqueue: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let mut view = self.view.lock().unwrap();
         view.validate(&text)?;
         let id = view.next_queued_id;
-        view.next_queued_id = id
+        let next_id = id
             .checked_add(1)
             .ok_or_else(|| HostError::invalid("protocol queue ID space exhausted"))?;
+        before_enqueue()?;
+        view.next_queued_id = next_id;
         view.inbox.push_back(QueuedTurn { id, text, origin });
         if origin == TurnOrigin::User {
             view.queue_updated();
@@ -771,6 +859,40 @@ impl ProtocolSession {
         self.view.lock().unwrap().active
     }
 
+    pub fn unreported_turn(&self) -> Option<(TurnStatus, SessionFeedback)> {
+        let mut view = self.view.lock().unwrap();
+        if view.completed_turns <= view.last_handled_turn
+            || view.state != SessionState::Ready
+            || view.active
+            || !view.inbox.is_empty()
+            || view.outcome_pending
+            || view.closing
+            || view.exit.is_some()
+        {
+            return None;
+        }
+        let status = view.last_turn_status?;
+        view.last_handled_turn = view.completed_turns;
+        Some((
+            status,
+            SessionFeedback {
+                text: view.last_turn_text.clone(),
+                error: view.last_turn_error.clone(),
+            },
+        ))
+    }
+
+    pub fn exit_feedback(&self) -> SessionFeedback {
+        let view = self.view.lock().unwrap();
+        SessionFeedback {
+            text: view.last_turn_text.clone(),
+            error: view
+                .last_turn_error
+                .clone()
+                .or_else(|| view.last_session_error.clone()),
+        }
+    }
+
     pub fn awaiting_approval(&self) -> bool {
         !self.view.lock().unwrap().approvals.is_empty()
     }
@@ -867,6 +989,7 @@ fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exi
     let event = HostSessionEvent::Agent(AgentEvent::Exited(exit));
     record_history(view, history, &event);
     let mut view = view.lock().unwrap();
+    view.flush_deltas();
     view.state = SessionState::Exited;
     view.active = false;
     view.active_turn = None;
@@ -900,6 +1023,17 @@ fn drain_handle_events(
             session_exit(view, history, exit);
             return true;
         }
+        let event = match event {
+            AgentEvent::TextDelta { turn, item, text } => {
+                view.lock().unwrap().delta(false, turn, item, text);
+                continue;
+            }
+            AgentEvent::ThoughtDelta { turn, item, text } => {
+                view.lock().unwrap().delta(true, turn, item, text);
+                continue;
+            }
+            event => event,
+        };
         let event = HostSessionEvent::Agent(event);
         record_history(view, history, &event);
         let mut view = view.lock().unwrap();
@@ -946,12 +1080,22 @@ fn drain_handle_events(
                     usage.update(*turn, update.clone());
                     view.observed.usage = usage.total();
                 }
+                AgentEvent::TurnStarted { .. } => {
+                    view.last_turn_text.clear();
+                    view.last_turn_error = None;
+                }
                 AgentEvent::TurnFinished {
                     turn,
+                    status,
                     usage: update,
                     resolved_model,
-                    ..
                 } => {
+                    view.flush_deltas();
+                    view.completed_turns = view.completed_turns.saturating_add(1);
+                    view.last_turn_status = Some(*status);
+                    if !view.closing {
+                        view.state = handle.state();
+                    }
                     *active = None;
                     view.active = false;
                     view.active_turn = None;
@@ -1397,7 +1541,7 @@ mod tests {
             secret_token: None,
             path_env: None,
         };
-        ProtocolSession::spawn(Arc::new(AgentRuntime::new()), launch, None).unwrap()
+        ProtocolSession::spawn(Arc::new(AgentRuntime::new()), launch, None, Arc::default()).unwrap()
     }
 
     #[test]

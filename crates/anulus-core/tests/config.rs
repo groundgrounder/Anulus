@@ -5,6 +5,23 @@ use anulus_core::{
 use std::{fs, os::unix::fs::symlink};
 
 #[test]
+fn parses_optional_positive_turn_timeouts() {
+    let root = tempfile::tempdir().unwrap();
+    let parse = |source: &str| Config::parse(source, root.path(), root.path());
+    let defaults = parse(EXAMPLE_TOML).unwrap();
+    assert_eq!(defaults.turn_idle_timeout_sec, None);
+    assert_eq!(defaults.turn_timeout_sec, None);
+    let source = format!("turn_idle_timeout_sec = 45\nturn_timeout_sec = 1800\n{EXAMPLE_TOML}");
+    let configured = parse(&source).unwrap();
+    assert_eq!(configured.turn_idle_timeout_sec, Some(45));
+    assert_eq!(configured.turn_timeout_sec, Some(1800));
+    for key in ["turn_idle_timeout_sec", "turn_timeout_sec"] {
+        let source = format!("{key} = 0\n{EXAMPLE_TOML}");
+        assert!(parse(&source).unwrap_err().to_string().contains(key));
+    }
+}
+
+#[test]
 fn loads_complete_config_from_file_and_resolves_paths() {
     let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let path = root.path().join("config.toml");

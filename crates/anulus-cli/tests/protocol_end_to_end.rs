@@ -4,13 +4,14 @@ use anulus_core::{
         AgentEvent, ApprovalDecision, ApprovalDisposition, EngineSessionId, PermissionMode,
         SessionState, TurnStatus,
     },
-    orchestrator::{HostOptions, SessionRequest},
+    orchestrator::{HostOptions, SessionRequest, TurnOrigin},
 };
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -47,6 +48,7 @@ fn process_has_argument(marker: &Path) -> bool {
     })
 }
 
+#[track_caller]
 fn wait<T>(mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -130,7 +132,7 @@ impl Fixture {
                 "area",
                 &[
                     "SINGLE", "BATCH", "LOCK", "ABORT", "GAP", "READY", "EXIT", "FAIL", "READ",
-                    "CONTROL",
+                    "CONTROL", "STOP", "ERROR", "CHECK", "CRASH",
                 ][..],
             ),
             ("target", &["HAND", "CHILD"][..]),
@@ -255,7 +257,7 @@ fail = [{{engine = "fail"}}]
     }
 
     fn has_text(&self, id: &str, text: &str) -> bool {
-        self.text(id).iter().any(|item| item.contains(text))
+        self.text(id).concat().contains(text)
     }
 
     fn response(&self, name: &str, args: Value) -> Value {
@@ -274,6 +276,81 @@ fail = [{{engine = "fail"}}]
                 return serde_json::from_str(result).unwrap();
             }
         }
+    }
+
+    fn child_credentials(&self, session: &str) -> Value {
+        let path = self.root().join(format!("{session}.cred"));
+        wait(|| {
+            fs::read_to_string(&path)
+                .ok()
+                .map(|text| serde_json::from_str(&text).unwrap())
+        })
+    }
+
+    fn record_codex_credentials(&self, protocol_env: &[(&str, &str)]) {
+        let mut engines = self.host().configured_engines();
+        let engine = engines.get_mut("codex").unwrap();
+        engine
+            .protocol_args
+            .extend(["--cred-dir".into(), self.root().to_string_lossy().into()]);
+        engine.protocol_env.extend(
+            protocol_env
+                .iter()
+                .map(|&(key, value)| (key.into(), value.into())),
+        );
+        self.host().update_engines(engines, None).unwrap();
+    }
+
+    fn assert_revoked(&self, credentials: &Value) {
+        let mut mcp = Command::new(BIN)
+            .arg("mcp")
+            .env_clear()
+            .envs(
+                credentials
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| (key, value.as_str().unwrap())),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            mcp.stdin.take().unwrap(),
+            "{}",
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"anulus_status","arguments":{}}
+            })
+        )
+        .unwrap();
+        let response = mcp.wait_with_output().unwrap();
+        let frame: Value = serde_json::from_slice(&response.stdout).unwrap();
+        let result: Value =
+            serde_json::from_str(frame["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["error_code"], "ERR_UNAUTHORIZED", "{result}");
+    }
+
+    fn receipt(&self, task: &str, status: &str, text: &str) -> String {
+        wait(|| {
+            self.events(&self.parent)
+                .into_iter()
+                .find_map(|event| match event {
+                    HostSessionEvent::TurnSubmitted {
+                        origin: TurnOrigin::Receipt,
+                        text: output,
+                        ..
+                    } if output.starts_with("[ANULUS OUTCOME]")
+                        && output.contains(&format!("task={task} "))
+                        && output.contains(&format!("status={status} "))
+                        && output.contains(text) =>
+                    {
+                        Some(output)
+                    }
+                    _ => None,
+                })
+        })
     }
 
     fn dispatch(&self, task: &str, extra: Value) -> Value {
@@ -326,6 +403,309 @@ fn id(value: &Value, key: &str) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("missing {key}: {value}"))
         .into()
+}
+
+#[test]
+fn l3_completed_without_receipt_waits_for_reply_and_resumes() {
+    let fixture = Fixture::new();
+    let job = fixture.dispatch("STOP", json!({"profile":"general","auto_verify":false}));
+    let session = id(&job, "session_id");
+    let job_id = id(&job, "job_id");
+    fixture.state(&session, SessionState::Ready);
+    let outcome = fixture.outcome("area", "STOP", "gap_blocked");
+    assert_eq!(outcome["reason_code"], "spec_gap");
+    assert!(
+        outcome["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Need the release criteria")
+    );
+    let receipt = fixture.receipt("STOP", "gap_blocked", "Need the release criteria");
+    assert!(receipt.contains(r#""output":"#), "{receipt}");
+    let overview = fixture.host().overview_status().unwrap();
+    assert!(
+        overview
+            .sessions
+            .iter()
+            .any(|row| row.session_id == session && row.waiting_reply)
+    );
+    let status = fixture.status();
+    assert_eq!(status["locks"][0]["job_id"], job_id);
+    assert_eq!(status["locks"][0]["access_mode"], "write");
+    let reply = fixture.response(
+        "anulus_reply",
+        json!({
+            "job_id":job_id,"action":"resume","message":"Use the standard criteria"
+        }),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    fixture.outcome("area", "STOP", "delivered");
+    fixture.state(&session, SessionState::Exited);
+}
+
+#[test]
+fn l3_remote_error_is_redacted_through_abort() {
+    let fixture = Fixture::new();
+    let api_token = "example-provider-credential";
+    let proxy_user = "example-proxy-account";
+    let proxy_password = "example-proxy-password";
+    let proxy_url = format!("http://{proxy_user}:{proxy_password}@proxy.invalid:9080");
+    fixture
+        .record_codex_credentials(&[("EXAMPLE_API_TOKEN", api_token), ("HTTP_PROXY", &proxy_url)]);
+    let job = fixture.dispatch("ERROR", json!({"auto_verify":false}));
+    let session = id(&job, "session_id");
+    let credentials = fixture.child_credentials(&session);
+    let token = credentials["ANULUS_SESSION_TOKEN"].as_str().unwrap();
+    let (history, stream) = fixture.host().subscribe_session_events(&session).unwrap();
+    let event = fixture.outcome("area", "ERROR", "gap_blocked");
+    assert_eq!(event["reason_code"], "env_issue");
+    let receipt = fixture.receipt("ERROR", "gap_blocked", "Quota exhausted");
+    assert!(receipt.contains("End of provider output"));
+    assert!(receipt.contains(
+        r#""error":"ProtocolError (codex_turn): Quota exhausted: [redacted] [redacted] [redacted]""#
+    ));
+    let details = receipt
+        .split_once(" details=")
+        .unwrap()
+        .1
+        .split_once(" | 摘要")
+        .unwrap()
+        .0;
+    let details: Value = serde_json::from_str(details).unwrap();
+    let tail = details["output"].as_str().unwrap();
+    assert!(tail.len() <= 2048);
+    assert!(tail.ends_with("End of provider output"));
+    let events: Vec<_> = history.into_iter().chain(stream.try_iter()).collect();
+    assert!(events.iter().any(|event| matches!(event,
+        HostSessionEvent::Agent(AgentEvent::Error(error))
+            if error.detail.as_deref() == Some("Quota exhausted: [redacted] [redacted] [redacted]"))));
+    assert!(
+        fixture
+            .text(&session)
+            .join("")
+            .contains("[redacted] [redacted] [redacted]")
+    );
+    let summary = event["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Protocol turn failed"));
+    assert!(summary.ends_with("End of provider output"));
+    assert!(!summary.contains("Provider context"));
+    assert!(summary.matches('界').count() * '界'.len_utf8() <= 2048);
+    let published = format!("{events:?} {receipt} {:?}", fixture.ledger("area"));
+    for secret in [
+        token,
+        &token[..16],
+        &token[16..],
+        api_token,
+        proxy_user,
+        proxy_password,
+        &proxy_url,
+    ] {
+        assert!(!published.contains(secret), "credential leaked");
+    }
+    let abort = fixture.response(
+        "anulus_reply",
+        json!({
+            "job_id":job["job_id"],"action":"abort","message":"stop after quota"
+        }),
+    );
+    assert_eq!(abort["ok"], true, "{abort}");
+    fixture.outcome("area", "ERROR", "aborted");
+    fixture.state(&session, SessionState::Exited);
+    fixture.assert_revoked(&credentials);
+    assert!(fixture.status()["locks"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn l3_user_can_switch_models_and_resume_after_remote_error() {
+    let fixture = Fixture::new();
+    let job = fixture.dispatch("ERROR", json!({"auto_verify":false}));
+    let session = id(&job, "session_id");
+    fixture.outcome("area", "ERROR", "gap_blocked");
+    let host = fixture.host();
+    host.set_session_model(&session, "selected-live".into())
+        .unwrap();
+    host.submit_turn(&session, "recover after quota".into())
+        .unwrap();
+    let replied = fixture.outcome("area", "ERROR", "replied");
+    wait(|| {
+        fixture
+            .has_text(&session, "Running after model change")
+            .then_some(())
+    });
+    let status = fixture.status();
+    let resumed = status["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["job_id"] == job["job_id"])
+        .unwrap();
+    assert_eq!(resumed["status"], "running");
+    assert!(resumed["outcome"].is_null());
+    fs::write(fixture.root().join("evidence/ERROR-v1/recover"), "").unwrap();
+    let delivered = fixture.outcome("area", "ERROR", "delivered");
+    assert_eq!(replied["job_id"], delivered["job_id"]);
+    assert_eq!(delivered["model"], "actual-live");
+    fixture.receipt("ERROR", "delivered", "mock delivered");
+    fixture.state(&session, SessionState::Exited);
+    assert!(fixture.status()["locks"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn unattended_verification_closes_the_parent_and_batch_on_completion_or_failure() {
+    for failed in [false, true] {
+        let fixture = Fixture::with_config(false, "");
+        if failed {
+            let mut engines = fixture.host().configured_engines();
+            engines
+                .get_mut("acp")
+                .unwrap()
+                .protocol_read_only_args
+                .push("--verify-error".into());
+            fixture.host().update_engines(engines, None).unwrap();
+        }
+        let job = fixture.dispatch(
+            "CHECK",
+            json!({
+                "auto_verify":true,"batch_id":"verify-batch","notify_mode":"on_batch_complete"
+            }),
+        );
+        assert_eq!(job["ok"], true, "{job}");
+        wait(|| {
+            let status = fixture.status();
+            status["locks"]
+                .as_array()?
+                .iter()
+                .find(|lock| lock["access_mode"] == "read_only")
+                .cloned()
+        });
+        fs::write(fixture.root().join("evidence/CHECK-v1/verify-stop"), "").unwrap();
+        let event = fixture.outcome("area", "CHECK", "failed");
+        assert_eq!(event["role"], "VERIFY");
+        assert_eq!(event["reason_code"], "env_issue");
+        let marker = if failed {
+            "Verifier unavailable"
+        } else {
+            "Verification was unable to finish"
+        };
+        fixture.receipt("CHECK", "failed", marker);
+        wait(|| {
+            fixture
+                .has_text(
+                    &fixture.parent,
+                    "batch=verify-batch task=CHECK total=1 passed=0 failed=1",
+                )
+                .then_some(())
+        });
+        let status = fixture.status();
+        let parent = status["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["job_id"] == job["job_id"])
+            .unwrap();
+        assert_eq!(parent["status"], "complete");
+        assert_eq!(parent["outcome"]["status"], "failed");
+        assert!(status["locks"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn handoff_waits_for_a_child_but_reports_an_unattended_or_failed_turn() {
+    for scenario in ["wait", "empty", "failed"] {
+        let fixture = Fixture::new();
+        let cwd = fixture.root().join("target-repo");
+        let recipe = match scenario {
+            "wait" => json!({"dispatch":fixture.dispatch_args("CHILD", cwd, "build")}),
+            "failed" => json!({
+                "dispatch": fixture.dispatch_args("CHILD", cwd, "build"),
+                "error":"Handoff provider unavailable"
+            }),
+            _ => json!({}),
+        };
+        fs::write(
+            fixture.root().join("area/handoffs/issue.md"),
+            recipe.to_string(),
+        )
+        .unwrap();
+        let handoff = fixture.response(
+            "anulus_handoff",
+            json!({
+                "target_workspace":"target","handoff_path":"handoffs/issue.md","kind":"bug_report"
+            }),
+        );
+        let task = id(&handoff, "task_id");
+        let session = id(&handoff, "session_id");
+        if scenario == "wait" {
+            let child = wait(|| {
+                fixture.text(&session).into_iter().find_map(|text| {
+                    text.strip_prefix("CHILD ")
+                        .map(|json| serde_json::from_str::<Value>(json).unwrap())
+                })
+            });
+            fixture.state(&session, SessionState::Ready);
+            assert!(
+                !fixture
+                    .ledger("target")
+                    .iter()
+                    .any(|row| row["task_id"] == task && row["event"] == "failed")
+            );
+            let child_job = id(&child, "job_id");
+            fs::write(
+                fixture
+                    .root()
+                    .join(format!("evidence/CHILD-v1/release-{child_job}")),
+                "",
+            )
+            .unwrap();
+            fixture.outcome("target", "CHILD", "verify_passed");
+            fixture.outcome("target", &task, "handoff_delivered");
+            fixture.receipt(&task, "delivered", "mock delivered");
+        } else {
+            let failure = fixture.outcome("target", &task, "failed");
+            assert_eq!(failure["reason_code"], "env_issue");
+            let marker = if scenario == "failed" {
+                fixture.outcome("target", "CHILD", "aborted");
+                "Handoff provider unavailable"
+            } else {
+                "Cannot route this handoff"
+            };
+            fixture.receipt(&task, "failed", marker);
+        }
+        fixture.state(&session, SessionState::Exited);
+    }
+}
+
+#[test]
+fn abnormal_exit_reports_provider_error_and_tail_and_reclaims_the_session() {
+    let fixture = Fixture::new();
+    fixture.record_codex_credentials(&[]);
+    let job = fixture.dispatch("CRASH", json!({"auto_verify":false}));
+    let session = id(&job, "session_id");
+    let credentials = fixture.child_credentials(&session);
+    let event = fixture.outcome("area", "CRASH", "failed");
+    assert_eq!(event["exit_code"], 7);
+    assert_eq!(event["reason_code"], "env_issue");
+    let anchor = "Protocol session exited without a valid terminal outcome";
+    let receipt = fixture.receipt("CRASH", "failed", anchor);
+    for text in [
+        anchor,
+        "Provider connection lost",
+        "Last output before process exit",
+    ] {
+        assert!(event["summary"].as_str().unwrap().contains(text));
+        assert!(receipt.contains(text));
+    }
+    assert_eq!(
+        fixture
+            .ledger("area")
+            .iter()
+            .filter(|row| row["task_id"] == "CRASH" && row["event"] == "gap_blocked")
+            .count(),
+        0
+    );
+    fixture.state(&session, SessionState::Exited);
+    fixture.assert_revoked(&credentials);
+    assert!(fixture.status()["locks"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -443,16 +823,20 @@ fn hot_reply_queues_when_busy_and_abort_revokes_and_reaps() {
     for task in ["GAP", "READY", "ABORT"] {
         let receipt = fixture.dispatch(task, json!({"auto_verify":false}));
         let session = id(&receipt, "session_id");
+        if task == "ABORT" {
+            wait(|| fixture.has_text(&session, "STARTED").then_some(()));
+            fixture
+                .host()
+                .submit_turn(&session, "must be discarded".into())
+                .unwrap();
+            fs::write(fixture.root().join("evidence/ABORT-v1/gap"), "").unwrap();
+        }
         fixture.outcome("area", task, "gap_blocked");
         if task == "READY" {
             fixture.state(&session, SessionState::Ready);
             assert!(fixture.host().has_running_work());
         }
         if task == "ABORT" {
-            fixture
-                .host()
-                .submit_turn(&session, "must be discarded".into())
-                .unwrap();
             assert_eq!(
                 fixture.response(
                     "anulus_reply",

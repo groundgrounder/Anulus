@@ -211,6 +211,17 @@ impl RuntimeOutputFilter {
         }
     }
 
+    fn redact_error(&self, error: &mut anulus_agent::RuntimeError) {
+        if let Some(detail) = &mut error.detail {
+            *detail = if detail.len() >= 508 {
+                // Agent details can end midway through a credential at the 512-byte limit.
+                self.take_text(detail, false)
+            } else {
+                self.text(std::mem::take(detail))
+            };
+        }
+    }
+
     pub fn text(&self, mut text: String) -> String {
         self.take_text(&mut text, true)
     }
@@ -365,6 +376,13 @@ impl AnulusHost {
         let output_filter = Arc::new(RuntimeOutputFilter::default());
         output_filter.remember_config(&config);
         output_filter.remember_environment(std::env::vars_os());
+        let mut timeouts = anulus_agent::Timeouts::default();
+        if let Some(seconds) = config.turn_idle_timeout_sec {
+            timeouts.turn_idle = Duration::from_secs(seconds);
+        }
+        if let Some(seconds) = config.turn_timeout_sec {
+            timeouts.turn = Duration::from_secs(seconds);
+        }
         let state = Arc::new(Mutex::new(State {
             config,
             output_filter,
@@ -373,7 +391,7 @@ impl AnulusHost {
             bus_address: String::new(),
             locks: WorkspaceLockTable::default(),
             protocols: BTreeMap::new(),
-            agent_runtime: Arc::new(anulus_agent::AgentRuntime::new()),
+            agent_runtime: Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts)),
             history: history.clone(),
             discarded_protocols: Vec::new(),
             pending_outcomes: BTreeMap::new(),
@@ -575,8 +593,7 @@ impl AnulusHost {
         self.state
             .lock()
             .unwrap()
-            .protocol_session(session_id)?
-            .enqueue(text, TurnOrigin::User)
+            .submit_user_turn(session_id, text)
     }
 
     pub fn cancel_queued_turn(&self, session_id: &str, queued_id: u64) -> Result<Option<String>> {
@@ -616,7 +633,10 @@ impl AnulusHost {
         reply
             .recv()
             .map_err(HostError::operation)?
-            .map_err(HostError::operation)
+            .map_err(|mut error| {
+                self.runtime_output_filter().redact_error(&mut error);
+                HostError::operation(error)
+            })
     }
 
     pub fn session_controls(&self, session_id: &str) -> Option<anulus_agent::SessionControls> {
@@ -805,6 +825,7 @@ struct JobResult {
     l3_report: Option<PathBuf>,
     verify_report: Option<PathBuf>,
     passed: bool,
+    missing_outcome: bool,
 }
 
 struct Batch {
@@ -977,6 +998,7 @@ impl State {
             self.agent_runtime.clone(),
             protocol_launch,
             history_recorder,
+            self.output_filter.clone(),
         )?;
         if let Some(history) = &self.history
             && let Err(error) = history.start(
@@ -1042,6 +1064,25 @@ impl State {
         for id in ready {
             if let Some(result) = self.pending_outcomes.remove(&id) {
                 self.commit_pending_outcome(&id, result);
+            }
+        }
+        let running: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.phase == Phase::Running && !self.pending_outcomes.contains_key(&job.id)
+            })
+            .map(|job| job.id.clone())
+            .collect();
+        for id in running {
+            let job = &self.jobs[&id];
+            if job.phase == Phase::Running
+                && let Some((status, feedback)) = self
+                    .protocols
+                    .get(&job.session_id)
+                    .and_then(ProtocolSession::unreported_turn)
+            {
+                self.handle_unreported_turn(&id, status, feedback);
             }
         }
         let exited: Vec<_> = self
