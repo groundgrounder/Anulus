@@ -3,7 +3,7 @@ import AppKit
 import Foundation
 import SwiftUI
 
-public enum PlaceholderPanelKind: Identifiable, Equatable, Sendable {
+public enum ActivePanelSheet: Identifiable, Equatable, Sendable {
     case stats
     case settings
     case diagnostics
@@ -67,10 +67,14 @@ public final class AppStore {
     public var loadingHistory: Bool = false
 
     public var newSessionDraft: NewSessionDraft?
-    public var activePlaceholderPanel: PlaceholderPanelKind?
+    public var activePanelSheet: ActivePanelSheet?
+    public var activeSettingsStore: SettingsStore?
+    public var activeStatsStore: StatsStore?
+    public var activePanelAutoLoads: Bool = true
     public var toastMessage: String?
 
     private var host: (any AnulusHostHandleProtocol)?
+    private var resolvedPathEnv: String?
     private var cachedExternalEditor: [String]?
     private var refreshTask: Task<Void, Never>?
     private var refreshInFlight: Bool = false
@@ -115,7 +119,7 @@ public final class AppStore {
     public var anyOverlayPresented: Bool {
         historyWorkspaceId != nil
             || newSessionDraft != nil
-            || activePlaceholderPanel != nil
+            || activePanelSheet != nil
             || (activeSession?.anyPopoverPresented == true)
     }
 
@@ -148,6 +152,7 @@ public final class AppStore {
             currentPath: ProcessInfo.processInfo.environment["PATH"],
             homeDir: options.homeDir
         )
+        self.resolvedPathEnv = mergedPath
         let mcpProgram = RuntimeLocator.resolveMcpProgram(pathEnv: mergedPath)
         let skillsRoot = RuntimeLocator.resolveSkillsRoot(homeDir: options.homeDir)
         let hostId = defaultHostId()
@@ -639,6 +644,48 @@ public final class AppStore {
         } else {
             expandedBatches.insert(batchKey)
         }
+    }
+
+    public func openSettingsSheet(seeded: SettingsStore? = nil) {
+        if let seeded {
+            activeSettingsStore = seeded
+            activePanelAutoLoads = false
+        } else {
+            activeSettingsStore = SettingsStore(host: host, pathEnv: resolvedPathEnv)
+            activePanelAutoLoads = true
+        }
+        activePanelSheet = .settings
+    }
+
+    public func openStatsSheet(seeded: StatsStore? = nil) {
+        if let seeded {
+            activeStatsStore = seeded
+            activePanelAutoLoads = false
+        } else {
+            let workspaces = overview.workspaces.map(\.id)
+            activeStatsStore = StatsStore(host: host, knownWorkspaces: workspaces)
+            activePanelAutoLoads = true
+        }
+        activePanelSheet = .stats
+    }
+
+    public func openDiagnosticsSheet() {
+        activePanelSheet = .diagnostics
+    }
+
+    public func dismissActivePanelSheet() {
+        activePanelSheet = nil
+        activeSettingsStore?.teardown()
+        activeSettingsStore = nil
+        activeStatsStore = nil
+        activePanelAutoLoads = true
+    }
+
+    public func applySavedSettings(choices: HostChoicesInfo, externalEditor: [String]?) {
+        self.choices = choices
+        self.cachedExternalEditor = externalEditor
+        dismissActivePanelSheet()
+        showToast(L10n.string("toast.settings_saved"))
     }
 
     public func showToast(_ message: String) {

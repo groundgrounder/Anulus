@@ -49,12 +49,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "关闭提示" } }
       }
     },
-    "action.ok": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "OK" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "好" } }
-      }
-    },
     "action.quit": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Quit" } },
@@ -407,6 +401,18 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Configuration Failed to Load" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "配置加载失败" } }
+      }
+    },
+    "diagnostics.copy_summary": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Copy Summary" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "复制摘要" } }
+      }
+    },
+    "diagnostics.empty": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No runtime issues reported" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂无运行诊断异常" } }
       }
     },
     "diagnostics.message": {
@@ -943,24 +949,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "只读" } }
       }
     },
-    "placeholder.config_path": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Configuration File" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配置文件" } }
-      }
-    },
-    "placeholder.settings.body": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Full macOS settings editor is scheduled for the next milestone. Edit config.toml directly and reload configuration in the meantime." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "完整设置界面将在下一阶段提供。目前可直接编辑 config.toml 后重新加载配置。" } }
-      }
-    },
-    "placeholder.stats.body": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Multi-dimensional run statistics and export views are scheduled for the next milestone." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "多口径运行统计界面将在下一阶段提供。" } }
-      }
-    },
     "proxy.follow_rules": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Follow Rules" } },
@@ -1007,6 +995,348 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Verification" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "独立验收" } }
+      }
+    },
+    "settings.error.editor_quotes": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unmatched quotes in the external editor command" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "外部编辑器命令中的引号不匹配" } }
+      }
+    },
+    "settings.error.engine_args": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unmatched quotes in tool arguments" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工具参数中的引号不匹配" } }
+      }
+    },
+    "settings.error.engine_command": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tool command cannot be empty" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工具可执行命令不能为空" } }
+      }
+    },
+    "settings.error.engine_duplicate": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Duplicate tool identifier. Use a unique name." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工具标识重复。请使用唯一标识。" } }
+      }
+    },
+    "settings.error.engine_env": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Environment variable name is invalid or reserved" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "环境变量名称无效或属于保留前缀" } }
+      }
+    },
+    "settings.error.engine_id": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tool ID may only use letters, digits, dots, underscores, or hyphens" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工具标识仅支持字母、数字、点、下划线或连字符" } }
+      }
+    },
+    "settings.error.profile_ref": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "A routing profile still references a removed tool" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仍有画像引用了被移除的工具，请保留该工具或更新画像。" } }
+      }
+    },
+    "settings.error.proxy_toml": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Proxy configuration TOML is invalid. Check syntax and fields." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "代理配置格式有误。请检查 TOML 语法与字段。" } }
+      }
+    },
+    "settings.error.save_failed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Could not save settings. Check inputs and file permissions." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存设置。请检查输入内容与配置文件权限。" } }
+      }
+    },
+    "settings.general.confirm_dispatch": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Confirm before dispatch" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "派发前需人工确认" } }
+      }
+    },
+    "settings.general.external_editor": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "External Editor Command" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "外部编辑器命令" } }
+      }
+    },
+    "settings.general.external_editor_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Leave blank to use the system default app. Quote arguments containing spaces." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "留空时使用系统默认程序。包含空格的参数请用引号括起。" } }
+      }
+    },
+    "settings.general.external_editor_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "open -a TextEdit" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "open -a TextEdit" } }
+      }
+    },
+    "settings.general.policy": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Runtime Policy" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行策略" } }
+      }
+    },
+    "settings.general.proxy_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Edit proxy profiles and rules in TOML. Rules match tools, model families, or models." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "使用 TOML 编辑代理档位与规则，可按工具、模型家族或模型匹配。" } }
+      }
+    },
+    "settings.general.proxy_toml": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Proxy Configuration (TOML)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "代理配置（TOML）" } }
+      }
+    },
+    "settings.general.strict_direct": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Strict direct connection when unmatched" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无匹配规则时严格直连" } }
+      }
+    },
+    "settings.permission.default": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tool Default" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "按默认" } }
+      }
+    },
+    "settings.probe.checking": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Checking executable…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在探测命令路径…" } }
+      }
+    },
+    "settings.probe.not_found": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Executable not found on PATH" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未找到可执行命令，请检查名称或路径。" } }
+      }
+    },
+    "settings.protocol.acp": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "ACP" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "ACP" } }
+      }
+    },
+    "settings.protocol.codex": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Codex" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Codex" } }
+      }
+    },
+    "settings.saving": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Saving…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在保存…" } }
+      }
+    },
+    "settings.tab.general": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "General" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "通用" } }
+      }
+    },
+    "settings.tab.tools": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tools" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工具" } }
+      }
+    },
+    "settings.tool.advanced": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Advanced Settings" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "高级设置" } }
+      }
+    },
+    "settings.tool.args": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Arguments" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "启动参数" } }
+      }
+    },
+    "settings.tool.args_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Leave blank for defaults" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "留空使用默认参数" } }
+      }
+    },
+    "settings.tool.browse": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择…" } }
+      }
+    },
+    "settings.tool.browse_title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose Executable" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择可执行文件" } }
+      }
+    },
+    "settings.tool.command": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Command" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "可执行命令" } }
+      }
+    },
+    "settings.tool.command_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "codex" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "codex" } }
+      }
+    },
+    "settings.tool.env_add": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Environment Variables" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "附加环境变量" } }
+      }
+    },
+    "settings.tool.env_add_row": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Add Variable" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "添加变量" } }
+      }
+    },
+    "settings.tool.env_count": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%lld vars" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%lld 项变量" } }
+      }
+    },
+    "settings.tool.env_empty": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No extra variables" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂无附加变量" } }
+      }
+    },
+    "settings.tool.env_key_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "KEY" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "变量名" } }
+      }
+    },
+    "settings.tool.env_unset": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unset Variables (one per line)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "移除环境变量（每行一项）" } }
+      }
+    },
+    "settings.tool.env_value_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "VALUE" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "变量值" } }
+      }
+    },
+    "settings.tool.id": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tool ID" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工具标识" } }
+      }
+    },
+    "settings.tool.id_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "codex" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "codex" } }
+      }
+    },
+    "settings.tool.no_command": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No command" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未设置命令" } }
+      }
+    },
+    "settings.tool.permission": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Default Permission" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "默认权限" } }
+      }
+    },
+    "settings.tool.protocol": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Protocol" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "协议类型" } }
+      }
+    },
+    "settings.tool.protocol_readonly_args": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Protocol Read-Only Arguments" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "协议只读参数" } }
+      }
+    },
+    "settings.tool.readonly_args": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Read-Only Arguments" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "只读参数" } }
+      }
+    },
+    "settings.tool.unnamed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unnamed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未命名" } }
+      }
+    },
+    "settings.tools.add": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "+ Add" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "+ 添加" } }
+      }
+    },
+    "settings.tools.add_custom": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "New Custom Tool" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "新建自定义工具" } }
+      }
+    },
+    "settings.tools.add_named": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Add %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "添加 %@" } }
+      }
+    },
+    "settings.tools.configured": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Configured Tools" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已配置工具" } }
+      }
+    },
+    "settings.tools.discovered": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Discovered on This Mac" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "本机发现的工具" } }
+      }
+    },
+    "settings.tools.discovered_empty": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No additional tools found" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未发现其他未配置工具" } }
+      }
+    },
+    "settings.tools.empty": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No tools configured" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "尚未配置工具" } }
+      }
+    },
+    "settings.tools.remove": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Remove Tool" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "删除工具" } }
+      }
+    },
+    "settings.tools.rescan": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Rescan" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新扫描" } }
+      }
+    },
+    "settings.tools.scanning": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Scanning…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在扫描…" } }
       }
     },
     "showcase.doc.markdown": {
@@ -1195,6 +1525,420 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "%lld 条未读回执" } }
       }
     },
+    "stats.cost.actual": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Actual" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "实测" } }
+      }
+    },
+    "stats.cost.estimated": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Est." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "估算" } }
+      }
+    },
+    "stats.duration.median": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Median" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "中位" } }
+      }
+    },
+    "stats.duration.p90": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "P90" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "P90" } }
+      }
+    },
+    "stats.duration_sec": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%.1f s" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%.1f 秒" } }
+      }
+    },
+    "stats.empty": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No records" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂无记录" } }
+      }
+    },
+    "stats.error.export": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Could not export statistics. Check destination permissions." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法导出统计文件。请检查保存路径权限。" } }
+      }
+    },
+    "stats.error.load": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Could not load statistics. Check the run ledger." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法读取统计数据。请检查运行账本。" } }
+      }
+    },
+    "stats.event.aborted": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Aborted" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已中止" } }
+      }
+    },
+    "stats.event.delivered": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Delivered" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已交付" } }
+      }
+    },
+    "stats.event.dispatched": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Dispatched" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已派发" } }
+      }
+    },
+    "stats.event.external_blocked": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "External Block" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "外部阻塞" } }
+      }
+    },
+    "stats.event.failed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Failed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "失败" } }
+      }
+    },
+    "stats.event.gap_blocked": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Gap Blocked" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "背景缺口" } }
+      }
+    },
+    "stats.event.handoff_delivered": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Handoff Delivered" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跨区交付" } }
+      }
+    },
+    "stats.event.handoff_escalated": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Handoff Escalated" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跨区升级" } }
+      }
+    },
+    "stats.event.handoff_started": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Handoff Started" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跨区启动" } }
+      }
+    },
+    "stats.event.human_signed_off": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Signed Off" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "人工签收" } }
+      }
+    },
+    "stats.event.light_done": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Completed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "轻量完成" } }
+      }
+    },
+    "stats.event.manual_override": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Manual Override" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "人工完结" } }
+      }
+    },
+    "stats.event.needs_human": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Needs Human" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "待人工处理" } }
+      }
+    },
+    "stats.event.replied": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Replied" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已答复" } }
+      }
+    },
+    "stats.event.verify_passed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Verified" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "验收通过" } }
+      }
+    },
+    "stats.event.verify_rework": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Rework" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "验收返工" } }
+      }
+    },
+    "stats.event.verify_started": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Verifying" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "开始验收" } }
+      }
+    },
+    "stats.export.csv": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "CSV" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "CSV" } }
+      }
+    },
+    "stats.export.json": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "JSON" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "JSON" } }
+      }
+    },
+    "stats.export.markdown": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Markdown" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Markdown" } }
+      }
+    },
+    "stats.export.menu": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Export" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "导出" } }
+      }
+    },
+    "stats.export.title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Export Statistics" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "导出统计" } }
+      }
+    },
+    "stats.filter.all_hosts": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "All Hosts" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "全部主机" } }
+      }
+    },
+    "stats.filter.all_workspaces": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "All Workspaces" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "全部工作区" } }
+      }
+    },
+    "stats.filter.host": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Host" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "主机" } }
+      }
+    },
+    "stats.filter.workspace": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区" } }
+      }
+    },
+    "stats.metric.cost": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cost" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "费用" } }
+      }
+    },
+    "stats.metric.deliveries": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Deliveries" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "交付" } }
+      }
+    },
+    "stats.metric.env_issues": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Env Issues" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "环境问题" } }
+      }
+    },
+    "stats.metric.failures": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Failures" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "失败" } }
+      }
+    },
+    "stats.metric.mean_duration": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Mean Duration" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "平均耗时" } }
+      }
+    },
+    "stats.metric.rework_rate": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Rework Rate" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "返工率" } }
+      }
+    },
+    "stats.metric.tech_bug_rate": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Defect Rate" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "缺陷返工率" } }
+      }
+    },
+    "stats.metric.tech_bugs": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tech Defects" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "技术缺陷" } }
+      }
+    },
+    "stats.metric.tokens": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tokens" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Token 用量" } }
+      }
+    },
+    "stats.metric.total_runs": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Total Runs" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行次数" } }
+      }
+    },
+    "stats.metric.verify_passed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Passed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "验收通过" } }
+      }
+    },
+    "stats.metric.verify_rework": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reworks" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "返工" } }
+      }
+    },
+    "stats.reason.env_issue": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Environment Issue" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "环境问题" } }
+      }
+    },
+    "stats.reason.external_dep": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "External Dependency" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "外部依赖" } }
+      }
+    },
+    "stats.reason.human_gate": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Human Gate" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "人工门禁" } }
+      }
+    },
+    "stats.reason.ok": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "OK" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正常" } }
+      }
+    },
+    "stats.reason.scope_conflict": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Scope Conflict" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "范围冲突" } }
+      }
+    },
+    "stats.reason.spec_gap": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Spec Gap" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "背景缺口" } }
+      }
+    },
+    "stats.reason.tech_bug": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tech Defect" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "技术缺陷" } }
+      }
+    },
+    "stats.reason.whitelist_gap": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Whitelist Gap" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "白名单缺口" } }
+      }
+    },
+    "stats.section.breakdown": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Breakdown" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "分组明细" } }
+      }
+    },
+    "stats.section.l3_quality": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "L3 Attributed Quality" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "L3 归因质量" } }
+      }
+    },
+    "stats.section.overview": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Overview" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "总览" } }
+      }
+    },
+    "stats.section.recent_runs": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Recent Runs" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "最近运行" } }
+      }
+    },
+    "stats.tab.engine": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tools" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工具" } }
+      }
+    },
+    "stats.tab.family": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Families" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "模型家族" } }
+      }
+    },
+    "stats.tab.model": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Models" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "具体模型" } }
+      }
+    },
+    "stats.tab.profile": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Profiles" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "画像" } }
+      }
+    },
+    "stats.tab.workspace": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspaces" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区" } }
+      }
+    },
+    "stats.tokens.cache": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cache" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "缓存" } }
+      }
+    },
+    "stats.tokens.in": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "In" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输入" } }
+      }
+    },
+    "stats.tokens.out": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Out" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输出" } }
+      }
+    },
+    "stats.tokens.reasoning": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reasoning" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "思考" } }
+      }
+    },
+    "stats.trial_badge": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Trial" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "试跑中" } }
+      }
+    },
+    "stats.unknown": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unknown" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未知" } }
+      }
+    },
     "status.approval": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Pending Confirmation" } },
@@ -1349,6 +2093,18 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Session terminated" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "已中止当前会话" } }
+      }
+    },
+    "toast.settings_saved": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Settings saved" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "设置已保存" } }
+      }
+    },
+    "toast.stats_exported": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Statistics exported" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "统计已导出" } }
       }
     },
     "toast.thought_switched": {

@@ -1,0 +1,140 @@
+import AppKit
+import SwiftUI
+
+/// Pure formatter for runtime diagnostic summary export/clipboard copy.
+public enum DiagnosticsFormatter {
+    public static func summary(from diagnostics: [String: String]) -> String {
+        guard !diagnostics.isEmpty else {
+            return L10n.string("diagnostics.empty")
+        }
+        return diagnostics.keys.sorted().map { key in
+            "\(key): \(diagnostics[key] ?? "")"
+        }.joined(separator: "\n")
+    }
+}
+
+/// Completed runtime diagnostics sheet with refresh, copy-summary action, and clean empty state.
+public struct DiagnosticsView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Bindable var store: AppStore
+    let onClose: () -> Void
+
+    @State private var refreshing = false
+
+    public init(store: AppStore, onClose: @escaping () -> Void) {
+        self.store = store
+        self.onClose = onClose
+    }
+
+    private var dark: Bool { colorScheme == .dark }
+    private var increasedContrast: Bool { contrast == .increased }
+    private var hairline: CGFloat { ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast) }
+
+    public var body: some View {
+        let diagnostics = store.overview.diagnostics
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Text(L10n.string("diagnostics.title"))
+                    .font(.system(size: 14.5, weight: .semibold))
+                Spacer()
+                Button {
+                    Task {
+                        refreshing = true
+                        await store.refreshOverview()
+                        refreshing = false
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(refreshing)
+                .help(L10n.string("action.reload"))
+                .accessibilityLabel(L10n.string("action.reload"))
+
+                Button(L10n.string("diagnostics.copy_summary")) {
+                    let summary = DiagnosticsFormatter.summary(from: diagnostics)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(summary, forType: .string)
+                    store.showToast(L10n.string("toast.copied"))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(diagnostics.isEmpty)
+
+                Button(L10n.string("action.close")) {
+                    onClose()
+                }
+                .keyboardShortcut(.cancelAction)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 18)
+            .frame(height: 50)
+
+            Rectangle()
+                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                .frame(height: hairline)
+
+            if diagnostics.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(ChromePalette.success(dark: dark))
+                    Text(L10n.string("diagnostics.empty"))
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(L10n.string("diagnostics.message"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        VStack(alignment: .leading, spacing: 0) {
+                            let keys = diagnostics.keys.sorted()
+                            ForEach(Array(keys.enumerated()), id: \.element) { idx, key in
+                                if idx > 0 {
+                                    Rectangle()
+                                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                                        .frame(height: hairline)
+                                }
+                                HStack(alignment: .top, spacing: 10) {
+                                    Text(key)
+                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 110, alignment: .leading)
+                                    Text(diagnostics[key] ?? "")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                            }
+                        }
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    ChromePalette.codeBorder(dark: dark, increasedContrast: increasedContrast),
+                                    lineWidth: hairline
+                                )
+                        )
+                    }
+                    .padding(18)
+                }
+            }
+        }
+        .frame(width: 560, height: 420)
+    }
+}

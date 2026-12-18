@@ -27,7 +27,7 @@ public struct AnulusCommands: Commands {
         }
         CommandGroup(replacing: .appSettings) {
             Button(L10n.string("menu.settings")) {
-                store.activePlaceholderPanel = .settings
+                store.openSettingsSheet()
             }
             .keyboardShortcut(",", modifiers: .command)
         }
@@ -104,9 +104,8 @@ public struct AnulusCommands: Commands {
         // 6. Help Menu
         CommandGroup(replacing: .help) {
             Button(L10n.string("menu.diagnostics")) {
-                store.activePlaceholderPanel = .diagnostics
+                store.openDiagnosticsSheet()
             }
-            .disabled(store.overview.diagnostics.isEmpty)
         }
     }
 }

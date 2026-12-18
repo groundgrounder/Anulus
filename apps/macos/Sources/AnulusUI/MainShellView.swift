@@ -122,94 +122,39 @@ public struct MainShellView: View {
                 )
             }
         }
-        .sheet(item: $store.activePlaceholderPanel) { panel in
-            PlaceholderPanelSheetView(panel: panel, store: store)
-        }
-    }
-}
-
-/// Clean placeholder sheets for Stats / Settings / Diagnostics slots (reserved for next phase).
-private struct PlaceholderPanelSheetView: View {
-    let panel: PlaceholderPanelKind
-    let store: AppStore
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 15, weight: .semibold))
-                Spacer()
-                Button(L10n.string("action.close")) {
-                    store.activePlaceholderPanel = nil
-                }
-                .keyboardShortcut(.cancelAction)
+        .sheet(
+            item: $store.activePanelSheet,
+            onDismiss: {
+                store.dismissActivePanelSheet()
             }
-
-            Divider()
-
-            Text(description)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if panel == .settings {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L10n.string("placeholder.config_path"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
-                    Text(store.launchOptions.configPath)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                }
-            } else if panel == .diagnostics {
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(store.overview.diagnostics.keys.sorted(), id: \.self) { key in
-                            HStack(alignment: .top, spacing: 8) {
-                                Text(key)
-                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                Text(store.overview.diagnostics[key] ?? "")
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(.primary)
-                                    .textSelection(.enabled)
-                            }
+        ) { panel in
+            switch panel {
+            case .settings:
+                if let settingsStore = store.activeSettingsStore {
+                    SettingsView(
+                        model: settingsStore,
+                        autoLoad: store.activePanelAutoLoads,
+                        onCancel: { store.dismissActivePanelSheet() },
+                        onSaved: { choices, externalEditor in
+                            store.applySavedSettings(choices: choices, externalEditor: externalEditor)
                         }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    )
                 }
-                .frame(maxHeight: 160)
-            }
-
-            Spacer(minLength: 4)
-
-            HStack {
-                Spacer()
-                Button(L10n.string("action.ok")) {
-                    store.activePlaceholderPanel = nil
+            case .stats:
+                if let statsStore = store.activeStatsStore {
+                    StatsView(
+                        model: statsStore,
+                        autoLoad: store.activePanelAutoLoads,
+                        onClose: { store.dismissActivePanelSheet() },
+                        onExported: { message in store.showToast(message) }
+                    )
                 }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
+            case .diagnostics:
+                DiagnosticsView(
+                    store: store,
+                    onClose: { store.dismissActivePanelSheet() }
+                )
             }
-        }
-        .padding(18)
-        .frame(width: 420)
-    }
-
-    private var title: String {
-        switch panel {
-        case .stats: return L10n.string("sidebar.stats")
-        case .settings: return L10n.string("sidebar.settings")
-        case .diagnostics: return L10n.string("diagnostics.title")
-        }
-    }
-
-    private var description: String {
-        switch panel {
-        case .stats: return L10n.string("placeholder.stats.body")
-        case .settings: return L10n.string("placeholder.settings.body")
-        case .diagnostics: return L10n.string("diagnostics.message")
         }
     }
 }

@@ -91,7 +91,7 @@ public struct SidebarView: View {
                 increasedContrast: increasedContrast,
                 accessibilityID: "sidebar-stats-button"
             ) {
-                store.activePlaceholderPanel = .stats
+                store.openStatsSheet()
             }
 
             SidebarFooterButton(
@@ -101,12 +101,12 @@ public struct SidebarView: View {
                 increasedContrast: increasedContrast,
                 accessibilityID: "sidebar-settings-button"
             ) {
-                store.activePlaceholderPanel = .settings
+                store.openSettingsSheet()
             }
 
             if !store.overview.diagnostics.isEmpty {
                 Button {
-                    store.activePlaceholderPanel = .diagnostics
+                    store.openDiagnosticsSheet()
                 } label: {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 12.5, weight: .medium))
