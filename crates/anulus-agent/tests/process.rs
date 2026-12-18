@@ -3,13 +3,117 @@
 use anulus_agent::*;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 struct TestDirectory(PathBuf);
 impl Drop for TestDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn shell(script: &str, cwd: PathBuf) -> SessionConfig {
+    SessionConfig {
+        adapter: Adapter::Acp,
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd,
+        env: Default::default(),
+        proxy: ProxyPolicy::ForceDirect,
+        home_mode: HomeMode::Native,
+        permission_mode: PermissionMode::Interactive,
+        mcp: vec![],
+        model: None,
+        codex_sandbox: None,
+        codex_approval_policy: None,
+        codex_extra_config: Default::default(),
+    }
+}
+
+#[test]
+fn short_lived_process_delivers_the_complete_tail_frame_thirty_times() {
+    let script = r#"
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r open
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"tail-test"}}'
+IFS= read -r prompt
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","modelId":"tail-frame"}}'
+exit 0
+"#;
+    let runtime = AgentRuntime::new();
+    for attempt in 1..=30 {
+        let session = runtime.start(shell(script, std::env::temp_dir())).unwrap();
+        let next = || {
+            session
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+        };
+        assert!(
+            matches!(next(), AgentEvent::Ready { .. }),
+            "attempt {attempt}"
+        );
+        let turn = session.submit("Respond once".into()).unwrap();
+        assert_eq!(next(), AgentEvent::TurnStarted { turn });
+        let event = next();
+        assert!(
+            matches!(
+                &event,
+                AgentEvent::TurnFinished {
+                    turn: actual,
+                    status: TurnStatus::Completed,
+                    resolved_model: Some(model), ..
+                } if *actual == turn && model.0 == "tail-frame"
+            ),
+            "attempt {attempt}: {event:?}"
+        );
+        // EOF after the completed frame is the expected end of this one-shot process.
+        assert!(
+            matches!(next(), AgentEvent::Error(error) if error.code == ErrorCode::TransportClosed && error.stage == "eof")
+        );
+        assert!(
+            matches!(next(), AgentEvent::Exited(outcome) if outcome.code == Some(0) && outcome.group_reaped)
+        );
+    }
+}
+
+#[test]
+fn inherited_stdout_does_not_block_eof_or_process_group_cleanup() {
+    let script = r#"
+sleep 120 &
+printf 'descendant %s\n' "$!"
+exit 0
+"#;
+    let mut transport = ProcessTransport::spawn(&shell(script, std::env::temp_dir())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut tail = Vec::new();
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "stdout remained open after the root exited"
+        );
+        match transport.receive(Duration::from_millis(10)).unwrap() {
+            Some(TransportEvent::Bytes(bytes)) => tail.extend_from_slice(&bytes),
+            Some(TransportEvent::Eof) => break,
+            None => {}
+        }
+    }
+    let pid: libc::pid_t = std::str::from_utf8(&tail)
+        .unwrap()
+        .trim_end()
+        .strip_prefix("descendant ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let outcome = transport.shutdown(&Timeouts::default()).unwrap();
+    assert!(outcome.group_reaped);
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[test]
@@ -40,23 +144,7 @@ wait
         term_grace: Duration::from_secs(1),
         ..Timeouts::default()
     });
-    let session = runtime
-        .start(SessionConfig {
-            adapter: Adapter::Acp,
-            command: "/bin/sh".into(),
-            args: vec!["-c".into(), script.into()],
-            cwd: dir.0.clone(),
-            env: Default::default(),
-            proxy: ProxyPolicy::ForceDirect,
-            home_mode: HomeMode::Native,
-            permission_mode: PermissionMode::Interactive,
-            mcp: vec![],
-            model: None,
-            codex_sandbox: None,
-            codex_approval_policy: None,
-            codex_extra_config: Default::default(),
-        })
-        .unwrap();
+    let session = runtime.start(shell(script, dir.0.clone())).unwrap();
     assert!(matches!(
         session.events().recv().unwrap(),
         AgentEvent::Ready { .. }

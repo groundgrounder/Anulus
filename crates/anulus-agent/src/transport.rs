@@ -54,17 +54,21 @@ mod unix {
     use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+    use std::sync::mpsc::{
+        self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError,
+    };
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
     const POLL: Duration = Duration::from_millis(8);
+    const STDOUT_DRAIN_GRACE: Duration = Duration::from_millis(125);
     const CHUNK: usize = 8192;
 
     pub struct ProcessTransport {
         child: Option<Child>,
         input: Option<SyncSender<Vec<u8>>>,
-        output: Receiver<TransportEvent>,
+        output: Option<Receiver<Vec<u8>>>,
+        root_exit_seen: Option<Instant>,
         stop: Arc<AtomicBool>,
         writers: Arc<AtomicBool>,
         threads: Vec<JoinHandle<()>>,
@@ -110,7 +114,8 @@ mod unix {
             let mut process = Self {
                 child: Some(command.spawn().map_err(|_| spawn_error())?),
                 input: Some(input),
-                output,
+                output: Some(output),
+                root_exit_seen: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 writers: Arc::new(AtomicBool::new(false)),
                 threads: Vec::new(),
@@ -169,17 +174,40 @@ mod unix {
         }
 
         fn receive(&mut self, timeout: Duration) -> RuntimeResult<Option<TransportEvent>> {
-            match self.output.recv_timeout(timeout) {
-                Ok(event) => Ok(Some(event)),
-                Err(RecvTimeoutError::Disconnected) => Ok(Some(TransportEvent::Eof)),
+            let Some(output) = &self.output else {
+                return Ok(Some(TransportEvent::Eof));
+            };
+            let wait = self.root_exit_seen.map_or(timeout, |seen| {
+                timeout.min(STDOUT_DRAIN_GRACE.saturating_sub(seen.elapsed()))
+            });
+            match output.recv_timeout(wait) {
+                Ok(bytes) => return Ok(Some(TransportEvent::Bytes(bytes))),
+                Err(RecvTimeoutError::Disconnected) => {}
                 Err(RecvTimeoutError::Timeout) => {
-                    let exited = self
-                        .child
-                        .as_ref()
-                        .is_none_or(|child| root_exited(child.id() as i32));
-                    Ok(exited.then_some(TransportEvent::Eof))
+                    if self.root_exit_seen.is_none()
+                        && self
+                            .child
+                            .as_ref()
+                            .is_none_or(|child| root_exited(child.id() as i32))
+                    {
+                        self.root_exit_seen = Some(Instant::now());
+                    }
+                    // A descendant may still hold stdout. Allow the reader time to
+                    // drain the root's bytes before treating an empty pipe as EOF.
+                    if self
+                        .root_exit_seen
+                        .is_none_or(|seen| seen.elapsed() < STDOUT_DRAIN_GRACE)
+                    {
+                        return Ok(None);
+                    }
+                    match output.try_recv() {
+                        Ok(bytes) => return Ok(Some(TransportEvent::Bytes(bytes))),
+                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+                    }
                 }
             }
+            self.output = None;
+            Ok(Some(TransportEvent::Eof))
         }
 
         fn shutdown(&mut self, timeouts: &Timeouts) -> RuntimeResult<ExitOutcome> {
@@ -275,34 +303,50 @@ mod unix {
         }
     }
 
-    fn read_stdout(mut stdout: impl Read, send: SyncSender<TransportEvent>, stop: &AtomicBool) {
+    fn read_stdout(mut stdout: impl Read + AsRawFd, send: SyncSender<Vec<u8>>, stop: &AtomicBool) {
+        let mut fd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         let mut buffer = [0; CHUNK];
         while !stop.load(Ordering::Acquire) {
-            let mut event = match stdout.read(&mut buffer) {
-                Ok(0) => TransportEvent::Eof,
-                Ok(n) => TransportEvent::Bytes(buffer[..n].to_vec()),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(POLL);
+            // SAFETY: fd is owned by stdout and poll accesses one initialized entry.
+            let ready = unsafe { libc::poll(&mut fd, 1, POLL.as_millis() as libc::c_int) };
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                Err(_) => TransportEvent::Eof,
+                break;
+            }
+            if ready == 0 {
+                continue;
+            }
+            let mut bytes = match stdout.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => buffer[..n].to_vec(),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
             };
-            let eof = matches!(event, TransportEvent::Eof);
             loop {
-                match send.try_send(event) {
+                match send.try_send(bytes) {
                     Ok(()) => break,
                     Err(TrySendError::Full(retry)) if !stop.load(Ordering::Acquire) => {
-                        event = retry;
+                        bytes = retry;
                         thread::sleep(POLL);
                     }
                     Err(_) => return,
                 }
             }
-            if eof {
-                return;
-            }
         }
+        // Dropping the sender publishes EOF after all enqueued bytes.
     }
 
     fn drain_stderr(mut stderr: impl Read, stop: &AtomicBool) {
