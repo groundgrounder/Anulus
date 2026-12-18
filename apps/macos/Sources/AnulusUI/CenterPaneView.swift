@@ -20,6 +20,45 @@ public struct SessionScrollTriggerKey: Equatable, Hashable, Sendable {
     }
 }
 
+/// Pure layout model verifying mirror-symmetric topbar toggle placement across all pane states.
+public struct TopBarSymmetryState: Equatable, Sendable {
+    public let showsLeftExpandInCenter: Bool
+    public let showsRightExpandInCenter: Bool
+    public let showsRightCollapseInInspector: Bool
+    public let showsReturnParentInCenter: Bool
+    public let showsCenterStopSessionButton: Bool
+
+    public init(
+        showsLeftExpandInCenter: Bool,
+        showsRightExpandInCenter: Bool,
+        showsRightCollapseInInspector: Bool,
+        showsReturnParentInCenter: Bool,
+        showsCenterStopSessionButton: Bool
+    ) {
+        self.showsLeftExpandInCenter = showsLeftExpandInCenter
+        self.showsRightExpandInCenter = showsRightExpandInCenter
+        self.showsRightCollapseInInspector = showsRightCollapseInInspector
+        self.showsReturnParentInCenter = showsReturnParentInCenter
+        self.showsCenterStopSessionButton = showsCenterStopSessionButton
+    }
+}
+
+public enum TopBarSymmetryLayout {
+    public nonisolated static func resolve(
+        leftSidebarVisible: Bool,
+        rightInspectorVisible: Bool,
+        isChildSession: Bool
+    ) -> TopBarSymmetryState {
+        TopBarSymmetryState(
+            showsLeftExpandInCenter: !leftSidebarVisible,
+            showsRightExpandInCenter: !rightInspectorVisible,
+            showsRightCollapseInInspector: rightInspectorVisible,
+            showsReturnParentInCenter: isChildSession,
+            showsCenterStopSessionButton: false
+        )
+    }
+}
+
 /// Center pane: soft-edged floating pure-icon top bar, borderless hairline conversation timeline,
 /// and docked hairline frameless composer with zero card chrome or text bleed.
 public struct CenterPaneView: View {
@@ -70,9 +109,14 @@ public struct CenterPaneView: View {
     // MARK: - Soft-Edged Pure-Icon Topbar
 
     private var topBar: some View {
-        HStack(spacing: 10) {
+        let symmetry = TopBarSymmetryLayout.resolve(
+            leftSidebarVisible: store.leftSidebarVisible,
+            rightInspectorVisible: store.rightInspectorVisible,
+            isChildSession: store.activeSessionOverview?.parentSessionId != nil
+        )
+        return HStack(spacing: 10) {
             HStack(spacing: 8) {
-                if !store.leftSidebarVisible {
+                if symmetry.showsLeftExpandInCenter {
                     // Keep leading clearance for macOS traffic lights when left pane is collapsed.
                     Spacer().frame(width: 68)
                     GlassCircleButton(
@@ -123,38 +167,29 @@ public struct CenterPaneView: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 6) {
-                if store.activeSessionOverview?.parentSessionId != nil {
-                    GlassCircleButton(
-                        systemImage: "arrow.uturn.backward",
-                        label: L10n.string("action.return_parent"),
-                        iconSize: 13.5,
-                        accessibilityID: "topbar-return-parent"
-                    ) {
-                        store.returnToParentSession()
+            if symmetry.showsReturnParentInCenter || symmetry.showsRightExpandInCenter {
+                HStack(spacing: 6) {
+                    if symmetry.showsReturnParentInCenter {
+                        GlassCircleButton(
+                            systemImage: "arrow.uturn.backward",
+                            label: L10n.string("action.return_parent"),
+                            iconSize: 13.5,
+                            accessibilityID: "topbar-return-parent"
+                        ) {
+                            store.returnToParentSession()
+                        }
                     }
-                }
 
-                if let session = store.activeSession, !session.exited {
-                    GlassCircleButton(
-                        systemImage: "stop.fill",
-                        label: L10n.string("action.stop_session"),
-                        iconSize: 11.5,
-                        destructiveHover: true,
-                        accessibilityID: "topbar-stop-session"
-                    ) {
-                        store.killActiveSession()
+                    if symmetry.showsRightExpandInCenter {
+                        GlassCircleButton(
+                            systemImage: "sidebar.right",
+                            label: L10n.string("inspector.expand"),
+                            iconSize: 13.5,
+                            accessibilityID: "inspector-expand-button"
+                        ) {
+                            store.rightInspectorVisible = true
+                        }
                     }
-                }
-
-                GlassCircleButton(
-                    systemImage: "sidebar.right",
-                    label: L10n.string("inspector.toggle"),
-                    iconSize: 13.5,
-                    active: store.rightInspectorVisible,
-                    accessibilityID: "topbar-toggle-inspector"
-                ) {
-                    store.rightInspectorVisible.toggle()
                 }
             }
         }

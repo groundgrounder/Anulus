@@ -8,10 +8,16 @@ public struct RightPaneView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var inspector: FileInspectorStore
     let onExternalOpen: () -> Void
+    let onCollapseInspector: () -> Void
 
-    public init(inspector: FileInspectorStore, onExternalOpen: @escaping () -> Void) {
+    public init(
+        inspector: FileInspectorStore,
+        onExternalOpen: @escaping () -> Void,
+        onCollapseInspector: @escaping () -> Void = {}
+    ) {
         self.inspector = inspector
         self.onExternalOpen = onExternalOpen
+        self.onCollapseInspector = onCollapseInspector
     }
 
     private var dark: Bool { colorScheme == .dark }
@@ -54,23 +60,34 @@ public struct RightPaneView: View {
 
             Spacer(minLength: 4)
 
-            if inspector.mode != .files, inspector.document != nil {
-                GlassCapsuleContainer {
-                    let isSource = inspector.mode == .source
-                    GlassCapsuleIconButton(
-                        systemImage: isSource ? "book" : "pencil",
-                        label: isSource ? L10n.string("inspector.read_preview") : L10n.string("inspector.edit_source"),
-                        accessibilityID: "inspector-mode-toggle"
-                    ) {
-                        inspector.togglePreviewAndSource()
+            HStack(spacing: 6) {
+                if inspector.mode != .files, inspector.document != nil {
+                    GlassCapsuleContainer {
+                        let isSource = inspector.mode == .source
+                        GlassCapsuleIconButton(
+                            systemImage: isSource ? "book" : "pencil",
+                            label: isSource ? L10n.string("inspector.read_preview") : L10n.string("inspector.edit_source"),
+                            accessibilityID: "inspector-mode-toggle"
+                        ) {
+                            inspector.togglePreviewAndSource()
+                        }
+                        GlassCapsuleIconButton(
+                            systemImage: "arrow.up.forward.square",
+                            label: L10n.string("inspector.external_open"),
+                            accessibilityID: "inspector-external-open"
+                        ) {
+                            onExternalOpen()
+                        }
                     }
-                    GlassCapsuleIconButton(
-                        systemImage: "arrow.up.forward.square",
-                        label: L10n.string("inspector.external_open"),
-                        accessibilityID: "inspector-external-open"
-                    ) {
-                        onExternalOpen()
-                    }
+                }
+
+                GlassCircleButton(
+                    systemImage: "sidebar.right",
+                    label: L10n.string("inspector.collapse"),
+                    iconSize: 13.5,
+                    accessibilityID: "inspector-collapse-button"
+                ) {
+                    onCollapseInspector()
                 }
             }
         }

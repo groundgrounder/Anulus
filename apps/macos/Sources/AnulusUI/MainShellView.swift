@@ -47,7 +47,8 @@ public struct MainShellView: View {
                 if store.rightInspectorVisible {
                     RightPaneView(
                         inspector: store.inspector,
-                        onExternalOpen: { store.openCurrentFileExternally() }
+                        onExternalOpen: { store.openCurrentFileExternally() },
+                        onCollapseInspector: { store.rightInspectorVisible = false }
                     )
                     .frame(width: store.rightInspectorWidth)
                     .background {

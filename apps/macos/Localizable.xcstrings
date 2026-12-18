@@ -94,7 +94,7 @@
     "action.stop_session": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Terminate Session" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "中止" } }
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "中止会话" } }
       }
     },
     "app.title": {
@@ -625,10 +625,16 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "UTF-8 · %lld 行" } }
       }
     },
-    "inspector.toggle": {
+    "inspector.collapse": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Toggle Files" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "切换文件栏" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Collapse Files" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "收起文件栏" } }
+      }
+    },
+    "inspector.expand": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Expand Files" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "展开文件栏" } }
       }
     },
     "menu.about": {

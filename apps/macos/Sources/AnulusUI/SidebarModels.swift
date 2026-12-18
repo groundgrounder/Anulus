@@ -40,6 +40,8 @@ public struct SidebarSessionNode: Identifiable, Equatable, Sendable {
     public let directChildren: [SidebarSessionNode]
     public let batches: [SidebarBatchNode]
 
+    public var canTerminate: Bool { visualState != .exited }
+
     public init(
         session: SessionOverviewInfo,
         displayName: String,

@@ -281,10 +281,10 @@ private struct WorkspaceSectionView: View {
                     selected: store.activeSessionId == sessionNode.id,
                     indented: true,
                     dark: dark,
-                    increasedContrast: increasedContrast
-                ) {
-                    store.selectSession(sessionNode.id)
-                }
+                    increasedContrast: increasedContrast,
+                    onSelect: { store.selectSession(sessionNode.id) },
+                    onKillSession: { store.killSession(sessionNode.id) }
+                )
 
                 if !sessionNode.directChildren.isEmpty || !sessionNode.batches.isEmpty {
                     HStack(alignment: .top, spacing: 7) {
@@ -300,10 +300,10 @@ private struct WorkspaceSectionView: View {
                                     selected: store.activeSessionId == child.id,
                                     indented: false,
                                     dark: dark,
-                                    increasedContrast: increasedContrast
-                                ) {
-                                    store.selectSession(child.id)
-                                }
+                                    increasedContrast: increasedContrast,
+                                    onSelect: { store.selectSession(child.id) },
+                                    onKillSession: { store.killSession(child.id) }
+                                )
                             }
 
                             ForEach(sessionNode.batches) { batch in
@@ -314,7 +314,8 @@ private struct WorkspaceSectionView: View {
                                     dark: dark,
                                     increasedContrast: increasedContrast,
                                     onToggle: { store.toggleBatchExpanded(batch.id) },
-                                    onSelectSession: { sid in store.selectSession(sid) }
+                                    onSelectSession: { sid in store.selectSession(sid) },
+                                    onKillSession: { sid in store.killSession(sid) }
                                 )
                             }
                         }
@@ -416,12 +417,13 @@ private struct SidebarSessionRow: View {
     let indented: Bool
     let dark: Bool
     let increasedContrast: Bool
-    let action: () -> Void
+    let onSelect: () -> Void
+    let onKillSession: () -> Void
     @State private var hovered = false
 
     var body: some View {
         let isExited = node.visualState == .exited
-        Button(action: action) {
+        Button(action: onSelect) {
             HStack(spacing: 7) {
                 statusDot
                     .frame(width: 12, height: 12)
@@ -461,6 +463,13 @@ private struct SidebarSessionRow: View {
         .buttonStyle(.plain)
         .padding(.leading, indented ? 10 : 0)
         .onHover { hovered = $0 }
+        .contextMenu {
+            if node.canTerminate {
+                Button(L10n.string("action.stop_session"), role: .destructive) {
+                    onKillSession()
+                }
+            }
+        }
         .help(node.tooltip)
         .accessibilityLabel(node.tooltip)
     }
@@ -496,6 +505,7 @@ private struct SidebarBatchDisclosureView: View {
     let increasedContrast: Bool
     let onToggle: () -> Void
     let onSelectSession: (String) -> Void
+    let onKillSession: (String) -> Void
     @State private var hovered = false
 
     var body: some View {
@@ -553,10 +563,10 @@ private struct SidebarBatchDisclosureView: View {
                                 selected: activeSessionId == member.id,
                                 indented: false,
                                 dark: dark,
-                                increasedContrast: increasedContrast
-                            ) {
-                                onSelectSession(member.id)
-                            }
+                                increasedContrast: increasedContrast,
+                                onSelect: { onSelectSession(member.id) },
+                                onKillSession: { onKillSession(member.id) }
+                            )
                         }
                     }
                 }
