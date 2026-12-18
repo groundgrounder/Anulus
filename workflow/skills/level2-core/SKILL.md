@@ -9,6 +9,8 @@ description: 二级核心流程（Anulus Workflow v2）：产品与领域规划�
 
 启动本轮先看 `ANULUS_ROLE`：若为 `L2_HANDOFF`，按第 4 节“Handoff 受理态”执行，严禁二次转包；其余按常规交互态（`L2_INTERACTIVE`）执行。
 
+MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压缩后，以及每次起草或派发任务书前，重读 `ANULUS_SKILL_PATH` 指向的规范。路径可从 `anulus_status.caller.skill_path` 找回。
+
 ## 1. 分级与规划面
 
 新建或维护极简 `plan.yaml`（仅留规划与决策字段、300 行硬归档与 `decision_log`），按需读 [plan-schema.md](plan-schema.md)。
@@ -31,6 +33,7 @@ description: 二级核心流程（Anulus Workflow v2）：产品与领域规划�
 3. **唯一验收清单**：`A1、A2…`（场景、输入、预期与阈值；波动检查定样本量与统计口径；视觉/真机等人工门槛单列）。
 
 - **返工任务书**：递增 `vN` 写短增量（差距与复现、必重验项、继承原验收记录指针），由宿主 `ERR_BRIEF_VERSION_CONFLICT` 保护历史版本不被覆写。
+- **派发门禁**：初始任务书须有范围、交付物或白名单，并包含验收要素。返工须有差距或复现等要素，并包含重验、验收或继承要素。两者均须保存为带正文的 UTF-8 文件。`VERIFY` 可复用有正文的任务书。收到 `ERR_INVALID_ARGUMENT` 时，按报错中的规范路径重读并补齐缺项后重派。
 - **视觉与视听前置定调**：涉及大改视觉风格、交互骨架或成片路线，先出轻量样张或短片段交用户拍板，再签发全量实现任务书。
 
 **派发三级**（标准与严格任务一律派独立 `L3`，二级不代为实现）：

@@ -133,9 +133,13 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 ## 6. MCP 工具接口
 
+接入宿主总线时，`initialize.instructions` 按角色提供会话契约与规范路径，`tools/list` 的工具与参数描述保留关键约束。上下文压缩后，通过 `anulus_status.caller.skill_path` 找回 `ANULUS_SKILL_PATH` 并重读角色规范。外部静默模式省略 `instructions`，工具列表为空。
+
 ### 6.1 `anulus_dispatch`（支持单发与并行复数派发）
 
 由 `L2_INTERACTIVE` 或 `L2_HANDOFF` 调用，拉起纯净 `L3` 或 `VERIFY` 结构化会话。是否直接启动还是先弹出确认条由用户设置开关决定（默认直接启动）。
+
+直接启动和审批派发均先检查任务书，验证通过后才建 worktree、加锁、写账本或排队审批。宿主要求现有 UTF-8 常规文件，忽略开头的轻抬头与空白行后须有正文。只有标题视为空正文。初始 `L3` 须包含范围、交付物或可改白名单，以及可核验的验收要素。返工 `L3` 须包含差距、复现或修复要素，以及重验、验收或继承要素。`VERIFY` 只检查文件与正文。结构门禁识别中英文关键词，不要求固定标题。失败返回 `ERR_INVALID_ARGUMENT`，列出缺项并附调用方的规范路径。
 
 **输入参数**：
 ```json
@@ -283,6 +287,8 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 ### 6.6 `anulus_status`（只读查询与多口径统计读取）
 
+所有角色的成功响应均带顶层 `caller`，提供调用会话自己的 `session_id`、`role`、`workspace`、`skill_path` 与 `job_id`。无关联作业时 `job_id` 为 `null`。查询筛选条件只作用于查询结果。
+
 查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃结构化会话 + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
 
 ## 7. 硬护栏错误码
@@ -317,6 +323,8 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 # 并行批齐活汇总（notify_mode="on_batch_complete"）
 [ANULUS BATCH OUTCOME] batch=batch_01jf... task=TEST-01 total=2 passed=2 failed=0 reports=[reports/TEST-01-a.md,reports/TEST-01-b.md] | 摘要：2 路双盲测试全部完成，请对比裁决
 ```
+
+单作业回执的 `rework` 与 `gap_blocked` 在摘要后另附父会话规范路径和下一步操作。前者提示升版并以 `kind="rework"` 派发，后者提示调用 `anulus_reply`。回执头和并行批汇总格式保持兼容。
 
 ## 9. 结构化审批、权限与观测
 
