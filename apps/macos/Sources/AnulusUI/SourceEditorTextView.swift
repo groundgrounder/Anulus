@@ -39,14 +39,18 @@ public struct SourceEditorTextView: NSViewRepresentable {
         Coordinator(parent: self)
     }
 
-    public func makeNSView(context: Context) -> NSScrollView {
+    public func makeNSView(context: Context) -> NSView {
+        let container = NSView()
+
         let scrollView = NSScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
         scrollView.contentView.drawsBackground = false
+        scrollView.contentView.postsBoundsChangedNotifications = true
 
         let textView = SourceEditorNSTextView()
         textView.delegate = context.coordinator
@@ -89,22 +93,36 @@ public struct SourceEditorTextView: NSViewRepresentable {
         }
 
         scrollView.documentView = textView
-        scrollView.hasVerticalRuler = true
-        scrollView.rulersVisible = true
-        let ruler = LineNumberRulerView(scrollView: scrollView, textView: textView)
-        ruler.darkTheme = dark
-        ruler.increasedContrast = increasedContrast
-        ruler.highlightedLine = highlightedLine
-        scrollView.verticalRulerView = ruler
+
+        let gutter = LineNumberRulerView(scrollView: scrollView, textView: textView)
+        gutter.translatesAutoresizingMaskIntoConstraints = false
+        gutter.darkTheme = dark
+        gutter.increasedContrast = increasedContrast
+        gutter.highlightedLine = highlightedLine
+
+        container.addSubview(gutter)
+        container.addSubview(scrollView)
+        NSLayoutConstraint.activate([
+            gutter.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            gutter.topAnchor.constraint(equalTo: container.topAnchor),
+            gutter.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            gutter.widthAnchor.constraint(equalToConstant: LineNumberRulerView.gutterWidth),
+
+            scrollView.leadingAnchor.constraint(equalTo: gutter.trailingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: container.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
 
         context.coordinator.textView = textView
-        context.coordinator.rulerView = ruler
+        context.coordinator.scrollView = scrollView
+        context.coordinator.rulerView = gutter
         context.coordinator.applySyntaxHighlightingImmediate()
         context.coordinator.scrollToHighlightedLineIfNeeded(force: true)
-        return scrollView
+        return container
     }
 
-    public func updateNSView(_ scrollView: NSScrollView, context: Context) {
+    public func updateNSView(_ container: NSView, context: Context) {
         let coordinator = context.coordinator
         let themeChanged = coordinator.lastDark != dark || coordinator.lastIncreasedContrast != increasedContrast
         let langChanged = coordinator.lastLanguage != language
@@ -167,6 +185,7 @@ public struct SourceEditorTextView: NSViewRepresentable {
     public final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: SourceEditorTextView
         weak var textView: SourceEditorNSTextView?
+        weak var scrollView: NSScrollView?
         weak var rulerView: LineNumberRulerView?
         var lastLoadToken: UUID
         var lastScrollCounter: Int
@@ -267,10 +286,17 @@ public struct SourceEditorTextView: NSViewRepresentable {
                 index = nextIndex
                 currentLine += 1
             }
-            let targetRange = lineRange
-            DispatchQueue.main.async { [weak textView, weak rulerView] in
+            let targetStartRange = NSRange(location: lineRange.location, length: 0)
+            DispatchQueue.main.async { [weak textView, weak scrollView, weak rulerView] in
                 guard let textView else { return }
-                textView.scrollRangeToVisible(targetRange)
+                textView.scrollRangeToVisible(targetStartRange)
+                if let scrollView {
+                    let clipView = scrollView.contentView
+                    if clipView.bounds.origin.x != 0 {
+                        clipView.scroll(to: NSPoint(x: 0, y: clipView.bounds.origin.y))
+                        scrollView.reflectScrolledClipView(clipView)
+                    }
+                }
                 textView.needsDisplay = true
                 rulerView?.needsDisplay = true
             }
@@ -333,18 +359,21 @@ public final class SourceEditorNSTextView: NSTextView {
     }
 }
 
-/// Vertical line-number gutter attached to `SourceEditorTextView`'s `NSScrollView`.
-public final class LineNumberRulerView: NSRulerView {
+/// Dedicated side-by-side line-number gutter synchronized with `SourceEditorTextView`'s `NSScrollView`.
+/// Placed adjacent to `NSScrollView` rather than as an overlaid `NSRulerView` so column 0 is never obscured.
+public final class LineNumberRulerView: NSView {
+    public static let gutterWidth: CGFloat = 44
+
     private weak var textView: NSTextView?
     public var highlightedLine: Int?
     public var darkTheme: Bool = false
     public var increasedContrast: Bool = false
 
+    public override var isFlipped: Bool { true }
+
     public init(scrollView: NSScrollView, textView: NSTextView) {
         self.textView = textView
-        super.init(scrollView: scrollView, orientation: .verticalRuler)
-        self.clientView = textView
-        self.ruleThickness = 44
+        super.init(frame: .zero)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleContentChanged(_:)),
@@ -359,7 +388,7 @@ public final class LineNumberRulerView: NSRulerView {
         )
     }
 
-    required init(coder: NSCoder) {
+    required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
@@ -371,7 +400,7 @@ public final class LineNumberRulerView: NSRulerView {
         needsDisplay = true
     }
 
-    public override func drawHashMarksAndLabels(in rect: NSRect) {
+    public override func draw(_ dirtyRect: NSRect) {
         guard let textView,
               let layoutManager = textView.layoutManager,
               let container = textView.textContainer else { return }
@@ -381,7 +410,8 @@ public final class LineNumberRulerView: NSRulerView {
             ? NSColor.white.withAlphaComponent(increasedContrast ? 0.24 : 0.08)
             : NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.22 : 0.08)
         seamColor.setFill()
-        NSRect(x: bounds.maxX - (increasedContrast ? 1.0 : 0.5), y: rect.minY, width: increasedContrast ? 1.0 : 0.5, height: rect.height).fill()
+        let seamWidth: CGFloat = increasedContrast ? 1.0 : 0.5
+        NSRect(x: bounds.maxX - seamWidth, y: dirtyRect.minY, width: seamWidth, height: dirtyRect.height).fill()
 
         let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: textView.visibleRect, in: container)
         let firstChar = layoutManager.characterIndexForGlyph(at: visibleGlyphRange.location)
@@ -460,7 +490,7 @@ public final class LineNumberRulerView: NSRulerView {
         ]
         let size = str.size(withAttributes: attrs)
         let drawPoint = NSPoint(
-            x: ruleThickness - size.width - 9,
+            x: Self.gutterWidth - size.width - 9,
             y: y + max(0, (height - size.height) / 2)
         )
         str.draw(at: drawPoint, withAttributes: attrs)

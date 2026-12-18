@@ -102,6 +102,27 @@ public struct MainShellView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                     .allowsHitTesting(false)
             }
+            if InspectionWindowPolicy.isBackground, let panel = store.activePanelSheet {
+                ZStack {
+                    Color.black.opacity(dark ? 0.36 : 0.20)
+                        .ignoresSafeArea()
+                    panelSheetContent(panel)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color(nsColor: .windowBackgroundColor))
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(
+                                    ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast),
+                                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                                )
+                        )
+                        .shadow(color: Color.black.opacity(dark ? 0.45 : 0.22), radius: 28, x: 0, y: 12)
+                }
+                .zIndex(20)
+            }
         }
         .preferredColorScheme(store.preferredSwiftUIColorScheme)
         .background(InspectionWindowProbe(onWindowAvailable: onWindowAvailable))
@@ -123,38 +144,50 @@ public struct MainShellView: View {
             }
         }
         .sheet(
-            item: $store.activePanelSheet,
+            item: Binding(
+                get: { InspectionWindowPolicy.isBackground ? nil : store.activePanelSheet },
+                set: { next in
+                    if next == nil {
+                        store.dismissActivePanelSheet()
+                    }
+                }
+            ),
             onDismiss: {
                 store.dismissActivePanelSheet()
             }
         ) { panel in
-            switch panel {
-            case .settings:
-                if let settingsStore = store.activeSettingsStore {
-                    SettingsView(
-                        model: settingsStore,
-                        autoLoad: store.activePanelAutoLoads,
-                        onCancel: { store.dismissActivePanelSheet() },
-                        onSaved: { choices, externalEditor in
-                            store.applySavedSettings(choices: choices, externalEditor: externalEditor)
-                        }
-                    )
-                }
-            case .stats:
-                if let statsStore = store.activeStatsStore {
-                    StatsView(
-                        model: statsStore,
-                        autoLoad: store.activePanelAutoLoads,
-                        onClose: { store.dismissActivePanelSheet() },
-                        onExported: { message in store.showToast(message) }
-                    )
-                }
-            case .diagnostics:
-                DiagnosticsView(
-                    store: store,
-                    onClose: { store.dismissActivePanelSheet() }
+            panelSheetContent(panel)
+        }
+    }
+
+    @ViewBuilder
+    private func panelSheetContent(_ panel: ActivePanelSheet) -> some View {
+        switch panel {
+        case .settings:
+            if let settingsStore = store.activeSettingsStore {
+                SettingsView(
+                    model: settingsStore,
+                    autoLoad: store.activePanelAutoLoads,
+                    onCancel: { store.dismissActivePanelSheet() },
+                    onSaved: { choices, externalEditor in
+                        store.applySavedSettings(choices: choices, externalEditor: externalEditor)
+                    }
                 )
             }
+        case .stats:
+            if let statsStore = store.activeStatsStore {
+                StatsView(
+                    model: statsStore,
+                    autoLoad: store.activePanelAutoLoads,
+                    onClose: { store.dismissActivePanelSheet() },
+                    onExported: { message in store.showToast(message) }
+                )
+            }
+        case .diagnostics:
+            DiagnosticsView(
+                store: store,
+                onClose: { store.dismissActivePanelSheet() }
+            )
         }
     }
 }
