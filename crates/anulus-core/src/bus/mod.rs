@@ -9,11 +9,12 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{self, Read, Write},
+    net::Shutdown,
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,9 @@ use subtle::ConstantTimeEq;
 
 const LIMIT: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const RETRY_DELAY: Duration = Duration::from_millis(5);
+const MAX_CONNECTIONS: usize = 32;
 pub const IDENTITY_ENV: [&str; 5] = [
     "ANULUS_BUS_ADDR",
     "ANULUS_SESSION_ID",
@@ -142,10 +146,9 @@ pub fn invoke(
         .strip_prefix("unix://")
         .filter(|path| path.starts_with('/'))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid Anulus bus address"))?;
-    let mut stream = UnixStream::connect(path)?;
-    configure(&stream)?;
+    let stream = connect(Path::new(path))?;
     write_frame(
-        &mut stream,
+        &stream,
         &Request {
             credentials,
             tool,
@@ -153,6 +156,29 @@ pub fn invoke(
         },
     )?;
     read_frame(&stream)
+}
+
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        match UnixStream::connect(path) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionRefused
+                ) && path.exists() =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                thread::sleep(remaining.min(RETRY_DELAY));
+            }
+            result => return result,
+        }
+    }
 }
 
 pub(crate) fn unauthorized() -> Value {
@@ -232,7 +258,7 @@ pub(crate) struct Bus {
 impl Bus {
     pub(crate) fn start(
         registry: Arc<Registry>,
-        handler: impl Fn(Identity, Tool, Value) -> Value + Send + 'static,
+        handler: impl Fn(Identity, Tool, Value) -> Value + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("anulus-bus-")
@@ -241,17 +267,54 @@ impl Bus {
         let path = directory.path().join("bus.sock");
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_signal = stopping.clone();
+        let handler = Arc::new(handler);
         let worker = thread::Builder::new()
             .name("anulus-bus".into())
             .spawn(move || {
-                for stream in listener.incoming() {
-                    if stop_signal.load(Ordering::Acquire) {
-                        break;
+                let mut connections: Vec<(Arc<UnixStream>, JoinHandle<()>)> = Vec::new();
+                while !stop_signal.load(Ordering::Acquire) {
+                    for (_, worker) in
+                        connections.extract_if(.., |(_, worker)| worker.is_finished())
+                    {
+                        let _ = worker.join();
                     }
-                    let Ok(mut stream) = stream else { break };
-                    let _ = serve(&mut stream, &registry, &handler);
+                    if connections.len() == MAX_CONNECTIONS {
+                        thread::park_timeout(RETRY_DELAY);
+                        continue;
+                    }
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            thread::park_timeout(RETRY_DELAY);
+                            continue;
+                        }
+                    };
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    let stream = Arc::new(stream);
+                    let peer = stream.clone();
+                    let registry = registry.clone();
+                    let handler = handler.clone();
+                    if let Ok(worker) = thread::Builder::new()
+                        .name("anulus-bus-request".into())
+                        .spawn(move || {
+                            let _ = serve(&peer, &registry, &*handler);
+                            let _ = peer.shutdown(Shutdown::Both);
+                        })
+                    {
+                        connections.push((stream, worker));
+                    }
+                }
+                for (stream, _) in &connections {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                for (_, worker) in connections {
+                    let _ = worker.join();
                 }
             })?;
         Ok(Self {
@@ -270,19 +333,19 @@ impl Bus {
 impl Drop for Bus {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
-        let _ = UnixStream::connect(&self.path);
+        let _ = fs::remove_file(&self.path);
         if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
             let _ = worker.join();
         }
     }
 }
 
 fn serve(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     registry: &Registry,
     handler: &impl Fn(Identity, Tool, Value) -> Value,
 ) -> io::Result<()> {
-    configure(stream)?;
     let mut request: Request = read_frame(stream)?;
     let response = match registry.authenticate(&mut request) {
         Some(identity) => handler(identity, request.tool, request.arguments),
@@ -291,15 +354,10 @@ fn serve(
     write_frame(stream, &response)
 }
 
-fn configure(stream: &UnixStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))
-}
-
-fn read_frame<T: serde::de::DeserializeOwned>(mut stream: &UnixStream) -> io::Result<T> {
-    let mut line = Vec::new();
-    let mut buffer = [0; 8192];
-    let deadline = Instant::now() + TIMEOUT;
+fn frame_io(
+    deadline: Instant,
+    mut operation: impl FnMut(Duration) -> io::Result<usize>,
+) -> io::Result<usize> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -308,8 +366,29 @@ fn read_frame<T: serde::de::DeserializeOwned>(mut stream: &UnixStream) -> io::Re
                 "bus frame timed out",
             ));
         }
-        stream.set_read_timeout(Some(remaining))?;
-        let count = stream.read(&mut buffer)?;
+        match operation(remaining) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(RETRY_DELAY),
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
+fn read_frame<T: serde::de::DeserializeOwned>(mut stream: &UnixStream) -> io::Result<T> {
+    let mut line = Vec::new();
+    let mut buffer = [0; 8192];
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let count = frame_io(deadline, |remaining| {
+            stream.set_read_timeout(Some(remaining))?;
+            stream.read(&mut buffer)
+        })?;
         let delimiter = buffer[..count].iter().position(|byte| *byte == b'\n');
         let length = delimiter.map_or(count, |index| index + 1);
         if count == 0 || (line.len() + length) as u64 > LIMIT {
@@ -326,7 +405,7 @@ fn read_frame<T: serde::de::DeserializeOwned>(mut stream: &UnixStream) -> io::Re
     }
 }
 
-fn write_frame(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
+fn write_frame(mut stream: &UnixStream, value: &impl Serialize) -> io::Result<()> {
     let mut frame = serde_json::to_vec(value)?;
     frame.push(b'\n');
     if frame.len() as u64 > LIMIT {
@@ -335,5 +414,106 @@ fn write_frame(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()
             "bus frame too large",
         ));
     }
-    stream.write_all(&frame)
+    let deadline = Instant::now() + TIMEOUT;
+    let mut pending = frame.as_slice();
+    while !pending.is_empty() {
+        let count = frame_io(deadline, |remaining| {
+            stream.set_write_timeout(Some(remaining))?;
+            stream.write(pending)
+        })?;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "incomplete bus frame",
+            ));
+        }
+        pending = &pending[count..];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Barrier, mpsc};
+
+    #[test]
+    fn concurrent_clients_finish_while_one_handler_is_waiting() {
+        const CLIENTS: usize = 16;
+        let registry = Arc::new(Registry::default());
+        let credentials = Credentials::issue("session", Role::L1, "workspace").unwrap();
+        registry.register(credentials.clone());
+        let (entered, entry) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        let bus = Bus::start(registry, move |_, _, arguments| {
+            if arguments == json!("slow") {
+                entered.send(()).unwrap();
+                resume.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            }
+            arguments
+        })
+        .unwrap();
+        let path = bus.path.clone();
+        let address = bus.address();
+        thread::scope(|scope| {
+            let slow = scope.spawn(|| {
+                invoke(
+                    &address,
+                    credentials.clone(),
+                    Tool::AnulusStatus,
+                    json!("slow"),
+                )
+            });
+            entry.recv_timeout(TIMEOUT).unwrap();
+
+            let start = Barrier::new(CLIENTS);
+            thread::scope(|scope| {
+                let clients: Vec<_> = (1..CLIENTS)
+                    .map(|index| {
+                        let start = &start;
+                        let address = &address;
+                        let credentials = &credentials;
+                        scope.spawn(move || {
+                            start.wait();
+                            invoke(
+                                address,
+                                credentials.clone(),
+                                Tool::AnulusStatus,
+                                json!(index),
+                            )
+                        })
+                    })
+                    .collect();
+                start.wait();
+                for (index, client) in (1..CLIENTS).zip(clients) {
+                    assert_eq!(client.join().unwrap().unwrap(), json!(index));
+                }
+            });
+            release.send(()).unwrap();
+            assert_eq!(slow.join().unwrap().unwrap(), json!("slow"));
+        });
+        drop(bus);
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(connect(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn shutdown_releases_a_connection_waiting_for_a_frame() {
+        let registry = Arc::new(Registry::default());
+        let credentials = Credentials::issue("session", Role::L1, "workspace").unwrap();
+        registry.register(credentials.clone());
+        let bus = Bus::start(registry, |_, _, arguments| arguments).unwrap();
+        let mut idle = UnixStream::connect(&bus.path).unwrap();
+        idle.write_all(b"{").unwrap();
+        assert_eq!(
+            invoke(&bus.address(), credentials, Tool::AnulusStatus, json!(true)).unwrap(),
+            json!(true)
+        );
+        let started = Instant::now();
+        drop(bus);
+        assert!(started.elapsed() < CONNECT_TIMEOUT);
+        assert!(matches!(idle.read(&mut [0]), Ok(0)));
+    }
 }

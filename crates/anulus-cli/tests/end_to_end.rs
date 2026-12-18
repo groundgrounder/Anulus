@@ -85,23 +85,6 @@ fn rpc(env: &BTreeMap<String, String>, requests: &[Value]) -> Vec<Value> {
 }
 
 fn call(env: &BTreeMap<String, String>, name: &str, args: Value) -> Value {
-    #[cfg(not(target_os = "linux"))]
-    if name == "anulus_status" {
-        // Status sampling can race another local IPC request on macOS. Retry
-        // only a transport failure on this read-only query.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let result = call_once(env, name, args.clone());
-            if result["error_code"] != "ERR_BUS_UNAVAILABLE" || Instant::now() >= deadline {
-                return result;
-            }
-            thread::sleep(Duration::from_millis(15));
-        }
-    }
-    call_once(env, name, args)
-}
-
-fn call_once(env: &BTreeMap<String, String>, name: &str, args: Value) -> Value {
     let response = rpc(
         env,
         &[json!({
