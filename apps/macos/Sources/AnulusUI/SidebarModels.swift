@@ -1,0 +1,376 @@
+import AnulusCore
+import Foundation
+
+/// Monochrome-first session indicator state matching the v3 macOS baseline.
+public enum SidebarSessionVisualState: Equatable, Sendable {
+    case running
+    case attention(reason: AttentionReason)
+    case ready
+    case exited
+
+    public enum AttentionReason: Equatable, Sendable {
+        case approval
+        case waitingReply
+    }
+
+    public var localizedLabel: String {
+        switch self {
+        case .running:
+            return L10n.string("status.running")
+        case .attention(.approval):
+            return L10n.string("status.approval")
+        case .attention(.waitingReply):
+            return L10n.string("status.waiting_reply")
+        case .ready:
+            return L10n.string("status.ready")
+        case .exited:
+            return L10n.string("status.exited")
+        }
+    }
+}
+
+public struct SidebarSessionNode: Identifiable, Equatable, Sendable {
+    public var id: String { session.sessionId }
+    public let session: SessionOverviewInfo
+    public let displayName: String
+    public let visualState: SidebarSessionVisualState
+    public let isReadOnlyLocked: Bool
+    public let unreadCount: UInt64
+    public let tooltip: String
+    public let directChildren: [SidebarSessionNode]
+    public let batches: [SidebarBatchNode]
+
+    public init(
+        session: SessionOverviewInfo,
+        displayName: String,
+        visualState: SidebarSessionVisualState,
+        isReadOnlyLocked: Bool,
+        unreadCount: UInt64,
+        tooltip: String,
+        directChildren: [SidebarSessionNode],
+        batches: [SidebarBatchNode]
+    ) {
+        self.session = session
+        self.displayName = displayName
+        self.visualState = visualState
+        self.isReadOnlyLocked = isReadOnlyLocked
+        self.unreadCount = unreadCount
+        self.tooltip = tooltip
+        self.directChildren = directChildren
+        self.batches = batches
+    }
+}
+
+public struct SidebarBatchNode: Identifiable, Equatable, Sendable {
+    public var id: String { "\(parentSessionId)::\(batchId)" }
+    public let batchId: String
+    public let parentSessionId: String
+    public let taskId: String
+    public let title: String
+    public let progressText: String
+    public let isAllVerify: Bool
+    public let tooltip: String
+    public let children: [SidebarSessionNode]
+
+    public init(
+        batchId: String,
+        parentSessionId: String,
+        taskId: String,
+        title: String,
+        progressText: String,
+        isAllVerify: Bool,
+        tooltip: String,
+        children: [SidebarSessionNode]
+    ) {
+        self.batchId = batchId
+        self.parentSessionId = parentSessionId
+        self.taskId = taskId
+        self.title = title
+        self.progressText = progressText
+        self.isAllVerify = isAllVerify
+        self.tooltip = tooltip
+        self.children = children
+    }
+}
+
+public struct SidebarTaskNode: Identifiable, Equatable, Sendable {
+    public var id: String { "\(workspace)::\(taskId)" }
+    public let workspace: String
+    public let taskId: String
+    public let title: String
+    public let status: TaskStatusInfo
+    public let awaitingApproval: Bool
+    public let canSignOff: Bool
+    public let statusLabel: String
+    public let tooltip: String
+}
+
+public struct SidebarWorkspaceNode: Identifiable, Equatable, Sendable {
+    public var id: String { workspace.id }
+    public let workspace: WorkspaceOverviewInfo
+    public let sessions: [SidebarSessionNode]
+    public let tasks: [SidebarTaskNode]
+}
+
+public struct SidebarTierSection: Identifiable, Equatable, Sendable {
+    public var id: String { title }
+    public let role: RoleInfo
+    public let title: String
+    public let workspaces: [SidebarWorkspaceNode]
+}
+
+/// Projects `HostOverviewInfo` into the calm three-tier sidebar tree with semantic batch grouping.
+public enum SidebarProjection {
+    public static func buildSections(from overview: HostOverviewInfo) -> [SidebarTierSection] {
+        let tiers: [(RoleInfo, String)] = [
+            (.l1, L10n.string("sidebar.tier.l1")),
+            (.l2Interactive, L10n.string("sidebar.tier.l2")),
+            (.l3, L10n.string("sidebar.tier.l3")),
+        ]
+        return tiers.map { role, title in
+            let workspaces = overview.workspaces
+                .filter { $0.role == role }
+                .map { buildWorkspace($0, overview: overview) }
+            return SidebarTierSection(role: role, title: title, workspaces: workspaces)
+        }
+    }
+
+    private static func buildWorkspace(
+        _ workspace: WorkspaceOverviewInfo,
+        overview: HostOverviewInfo
+    ) -> SidebarWorkspaceNode {
+        var workspaceSessions = overview.sessions.filter { $0.workspace == workspace.id }
+        // Exclude sessions that are already displayed as children under an L2 session in the same view,
+        // while keeping top-level L1/L2/manual-L3 and L2_HANDOFF sessions visible under their workspace.
+        let l2SessionIds = Set(
+            overview.sessions
+                .filter { $0.role == .l2Interactive || $0.role == .l2Handoff }
+                .map(\.sessionId)
+        )
+        workspaceSessions.removeAll { session in
+            guard let parentId = session.parentSessionId else { return false }
+            return l2SessionIds.contains(parentId)
+        }
+        workspaceSessions.sort { lhs, rhs in
+            (lhs.role == .l2Handoff ? 1 : 0) < (rhs.role == .l2Handoff ? 1 : 0)
+        }
+
+        let sessionNodes = workspaceSessions.map { session in
+            buildSessionNode(session, overview: overview, isChild: false, includeChildren: workspace.role == .l2Interactive)
+        }
+
+        let tasks = overview.tasks
+            .filter { $0.workspace == workspace.id }
+            .map { task -> SidebarTaskNode in
+                let label = task.derived.awaitingApproval
+                    ? L10n.string("status.approval")
+                    : localizedTaskStatus(task.derived.status)
+                let tip = "\(task.taskId) · \(task.title) · \(label)"
+                return SidebarTaskNode(
+                    workspace: task.workspace,
+                    taskId: task.taskId,
+                    title: task.title,
+                    status: task.derived.status,
+                    awaitingApproval: task.derived.awaitingApproval,
+                    canSignOff: task.derived.status == .needsHuman,
+                    statusLabel: label,
+                    tooltip: tip
+                )
+            }
+
+        return SidebarWorkspaceNode(
+            workspace: workspace,
+            sessions: sessionNodes,
+            tasks: tasks
+        )
+    }
+
+    private static func buildSessionNode(
+        _ session: SessionOverviewInfo,
+        overview: HostOverviewInfo,
+        isChild: Bool,
+        includeChildren: Bool
+    ) -> SidebarSessionNode {
+        let name = sessionDisplayName(session, isChild: isChild)
+        let state = visualState(for: session)
+        let isLocked = session.role == .verify || session.protocol.permissionLocked
+        let unread = session.protocol.pendingInboxCount
+        var tipParts = [name, state.localizedLabel]
+        if isLocked {
+            tipParts.append(L10n.string("permission.read_only"))
+        }
+        if unread > 0 {
+            tipParts.append(L10n.format("sidebar.unread_receipts", Int64(unread)))
+        }
+        let tooltip = tipParts.joined(separator: " · ")
+
+        guard includeChildren else {
+            return SidebarSessionNode(
+                session: session,
+                displayName: name,
+                visualState: state,
+                isReadOnlyLocked: isLocked,
+                unreadCount: unread,
+                tooltip: tooltip,
+                directChildren: [],
+                batches: []
+            )
+        }
+
+        let allChildren = overview.sessions.filter { $0.parentSessionId == session.sessionId }
+        let directChildren = allChildren
+            .filter { $0.batchId == nil }
+            .map { buildSessionNode($0, overview: overview, isChild: true, includeChildren: false) }
+
+        let parentBatches = overview.batches.filter { $0.parentSessionId == session.sessionId }
+        let batchNodes: [SidebarBatchNode] = parentBatches.map { batch in
+            let members = allChildren
+                .filter { $0.batchId == batch.batchId }
+                .map { buildSessionNode($0, overview: overview, isChild: true, includeChildren: false) }
+            let allVerify = !members.isEmpty && members.allSatisfy { $0.session.role == .verify }
+            let prefix = allVerify
+                ? L10n.string("role.verify")
+                : L10n.string("sidebar.batch.parallel")
+            let title = "\(prefix) · \(batch.taskId)"
+            let progress = "\(batch.completed)/\(batch.total)"
+            let tip = allVerify
+                ? L10n.format("sidebar.batch.verify_tooltip", batch.taskId, Int64(batch.total))
+                : L10n.format("sidebar.batch.parallel_tooltip", batch.taskId, Int64(batch.total))
+            return SidebarBatchNode(
+                batchId: batch.batchId,
+                parentSessionId: batch.parentSessionId,
+                taskId: batch.taskId,
+                title: title,
+                progressText: progress,
+                isAllVerify: allVerify,
+                tooltip: tip,
+                children: members
+            )
+        }
+
+        return SidebarSessionNode(
+            session: session,
+            displayName: name,
+            visualState: state,
+            isReadOnlyLocked: isLocked,
+            unreadCount: unread,
+            tooltip: tooltip,
+            directChildren: directChildren,
+            batches: batchNodes
+        )
+    }
+
+    public static func visualState(for session: SessionOverviewInfo) -> SidebarSessionVisualState {
+        if !session.protocol.pendingApprovals.isEmpty {
+            return .attention(reason: .approval)
+        }
+        if session.waitingReply {
+            return .attention(reason: .waitingReply)
+        }
+        if session.protocol.exit != nil || session.protocol.state == .exited {
+            return .exited
+        }
+        switch session.protocol.state {
+        case .ready:
+            return .ready
+        case .starting, .handshaking, .opening, .running, .awaitingApproval, .cancelling, .closing:
+            return .running
+        case .exited:
+            return .exited
+        }
+    }
+
+    public static func sessionDisplayName(_ session: SessionOverviewInfo, isChild: Bool) -> String {
+        if let custom = session.label?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        if session.role == .l2Handoff {
+            let detail: String? = isChild
+                ? session.workspace
+                : (session.handoffOrigin ?? session.taskId)
+            if let detail, !detail.isEmpty {
+                return "\(L10n.string("role.handoff")) · \(detail)"
+            }
+            return L10n.string("role.handoff")
+        }
+        if let task = session.taskId, !task.isEmpty {
+            if session.role == .verify {
+                return "\(L10n.string("role.verify")) · \(task)"
+            }
+            if isChild {
+                let leaf = URL(fileURLWithPath: session.cwd).lastPathComponent
+                if !leaf.isEmpty {
+                    return "\(task) · \(leaf)"
+                }
+            }
+            return task
+        }
+        return session.engine
+    }
+
+    public static func localizedTaskStatus(_ status: TaskStatusInfo) -> String {
+        switch status {
+        case .pending: return L10n.string("status.pending")
+        case .running: return L10n.string("status.running")
+        case .pendingVerification: return L10n.string("status.pending_verification")
+        case .rework: return L10n.string("status.rework")
+        case .needsHuman: return L10n.string("status.needs_human")
+        case .blocked: return L10n.string("status.blocked")
+        case .completed: return L10n.string("status.completed")
+        }
+    }
+
+    public static func localizedRole(_ role: RoleInfo) -> String {
+        switch role {
+        case .l1: return L10n.string("sidebar.tier.l1")
+        case .l2Interactive: return L10n.string("sidebar.tier.l2")
+        case .l2Handoff: return L10n.string("role.handoff")
+        case .l3: return L10n.string("sidebar.tier.l3")
+        case .verify: return L10n.string("role.verify")
+        }
+    }
+
+    public static func formatRelativeHistoryTime(
+        updatedAtMs: Int64,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let diffSecs = max(0, (nowMs - updatedAtMs) / 1000)
+        if diffSecs < 60 {
+            return L10n.string("history.time.just_now")
+        }
+        if diffSecs < 3600 {
+            return L10n.format("history.time.minutes_ago", diffSecs / 60)
+        }
+        let date = Date(timeIntervalSince1970: TimeInterval(updatedAtMs) / 1000.0)
+        if calendar.isDateInToday(date) {
+            if diffSecs < 3 * 3600 {
+                return L10n.format("history.time.hours_ago", diffSecs / 3600)
+            }
+            let comps = calendar.dateComponents([.hour, .minute], from: date)
+            let hhmm = String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
+            return "\(L10n.string("history.time.today")) \(hhmm)"
+        }
+        if calendar.isDateInYesterday(date) {
+            return L10n.string("history.time.yesterday")
+        }
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        if sameYear {
+            return String(format: "%02d-%02d", comps.month ?? 1, comps.day ?? 1)
+        }
+        return String(format: "%04d-%02d-%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    public static func formatFileSize(_ bytes: Int64) -> String {
+        if bytes < 1024 {
+            return "\(bytes) B"
+        }
+        if bytes < 1024 * 1024 {
+            return "\(max(1, bytes / 1024)) KB"
+        }
+        let mb = Double(bytes) / (1024.0 * 1024.0)
+        return String(format: "%.1f MB", mb)
+    }
+}

@@ -1,0 +1,181 @@
+import AnulusCore
+import Foundation
+
+/// Humanized, secret-free error presentation for protocol runtime and host FFI failures.
+public struct LocalizedSessionError: Equatable, Sendable {
+    public let message: String
+    public let retryable: Bool
+
+    public init(message: String, retryable: Bool) {
+        self.message = message
+        self.retryable = retryable
+    }
+}
+
+public enum ErrorLocalizer {
+    public static func localizeProtocolError(code: String) -> LocalizedSessionError {
+        let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch normalized {
+        case "SpawnFailed":
+            return LocalizedSessionError(
+                message: L10n.string("error.spawn_failed"),
+                retryable: true
+            )
+        case "TransportClosed":
+            return LocalizedSessionError(
+                message: L10n.string("error.transport_closed"),
+                retryable: true
+            )
+        case "Timeout":
+            return LocalizedSessionError(
+                message: L10n.string("error.timeout"),
+                retryable: true
+            )
+        case "ResumeUnavailable":
+            return LocalizedSessionError(
+                message: L10n.string("error.resume_unavailable"),
+                retryable: true
+            )
+        case "TurnBusy":
+            return LocalizedSessionError(
+                message: L10n.string("error.turn_busy"),
+                retryable: false
+            )
+        case "UnsupportedCapability":
+            return LocalizedSessionError(
+                message: L10n.string("error.unsupported_capability"),
+                retryable: false
+            )
+        case "ProtocolError", "InvalidFrame":
+            return LocalizedSessionError(
+                message: L10n.string("error.protocol"),
+                retryable: true
+            )
+        case "InvalidConfig":
+            return LocalizedSessionError(
+                message: L10n.string("error.invalid_config"),
+                retryable: true
+            )
+        case "InvalidInput":
+            return LocalizedSessionError(
+                message: L10n.string("error.invalid_input"),
+                retryable: false
+            )
+        case "QueueFull":
+            return LocalizedSessionError(
+                message: L10n.string("error.queue_full"),
+                retryable: false
+            )
+        case "ApprovalExpired":
+            return LocalizedSessionError(
+                message: L10n.string("error.approval_expired"),
+                retryable: false
+            )
+        default:
+            return LocalizedSessionError(
+                message: L10n.string("error.generic"),
+                retryable: true
+            )
+        }
+    }
+
+    public static func localizeHostError(_ error: Error) -> LocalizedSessionError {
+        if let ffiError = error as? AnulusFfiError {
+            switch ffiError {
+            case let .Guardrail(code, _, _):
+                return localizeGuardrailCode(code)
+            case let .Invalid(message):
+                return localizeRawHostError(message)
+            case let .Operation(message):
+                return localizeRawHostError(message)
+            case .Closed:
+                return LocalizedSessionError(
+                    message: L10n.string("error.transport_closed"),
+                    retryable: true
+                )
+            }
+        }
+        return localizeRawHostError(error.localizedDescription)
+    }
+
+    public static func localizeGuardrailCode(_ code: String) -> LocalizedSessionError {
+        switch code {
+        case "ERR_WORKSPACE_LOCKED":
+            return LocalizedSessionError(
+                message: L10n.string("error.workspace_locked"),
+                retryable: false
+            )
+        case "ERR_DIRTY_WORKTREE":
+            return LocalizedSessionError(
+                message: L10n.string("error.dirty_worktree"),
+                retryable: false
+            )
+        case "ERR_ROLE_FORBIDDEN":
+            return LocalizedSessionError(
+                message: L10n.string("error.role_forbidden"),
+                retryable: false
+            )
+        case "ERR_HUMAN_GATE_REQUIRED":
+            return LocalizedSessionError(
+                message: L10n.string("error.human_gate_required"),
+                retryable: false
+            )
+        default:
+            return LocalizedSessionError(
+                message: L10n.string("error.generic"),
+                retryable: false
+            )
+        }
+    }
+
+    public static func localizeRawHostError(_ raw: String) -> LocalizedSessionError {
+        let lower = raw.lowercased()
+        if lower.contains("spawnfailed")
+            || lower.contains("executable not found")
+            || lower.contains("no such file or directory") {
+            return LocalizedSessionError(message: L10n.string("error.spawn_failed"), retryable: true)
+        }
+        if lower.contains("transportclosed")
+            || lower.contains("no longer active")
+            || lower.contains("is closing")
+            || lower.contains("host is closed") {
+            return LocalizedSessionError(message: L10n.string("error.transport_closed"), retryable: true)
+        }
+        if lower.contains("timeout") {
+            return LocalizedSessionError(message: L10n.string("error.timeout"), retryable: true)
+        }
+        if lower.contains("resumeunavailable") || lower.contains("external session id") {
+            return LocalizedSessionError(message: L10n.string("error.resume_unavailable"), retryable: true)
+        }
+        if lower.contains("turnbusy") {
+            return LocalizedSessionError(message: L10n.string("error.turn_busy"), retryable: false)
+        }
+        if lower.contains("unsupportedcapability")
+            || lower.contains("read-only session permission")
+            || lower.contains("approval policy is set to never") {
+            return LocalizedSessionError(message: L10n.string("error.unsupported_capability"), retryable: false)
+        }
+        if lower.contains("protocolerror") || lower.contains("invalidframe") {
+            return LocalizedSessionError(message: L10n.string("error.protocol"), retryable: true)
+        }
+        if lower.contains("invalidconfig") || lower.contains("not ready") {
+            return LocalizedSessionError(message: L10n.string("error.invalid_config"), retryable: true)
+        }
+        if lower.contains("queuefull") || lower.contains("full inbox") {
+            return LocalizedSessionError(message: L10n.string("error.queue_full"), retryable: false)
+        }
+        if lower.contains("invalidinput") || lower.contains("invalid protocol input") {
+            return LocalizedSessionError(message: L10n.string("error.invalid_input"), retryable: false)
+        }
+        if lower.contains("approvalexpired") || lower.contains("approval is no longer pending") {
+            return LocalizedSessionError(message: L10n.string("error.approval_expired"), retryable: false)
+        }
+        if lower.contains("missing engine") || lower.contains("unknown engine") {
+            return LocalizedSessionError(
+                message: L10n.string("error.history_missing_engine"),
+                retryable: false
+            )
+        }
+        return LocalizedSessionError(message: L10n.string("error.generic"), retryable: true)
+    }
+}
