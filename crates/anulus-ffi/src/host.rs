@@ -107,18 +107,8 @@ struct OpenHost {
 impl OpenHost {
     fn choices(&self) -> HostChoicesInfo {
         HostChoicesInfo {
-            profiles: self
-                .profiles
-                .iter()
-                .cloned()
-                .map(|text| self.filter.text(text))
-                .collect(),
-            engines: self
-                .host
-                .configured_engines()
-                .into_keys()
-                .map(|text| self.filter.text(text))
-                .collect(),
+            profiles: self.profiles.clone(),
+            engines: self.host.configured_engines().into_keys().collect(),
         }
     }
 

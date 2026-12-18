@@ -157,23 +157,57 @@ pub struct RuntimeOutputFilter {
 }
 
 impl RuntimeOutputFilter {
-    fn remember_config(
-        &self,
-        settings: &crate::RuntimeSettings,
-        engines: &BTreeMap<String, crate::config::EngineConfig>,
-    ) {
-        let configured = engines
+    fn remember_config(&self, config: &Config) {
+        let configured = config
+            .engines
             .values()
-            .flat_map(|engine| engine.protocol_env.values());
-        let proxies = settings
-            .proxy
-            .profiles
-            .values()
-            .flat_map(|proxy| proxy.env.values());
+            .flat_map(|engine| &engine.protocol_env);
+        let proxies = config.proxy.profiles.values().flat_map(|proxy| &proxy.env);
         let mut secrets = self.secrets.write().unwrap();
-        for value in configured.chain(proxies).filter(|value| !value.is_empty()) {
-            secrets.insert(value.clone());
-            remember_proxy_parts(&mut secrets, value);
+        for (name, value) in proxies {
+            if !name.eq_ignore_ascii_case("NO_PROXY") {
+                remember_proxy_url(&mut secrets, value);
+            }
+        }
+        for (name, value) in configured {
+            if name == "ANULUS_SESSION_TOKEN" {
+                if !value.is_empty() {
+                    secrets.insert(value.clone());
+                }
+                continue;
+            }
+            if name.eq_ignore_ascii_case("NO_PROXY") || !specific_secret(value) {
+                continue;
+            }
+            let parts = url_authority(value).and_then(url_credentials);
+            let name = name.to_ascii_uppercase();
+            if parts.is_some() || SENSITIVE_ENV_WORDS.iter().any(|word| name.contains(word)) {
+                secrets.insert(value.clone());
+                remember_url_credentials(&mut secrets, parts);
+            }
+        }
+    }
+
+    fn remember_environment(&self, environment: impl IntoIterator<Item = (OsString, OsString)>) {
+        let mut secrets = self.secrets.write().unwrap();
+        for (name, value) in environment {
+            let Some(value) = value.to_str().filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            let name = name.as_encoded_bytes();
+            if name == b"ANULUS_SESSION_TOKEN" {
+                secrets.insert(value.into());
+            } else if [
+                b"HTTP_PROXY".as_slice(),
+                b"HTTPS_PROXY",
+                b"FTP_PROXY",
+                b"ALL_PROXY",
+            ]
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+            {
+                remember_proxy_url(&mut secrets, value);
+            }
         }
     }
 
@@ -227,19 +261,60 @@ impl RuntimeOutputFilter {
     }
 }
 
-fn remember_proxy_parts(secrets: &mut BTreeSet<String>, value: &str) {
-    let Some((scheme, location)) = value.split_once("://") else {
-        return;
-    };
-    if !matches!(
-        scheme,
-        "http" | "https" | "socks4" | "socks5" | "socks5h" | "ftp"
-    ) {
-        return;
+const SENSITIVE_ENV_WORDS: [&str; 9] = [
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASS",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+    "PRIVATE",
+    "PROXY",
+];
+
+fn specific_secret(value: &str) -> bool {
+    let value = value.trim();
+    value.chars().take(6).count() == 6
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "true" | "false" | "default" | "enabled" | "disabled" | "none" | "null"
+        )
+}
+
+fn url_authority(value: &str) -> Option<&str> {
+    let (scheme, location) = value.split_once("://")?;
+    if !scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        || !scheme
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"+.-".contains(&ch))
+    {
+        return None;
     }
-    let authority = location.split(['/', '?', '#']).next().unwrap_or_default();
-    if let Some((credentials, _)) = authority.rsplit_once('@') {
-        for part in credentials.splitn(2, ':').filter(|part| !part.is_empty()) {
+    location
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|authority| !authority.is_empty())
+}
+
+fn url_credentials(authority: &str) -> Option<&str> {
+    let (credentials, host) = authority.rsplit_once('@')?;
+    (!credentials.is_empty() && !host.is_empty()).then_some(credentials)
+}
+
+fn remember_proxy_url(secrets: &mut BTreeSet<String>, value: &str) {
+    if let Some(authority) = url_authority(value) {
+        secrets.insert(value.into());
+        remember_url_credentials(secrets, url_credentials(authority));
+    }
+}
+
+fn remember_url_credentials(secrets: &mut BTreeSet<String>, credentials: Option<&str>) {
+    for part in credentials
+        .into_iter()
+        .flat_map(|value| value.splitn(2, ':'))
+    {
+        if part.chars().take(4).count() == 4 {
             secrets.insert(part.into());
         }
     }
@@ -287,9 +362,12 @@ impl AnulusHost {
             })
             .transpose()?;
         let registry = Arc::new(Registry::default());
+        let output_filter = Arc::new(RuntimeOutputFilter::default());
+        output_filter.remember_config(&config);
+        output_filter.remember_environment(std::env::vars_os());
         let state = Arc::new(Mutex::new(State {
             config,
-            output_filter: None,
+            output_filter,
             options,
             registry: registry.clone(),
             bus_address: String::new(),
@@ -338,30 +416,9 @@ impl AnulusHost {
     }
 
     pub fn runtime_output_filter(&self) -> Arc<RuntimeOutputFilter> {
-        let mut state = self.state.lock().unwrap();
-        if let Some(filter) = &state.output_filter {
-            filter.remember_config(&state.config.runtime_settings(), &state.config.engines);
-            return filter.clone();
-        }
-        let filter = Arc::new(RuntimeOutputFilter::default());
-        filter.remember_config(&state.config.runtime_settings(), &state.config.engines);
-        let mut secrets = filter.secrets.write().unwrap();
-        for (name, value) in std::env::vars_os() {
-            let name = name.as_encoded_bytes();
-            if (name.eq_ignore_ascii_case(b"HTTP_PROXY")
-                || name.eq_ignore_ascii_case(b"HTTPS_PROXY")
-                || name.eq_ignore_ascii_case(b"FTP_PROXY")
-                || name.eq_ignore_ascii_case(b"ALL_PROXY")
-                || name == b"ANULUS_SESSION_TOKEN")
-                && let Some(value) = value.to_str().filter(|value| !value.is_empty())
-            {
-                secrets.insert(value.into());
-                remember_proxy_parts(&mut secrets, value);
-            }
-        }
-        drop(secrets);
-        state.output_filter = Some(filter.clone());
-        filter
+        let state = self.state.lock().unwrap();
+        state.output_filter.remember_config(&state.config);
+        state.output_filter.clone()
     }
 
     pub fn bus_address(&self) -> String {
@@ -764,7 +821,7 @@ type ExitedSession = (SessionOverview, Vec<HostSessionEvent>);
 
 struct State {
     config: Config,
-    output_filter: Option<Arc<RuntimeOutputFilter>>,
+    output_filter: Arc<RuntimeOutputFilter>,
     options: HostOptions,
     registry: Arc<Registry>,
     bus_address: String,
@@ -820,14 +877,12 @@ impl State {
             HostError::invalid(format!("engine {} is no longer configured", stack.engine))
         })?;
         let credentials = Credentials::issue(id, role, workspace).map_err(HostError::operation)?;
-        if let Some(filter) = &self.output_filter {
-            filter.remember_config(&self.config.runtime_settings(), &self.config.engines);
-            filter
-                .secrets
-                .write()
-                .unwrap()
-                .insert(credentials.token().into());
-        }
+        self.output_filter.remember_config(&self.config);
+        self.output_filter
+            .secrets
+            .write()
+            .unwrap()
+            .insert(credentials.token().into());
         let mut env = credentials.environment(&self.bus_address);
         let skill = match role {
             Role::L1 => "level1-core",
@@ -1276,3 +1331,67 @@ fn current_date() -> chrono::NaiveDate {
 
 #[cfg(test)]
 mod gui_tests;
+
+#[cfg(test)]
+mod output_filter_tests {
+    use super::*;
+
+    #[test]
+    fn remembers_credentials_and_keeps_ordinary_environment_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Config::parse(
+            r#"
+[level1]
+id = "root"
+path = "."
+
+[engines.fixture]
+program = "example"
+protocol = "acp"
+
+[engines.fixture.protocol_env]
+NO_COLOR = "1"
+RUST_LOG = "info"
+CI = "true"
+PRIVATE_KEY = "abc"
+AUTH_MODE = "disabled"
+example_api_key = "fixture-engine-key"
+SERVICE_ENDPOINT = "git+ssh://fixture-service-user:fixture-service-password@service.invalid"
+
+[proxy.profiles.fixture.env]
+HTTP_PROXY = "socks5://bob:fixture-proxy-password@proxy.invalid"
+NO_PROXY = "internal.example"
+PROXY_MODE = "automatic"
+"#,
+            directory.path(),
+            directory.path(),
+        )
+        .unwrap();
+        let filter = RuntimeOutputFilter::default();
+        filter.remember_config(&config);
+        filter.remember_environment(
+            [
+                ("ANULUS_SESSION_TOKEN", "xYz"),
+                ("https_proxy", "http://proxy.invalid"),
+                ("all_proxy", "127.0.0.1:8080"),
+                ("no_proxy", "service.invalid"),
+            ]
+            .map(|(key, value)| (key.into(), value.into())),
+        );
+
+        for secret in [
+            "xYz",
+            "fixture-engine-key",
+            "git+ssh://fixture-service-user:fixture-service-password@service.invalid",
+            "fixture-service-user",
+            "fixture-service-password",
+            "socks5://bob:fixture-proxy-password@proxy.invalid",
+            "fixture-proxy-password",
+            "http://proxy.invalid",
+        ] {
+            assert_eq!(filter.text(secret.into()), "[redacted]");
+        }
+        let ordinary = "Step 1: info is true. abc disabled automatic bob internal.example service.invalid 127.0.0.1:8080";
+        assert_eq!(filter.text(ordinary.into()), ordinary);
+    }
+}

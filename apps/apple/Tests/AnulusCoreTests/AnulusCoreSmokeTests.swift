@@ -55,7 +55,7 @@ struct AnulusCoreSmokeTests {
         let host = try fixture.open()
         defer { host.closeHost() }
         #expect(try host.choices().engines == ["sample"])
-        #expect(try host.overview().workspaces.map(\.id).contains("area"))
+        #expect(try host.overview().workspaces.map(\.id).contains(HostFixture.workspace))
         #expect(try validateConfigFile(configPath: fixture.config.path, homeDir: fixture.root.path).engineCount == 1)
         let address = try host.busAddress()
         let session = try host.openSession(request: fixture.request)
@@ -79,11 +79,37 @@ struct AnulusCoreSmokeTests {
         let credentials = try Data(contentsOf: fixture.root.appending(path: "credentials/\(session).cred"))
         let identity = try #require(JSONSerialization.jsonObject(with: credentials) as? [String: String])
         let token = try #require(identity["ANULUS_SESSION_TOKEN"])
+        let split = token.index(token.startIndex, offsetBy: token.count / 2)
+        let secrets = [token, HostFixture.engineValue, HostFixture.proxyURL, "fixture-proxy-secret", "fixture-proxy-user"]
+        let tokenParts = [String(token[..<split]), String(token[split...])]
+        func isRedacted(_ text: String) -> Bool {
+            (secrets + tokenParts).allSatisfy { !text.contains($0) }
+        }
         let runtimeText = String(describing: privacyEvents)
-        let redacted = [token, HostFixture.engineValue, HostFixture.proxyURL, "fixture-proxy-secret"].allSatisfy { !runtimeText.contains($0) }
-        #expect(redacted)
-        let hasMarker = runtimeText.contains("[redacted]")
-        #expect(hasMarker)
+        #expect(isRedacted(runtimeText))
+        let reply = privacyEvents.compactMap { event -> String? in
+            if case let .textDelta(_, _, text) = event { text } else { nil }
+        }.joined()
+        #expect(reply.contains("token: [redacted]"))
+        #expect(reply.contains("Step 1: info is true"))
+        let thought = privacyEvents.compactMap { event -> String? in
+            if case let .thoughtDelta(_, _, text) = event { text } else { nil }
+        }.joined()
+        #expect(thought == "environment: [redacted]")
+        let overview = try host.overview()
+        let liveSession = try #require(overview.sessions.first { $0.sessionId == session })
+        #expect(liveSession.workspace == HostFixture.workspace)
+        #expect(liveSession.cwd == fixture.root.appending(path: HostFixture.workspace).path)
+        #expect(liveSession.protocol.controls.currentModelId == "sample-v2")
+        #expect(isRedacted(String(describing: overview)))
+        let snapshot = try host.subscribeSessionEvents(sessionId: session).initialEvents()
+        #expect(isRedacted(String(describing: snapshot)))
+        let secretTranscript = encodeTranscriptJson(entries: [.user(text: secrets.joined(separator: " "))])
+        try host.saveSessionTranscript(sessionId: session, json: secretTranscript)
+        let loadedTranscript = try host.loadSessionTranscript(sessionId: session)
+        let scrubbedTranscript = try #require(loadedTranscript)
+        #expect(isRedacted(scrubbedTranscript))
+        #expect(scrubbedTranscript.contains("[redacted]"))
         try fixture.waitForState(.ready, host: host, session: session)
         try host.submitTurn(sessionId: session, text: #"MCP ["anulus_status",{}]"#)
         let mcp = try eventsThroughFinish(stream)
@@ -120,8 +146,10 @@ struct AnulusCoreSmokeTests {
 
         let reopened = try fixture.open()
         defer { reopened.closeHost() }
-        let history = try reopened.listSessionHistory(workspace: "area")
-        #expect(history.contains { $0.sessionId == session && $0.title == "Saved in Swift" && $0.hasTranscript })
+        let history = try reopened.listSessionHistory(workspace: HostFixture.workspace)
+        #expect(history.contains {
+            $0.sessionId == session && $0.workspace == HostFixture.workspace && $0.title == "Saved in Swift" && $0.hasTranscript
+        })
         #expect(try reopened.loadSessionTranscript(sessionId: session) == transcript)
         #expect(try reopened.resumeHistorySession(historySessionId: session, request: fixture.request) == session)
         try fixture.waitForState(.ready, host: reopened, session: session)
@@ -129,7 +157,7 @@ struct AnulusCoreSmokeTests {
 
         let settings = try reopened.runtimeSettings()
         var engines = try reopened.configuredEngines()
-        #expect(engines.first?.protocolEnv["EXAMPLE_ENGINE_VALUE"] == HostFixture.engineValue)
+        #expect(engines.first?.protocolEnv["EXAMPLE_API_KEY"] == HostFixture.engineValue)
         #expect(settings.proxyToml.contains(HostFixture.proxyURL))
         let update = RuntimeSettingsUpdateInput(
             confirmBeforeDispatch: true,
@@ -145,7 +173,7 @@ struct AnulusCoreSmokeTests {
         #expect(saved.externalEditor == ["example-editor", "--wait"])
         let savedBytes = try Data(contentsOf: fixture.config)
         #expect(throws: AnulusFfiError.self) { try reopened.saveSettingsAndEngines(settings: update, engines: []) }
-        engines[0].protocolEnv["EXAMPLE_ENGINE_VALUE"] = "candidate-fixture-secret\0"
+        engines[0].protocolEnv["EXAMPLE_API_KEY"] = "candidate-fixture-secret\0"
         do {
             _ = try reopened.saveSettingsAndEngines(settings: update, engines: engines)
             Issue.record("invalid engine environment was accepted")
@@ -155,10 +183,10 @@ struct AnulusCoreSmokeTests {
         }
         #expect(try Data(contentsOf: fixture.config) == savedBytes)
 
-        _ = try reopened.recordHumanEvent(workspace: "area", taskId: "SAMPLE", kind: .manualOverride, reportPath: nil, artifactVersion: nil, summary: "Swift receipt")
+        _ = try reopened.recordHumanEvent(workspace: HostFixture.workspace, taskId: "SAMPLE", kind: .manualOverride, reportPath: nil, artifactVersion: nil, summary: "Swift receipt")
         let row = #"{"ts":"2026-01-01T00:00:00Z","event_id":"sample-run","host":"swift-test","task_id":"SAMPLE","role":"L3","event":"delivered","summary":"Swift receipt"}"#
-        try Data((row + "\n").utf8).write(to: fixture.root.appending(path: "area/runs/sample.jsonl"))
-        let report = try reopened.statsReport(workspace: "area", hostFilter: "swift-test")
+        try Data((row + "\n").utf8).write(to: fixture.root.appending(path: "\(HostFixture.workspace)/runs/sample.jsonl"))
+        let report = try reopened.statsReport(workspace: HostFixture.workspace, hostFilter: "swift-test")
         #expect(report.runs.contains { $0.taskId == "SAMPLE" && $0.summary == "Swift receipt" })
         #expect(try reopened.exportStats(format: .json, workspace: nil, hostFilter: nil).contains(#""overall""#))
         #expect(try reopened.exportStats(format: .csv, workspace: nil, hostFilter: nil).hasPrefix("view,group,"))
@@ -248,6 +276,7 @@ private final class TemporaryDirectory {
 private struct HostFixture {
     static let engineValue = "fixture-engine-value"
     static let proxyURL = "http://fixture-proxy-user:fixture-proxy-secret@127.0.0.1:9"
+    static let workspace = "area1-info-true"
 
     let directory: TemporaryDirectory
     let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in path.deletingLastPathComponent() }
@@ -255,7 +284,7 @@ private struct HostFixture {
     var config: URL { root.appending(path: "config.toml") }
     var request: SessionRequestInput {
         SessionRequestInput(
-            role: .l2Interactive, workspace: "area", profile: "general",
+            role: .l2Interactive, workspace: Self.workspace, profile: "general",
             stackOverride: [], modelOverride: nil, proxyOverride: .followRules,
             label: nil, permissionMode: nil
         )
@@ -263,14 +292,16 @@ private struct HostFixture {
 
     init() throws {
         directory = try TemporaryDirectory()
-        for path in ["root", "area", "skills", "bin", "credentials"] {
+        for path in ["root", Self.workspace, "skills", "bin", "credentials"] {
             try FileManager.default.createDirectory(at: root.appending(path: path), withIntermediateDirectories: false)
         }
         let mock = root.appending(path: "mock_protocol_engine.py")
-        try FileManager.default.copyItem(
-            at: repository.appending(path: "crates/anulus-cli/tests/fixtures/mock_protocol_engine.py"),
-            to: mock
+        let mockSource = try String(
+            contentsOf: repository.appending(path: "crates/anulus-cli/tests/fixtures/mock_protocol_engine.py"),
+            encoding: .utf8
         )
+        try mockSource.replacingOccurrences(of: "EXAMPLE_ENGINE_VALUE", with: "EXAMPLE_API_KEY")
+            .write(to: mock, atomically: true, encoding: .utf8)
         let runner = root.appending(path: "bin/example-agent")
         try Data("#!/bin/sh\nexec python3 \"$@\"\n".utf8).write(to: runner)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runner.path)
@@ -280,8 +311,8 @@ private struct HostFixture {
         path = "root"
 
         [[level2]]
-        id = "area"
-        path = "area"
+        id = "\(Self.workspace)"
+        path = "\(Self.workspace)"
 
         [engines.sample]
         program = "example-agent"
@@ -299,7 +330,11 @@ private struct HostFixture {
         protocol_permission_mode = "interactive"
 
         [engines.sample.protocol_env]
-        EXAMPLE_ENGINE_VALUE = "\(Self.engineValue)"
+        EXAMPLE_API_KEY = "\(Self.engineValue)"
+        EXAMPLE_MODEL_TOKEN = "sample-v2"
+        NO_COLOR = "1"
+        RUST_LOG = "info"
+        CI = "true"
 
         [profiles]
         general = [{engine = "sample"}]

@@ -9,6 +9,7 @@ use std::{
 
 const ENGINE_VALUE: &str = "offline-engine-secret";
 const PROXY_URL: &str = "http://offline-user:offline-proxy-secret@127.0.0.1:9";
+const WORKSPACE: &str = "area1-info-true";
 
 struct Fixture {
     _owned: tempfile::TempDir,
@@ -19,13 +20,14 @@ impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        for name in ["root", "area", "skills", "credentials"] {
+        for name in ["root", WORKSPACE, "skills", "credentials"] {
             fs::create_dir(root.join(name)).unwrap();
         }
         let mock = root.join("mock_protocol_engine.py");
         fs::write(
             &mock,
-            include_str!("../../anulus-cli/tests/fixtures/mock_protocol_engine.py"),
+            include_str!("../../anulus-cli/tests/fixtures/mock_protocol_engine.py")
+                .replace("EXAMPLE_ENGINE_VALUE", "EXAMPLE_API_KEY"),
         )
         .unwrap();
         let credentials = root.join("credentials");
@@ -36,8 +38,8 @@ id = "root"
 path = "root"
 
 [[level2]]
-id = "area"
-path = "area"
+id = "{WORKSPACE}"
+path = "{WORKSPACE}"
 
 [engines.example]
 program = "python3"
@@ -55,7 +57,11 @@ protocol_env_unset = ["EXAMPLE_UNSET"]
 enforce_landlock = false
 
 [engines.example.protocol_env]
-EXAMPLE_ENGINE_VALUE = "{ENGINE_VALUE}"
+EXAMPLE_API_KEY = "{ENGINE_VALUE}"
+EXAMPLE_MODEL_TOKEN = "sample-v2"
+NO_COLOR = "1"
+RUST_LOG = "info"
+CI = "true"
 
 [engines.review]
 program = "python3"
@@ -101,7 +107,7 @@ profile = "example"
     fn request() -> SessionRequestInput {
         SessionRequestInput {
             role: RoleInfo::L2Interactive,
-            workspace: "area".into(),
+            workspace: WORKSPACE.into(),
             profile: "general".into(),
             stack_override: Vec::new(),
             model_override: None,
@@ -256,7 +262,7 @@ fn lifecycle_controls_approvals_queue_and_history_survive_reopen() {
     assert!(!socket.exists() && !socket.parent().unwrap().exists());
 
     let host = fixture.host();
-    let history = host.list_session_history(Some("area".into())).unwrap();
+    let history = host.list_session_history(Some(WORKSPACE.into())).unwrap();
     assert!(history.iter().any(|entry| entry.session_id == session
         && entry.title == "Saved title"
         && entry.has_transcript));
@@ -293,7 +299,16 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
     )
     .unwrap();
     let token = credentials["ANULUS_SESSION_TOKEN"].as_str().unwrap();
-    let secrets = [token, ENGINE_VALUE, PROXY_URL, "offline-proxy-secret"];
+    let split = token.len() / 2;
+    let secrets = [
+        token,
+        &token[..split],
+        &token[split..],
+        ENGINE_VALUE,
+        PROXY_URL,
+        "offline-proxy-secret",
+        "offline-user",
+    ];
     let clean = |content: &str| secrets.iter().all(|secret| !content.contains(secret));
 
     host.submit_turn(session.clone(), "FFI_SECRETS".into())
@@ -301,11 +316,51 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
     let events = finish(&stream);
     let visible = format!("{events:?}");
     assert!(clean(&visible));
-    assert!(visible.matches("[redacted]").count() >= 2);
-    assert!(events.iter().any(|event| matches!(event, HostSessionEventInfo::TextDelta { text, .. } if text.contains("synthetic output complete"))));
+    let reply: String = events
+        .iter()
+        .filter_map(|event| match event {
+            HostSessionEventInfo::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(reply.contains("token: [redacted]"));
+    assert!(reply.contains("Step 1: info is true"));
+    let thoughts: String = events
+        .iter()
+        .filter_map(|event| match event {
+            HostSessionEventInfo::ThoughtDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thoughts, "environment: [redacted]");
+    let state = host.overview().unwrap();
+    let overview_session = state
+        .sessions
+        .iter()
+        .find(|item| item.session_id == session)
+        .unwrap();
+    assert_eq!(overview_session.workspace, WORKSPACE);
+    assert_eq!(
+        Path::new(&overview_session.cwd),
+        fixture.root.join(WORKSPACE)
+    );
+    assert!(
+        state
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == WORKSPACE)
+    );
+    let controls = host.session_controls(session.clone()).unwrap().unwrap();
+    assert_eq!(controls.current_model_id.as_deref(), Some("sample-v2"));
+    assert!(
+        controls
+            .models
+            .iter()
+            .any(|model| model.id == "sample-v2" && model.name == "[redacted]")
+    );
     let overview = format!(
         "{:?}{:?}{:?}{:?}",
-        host.overview().unwrap(),
+        state,
         host.session_protocol(session.clone()).unwrap(),
         host.session_observability(session.clone()).unwrap(),
         host.session_replayed_entries(session.clone()).unwrap()
@@ -317,7 +372,28 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
         .initial_events();
     assert!(clean(&format!("{snapshot:?}")));
 
-    let secret_text = secrets.join(" ");
+    let secret_text = [
+        token,
+        ENGINE_VALUE,
+        PROXY_URL,
+        "offline-proxy-secret",
+        "offline-user",
+    ]
+    .join(" ");
+    host.submit_turn(session.clone(), "DEMO_HOLD".into())
+        .unwrap();
+    wait_state(&host, &session, SessionStateInfo::Running);
+    host.submit_turn(session.clone(), secret_text.clone())
+        .unwrap();
+    let protocol = host.session_protocol(session.clone()).unwrap().unwrap();
+    let queued = protocol.queued_user_turns.first().unwrap();
+    assert!(clean(&queued.text) && queued.text.contains("[redacted]"));
+    assert_eq!(
+        host.cancel_queued_turn(session.clone(), queued.id).unwrap(),
+        Some(queued.text.clone())
+    );
+    host.cancel_turn(session.clone()).unwrap();
+    assert!(clean(&format!("{:?}", finish(&stream))));
     let transcript = encode_transcript_json(vec![TranscriptEntryInfo::User {
         text: secret_text.clone(),
     }]);
@@ -330,33 +406,37 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
     assert!(clean(&stored) && stored.contains("[redacted]"));
     host.update_session_title(session.clone(), secret_text.clone())
         .unwrap();
-    assert!(clean(&format!(
-        "{:?}",
-        host.list_session_history(None).unwrap()
-    )));
+    let history = host.list_session_history(None).unwrap();
+    assert!(clean(&format!("{history:?}")));
+    assert!(
+        history
+            .iter()
+            .any(|entry| entry.session_id == session && entry.workspace == WORKSPACE)
+    );
     host.record_human_event(
-        "area".into(),
+        WORKSPACE.into(),
         "RECEIPT".into(),
         EventKindInfo::ManualOverride,
         None,
         None,
-        secret_text,
+        secret_text.clone(),
     )
     .unwrap();
     let run = serde_json::json!({
         "ts": "2026-01-01T00:00:00Z", "event_id": "fixture-run",
         "host": "contract", "task_id": "RECEIPT", "role": "L3", "event": "delivered",
-        "engine": "example", "model": "sample-v2", "summary": secrets.join(" "),
+        "engine": "example", "model": "sample-v2", "summary": secret_text,
     });
     fs::write(
-        fixture.root.join("area/runs/fixture.jsonl"),
+        fixture.root.join(WORKSPACE).join("runs/fixture.jsonl"),
         format!("{run}\n"),
     )
     .unwrap();
     let report = host
-        .stats_report(Some("area".into()), Some("contract".into()))
+        .stats_report(Some(WORKSPACE.into()), Some("contract".into()))
         .unwrap();
     assert!(report.runs.iter().any(|run| run.task_id == "RECEIPT"));
+    assert!(clean(&format!("{report:?}")));
     for format in [StatsFormat::Json, StatsFormat::Csv, StatsFormat::Markdown] {
         let exported = host.export_stats(format, None, None).unwrap();
         assert!(clean(&exported));
@@ -365,12 +445,7 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
     let settings = host.runtime_settings().unwrap();
     let engines = host.configured_engines().unwrap();
     assert!(settings.proxy_toml.contains(PROXY_URL));
-    assert!(
-        engines[0]
-            .protocol_env
-            .values()
-            .any(|value| value == ENGINE_VALUE)
-    );
+    assert_eq!(engines[0].protocol_env["EXAMPLE_API_KEY"], ENGINE_VALUE);
     let update = RuntimeSettingsUpdateInput {
         confirm_before_dispatch: true,
         strict_direct: true,

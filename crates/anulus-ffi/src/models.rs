@@ -142,7 +142,7 @@ impl ProtocolSessionOverviewInfo {
             controls: SessionControlsInfo::from_core(value.controls, filter),
             active_turn: value.active_turn,
             capabilities: value.capabilities.map(|item| item.into()),
-            engine_session_id: value.engine_session_id.map(|item| filter.text(item)),
+            engine_session_id: value.engine_session_id,
             exit: value.exit.map(|item| item.into()),
         }
     }
@@ -158,13 +158,13 @@ pub struct BatchOverviewInfo {
     pub total: u64,
 }
 
-impl BatchOverviewInfo {
-    pub(crate) fn from_core(value: BatchOverview, filter: &RuntimeOutputFilter) -> Self {
+impl From<BatchOverview> for BatchOverviewInfo {
+    fn from(value: BatchOverview) -> Self {
         Self {
-            batch_id: filter.text(value.batch_id),
-            parent_session_id: filter.text(value.parent_session_id),
-            workspace: filter.text(value.workspace),
-            task_id: filter.text(value.task_id),
+            batch_id: value.batch_id,
+            parent_session_id: value.parent_session_id,
+            workspace: value.workspace,
+            task_id: value.task_id,
             completed: value.completed as u64,
             total: value.total as u64,
         }
@@ -185,11 +185,7 @@ pub struct HostOverviewInfo {
 impl HostOverviewInfo {
     pub(crate) fn from_core(value: HostOverview, filter: &RuntimeOutputFilter) -> Self {
         Self {
-            workspaces: value
-                .workspaces
-                .into_iter()
-                .map(|item| WorkspaceOverviewInfo::from_core(item, filter))
-                .collect(),
+            workspaces: value.workspaces.into_iter().map(Into::into).collect(),
             tasks: value
                 .tasks
                 .into_iter()
@@ -203,18 +199,10 @@ impl HostOverviewInfo {
             pending_dispatches: value
                 .pending_dispatches
                 .into_iter()
-                .map(|item| PendingDispatchInfo::from_core(item, filter))
+                .map(Into::into)
                 .collect(),
-            batches: value
-                .batches
-                .into_iter()
-                .map(|item| BatchOverviewInfo::from_core(item, filter))
-                .collect(),
-            locks: value
-                .locks
-                .into_iter()
-                .map(|item| WorkspaceLockInfo::from_core(item, filter))
-                .collect(),
+            batches: value.batches.into_iter().map(Into::into).collect(),
+            locks: value.locks.into_iter().map(Into::into).collect(),
             diagnostics: value
                 .diagnostics
                 .into_iter()
@@ -233,14 +221,14 @@ pub struct PendingDispatchInfo {
     pub parent_session_id: String,
 }
 
-impl PendingDispatchInfo {
-    pub(crate) fn from_core(value: PendingDispatch, filter: &RuntimeOutputFilter) -> Self {
+impl From<PendingDispatch> for PendingDispatchInfo {
+    fn from(value: PendingDispatch) -> Self {
         Self {
-            job_id: filter.text(value.job_id),
-            task_id: filter.text(value.task_id),
-            target: filter.text(value.target),
+            job_id: value.job_id,
+            task_id: value.task_id,
+            target: value.target,
             role: value.role.into(),
-            parent_session_id: filter.text(value.parent_session_id),
+            parent_session_id: value.parent_session_id,
         }
     }
 }
@@ -269,21 +257,21 @@ pub struct SessionOverviewInfo {
 impl SessionOverviewInfo {
     pub(crate) fn from_core(value: SessionOverview, filter: &RuntimeOutputFilter) -> Self {
         Self {
-            session_id: filter.text(value.session_id),
+            session_id: value.session_id,
             label: value.label.map(|item| filter.text(item)),
             role: value.role.into(),
-            workspace: filter.text(value.workspace),
-            cwd: filter.text(value.cwd.to_string_lossy().into_owned()),
-            engine: filter.text(value.engine),
+            workspace: value.workspace,
+            cwd: value.cwd.to_string_lossy().into_owned(),
+            engine: value.engine,
             model: value.model.map(|item| filter.text(item)),
-            requested_model: value.requested_model.map(|item| filter.text(item)),
-            job_id: value.job_id.map(|item| filter.text(item)),
-            task_id: value.task_id.map(|item| filter.text(item)),
-            governance_workspace: value.governance_workspace.map(|item| filter.text(item)),
-            parent_session_id: value.parent_session_id.map(|item| filter.text(item)),
-            parent_job_id: value.parent_job_id.map(|item| filter.text(item)),
-            handoff_origin: value.handoff_origin.map(|item| filter.text(item)),
-            batch_id: value.batch_id.map(|item| filter.text(item)),
+            requested_model: value.requested_model,
+            job_id: value.job_id,
+            task_id: value.task_id,
+            governance_workspace: value.governance_workspace,
+            parent_session_id: value.parent_session_id,
+            parent_job_id: value.parent_job_id,
+            handoff_origin: value.handoff_origin,
+            batch_id: value.batch_id,
             waiting_reply: value.waiting_reply,
             protocol: ProtocolSessionOverviewInfo::from_core(value.protocol, filter),
         }
@@ -301,8 +289,8 @@ pub struct TaskOverviewInfo {
 impl TaskOverviewInfo {
     pub(crate) fn from_core(value: TaskOverview, filter: &RuntimeOutputFilter) -> Self {
         Self {
-            workspace: filter.text(value.workspace),
-            task_id: filter.text(value.task_id),
+            workspace: value.workspace,
+            task_id: value.task_id,
             title: filter.text(value.title),
             derived: value.derived.into(),
         }
@@ -317,13 +305,13 @@ pub struct WorkspaceOverviewInfo {
     pub parent: Option<String>,
 }
 
-impl WorkspaceOverviewInfo {
-    pub(crate) fn from_core(value: WorkspaceOverview, filter: &RuntimeOutputFilter) -> Self {
+impl From<WorkspaceOverview> for WorkspaceOverviewInfo {
+    fn from(value: WorkspaceOverview) -> Self {
         Self {
-            id: filter.text(value.id),
-            path: filter.text(value.path.to_string_lossy().into_owned()),
+            id: value.id,
+            path: value.path.to_string_lossy().into_owned(),
             role: value.role.into(),
-            parent: value.parent.map(|item| filter.text(item)),
+            parent: value.parent,
         }
     }
 }
@@ -336,11 +324,11 @@ pub struct WorkspaceLockInfo {
     pub access_mode: AccessModeInfo,
 }
 
-impl WorkspaceLockInfo {
-    pub(crate) fn from_core(value: WorkspaceLock, filter: &RuntimeOutputFilter) -> Self {
+impl From<WorkspaceLock> for WorkspaceLockInfo {
+    fn from(value: WorkspaceLock) -> Self {
         Self {
-            path: filter.text(value.path.to_string_lossy().into_owned()),
-            job_id: filter.text(value.job_id),
+            path: value.path.to_string_lossy().into_owned(),
+            job_id: value.job_id,
             role: value.role.into(),
             access_mode: value.access_mode.into(),
         }
@@ -390,12 +378,12 @@ impl SessionHistoryEntryInfo {
     pub(crate) fn from_core(value: SessionHistoryEntry, filter: &RuntimeOutputFilter) -> Self {
         Self {
             format: value.format,
-            session_id: filter.text(value.session_id),
-            workspace: filter.text(value.workspace),
+            session_id: value.session_id,
+            workspace: value.workspace,
             role: value.role.into(),
-            engine: filter.text(value.engine),
+            engine: value.engine,
             adapter: value.adapter.into(),
-            external_session_id: value.external_session_id.map(|item| filter.text(item)),
+            external_session_id: value.external_session_id,
             label: value.label.map(|item| filter.text(item)),
             title: filter.text(value.title),
             model: value.model.map(|item| filter.text(item)),
@@ -457,10 +445,10 @@ impl SessionControlsInfo {
                 .into_iter()
                 .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
                 .collect(),
-            current_model_id: value.current_model_id.map(|item| filter.text(item)),
-            current_thought_level_id: value.current_thought_level_id.map(|item| filter.text(item)),
-            model_config_id: value.model_config_id.map(|item| filter.text(item)),
-            thought_level_config_id: value.thought_level_config_id.map(|item| filter.text(item)),
+            current_model_id: value.current_model_id,
+            current_thought_level_id: value.current_thought_level_id,
+            model_config_id: value.model_config_id,
+            thought_level_config_id: value.thought_level_config_id,
         }
     }
 }
@@ -477,7 +465,7 @@ pub struct ModelOptionInfo {
 impl ModelOptionInfo {
     pub(crate) fn from_core(value: ModelOption, filter: &RuntimeOutputFilter) -> Self {
         Self {
-            id: filter.text(value.id),
+            id: value.id,
             name: filter.text(value.name),
             description: value.description.map(|item| filter.text(item)),
             thought_levels: value
@@ -485,7 +473,7 @@ impl ModelOptionInfo {
                 .into_iter()
                 .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
                 .collect(),
-            default_thought_level_id: value.default_thought_level_id.map(|item| filter.text(item)),
+            default_thought_level_id: value.default_thought_level_id,
         }
     }
 }
@@ -500,7 +488,7 @@ pub struct ThoughtLevelOptionInfo {
 impl ThoughtLevelOptionInfo {
     pub(crate) fn from_core(value: ThoughtLevelOption, filter: &RuntimeOutputFilter) -> Self {
         Self {
-            id: filter.text(value.id),
+            id: value.id,
             name: filter.text(value.name),
             description: value.description.map(|item| filter.text(item)),
         }

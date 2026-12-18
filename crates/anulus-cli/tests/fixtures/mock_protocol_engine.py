@@ -281,6 +281,7 @@ def turn_desktop(text):
         think(secret[split:])
         tool_update("sealed", secret, "completed", os.environ["HTTP_PROXY"])
         say("synthetic output complete")
+        say("Step 1: info is true")
     elif text == "DEMO_PATH":
         say("请打开 src.rs:4 或 01-preview.md:9 查看源码。")
         log_desktop_turn({"text": text, "kind": "path"})
