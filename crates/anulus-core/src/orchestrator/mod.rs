@@ -171,9 +171,7 @@ impl RuntimeOutputFilter {
         }
         for (name, value) in configured {
             if name == "ANULUS_SESSION_TOKEN" {
-                if !value.is_empty() {
-                    secrets.insert(value.clone());
-                }
+                remember_secret(&mut secrets, value);
                 continue;
             }
             if name.eq_ignore_ascii_case("NO_PROXY") || !specific_secret(value) {
@@ -182,7 +180,7 @@ impl RuntimeOutputFilter {
             let parts = url_authority(value).and_then(url_credentials);
             let name = name.to_ascii_uppercase();
             if parts.is_some() || SENSITIVE_ENV_WORDS.iter().any(|word| name.contains(word)) {
-                secrets.insert(value.clone());
+                remember_secret(&mut secrets, value);
                 remember_url_credentials(&mut secrets, parts);
             }
         }
@@ -196,7 +194,7 @@ impl RuntimeOutputFilter {
             };
             let name = name.as_encoded_bytes();
             if name == b"ANULUS_SESSION_TOKEN" {
-                secrets.insert(value.into());
+                remember_secret(&mut secrets, value);
             } else if [
                 b"HTTP_PROXY".as_slice(),
                 b"HTTPS_PROXY",
@@ -284,6 +282,25 @@ const SENSITIVE_ENV_WORDS: [&str; 9] = [
     "PROXY",
 ];
 
+fn remember_secret(secrets: &mut BTreeSet<String>, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    secrets.insert(value.into());
+    let separator = |ch: char| ch.is_whitespace() || ch.is_control();
+    if value.chars().any(separator) {
+        // Remote error details fold whitespace and control characters before redaction.
+        let normalized = value
+            .split(separator)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !normalized.is_empty() {
+            secrets.insert(normalized);
+        }
+    }
+}
+
 fn specific_secret(value: &str) -> bool {
     let value = value.trim();
     value.chars().take(6).count() == 6
@@ -315,7 +332,7 @@ fn url_credentials(authority: &str) -> Option<&str> {
 
 fn remember_proxy_url(secrets: &mut BTreeSet<String>, value: &str) {
     if let Some(authority) = url_authority(value) {
-        secrets.insert(value.into());
+        remember_secret(secrets, value);
         remember_url_credentials(secrets, url_credentials(authority));
     }
 }
@@ -326,7 +343,7 @@ fn remember_url_credentials(secrets: &mut BTreeSet<String>, credentials: Option<
         .flat_map(|value| value.splitn(2, ':'))
     {
         if part.chars().take(4).count() == 4 {
-            secrets.insert(part.into());
+            remember_secret(secrets, part);
         }
     }
 }

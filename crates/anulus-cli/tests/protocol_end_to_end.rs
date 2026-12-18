@@ -446,7 +446,7 @@ fn l3_completed_without_receipt_waits_for_reply_and_resumes() {
 #[test]
 fn l3_remote_error_is_redacted_through_abort() {
     let fixture = Fixture::new();
-    let api_token = "example-provider-credential";
+    let api_token = "example-provider-credential\nexample-provider-suffix";
     let proxy_user = "example-proxy-account";
     let proxy_password = "example-proxy-password";
     let proxy_url = format!("http://{proxy_user}:{proxy_password}@proxy.invalid:9080");
@@ -496,6 +496,9 @@ fn l3_remote_error_is_redacted_through_abort() {
         &token[..16],
         &token[16..],
         api_token,
+        "example-provider-credential example-provider-suffix",
+        "example-provider-credential",
+        "example-provider-suffix",
         proxy_user,
         proxy_password,
         &proxy_url,
