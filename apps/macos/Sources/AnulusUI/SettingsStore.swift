@@ -318,7 +318,9 @@ public enum SettingsValidation {
             .map { $0.program.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let configuredProgramSet = Set(configuredPrograms)
-        let configuredBasenames = Set(configuredPrograms.map { URL(fileURLWithPath: $0).lastPathComponent })
+        let configuredBasenames = Set(configuredPrograms.map {
+            URL(fileURLWithPath: $0, isDirectory: false).lastPathComponent
+        })
         let resolvedPaths = Set(configuredPrograms.compactMap { probe($0).resolvedPath })
 
         return discovered.filter { agent in
