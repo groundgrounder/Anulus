@@ -380,6 +380,7 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
         "offline-user",
     ]
     .join(" ");
+    wait_state(&host, &session, SessionStateInfo::Ready);
     host.submit_turn(session.clone(), "DEMO_HOLD".into())
         .unwrap();
     wait_state(&host, &session, SessionStateInfo::Running);
