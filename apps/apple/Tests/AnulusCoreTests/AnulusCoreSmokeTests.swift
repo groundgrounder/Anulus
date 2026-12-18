@@ -1,0 +1,358 @@
+import AnulusCore
+import Foundation
+import Testing
+
+@Suite
+struct AnulusCoreSmokeTests {
+    @Test
+    func localUtilities() throws {
+        #expect(defaultHostId().range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil)
+        let path = effectiveAgentPath(
+            loginPath: "/login:/usr/bin",
+            currentPath: "/current:/login",
+            homeDir: "/sample"
+        )
+        #expect(path.components(separatedBy: ":").prefix(6) == [
+            "/login", "/usr/bin", "/current", "/sample/.local/bin", "/sample/.cargo/bin", "/opt/homebrew/bin",
+        ])
+
+        let fixture = try TemporaryDirectory()
+        let sentinel = fixture.root.appending(path: "ran")
+        let executable = fixture.root.appending(path: "agy")
+        try Data("#!/bin/sh\ntouch '\(sentinel.path)'\n".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        try Data().write(to: fixture.root.appending(path: "codex"))
+        let discovered = discoverProtocolAgentsFfi(pathEnv: fixture.root.path)
+        #expect(discovered.map(\.id) == ["agy"])
+        let discovery = try #require(discovered.first?.resolvedPath)
+        let probe = try #require(probeCommandExecutable(command: "agy", pathEnv: fixture.root.path).resolvedPath)
+        #expect(URL(fileURLWithPath: discovery).resolvingSymlinksInPath().path == executable.resolvingSymlinksInPath().path)
+        #expect(probe == discovery)
+        #expect(probeCommandExecutable(command: executable.path, pathEnv: "").executable)
+        #expect(!probeCommandExecutable(command: "codex", pathEnv: fixture.root.path).executable)
+        #expect(!FileManager.default.fileExists(atPath: sentinel.path))
+
+        let args = ["plain", "with spaces", "", "line\n'quote'"]
+        #expect(try parseShellArguments(raw: formatShellArguments(args: args)) == args)
+        #expect(throws: AnulusFfiError.self) { try parseShellArguments(raw: "'") }
+
+        let v1 = #"{"entries":[{"kind":"user","text":"hello"},{"kind":"assistant","text":"world","thoughts":[],"tools":[],"approvals":[],"status":"completed","usage":{"input":2,"output":3,"total":5}}],"version":1}"#
+        let parsed = parseTranscriptJson(raw: v1)
+        #expect(parsed.count == 2)
+        #expect(parseTranscriptJson(raw: encodeTranscriptJson(entries: parsed)) == parsed)
+        let replay = ReplayedEntryInfo(kind: .userMessage, id: "1", text: "prior question", toolKind: nil, title: nil, status: nil, content: [])
+        #expect(parseTranscriptJson(raw: transcriptFromReplayedEntries(entries: [replay])) == [.user(text: "prior question")])
+        #expect(resolveLinkTarget(destination: "file:///sample/test%20file.rs#L4", baseDir: nil, homeDir: "/sample")
+            == .localPath(path: "/sample/test file.rs", line: 4, col: nil))
+        #expect(resolveLinkTarget(destination: "src/main.rs:3:2", baseDir: "/sample", homeDir: "/sample")
+            == .localPath(path: "/sample/src/main.rs", line: 3, col: 2))
+        #expect(highlightSyntax(language: "rust", source: "let n = 12").map(\.kind) == [.keyword, .number])
+    }
+
+    @Test
+    func managesProtocolSessionsAndSettings() throws {
+        let fixture = try HostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        #expect(try host.choices().engines == ["sample"])
+        #expect(try host.overview().workspaces.map(\.id).contains("area"))
+        #expect(try validateConfigFile(configPath: fixture.config.path, homeDir: fixture.root.path).engineCount == 1)
+        let address = try host.busAddress()
+        let session = try host.openSession(request: fixture.request)
+        let stream = try host.subscribeSessionEvents(sessionId: session)
+        _ = stream.initialEvents()
+        #expect(stream.initialEvents().isEmpty)
+
+        try fixture.waitForState(.ready, host: host, session: session)
+        #expect(host.hasActiveSessions())
+        #expect(!host.hasRunningWork())
+        try host.submitTurn(sessionId: session, text: "FFI_CHUNKS")
+        let chunks = try eventsThroughFinish(stream)
+        #expect(chunks.contains {
+            if case .textDelta(_, _, "first fragment, second fragment") = $0 { true } else { false }
+        })
+        #expect(chunks.contains {
+            if case .thoughtDelta(_, _, "first thought, second thought") = $0 { true } else { false }
+        })
+        try host.submitTurn(sessionId: session, text: "FFI_SECRETS")
+        let privacyEvents = try eventsThroughFinish(stream)
+        let credentials = try Data(contentsOf: fixture.root.appending(path: "credentials/\(session).cred"))
+        let identity = try #require(JSONSerialization.jsonObject(with: credentials) as? [String: String])
+        let token = try #require(identity["ANULUS_SESSION_TOKEN"])
+        let runtimeText = String(describing: privacyEvents)
+        let redacted = [token, HostFixture.engineValue, HostFixture.proxyURL, "fixture-proxy-secret"].allSatisfy { !runtimeText.contains($0) }
+        #expect(redacted)
+        let hasMarker = runtimeText.contains("[redacted]")
+        #expect(hasMarker)
+        try fixture.waitForState(.ready, host: host, session: session)
+        try host.submitTurn(sessionId: session, text: #"MCP ["anulus_status",{}]"#)
+        let mcp = try eventsThroughFinish(stream)
+        #expect(mcp.contains {
+            if case let .textDelta(_, _, text) = $0 { text.contains("RESULT") && text.contains(#""ok": true"#) } else { false }
+        })
+
+        #expect(try host.sessionControls(sessionId: session)?.currentModelId == "sample-v2")
+        try host.setSessionModel(sessionId: session, modelId: "sample-pro")
+        try host.setSessionThoughtLevel(sessionId: session, levelId: "high")
+        try host.setSessionPermissionMode(sessionId: session, mode: .autoApprove)
+        let controls = try host.sessionControls(sessionId: session)
+        #expect(controls?.currentModelId == "sample-pro")
+        #expect(controls?.currentThoughtLevelId == "high")
+        #expect(try host.sessionProtocol(sessionId: session)?.permissionMode == .autoApprove)
+
+        try host.submitTurn(sessionId: session, text: "DEMO_HOLD")
+        try fixture.waitForState(.running, host: host, session: session)
+        try host.submitTurn(sessionId: session, text: "withdraw this queued turn")
+        let queued = try #require(host.sessionProtocol(sessionId: session)?.queuedUserTurns.first)
+        #expect(try host.cancelQueuedTurn(sessionId: session, queuedId: queued.id) == queued.text)
+        try host.cancelTurn(sessionId: session)
+        _ = try eventsThroughFinish(stream)
+        try fixture.waitForState(.ready, host: host, session: session)
+
+        let entries: [TranscriptEntryInfo] = [.user(text: "saved v1 dialogue")]
+        let transcript = encodeTranscriptJson(entries: entries)
+        try host.saveSessionTranscript(sessionId: session, json: transcript)
+        _ = try host.updateSessionTitle(sessionId: session, title: "Saved in Swift")
+        stream.closeStream()
+        host.closeHost()
+        host.closeHost()
+        #expect(!FileManager.default.fileExists(atPath: String(address.dropFirst("unix://".count))))
+
+        let reopened = try fixture.open()
+        defer { reopened.closeHost() }
+        let history = try reopened.listSessionHistory(workspace: "area")
+        #expect(history.contains { $0.sessionId == session && $0.title == "Saved in Swift" && $0.hasTranscript })
+        #expect(try reopened.loadSessionTranscript(sessionId: session) == transcript)
+        #expect(try reopened.resumeHistorySession(historySessionId: session, request: fixture.request) == session)
+        try fixture.waitForState(.ready, host: reopened, session: session)
+        #expect(try reopened.sessionReplayedEntries(sessionId: session).contains { $0.text == "Prior answer" })
+
+        let settings = try reopened.runtimeSettings()
+        var engines = try reopened.configuredEngines()
+        #expect(engines.first?.protocolEnv["EXAMPLE_ENGINE_VALUE"] == HostFixture.engineValue)
+        #expect(settings.proxyToml.contains(HostFixture.proxyURL))
+        let update = RuntimeSettingsUpdateInput(
+            confirmBeforeDispatch: true,
+            strictDirect: settings.strictDirect,
+            proxyToml: settings.proxyToml,
+            externalEditor: ["example-editor", "--wait"]
+        )
+        #expect(try reopened.saveSettingsAndEngines(settings: update, engines: engines).engines == ["sample"])
+        #expect(try reopened.configuredEngines() == engines)
+        let saved = try reopened.runtimeSettings()
+        #expect(saved.confirmBeforeDispatch)
+        #expect(saved.proxyToml == settings.proxyToml)
+        #expect(saved.externalEditor == ["example-editor", "--wait"])
+        let savedBytes = try Data(contentsOf: fixture.config)
+        #expect(throws: AnulusFfiError.self) { try reopened.saveSettingsAndEngines(settings: update, engines: []) }
+        engines[0].protocolEnv["EXAMPLE_ENGINE_VALUE"] = "candidate-fixture-secret\0"
+        do {
+            _ = try reopened.saveSettingsAndEngines(settings: update, engines: engines)
+            Issue.record("invalid engine environment was accepted")
+        } catch let failure as AnulusFfiError {
+            let redacted = !String(describing: failure).contains("candidate-fixture-secret")
+            #expect(redacted)
+        }
+        #expect(try Data(contentsOf: fixture.config) == savedBytes)
+
+        _ = try reopened.recordHumanEvent(workspace: "area", taskId: "SAMPLE", kind: .manualOverride, reportPath: nil, artifactVersion: nil, summary: "Swift receipt")
+        let row = #"{"ts":"2026-01-01T00:00:00Z","event_id":"sample-run","host":"swift-test","task_id":"SAMPLE","role":"L3","event":"delivered","summary":"Swift receipt"}"#
+        try Data((row + "\n").utf8).write(to: fixture.root.appending(path: "area/runs/sample.jsonl"))
+        let report = try reopened.statsReport(workspace: "area", hostFilter: "swift-test")
+        #expect(report.runs.contains { $0.taskId == "SAMPLE" && $0.summary == "Swift receipt" })
+        #expect(try reopened.exportStats(format: .json, workspace: nil, hostFilter: nil).contains(#""overall""#))
+        #expect(try reopened.exportStats(format: .csv, workspace: nil, hostFilter: nil).hasPrefix("view,group,"))
+        #expect(try reopened.exportStats(format: .markdown, workspace: nil, hostFilter: nil).hasPrefix("# "))
+    }
+
+    @Test
+    func preparesMarkdownAndTypedMermaidScenes() throws {
+        let source = """
+        ---
+        title: A document
+        ---
+        # Heading
+
+        Inspect src/main.rs:4:2 and preserve $math$ as text.
+
+        > [!NOTE] Example
+        > Body.
+
+        ```rust
+        let answer = 42;
+        ```
+
+        | Header | Value |
+        | --- | ---: |
+        | item | 1 |
+
+        ---
+
+        ```mermaid
+        flowchart TD
+          Root --> Branch
+          Branch --> Leaf1
+          Branch --> Leaf2
+        ```
+
+        ```mermaid
+        flowchart TD
+          A -->
+        ```
+        """
+        let engine = try MarkdownEngineHandle()
+        let prepared = engine.prepareMarkdown(source: source, mmd: false, dark: false, contentWidth: 700, compact: false, baseDir: "/sample")
+        #expect(prepared.frontmatter.map(\.key) == ["title"])
+        #expect(prepared.blocks.contains {
+            if case let .richText(block) = $0 {
+                block.text.contains("$math$") && block.links.contains { $0.destination == "src/main.rs:4:2" }
+            } else { false }
+        })
+        #expect(prepared.blocks.contains {
+            if case let .callout(kind, title, body) = $0 { kind == .note && title == "Example" && body.text.contains("Body.") } else { false }
+        })
+        #expect(prepared.blocks.contains {
+            if case let .code(language, _, closed, tokens) = $0 { language == "rust" && closed && tokens.contains { $0.kind == .number } } else { false }
+        })
+        #expect(prepared.blocks.contains {
+            if case let .table(alignments, headers, rows) = $0 { alignments == [.left, .right] && headers.count == 2 && rows.count == 1 } else { false }
+        })
+        #expect(prepared.blocks.contains { if case .rule = $0 { true } else { false } })
+        #expect(prepared.blocks.contains { if case .diagram(_, _, _, .failure) = $0 { true } else { false } })
+        let diagrams = prepared.blocks.compactMap { block -> (String, SceneData)? in
+            if case let .diagram(_, source, _, .scene(data)) = block { (source, data) } else { nil }
+        }
+        let (diagram, light) = try #require(diagrams.first)
+        #expect(!light.primitives.isEmpty)
+        let dark = try engine.renderMermaidDiagram(source: diagram, width: 500, dark: true, collapsed: [])
+        #expect(dark.primitives != light.primitives)
+        let hit = try #require(light.hitRegions.first { $0.canCollapse })
+        let folded = try engine.renderMermaidDiagram(source: diagram, width: 500, dark: true, collapsed: [hit.nodeId])
+        #expect(folded.hitRegions.contains { $0.nodeId == hit.nodeId && $0.collapsed })
+    }
+}
+
+private final class TemporaryDirectory {
+    let root: URL
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-ffi-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+            .resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: root) }
+}
+
+private struct HostFixture {
+    static let engineValue = "fixture-engine-value"
+    static let proxyURL = "http://fixture-proxy-user:fixture-proxy-secret@127.0.0.1:9"
+
+    let directory: TemporaryDirectory
+    let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in path.deletingLastPathComponent() }
+    var root: URL { directory.root }
+    var config: URL { root.appending(path: "config.toml") }
+    var request: SessionRequestInput {
+        SessionRequestInput(
+            role: .l2Interactive, workspace: "area", profile: "general",
+            stackOverride: [], modelOverride: nil, proxyOverride: .followRules,
+            label: nil, permissionMode: nil
+        )
+    }
+
+    init() throws {
+        directory = try TemporaryDirectory()
+        for path in ["root", "area", "skills", "bin", "credentials"] {
+            try FileManager.default.createDirectory(at: root.appending(path: path), withIntermediateDirectories: false)
+        }
+        let mock = root.appending(path: "mock_protocol_engine.py")
+        try FileManager.default.copyItem(
+            at: repository.appending(path: "crates/anulus-cli/tests/fixtures/mock_protocol_engine.py"),
+            to: mock
+        )
+        let runner = root.appending(path: "bin/example-agent")
+        try Data("#!/bin/sh\nexec python3 \"$@\"\n".utf8).write(to: runner)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runner.path)
+        let source = """
+        [level1]
+        id = "root"
+        path = "root"
+
+        [[level2]]
+        id = "area"
+        path = "area"
+
+        [engines.sample]
+        program = "example-agent"
+        adapter = "generic"
+        home_mode = "isolated"
+        protocol = "acp"
+        protocol_args = ["-u", "\(mock.path)", "acp", "desktop", "--ffi", "--cred-dir", "\(root.appending(path: "credentials").path)"]
+        read_only_args = ["--legacy-read"]
+        protocol_read_only_args = ["--readonly"]
+        protocol_env_unset = ["EXAMPLE_UNUSED"]
+        model_arg = "--model"
+        protocol_model_arg = "--model"
+        default_family = "sample-family"
+        enforce_landlock = false
+        protocol_permission_mode = "interactive"
+
+        [engines.sample.protocol_env]
+        EXAMPLE_ENGINE_VALUE = "\(Self.engineValue)"
+
+        [profiles]
+        general = [{engine = "sample"}]
+
+        [proxy]
+        default_profile = "fixture"
+
+        [proxy.profiles.fixture.env]
+        HTTP_PROXY = "\(Self.proxyURL)"
+
+        [[proxy.rules]]
+        engines = ["sample"]
+        profile = "fixture"
+        """
+        try Data(source.utf8).write(to: config)
+    }
+
+    func open() throws -> AnulusHostHandle {
+        try AnulusHostHandle.open(
+            configPath: config.path, homeDir: root.path, hostId: "swift-test",
+            mcpProgram: repository.appending(path: "target/release/anulus").path,
+            skillsRoot: root.appending(path: "skills").path,
+            dataDir: root.appending(path: "data").path,
+            pathEnv: effectiveAgentPath(
+                loginPath: root.appending(path: "bin").path,
+                currentPath: ProcessInfo.processInfo.environment["PATH"],
+                homeDir: root.path
+            )
+        )
+    }
+
+    func waitForState(_ state: SessionStateInfo, host: AnulusHostHandle, session: String) throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while ContinuousClock.now < deadline {
+            let protocolState = try host.sessionProtocol(sessionId: session)?.state
+            if protocolState == state { return }
+            if protocolState == .exited { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        throw SmokeFailure.state
+    }
+}
+
+private enum SmokeFailure: Error { case state, turn }
+
+private func eventsThroughFinish(_ stream: SessionEventStream) throws -> [HostSessionEventInfo] {
+    let deadline = ContinuousClock.now + .seconds(8)
+    var events: [HostSessionEventInfo] = []
+    while ContinuousClock.now < deadline {
+        let batch = stream.pollEvents(timeoutMs: 100)
+        events.append(contentsOf: batch.events)
+        if events.contains(where: { if case .turnFinished = $0 { true } else { false } }) { return events }
+        if batch.disconnected { break }
+    }
+    throw SmokeFailure.turn
+}

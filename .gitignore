@@ -1,3 +1,8 @@
 /target/
 .direnv/
 __pycache__/
+build/
+.build/
+.DS_Store
+/apps/apple/Generated/
+/apps/macos/Generated/
