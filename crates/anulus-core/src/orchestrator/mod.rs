@@ -37,10 +37,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -58,6 +59,7 @@ pub struct HostOptions {
     /// Root containing the installed level1-core, level2-core, level3-core and verify-core skills.
     pub skills_root: PathBuf,
     pub data_dir: Option<PathBuf>,
+    pub path_env: Option<OsString>,
 }
 
 impl HostOptions {
@@ -67,7 +69,13 @@ impl HostOptions {
             mcp_program,
             skills_root,
             data_dir: None,
+            path_env: None,
         }
+    }
+
+    pub fn with_path_env(mut self, path: OsString) -> Self {
+        self.path_env = Some(path);
+        self
     }
 
     pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
@@ -142,6 +150,101 @@ impl HostError {
 
 type Result<T> = std::result::Result<T, HostError>;
 
+/// Redacts values a local UI must not return from its runtime APIs.
+#[derive(Default)]
+pub struct RuntimeOutputFilter {
+    secrets: RwLock<BTreeSet<String>>,
+}
+
+impl RuntimeOutputFilter {
+    fn remember_config(
+        &self,
+        settings: &crate::RuntimeSettings,
+        engines: &BTreeMap<String, crate::config::EngineConfig>,
+    ) {
+        let configured = engines
+            .values()
+            .flat_map(|engine| engine.protocol_env.values());
+        let proxies = settings
+            .proxy
+            .profiles
+            .values()
+            .flat_map(|proxy| proxy.env.values());
+        let mut secrets = self.secrets.write().unwrap();
+        for value in configured.chain(proxies).filter(|value| !value.is_empty()) {
+            secrets.insert(value.clone());
+            remember_proxy_parts(&mut secrets, value);
+        }
+    }
+
+    pub fn text(&self, mut text: String) -> String {
+        self.take_text(&mut text, true)
+    }
+
+    /// Take a safe prefix, retaining an incomplete credential until the next delta.
+    pub fn take_text(&self, text: &mut String, finished: bool) -> String {
+        let secrets = self.secrets.read().unwrap();
+        if secrets.is_empty() {
+            return std::mem::take(text);
+        }
+        let mut safe_end = text.len();
+        if !finished {
+            let max_len = secrets.iter().map(String::len).max().unwrap_or(0);
+            safe_end = text
+                .char_indices()
+                .rev()
+                .map(|(index, _)| index)
+                .take_while(|index| text.len() - index < max_len)
+                .filter(|&index| {
+                    let suffix = &text[index..];
+                    secrets
+                        .iter()
+                        .any(|secret| secret.len() > suffix.len() && secret.starts_with(suffix))
+                })
+                .last()
+                .unwrap_or(safe_end);
+        }
+        let mut output = String::new();
+        let mut consumed = 0;
+        while consumed < safe_end {
+            let remaining = &text[consumed..];
+            let next = secrets
+                .iter()
+                .filter_map(|secret| remaining.find(secret).map(|start| (start, secret.len())))
+                .filter(|(start, _)| consumed + start < safe_end)
+                .min_by_key(|(start, len)| (*start, std::cmp::Reverse(*len)));
+            let Some((start, len)) = next else {
+                output.push_str(&text[consumed..safe_end]);
+                consumed = safe_end;
+                break;
+            };
+            output.push_str(&remaining[..start]);
+            output.push_str("[redacted]");
+            consumed += start + len;
+        }
+        text.drain(..consumed);
+        output
+    }
+}
+
+fn remember_proxy_parts(secrets: &mut BTreeSet<String>, value: &str) {
+    let Some((scheme, location)) = value.split_once("://") else {
+        return;
+    };
+    if !matches!(
+        scheme,
+        "http" | "https" | "socks4" | "socks5" | "socks5h" | "ftp"
+    ) {
+        return;
+    }
+    let authority = location.split(['/', '?', '#']).next().unwrap_or_default();
+    if let Some((credentials, _)) = authority.rsplit_once('@') {
+        for part in credentials.splitn(2, ':').filter(|part| !part.is_empty()) {
+            secrets.insert(part.into());
+        }
+    }
+}
+
 pub struct AnulusHost {
     bus: Option<Bus>,
     state: Arc<Mutex<State>>,
@@ -186,6 +289,7 @@ impl AnulusHost {
         let registry = Arc::new(Registry::default());
         let state = Arc::new(Mutex::new(State {
             config,
+            output_filter: None,
             options,
             registry: registry.clone(),
             bus_address: String::new(),
@@ -231,6 +335,33 @@ impl AnulusHost {
             supervisor: Some(supervisor),
             history,
         })
+    }
+
+    pub fn runtime_output_filter(&self) -> Arc<RuntimeOutputFilter> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(filter) = &state.output_filter {
+            filter.remember_config(&state.config.runtime_settings(), &state.config.engines);
+            return filter.clone();
+        }
+        let filter = Arc::new(RuntimeOutputFilter::default());
+        filter.remember_config(&state.config.runtime_settings(), &state.config.engines);
+        let mut secrets = filter.secrets.write().unwrap();
+        for (name, value) in std::env::vars_os() {
+            let name = name.as_encoded_bytes();
+            if (name.eq_ignore_ascii_case(b"HTTP_PROXY")
+                || name.eq_ignore_ascii_case(b"HTTPS_PROXY")
+                || name.eq_ignore_ascii_case(b"FTP_PROXY")
+                || name.eq_ignore_ascii_case(b"ALL_PROXY")
+                || name == b"ANULUS_SESSION_TOKEN")
+                && let Some(value) = value.to_str().filter(|value| !value.is_empty())
+            {
+                secrets.insert(value.into());
+                remember_proxy_parts(&mut secrets, value);
+            }
+        }
+        drop(secrets);
+        state.output_filter = Some(filter.clone());
+        filter
     }
 
     pub fn bus_address(&self) -> String {
@@ -633,6 +764,7 @@ type ExitedSession = (SessionOverview, Vec<HostSessionEvent>);
 
 struct State {
     config: Config,
+    output_filter: Option<Arc<RuntimeOutputFilter>>,
     options: HostOptions,
     registry: Arc<Registry>,
     bus_address: String,
@@ -688,6 +820,14 @@ impl State {
             HostError::invalid(format!("engine {} is no longer configured", stack.engine))
         })?;
         let credentials = Credentials::issue(id, role, workspace).map_err(HostError::operation)?;
+        if let Some(filter) = &self.output_filter {
+            filter.remember_config(&self.config.runtime_settings(), &self.config.engines);
+            filter
+                .secrets
+                .write()
+                .unwrap()
+                .insert(credentials.token().into());
+        }
         let mut env = credentials.environment(&self.bus_address);
         let skill = match role {
             Role::L1 => "level1-core",

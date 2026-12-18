@@ -1,13 +1,15 @@
 //! Apply a filesystem write policy in the child immediately before exec.
 
+#[cfg(target_os = "linux")]
 use landlock::{
     ABI, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
     RulesetCreatedAttr, RulesetStatus,
 };
-use std::{
-    error::Error, ffi::OsString, os::unix::process::CommandExt, path::Path, process::Command,
-};
+use std::{error::Error, ffi::OsString};
+#[cfg(target_os = "linux")]
+use std::{os::unix::process::CommandExt, path::Path, process::Command};
 
+#[cfg(target_os = "linux")]
 pub fn exec(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut args = args.peekable();
     let write = AccessFs::from_write(ABI::V3);
@@ -42,4 +44,9 @@ pub fn exec(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> 
         return Err("the kernel could not enforce the read-only engine launch policy".into());
     }
     Err(Command::new(program).args(args).exec().into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn exec(_args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    Err("read-only landlock launcher is only supported on Linux".into())
 }

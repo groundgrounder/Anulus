@@ -175,26 +175,31 @@ impl State {
                 .into());
             }
         }
-        let (worktree_plan, worktree_branch) =
-            if identity.role == Role::L2Handoff && access == AccessMode::Write {
-                let plan = git::plan_handoff_write(&execution, &target_root)?;
-                let branch = match &plan {
-                    git::WorktreePlan::ReuseLinked { branch } => branch.clone(),
-                    git::WorktreePlan::Direct { branch } => branch.clone(),
-                    git::WorktreePlan::CreateIsolated { .. } => None,
-                };
-                (Some(plan), branch)
-            } else if access == AccessMode::Write {
-                let branch = git::ensure_clean_if_git(&execution)?;
-                (
-                    Some(git::WorktreePlan::Direct {
-                        branch: branch.clone(),
-                    }),
-                    branch,
-                )
-            } else {
-                (Some(git::WorktreePlan::Direct { branch: None }), None)
+        let (worktree_plan, worktree_branch) = if identity.role == Role::L2Handoff
+            && access == AccessMode::Write
+        {
+            let plan = git::plan_handoff_write(
+                self.options.path_env.as_deref(),
+                &execution,
+                &target_root,
+            )?;
+            let branch = match &plan {
+                git::WorktreePlan::ReuseLinked { branch } => branch.clone(),
+                git::WorktreePlan::Direct { branch } => branch.clone(),
+                git::WorktreePlan::CreateIsolated { .. } => None,
             };
+            (Some(plan), branch)
+        } else if access == AccessMode::Write {
+            let branch = git::ensure_clean_if_git(self.options.path_env.as_deref(), &execution)?;
+            (
+                Some(git::WorktreePlan::Direct {
+                    branch: branch.clone(),
+                }),
+                branch,
+            )
+        } else {
+            (Some(git::WorktreePlan::Direct { branch: None }), None)
+        };
         let batch_key = request
             .batch_id
             .as_ref()
@@ -365,16 +370,21 @@ impl State {
                 if !job.paths.brief.is_file() {
                     return Err(HostError::invalid("task brief must be an existing file"));
                 }
-                let created = git::create_isolated_worktree(&repo_root, &subdir, &job.task)?;
+                let created = git::create_isolated_worktree(
+                    self.options.path_env.as_deref(),
+                    &repo_root,
+                    &subdir,
+                    &job.task,
+                )?;
                 job.cwd = created.execution_cwd.clone();
                 job.worktree_branch = Some(created.branch.clone());
                 created_worktree = Some(created);
             }
             Some(git::WorktreePlan::ReuseLinked { .. }) => {
-                git::ensure_clean_git_tree(&job.cwd)?;
+                git::ensure_clean_git_tree(self.options.path_env.as_deref(), &job.cwd)?;
             }
             Some(git::WorktreePlan::Direct { .. }) if job.access == AccessMode::Write => {
-                git::ensure_clean_if_git(&job.cwd)?;
+                git::ensure_clean_if_git(self.options.path_env.as_deref(), &job.cwd)?;
             }
             _ => {}
         }
@@ -429,7 +439,7 @@ impl State {
             self.discard_launch(&job.session_id);
             self.locks.release(&job.id);
             if let Some(created) = created_worktree {
-                git::rollback_isolated_worktree(&created);
+                git::rollback_isolated_worktree(self.options.path_env.as_deref(), &created);
                 job.cwd = original_cwd;
                 job.worktree_branch = original_branch;
             }

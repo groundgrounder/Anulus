@@ -18,6 +18,35 @@ use std::{
 const BIN: &str = env!("CARGO_BIN_EXE_anulus");
 const MOCK: &str = include_str!("fixtures/mock_protocol_engine.py");
 
+#[cfg(target_os = "linux")]
+fn process_has_argument(marker: &Path) -> bool {
+    fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        fs::read(entry.path().join("cmdline")).is_ok_and(|cmd| {
+            cmd.split(|byte| *byte == 0)
+                .any(|arg| arg == marker.as_os_str().as_encoded_bytes())
+        })
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_has_argument(marker: &Path) -> bool {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "args="])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "process table query failed");
+    let marker = marker.as_os_str().as_encoded_bytes();
+    output.stdout.split(|byte| *byte == b'\n').any(|line| {
+        line.windows(marker.len()).enumerate().any(|(index, arg)| {
+            arg == marker
+                && (index == 0 || line[index - 1] == b' ')
+                && line
+                    .get(index + marker.len())
+                    .is_none_or(|byte| *byte == b' ')
+        })
+    })
+}
+
 fn wait(mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !check() {
@@ -56,6 +85,23 @@ fn rpc(env: &BTreeMap<String, String>, requests: &[Value]) -> Vec<Value> {
 }
 
 fn call(env: &BTreeMap<String, String>, name: &str, args: Value) -> Value {
+    #[cfg(not(target_os = "linux"))]
+    if name == "anulus_status" {
+        // Status sampling can race another local IPC request on macOS. Retry
+        // only a transport failure on this read-only query.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let result = call_once(env, name, args.clone());
+            if result["error_code"] != "ERR_BUS_UNAVAILABLE" || Instant::now() >= deadline {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    call_once(env, name, args)
+}
+
+fn call_once(env: &BTreeMap<String, String>, name: &str, args: Value) -> Value {
     let response = rpc(
         env,
         &[json!({
@@ -81,7 +127,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(confirm: bool) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let root = directory.path();
         for path in [
             "root",
@@ -265,17 +311,7 @@ impl Drop for Fixture {
         drop(host);
         assert!(!socket.exists() && !socket.parent().unwrap().exists());
         let marker = self.root().join("mock_protocol_engine.py");
-        wait(|| {
-            !fs::read_dir("/proc")
-                .unwrap()
-                .filter_map(|entry| entry.ok())
-                .filter_map(|entry| fs::read(entry.path().join("cmdline")).ok())
-                .any(|cmdline| {
-                    cmdline
-                        .split(|byte| *byte == 0)
-                        .any(|arg| arg == marker.as_os_str().as_encoded_bytes())
-                })
-        });
+        wait(|| !process_has_argument(&marker));
     }
 }
 
@@ -343,7 +379,7 @@ fn a7_l1_reads_locks_and_denies_control_tools_before_argument_validation() {
     let cred = fixture.credentials(&l1);
     let (job, _) = fixture.run_job(&fixture.dispatch("TASK", json!({"auto_verify":false})));
     let status = call(&cred, "anulus_status", json!({"stats":true}));
-    assert_eq!(status["ok"], true);
+    assert_eq!(status["ok"], true, "{status}");
     assert_eq!(status["locks"][0]["job_id"], job);
     for tool in [
         "anulus_dispatch",
@@ -381,7 +417,10 @@ fn a7_single_dispatch_auto_verifies_and_wakes_l2_once() {
     let verify_session = verify["session_id"].as_str().unwrap();
     assert_eq!(verify["engine"], "engine-b");
     assert_eq!(verify["parent_job_id"], job);
+    #[cfg(target_os = "linux")]
     fixture.wait_for(verify_session, "CHECKOUT READ ONLY");
+    #[cfg(not(target_os = "linux"))]
+    fixture.wait_for(verify_session, "READONLY_ARG_ENFORCED");
     fixture.wait_for(verify_session, "[ANULUS START]");
     assert_eq!(fixture.status()["locks"][0]["access_mode"], "read_only");
     assert!(!fixture.transcript(&fixture.l2).contains("[ANULUS OUTCOME]"));
@@ -678,7 +717,7 @@ fn a3_mcp_external_silent_mode_returns_empty_tools_and_rejects_calls() {
 
 #[test]
 fn a3_native_read_only_skips_landlock_while_passing_read_only_args() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let root = directory.path();
     for path in [
         "root",
@@ -835,7 +874,7 @@ struct HandoffFixture {
 
 impl HandoffFixture {
     fn new(confirm: bool, handoff_retry_limit: u32) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let root = directory.path();
         for path in [
             "root",
@@ -1081,17 +1120,7 @@ impl Drop for HandoffFixture {
         drop(host);
         assert!(!socket.exists() && !socket.parent().unwrap().exists());
         let marker = self.root().join("mock_protocol_engine.py");
-        wait(|| {
-            !fs::read_dir("/proc")
-                .unwrap()
-                .filter_map(|entry| entry.ok())
-                .filter_map(|entry| fs::read(entry.path().join("cmdline")).ok())
-                .any(|cmdline| {
-                    cmdline
-                        .split(|byte| *byte == 0)
-                        .any(|arg| arg == marker.as_os_str().as_encoded_bytes())
-                })
-        });
+        wait(|| !process_has_argument(&marker));
     }
 }
 
@@ -1192,7 +1221,9 @@ fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
     fixture.key(&l3_session, "DELIVER");
     let mut verify = Value::Null;
     wait(|| {
-        verify = call(&handoff_cred, "anulus_status", json!({}))["jobs"]
+        let status = call(&handoff_cred, "anulus_status", json!({}));
+        assert_eq!(status["ok"], true, "{status}");
+        verify = status["jobs"]
             .as_array()
             .unwrap()
             .iter()
@@ -1208,7 +1239,15 @@ fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
         PathBuf::from(verify["execution_cwd"].as_str().unwrap()),
         wt_cwd
     );
+    #[cfg(target_os = "linux")]
     fixture.wait_for(&verify_session, "CHECKOUT READ ONLY");
+    #[cfg(not(target_os = "linux"))]
+    fixture.wait_for(&verify_session, "READONLY_ARG_ENFORCED");
+    assert!(!wt_cwd.join("unexpected-write").exists());
+    assert_eq!(
+        fixture.target("anulus_status", json!({}))["locks"][0]["access_mode"],
+        "read_only"
+    );
     fixture.wait_for(&verify_session, "MOCK INPUT [ANULUS START]");
     fixture.key(&verify_session, "PASS");
     fixture.wait_for(&handoff_session, "[ANULUS OUTCOME]");
@@ -1580,7 +1619,9 @@ fn a3_handoff_guardrails_roles_cycle_paths_limits_confirm_status_and_rollback() 
     fixture.key(&v_l3_session, "DELIVER");
     let mut verify_session = String::new();
     wait(|| {
-        if let Some(row) = fixture.target("anulus_status", json!({}))["jobs"]
+        let status = fixture.target("anulus_status", json!({}));
+        assert_eq!(status["ok"], true, "{status}");
+        if let Some(row) = status["jobs"]
             .as_array()
             .unwrap()
             .iter()

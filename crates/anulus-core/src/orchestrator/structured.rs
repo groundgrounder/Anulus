@@ -90,6 +90,7 @@ pub(super) struct ProtocolLaunch {
     pub read_only_launcher: Option<PathBuf>,
     pub writable: Vec<PathBuf>,
     pub secret_token: Option<String>,
+    path_env: Option<OsString>,
 }
 
 impl ProtocolLaunch {
@@ -108,6 +109,12 @@ impl ProtocolLaunch {
             ProtocolKind::Acp => Adapter::Acp,
             ProtocolKind::Codex => Adapter::Codex,
         };
+        #[cfg(not(target_os = "linux"))]
+        if read_only && adapter == Adapter::Acp && engine.enforce_landlock == Some(true) {
+            return Err(HostError::operation(
+                "enforce_landlock is only supported on Linux",
+            ));
+        }
         let spec = launch
             .stack
             .protocol_launch_spec(&state.config, read_only)
@@ -125,6 +132,9 @@ impl ProtocolLaunch {
             .filter(|key| key.as_encoded_bytes().starts_with(b"ANULUS_"))
             .map(|key| (key.clone(), None))
             .collect();
+        if let Some(path) = &state.options.path_env {
+            env.insert("PATH".into(), Some(path.clone()));
+        }
         env.extend(
             engine
                 .protocol_env
@@ -246,12 +256,16 @@ impl ProtocolLaunch {
             isolate_omp: adapter == Adapter::Acp
                 && state.config.effective_adapter(engine_id) == crate::EngineAdapter::Omp,
             permission_locked: read_only || permission_mode == PermissionMode::ReadOnly,
+            #[cfg(target_os = "linux")]
             read_only_launcher: (read_only
                 && adapter == Adapter::Acp
                 && state.config.should_enforce_landlock(engine_id))
             .then(|| state.options.mcp_program.clone()),
+            #[cfg(not(target_os = "linux"))]
+            read_only_launcher: None,
             writable,
             secret_token,
+            path_env: state.options.path_env.clone(),
         })
     }
 
@@ -261,7 +275,8 @@ impl ProtocolLaunch {
             .codex_extra_config
             .get_mut("projects")
             .and_then(Value::as_object_mut)
-            && let Some(root) = git::common_worktree_root(&self.config.cwd)
+            && let Some(root) =
+                git::common_worktree_root(self.path_env.as_deref(), &self.config.cwd)
         {
             projects.insert(
                 root.to_string_lossy().into_owned(),
@@ -1275,6 +1290,85 @@ mod tests {
         assert!(!total.cost_estimated);
     }
 
+    #[test]
+    fn host_path_is_applied_to_engine_and_git_without_overriding_engine_env() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let git = root.join("git");
+        fs::write(&git, "#!/bin/sh\nprintf '/fixture/.git\n'\n").unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            git::common_worktree_root(Some(root.as_os_str()), &root),
+            Some(PathBuf::from("/fixture"))
+        );
+        for (engine_env, expected) in [
+            ("", Some(root.as_os_str())),
+            (
+                "protocol_env = { PATH = '/engine/bin' }",
+                Some(OsStr::new("/engine/bin")),
+            ),
+            ("protocol_env_unset = ['PATH']", None),
+        ] {
+            let config = Config::parse(
+                &format!(
+                    r#"
+                [level1]
+                id = "root"
+                path = "."
+                [engines.example]
+                program = "example-agent"
+                protocol = "acp"
+                {engine_env}
+            "#
+                ),
+                &root,
+                &root,
+            )
+            .unwrap();
+            let options = HostOptions::new("test-host", "/usr/bin/false".into(), root.clone())
+                .with_path_env(root.as_os_str().to_owned());
+            let host = AnulusHost::new(config, options).unwrap();
+            let state = host.state.lock().unwrap();
+            let stack = crate::routing::SelectedStack {
+                engine: "example".into(),
+                model: None,
+                model_family: "example".into(),
+            };
+            let launch = SessionLaunch {
+                id: "test",
+                role: Role::L1,
+                workspace: "root",
+                cwd: &root,
+                stack: &stack,
+                proxy_override: &crate::config::proxy::ProxyOverride::FollowRules,
+                chain: &[],
+                job: None,
+                label: None,
+                external_id: None,
+                permission_mode: None,
+                reuse_history: false,
+            };
+            let protocol = ProtocolLaunch::from_session(
+                &state,
+                &launch,
+                BTreeMap::new(),
+                &crate::config::ProxyPlan::Inherit,
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                protocol
+                    .config
+                    .env
+                    .get(OsStr::new("PATH"))
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+        }
+    }
+
     fn dormant_session() -> ProtocolSession {
         let launch = ProtocolLaunch {
             kind: ProtocolKind::Acp,
@@ -1301,6 +1395,7 @@ mod tests {
             read_only_launcher: None,
             writable: Vec::new(),
             secret_token: None,
+            path_env: None,
         };
         ProtocolSession::spawn(Arc::new(AgentRuntime::new()), launch, None).unwrap()
     }

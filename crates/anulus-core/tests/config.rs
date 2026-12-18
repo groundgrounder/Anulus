@@ -6,7 +6,7 @@ use std::{fs, os::unix::fs::symlink};
 
 #[test]
 fn loads_complete_config_from_file_and_resolves_paths() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let path = root.path().join("config.toml");
     let source = EXAMPLE_TOML.replace(
         "[profiles]",
@@ -58,7 +58,7 @@ fn loads_complete_config_from_file_and_resolves_paths() {
 
 #[test]
 fn uses_documented_defaults_and_config_relative_topology() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let source = "[level1]\nid = 'root'\npath = 'work'\n[engines.engine-a]\nprogram = 'engine-a'\nprotocol = 'acp'";
     let config = Config::parse(source, root.path(), root.path()).unwrap();
     assert_eq!(config.level1.path, root.path().join("work"));
@@ -147,7 +147,7 @@ fn rejects_invalid_schema_and_dangerous_paths() {
 
 #[test]
 fn expands_absolute_home_template_inside_trusted_evidence_root() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let source = EXAMPLE_TOML.replace(
         "{workspace}/{task_id}-{brief_version}",
         "~/artifacts/{workspace}/{task_id}-{brief_version}",

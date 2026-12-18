@@ -178,10 +178,11 @@ fn directory_locks_normalize_paths_and_enforce_verify_reads() {
             .collect::<Vec<_>>(),
         ["a", "b"]
     );
+    let canonical = real.canonicalize().unwrap();
     assert!(
         snapshot
             .iter()
-            .all(|lock| lock.path == real && lock.access_mode == AccessMode::ReadOnly)
+            .all(|lock| lock.path == canonical && lock.access_mode == AccessMode::ReadOnly)
     );
     assert_eq!(snapshot[1].role, Role::Verify);
     for path in [&real, &alias, &nested] {

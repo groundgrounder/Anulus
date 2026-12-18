@@ -242,12 +242,15 @@ def turn_interactive(text):
         if role == "VERIFY" or env.get("ANULUS_ACCESS_MODE") == "read_only":
             if NATIVE:
                 assert "--read-only-marker" in sys.argv
-            try:
-                Path("unexpected-write").write_text("unexpected", encoding="utf-8")
-            except PermissionError:
-                say("CHECKOUT READ ONLY")
+            if sys.platform.startswith("linux") or NATIVE:
+                try:
+                    Path("unexpected-write").write_text("unexpected", encoding="utf-8")
+                except PermissionError:
+                    say("CHECKOUT READ ONLY")
+                else:
+                    say("CHECKOUT WRITABLE")
             else:
-                say("CHECKOUT WRITABLE")
+                say("READONLY_ARG_ENFORCED")
         say("MOCK INPUT " + text)
     else:
         say("MOCK INPUT " + text)
@@ -260,6 +263,24 @@ def turn_desktop(text):
         name, arguments = json.loads(text[4:])
         say("RESULT " + json.dumps(tool(name, arguments)))
         log_desktop_turn({"text": text, "kind": "mcp"})
+    elif text == "FFI_CHUNKS" and "--ffi" in ARGS:
+        think("first thought, ")
+        think("second thought")
+        say("first fragment, ")
+        say("second fragment")
+    elif text == "FFI_SECRETS" and "--ffi" in ARGS:
+        token = env["ANULUS_SESSION_TOKEN"]
+        split = len(token) // 2
+        say("token: " + token[:split])
+        time.sleep(0.05)
+        say(token[split:])
+        secret = os.environ["EXAMPLE_ENGINE_VALUE"]
+        split = len(secret) // 2
+        think("environment: " + secret[:split])
+        time.sleep(0.05)
+        think(secret[split:])
+        tool_update("sealed", secret, "completed", os.environ["HTTP_PROXY"])
+        say("synthetic output complete")
     elif text == "DEMO_PATH":
         say("请打开 src.rs:4 或 01-preview.md:9 查看源码。")
         log_desktop_turn({"text": text, "kind": "path"})
@@ -374,12 +395,15 @@ def turn(text):
                 return
             elif role == "VERIFY" or env["ANULUS_ACCESS_MODE"] == "read_only":
                 assert "--readonly" in sys.argv
-                try:
-                    Path("write-must-fail").write_text("unexpected", encoding="utf-8")
-                except PermissionError:
-                    say("WRITE_BLOCKED")
+                if sys.platform.startswith("linux"):
+                    try:
+                        Path("write-must-fail").write_text("unexpected", encoding="utf-8")
+                    except PermissionError:
+                        say("WRITE_BLOCKED")
+                    else:
+                        raise AssertionError("read-only checkout was writable")
                 else:
-                    raise AssertionError("read-only checkout was writable")
+                    say("READONLY_ARG_ENFORCED")
                 target = env["ANULUS_VERIFY_REPORT_PATH"] if role == "VERIFY" else env["ANULUS_REPORT_PATH"]
                 report("passed" if role == "VERIFY" else "delivered", path=target)
             else:

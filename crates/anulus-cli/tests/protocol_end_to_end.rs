@@ -18,6 +18,35 @@ use std::{
 const BIN: &str = env!("CARGO_BIN_EXE_anulus");
 const MOCK: &str = include_str!("fixtures/mock_protocol_engine.py");
 
+#[cfg(target_os = "linux")]
+fn process_has_argument(marker: &Path) -> bool {
+    fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        fs::read(entry.path().join("cmdline")).is_ok_and(|cmd| {
+            cmd.split(|byte| *byte == 0)
+                .any(|arg| arg == marker.as_os_str().as_encoded_bytes())
+        })
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_has_argument(marker: &Path) -> bool {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "args="])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "process table query failed");
+    let marker = marker.as_os_str().as_encoded_bytes();
+    output.stdout.split(|byte| *byte == b'\n').any(|line| {
+        line.windows(marker.len()).enumerate().any(|(index, arg)| {
+            arg == marker
+                && (index == 0 || line[index - 1] == b' ')
+                && line
+                    .get(index + marker.len())
+                    .is_none_or(|byte| *byte == b' ')
+        })
+    })
+}
+
 fn wait<T>(mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -58,7 +87,11 @@ impl Fixture {
     }
 
     fn with_history(enabled: bool) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        Self::with_config(enabled, "")
+    }
+
+    fn with_config(enabled: bool, acp_settings: &str) -> Self {
+        let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let root = directory.path();
         for dir in [
             "root",
@@ -144,6 +177,7 @@ program = "python3"
 protocol = "acp"
 protocol_args = ["-u", {mock:?}, "acp", "normal"]
 protocol_read_only_args = ["--readonly"]
+{acp_settings}
 default_family = "other"
 
 [engines.codex]
@@ -283,12 +317,7 @@ impl Drop for Fixture {
         drop(host);
         assert!(!Path::new(address.strip_prefix("unix://").unwrap()).exists());
         let script = self.root().join("mock_protocol_engine.py");
-        assert!(!fs::read_dir("/proc").unwrap().flatten().any(|entry| {
-            fs::read(entry.path().join("cmdline")).is_ok_and(|cmd| {
-                cmd.split(|byte| *byte == 0)
-                    .any(|arg| arg == script.as_os_str().as_encoded_bytes())
-            })
-        }));
+        assert!(!process_has_argument(&script));
     }
 }
 
@@ -638,6 +667,7 @@ fn handoff_uses_linked_worktree_and_cascades_on_unreceipted_exit() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn isolated_acp_read_only_allows_the_reserved_report_but_denies_checkout_writes() {
     let fixture = Fixture::new();
@@ -648,6 +678,50 @@ fn isolated_acp_read_only_allows_the_reserved_report_but_denies_checkout_writes(
     let session = id(&receipt, "session_id");
     fixture.outcome("area", "READ", "delivered");
     assert!(fixture.has_text(&session, "WRITE_BLOCKED"));
+    assert!(fixture.root().join("area/reports/READ-v1.md").exists());
+    assert!(!fixture.root().join("checkout/write-must-fail").exists());
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn read_only_launcher_reports_unsupported_platform() {
+    let output = Command::new(BIN).arg("__exec-read-only").output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("read-only landlock launcher is only supported on Linux")
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn explicitly_enforced_landlock_refuses_read_only_acp_dispatch() {
+    let fixture = Fixture::with_config(false, "enforce_landlock = true");
+    let result = fixture.dispatch(
+        "READ",
+        json!({"profile":"general","access_mode":"read_only","auto_verify":false}),
+    );
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(
+        result
+            .to_string()
+            .contains("enforce_landlock is only supported on Linux")
+    );
+    assert_eq!(fixture.host().overview_status().unwrap().sessions.len(), 1);
+    assert!(fixture.host().overview_status().unwrap().locks.is_empty());
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn default_read_only_acp_dispatch_passes_arguments_and_reports() {
+    let fixture = Fixture::new();
+    let result = fixture.dispatch(
+        "READ",
+        json!({"profile":"general","access_mode":"read_only","auto_verify":false}),
+    );
+    let session = id(&result, "session_id");
+    fixture.outcome("area", "READ", "delivered");
+    assert!(fixture.has_text(&session, "READONLY_ARG_ENFORCED"));
     assert!(fixture.root().join("area/reports/READ-v1.md").exists());
     assert!(!fixture.root().join("checkout/write-must-fail").exists());
 }

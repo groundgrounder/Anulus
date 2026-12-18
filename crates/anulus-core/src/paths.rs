@@ -100,7 +100,7 @@ mod tests {
 
         assert_eq!(
             resolve_under(&root, Path::new("internal/future/file")).unwrap(),
-            real.join("future/file")
+            real.canonicalize().unwrap().join("future/file")
         );
         for path in [
             Path::new("real/../real"),

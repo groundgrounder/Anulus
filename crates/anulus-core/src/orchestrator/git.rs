@@ -3,6 +3,7 @@
 use super::{HostError, Result};
 use crate::{ErrorCode, GuardrailError, bus::random_hex};
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -30,8 +31,12 @@ fn dirty(message: impl Into<String>) -> HostError {
     GuardrailError::new(ErrorCode::ErrDirtyWorktree, message).into()
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
+fn run_git(path_env: Option<&OsStr>, cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let mut command = Command::new("git");
+    if let Some(path) = path_env {
+        command.env("PATH", path);
+    }
+    command
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -49,12 +54,12 @@ fn git_stderr(output: &std::process::Output) -> String {
 }
 
 /// Returns `Ok(Some(toplevel))` if `cwd` is inside a Git working tree, or `Ok(None)` otherwise.
-pub(super) fn worktree_toplevel(cwd: &Path) -> Result<Option<PathBuf>> {
-    let inside = run_git(cwd, &["rev-parse", "--is-inside-work-tree"])?;
+pub(super) fn worktree_toplevel(path_env: Option<&OsStr>, cwd: &Path) -> Result<Option<PathBuf>> {
+    let inside = run_git(path_env, cwd, &["rev-parse", "--is-inside-work-tree"])?;
     if !inside.status.success() || git_stdout(&inside) != "true" {
         return Ok(None);
     }
-    let top = run_git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let top = run_git(path_env, cwd, &["rev-parse", "--show-toplevel"])?;
     if !top.status.success() {
         return Err(HostError::operation(format!(
             "git rev-parse --show-toplevel failed: {}",
@@ -66,8 +71,9 @@ pub(super) fn worktree_toplevel(cwd: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(canonical))
 }
 
-pub(super) fn common_worktree_root(cwd: &Path) -> Option<PathBuf> {
+pub(super) fn common_worktree_root(path_env: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
     let output = run_git(
+        path_env,
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
@@ -82,8 +88,9 @@ pub(super) fn common_worktree_root(cwd: &Path) -> Option<PathBuf> {
 }
 
 /// Checks whether a Git working tree has uncommitted tracked edits, staged edits, or unignored files.
-pub(super) fn ensure_clean_git_tree(cwd: &Path) -> Result<()> {
+pub(super) fn ensure_clean_git_tree(path_env: Option<&OsStr>, cwd: &Path) -> Result<()> {
     let status = run_git(
+        path_env,
         cwd,
         &["status", "--porcelain=v1", "--untracked-files=normal"],
     )?;
@@ -104,16 +111,20 @@ pub(super) fn ensure_clean_git_tree(cwd: &Path) -> Result<()> {
 }
 
 /// For any write dispatch: if `cwd` lies inside a Git working tree, reject dirty trees.
-pub(super) fn ensure_clean_if_git(cwd: &Path) -> Result<Option<String>> {
-    if worktree_toplevel(cwd)?.is_none() {
+pub(super) fn ensure_clean_if_git(path_env: Option<&OsStr>, cwd: &Path) -> Result<Option<String>> {
+    if worktree_toplevel(path_env, cwd)?.is_none() {
         return Ok(None);
     }
-    ensure_clean_git_tree(cwd)?;
-    current_branch(cwd)
+    ensure_clean_git_tree(path_env, cwd)?;
+    current_branch(path_env, cwd)
 }
 
-pub(super) fn current_branch(cwd: &Path) -> Result<Option<String>> {
-    let output = run_git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+pub(super) fn current_branch(path_env: Option<&OsStr>, cwd: &Path) -> Result<Option<String>> {
+    let output = run_git(
+        path_env,
+        cwd,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )?;
     if output.status.success() {
         let name = git_stdout(&output);
         Ok((!name.is_empty()).then_some(name))
@@ -122,29 +133,33 @@ pub(super) fn current_branch(cwd: &Path) -> Result<Option<String>> {
     }
 }
 
-pub(super) fn has_valid_head(cwd: &Path) -> Result<bool> {
-    let output = run_git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+pub(super) fn has_valid_head(path_env: Option<&OsStr>, cwd: &Path) -> Result<bool> {
+    let output = run_git(path_env, cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
     Ok(output.status.success())
 }
 
 /// Validate and plan worktree isolation for an `L2_HANDOFF` write dispatch.
-pub(super) fn plan_handoff_write(cwd: &Path, project_root: &Path) -> Result<WorktreePlan> {
+pub(super) fn plan_handoff_write(
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+    project_root: &Path,
+) -> Result<WorktreePlan> {
     if linked_worktree(cwd, project_root) {
-        if worktree_toplevel(cwd)?.is_none() {
+        if worktree_toplevel(path_env, cwd)?.is_none() {
             return Err(dirty(format!(
                 "linked worktree at {} is not a valid git working tree",
                 cwd.display()
             )));
         }
-        ensure_clean_git_tree(cwd)?;
-        let branch = current_branch(cwd)?;
+        ensure_clean_git_tree(path_env, cwd)?;
+        let branch = current_branch(path_env, cwd)?;
         return Ok(WorktreePlan::ReuseLinked { branch });
     }
 
     let project_canonical = project_root
         .canonicalize()
         .unwrap_or_else(|_| project_root.to_path_buf());
-    let Some(toplevel) = worktree_toplevel(&project_canonical)? else {
+    let Some(toplevel) = worktree_toplevel(path_env, &project_canonical)? else {
         return Err(dirty(format!(
             "L2_HANDOFF write dispatch requires a clean git repository at {}",
             project_canonical.display()
@@ -156,8 +171,8 @@ pub(super) fn plan_handoff_write(cwd: &Path, project_root: &Path) -> Result<Work
             project_canonical.display()
         )));
     }
-    ensure_clean_git_tree(&toplevel)?;
-    if !has_valid_head(&toplevel)? {
+    ensure_clean_git_tree(path_env, &toplevel)?;
+    if !has_valid_head(path_env, &toplevel)? {
         return Err(dirty(format!(
             "git repository at {} has no valid HEAD commit for worktree isolation",
             toplevel.display()
@@ -177,12 +192,13 @@ pub(super) fn plan_handoff_write(cwd: &Path, project_root: &Path) -> Result<Work
 
 /// Create a sibling linked worktree (`<repo>-handoff-<slug>`) and branch (`handoff/<slug>`).
 pub(super) fn create_isolated_worktree(
+    path_env: Option<&OsStr>,
     repo_root: &Path,
     subdir: &Path,
     task_id: &str,
 ) -> Result<WorktreeCreation> {
-    ensure_clean_git_tree(repo_root)?;
-    if !has_valid_head(repo_root)? {
+    ensure_clean_git_tree(path_env, repo_root)?;
+    if !has_valid_head(path_env, repo_root)? {
         return Err(dirty(format!(
             "git repository at {} has no valid HEAD commit for worktree isolation",
             repo_root.display()
@@ -206,6 +222,7 @@ pub(super) fn create_isolated_worktree(
         }
         let branch = format!("handoff/{slug}");
         let check_ref = run_git(
+            path_env,
             repo_root,
             &[
                 "show-ref",
@@ -221,6 +238,7 @@ pub(super) fn create_isolated_worktree(
             .to_str()
             .ok_or_else(|| HostError::operation("worktree path is not valid UTF-8"))?;
         let add = run_git(
+            path_env,
             repo_root,
             &["worktree", "add", "-b", &branch, worktree_arg, "HEAD"],
         )?;
@@ -244,7 +262,7 @@ pub(super) fn create_isolated_worktree(
                     branch,
                     execution_cwd: mapped,
                 };
-                rollback_isolated_worktree(&rollback);
+                rollback_isolated_worktree(path_env, &rollback);
                 return Err(HostError::invalid(
                     "requested subdirectory does not exist in HEAD for isolated worktree",
                 ));
@@ -263,12 +281,20 @@ pub(super) fn create_isolated_worktree(
 }
 
 /// Roll back a freshly created empty worktree when job startup fails before engine launch.
-pub(super) fn rollback_isolated_worktree(created: &WorktreeCreation) {
+pub(super) fn rollback_isolated_worktree(path_env: Option<&OsStr>, created: &WorktreeCreation) {
     if let Some(dir) = created.worktree_dir.to_str() {
-        let _ = run_git(&created.repo_root, &["worktree", "remove", "--force", dir]);
+        let _ = run_git(
+            path_env,
+            &created.repo_root,
+            &["worktree", "remove", "--force", dir],
+        );
     }
-    let _ = run_git(&created.repo_root, &["branch", "-D", &created.branch]);
-    let _ = run_git(&created.repo_root, &["worktree", "prune"]);
+    let _ = run_git(
+        path_env,
+        &created.repo_root,
+        &["branch", "-D", &created.branch],
+    );
+    let _ = run_git(path_env, &created.repo_root, &["worktree", "prune"]);
     if created.worktree_dir.exists() {
         let _ = fs::remove_dir_all(&created.worktree_dir);
     }
