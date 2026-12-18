@@ -1,0 +1,347 @@
+import AnulusCore
+import Foundation
+import Testing
+@testable import AnulusUI
+
+@Suite("Offline Protocol Host End-to-End")
+@MainActor
+struct OfflineProtocolEndToEndTests {
+    @Test("Full end-to-end session lifecycle: streaming, approvals, queue withdraw, redaction, path jump, close guard, and cross-restart recovery")
+    func fullOfflineProtocolLifecycle() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let fixture = try OfflineHostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let choices = try host.choices()
+        let initialOverview = try host.overview()
+        let appStore = AppStore(
+            launchOptions: LaunchOptions(
+                configPath: fixture.config.path,
+                dataDir: fixture.dataDir.path,
+                homeDir: fixture.root.path
+            )
+        )
+        defer { appStore.shutdown() }
+        appStore.attachOpenedHost(host, choices: choices, initialOverview: initialOverview)
+
+        // 1. Open interactive L2 session & wait until Ready.
+        let sessionId = try host.openSession(request: fixture.request)
+        await appStore.refreshOverview()
+        appStore.selectSession(sessionId)
+        let session = try #require(appStore.activeSession)
+
+        try await waitUntil(timeout: .seconds(8)) {
+            session.isReady
+        }
+        #expect(!appStore.hasRunningWork())
+        #expect(!WindowCloseGuard.requiresConfirmation(hasRunningWork: appStore.hasRunningWork()))
+
+        // 2. Submit DEMO_RICH -> verify thoughts, tools, markdown reply, and trace auto-collapse.
+        session.composerText = "DEMO_RICH"
+        #expect(session.submitComposerPrompt())
+        try await waitUntil(timeout: .seconds(8)) {
+            session.timeline.contains { item in
+                if case let .assistant(model) = item {
+                    return !model.isStreaming
+                        && model.text.contains("架构摘要")
+                        && model.steps.count >= 3
+                        && !model.traceExpanded
+                }
+                return false
+            }
+        }
+
+        // 3. Submit DEMO_APPROVAL -> verify pending inline approval, running work gate, and resolution collapse.
+        session.composerText = "DEMO_APPROVAL"
+        #expect(session.submitComposerPrompt())
+        var pendingApprovalId: UInt64?
+        try await waitUntil(timeout: .seconds(8)) {
+            for item in session.timeline {
+                if case let .assistant(model) = item,
+                   let pending = model.approvals.first(where: { !$0.isResolved }) {
+                    pendingApprovalId = pending.approvalId
+                    return true
+                }
+            }
+            return false
+        }
+        let approvalId = try #require(pendingApprovalId)
+        #expect(session.sessionState == .awaitingApproval)
+        #expect(appStore.hasRunningWork())
+
+        session.decideApproval(approvalId: approvalId, decision: .allowOnce)
+        try await waitUntil(timeout: .seconds(8)) {
+            session.sessionState == .ready && session.timeline.contains { item in
+                if case let .assistant(model) = item {
+                    return model.approvals.contains { $0.approvalId == approvalId && $0.disposition == .allowed }
+                }
+                return false
+            }
+        }
+
+        // 4. Submit DEMO_HOLD -> enqueue user turn -> withdraw queued turn back to composer -> cancel active turn.
+        session.composerText = "DEMO_HOLD"
+        #expect(session.submitComposerPrompt())
+        try await waitUntil(timeout: .seconds(8)) {
+            session.sessionState == .running && appStore.hasRunningWork()
+        }
+        #expect(WindowCloseGuard.requiresConfirmation(hasRunningWork: appStore.hasRunningWork()))
+
+        let queuedText = "follow-up queued turn to withdraw"
+        session.composerText = queuedText
+        #expect(session.submitComposerPrompt())
+        try await waitUntil(timeout: .seconds(8)) {
+            session.queuedUserTurns.contains { $0.text == queuedText }
+        }
+        let queuedId = try #require(session.queuedUserTurns.first(where: { $0.text == queuedText })?.id)
+        session.withdrawQueuedTurn(queuedId: queuedId)
+        try await waitUntil(timeout: .seconds(8)) {
+            !session.queuedUserTurns.contains { $0.id == queuedId } && session.composerText == queuedText
+        }
+        session.composerText = ""
+
+        session.cancelActiveTurn()
+        try await waitUntil(timeout: .seconds(8)) {
+            session.sessionState == .ready && !appStore.hasRunningWork()
+        }
+
+        // 5. Submit FFI_SECRETS -> verify ANULUS_SESSION_TOKEN, engine key, and proxy credentials never reach UI/transcript.
+        session.composerText = "FFI_SECRETS"
+        #expect(session.submitComposerPrompt())
+        try await waitUntil(timeout: .seconds(8)) {
+            session.sessionState == .ready && session.timeline.contains { item in
+                if case let .assistant(model) = item {
+                    return !model.isStreaming && model.text.contains("Step 1: info is true")
+                }
+                return false
+            }
+        }
+        let credData = try Data(contentsOf: fixture.root.appending(path: "credentials/\(sessionId).cred"))
+        let credMap = try #require(JSONSerialization.jsonObject(with: credData) as? [String: String])
+        let token = try #require(credMap["ANULUS_SESSION_TOKEN"])
+        let transcriptDump = session.transcriptJSONSnapshot()
+        let timelineDump = String(describing: session.timeline)
+        for secret in [token, OfflineHostFixture.engineSecret, OfflineHostFixture.proxySecret, OfflineHostFixture.proxyUser] {
+            #expect(!transcriptDump.contains(secret))
+            #expect(!timelineDump.contains(secret))
+        }
+
+        // 6. Submit DEMO_PATH -> click workspace link -> verify right pane opens target file and line.
+        session.composerText = "DEMO_PATH"
+        #expect(session.submitComposerPrompt())
+        try await waitUntil(timeout: .seconds(8)) {
+            session.sessionState == .ready && session.timeline.contains { item in
+                if case let .assistant(model) = item {
+                    return !model.isStreaming && model.text.contains("01-preview.md:9")
+                }
+                return false
+            }
+        }
+        appStore.openWorkspaceLink("src.rs:4")
+        #expect(appStore.inspector.mode == .source)
+        #expect(appStore.inspector.document?.displayName == "src.rs")
+        #expect(appStore.inspector.document?.highlightedLine == 4)
+
+        // 7. Persist transcript, close host, reopen fresh host, and verify cross-restart double-layer recovery + auto-scroll.
+        let preSaveRaw = session.transcriptJSONSnapshot()
+        #expect(preSaveRaw.contains("DEMO_RICH"), "preSaveRaw=\(preSaveRaw.prefix(300))")
+        session.persistTranscriptNow()
+        appStore.shutdown()
+
+        let reopenedHost = try fixture.open()
+        defer { reopenedHost.closeHost() }
+        let reopenedStore = AppStore(
+            launchOptions: LaunchOptions(
+                configPath: fixture.config.path,
+                dataDir: fixture.dataDir.path,
+                homeDir: fixture.root.path
+            )
+        )
+        defer { reopenedStore.shutdown() }
+        reopenedStore.attachOpenedHost(
+            reopenedHost,
+            choices: try reopenedHost.choices(),
+            initialOverview: try reopenedHost.overview()
+        )
+
+        let history = try reopenedHost.listSessionHistory(workspace: OfflineHostFixture.workspace)
+        let savedEntry = try #require(history.first { $0.sessionId == sessionId })
+        #expect(savedEntry.hasTranscript)
+        let loadedRaw = try reopenedHost.loadSessionTranscript(sessionId: sessionId)
+        #expect(loadedRaw?.contains("DEMO_RICH") == true, "loadedRaw=\(loadedRaw?.prefix(300) ?? "nil")")
+
+        let resumedId = try reopenedHost.resumeHistorySession(historySessionId: sessionId, request: fixture.request)
+        #expect(resumedId == sessionId)
+        await reopenedStore.refreshOverview()
+        reopenedStore.selectSession(resumedId)
+        let resumedSession = try #require(reopenedStore.activeSession)
+
+        try await waitUntil(timeout: .seconds(8)) {
+            resumedSession.isReady && !resumedSession.timeline.isEmpty
+        }
+        #expect(resumedSession.forceScrollToBottomCounter >= 2)
+        #expect(
+            resumedSession.timeline.contains { item in
+                if case let .user(_, text) = item { return text == "DEMO_RICH" }
+                return false
+            }
+        )
+        #expect(
+            resumedSession.timeline.contains { item in
+                if case let .user(_, text) = item { return text == "DEMO_PATH" }
+                return false
+            }
+        )
+
+        // Also verify ACP replay fallback when no local transcript was pre-loaded.
+        let replayOnlyStore = SessionStore(overview: resumedSession.overview, host: reopenedHost)
+        let replayed = try reopenedHost.sessionReplayedEntries(sessionId: resumedId)
+        #expect(!replayed.isEmpty)
+        #expect(replayOnlyStore.applyReplayedEntries(replayed))
+        #expect(replayOnlyStore.forceScrollToBottomCounter == 1)
+        #expect(!replayOnlyStore.timeline.isEmpty)
+    }
+}
+
+@MainActor
+private func waitUntil(
+    timeout: Duration,
+    poll: Duration = .milliseconds(25),
+    condition: @MainActor () -> Bool
+) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if condition() {
+            return
+        }
+        try await Task.sleep(for: poll)
+    }
+    Issue.record("Timed out waiting for async condition")
+    throw CancellationError()
+}
+
+private final class OfflineHostFixture {
+    static let engineSecret = "fixture-secret-engine-key-9981"
+    static let proxyUser = "proxy-acct-4410"
+    static let proxySecret = "fixture-secret-proxy-pass-7742"
+    static let workspace = "workspace-app"
+
+    let root: URL
+    let dataDir: URL
+    let config: URL
+    let repository: URL
+
+    var request: SessionRequestInput {
+        SessionRequestInput(
+            role: .l2Interactive,
+            workspace: Self.workspace,
+            profile: "general",
+            stackOverride: [],
+            modelOverride: nil,
+            proxyOverride: .followRules,
+            label: nil,
+            permissionMode: nil
+        )
+    }
+
+    init() throws {
+        repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+            url.deletingLastPathComponent()
+        }
+        root = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-macos-e2e-\(UUID().uuidString)", directoryHint: .isDirectory)
+            .resolvingSymlinksInPath()
+        dataDir = root.appending(path: "data", directoryHint: .isDirectory)
+        config = root.appending(path: "config.toml")
+
+        for rel in ["root", Self.workspace, "skills", "bin", "credentials", "data"] {
+            try FileManager.default.createDirectory(
+                at: root.appending(path: rel),
+                withIntermediateDirectories: true
+            )
+        }
+
+        // Sample source file in workspace for DEMO_PATH right-pane jump verification.
+        let srcFile = root.appending(path: "\(Self.workspace)/src.rs")
+        try "fn a() {}\nfn b() {}\nfn c() {}\nfn jumped_line_four() {}\n".write(
+            to: srcFile,
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let mockDst = root.appending(path: "mock_protocol_engine.py")
+        let mockSrc = try String(
+            contentsOf: repository.appending(path: "crates/anulus-cli/tests/fixtures/mock_protocol_engine.py"),
+            encoding: .utf8
+        )
+        try mockSrc
+            .replacingOccurrences(of: "EXAMPLE_ENGINE_VALUE", with: "EXAMPLE_API_KEY")
+            .write(to: mockDst, atomically: true, encoding: .utf8)
+
+        let runner = root.appending(path: "bin/example-agent")
+        try Data("#!/bin/sh\nexec python3 \"$@\"\n".utf8).write(to: runner)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runner.path)
+
+        let toml = """
+        [level1]
+        id = "root"
+        path = "root"
+
+        [[level2]]
+        id = "\(Self.workspace)"
+        path = "\(Self.workspace)"
+
+        [engines.sample]
+        program = "example-agent"
+        adapter = "generic"
+        home_mode = "isolated"
+        protocol = "acp"
+        protocol_args = ["-u", "\(mockDst.path)", "acp", "desktop", "--ffi", "--cred-dir", "\(root.appending(path: "credentials").path)"]
+        read_only_args = ["--legacy-read"]
+        protocol_read_only_args = ["--readonly"]
+        model_arg = "--model"
+        protocol_model_arg = "--model"
+        default_family = "sample-family"
+        enforce_landlock = false
+        protocol_permission_mode = "interactive"
+
+        [engines.sample.protocol_env]
+        EXAMPLE_API_KEY = "\(Self.engineSecret)"
+
+        [profiles]
+        general = [{engine = "sample"}]
+
+        [proxy]
+        default_profile = "fixture"
+
+        [proxy.profiles.fixture.env]
+        HTTP_PROXY = "http://\(Self.proxyUser):\(Self.proxySecret)@127.0.0.1:9"
+
+        [[proxy.rules]]
+        engines = ["sample"]
+        profile = "fixture"
+        """
+        try Data(toml.utf8).write(to: config)
+    }
+
+    func open() throws -> AnulusHostHandle {
+        try AnulusHostHandle.open(
+            configPath: config.path,
+            homeDir: root.path,
+            hostId: "macos-test",
+            mcpProgram: repository.appending(path: "target/release/anulus").path,
+            skillsRoot: root.appending(path: "skills").path,
+            dataDir: dataDir.path,
+            pathEnv: effectiveAgentPath(
+                loginPath: root.appending(path: "bin").path,
+                currentPath: ProcessInfo.processInfo.environment["PATH"],
+                homeDir: root.path
+            )
+        )
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: root)
+    }
+}

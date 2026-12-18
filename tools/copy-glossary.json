@@ -17,7 +17,7 @@
   "single_point_allowlist": {},
   "diagnostic_scope_prefixes": ["Diag"],
   "diagnostic_terms": ["Xvfb", "GTK4", "Rust", "SHA-256"],
-  "platform_exceptions": {"linux": ["回收站", "确认"]},
+  "platform_exceptions": {"linux": ["回收站", "确认"], "macos": ["废纸篓", "好"]},
   "forbidden_directions": [
     "右上角", "左上角", "右下角", "左下角", "左侧", "右侧", "上方", "下方", "上面", "下面"
   ],
