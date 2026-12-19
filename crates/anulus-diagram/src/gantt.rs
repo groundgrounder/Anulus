@@ -69,6 +69,13 @@ pub(crate) fn is_gantt_diagram(source: &str) -> bool {
     crate::infer_diagram_header(source) == Some("gantt")
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WeekendStart {
+    Friday,
+    #[default]
+    Saturday,
+}
+
 #[derive(Default)]
 struct Excludes {
     weekdays: HashSet<u8>,
@@ -149,6 +156,8 @@ pub(crate) fn parse(source: &str) -> Result<GanttDiagram, DiagramError> {
     let mut axis_format: Option<String> = None;
     let mut tick_interval: Option<String> = None;
     let mut inclusive_end_dates = false;
+    let mut weekend_start = WeekendStart::Saturday;
+    let mut exclude_weekends = false;
     let mut excludes = Excludes::default();
     let mut sections: Vec<GanttSection> = Vec::new();
     let mut raw_tasks: Vec<RawTask> = Vec::new();
@@ -209,12 +218,19 @@ pub(crate) fn parse(source: &str) -> Result<GanttDiagram, DiagramError> {
             continue;
         }
         if let Some(rest) = strip_keyword(line.text, "excludes") {
-            parse_excludes(rest.trim(), &date_format, &mut excludes);
+            parse_excludes(rest.trim(), &date_format, &mut excludes, &mut exclude_weekends);
+            continue;
+        }
+        if let Some(rest) = strip_keyword(line.text, "weekend") {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "friday" => weekend_start = WeekendStart::Friday,
+                "saturday" => weekend_start = WeekendStart::Saturday,
+                _ => return Err(line.error("invalid_gantt_weekend")),
+            }
             continue;
         }
         if strip_keyword(line.text, "todayMarker").is_some()
             || strip_keyword(line.text, "weekday").is_some()
-            || strip_keyword(line.text, "weekend").is_some()
             || strip_keyword(line.text, "click").is_some()
             || line.text == "topAxis"
             || is_acc_directive(line.text, &mut in_acc_descr)
@@ -250,6 +266,19 @@ pub(crate) fn parse(source: &str) -> Result<GanttDiagram, DiagramError> {
     };
     if raw_tasks.is_empty() {
         return Err(syntax(header_range, "empty_gantt"));
+    }
+
+    if exclude_weekends {
+        match weekend_start {
+            WeekendStart::Friday => {
+                excludes.weekdays.insert(5);
+                excludes.weekdays.insert(6);
+            }
+            WeekendStart::Saturday => {
+                excludes.weekdays.insert(6);
+                excludes.weekdays.insert(0);
+            }
+        }
     }
 
     let tasks = resolve_tasks(raw_tasks, &excludes, inclusive_end_dates)?;
@@ -585,7 +614,12 @@ fn resolve_tasks(
         .collect())
 }
 
-fn parse_excludes(text: &str, date_format: &str, excludes: &mut Excludes) {
+fn parse_excludes(
+    text: &str,
+    date_format: &str,
+    excludes: &mut Excludes,
+    exclude_weekends: &mut bool,
+) {
     for raw_item in text.split([',', ' ']) {
         let item = raw_item.trim();
         if item.is_empty() {
@@ -593,8 +627,7 @@ fn parse_excludes(text: &str, date_format: &str, excludes: &mut Excludes) {
         }
         match item.to_ascii_lowercase().as_str() {
             "weekends" => {
-                excludes.weekdays.insert(0);
-                excludes.weekdays.insert(6);
+                *exclude_weekends = true;
             }
             "sunday" => {
                 excludes.weekdays.insert(0);
