@@ -164,6 +164,48 @@ public struct TraceGroupView: View {
     }
 }
 
+public enum ToolStatusTone: Equatable, Sendable {
+    case neutral
+    case running
+    case error
+}
+
+public struct ToolStatusDisplay: Equatable, Sendable {
+    public let label: String
+    public let tone: ToolStatusTone
+    public let rawStatus: String
+
+    public init(label: String, tone: ToolStatusTone, rawStatus: String) {
+        self.label = label
+        self.tone = tone
+        self.rawStatus = rawStatus
+    }
+}
+
+public enum ToolStatusLocalizer {
+    public static func describe(_ raw: String) -> ToolStatusDisplay {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "completed", "done", "succeeded", "success", "ok":
+            return ToolStatusDisplay(label: L10n.string("status.completed"), tone: .neutral, rawStatus: trimmed)
+        case "in_progress", "running":
+            return ToolStatusDisplay(label: L10n.string("status.running"), tone: .running, rawStatus: trimmed)
+        case "pending":
+            return ToolStatusDisplay(label: L10n.string("status.pending"), tone: .running, rawStatus: trimmed)
+        case "failed", "error":
+            return ToolStatusDisplay(label: L10n.string("chat.turn.failed"), tone: .error, rawStatus: trimmed)
+        case "declined", "rejected", "denied":
+            return ToolStatusDisplay(label: L10n.string("approval.denied"), tone: .error, rawStatus: trimmed)
+        case "aborted", "cancelled", "canceled":
+            return ToolStatusDisplay(label: L10n.string("chat.turn.cancelled"), tone: .error, rawStatus: trimmed)
+        case "timeout", "timed_out":
+            return ToolStatusDisplay(label: L10n.string("status.timed_out"), tone: .error, rawStatus: trimmed)
+        default:
+            return ToolStatusDisplay(label: trimmed, tone: .neutral, rawStatus: trimmed)
+        }
+    }
+}
+
 private struct TraceStepRowView: View {
     let step: TraceStepModel
     let dark: Bool
@@ -217,11 +259,13 @@ private struct TraceStepRowView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 6)
-                        if let status = tool.status, !status.isEmpty {
-                            Text(localizedToolStatus(status))
+                        if let status = tool.status?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty {
+                            let display = ToolStatusLocalizer.describe(status)
+                            Text(display.label)
                                 .font(.system(size: 11))
-                                .foregroundStyle(status == "failed" ? AnyShapeStyle(ChromePalette.danger(dark: dark)) : AnyShapeStyle(.tertiary))
+                                .foregroundStyle(toolStatusStyle(display.tone))
                                 .lineLimit(1)
+                                .help(display.rawStatus)
                         }
                     }
                     .padding(.horizontal, 4)
@@ -264,12 +308,14 @@ private struct TraceStepRowView: View {
         .padding(.vertical, 2)
     }
 
-    private func localizedToolStatus(_ raw: String) -> String {
-        switch raw.lowercased() {
-        case "completed": return L10n.string("status.completed")
-        case "in_progress", "running": return L10n.string("status.running")
-        case "failed": return L10n.string("chat.turn.failed")
-        default: return raw
+    private func toolStatusStyle(_ tone: ToolStatusTone) -> AnyShapeStyle {
+        switch tone {
+        case .error:
+            return AnyShapeStyle(ChromePalette.danger(dark: dark))
+        case .running:
+            return AnyShapeStyle(Color.accentColor)
+        case .neutral:
+            return AnyShapeStyle(.tertiary)
         }
     }
 }
@@ -301,37 +347,40 @@ public struct InlineApprovalRowView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     HStack(spacing: 4) {
-                        Button {
-                            onDecide(.allowOnce)
-                        } label: {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(allowHovered ? ChromePalette.success(dark: dark) : .primary)
-                                .frame(width: 26, height: 26)
-                                .background(
-                                    RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                                        .fill(
-                                            allowHovered
-                                                ? ChromePalette.success(dark: dark).opacity(dark ? 0.16 : 0.11)
-                                                : ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast)
-                                        )
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                                        .strokeBorder(
-                                            allowHovered
-                                                ? ChromePalette.success(dark: dark).opacity(0.45)
-                                                : ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast),
-                                            lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
-                                        )
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
+                        if item.showsAllowOnceButton {
+                            Button {
+                                onDecide(.allowOnce)
+                            } label: {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(allowHovered ? ChromePalette.success(dark: dark) : .primary)
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
+                                            .fill(
+                                                allowHovered
+                                                    ? ChromePalette.success(dark: dark).opacity(dark ? 0.16 : 0.11)
+                                                    : ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast)
+                                            )
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
+                                            .strokeBorder(
+                                                allowHovered
+                                                    ? ChromePalette.success(dark: dark).opacity(0.45)
+                                                    : ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast),
+                                                lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                                            )
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(item.decisionSent)
+                            .onHover { allowHovered = $0 }
+                            .help(L10n.string("approval.allow_once"))
+                            .accessibilityLabel(L10n.string("approval.allow_once"))
+                            .accessibilityIdentifier("approval-allow-once-\(item.approvalId)")
                         }
-                        .buttonStyle(.plain)
-                        .disabled(item.decisionSent)
-                        .onHover { allowHovered = $0 }
-                        .help(L10n.string("approval.allow_once"))
-                        .accessibilityLabel(L10n.string("approval.allow_once"))
 
                         Button {
                             onDecide(.deny)
@@ -364,10 +413,11 @@ public struct InlineApprovalRowView: View {
                         .onHover { denyHovered = $0 }
                         .help(L10n.string("action.deny"))
                         .accessibilityLabel(L10n.string("action.deny"))
+                        .accessibilityIdentifier("approval-deny-\(item.approvalId)")
 
                         Spacer(minLength: 8)
 
-                        if item.offersAllowAlways {
+                        if item.showsAllowAlwaysButton {
                             Button {
                                 onDecide(.allowAlways)
                             } label: {
@@ -387,6 +437,7 @@ public struct InlineApprovalRowView: View {
                             .onHover { alwaysHovered = $0 }
                             .help(L10n.string("approval.allow_always"))
                             .accessibilityLabel(L10n.string("approval.allow_always"))
+                            .accessibilityIdentifier("approval-allow-always-\(item.approvalId)")
                         }
                     }
                 }

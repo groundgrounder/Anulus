@@ -346,6 +346,10 @@ private struct SessionTimelineStreamView: View {
                         readOnlyNoticeStrip
                     }
 
+                    if session.transcriptTruncated {
+                        transcriptTruncatedStrip
+                    }
+
                     if let error = session.errorBanner {
                         errorBannerView(error)
                     }
@@ -477,6 +481,22 @@ private struct SessionTimelineStreamView: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
+    }
+
+    private var transcriptTruncatedStrip: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.tertiary)
+            Text(L10n.string("chat.transcript.truncated"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("chat-transcript-truncated-banner")
     }
 
     private func errorBannerView(_ error: LocalizedSessionError) -> some View {

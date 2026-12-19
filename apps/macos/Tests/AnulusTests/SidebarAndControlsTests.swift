@@ -758,15 +758,15 @@ struct SidebarAndControlsTests {
         }
         #expect(decisionSent() == true)
 
-        var toast: String?
-        session.onToast = { toast = $0 }
         session.applyEvent(.textDelta(turnId: 1, itemId: 1, text: "Transcript retained"))
         await session.persistTranscriptNow()
         #expect(session.transcriptDirty)
-        #expect(toast == L10n.string("chat.transcript_save_error"))
+        #expect(session.errorBanner?.message == L10n.string("chat.transcript_save_error"))
         host.setOperationFailure(nil)
+        session.dismissErrorBanner()
         await session.persistTranscriptNow()
         #expect(!session.transcriptDirty)
+        #expect(session.errorBanner == nil)
         #expect(host.saveTranscriptCallCount == 2)
     }
 
@@ -1193,6 +1193,12 @@ private final class StubTestHostHandle: BaseStubHostHandle, @unchecked Sendable 
     override func saveSessionTranscript(sessionId: String, json: String) throws {
         lock.withLock { _saveTranscriptCallCount += 1 }
         try checkOperation()
+    }
+
+    override func saveSessionTranscriptBounded(sessionId: String, json: String) throws -> Bool {
+        lock.withLock { _saveTranscriptCallCount += 1 }
+        try checkOperation()
+        return false
     }
 
     override func recordHumanEvent(

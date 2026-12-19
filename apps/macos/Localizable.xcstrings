@@ -349,6 +349,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在执行…" } }
       }
     },
+    "chat.transcript.truncated": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Older messages were trimmed to stay within the 8 MB limit." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "历史记录超过 8 MB 上限，较早消息已裁剪。" } }
+      }
+    },
     "chat.transcript_save_error": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Couldn’t save the conversation history." } },
@@ -2079,6 +2085,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Session is running" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "会话运行中" } }
+      }
+    },
+    "status.timed_out": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Timed Out" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已超时" } }
       }
     },
     "status.waiting_reply": {

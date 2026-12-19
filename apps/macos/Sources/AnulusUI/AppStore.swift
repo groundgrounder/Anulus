@@ -96,14 +96,20 @@ public final class AppStore {
     private var shutdownTask: Task<Void, Never>?
     private var isReloading = false
     private var toastTask: Task<Void, Never>?
+    public let controlPreferences: EngineControlPreferences
+    private var resumedSessionIds: Set<String> = []
     private var launchMetaBySession: [String: SessionRequestInput] = [:]
     private var seenBatches: Set<String> = []
     private var hasAppliedOverview = false
     private var isShutDown: Bool = false
 
-    public init(launchOptions: LaunchOptions = .parse()) {
+    public init(
+        launchOptions: LaunchOptions = .parse(),
+        userDefaults: UserDefaults = .standard
+    ) {
         self.launchOptions = launchOptions
         self.colorSchemePreference = launchOptions.colorScheme
+        self.controlPreferences = EngineControlPreferences(userDefaults: userDefaults)
         if let lang = launchOptions.language, !lang.isEmpty {
             L10n.configure(language: lang)
         }
@@ -331,6 +337,7 @@ public final class AppStore {
         overview = Self.emptyOverview
         choices = HostChoicesInfo(profiles: [], engines: [])
         launchMetaBySession.removeAll()
+        resumedSessionIds.removeAll()
         seenBatches.removeAll()
         hasAppliedOverview = false
         expandedBatches.removeAll()
@@ -436,7 +443,12 @@ public final class AppStore {
     }
 
     private func makeSessionStore(for session: SessionOverviewInfo) -> SessionStore {
-        let store = SessionStore(overview: session, host: host)
+        let store = SessionStore(
+            overview: session,
+            host: host,
+            controlPreferences: controlPreferences,
+            isResumedSession: resumedSessionIds.contains(session.sessionId)
+        )
         store.onToast = { [weak self] msg in
             self?.showToast(msg)
         }
@@ -732,6 +744,7 @@ public final class AppStore {
                 if self.sessionStores[sessionId] === previous {
                     self.sessionStores.removeValue(forKey: sessionId)
                 }
+                self.resumedSessionIds.insert(sessionId)
                 await self.refreshOverview()
                 guard self.host === host else { return }
                 self.launchMetaBySession[sessionId] = request
@@ -851,6 +864,9 @@ public final class AppStore {
             guard let self, self.host === host else { return }
             switch result {
             case let .success(nextId):
+                if canResume, let externalId, !externalId.isEmpty {
+                    self.resumedSessionIds.insert(nextId)
+                }
                 await self.refreshOverview()
                 guard self.host === host else { return }
                 self.launchMetaBySession[nextId] = request

@@ -13,17 +13,19 @@ public enum TraceStepModel: Identifiable, Equatable, Sendable {
 
     public var id: String {
         switch self {
-        case let .thought(step): return "thought-\(step.itemId)"
+        case let .thought(step): return "thought-\(step.id.uuidString)"
         case let .tool(step): return "tool-\(step.itemId)"
         }
     }
 
     public struct ThoughtStep: Equatable, Sendable {
+        public let id: UUID
         public let itemId: UInt64
         public var text: String
         public var expanded: Bool
 
-        public init(itemId: UInt64, text: String, expanded: Bool = false) {
+        public init(id: UUID = UUID(), itemId: UInt64, text: String, expanded: Bool = false) {
+            self.id = id
             self.itemId = itemId
             self.text = text
             self.expanded = expanded
@@ -60,6 +62,7 @@ public struct ApprovalRowModel: Identifiable, Equatable, Sendable {
     public var id: UInt64 { approvalId }
     public let approvalId: UInt64
     public let title: String
+    public let offersAllowOnce: Bool
     public let offersAllowAlways: Bool
     public var decisionSent: Bool
     public var disposition: ApprovalDispositionInfo?
@@ -67,12 +70,14 @@ public struct ApprovalRowModel: Identifiable, Equatable, Sendable {
     public init(
         approvalId: UInt64,
         title: String,
+        offersAllowOnce: Bool = true,
         offersAllowAlways: Bool,
         decisionSent: Bool = false,
         disposition: ApprovalDispositionInfo? = nil
     ) {
         self.approvalId = approvalId
         self.title = title
+        self.offersAllowOnce = offersAllowOnce
         self.offersAllowAlways = offersAllowAlways
         self.decisionSent = decisionSent
         self.disposition = disposition
@@ -80,6 +85,14 @@ public struct ApprovalRowModel: Identifiable, Equatable, Sendable {
 
     public var isResolved: Bool {
         disposition != nil
+    }
+
+    public var showsAllowOnceButton: Bool {
+        !isResolved && offersAllowOnce
+    }
+
+    public var showsAllowAlwaysButton: Bool {
+        !isResolved && offersAllowAlways
     }
 
     public var resolvedStatusText: String? {
@@ -136,6 +149,10 @@ public struct AssistantTurnModel: Identifiable, Equatable, Sendable {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !steps.isEmpty
             || !approvals.isEmpty
+    }
+
+    public var shouldPersistInTranscript: Bool {
+        hasVisibleContent || (!isStreaming && (status == .failed || status == .cancelled))
     }
 
     public var traceSummaryText: String {
@@ -283,6 +300,8 @@ public final class SessionStore {
     public var exitInfo: SessionExitInfo?
     public var abnormalExit: Bool = false
     public var hadRetryableError: Bool = false
+    public var transcriptTruncated: Bool = false
+    public var sessionUsage: TurnUsageInfo?
 
     public var forceScrollToBottomCounter: Int = 0
     public var softScrollToBottomCounter: Int = 0
@@ -291,6 +310,8 @@ public final class SessionStore {
     public var modelPopoverPresented: Bool = false
     public var permissionPopoverPresented: Bool = false
 
+    public let controlPreferences: EngineControlPreferences
+    private let isResumedSession: Bool
     private weak var host: (any AnulusHostHandleProtocol)?
     private var stream: SessionEventStream?
     private(set) var pollTask: Task<Void, Never>?
@@ -301,9 +322,15 @@ public final class SessionStore {
     private var completedExitedAttach = false
     internal private(set) var overviewSyncCount: Int = 0
     private var pendingUsageByTurn: [UInt64: TurnUsageInfo] = [:]
+    private var hiddenAutoApprovals: [UInt64: (turnId: UInt64, row: ApprovalRowModel)] = [:]
     private var restoredHistory: Bool = false
     private var replayChecked: Bool = false
     private var titleUpdatedFromUser: Bool = false
+    private var userSelectedControlsInSession: Bool = false
+    private var appliedEnginePreferenceRestore: Bool = false
+    private var pendingDeferredControlRestore: Bool = false
+    private var restoringControlsInFlight: Bool = false
+    private var controlRestoreTask: Task<Void, Never>?
     private(set) var transcriptDirty = false
     private var transcriptRevision: UInt64 = 0
     private var savedTranscriptRevision: UInt64?
@@ -315,10 +342,17 @@ public final class SessionStore {
     public var onRetry: ((String, String?, Bool) -> Void)?
     public var onResume: ((String, String) -> Void)?
 
-    public init(overview: SessionOverviewInfo, host: (any AnulusHostHandleProtocol)?) {
+    public init(
+        overview: SessionOverviewInfo,
+        host: (any AnulusHostHandleProtocol)?,
+        controlPreferences: EngineControlPreferences = EngineControlPreferences(),
+        isResumedSession: Bool = false
+    ) {
         self.sessionId = overview.sessionId
         self.overview = overview
         self.host = host
+        self.controlPreferences = controlPreferences
+        self.isResumedSession = isResumedSession
         self.controls = overview.protocol.controls
         self.fallbackModel = overview.model ?? overview.requestedModel
         self.permissionMode = overview.protocol.permissionMode
@@ -439,6 +473,7 @@ public final class SessionStore {
             }
             if self?.isReady == true {
                 await self?.checkReplayedEntriesIfNeeded()
+                self?.maybeRestorePreferredControls()
             }
 
             while !Task.isCancelled {
@@ -461,6 +496,9 @@ public final class SessionStore {
         pollGeneration += 1
         pollTask?.cancel()
         pollTask = nil
+        controlRestoreTask?.cancel()
+        controlRestoreTask = nil
+        restoringControlsInFlight = false
         stream?.closeStream()
         stream = nil
         return enqueueTranscriptWrite()
@@ -514,11 +552,17 @@ public final class SessionStore {
         if let exit = next.protocol.exit, !exited {
             markExited(code: exit.exitCode, signal: exit.signal, requested: false)
         }
+        if !exited && (!controls.models.isEmpty || !controls.thoughtLevels.isEmpty) {
+            maybeRestorePreferredControls()
+        }
     }
 
     @discardableResult
     public func restoreFromTranscriptJSON(_ raw: String) -> Bool {
         let parsed = parseTranscriptJson(raw: raw)
+        if transcriptIsTruncated(raw: raw) {
+            transcriptTruncated = true
+        }
         guard !parsed.isEmpty else { return false }
         appendRestoredEntries(parsed, prepend: false)
         restoredHistory = true
@@ -666,6 +710,7 @@ public final class SessionStore {
 
         case let .controlsUpdated(nextControls):
             controls = nextControls
+            maybeRestorePreferredControls()
 
         case let .turnStarted(turnId):
             guard !completedTurnIds.contains(turnId) else { return }
@@ -682,14 +727,11 @@ public final class SessionStore {
             softScrollToBottomCounter += 1
 
         case let .thoughtDelta(turnId, itemId, text):
-            guard !completedTurnIds.contains(turnId) else { return }
+            guard !completedTurnIds.contains(turnId), !text.isEmpty else { return }
             mutateAssistantTurn(turnId: turnId) { model in
-                if let idx = model.steps.firstIndex(where: {
-                    if case let .thought(step) = $0 { return step.itemId == itemId }
-                    return false
-                }), case var .thought(step) = model.steps[idx] {
+                if case var .thought(step) = model.steps.last, step.itemId == itemId {
                     step.text.append(text)
-                    model.steps[idx] = .thought(step)
+                    model.steps[model.steps.count - 1] = .thought(step)
                 } else {
                     model.steps.append(.thought(.init(itemId: itemId, text: text, expanded: false)))
                 }
@@ -699,7 +741,10 @@ public final class SessionStore {
 
         case let .toolUpdated(update):
             guard !completedTurnIds.contains(update.turnId) else { return }
-            let formattedOutput = Self.formatStructuredContent(update.structuredContent)
+            let formattedOutput = Self.formatToolOutput(
+                content: update.content,
+                structuredContent: update.structuredContent
+            )
             let resolvedTitle: String = {
                 if let raw = update.title?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
                     return raw
@@ -736,22 +781,45 @@ public final class SessionStore {
             softScrollToBottomCounter += 1
 
         case let .approvalRequested(request):
-            sessionState = .awaitingApproval
             let rawTitle = request.title?.trimmingCharacters(in: .whitespacesAndNewlines)
             let title = (rawTitle?.isEmpty == false) ? rawTitle! : L10n.string("approval.default_title")
+            let offersOnce = request.options.isEmpty || request.options.contains { $0.kind == .allowOnce }
             let offersAlways = request.options.contains { $0.kind == .allowAlways }
+            let row = ApprovalRowModel(
+                approvalId: request.id,
+                title: title,
+                offersAllowOnce: offersOnce,
+                offersAllowAlways: offersAlways
+            )
+            if permissionMode == .autoApprove && offersOnce {
+                hiddenAutoApprovals[request.id] = (turnId: request.turnId, row: row)
+                return
+            }
+            sessionState = .awaitingApproval
             mutateAssistantTurn(turnId: request.turnId) { model in
                 if !model.approvals.contains(where: { $0.approvalId == request.id }) {
-                    model.approvals.append(ApprovalRowModel(
-                        approvalId: request.id,
-                        title: title,
-                        offersAllowAlways: offersAlways
-                    ))
+                    model.approvals.append(row)
                 }
             }
             softScrollToBottomCounter += 1
 
         case let .approvalResolved(id, disposition):
+            if let hidden = hiddenAutoApprovals.removeValue(forKey: id) {
+                if disposition != .allowed {
+                    var revealed = hidden.row
+                    revealed.decisionSent = true
+                    revealed.disposition = disposition
+                    mutateAssistantTurn(turnId: hidden.turnId) { model in
+                        if !model.approvals.contains(where: { $0.approvalId == id }) {
+                            model.approvals.append(revealed)
+                        }
+                    }
+                    markTranscriptDirty()
+                    enqueueTranscriptWrite()
+                    softScrollToBottomCounter += 1
+                }
+                return
+            }
             var hasUnresolved = false
             for idx in timeline.indices {
                 guard case var .assistant(model) = timeline[idx] else { continue }
@@ -777,13 +845,37 @@ public final class SessionStore {
             }
 
         case let .usageUpdated(turnId, usage):
-            if let turnId {
-                pendingUsageByTurn[turnId] = usage
+            switch usage.scope {
+            case .session:
+                sessionUsage = usage
+            case .turn:
+                if let turnId {
+                    pendingUsageByTurn[turnId] = usage
+                }
+            case .unspecified:
+                if let turnId, pendingUsageByTurn[turnId]?.scope != .turn {
+                    pendingUsageByTurn[turnId] = usage
+                }
             }
 
         case let .turnFinished(turnId, status, usage, resolvedModel):
             guard completedTurnIds.insert(turnId).inserted else { return }
-            let effectiveUsage = usage ?? pendingUsageByTurn.removeValue(forKey: turnId)
+            let effectiveUsage: TurnUsageInfo?
+            if let usage {
+                switch usage.scope {
+                case .session:
+                    sessionUsage = usage
+                    effectiveUsage = pendingUsageByTurn.removeValue(forKey: turnId)
+                case .turn:
+                    pendingUsageByTurn.removeValue(forKey: turnId)
+                    effectiveUsage = usage
+                case .unspecified:
+                    let pending = pendingUsageByTurn.removeValue(forKey: turnId)
+                    effectiveUsage = pending?.scope == .turn ? pending : usage
+                }
+            } else {
+                effectiveUsage = pendingUsageByTurn.removeValue(forKey: turnId)
+            }
             mutateAssistantTurn(turnId: turnId) { model in
                 model.isStreaming = false
                 model.status = status
@@ -802,6 +894,9 @@ public final class SessionStore {
             }
             if !exited {
                 sessionState = .ready
+                if pendingDeferredControlRestore {
+                    maybeRestorePreferredControls()
+                }
             }
             markTranscriptDirty()
             enqueueTranscriptWrite()
@@ -849,6 +944,10 @@ public final class SessionStore {
         abnormalExit = !requested && code != 0
         queuedUserTurns = []
         pendingInboxCount = 0
+        hiddenAutoApprovals.removeAll()
+        controlRestoreTask?.cancel()
+        controlRestoreTask = nil
+        restoringControlsInFlight = false
         modelPopoverPresented = false
         permissionPopoverPresented = false
         if transcriptDirty {
@@ -1000,8 +1099,17 @@ public final class SessionStore {
     public func selectModel(_ modelId: String) {
         modelPopoverPresented = false
         guard !isBusy, controls.currentModelId != modelId else { return }
+        userSelectedControlsInSession = true
+        pendingDeferredControlRestore = false
+        let engineId = overview.engine
         guard let host else {
             controls.currentModelId = modelId
+            controlPreferences.saveModel(
+                modelId,
+                thoughtLevelId: controls.currentThoughtLevelId,
+                clearThoughtIfUnsupported: controls.thoughtLevels.isEmpty,
+                for: engineId
+            )
             onToast?(L10n.string("toast.model_switched"))
             return
         }
@@ -1018,7 +1126,15 @@ public final class SessionStore {
             guard let self else { return }
             switch result {
             case .success:
-                await self.refreshControlsFromHost()
+                await self.refreshControlsFromHost(triggerRestore: false)
+                let confirmed = self.controls.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let savedModel = (confirmed?.isEmpty == false ? confirmed! : modelId)
+                self.controlPreferences.saveModel(
+                    savedModel,
+                    thoughtLevelId: self.controls.currentThoughtLevelId,
+                    clearThoughtIfUnsupported: self.controls.thoughtLevels.isEmpty,
+                    for: engineId
+                )
                 self.onToast?(L10n.string("toast.model_switched"))
             case let .failure(error):
                 self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
@@ -1029,8 +1145,16 @@ public final class SessionStore {
     public func selectThoughtLevel(_ levelId: String) {
         modelPopoverPresented = false
         guard !isBusy, controls.currentThoughtLevelId != levelId else { return }
+        userSelectedControlsInSession = true
+        pendingDeferredControlRestore = false
+        let engineId = overview.engine
         guard let host else {
             controls.currentThoughtLevelId = levelId
+            controlPreferences.saveThoughtLevel(
+                levelId,
+                modelId: controls.currentModelId,
+                for: engineId
+            )
             onToast?(L10n.string("toast.thought_switched"))
             return
         }
@@ -1047,7 +1171,14 @@ public final class SessionStore {
             guard let self else { return }
             switch result {
             case .success:
-                await self.refreshControlsFromHost()
+                await self.refreshControlsFromHost(triggerRestore: false)
+                let confirmed = self.controls.currentThoughtLevelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let savedLevel = (confirmed?.isEmpty == false ? confirmed! : levelId)
+                self.controlPreferences.saveThoughtLevel(
+                    savedLevel,
+                    modelId: self.controls.currentModelId,
+                    for: engineId
+                )
                 self.onToast?(L10n.string("toast.thought_switched"))
             case let .failure(error):
                 self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
@@ -1085,6 +1216,9 @@ public final class SessionStore {
                 self.permissionMode = mode
                 if mode == .readOnly {
                     self.permissionLocked = true
+                }
+                if mode != .autoApprove {
+                    self.revealHiddenAutoApprovals()
                 }
                 self.onToast?(L10n.string("toast.permission_switched"))
             case let .failure(error):
@@ -1158,7 +1292,7 @@ public final class SessionStore {
             case let .governance(_, origin, text, _):
                 out.append(.governance(origin: origin, text: text))
             case let .assistant(model):
-                guard model.hasVisibleContent else { continue }
+                guard model.shouldPersistInTranscript else { continue }
                 let thoughts = model.steps.compactMap { step -> String? in
                     if case let .thought(t) = step, !t.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         return t.text
@@ -1219,13 +1353,13 @@ public final class SessionStore {
         enqueuedTranscriptRevision = revision
         let write = Task { [weak self] in
             await previous?.value
-            let saved = await Task.detached(priority: .utility) {
+            let saveResult: Result<Bool, Error> = await Task.detached(priority: .utility) {
                 do {
                     let json = encodeTranscriptJson(entries: entries)
-                    try host.saveSessionTranscript(sessionId: sid, json: json)
-                    return true
+                    let truncated = try host.saveSessionTranscriptBounded(sessionId: sid, json: json)
+                    return .success(truncated)
                 } catch {
-                    return false
+                    return .failure(error)
                 }
             }.value
 
@@ -1234,27 +1368,207 @@ public final class SessionStore {
                 self.enqueuedTranscriptRevision = nil
                 self.transcriptWrite = nil
             }
-            if saved {
+            switch saveResult {
+            case let .success(truncated):
                 self.savedTranscriptRevision = revision
                 if self.transcriptRevision == revision { self.transcriptDirty = false }
-            } else {
+                if truncated {
+                    self.transcriptTruncated = true
+                }
+            case .failure:
                 self.transcriptDirty = true
-                self.onToast?(L10n.string("chat.transcript_save_error"))
+                self.showLocalizedError(LocalizedSessionError(
+                    message: L10n.string("chat.transcript_save_error"),
+                    retryable: false
+                ))
             }
         }
         transcriptWrite = write
         return write
     }
 
-    private func refreshControlsFromHost() async {
+    private func revealHiddenAutoApprovals() {
+        guard !hiddenAutoApprovals.isEmpty else { return }
+        let pending = hiddenAutoApprovals.values.sorted { $0.row.approvalId < $1.row.approvalId }
+        hiddenAutoApprovals.removeAll()
+        for entry in pending {
+            mutateAssistantTurn(turnId: entry.turnId) { model in
+                if !model.approvals.contains(where: { $0.approvalId == entry.row.approvalId }) {
+                    model.approvals.append(entry.row)
+                }
+            }
+        }
+        if !exited && sessionState != .cancelling {
+            sessionState = .awaitingApproval
+        }
+        softScrollToBottomCounter += 1
+    }
+
+    private var isEligibleForEnginePreferenceRestore: Bool {
+        overview.jobId == nil
+            && !isResumedSession
+            && !restoredHistory
+            && !userSelectedControlsInSession
+            && (overview.requestedModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private nonisolated static func isTurnBusyError(_ error: Error) -> Bool {
+        if let ffi = error as? AnulusFfiError {
+            switch ffi {
+            case let .Operation(message), let .Invalid(message):
+                let lower = message.lowercased()
+                return lower.contains("turnbusy") || lower.contains("turn_busy") || lower.contains("turn is active")
+            default:
+                return false
+            }
+        }
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("turnbusy") || lower.contains("turn_busy")
+    }
+
+    public func maybeRestorePreferredControls() {
+        guard !exited,
+              isEligibleForEnginePreferenceRestore,
+              !appliedEnginePreferenceRestore,
+              !restoringControlsInFlight,
+              let host else {
+            return
+        }
+        guard !controls.models.isEmpty || !controls.thoughtLevels.isEmpty else {
+            return
+        }
+        guard let preference = controlPreferences.preference(for: overview.engine) else {
+            appliedEnginePreferenceRestore = true
+            pendingDeferredControlRestore = false
+            return
+        }
+
+        let savedModelID = preference.modelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedThoughtID = preference.thoughtLevelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSavedThought = savedThoughtID.map { !$0.isEmpty } ?? false
+        let waitingForThoughtCatalog = hasSavedThought && controls.thoughtLevels.isEmpty
+
+        let targetModelID: String? = {
+            guard let savedModelID, !savedModelID.isEmpty,
+                  controls.models.contains(where: { $0.id == savedModelID }),
+                  controls.currentModelId != savedModelID else {
+                return nil
+            }
+            return savedModelID
+        }()
+        let targetThoughtID: String? = {
+            guard let savedThoughtID, !savedThoughtID.isEmpty,
+                  controls.thoughtLevels.contains(where: { $0.id == savedThoughtID }),
+                  controls.currentThoughtLevelId != savedThoughtID else {
+                return nil
+            }
+            return savedThoughtID
+        }()
+
+        guard targetModelID != nil || targetThoughtID != nil else {
+            if waitingForThoughtCatalog {
+                pendingDeferredControlRestore = true
+            } else {
+                appliedEnginePreferenceRestore = true
+                pendingDeferredControlRestore = false
+            }
+            return
+        }
+
+        if isBusy {
+            pendingDeferredControlRestore = true
+            return
+        }
+
+        pendingDeferredControlRestore = false
+        restoringControlsInFlight = true
+        let sid = sessionId
+        controlRestoreTask = Task { [weak self] in
+            let outcome: (appliedAny: Bool, hitTurnBusy: Bool) = await Task.detached(priority: .utility) {
+                var appliedAny = false
+                var hitTurnBusy = false
+                if let targetModelID {
+                    do {
+                        try host.setSessionModel(sessionId: sid, modelId: targetModelID)
+                        appliedAny = true
+                    } catch {
+                        if Self.isTurnBusyError(error) {
+                            hitTurnBusy = true
+                        }
+                    }
+                }
+                if !hitTurnBusy, let targetThoughtID {
+                    do {
+                        try host.setSessionThoughtLevel(sessionId: sid, levelId: targetThoughtID)
+                        appliedAny = true
+                    } catch {
+                        if Self.isTurnBusyError(error) {
+                            hitTurnBusy = true
+                        }
+                    }
+                }
+                return (appliedAny, hitTurnBusy)
+            }.value
+
+            guard let self, !Task.isCancelled else { return }
+            self.restoringControlsInFlight = false
+            self.controlRestoreTask = nil
+
+            if outcome.hitTurnBusy {
+                if !self.userSelectedControlsInSession {
+                    self.pendingDeferredControlRestore = true
+                }
+                return
+            }
+            if outcome.appliedAny {
+                await self.refreshControlsFromHost(triggerRestore: false)
+                if let savedThoughtID, !savedThoughtID.isEmpty,
+                   !self.userSelectedControlsInSession,
+                   self.controls.thoughtLevels.contains(where: { $0.id == savedThoughtID }),
+                   self.controls.currentThoughtLevelId != savedThoughtID {
+                    self.maybeRestorePreferredControls()
+                    return
+                }
+            }
+            if waitingForThoughtCatalog && self.controls.thoughtLevels.isEmpty {
+                self.pendingDeferredControlRestore = true
+            } else {
+                self.appliedEnginePreferenceRestore = true
+                self.pendingDeferredControlRestore = false
+            }
+        }
+    }
+
+    private func refreshControlsFromHost(triggerRestore: Bool = true) async {
         guard let host else { return }
         let sid = sessionId
         let fetched: SessionControlsInfo? = await Task.detached(priority: .utility) {
             try? host.sessionControls(sessionId: sid)
         }.value
-        if let fetched {
+        if let fetched, self.controls != fetched {
             self.controls = fetched
         }
+        if triggerRestore {
+            maybeRestorePreferredControls()
+        }
+    }
+
+    public nonisolated static func formatToolOutput(
+        content: [String],
+        structuredContent: [String]
+    ) -> String {
+        var parts: [String] = []
+        for raw in content {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                parts.append(trimmed)
+            }
+        }
+        let structured = formatStructuredContent(structuredContent)
+        if !structured.isEmpty {
+            parts.append(structured)
+        }
+        return parts.joined(separator: "\n")
     }
 
     private nonisolated static func formatStructuredContent(_ items: [String]) -> String {
