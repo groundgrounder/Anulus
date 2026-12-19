@@ -31,6 +31,6 @@ struct AnulusEntryApp: App {
     }
 
     private func bindDelegate() {
-        delegate.store = store
+        delegate.bindStore(store)
     }
 }

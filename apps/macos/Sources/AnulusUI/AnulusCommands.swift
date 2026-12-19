@@ -141,18 +141,49 @@ public enum WindowCloseGuard {
     }
 }
 
-/// Application and main window delegate enforcing `InspectionWindowPolicy` and
-/// `host.hasRunningWork()` safe close/quit interception.
+/// Application and main window delegate enforcing `InspectionWindowPolicy`,
+/// hide-to-menu-bar background persistence, App Nap assertion tracking, and
+/// `host.hasRunningWork()` quit confirmation.
 @MainActor
 public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     public weak var store: AppStore?
     public weak var mainWindow: NSWindow?
+    public let statusBarController: StatusBarController
     nonisolated(unsafe) private weak var originalWindowDelegate: (any NSWindowDelegate)?
     private var mainWindowFocusGuard: ChromeFocusGuard?
     private var confirmedTermination = false
-    private var windowClosePending = false
     private var terminationPending = false
     private var snapshotStarted = false
+
+    public override init() {
+        self.statusBarController = StatusBarController()
+        super.init()
+        configureStatusBarCallbacks()
+    }
+
+    public init(statusBarController: StatusBarController) {
+        self.statusBarController = statusBarController
+        super.init()
+        configureStatusBarCallbacks()
+    }
+
+    private func configureStatusBarCallbacks() {
+        statusBarController.onShowWindow = { [weak self] in
+            self?.restoreMainWindow()
+        }
+        statusBarController.onRequestQuit = { [weak self] in
+            self?.requestQuit()
+        }
+    }
+
+    public func bindStore(_ store: AppStore) {
+        guard self.store !== store else { return }
+        self.store = store
+        store.onRunningStateChanged = { [weak self] count in
+            self?.statusBarController.updateRunningCount(count)
+        }
+        statusBarController.updateRunningCount(store.activeRunningSessionCount)
+    }
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
         InspectionWindowPolicy.configureApplication()
@@ -161,6 +192,12 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     public func applicationDidFinishLaunching(_ notification: Notification) {
         InspectionWindowPolicy.configureApplication()
         store?.applyAppearanceToApplication()
+        if !InspectionWindowPolicy.isBackground {
+            statusBarController.installStatusItemIfNeeded()
+        }
+        if let store {
+            statusBarController.updateRunningCount(store.activeRunningSessionCount)
+        }
     }
 
     public func registerMainWindow(_ window: NSWindow) {
@@ -214,28 +251,34 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         return super.forwardingTarget(for: selector)
     }
 
+    public func restoreMainWindow() {
+        statusBarController.restoreMainWindow(mainWindow)
+        mainWindowFocusGuard?.sweepIfNeeded()
+    }
+
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard let store, !confirmedTermination else { return true }
-        guard !windowClosePending, !terminationPending else { return false }
-        windowClosePending = true
-        Task {
-            defer { windowClosePending = false }
-            let needsConfirmation = await store.requiresShutdownConfirmation()
-            guard !terminationPending, mainWindow === sender else { return }
-            guard !needsConfirmation || WindowCloseGuard.confirm(hasUnsavedFile: store.inspector.hasUnsavedEdits) else {
-                return
-            }
-            confirmedTermination = true
-            await store.shutdown().value
-            RunLoop.main.perform {
-                MainActor.assumeIsolated { sender.performClose(nil) }
-            }
+        if confirmedTermination {
+            return true
         }
-        return false
+        if mainWindow === sender {
+            statusBarController.hideMainWindowToMenuBar(sender)
+            return false
+        }
+        return true
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            restoreMainWindow()
+        }
+        return true
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let store else { return .terminateNow }
+        guard let store else {
+            statusBarController.teardown()
+            return .terminateNow
+        }
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
         Task {
@@ -248,6 +291,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 }
             }
             confirmedTermination = true
+            statusBarController.teardown()
             await store.shutdown().value
             sender.reply(toApplicationShouldTerminate: true)
         }
@@ -255,7 +299,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
     }
 
     public func triggerSnapshotIfRequested() {
@@ -271,9 +315,11 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             do {
                 try await SnapshotRunner.run(store: store, window: window, outputPath: outputPath)
                 self.confirmedTermination = true
+                self.statusBarController.teardown()
                 self.requestQuit()
             } catch {
                 fputs("Anulus snapshot failed: \(error)\n", stderr)
+                self.statusBarController.teardown()
                 await store.shutdown().value
                 exit(1)
             }

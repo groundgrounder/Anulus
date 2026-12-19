@@ -84,6 +84,8 @@ public final class AppStore {
     private var queuedSheet: AppSheet?
     private var mountedSheetID: UUID?
     public var globalErrorBanner: LocalizedSessionError?
+    public var onRunningStateChanged: ((Int) -> Void)?
+    private var lastReportedRunningCount: Int?
 
     private var host: (any AnulusHostHandleProtocol)?
     private var resolvedPathEnv: String?
@@ -290,6 +292,34 @@ public final class AppStore {
         await start()
     }
 
+    public var activeRunningSessionCount: Int {
+        let busyFromOverview = overview.sessions.filter { session in
+            guard session.protocol.exit == nil && session.protocol.state != .exited else { return false }
+            switch session.protocol.state {
+            case .starting, .handshaking, .opening, .running, .awaitingApproval, .cancelling:
+                return true
+            case .ready, .closing, .exited:
+                return !session.protocol.queuedUserTurns.isEmpty || session.protocol.pendingInboxCount > 0
+            }
+        }.count
+        let busyFromStores = sessionStores.values.filter {
+            !$0.exited && ($0.isBusy || !$0.queuedUserTurns.isEmpty || $0.pendingInboxCount > 0)
+        }.count
+        let count = max(busyFromOverview, busyFromStores)
+        if count > 0 { return count }
+        if !overview.pendingDispatches.isEmpty || !overview.locks.isEmpty {
+            return 1
+        }
+        return 0
+    }
+
+    public func notifyRunningStateChanged() {
+        let count = activeRunningSessionCount
+        guard lastReportedRunningCount != count else { return }
+        lastReportedRunningCount = count
+        onRunningStateChanged?(count)
+    }
+
     public func hasRunningWork() async -> Bool {
         if sessionStores.values.contains(where: {
             $0.isBusy || !$0.queuedUserTurns.isEmpty || $0.pendingInboxCount > 0
@@ -339,6 +369,7 @@ public final class AppStore {
         clearSheets()
         isLoading = false
         globalErrorBanner = nil
+        notifyRunningStateChanged()
 
         let closingHost = host
         host = nil
@@ -430,6 +461,7 @@ public final class AppStore {
         if activeSessionId == nil, let first = next.sessions.first {
             selectSession(first.sessionId)
         }
+        notifyRunningStateChanged()
     }
 
     private func makeSessionStore(for session: SessionOverviewInfo) -> SessionStore {
@@ -439,6 +471,9 @@ public final class AppStore {
             controlPreferences: controlPreferences,
             isResumedSession: resumedSessionIds.contains(session.sessionId)
         )
+        store.onActivityStateChanged = { [weak self] in
+            self?.notifyRunningStateChanged()
+        }
         store.onRetry = { [weak self] sid, externalId, canResume in
             self?.retrySession(sessionId: sid, externalId: externalId, canResume: canResume)
         }

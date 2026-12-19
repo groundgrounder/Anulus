@@ -338,6 +338,7 @@ public final class SessionStore {
     private var transcriptWrite: Task<Void, Never>?
     private var nextSyntheticItemId: UInt64 = 900_000
 
+    public var onActivityStateChanged: (() -> Void)?
     public var onRetry: ((String, String?, Bool) -> Void)?
     public var onResume: ((String, String) -> Void)?
 
@@ -658,6 +659,7 @@ public final class SessionStore {
         switch event {
         case let .queueUpdated(items):
             queuedUserTurns = items
+            onActivityStateChanged?()
 
         case let .turnSubmitted(turnId, text, origin):
             guard appliedSubmittedTurnIds.insert(turnId).inserted else { return }
@@ -689,6 +691,7 @@ public final class SessionStore {
             }
             _ = ensureAssistantTurn(turnId: turnId)
             sessionState = .running
+            onActivityStateChanged?()
             markTranscriptDirty()
             enqueueTranscriptWrite()
             forceScrollToBottomCounter += 1
@@ -701,6 +704,7 @@ public final class SessionStore {
             }
             if sessionState == .starting || sessionState == .handshaking || sessionState == .opening {
                 sessionState = .ready
+                onActivityStateChanged?()
             }
             Task { [weak self] in
                 await self?.refreshControlsFromHost()
@@ -715,6 +719,7 @@ public final class SessionStore {
             guard !completedTurnIds.contains(turnId) else { return }
             _ = ensureAssistantTurn(turnId: turnId)
             sessionState = .running
+            onActivityStateChanged?()
             softScrollToBottomCounter += 1
 
         case let .textDelta(turnId, _, text):
@@ -893,6 +898,7 @@ public final class SessionStore {
             }
             if !exited {
                 sessionState = .ready
+                onActivityStateChanged?()
                 if pendingDeferredControlRestore {
                     maybeRestorePreferredControls()
                 }
@@ -939,6 +945,7 @@ public final class SessionStore {
         }
         exited = true
         sessionState = .exited
+        onActivityStateChanged?()
         exitInfo = SessionExitInfo(exitCode: code, signal: signal)
         abnormalExit = !requested && code != 0
         queuedUserTurns = []
