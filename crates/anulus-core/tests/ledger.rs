@@ -426,3 +426,182 @@ fn headers_preserve_utf8_body_and_are_atomic_and_idempotent() {
     );
     assert_eq!(fs::read(&invalid).unwrap(), [0xff, 0x0a]);
 }
+
+#[test]
+fn tolerant_plan_parse_handles_nested_lists_fallbacks_shapes_and_line_numbers() {
+    let source = concat!(
+        "\u{feff}",
+        r#"meta: not-a-map
+open_questions: 42
+issues: "bad"
+decision_log:
+  - id: T-01
+    conclusion: ignore decision id for line lookup
+tasks:
+  - id: T-01
+    name: Name Fallback
+    tier: light
+    brief_version: ""
+    status: 123
+    due: [2026-01-01]
+    notes:
+      - first note
+      - 999
+      - second note
+    report:
+      path: reports/T-01-v1.md
+      extra: ignored
+    acceptance_record:
+      path: reports/T-01-v1-verify.md
+    depends_on: [BASE, 42, "  "]
+  - title: Missing ID skipped
+  - id: "   "
+    title: Blank ID skipped
+  - id: 404
+    title: Numeric ID skipped
+  - stage: Stage Fallback
+    id: "T-02"  # inline comment
+    tier: unknown-tier
+    brief_version: draft
+    notes:
+      nested: ignored
+    report: 123
+    depends_on: null
+workflow:
+  p1_tasks:
+    - id: 'T-03'
+      tier: 严格
+      brief_version: v3
+      notes: single line note
+      report: reports/T-03-v3.md
+      depends_on: T-01
+  _tasks:
+    - id: BAD-1
+  a__tasks:
+    - id: BAD-2
+  Tasks:
+    - id: BAD-3
+phases:
+  - id: PHASE-1
+    core_tasks: [{ id: T-04, title: Flow One }, { id: T-05, name: Flow Two }]
+archive_notes:
+  2026: ok
+  body: |
+    id: T-01
+"#
+    );
+
+    let plan = Plan::parse(source).unwrap();
+    assert!(plan.meta.is_empty());
+    assert!(plan.open_questions.is_empty());
+    assert!(plan.issues.is_empty());
+    assert_eq!(plan.decision_log.len(), 1);
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        ["T-01", "T-02", "T-03", "T-04", "T-05"]
+    );
+
+    let t1 = &plan.tasks[0];
+    assert_eq!(t1.title, "Name Fallback");
+    assert_eq!(t1.tier, Tier::Light);
+    assert_eq!(t1.brief_version, None);
+    assert_eq!(t1.status, None);
+    assert_eq!(t1.due, None);
+    assert_eq!(t1.notes.as_deref(), Some("first note\nsecond note"));
+    assert_eq!(
+        t1.report.as_deref(),
+        Some(std::path::Path::new("reports/T-01-v1.md"))
+    );
+    assert_eq!(
+        t1.acceptance_record.as_deref(),
+        Some(std::path::Path::new("reports/T-01-v1-verify.md"))
+    );
+    assert_eq!(t1.depends_on, ["BASE"]);
+    assert_eq!(t1.line, Some(8));
+
+    let t2 = &plan.tasks[1];
+    assert_eq!(t2.title, "Stage Fallback");
+    assert_eq!(t2.tier, Tier::Standard);
+    assert_eq!(t2.brief_version, None);
+    assert_eq!(t2.notes, None);
+    assert_eq!(t2.report, None);
+    assert!(t2.depends_on.is_empty());
+    assert_eq!(t2.line, Some(30));
+
+    let t3 = &plan.tasks[2];
+    assert_eq!(t3.title, "T-03");
+    assert_eq!(t3.tier, Tier::Strict);
+    assert_eq!(t3.brief_version.unwrap().to_string(), "v3");
+    assert_eq!(t3.notes.as_deref(), Some("single line note"));
+    assert_eq!(t3.depends_on, ["T-01"]);
+    assert_eq!(t3.line, Some(39));
+
+    assert_eq!(plan.tasks[3].title, "Flow One");
+    assert_eq!(plan.tasks[3].line, Some(53));
+    assert_eq!(plan.tasks[4].title, "Flow Two");
+    assert_eq!(plan.tasks[4].line, Some(53));
+
+    assert!(Plan::parse("tasks: [").is_err());
+}
+
+#[test]
+fn discover_plans_scans_two_levels_and_skips_symlinks_and_non_project_dirs() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let external = tempfile::tempdir().unwrap();
+
+    fs::write(root.join("plan.yaml"), "tasks: []\n").unwrap();
+    for rel in [
+        "beta",
+        "alpha",
+        "group/sub",
+        "a/b/c",
+        ".hidden",
+        "prompts",
+        "reports",
+        "handoffs",
+        "runs",
+        "evidence",
+        "codex",
+        "archive",
+        "Archive",
+        "node_modules",
+        "target",
+        "build",
+        "dist",
+        "vendor",
+    ] {
+        let dir = root.join(rel);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plan.yaml"), "tasks: []\n").unwrap();
+    }
+    fs::write(external.path().join("plan.yaml"), "tasks: []\n").unwrap();
+    symlink(external.path(), root.join("linked_dir")).unwrap();
+    symlink(external.path().join("plan.yaml"), root.join("gamma/plan.yaml")).ok();
+    fs::create_dir_all(root.join("linked_file")).unwrap();
+    symlink(
+        external.path().join("plan.yaml"),
+        root.join("linked_file/plan.yaml"),
+    )
+    .unwrap();
+
+    let discovered = anulus_core::ledger::discover_plans(root).unwrap();
+    let summary: Vec<_> = discovered
+        .iter()
+        .map(|entry| (entry.project.as_deref(), entry.plan_path.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (None, "plan.yaml"),
+            (Some("alpha"), "alpha/plan.yaml"),
+            (Some("beta"), "beta/plan.yaml"),
+            (Some("group/sub"), "group/sub/plan.yaml"),
+        ]
+    );
+}

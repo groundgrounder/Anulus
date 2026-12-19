@@ -2,7 +2,9 @@ use super::*;
 use crate::{
     RuntimeSettings,
     guardrails::WorkspaceLock,
-    ledger::{ActiveJob, DerivedTaskState, Plan, PlanTask, TaskStatus, derive_task_state},
+    ledger::{
+        ActiveJob, DerivedTaskState, Plan, PlanTask, TaskStatus, derive_task_state, discover_plans,
+    },
     stats::{StatsFilter, StatsReport, aggregate},
 };
 use std::collections::BTreeSet;
@@ -32,6 +34,9 @@ pub struct TaskOverview {
     pub task_id: String,
     pub title: String,
     pub derived: DerivedTaskState,
+    pub project: Option<String>,
+    pub plan_path: Option<String>,
+    pub plan_line: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -281,21 +286,35 @@ impl State {
                 role,
                 parent: None,
             });
-            let plan_path = workspace.path.join("plan.yaml");
-            let mut planned = match fs::read_to_string(&plan_path) {
-                Ok(input) => Plan::parse(&input)
-                    .map(|plan| plan.tasks)
-                    .unwrap_or_else(|error| {
-                        diagnostics.insert(format!("{}:plan", workspace.id), error.to_string());
-                        Vec::new()
-                    }),
-                Err(error) => {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        diagnostics.insert(format!("{}:plan", workspace.id), error.to_string());
+            let mut planned: Vec<(Option<String>, Option<String>, PlanTask)> = Vec::new();
+            match discover_plans(&workspace.path) {
+                Ok(discovered) => {
+                    for entry in discovered {
+                        match Plan::load(&entry.path) {
+                            Ok(plan) => {
+                                let rel_path = entry.plan_path;
+                                for task in plan.tasks {
+                                    planned.push((
+                                        entry.project.clone(),
+                                        Some(rel_path.clone()),
+                                        task,
+                                    ));
+                                }
+                            }
+                            Err(error) => {
+                                let diag_key = match &entry.project {
+                                    Some(project) => format!("{}/{}:plan", workspace.id, project),
+                                    None => format!("{}:plan", workspace.id),
+                                };
+                                diagnostics.insert(diag_key, error.to_string());
+                            }
+                        }
                     }
-                    Vec::new()
                 }
-            };
+                Err(error) => {
+                    diagnostics.insert(format!("{}:plan", workspace.id), error.to_string());
+                }
+            }
             let events = self
                 .read_events(Some(&workspace.id))
                 .unwrap_or_else(|error| {
@@ -306,19 +325,25 @@ impl State {
                 .jobs
                 .values()
                 .filter(|job| job.workspace == workspace.id);
-            let known: BTreeSet<_> = planned.iter().map(|task| task.id.clone()).collect();
+            let known: BTreeSet<_> = planned.iter().map(|(_, _, task)| task.id.clone()).collect();
             let other: BTreeSet<_> = events
                 .iter()
                 .map(|row| &row.event.task_id)
                 .chain(workspace_jobs.clone().map(|job| &job.task))
                 .filter(|id| !known.contains(*id))
                 .collect();
-            planned.extend(other.into_iter().map(|id| PlanTask {
-                id: id.clone(),
-                title: id.clone(),
-                ..PlanTask::default()
+            planned.extend(other.into_iter().map(|id| {
+                (
+                    None,
+                    None,
+                    PlanTask {
+                        id: id.clone(),
+                        title: id.clone(),
+                        ..PlanTask::default()
+                    },
+                )
             }));
-            tasks.extend(planned.into_iter().map(|task| {
+            tasks.extend(planned.into_iter().map(|(project, plan_path, task)| {
                 let mut derived = derive_task_state(&workspace.id, &task, &events, &active);
                 if matches!(derived.status, TaskStatus::Pending | TaskStatus::Running)
                     && !active
@@ -338,6 +363,9 @@ impl State {
                     task_id: task.id,
                     title: task.title,
                     derived,
+                    project,
+                    plan_path,
+                    plan_line: task.line,
                 }
             }));
         }

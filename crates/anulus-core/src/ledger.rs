@@ -8,9 +8,13 @@ pub use state::{ActiveJob, DerivedTaskState, TaskStatus, derive_task_state};
 
 use crate::{Role, guardrails::BriefVersion};
 use chrono::{DateTime, FixedOffset};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, SeqAccess, Visitor},
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -172,6 +176,105 @@ pub struct PlanTask {
     pub report: Option<PathBuf>,
     pub acceptance_record: Option<PathBuf>,
     pub executor: Option<String>,
+    /// 1-based line number of this task entry in the source `plan.yaml`.
+    #[serde(default)]
+    pub line: Option<u32>,
+}
+
+/// A discovered `plan.yaml` file within a governance workspace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredPlan {
+    /// Relative subproject prefix (`None` for the workspace root `plan.yaml`).
+    pub project: Option<String>,
+    /// POSIX-style path relative to the workspace root (e.g. `"alpha/plan.yaml"`).
+    pub plan_path: String,
+    /// Absolute path to the `plan.yaml` file.
+    pub path: PathBuf,
+}
+
+const NON_PROJECT_DIRS: &[&str] = &[
+    "prompts",
+    "reports",
+    "handoffs",
+    "runs",
+    "evidence",
+    "codex",
+    "archive",
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "vendor",
+];
+
+const MAX_PLAN_DISCOVERY_DEPTH: usize = 2;
+
+/// Discover root `plan.yaml` and subproject `plan.yaml` files up to depth 2.
+/// Never follows directory symlinks and skips hidden or non-project directories.
+pub fn discover_plans(root: &Path) -> io::Result<Vec<DiscoveredPlan>> {
+    let mut plans = Vec::new();
+    let root_plan = root.join("plan.yaml");
+    if is_regular_non_symlink(&root_plan) {
+        plans.push(DiscoveredPlan {
+            project: None,
+            plan_path: "plan.yaml".into(),
+            path: root_plan,
+        });
+    }
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(plans),
+        Err(error) => return Err(error),
+    };
+    scan_plan_entries(entries, None, 1, &mut plans);
+    plans.sort_by(|a, b| a.project.cmp(&b.project).then_with(|| a.plan_path.cmp(&b.plan_path)));
+    Ok(plans)
+}
+
+fn scan_plan_entries(
+    entries: fs::ReadDir,
+    prefix: Option<&str>,
+    depth: usize,
+    plans: &mut Vec<DiscoveredPlan>,
+) {
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || NON_PROJECT_DIRS.contains(&name.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        let project = match prefix {
+            Some(parent) => format!("{parent}/{name}"),
+            None => name.to_owned(),
+        };
+        let dir = entry.path();
+        let candidate = dir.join("plan.yaml");
+        if is_regular_non_symlink(&candidate) {
+            plans.push(DiscoveredPlan {
+                plan_path: format!("{project}/plan.yaml"),
+                project: Some(project.clone()),
+                path: candidate,
+            });
+        }
+        if depth < MAX_PLAN_DISCOVERY_DEPTH
+            && let Ok(children) = fs::read_dir(&dir)
+        {
+            scan_plan_entries(children, Some(&project), depth + 1, plans);
+        }
+    }
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
 }
 
 impl PlanTask {
@@ -234,7 +337,62 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> LedgerError + '_ {
 
 impl Plan {
     pub fn parse(source: &str) -> Result<Self, serde_saphyr::Error> {
-        serde_saphyr::from_str(source)
+        let root: Option<YamlNode> = serde_saphyr::from_str(source)?;
+        let Some(YamlNode::Map(entries)) = root else {
+            return Ok(Self {
+                meta: BTreeMap::new(),
+                tasks: Vec::new(),
+                open_questions: Vec::new(),
+                issues: Vec::new(),
+                decision_log: Vec::new(),
+            });
+        };
+        let mut meta = BTreeMap::new();
+        let mut open_questions = Vec::new();
+        let mut issues = Vec::new();
+        let mut decision_log = Vec::new();
+        let mut id_lines = index_task_id_lines(source);
+        let mut tasks = Vec::new();
+
+        for (key, value) in &entries {
+            match key.as_deref() {
+                Some("meta") => {
+                    if let YamlNode::Map(fields) = value {
+                        for (mk, mv) in fields {
+                            if let Some(mk) = mk {
+                                meta.insert(mk.clone(), mv.to_json());
+                            }
+                        }
+                    }
+                }
+                Some("open_questions") => {
+                    if let YamlNode::Seq(items) = value {
+                        open_questions = items.iter().map(YamlNode::to_json).collect();
+                    }
+                }
+                Some("issues") => {
+                    if let YamlNode::Seq(items) = value {
+                        issues = items.iter().map(YamlNode::to_json).collect();
+                    }
+                }
+                Some("decision_log") => {
+                    if let YamlNode::Seq(items) = value {
+                        decision_log = items.iter().map(YamlNode::to_json).collect();
+                    }
+                }
+                Some(name) if is_task_list_key(name) => {
+                    collect_task_field(value, &mut id_lines, &mut tasks);
+                }
+                _ => collect_nested_tasks(value, &mut id_lines, &mut tasks),
+            }
+        }
+        Ok(Self {
+            meta,
+            tasks,
+            open_questions,
+            issues,
+            decision_log,
+        })
     }
 
     pub fn load(path: &Path) -> Result<Self, LedgerError> {
@@ -244,6 +402,615 @@ impl Plan {
             message: error.to_string(),
         })
     }
+}
+
+fn is_task_list_key(key: &str) -> bool {
+    if key == "tasks" {
+        return true;
+    }
+    let Some(prefix) = key.strip_suffix("_tasks") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.split('_').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
+fn collect_task_field(
+    value: &YamlNode,
+    id_lines: &mut BTreeMap<String, VecDeque<u32>>,
+    tasks: &mut Vec<PlanTask>,
+) {
+    match value {
+        YamlNode::Seq(items) => {
+            for item in items {
+                if let YamlNode::Map(fields) = item
+                    && let Some(task) = parse_tolerant_task(fields, id_lines)
+                {
+                    tasks.push(task);
+                }
+            }
+        }
+        YamlNode::Map(_) => collect_nested_tasks(value, id_lines, tasks),
+        _ => {}
+    }
+}
+
+fn collect_nested_tasks(
+    node: &YamlNode,
+    id_lines: &mut BTreeMap<String, VecDeque<u32>>,
+    tasks: &mut Vec<PlanTask>,
+) {
+    match node {
+        YamlNode::Map(entries) => {
+            for (key, value) in entries {
+                if let Some(name) = key.as_deref()
+                    && is_task_list_key(name)
+                {
+                    collect_task_field(value, id_lines, tasks);
+                } else {
+                    collect_nested_tasks(value, id_lines, tasks);
+                }
+            }
+        }
+        YamlNode::Seq(items) => {
+            for item in items {
+                collect_nested_tasks(item, id_lines, tasks);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_tolerant_task(
+    fields: &[(Option<String>, YamlNode)],
+    id_lines: &mut BTreeMap<String, VecDeque<u32>>,
+) -> Option<PlanTask> {
+    let find = |name: &str| {
+        fields
+            .iter()
+            .rev()
+            .find_map(|(k, v)| (k.as_deref() == Some(name)).then_some(v))
+    };
+    let string_at = |name: &str| non_empty_string(find(name));
+    let id = string_at("id")?;
+    let title = string_at("title")
+        .or_else(|| string_at("name"))
+        .or_else(|| string_at("stage"))
+        .unwrap_or_else(|| id.clone());
+    let tier = match string_at("tier")
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("轻量" | "light") => Tier::Light,
+        Some("严格" | "strict") => Tier::Strict,
+        _ => Tier::Standard,
+    };
+    let notes = match find("notes") {
+        Some(YamlNode::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(YamlNode::Seq(items)) => {
+            let joined = items
+                .iter()
+                .filter_map(|item| match item {
+                    YamlNode::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!joined.is_empty()).then_some(joined)
+        }
+        _ => None,
+    };
+    let path_at = |name: &str| match find(name) {
+        Some(YamlNode::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        }
+        Some(YamlNode::Map(entries)) => entries
+            .iter()
+            .rev()
+            .find_map(|(k, v)| (k.as_deref() == Some("path")).then_some(v))
+            .and_then(|v| match v {
+                YamlNode::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+                }
+                _ => None,
+            }),
+        _ => None,
+    };
+    let brief_version = string_at("brief_version").and_then(|raw| raw.parse::<BriefVersion>().ok());
+    let depends_on = match find("depends_on") {
+        Some(YamlNode::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_owned()]
+            }
+        }
+        Some(YamlNode::Seq(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                YamlNode::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let line = id_lines.get_mut(&id).and_then(VecDeque::pop_front);
+    Some(PlanTask {
+        id,
+        title,
+        phase: string_at("phase"),
+        tier,
+        disposition: string_at("disposition"),
+        due: string_at("due"),
+        depends_on,
+        notes,
+        status: string_at("status"),
+        brief_version,
+        received_at: string_at("received_at"),
+        started_at: string_at("started_at"),
+        delivered_at: string_at("delivered_at"),
+        acceptance_date: string_at("acceptance_date"),
+        report: path_at("report"),
+        acceptance_record: path_at("acceptance_record"),
+        executor: string_at("executor"),
+        line,
+    })
+}
+
+fn non_empty_string(node: Option<&YamlNode>) -> Option<String> {
+    match node {
+        Some(YamlNode::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum YamlNode {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    String(String),
+    Seq(Vec<YamlNode>),
+    Map(Vec<(Option<String>, YamlNode)>),
+}
+
+impl YamlNode {
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Null => serde_json::Value::Null,
+            Self::Bool(v) => serde_json::Value::Bool(*v),
+            Self::Int(v) => serde_json::Value::Number((*v).into()),
+            Self::UInt(v) => serde_json::Value::Number((*v).into()),
+            Self::Float(v) => serde_json::Number::from_f64(*v)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            Self::String(v) => serde_json::Value::String(v.clone()),
+            Self::Seq(items) => serde_json::Value::Array(items.iter().map(Self::to_json).collect()),
+            Self::Map(entries) => {
+                let mut map = serde_json::Map::new();
+                for (key, value) in entries {
+                    if let Some(key) = key {
+                        map.insert(key.clone(), value.to_json());
+                    }
+                }
+                serde_json::Value::Object(map)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for YamlNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NodeVisitor;
+        impl<'de> Visitor<'de> for NodeVisitor {
+            type Value = YamlNode;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any YAML value")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(YamlNode::Bool(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(YamlNode::Int(v))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(YamlNode::UInt(v))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(YamlNode::Float(v))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(YamlNode::String(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(YamlNode::String(v))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(YamlNode::Null)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(YamlNode::Null)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                YamlNode::deserialize(deserializer)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(YamlNode::Seq(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some((key, value)) = map.next_entry::<YamlNode, YamlNode>()? {
+                    let key_str = match key {
+                        YamlNode::String(s) => Some(s),
+                        YamlNode::Int(n) => Some(n.to_string()),
+                        YamlNode::UInt(n) => Some(n.to_string()),
+                        YamlNode::Float(f) => Some(f.to_string()),
+                        YamlNode::Bool(b) => Some(b.to_string()),
+                        YamlNode::Null | YamlNode::Seq(_) | YamlNode::Map(_) => None,
+                    };
+                    entries.push((key_str, value));
+                }
+                Ok(YamlNode::Map(entries))
+            }
+        }
+        deserializer.deserialize_any(NodeVisitor)
+    }
+}
+
+/// Build an ordered map of task `id` values to 1-based source line numbers.
+/// Skips top-level non-task metadata sections and YAML literal/folded block bodies.
+fn index_task_id_lines(source: &str) -> BTreeMap<String, VecDeque<u32>> {
+    let mut index: BTreeMap<String, VecDeque<u32>> = BTreeMap::new();
+    let mut in_ignored_section = false;
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for (line_idx, raw_line) in source.lines().enumerate() {
+        let line = if line_idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        let trimmed = strip_yaml_inline_comment(&line[indent..]).trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(parent_indent) = block_scalar_indent {
+            if indent > parent_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+        if indent == 0 && !trimmed.starts_with(['-', '{', '['])
+            && let Some((key, rest)) = split_yaml_key_value(trimmed)
+        {
+            in_ignored_section = matches!(
+                key.as_str(),
+                "meta" | "open_questions" | "issues" | "decision_log"
+            );
+            if starts_block_scalar(rest) {
+                block_scalar_indent = Some(indent);
+            }
+            continue;
+        }
+        if in_ignored_section {
+            continue;
+        }
+        let Ok(line_no) = u32::try_from(line_idx + 1) else {
+            continue;
+        };
+        let mut content = trimmed;
+        while let Some(after_dash) = content.strip_prefix('-') {
+            if after_dash.is_empty() || after_dash.starts_with(char::is_whitespace) {
+                content = after_dash.trim_start();
+            } else {
+                break;
+            }
+        }
+        if let Some((key, rest)) = split_yaml_key_value(content) {
+            if key == "id"
+                && !starts_block_scalar(rest)
+                && let Some(id) = parse_yaml_scalar(rest, false)
+                && !id.is_empty()
+            {
+                index.entry(id).or_default().push_back(line_no);
+            } else if starts_block_scalar(rest) {
+                block_scalar_indent = Some(indent);
+            }
+        }
+        if content.contains('{') {
+            extract_flow_id_values(content, line_no, &mut index);
+        }
+    }
+    index
+}
+
+fn starts_block_scalar(rest: &str) -> bool {
+    let r = rest.trim_start();
+    matches!(r, "|" | ">" | "|-" | ">-" | "|+" | ">+")
+}
+
+fn strip_yaml_inline_comment(input: &str) -> &str {
+    let bytes = input.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                    return &input[..i];
+                }
+                _ => {}
+            },
+            Some(_) => {}
+        }
+        i += 1;
+    }
+    input
+}
+
+fn split_yaml_key_value(input: &str) -> Option<(String, &str)> {
+    let bytes = input.as_bytes();
+    let (key, after_key) = match bytes.first()? {
+        b'\'' => {
+            let mut i = 1;
+            let mut out = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        out.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    return input[i + 1..]
+                        .strip_prefix(':')
+                        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                        .map(|rest| (out, rest.trim_start()));
+                }
+                let ch = input[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            return None;
+        }
+        b'"' => {
+            let (out, end) = decode_double_quoted(input)?;
+            let rest = input[end..].strip_prefix(':')?;
+            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                return None;
+            }
+            (out, rest.trim_start())
+        }
+        _ => {
+            let mut colon = None;
+            for (i, ch) in input.char_indices() {
+                if ch == ':' {
+                    let next = input.as_bytes().get(i + 1);
+                    if next.is_none_or(|b| b.is_ascii_whitespace()) {
+                        colon = Some(i);
+                        break;
+                    }
+                } else if ch == '{' || ch == '}' || ch == ',' {
+                    return None;
+                }
+            }
+            let pos = colon?;
+            let key = input[..pos].trim().to_owned();
+            (key, input[pos + 1..].trim_start())
+        }
+    };
+    (!key.is_empty()).then_some((key, after_key))
+}
+
+fn extract_flow_id_values(
+    input: &str,
+    line_no: u32,
+    index: &mut BTreeMap<String, VecDeque<u32>>,
+) {
+    let mut rest = input;
+    while let Some(pos) = rest.find('{') {
+        let mut inner = &rest[pos + 1..];
+        let mut depth = 1usize;
+        let mut quote: Option<u8> = None;
+        let mut end = inner.len();
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(b'\'') if b == b'\'' => {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                Some(b'"') if b == b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                Some(b'"') if b == b'"' => quote = None,
+                None if b == b'\'' || b == b'"' => quote = Some(b),
+                None if b == b'{' => depth += 1,
+                None if b == b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let body = &inner[..end];
+        let mut seg_start = 0;
+        let mut seg_quote: Option<u8> = None;
+        let mut seg_depth = 0usize;
+        let bbytes = body.as_bytes();
+        let mut j = 0;
+        while j <= bbytes.len() {
+            let at_end = j == bbytes.len();
+            let b = bbytes.get(j).copied().unwrap_or(b',');
+            match seg_quote {
+                Some(b'\'') if !at_end && b == b'\'' => {
+                    if bbytes.get(j + 1) == Some(&b'\'') {
+                        j += 2;
+                        continue;
+                    }
+                    seg_quote = None;
+                }
+                Some(b'"') if !at_end && b == b'\\' => {
+                    j += 2;
+                    continue;
+                }
+                Some(b'"') if !at_end && b == b'"' => seg_quote = None,
+                None if !at_end && (b == b'\'' || b == b'"') => seg_quote = Some(b),
+                None if !at_end && (b == b'{' || b == b'[') => seg_depth += 1,
+                None if !at_end && (b == b'}' || b == b']') => seg_depth = seg_depth.saturating_sub(1),
+                None if at_end || (b == b',' && seg_depth == 0) => {
+                    let segment = body[seg_start..j].trim();
+                    if let Some((key, val)) = split_yaml_key_value(segment)
+                        && key == "id"
+                        && let Some(id) = parse_yaml_scalar(val, true)
+                        && !id.is_empty()
+                    {
+                        index.entry(id).or_default().push_back(line_no);
+                    }
+                    seg_start = j + 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        inner = &inner[end.min(inner.len())..];
+        rest = inner;
+    }
+}
+
+fn parse_yaml_scalar(raw: &str, flow: bool) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('\'') {
+        let mut out = String::new();
+        let bytes = s.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                return Some(out.trim().to_owned());
+            }
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return None;
+    }
+    if s.starts_with('"') {
+        let (out, _) = decode_double_quoted(s)?;
+        return Some(out.trim().to_owned());
+    }
+    let unquoted = if flow {
+        s.split([',', '}']).next().unwrap_or(s).trim()
+    } else {
+        s
+    };
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+fn decode_double_quoted(input: &str) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let escaped = *bytes.get(i + 1)?;
+            match escaped {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                other => out.push(other as char),
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((out, i + 1));
+        }
+        let ch = input[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
 }
 
 /// Planning workspace is supplied by the source directory. The event itself

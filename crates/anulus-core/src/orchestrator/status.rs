@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     ledger::{
-        ActiveJob, LedgerDirectory, LedgerFile, Plan, ScopedEvent, derive_task_state, event_order,
-        read_ledgers, read_workspace_ledgers,
+        ActiveJob, LedgerDirectory, LedgerFile, Plan, ScopedEvent, derive_task_state,
+        discover_plans, event_order, read_ledgers, read_workspace_ledgers,
     },
     stats::{StatsFilter, aggregate},
 };
@@ -120,19 +120,42 @@ fn ledger_directories<'a>(
     if let Some(id) = workspace {
         config.project(id).map_err(HostError::operation)?;
     }
-    std::iter::once(&config.level1)
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+    for project in std::iter::once(&config.level1)
         .chain(&config.level2)
         .filter(|project| workspace.is_none_or(|id| id == project.id))
-        .map(|project| {
-            let path = config
-                .resolve_ledger_path(&project.id, "host")
-                .map_err(HostError::operation)?;
-            let parent = path
-                .parent()
-                .ok_or_else(|| HostError::invalid("ledger requires a parent directory"))?;
-            Ok((project.id.as_str(), parent.to_owned()))
-        })
-        .collect()
+    {
+        let path = config
+            .resolve_ledger_path(&project.id, "host")
+            .map_err(HostError::operation)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| HostError::invalid("ledger requires a parent directory"))?
+            .to_owned();
+        if seen.insert((project.id.as_str(), parent.clone())) {
+            dirs.push((project.id.as_str(), parent));
+        }
+        // Read-only compatibility merge for legacy subproject `runs/` directories (never follow symlinks).
+        if let Ok(discovered) = discover_plans(&project.path) {
+            for entry in discovered {
+                if entry.project.is_none() {
+                    continue;
+                }
+                let Some(sub_dir) = entry.path.parent() else {
+                    continue;
+                };
+                let runs_dir = sub_dir.join("runs");
+                if fs::symlink_metadata(&runs_dir)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+                    && seen.insert((project.id.as_str(), runs_dir.clone()))
+                {
+                    dirs.push((project.id.as_str(), runs_dir));
+                }
+            }
+        }
+    }
+    Ok(dirs)
 }
 
 impl State {
@@ -391,7 +414,7 @@ impl State {
         Ok(response)
     }
 
-    fn plan_status(
+    pub(super) fn plan_status(
         &self,
         scope: Option<&str>,
         request: &Status,
@@ -404,29 +427,65 @@ impl State {
             .chain(&self.config.level2)
             .filter(|project| scope.is_none_or(|id| id == project.id))
         {
-            let path = project.path.join("plan.yaml");
-            if !path.exists() {
-                continue;
-            }
-            let plan = match Plan::load(&path) {
-                Ok(plan) => plan,
+            let discovered = match discover_plans(&project.path) {
+                Ok(entries) => entries,
                 Err(error) => {
                     diagnostics.push(json!({
-                        "workspace": project.id, "path": path, "message": error.to_string()
+                        "workspace": project.id,
+                        "path": project.path,
+                        "message": error.to_string(),
                     }));
                     continue;
                 }
             };
-            let tasks: Vec<_> = plan.tasks.iter().filter(|task| request.task_id.as_ref().is_none_or(|id| *id == task.id))
-                .map(|task| json!({
-                    "id":task.id, "title":task.title, "phase":task.phase,"disposition":task.disposition(),
-                    "due":task.due, "notes":task.notes, "depends_on":task.depends_on,
-                    "derived":derive_task_state(&project.id, task, events, active),
-                })).collect();
-            projects.push(json!({
-                "workspace":project.id, "meta":plan.meta, "open_questions":plan.open_questions,
-                "issues":plan.issues, "decision_log":plan.decision_log, "tasks":tasks,
-            }));
+            for entry in discovered {
+                let plan = match Plan::load(&entry.path) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        let mut diag = json!({
+                            "workspace": project.id,
+                            "plan_path": entry.plan_path,
+                            "path": entry.path,
+                            "message": error.to_string(),
+                        });
+                        if let Some(sub) = &entry.project {
+                            diag["project"] = json!(sub);
+                        }
+                        diagnostics.push(diag);
+                        continue;
+                    }
+                };
+                let tasks: Vec<_> = plan
+                    .tasks
+                    .iter()
+                    .filter(|task| request.task_id.as_ref().is_none_or(|id| *id == task.id))
+                    .map(|task| {
+                        json!({
+                            "id": task.id,
+                            "title": task.title,
+                            "phase": task.phase,
+                            "disposition": task.disposition(),
+                            "due": task.due,
+                            "notes": task.notes,
+                            "depends_on": task.depends_on,
+                            "derived": derive_task_state(&project.id, task, events, active),
+                        })
+                    })
+                    .collect();
+                let mut record = json!({
+                    "workspace": project.id,
+                    "plan_path": entry.plan_path,
+                    "meta": plan.meta,
+                    "open_questions": plan.open_questions,
+                    "issues": plan.issues,
+                    "decision_log": plan.decision_log,
+                    "tasks": tasks,
+                });
+                if let Some(sub) = &entry.project {
+                    record["project"] = json!(sub);
+                }
+                projects.push(record);
+            }
         }
         (projects, diagnostics)
     }
