@@ -278,7 +278,7 @@ struct AnulusCoreSmokeTests {
             #expect(child.briefVersion == "v1")
             #expect(child.protocol.permissionMode == expected)
             #expect(child.protocol.permissionLocked == locked)
-
+        }
     }
 
     @Test
