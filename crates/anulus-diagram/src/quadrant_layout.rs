@@ -118,7 +118,7 @@ pub fn layout_quadrant(
     let y_gap = (inner_w * 0.12).clamp(12.0, 22.0);
     let y_gutter = if has_y_axis { y_text_w + y_gap } else { 0.0 };
 
-    let plot_max_w = (inner_w - y_gutter).max(48.0).min(640.0);
+    let plot_max_w = (inner_w - y_gutter).clamp(48.0, 640.0);
     let total_block_w = y_gutter + plot_max_w;
     let block_x = SIDE + ((inner_w - total_block_w) / 2.0).max(0.0);
     let plot_x = block_x + y_gutter;

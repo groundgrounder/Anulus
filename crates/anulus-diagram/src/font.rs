@@ -277,8 +277,8 @@ impl SystemFonts {
                 }
             }
         };
-        if !rustybuzz::Face::from_slice(data.as_ref().as_ref(), index)
-            .is_some_and(|face| face.units_per_em() > 0)
+        if rustybuzz::Face::from_slice(data.as_ref().as_ref(), index)
+            .is_none_or(|face| face.units_per_em() == 0)
         {
             return false;
         }
