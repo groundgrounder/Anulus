@@ -559,6 +559,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "当前会话角色无权执行该操作，请切换至对应工作区会话。" } }
       }
     },
+    "error.session_already_running": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This session is already running. Switch to it instead." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "该会话已在运行中。请直接切换到对应会话。" } }
+      }
+    },
     "error.spawn_failed": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Could not start the tool process. Verify the command is installed and executable." } },
@@ -1565,6 +1571,30 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "统计" } }
       }
     },
+    "sidebar.tasks.header": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tasks" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "任务" } }
+      }
+    },
+    "sidebar.tasks.hide_completed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Hide Completed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "隐藏已完成" } }
+      }
+    },
+    "sidebar.tasks.root": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace Root" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "根级" } }
+      }
+    },
+    "sidebar.tasks.show_completed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Show Completed (%lld)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "显示已完成（%lld）" } }
+      }
+    },
     "sidebar.tier.l1": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Level 1" } },
@@ -2073,6 +2103,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Awaiting Reply" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "待回复" } }
+      }
+    },
+    "task.open_plan_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Open plan.yaml" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "打开 plan.yaml" } }
       }
     },
     "task.sign_off": {

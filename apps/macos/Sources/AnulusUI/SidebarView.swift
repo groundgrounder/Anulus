@@ -42,13 +42,35 @@ public struct SidebarView: View {
                                 .padding(.top, 4)
                                 .padding(.bottom, 3)
 
-                            ForEach(section.workspaces) { wsNode in
-                                WorkspaceSectionView(
-                                    node: wsNode,
-                                    store: store,
-                                    dark: dark,
-                                    increasedContrast: increasedContrast
-                                )
+                            if section.role == .l3 {
+                                ForEach(section.l3Entries) { entry in
+                                    switch entry {
+                                    case let .workspace(wsNode):
+                                        WorkspaceSectionView(
+                                            node: wsNode,
+                                            store: store,
+                                            dark: dark,
+                                            increasedContrast: increasedContrast
+                                        )
+                                    case let .group(group):
+                                        L3GroupDisclosureView(
+                                            group: group,
+                                            collapsed: store.collapsedL3Groups.contains(group.id),
+                                            store: store,
+                                            dark: dark,
+                                            increasedContrast: increasedContrast
+                                        )
+                                    }
+                                }
+                            } else {
+                                ForEach(section.workspaces) { wsNode in
+                                    WorkspaceSectionView(
+                                        node: wsNode,
+                                        store: store,
+                                        dark: dark,
+                                        increasedContrast: increasedContrast
+                                    )
+                                }
                             }
                         }
                     }
@@ -228,7 +250,8 @@ private struct WorkspaceSectionView: View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 1) {
                 WorkspaceRootRowButton(
-                    name: node.workspace.id,
+                    name: node.displayName,
+                    tooltip: node.workspace.id,
                     dark: dark,
                     increasedContrast: increasedContrast
                 ) {
@@ -326,30 +349,219 @@ private struct WorkspaceSectionView: View {
             }
 
             if !node.tasks.isEmpty {
-                VStack(alignment: .leading, spacing: 1) {
-                    Rectangle()
-                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                        .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
-                        .padding(.bottom, 4)
-
-                    ForEach(node.tasks) { task in
-                        SidebarTaskRow(
-                            task: task,
-                            dark: dark,
-                            increasedContrast: increasedContrast,
-                            onSignOff: { store.signOffTask(workspace: task.workspace, taskId: task.taskId) }
-                        )
-                    }
-                }
-                .padding(.leading, 10)
-                .padding(.top, 5)
+                SidebarTaskDisclosureSection(
+                    node: node,
+                    expanded: store.expandedTaskWorkspaces.contains(node.workspace.id),
+                    showCompleted: store.showCompletedTaskWorkspaces.contains(node.workspace.id),
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    onToggleExpanded: { store.toggleTasksExpanded(node.workspace.id) },
+                    onToggleCompleted: { store.toggleCompletedTasks(node.workspace.id) },
+                    onOpenTask: { task in store.openTaskInInspector(task) },
+                    onSignOff: { task in store.signOffTask(workspace: task.workspace, taskId: task.taskId) }
+                )
             }
         }
     }
 }
 
+private struct L3GroupDisclosureView: View {
+    let group: SidebarWorkspaceGroup
+    let collapsed: Bool
+    @Bindable var store: AppStore
+    let dark: Bool
+    let increasedContrast: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let tip = "\(group.parent) · \(group.workspaces.count)"
+        VStack(alignment: .leading, spacing: 1) {
+            Button {
+                store.toggleL3GroupCollapsed(group.id)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 10)
+
+                    Text(group.parent)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    Text("\(group.workspaces.count)")
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 7)
+                .frame(height: 25)
+                .background(
+                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                        .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .help(tip)
+            .accessibilityLabel(tip)
+
+            if !collapsed {
+                HStack(alignment: .top, spacing: 6) {
+                    Rectangle()
+                        .fill(ChromePalette.guideLine(dark: dark, increasedContrast: increasedContrast))
+                        .frame(width: 1)
+                        .padding(.vertical, 2)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(group.workspaces) { wsNode in
+                            WorkspaceSectionView(
+                                node: wsNode,
+                                store: store,
+                                dark: dark,
+                                increasedContrast: increasedContrast
+                            )
+                        }
+                    }
+                }
+                .padding(.leading, 11)
+                .padding(.vertical, 1)
+            }
+        }
+    }
+}
+
+private struct SidebarTaskDisclosureSection: View {
+    let node: SidebarWorkspaceNode
+    let expanded: Bool
+    let showCompleted: Bool
+    let dark: Bool
+    let increasedContrast: Bool
+    let onToggleExpanded: () -> Void
+    let onToggleCompleted: () -> Void
+    let onOpenTask: (SidebarTaskNode) -> Void
+    let onSignOff: (SidebarTaskNode) -> Void
+    @State private var headerHovered = false
+    @State private var toggleHovered = false
+
+    var body: some View {
+        let headerLabel = L10n.string("sidebar.tasks.header")
+        let onlyCompleted = node.activeTasks.isEmpty
+        VStack(alignment: .leading, spacing: 1) {
+            Button(action: onToggleExpanded) {
+                HStack(spacing: 6) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 10)
+
+                    Text(headerLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if node.hasTaskAttention {
+                        Circle()
+                            .fill(ChromePalette.amber(dark: dark))
+                            .frame(width: 6, height: 6)
+                    }
+
+                    if !node.activeTasks.isEmpty {
+                        Text("\(node.activeTasks.count)")
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
+                        .fill(headerHovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .onHover { headerHovered = $0 }
+            .help(headerLabel)
+            .accessibilityLabel(headerLabel)
+
+            if expanded {
+                if onlyCompleted {
+                    taskGroupsList(node.completedTaskGroups)
+                } else {
+                    taskGroupsList(node.activeTaskGroups)
+                    if !node.completedTasks.isEmpty {
+                        let toggleText = showCompleted
+                            ? L10n.string("sidebar.tasks.hide_completed")
+                            : L10n.format("sidebar.tasks.show_completed", Int64(clamping: node.completedTasks.count))
+                        Button(action: onToggleCompleted) {
+                            Text(toggleText)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(toggleHovered ? .primary : .tertiary)
+                                .padding(.horizontal, 8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(height: 22)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
+                                        .fill(toggleHovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { toggleHovered = $0 }
+
+                        if showCompleted {
+                            taskGroupsList(node.completedTaskGroups)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.leading, 10)
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private func taskGroupsList(_ groups: [SidebarTaskGroup]) -> some View {
+        let showGroupHeaders = groups.count > 1 || groups.contains { $0.project != nil }
+        VStack(alignment: .leading, spacing: 1) {
+            ForEach(groups) { group in
+                if showGroupHeaders {
+                    Text(group.project ?? L10n.string("sidebar.tasks.root"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 3)
+                        .padding(.bottom, 1)
+                }
+                ForEach(group.tasks) { task in
+                    SidebarTaskRow(
+                        task: task,
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        onOpen: { onOpenTask(task) },
+                        onSignOff: { onSignOff(task) }
+                    )
+                }
+            }
+        }
+        .padding(.leading, 6)
+    }
+}
+
 private struct WorkspaceRootRowButton: View {
     let name: String
+    let tooltip: String
     let dark: Bool
     let increasedContrast: Bool
     let action: () -> Void
@@ -378,7 +590,7 @@ private struct WorkspaceRootRowButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .help(name)
+        .help(tooltip)
     }
 }
 
@@ -581,22 +793,34 @@ private struct SidebarTaskRow: View {
     let task: SidebarTaskNode
     let dark: Bool
     let increasedContrast: Bool
+    let onOpen: () -> Void
     let onSignOff: () -> Void
     @State private var rowHovered = false
     @State private var signHovered = false
 
     var body: some View {
-        HStack(spacing: 7) {
-            taskIcon
-                .frame(width: 13, height: 13)
+        HStack(spacing: 2) {
+            Button(action: onOpen) {
+                HStack(spacing: 7) {
+                    taskIcon
+                        .frame(width: 13, height: 13)
 
-            Text(task.title)
-                .font(.system(size: 12))
-                .foregroundStyle(task.status == .completed ? .tertiary : .secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                    Text(task.title)
+                        .font(.system(size: 12))
+                        .foregroundStyle(task.status == .completed ? .tertiary : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-            Spacer(minLength: 4)
+                    Spacer(minLength: 4)
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, task.canSignOff ? 4 : 8)
+                .frame(height: 26)
+                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help(task.tooltip)
+            .accessibilityLabel(task.tooltip)
 
             if task.canSignOff {
                 Button(action: onSignOff) {
@@ -611,21 +835,17 @@ private struct SidebarTaskRow: View {
                         .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .padding(.trailing, 4)
                 .onHover { signHovered = $0 }
                 .help(L10n.string("task.sign_off"))
                 .accessibilityLabel(L10n.string("task.sign_off"))
             }
         }
-        .padding(.horizontal, 8)
-        .frame(height: 26)
         .background(
             RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
                 .fill(rowHovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
         )
         .onHover { rowHovered = $0 }
-        .help(task.tooltip)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(task.tooltip)
     }
 
     @ViewBuilder

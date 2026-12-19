@@ -402,19 +402,26 @@ public enum SnapshotRunner {
                 WorkspaceOverviewInfo(id: "global", path: baseDir.path, role: .l1, parent: nil),
                 WorkspaceOverviewInfo(id: "workspace-app", path: wsApp.path, role: .l2Interactive, parent: "global"),
                 WorkspaceOverviewInfo(id: "workspace-app/checkout", path: wsCheckout.path, role: .l3, parent: "workspace-app"),
+                WorkspaceOverviewInfo(id: "workspace-app/core", path: wsApp.path, role: .l3, parent: "workspace-app"),
             ],
             tasks: [
                 TaskOverviewInfo(
                     workspace: "workspace-app",
                     taskId: "CORE-01",
                     title: L10n.string("showcase.task.done"),
-                    derived: DerivedTaskStateInfo(status: .completed, awaitingApproval: false, currentBriefVersion: 3, nextBriefVersion: 4, pendingVerifyVersion: nil)
+                    derived: DerivedTaskStateInfo(status: .completed, awaitingApproval: false, currentBriefVersion: 3, nextBriefVersion: 4, pendingVerifyVersion: nil),
+                    project: "alpha",
+                    planPath: "alpha/plan.yaml",
+                    planLine: 2
                 ),
                 TaskOverviewInfo(
                     workspace: "workspace-app",
                     taskId: "UI-02",
                     title: L10n.string("showcase.task.signoff"),
-                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil)
+                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
+                    project: "beta",
+                    planPath: "beta/plan.yaml",
+                    planLine: 4
                 ),
             ],
             sessions: [l1Overview, l2Overview, verifyOne, verifyTwo, l3Manual],

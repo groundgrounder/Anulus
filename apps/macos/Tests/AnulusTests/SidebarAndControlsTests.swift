@@ -99,7 +99,10 @@ struct SidebarAndControlsTests {
                     workspace: "app",
                     taskId: "TASK-02",
                     title: "Core Shell",
-                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil)
+                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
+                    project: nil,
+                    planPath: nil,
+                    planLine: nil
                 ),
             ],
             sessions: [l1, l2, directL3, v1, v2, p1, p2, manualL3],
@@ -760,6 +763,302 @@ struct SidebarAndControlsTests {
         await session.persistTranscriptNow()
         #expect(!session.transcriptDirty)
         #expect(host.saveTranscriptCallCount == 2)
+    }
+
+    @Test("Sidebar tasks default collapsed, group by subproject, highlight attention, and survive polling")
+    func sidebarTasksCollapsedGroupingAndPollingPersistence() throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let overview = HostOverviewInfo(
+            workspaces: [
+                WorkspaceOverviewInfo(id: "global", path: "/tmp/g", role: .l1, parent: nil),
+                WorkspaceOverviewInfo(id: "domain", path: "/tmp/d", role: .l2Interactive, parent: "global"),
+                WorkspaceOverviewInfo(id: "done-ws", path: "/tmp/done", role: .l2Interactive, parent: "global"),
+            ],
+            tasks: [
+                TaskOverviewInfo(
+                    workspace: "domain",
+                    taskId: "ROOT-1",
+                    title: "Root Pending",
+                    derived: DerivedTaskStateInfo(status: .pending, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
+                    project: nil,
+                    planPath: "plan.yaml",
+                    planLine: 2
+                ),
+                TaskOverviewInfo(
+                    workspace: "domain",
+                    taskId: "ALP-1",
+                    title: "Alpha Attention",
+                    derived: DerivedTaskStateInfo(status: .rework, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
+                    project: "alpha",
+                    planPath: "alpha/plan.yaml",
+                    planLine: 4
+                ),
+                TaskOverviewInfo(
+                    workspace: "domain",
+                    taskId: "BET-1",
+                    title: "Beta Done",
+                    derived: DerivedTaskStateInfo(status: .completed, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
+                    project: "beta",
+                    planPath: "beta/plan.yaml",
+                    planLine: 3
+                ),
+                TaskOverviewInfo(
+                    workspace: "done-ws",
+                    taskId: "DONE-1",
+                    title: "All Finished",
+                    derived: DerivedTaskStateInfo(status: .completed, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
+                    project: nil,
+                    planPath: "plan.yaml",
+                    planLine: 2
+                ),
+            ],
+            sessions: [],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+
+        let store = AppStore()
+        store.applyOverview(overview)
+        #expect(store.expandedTaskWorkspaces.isEmpty)
+        #expect(store.showCompletedTaskWorkspaces.isEmpty)
+
+        let l2Workspaces = store.sidebarSections[1].workspaces
+        let domainNode = try #require(l2Workspaces.first { $0.id == "domain" })
+        #expect(domainNode.activeTasks.map(\.taskId) == ["ROOT-1", "ALP-1"])
+        #expect(domainNode.completedTasks.map(\.taskId) == ["BET-1"])
+        #expect(domainNode.hasTaskAttention)
+        #expect(domainNode.activeTaskGroups.map(\.project) == [nil, "alpha"])
+        #expect(domainNode.completedTaskGroups.map(\.project) == ["beta"])
+        let alphaTask = try #require(domainNode.activeTasks.first { $0.taskId == "ALP-1" })
+        #expect(alphaTask.tooltip.contains("plan.yaml"))
+        #expect(!alphaTask.tooltip.contains("右侧"))
+        #expect(!alphaTask.tooltip.contains("左侧"))
+
+        let doneNode = try #require(l2Workspaces.first { $0.id == "done-ws" })
+        #expect(doneNode.activeTasks.isEmpty)
+        #expect(doneNode.completedTasks.map(\.taskId) == ["DONE-1"])
+        #expect(!doneNode.hasTaskAttention)
+
+        // Repeated 350ms overview updates must preserve user task disclosure toggles.
+        store.toggleTasksExpanded("domain")
+        store.toggleCompletedTasks("domain")
+        store.applyOverview(overview)
+        #expect(store.expandedTaskWorkspaces.contains("domain"))
+        #expect(store.showCompletedTaskWorkspaces.contains("domain"))
+    }
+
+    @Test("Sidebar groups multiple L3 workspaces by parent, strips prefix, keeps single flat, and persists collapse")
+    func sidebarL3GroupingByParent() throws {
+        let overview = HostOverviewInfo(
+            workspaces: [
+                WorkspaceOverviewInfo(id: "global", path: "/tmp/g", role: .l1, parent: nil),
+                WorkspaceOverviewInfo(id: "domain", path: "/tmp/d", role: .l2Interactive, parent: "global"),
+                WorkspaceOverviewInfo(id: "solo", path: "/tmp/s", role: .l2Interactive, parent: "global"),
+                WorkspaceOverviewInfo(id: "domain/alpha", path: "/tmp/a", role: .l3, parent: "domain"),
+                WorkspaceOverviewInfo(id: "solo/one", path: "/tmp/o", role: .l3, parent: "solo"),
+                WorkspaceOverviewInfo(id: "domain/beta", path: "/tmp/b", role: .l3, parent: "domain"),
+                WorkspaceOverviewInfo(id: "standalone", path: "/tmp/x", role: .l3, parent: nil),
+            ],
+            tasks: [],
+            sessions: [],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+
+        let store = AppStore()
+        store.applyOverview(overview)
+        let l3Section = store.sidebarSections[2]
+        #expect(l3Section.l3Entries.count == 3)
+
+        guard case let .group(domainGroup) = l3Section.l3Entries[0] else {
+            Issue.record("Expected grouped entry for domain")
+            return
+        }
+        #expect(domainGroup.parent == "domain")
+        #expect(domainGroup.workspaces.map(\.id) == ["domain/alpha", "domain/beta"])
+        #expect(domainGroup.workspaces.map(\.displayName) == ["alpha", "beta"])
+
+        guard case let .workspace(soloWs) = l3Section.l3Entries[1] else {
+            Issue.record("Expected flat entry for solo/one")
+            return
+        }
+        #expect(soloWs.displayName == "solo/one")
+
+        guard case let .workspace(standaloneWs) = l3Section.l3Entries[2] else {
+            Issue.record("Expected flat entry for standalone")
+            return
+        }
+        #expect(standaloneWs.displayName == "standalone")
+
+        store.toggleL3GroupCollapsed("domain")
+        store.applyOverview(overview)
+        #expect(store.collapsedL3Groups.contains("domain"))
+    }
+
+    @Test("Clicking a sidebar task opens plan.yaml at target line, falls back cleanly, and guards unsaved edits")
+    func openTaskInInspectorJumpsAndGuardsUnsavedDraft() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let temp = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-task-jump-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let alphaDir = temp.appending(path: "alpha", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: alphaDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let planURL = alphaDir.appending(path: "plan.yaml")
+        try "tasks:\n  - id: T-01\n    title: Jump Target\n  - id: T-02\n    title: Other\n"
+            .write(to: planURL, atomically: true, encoding: .utf8)
+
+        let outsideURL = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-outside-\(UUID().uuidString).yaml")
+        try "tasks: []\n".write(to: outsideURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: outsideURL) }
+
+        let store = AppStore()
+        store.rightInspectorVisible = false
+        let overview = HostOverviewInfo(
+            workspaces: [
+                WorkspaceOverviewInfo(id: "domain", path: temp.path, role: .l2Interactive, parent: nil),
+            ],
+            tasks: [
+                TaskOverviewInfo(
+                    workspace: "domain",
+                    taskId: "T-01",
+                    title: "Jump Target",
+                    derived: DerivedTaskStateInfo(status: .pending, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
+                    project: "alpha",
+                    planPath: "alpha/plan.yaml",
+                    planLine: 2
+                ),
+                TaskOverviewInfo(
+                    workspace: "domain",
+                    taskId: "ORPHAN-1",
+                    title: "Ledger Orphan",
+                    derived: DerivedTaskStateInfo(status: .completed, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
+                    project: nil,
+                    planPath: nil,
+                    planLine: nil
+                ),
+                TaskOverviewInfo(
+                    workspace: "domain",
+                    taskId: "ESCAPE-1",
+                    title: "Outside Path",
+                    derived: DerivedTaskStateInfo(status: .pending, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
+                    project: nil,
+                    planPath: "../\(outsideURL.lastPathComponent)",
+                    planLine: 1
+                ),
+            ],
+            sessions: [],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+        store.applyOverview(overview)
+
+        let tasks = try #require(store.sidebarSections[1].workspaces.first?.tasks)
+        await store.openTaskInInspectorAsync(tasks[0])
+        #expect(store.rightInspectorVisible)
+        #expect(store.inspector.mode == .source)
+        #expect(store.inspector.document?.url.resolvingSymlinksInPath().standardizedFileURL == planURL.resolvingSymlinksInPath().standardizedFileURL)
+        #expect(store.inspector.document?.highlightedLine == 2)
+        #expect(store.inspector.rootURL?.resolvingSymlinksInPath().standardizedFileURL == temp.resolvingSymlinksInPath().standardizedFileURL)
+
+        // Dirty draft blocks switching to fallback workspace browse or another file.
+        let otherPlanURL = temp.appending(path: "plan.yaml")
+        try "tasks:\n  - id: R-01\n    title: Root\n".write(to: otherPlanURL, atomically: true, encoding: .utf8)
+        let rootTask = SidebarTaskNode(
+            id: "root-node",
+            workspace: "domain",
+            taskId: "R-01",
+            title: "Root",
+            status: .pending,
+            awaitingApproval: false,
+            canSignOff: false,
+            needsAttention: false,
+            project: nil,
+            planPath: "plan.yaml",
+            planLine: 2,
+            statusLabel: "待执行",
+            tooltip: "R-01"
+        )
+        store.inspector.draftText += "# unsaved local edit\n"
+        await store.openTaskInInspectorAsync(rootTask)
+        #expect(store.inspector.pendingUnsavedAction != nil)
+        #expect(store.inspector.document?.url.resolvingSymlinksInPath().standardizedFileURL == planURL.resolvingSymlinksInPath().standardizedFileURL)
+        store.inspector.cancelPendingAction()
+        store.inspector.draftText = store.inspector.document?.text ?? ""
+
+        // Ledger orphan task (planPath == nil) falls back to workspace browse.
+        await store.openTaskInInspectorAsync(tasks[1])
+        #expect(store.inspector.mode == .files)
+        #expect(store.inspector.rootURL?.resolvingSymlinksInPath().standardizedFileURL == temp.resolvingSymlinksInPath().standardizedFileURL)
+
+        // Path escaping workspace root falls back safely to workspace browse.
+        await store.openTaskInInspectorAsync(tasks[2])
+        #expect(store.inspector.mode == .files)
+        #expect(store.inspector.document == nil)
+    }
+
+    @Test("Clicking a running session in history switches directly without calling resumeHistorySession")
+    func resumeHistoryEntrySwitchesToRunningSession() throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let host = StubTestHostHandle()
+        let liveSession = makeSession(id: "sess-live", role: .l2Interactive, workspace: "domain", state: .ready)
+        let overview = HostOverviewInfo(
+            workspaces: [
+                WorkspaceOverviewInfo(id: "domain", path: "/tmp/d", role: .l2Interactive, parent: nil),
+            ],
+            tasks: [],
+            sessions: [liveSession],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+        host.setOverview(overview)
+
+        let store = AppStore()
+        store.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: overview)
+        store.activeSessionId = nil
+        store.historyWorkspaceId = "domain"
+
+        let runningEntry = SessionHistoryEntryInfo(
+            format: 1,
+            sessionId: "sess-live",
+            workspace: "domain",
+            role: .l2Interactive,
+            engine: "sample",
+            adapter: .acp,
+            externalSessionId: "ext-1",
+            label: nil,
+            title: "Live Session",
+            model: "sample-v2",
+            createdAtMs: 1_000,
+            updatedAtMs: 2_000,
+            status: .running,
+            hasTranscript: true
+        )
+        store.resumeHistoryEntry(runningEntry)
+        #expect(store.historyWorkspaceId == nil)
+        #expect(store.activeSessionId == "sess-live")
+        #expect(!host.historyResumed)
+
+        // Fallback mapping if backend reports "already running" during a race.
+        let mapped = ErrorLocalizer.localizeRawHostError("history session is already running")
+        #expect(!mapped.retryable)
+        #expect(mapped.message == L10n.string("error.session_already_running"))
+        store.shutdown()
     }
 
 }

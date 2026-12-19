@@ -139,6 +139,9 @@ public enum ErrorLocalizer {
         if lower.contains("changed on disk") || lower.contains("configuration conflict") {
             return LocalizedSessionError(message: L10n.string("settings.error.disk_conflict"), retryable: false)
         }
+        if lower.contains("already running") {
+            return LocalizedSessionError(message: L10n.string("error.session_already_running"), retryable: false)
+        }
         if lower.contains("missing engine") || lower.contains("unknown engine")
             || lower.contains("is not configured") || lower.contains("no longer configured") {
             return LocalizedSessionError(message: L10n.string("error.history_missing_engine"), retryable: false)

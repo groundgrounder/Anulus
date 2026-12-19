@@ -70,6 +70,9 @@ public final class AppStore {
     public var choices: HostChoicesInfo = HostChoicesInfo(profiles: [], engines: [])
     public var activeSessionId: String?
     public var expandedBatches: Set<String> = []
+    public var expandedTaskWorkspaces: Set<String> = []
+    public var showCompletedTaskWorkspaces: Set<String> = []
+    public var collapsedL3Groups: Set<String> = []
     public var sessionStores: [String: SessionStore] = [:]
 
     public var inspector = FileInspectorStore()
@@ -327,6 +330,9 @@ public final class AppStore {
         launchMetaBySession.removeAll()
         seenBatches.removeAll()
         expandedBatches.removeAll()
+        expandedTaskWorkspaces.removeAll()
+        showCompletedTaskWorkspaces.removeAll()
+        collapsedL3Groups.removeAll()
         historyWorkspaceId = nil
         historyEntries.removeAll()
         loadingHistory = false
@@ -565,6 +571,76 @@ public final class AppStore {
         inspector.requestBrowseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
     }
 
+    public func openTaskInInspector(_ task: SidebarTaskNode) {
+        Task { @MainActor [weak self] in
+            await self?.openTaskInInspectorAsync(task)
+        }
+    }
+
+    func openTaskInInspectorAsync(_ task: SidebarTaskNode) async {
+        rightInspectorVisible = true
+        guard let workspace = overview.workspaces.first(where: { $0.id == task.workspace }) else {
+            return
+        }
+        guard let planPath = task.planPath, !planPath.isEmpty else {
+            inspector.requestBrowseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
+            return
+        }
+        let workspaceRoot = URL(fileURLWithPath: workspace.path, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let candidate = workspaceRoot
+            .appendingPathComponent(planPath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let rootPrefix = workspaceRoot.path.hasSuffix("/") ? workspaceRoot.path : workspaceRoot.path + "/"
+        var isDir: ObjCBool = false
+        guard candidate.path.hasPrefix(rootPrefix),
+              FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir),
+              !isDir.boolValue else {
+            inspector.requestBrowseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
+            return
+        }
+        let targetLine = task.planLine.map { Int($0) }
+        let needsFileSwitch = inspector.document?.url.standardizedFileURL != candidate
+        if inspector.hasUnsavedEdits && needsFileSwitch {
+            inspector.pendingUnsavedAction = .openFile(
+                url: candidate,
+                line: targetLine,
+                preferredMode: .source
+            )
+            return
+        }
+        if inspector.rootURL?.resolvingSymlinksInPath().standardizedFileURL != workspaceRoot {
+            inspector.browseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: false)
+        }
+        await inspector.requestOpenFile(at: candidate, line: targetLine, preferredMode: .source)
+    }
+
+    public func toggleTasksExpanded(_ workspaceId: String) {
+        if expandedTaskWorkspaces.contains(workspaceId) {
+            expandedTaskWorkspaces.remove(workspaceId)
+        } else {
+            expandedTaskWorkspaces.insert(workspaceId)
+        }
+    }
+
+    public func toggleCompletedTasks(_ workspaceId: String) {
+        if showCompletedTaskWorkspaces.contains(workspaceId) {
+            showCompletedTaskWorkspaces.remove(workspaceId)
+        } else {
+            showCompletedTaskWorkspaces.insert(workspaceId)
+        }
+    }
+
+    public func toggleL3GroupCollapsed(_ parentId: String) {
+        if collapsedL3Groups.contains(parentId) {
+            collapsedL3Groups.remove(parentId)
+        } else {
+            collapsedL3Groups.insert(parentId)
+        }
+    }
+
     public func openWorkspaceLink(_ destination: String, relativeTo baseDirOverride: String? = nil) async {
         let baseDir = baseDirOverride ?? activeSessionOverview?.cwd ?? inspector.rootURL?.path
         rightInspectorVisible = true
@@ -621,6 +697,13 @@ public final class AppStore {
 
     public func resumeHistoryEntry(_ entry: SessionHistoryEntryInfo) {
         historyWorkspaceId = nil
+        if let live = overview.sessions.first(where: { $0.sessionId == entry.sessionId }) {
+            let notExited = live.protocol.state != .exited && live.protocol.exit == nil
+            if notExited || entry.status == .running {
+                selectSession(entry.sessionId)
+                return
+            }
+        }
         guard let host else { return }
         let defaultProfile = choices.profiles.contains("general")
             ? "general"
