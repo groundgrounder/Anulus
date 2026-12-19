@@ -118,6 +118,27 @@ public enum WindowCloseGuard {
     ) -> Bool {
         hasRunningWork || hasUnsavedFile
     }
+
+    @MainActor
+    static func confirm(hasUnsavedFile: Bool, reloading: Bool = false) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if reloading {
+            alert.messageText = L10n.string("reload.alert.title")
+            alert.informativeText = hasUnsavedFile
+                ? L10n.string("reload.alert.unsaved_message")
+                : L10n.string("reload.alert.message")
+            alert.addButton(withTitle: L10n.string("menu.reload_config"))
+        } else {
+            alert.messageText = L10n.string("quit.alert.title")
+            alert.informativeText = hasUnsavedFile
+                ? L10n.string("quit.alert.unsaved_message")
+                : L10n.string("quit.alert.message")
+            alert.addButton(withTitle: L10n.string("action.quit"))
+        }
+        alert.addButton(withTitle: L10n.string("action.cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
 }
 
 /// Application and main window delegate enforcing `InspectionWindowPolicy` and
@@ -126,7 +147,10 @@ public enum WindowCloseGuard {
 public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     public weak var store: AppStore?
     public weak var mainWindow: NSWindow?
+    nonisolated(unsafe) private weak var originalWindowDelegate: (any NSWindowDelegate)?
     private var confirmedTermination = false
+    private var windowClosePending = false
+    private var terminationPending = false
     private var snapshotStarted = false
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
@@ -140,7 +164,11 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     public func registerMainWindow(_ window: NSWindow) {
         guard mainWindow !== window else { return }
+        if let previous = mainWindow, previous.delegate === self {
+            previous.delegate = originalWindowDelegate
+        }
         mainWindow = window
+        originalWindowDelegate = window.delegate
         window.delegate = self
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -169,68 +197,57 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         NSApp.terminate(nil)
     }
 
-    public func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard !confirmedTermination,
-              let store,
-              WindowCloseGuard.requiresConfirmation(
-                hasRunningWork: store.hasRunningWork(),
-                hasUnsavedFile: store.inspector.isDirty
-              ) else {
-            store?.shutdown()
-            return true
+    public override func responds(to selector: Selector!) -> Bool {
+        super.responds(to: selector) || originalWindowDelegate?.responds(to: selector) == true
+    }
+
+    public override func forwardingTarget(for selector: Selector!) -> Any? {
+        if originalWindowDelegate?.responds(to: selector) == true {
+            return originalWindowDelegate
         }
-        if presentCloseWarningAlert(
-            hasUnsavedFile: store.inspector.isDirty,
-            attachedTo: sender
-        ) {
+        return super.forwardingTarget(for: selector)
+    }
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let store, !confirmedTermination else { return true }
+        guard !windowClosePending, !terminationPending else { return false }
+        windowClosePending = true
+        Task {
+            defer { windowClosePending = false }
+            let needsConfirmation = await store.requiresShutdownConfirmation()
+            guard !terminationPending, mainWindow === sender else { return }
+            guard !needsConfirmation || WindowCloseGuard.confirm(hasUnsavedFile: store.inspector.hasUnsavedEdits) else {
+                return
+            }
             confirmedTermination = true
             store.shutdown()
-            return true
+            sender.performClose(nil)
         }
         return false
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if confirmedTermination {
-            store?.shutdown()
-            return .terminateNow
-        }
-        guard let store else {
-            return .terminateNow
-        }
-        if !WindowCloseGuard.requiresConfirmation(
-            hasRunningWork: store.hasRunningWork(),
-            hasUnsavedFile: store.inspector.isDirty
-        ) {
-            store.shutdown()
-            return .terminateNow
-        }
-        if presentCloseWarningAlert(
-            hasUnsavedFile: store.inspector.isDirty,
-            attachedTo: mainWindow
-        ) {
+        guard let store else { return .terminateNow }
+        guard !terminationPending else { return .terminateLater }
+        terminationPending = true
+        Task {
+            if !confirmedTermination {
+                let needsConfirmation = await store.requiresShutdownConfirmation()
+                if needsConfirmation && !WindowCloseGuard.confirm(hasUnsavedFile: store.inspector.hasUnsavedEdits) {
+                    terminationPending = false
+                    sender.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+            }
             confirmedTermination = true
-            store.shutdown()
-            return .terminateNow
+            await store.shutdown().value
+            sender.reply(toApplicationShouldTerminate: true)
         }
-        return .terminateCancel
+        return .terminateLater
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
-    }
-
-    private func presentCloseWarningAlert(hasUnsavedFile: Bool, attachedTo window: NSWindow?) -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L10n.string("quit.alert.title")
-        alert.informativeText = hasUnsavedFile
-            ? L10n.string("quit.alert.unsaved_message")
-            : L10n.string("quit.alert.message")
-        alert.addButton(withTitle: L10n.string("action.quit"))
-        alert.addButton(withTitle: L10n.string("action.cancel"))
-        _ = window
-        return alert.runModal() == .alertFirstButtonReturn
     }
 
     public func triggerSnapshotIfRequested() {
@@ -250,7 +267,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 NSApp.terminate(nil)
             } catch {
                 fputs("Anulus snapshot failed: \(error)\n", stderr)
-                store.shutdown()
+                await store.shutdown().value
                 exit(1)
             }
         }

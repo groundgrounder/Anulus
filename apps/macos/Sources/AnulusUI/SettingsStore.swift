@@ -739,6 +739,10 @@ public final class SettingsStore {
         }
     }
 
+    func belongsToHost(_ current: (any AnulusHostHandleProtocol)?) -> Bool {
+        host === current
+    }
+
     public func teardown() {
         invalidateCommandProbe()
         scanTask?.cancel()

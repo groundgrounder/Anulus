@@ -303,8 +303,8 @@
     },
     "chat.readonly.notice": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "This session is locked to read-only mode. Writes to the checkout directory are disabled." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "当前会话已锁定为只读，目标代码目录不可写入，完成后经回执唤醒上级。" } }
+        "en": { "stringUnit": { "state": "translated", "value": "The session’s permission mode is locked mode. Writes to the checkout directory are disabled." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "当前会话的权限模式已锁定，目标代码目录不可写入，完成后经回执唤醒上级。" } }
       }
     },
     "chat.session.exited": {
@@ -347,6 +347,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Running…" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在执行…" } }
+      }
+    },
+    "chat.transcript_save_error": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Couldn’t save the conversation history." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存会话记录" } }
       }
     },
     "chat.turn.cancelled": {
@@ -955,8 +961,8 @@
     },
     "permission.locked_tooltip": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "This session is locked to read-only" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "当前会话已锁定为只读" } }
+        "en": { "stringUnit": { "state": "translated", "value": "The session’s permission mode is locked" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "当前会话的权限模式已锁定" } }
       }
     },
     "permission.read_only": {
@@ -999,6 +1005,24 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "There are unsaved file edits or running tasks. Quitting will discard unsaved changes and terminate active tasks." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "仍有未保存的文件编辑或运行中的任务。退出会放弃未保存内容并中止正在进行的任务。" } }
+      }
+    },
+    "reload.alert.message": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reloading will stop running tasks and clear queued messages." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新加载会中止运行中的任务并清空排队消息。" } }
+      }
+    },
+    "reload.alert.title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reload configuration?" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新加载配置？" } }
+      }
+    },
+    "reload.alert.unsaved_message": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reloading will discard file edits, stop running tasks, and clear queued messages." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新加载会放弃未保存的文件编辑、中止运行中的任务并清空排队消息。" } }
       }
     },
     "role.handoff": {

@@ -125,7 +125,7 @@ public struct MainShellView: View {
         .preferredColorScheme(store.preferredSwiftUIColorScheme)
         .background(InspectionWindowProbe(onWindowAvailable: onWindowAvailable))
         .sheet(item: nativeSheet, onDismiss: store.sheetDidDismiss) { sheet in
-            sheetContent(sheet)
+            sheetContent(sheet).onAppear { store.sheetDidAppear(id: sheet.id) }
         }
     }
 

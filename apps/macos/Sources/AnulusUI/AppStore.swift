@@ -57,7 +57,7 @@ public final class AppStore {
 
     public var isLoading: Bool = true
     public var configLoadError: String?
-    public var overview: HostOverviewInfo = HostOverviewInfo(
+    nonisolated static let emptyOverview = HostOverviewInfo(
         workspaces: [],
         tasks: [],
         sessions: [],
@@ -66,6 +66,7 @@ public final class AppStore {
         locks: [],
         diagnostics: [:]
     )
+    public var overview = AppStore.emptyOverview
     public var choices: HostChoicesInfo = HostChoicesInfo(profiles: [], engines: [])
     public var activeSessionId: String?
     public var expandedBatches: Set<String> = []
@@ -80,13 +81,19 @@ public final class AppStore {
     private(set) var activeSheet: AppSheet?
     private(set) var dismissingSheet: AppSheet?
     private var queuedSheet: AppSheet?
+    private var mountedSheetID: UUID?
     public var toastMessage: String?
 
     private var host: (any AnulusHostHandleProtocol)?
     private var resolvedPathEnv: String?
     private var cachedExternalEditor: [String]?
     private var refreshTask: Task<Void, Never>?
-    private var refreshInFlight: Bool = false
+    private var overviewRefresh: Task<Void, Never>?
+    private var refreshPending = false
+    private var startGeneration: UInt64 = 0
+    private var startupTask: Task<Void, Never>?
+    private var shutdownTask: Task<Void, Never>?
+    private var isReloading = false
     private var toastTask: Task<Void, Never>?
     private var launchMetaBySession: [String: SessionRequestInput] = [:]
     private var seenBatches: Set<String> = []
@@ -98,7 +105,11 @@ public final class AppStore {
         if let lang = launchOptions.language, !lang.isEmpty {
             L10n.configure(language: lang)
         }
-        self.inspector.onSaved = { [weak self] in
+        wireInspector()
+    }
+
+    private func wireInspector() {
+        inspector.onSaved = { [weak self] in
             self?.showToast(L10n.string("toast.saved"))
         }
     }
@@ -148,52 +159,53 @@ public final class AppStore {
         applyAppearanceToApplication()
     }
 
-    /// Starts the local Rust host handle off the main thread using resolved login shell PATH.
+    typealias OpenedHost = (any AnulusHostHandleProtocol, HostChoicesInfo, HostOverviewInfo, [String]?)
+    typealias HostOpener = @Sendable (LaunchOptions, String) throws -> OpenedHost
+    var hostOpener: HostOpener = AppStore.openHost
+
+    /// Starts the local host off the main thread using the resolved login shell PATH.
     public func start() async {
+        guard !isShutDown, host == nil, shutdownTask == nil else { return }
+        if let startupTask {
+            await startupTask.value
+            return
+        }
+        startGeneration += 1
+        let generation = startGeneration
         isLoading = true
         configLoadError = nil
         applyAppearanceToApplication()
 
+        let task = Task { await startHost(generation: generation) }
+        startupTask = task
+        await task.value
+        if generation == startGeneration { startupTask = nil }
+    }
+
+    private func startHost(generation: UInt64) async {
         let options = launchOptions
         let loginPath = await LoginShellEnvironment.resolvedPath()
+        guard !isShutDown, generation == startGeneration else { return }
         let mergedPath = effectiveAgentPath(
             loginPath: loginPath,
             currentPath: ProcessInfo.processInfo.environment["PATH"],
             homeDir: options.homeDir
         )
-        self.resolvedPathEnv = mergedPath
-        let mcpProgram = RuntimeLocator.resolveMcpProgram(pathEnv: mergedPath)
-        let skillsRoot = RuntimeLocator.resolveSkillsRoot(homeDir: options.homeDir)
-        let hostId = defaultHostId()
-
-        let openResult: Result<(AnulusHostHandle, HostChoicesInfo, HostOverviewInfo, [String]?), Error> =
-            await Task.detached(priority: .userInitiated) {
-                do {
-                    try FileManager.default.createDirectory(
-                        atPath: options.dataDir,
-                        withIntermediateDirectories: true
-                    )
-                    let handle = try AnulusHostHandle.open(
-                        configPath: options.configPath,
-                        homeDir: options.homeDir,
-                        hostId: hostId,
-                        mcpProgram: mcpProgram,
-                        skillsRoot: skillsRoot,
-                        dataDir: options.dataDir,
-                        pathEnv: mergedPath
-                    )
-                    let choices = try handle.choices()
-                    let overview = try handle.overview()
-                    let externalEditor = (try? handle.runtimeSettings())?.externalEditor
-                    return .success((handle, choices, overview, externalEditor))
-                } catch {
-                    return .failure(error)
-                }
-            }.value
+        let open = hostOpener
+        let result = await Task.detached(priority: .userInitiated) {
+            Result { try open(options, mergedPath) }
+        }.value
+        guard !isShutDown, generation == startGeneration else {
+            if case let .success((stale, _, _, _)) = result {
+                await Task.detached(priority: .utility) { stale.closeHost() }.value
+            }
+            return
+        }
 
         isLoading = false
-        switch openResult {
+        switch result {
         case let .success((handle, choices, initialOverview, externalEditor)):
+            resolvedPathEnv = mergedPath
             attachOpenedHost(
                 handle,
                 choices: choices,
@@ -202,6 +214,30 @@ public final class AppStore {
             )
         case let .failure(error):
             configLoadError = ErrorLocalizer.localizeHostError(error).message
+        }
+    }
+
+    private nonisolated static func openHost(options: LaunchOptions, pathEnv: String) throws -> OpenedHost {
+        let mcpProgram = RuntimeLocator.resolveMcpProgram(pathEnv: pathEnv)
+        let skillsRoot = RuntimeLocator.resolveSkillsRoot(homeDir: options.homeDir)
+        try FileManager.default.createDirectory(atPath: options.dataDir, withIntermediateDirectories: true)
+        let handle = try AnulusHostHandle.open(
+            configPath: options.configPath,
+            homeDir: options.homeDir,
+            hostId: defaultHostId(),
+            mcpProgram: mcpProgram,
+            skillsRoot: skillsRoot,
+            dataDir: options.dataDir,
+            pathEnv: pathEnv
+        )
+        do {
+            let choices = try handle.choices()
+            let overview = try handle.overview()
+            let externalEditor = (try? handle.runtimeSettings())?.externalEditor
+            return (handle, choices, overview, externalEditor)
+        } catch {
+            handle.closeHost()
+            throw error
         }
     }
 
@@ -217,7 +253,6 @@ public final class AppStore {
         self.cachedExternalEditor = externalEditor
         self.isLoading = false
         self.configLoadError = nil
-        self.isShutDown = false
         applyOverview(initialOverview)
         if inspector.rootURL == nil, let firstWS = initialOverview.workspaces.first {
             inspector.browseWorkspace(path: firstWS.path, displayName: firstWS.id, switchToFiles: true)
@@ -226,32 +261,86 @@ public final class AppStore {
     }
 
     public func reloadConfiguration() async {
-        shutdownHostOnly()
+        await reloadConfiguration {
+            WindowCloseGuard.confirm(hasUnsavedFile: $0, reloading: true)
+        }
+    }
+
+    func reloadConfiguration(confirm: (Bool) -> Bool) async {
+        guard !isShutDown, !isReloading else { return }
+        isReloading = true
+        defer { isReloading = false }
+        let requiresConfirmation = await requiresShutdownConfirmation()
+        guard !isShutDown else { return }
+        if requiresConfirmation && !confirm(inspector.hasUnsavedEdits) { return }
+
+        await shutdownHostOnly().value
+        guard !isShutDown else { return }
+        shutdownTask = nil
+        inspector = FileInspectorStore()
+        wireInspector()
         await start()
     }
 
-    public func hasRunningWork() -> Bool {
-        host?.hasRunningWork() ?? false
+    public func hasRunningWork() async -> Bool {
+        if sessionStores.values.contains(where: {
+            $0.isBusy || !$0.queuedUserTurns.isEmpty || $0.pendingInboxCount > 0
+        }) {
+            return true
+        }
+        guard let host else { return false }
+        return await Task.detached(priority: .userInitiated) { host.hasRunningWork() }.value
     }
 
-    public func shutdown() {
-        guard !isShutDown else { return }
+    func requiresShutdownConfirmation() async -> Bool {
+        if inspector.hasUnsavedEdits { return true }
+        let running = await hasRunningWork()
+        return WindowCloseGuard.requiresConfirmation(hasRunningWork: running, hasUnsavedFile: inspector.hasUnsavedEdits)
+    }
+
+    @discardableResult
+    public func shutdown() -> Task<Void, Never> {
         isShutDown = true
-        shutdownHostOnly()
+        return shutdownHostOnly()
     }
 
-    private func shutdownHostOnly() {
+    private func shutdownHostOnly() -> Task<Void, Never> {
+        if let shutdownTask { return shutdownTask }
+        startGeneration += 1
+        let starting = startupTask
+        startupTask = nil
         refreshTask?.cancel()
         refreshTask = nil
-        for store in sessionStores.values {
-            store.teardown()
-        }
+        overviewRefresh?.cancel()
+        overviewRefresh = nil
+        refreshPending = false
+        let writes = sessionStores.values.compactMap { $0.teardown() }
         sessionStores.removeAll()
+        activeSessionId = nil
+        overview = Self.emptyOverview
+        choices = HostChoicesInfo(profiles: [], engines: [])
+        launchMetaBySession.removeAll()
         seenBatches.removeAll()
         expandedBatches.removeAll()
+        historyWorkspaceId = nil
+        historyEntries.removeAll()
+        loadingHistory = false
         clearSheets()
-        host?.closeHost()
+        isLoading = false
+        toastTask?.cancel()
+        toastMessage = nil
+
+        let closingHost = host
         host = nil
+        resolvedPathEnv = nil
+        cachedExternalEditor = nil
+        let task = Task.detached(priority: .utility) {
+            await starting?.value
+            for write in writes { await write.value }
+            closingHost?.closeHost()
+        }
+        shutdownTask = task
+        return task
     }
 
     private func startRefreshLoop() {
@@ -266,18 +355,38 @@ public final class AppStore {
     }
 
     public func refreshOverview() async {
-        guard !refreshInFlight, let host else { return }
-        refreshInFlight = true
-        defer { refreshInFlight = false }
-        let fetched: HostOverviewInfo? = await Task.detached(priority: .utility) {
-            try? host.overview()
-        }.value
-        if let fetched {
-            applyOverview(fetched)
+        guard let host else { return }
+        if let overviewRefresh {
+            refreshPending = true
+            await overviewRefresh.value
+            return
         }
+        let generation = startGeneration
+        let refresh = Task {
+            repeat {
+                refreshPending = false
+                let fetched = await Task.detached(priority: .utility) { try? host.overview() }.value
+                guard !Task.isCancelled, generation == startGeneration else { return }
+                if let fetched { applyOverview(fetched) }
+            } while refreshPending
+            overviewRefresh = nil
+        }
+        overviewRefresh = refresh
+        await refresh.value
     }
 
     public func applyOverview(_ next: HostOverviewInfo) {
+        let survivingIDs = Set(next.sessions.map(\.sessionId))
+        for (id, store) in sessionStores where store.exited && !survivingIDs.contains(id) {
+            store.teardown()
+            sessionStores.removeValue(forKey: id)
+        }
+        launchMetaBySession = launchMetaBySession.filter { survivingIDs.contains($0.key) || sessionStores[$0.key] != nil }
+        if let id = activeSessionId, !survivingIDs.contains(id) {
+            activeSession?.modelPopoverPresented = false
+            activeSession?.permissionPopoverPresented = false
+            activeSessionId = nil
+        }
         overview = next
         var activeBatchKeys: Set<String> = []
         activeBatchKeys.reserveCapacity(next.batches.count)
@@ -367,7 +476,7 @@ public final class AppStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, self.host === host else { return }
             switch result {
             case .success:
                 self.showToast(L10n.string("toast.session_stopped"))
@@ -392,7 +501,7 @@ public final class AppStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, self.host === host else { return }
             switch result {
             case .success:
                 self.showToast(
@@ -431,7 +540,7 @@ public final class AppStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, self.host === host else { return }
             switch result {
             case .success:
                 self.showToast(L10n.string("toast.human_signed_off"))
@@ -493,7 +602,7 @@ public final class AppStore {
             let entries: [SessionHistoryEntryInfo] = await Task.detached(priority: .userInitiated) {
                 (try? host.listSessionHistory(workspace: workspaceId)) ?? []
             }.value
-            guard let self, self.historyWorkspaceId == workspaceId else { return }
+            guard let self, self.host === host, self.historyWorkspaceId == workspaceId else { return }
             self.historyEntries = entries.sorted { $0.updatedAtMs > $1.updatedAtMs }
             self.loadingHistory = false
         }
@@ -526,11 +635,19 @@ public final class AppStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, self.host === host else { return }
             switch result {
             case let .success(sessionId):
-                self.launchMetaBySession[sessionId] = request
+                let previous = self.sessionStores[sessionId]
+                let write = previous?.teardown()
+                await write?.value
+                guard self.host === host else { return }
+                if self.sessionStores[sessionId] === previous {
+                    self.sessionStores.removeValue(forKey: sessionId)
+                }
                 await self.refreshOverview()
+                guard self.host === host else { return }
+                self.launchMetaBySession[sessionId] = request
                 self.selectSession(sessionId)
                 let title = entry.title.isEmpty ? entry.engine : entry.title
                 self.showToast(L10n.format("toast.session_resumed", title))
@@ -605,11 +722,12 @@ public final class AppStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, self.host === host else { return }
             switch result {
             case let .success(sessionId):
-                self.launchMetaBySession[sessionId] = request
                 await self.refreshOverview()
+                guard self.host === host else { return }
+                self.launchMetaBySession[sessionId] = request
                 self.selectSession(sessionId)
                 self.showToast(L10n.string("toast.session_created"))
             case let .failure(error):
@@ -643,11 +761,12 @@ public final class AppStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, self.host === host else { return }
             switch result {
             case let .success(nextId):
-                self.launchMetaBySession[nextId] = request
                 await self.refreshOverview()
+                guard self.host === host else { return }
+                self.launchMetaBySession[nextId] = request
                 self.selectSession(nextId)
             case let .failure(error):
                 self.activeSession?.showLocalizedError(ErrorLocalizer.localizeHostError(error))
@@ -705,16 +824,22 @@ public final class AppStore {
     func dismissSheet(id: UUID) {
         guard let sheet = activeSheet, sheet.id == id else { return }
         activeSheet = nil
-        if InspectionWindowPolicy.isBackground {
-            sheet.teardown()
-        } else {
+        if mountedSheetID == id {
             dismissingSheet = sheet
+        } else {
+            sheet.teardown()
         }
     }
 
+    func sheetDidAppear(id: UUID) {
+        if activeSheet?.id == id { mountedSheetID = id }
+    }
+
     func sheetDidDismiss() {
-        dismissingSheet?.teardown()
-        dismissingSheet = nil
+        guard let dismissingSheet else { return }
+        dismissingSheet.teardown()
+        mountedSheetID = nil
+        self.dismissingSheet = nil
         if let next = queuedSheet {
             queuedSheet = nil
             activeSheet = next
@@ -728,6 +853,7 @@ public final class AppStore {
         activeSheet = nil
         dismissingSheet = nil
         queuedSheet = nil
+        mountedSheetID = nil
     }
 
     public func applySavedSettings(
@@ -735,6 +861,7 @@ public final class AppStore {
         externalEditor: [String]?,
         from source: SettingsStore? = nil
     ) {
+        if let source, !source.belongsToHost(host) { return }
         self.choices = choices
         self.cachedExternalEditor = externalEditor
         if let sheet = activeSheet,

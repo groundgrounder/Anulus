@@ -34,8 +34,8 @@ struct OfflineProtocolEndToEndTests {
         try await waitUntil(timeout: .seconds(8)) {
             session.isReady
         }
-        #expect(!appStore.hasRunningWork())
-        #expect(!WindowCloseGuard.requiresConfirmation(hasRunningWork: appStore.hasRunningWork()))
+        #expect(!(await appStore.hasRunningWork()))
+        #expect(!WindowCloseGuard.requiresConfirmation(hasRunningWork: await appStore.hasRunningWork()))
 
         // 2. Submit DEMO_RICH -> verify thoughts, tools, markdown reply, and trace auto-collapse.
         session.composerText = "DEMO_RICH"
@@ -68,7 +68,7 @@ struct OfflineProtocolEndToEndTests {
         }
         let approvalId = try #require(pendingApprovalId)
         #expect(session.sessionState == .awaitingApproval)
-        #expect(appStore.hasRunningWork())
+        #expect(await appStore.hasRunningWork())
 
         session.decideApproval(approvalId: approvalId, decision: .allowOnce)
         try await waitUntil(timeout: .seconds(8)) {
@@ -84,9 +84,10 @@ struct OfflineProtocolEndToEndTests {
         session.composerText = "DEMO_HOLD"
         #expect(session.submitComposerPrompt())
         try await waitUntil(timeout: .seconds(8)) {
-            session.sessionState == .running && appStore.hasRunningWork()
+            let running = await appStore.hasRunningWork()
+            return session.sessionState == .running && running
         }
-        #expect(WindowCloseGuard.requiresConfirmation(hasRunningWork: appStore.hasRunningWork()))
+        #expect(WindowCloseGuard.requiresConfirmation(hasRunningWork: await appStore.hasRunningWork()))
 
         let queuedText = "follow-up queued turn to withdraw"
         session.composerText = queuedText
@@ -103,7 +104,8 @@ struct OfflineProtocolEndToEndTests {
 
         session.cancelActiveTurn()
         try await waitUntil(timeout: .seconds(8)) {
-            session.sessionState == .ready && !appStore.hasRunningWork()
+            let running = await appStore.hasRunningWork()
+            return session.sessionState == .ready && !running
         }
 
         // 5. Submit FFI_SECRETS -> verify ANULUS_SESSION_TOKEN, engine key, and proxy credentials never reach UI/transcript.
@@ -146,8 +148,8 @@ struct OfflineProtocolEndToEndTests {
         // 7. Persist transcript, close host, reopen fresh host, and verify cross-restart double-layer recovery + auto-scroll.
         let preSaveRaw = session.transcriptJSONSnapshot()
         #expect(preSaveRaw.contains("DEMO_RICH"), "preSaveRaw=\(preSaveRaw.prefix(300))")
-        session.persistTranscriptNow()
-        appStore.shutdown()
+        await session.persistTranscriptNow()
+        await appStore.shutdown().value
 
         let reopenedHost = try fixture.open()
         defer { reopenedHost.closeHost() }
@@ -208,11 +210,11 @@ struct OfflineProtocolEndToEndTests {
 private func waitUntil(
     timeout: Duration,
     poll: Duration = .milliseconds(25),
-    condition: @MainActor () -> Bool
+    condition: @MainActor () async -> Bool
 ) async throws {
     let deadline = ContinuousClock.now + timeout
     while ContinuousClock.now < deadline {
-        if condition() {
+        if await condition() {
             return
         }
         try await Task.sleep(for: poll)

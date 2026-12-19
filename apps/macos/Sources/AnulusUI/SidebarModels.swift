@@ -142,23 +142,21 @@ public enum SidebarProjection {
         overview: HostOverviewInfo
     ) -> SidebarWorkspaceNode {
         var workspaceSessions = overview.sessions.filter { $0.workspace == workspace.id }
-        // Exclude sessions that are already displayed as children under an L2 session in the same view,
-        // while keeping top-level L1/L2/manual-L3 and L2_HANDOFF sessions visible under their workspace.
-        let l2SessionIds = Set(
-            overview.sessions
-                .filter { $0.role == .l2Interactive || $0.role == .l2Handoff }
-                .map(\.sessionId)
-        )
+        let displayableWorkspaces = Set(overview.workspaces.filter { $0.role == .l2Interactive }.map(\.id))
+        let parentIDs = Set(overview.sessions.filter {
+            ($0.role == .l2Interactive || $0.role == .l2Handoff) && displayableWorkspaces.contains($0.workspace)
+        }.map(\.sessionId))
         workspaceSessions.removeAll { session in
-            guard let parentId = session.parentSessionId else { return false }
-            return l2SessionIds.contains(parentId)
+            // A handoff appears at the top level of its target workspace.
+            guard session.role != .l2Handoff, let parentId = session.parentSessionId else { return false }
+            return parentIDs.contains(parentId)
         }
         workspaceSessions.sort { lhs, rhs in
             (lhs.role == .l2Handoff ? 1 : 0) < (rhs.role == .l2Handoff ? 1 : 0)
         }
 
         let sessionNodes = workspaceSessions.map { session in
-            buildSessionNode(session, overview: overview, isChild: false, includeChildren: workspace.role == .l2Interactive)
+            buildSessionNode(session, overview: overview, isChild: false, includeChildren: parentIDs.contains(session.sessionId))
         }
 
         let tasks = overview.tasks
@@ -195,14 +193,15 @@ public enum SidebarProjection {
     ) -> SidebarSessionNode {
         let name = sessionDisplayName(session, isChild: isChild)
         let state = visualState(for: session)
-        let isLocked = session.role == .verify || session.protocol.permissionLocked
+        let mode = session.protocol.permissionMode
+        let isLocked = session.role == .verify || session.protocol.permissionLocked || mode == .readOnly
         let unread = session.protocol.pendingInboxCount
         var tipParts = [name, state.localizedLabel]
         if isLocked {
-            tipParts.append(L10n.string("permission.read_only"))
+            tipParts += [mode.localizedLabel, L10n.string("permission.locked_tooltip")]
         }
         if unread > 0 {
-            tipParts.append(L10n.format("sidebar.unread_receipts", Int64(unread)))
+            tipParts.append(L10n.format("sidebar.unread_receipts", Int64(clamping: unread)))
         }
         let tooltip = tipParts.joined(separator: " · ")
 
@@ -219,12 +218,15 @@ public enum SidebarProjection {
             )
         }
 
-        let allChildren = overview.sessions.filter { $0.parentSessionId == session.sessionId }
+        let allChildren = overview.sessions.filter {
+            $0.parentSessionId == session.sessionId && $0.role != .l2Handoff
+        }
+        let parentBatches = overview.batches.filter { $0.parentSessionId == session.sessionId }
+        let batchIDs = Set(parentBatches.map(\.batchId))
         let directChildren = allChildren
-            .filter { $0.batchId == nil }
+            .filter { child in child.batchId.map { !batchIDs.contains($0) } ?? true }
             .map { buildSessionNode($0, overview: overview, isChild: true, includeChildren: false) }
 
-        let parentBatches = overview.batches.filter { $0.parentSessionId == session.sessionId }
         let batchNodes: [SidebarBatchNode] = parentBatches.map { batch in
             let members = allChildren
                 .filter { $0.batchId == batch.batchId }
@@ -236,8 +238,8 @@ public enum SidebarProjection {
             let title = "\(prefix) · \(batch.taskId)"
             let progress = "\(batch.completed)/\(batch.total)"
             let tip = allVerify
-                ? L10n.format("sidebar.batch.verify_tooltip", batch.taskId, Int64(batch.total))
-                : L10n.format("sidebar.batch.parallel_tooltip", batch.taskId, Int64(batch.total))
+                ? L10n.format("sidebar.batch.verify_tooltip", batch.taskId, Int64(clamping: batch.total))
+                : L10n.format("sidebar.batch.parallel_tooltip", batch.taskId, Int64(clamping: batch.total))
             return SidebarBatchNode(
                 batchId: batch.batchId,
                 parentSessionId: batch.parentSessionId,
@@ -374,5 +376,16 @@ public enum SidebarProjection {
         }
         let mb = Double(bytes) / (1024.0 * 1024.0)
         return String(format: "%.1f MB", mb)
+    }
+}
+
+
+extension PermissionModeInfo {
+    var localizedLabel: String {
+        switch self {
+        case .interactive: L10n.string("permission.ask")
+        case .autoApprove: L10n.string("permission.auto")
+        case .readOnly: L10n.string("permission.read_only")
+        }
     }
 }

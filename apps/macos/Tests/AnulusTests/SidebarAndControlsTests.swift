@@ -570,7 +570,7 @@ struct SidebarAndControlsTests {
         let managed = try #require(appStore.sessionStores["s-fail"])
         managed.timeline = [.user(id: UUID(), text: "Persist once check")]
         stubHost.resetSaveCount()
-        appStore.shutdown()
+        await appStore.shutdown().value
         #expect(stubHost.saveTranscriptCallCount == 1)
     }
 }

@@ -155,9 +155,9 @@ public struct AssistantTurnModel: Identifiable, Equatable, Sendable {
         }
         if let usage {
             if let input = usage.input, let output = usage.output {
-                parts.append(L10n.format("chat.usage.in_out", Int64(input), Int64(output)))
+                parts.append(L10n.format("chat.usage.in_out", Int64(clamping: input), Int64(clamping: output)))
             } else if let total = usage.total {
-                parts.append(L10n.format("chat.usage.total", Int64(total)))
+                parts.append(L10n.format("chat.usage.total", Int64(clamping: total)))
             }
         }
         if isReadOnlyVerify {
@@ -293,13 +293,18 @@ public final class SessionStore {
 
     private weak var host: (any AnulusHostHandleProtocol)?
     private var stream: SessionEventStream?
-    private var pollTask: Task<Void, Never>?
+    private(set) var pollTask: Task<Void, Never>?
+    private var pollGeneration: UInt64 = 0
     private var turnIndexById: [UInt64: UUID] = [:]
     private var pendingUsageByTurn: [UInt64: TurnUsageInfo] = [:]
     private var restoredHistory: Bool = false
     private var replayChecked: Bool = false
     private var titleUpdatedFromUser: Bool = false
-    private var transcriptDirty: Bool = false
+    private(set) var transcriptDirty = false
+    private var transcriptRevision: UInt64 = 0
+    private var savedTranscriptRevision: UInt64?
+    private var enqueuedTranscriptRevision: UInt64?
+    private var transcriptWrite: Task<Void, Never>?
     private var nextSyntheticItemId: UInt64 = 900_000
 
     public var onToast: ((String) -> Void)?
@@ -389,6 +394,8 @@ public final class SessionStore {
     /// Loads saved local transcript, subscribes to live event stream, and starts background polling.
     public func attachIfNeeded() {
         guard pollTask == nil, let host else { return }
+        pollGeneration += 1
+        let generation = pollGeneration
         let sid = sessionId
         pollTask = Task { [weak self] in
             let bootstrap: (String?, SessionEventStream)? = await Task.detached(priority: .userInitiated) {
@@ -399,50 +406,48 @@ public final class SessionStore {
                 return (saved, stream)
             }.value
 
-            guard let self, !Task.isCancelled else {
+            defer {
                 bootstrap?.1.closeStream()
-                return
+                if let self, self.pollGeneration == generation {
+                    self.pollTask = nil
+                    self.stream = nil
+                }
             }
-            guard let (savedJSON, stream) = bootstrap else {
-                return
+            guard !Task.isCancelled, let (savedJSON, stream) = bootstrap else { return }
+            self?.stream = stream
+            if let savedJSON, !savedJSON.isEmpty, self?.restoredHistory == false {
+                _ = self?.restoreFromTranscriptJSON(savedJSON)
             }
-            self.stream = stream
-            if let savedJSON, !savedJSON.isEmpty {
-                _ = self.restoreFromTranscriptJSON(savedJSON)
+            for event in stream.initialEvents() {
+                self?.applyEvent(event)
             }
-            let initial = stream.initialEvents()
-            for event in initial {
-                self.applyEvent(event)
-            }
-            if !self.restoredHistory && self.isReady {
-                await self.checkReplayedEntriesIfNeeded()
+            if self?.isReady == true {
+                await self?.checkReplayedEntriesIfNeeded()
             }
 
             while !Task.isCancelled {
                 let batch = await Task.detached(priority: .userInitiated) {
                     stream.pollEvents(timeoutMs: 60)
                 }.value
-                if Task.isCancelled { break }
+                guard !Task.isCancelled, let self else { break }
                 for event in batch.events {
                     self.applyEvent(event)
                 }
-                if batch.disconnected {
-                    break
-                }
+                if batch.disconnected { break }
             }
         }
     }
 
-    public func teardown() {
-        if transcriptDirty || !timeline.isEmpty {
-            persistTranscriptNow()
-        }
+    @discardableResult
+    public func teardown() -> Task<Void, Never>? {
         modelPopoverPresented = false
         permissionPopoverPresented = false
+        pollGeneration += 1
         pollTask?.cancel()
         pollTask = nil
         stream?.closeStream()
         stream = nil
+        return enqueueTranscriptWrite()
     }
 
     public func syncOverview(_ next: SessionOverviewInfo) {
@@ -496,8 +501,8 @@ public final class SessionStore {
         guard !parsed.isEmpty else { return false }
         appendRestoredEntries(parsed, prepend: true)
         restoredHistory = true
-        transcriptDirty = true
-        persistTranscriptSyncOrAsync()
+        markTranscriptDirty()
+        enqueueTranscriptWrite()
         forceScrollToBottomCounter += 1
         return true
     }
@@ -509,7 +514,7 @@ public final class SessionStore {
         let replayed: [ReplayedEntryInfo] = await Task.detached(priority: .utility) {
             (try? host.sessionReplayedEntries(sessionId: sid)) ?? []
         }.value
-        if !replayed.isEmpty {
+        if !Task.isCancelled, !replayed.isEmpty {
             _ = applyReplayedEntries(replayed)
         }
     }
@@ -597,8 +602,8 @@ public final class SessionStore {
             }
             _ = ensureAssistantTurn(turnId: turnId)
             sessionState = .running
-            transcriptDirty = true
-            persistTranscriptSyncOrAsync()
+            markTranscriptDirty()
+            enqueueTranscriptWrite()
             forceScrollToBottomCounter += 1
 
         case let .ready(identity, caps):
@@ -627,7 +632,7 @@ public final class SessionStore {
             mutateAssistantTurn(turnId: turnId) { model in
                 model.text.append(text)
             }
-            transcriptDirty = true
+            markTranscriptDirty()
             softScrollToBottomCounter += 1
 
         case let .thoughtDelta(turnId, itemId, text):
@@ -642,7 +647,7 @@ public final class SessionStore {
                     model.steps.append(.thought(.init(itemId: itemId, text: text, expanded: false)))
                 }
             }
-            transcriptDirty = true
+            markTranscriptDirty()
             softScrollToBottomCounter += 1
 
         case let .toolUpdated(update):
@@ -679,7 +684,7 @@ public final class SessionStore {
                     )))
                 }
             }
-            transcriptDirty = true
+            markTranscriptDirty()
             softScrollToBottomCounter += 1
 
         case let .approvalRequested(request):
@@ -715,8 +720,8 @@ public final class SessionStore {
                 }
                 if changed {
                     timeline[idx] = .assistant(model)
-                    transcriptDirty = true
-                    persistTranscriptSyncOrAsync()
+                    markTranscriptDirty()
+                    enqueueTranscriptWrite()
                 }
             }
             if !hasUnresolved && sessionState == .awaitingApproval {
@@ -749,8 +754,8 @@ public final class SessionStore {
             if !exited {
                 sessionState = .ready
             }
-            transcriptDirty = true
-            persistTranscriptSyncOrAsync()
+            markTranscriptDirty()
+            enqueueTranscriptWrite()
             softScrollToBottomCounter += 1
 
         case let .error(code, _, _):
@@ -786,7 +791,7 @@ public final class SessionStore {
                 model.isStreaming = false
                 model.status = .failed
                 timeline[idx] = .assistant(model)
-                transcriptDirty = true
+                markTranscriptDirty()
             }
         }
         exited = true
@@ -798,7 +803,7 @@ public final class SessionStore {
         modelPopoverPresented = false
         permissionPopoverPresented = false
         if transcriptDirty {
-            persistTranscriptSyncOrAsync()
+            enqueueTranscriptWrite()
         }
     }
 
@@ -867,7 +872,11 @@ public final class SessionStore {
                 }
             }.value
             if case let .failure(error) = result {
-                self?.showLocalizedError(ErrorLocalizer.localizeHostError(error))
+                guard let self else { return }
+                if self.sessionState == .cancelling {
+                    self.sessionState = self.overview.protocol.state
+                }
+                self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
             }
         }
     }
@@ -923,7 +932,18 @@ public final class SessionStore {
                 }
             }.value
             if case let .failure(error) = result {
-                self?.showLocalizedError(ErrorLocalizer.localizeHostError(error))
+                guard let self else { return }
+                let localized = ErrorLocalizer.localizeHostError(error)
+                if localized.message != L10n.string("error.approval_expired") {
+                    for index in self.timeline.indices {
+                        guard case var .assistant(model) = self.timeline[index],
+                              let pending = model.approvals.firstIndex(where: { $0.approvalId == approvalId }),
+                              !model.approvals[pending].isResolved else { continue }
+                        model.approvals[pending].decisionSent = false
+                        self.timeline[index] = .assistant(model)
+                    }
+                }
+                self.showLocalizedError(localized)
             }
         }
     }
@@ -1129,33 +1149,52 @@ public final class SessionStore {
         encodeTranscriptJson(entries: snapshotTranscriptEntries())
     }
 
-    private nonisolated static let transcriptWriteQueue = DispatchQueue(
-        label: "com.anulus.macos.transcript-writer",
-        qos: .utility
-    )
-
-    public func persistTranscriptNow() {
-        guard let host else { return }
-        let entries = snapshotTranscriptEntries()
-        guard !entries.isEmpty else { return }
-        let json = encodeTranscriptJson(entries: entries)
-        let sid = sessionId
-        transcriptDirty = false
-        Self.transcriptWriteQueue.sync {
-            _ = try? host.saveSessionTranscript(sessionId: sid, json: json)
-        }
+    private func markTranscriptDirty() {
+        transcriptRevision += 1
+        transcriptDirty = true
     }
 
-    private func persistTranscriptSyncOrAsync() {
-        guard let host else { return }
+    public func persistTranscriptNow() async {
+        await enqueueTranscriptWrite()?.value
+    }
+
+    @discardableResult
+    private func enqueueTranscriptWrite() -> Task<Void, Never>? {
+        let revision = transcriptRevision
+        if enqueuedTranscriptRevision == revision { return transcriptWrite }
+        guard savedTranscriptRevision != revision, let host else { return transcriptWrite }
         let entries = snapshotTranscriptEntries()
-        guard !entries.isEmpty else { return }
-        let json = encodeTranscriptJson(entries: entries)
+        guard !entries.isEmpty else { return transcriptWrite }
+        let previous = transcriptWrite
         let sid = sessionId
-        transcriptDirty = false
-        Self.transcriptWriteQueue.async {
-            _ = try? host.saveSessionTranscript(sessionId: sid, json: json)
+        enqueuedTranscriptRevision = revision
+        let write = Task { [weak self] in
+            await previous?.value
+            let saved = await Task.detached(priority: .utility) {
+                do {
+                    let json = encodeTranscriptJson(entries: entries)
+                    try host.saveSessionTranscript(sessionId: sid, json: json)
+                    return true
+                } catch {
+                    return false
+                }
+            }.value
+
+            guard let self else { return }
+            if self.enqueuedTranscriptRevision == revision {
+                self.enqueuedTranscriptRevision = nil
+                self.transcriptWrite = nil
+            }
+            if saved {
+                self.savedTranscriptRevision = revision
+                if self.transcriptRevision == revision { self.transcriptDirty = false }
+            } else {
+                self.transcriptDirty = true
+                self.onToast?(L10n.string("chat.transcript_save_error"))
+            }
         }
+        transcriptWrite = write
+        return write
     }
 
     private func refreshControlsFromHost() async {

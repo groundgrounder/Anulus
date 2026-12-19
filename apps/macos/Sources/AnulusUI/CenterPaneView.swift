@@ -702,7 +702,7 @@ private struct DockedComposerView: View {
                     Circle()
                         .fill(Color.accentColor)
                         .frame(width: 6, height: 6)
-                    Text(L10n.format("chat.queued.system_count", Int64(session.pendingInboxCount)))
+                    Text(L10n.format("chat.queued.system_count", Int64(clamping: session.pendingInboxCount)))
                         .font(.system(size: 11.5))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -796,14 +796,8 @@ private struct DockedComposerView: View {
 
     private var permissionPillButton: some View {
         let locked = session.effectivePermissionLocked
-        let mode = locked ? PermissionModeInfo.readOnly : session.permissionMode
-        let label: String = {
-            switch mode {
-            case .interactive: return L10n.string("permission.ask")
-            case .autoApprove: return L10n.string("permission.auto")
-            case .readOnly: return L10n.string("permission.read_only")
-            }
-        }()
+        let mode = session.permissionMode
+        let label = mode.localizedLabel
         let symbol: String = {
             switch mode {
             case .interactive: return "shield"
@@ -832,7 +826,10 @@ private struct DockedComposerView: View {
                 Text(label)
                     .font(.system(size: 11.5, weight: .medium))
                     .lineLimit(1)
-                if !locked {
+                if locked && mode != .readOnly {
+                    Image(systemName: "lock")
+                        .font(.system(size: 8.5, weight: .semibold))
+                } else if !locked {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .opacity(0.75)
@@ -853,7 +850,8 @@ private struct DockedComposerView: View {
         .disabled(!canSwitch)
         .onHover { permPillHovered = $0 }
         .help(tooltip)
-        .accessibilityLabel(tooltip)
+        .accessibilityLabel(label)
+        .accessibilityHint(tooltip)
         .accessibilityIdentifier("composer-permission-pill")
         .popover(isPresented: $session.permissionPopoverPresented, arrowEdge: .top) {
             PermissionPopoverView(
