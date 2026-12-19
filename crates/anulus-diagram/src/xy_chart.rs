@@ -31,6 +31,13 @@ pub struct XyYAxis {
     pub source_range: Range<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XyOrientation {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XySeriesKind {
     Bar,
@@ -55,6 +62,7 @@ pub struct XySeries {
 pub struct XyChartDiagram {
     pub title: Option<String>,
     pub title_range: Option<Range<usize>>,
+    pub orientation: XyOrientation,
     pub x_axis: Option<XyXAxis>,
     pub y_axis: Option<XyYAxis>,
     pub series: Vec<XySeries>,
@@ -90,6 +98,7 @@ pub(crate) fn is_xy_chart_diagram(source: &str) -> bool {
 pub(crate) fn parse(source: &str) -> Result<XyChartDiagram, DiagramError> {
     let mut directive = false;
     let mut header_range: Option<Range<usize>> = None;
+    let mut orientation = XyOrientation::Vertical;
     let mut title: Option<String> = None;
     let mut title_range: Option<Range<usize>> = None;
     let mut x_axis: Option<XyXAxis> = None;
@@ -117,7 +126,11 @@ pub(crate) fn parse(source: &str) -> Result<XyChartDiagram, DiagramError> {
             };
             header_range = Some(line.range());
             let tail = rest.trim();
-            if !tail.is_empty() && tail != "vertical" && tail != "horizontal" {
+            if tail.is_empty() || tail.eq_ignore_ascii_case("vertical") {
+                orientation = XyOrientation::Vertical;
+            } else if tail.eq_ignore_ascii_case("horizontal") {
+                orientation = XyOrientation::Horizontal;
+            } else {
                 return Err(line.error("invalid_xychart_header"));
             }
             continue;
@@ -196,6 +209,7 @@ pub(crate) fn parse(source: &str) -> Result<XyChartDiagram, DiagramError> {
     Ok(XyChartDiagram {
         title,
         title_range,
+        orientation,
         x_axis,
         y_axis,
         series,

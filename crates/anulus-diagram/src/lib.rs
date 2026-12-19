@@ -145,6 +145,6 @@ pub use timeline_layout::layout_timeline;
 pub use treemap::{TreemapDiagram, TreemapNode, TreemapNodeKind};
 pub use treemap_layout::layout_treemap;
 pub use xy_chart::{
-    XyChartDiagram, XyPoint, XySeries, XySeriesKind, XyXAxis, XyXAxisKind, XyYAxis,
+    XyChartDiagram, XyOrientation, XyPoint, XySeries, XySeriesKind, XyXAxis, XyXAxisKind, XyYAxis,
 };
 pub use xy_chart_layout::layout_xy_chart;
