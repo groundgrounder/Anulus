@@ -218,7 +218,9 @@ public final class AppStore {
     }
 
     private nonisolated static func openHost(options: LaunchOptions, pathEnv: String) throws -> OpenedHost {
-        let mcpProgram = RuntimeLocator.resolveMcpProgram(pathEnv: pathEnv)
+        guard let mcpProgram = RuntimeLocator.resolveMcpProgram(pathEnv: pathEnv, homeDir: options.homeDir) else {
+            throw AnulusFfiError.Operation(message: "mcp_program executable not found")
+        }
         let skillsRoot = RuntimeLocator.resolveSkillsRoot(homeDir: options.homeDir)
         try FileManager.default.createDirectory(atPath: options.dataDir, withIntermediateDirectories: true)
         let handle = try AnulusHostHandle.open(
@@ -577,7 +579,9 @@ public final class AppStore {
     }
 
     public func openCurrentFileExternally() {
-        if inspector.openCurrentExternally(externalEditor: cachedExternalEditor) {
+        if inspector.openCurrentExternally(
+            externalEditor: cachedExternalEditor, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir
+        ) {
             showToast(L10n.string("toast.opened_externally"))
         } else {
             showToast(L10n.string("inspector.external_open_error"))

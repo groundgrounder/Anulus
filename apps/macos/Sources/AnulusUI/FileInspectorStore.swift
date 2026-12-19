@@ -642,25 +642,31 @@ public final class FileInspectorStore {
     }
 
     @discardableResult
-    public func openCurrentExternally(externalEditor: [String]?) -> Bool {
+    public func openCurrentExternally(
+        externalEditor: [String]?,
+        pathEnv: String? = nil,
+        homeDir: String = NSHomeDirectory()
+    ) -> Bool {
         guard let url = document?.url else { return false }
-        if let command = externalEditor, let program = command.first, !program.isEmpty {
-            let process = Process()
-            if program.hasPrefix("/") {
-                process.executableURL = URL(fileURLWithPath: program)
-                process.arguments = Array(command.dropFirst()) + [url.path]
-            } else {
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                process.arguments = command + [url.path]
-            }
-            do {
-                try process.run()
-                return true
-            } catch {
-                return false
-            }
+        guard let command = externalEditor else { return NSWorkspace.shared.open(url) }
+        guard let program = command.first, !program.isEmpty else { return false }
+
+        var environment = ProcessInfo.processInfo.environment
+        let path = effectiveAgentPath(loginPath: pathEnv, currentPath: environment["PATH"], homeDir: homeDir)
+        let expanded = LaunchOptions.expandTilde(program, homeDir: homeDir)
+        let executable = expanded.contains("/") ? LaunchOptions.absolutePath(expanded, homeDir: homeDir) : expanded
+        guard let resolved = probeCommandExecutable(command: executable, pathEnv: path).resolvedPath else { return false }
+        environment["PATH"] = path
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: resolved)
+        process.arguments = Array(command.dropFirst()) + [url.path]
+        process.environment = environment
+        do {
+            try process.run()
+            return true
+        } catch {
+            return false
         }
-        return NSWorkspace.shared.open(url)
     }
 
     public func reloadDirectoryEntries() {

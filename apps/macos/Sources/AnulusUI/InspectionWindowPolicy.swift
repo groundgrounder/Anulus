@@ -103,8 +103,11 @@ public enum InspectionWindowPolicy {
         arguments.contains { arg in
             arg.hasPrefix("--snapshot=")
                 || arg == "--snapshot"
+                || arg == "--inspect-scene"
                 || arg.hasPrefix("--inspect-scene=")
+                || arg == "--inspect-popover"
                 || arg.hasPrefix("--inspect-popover=")
+                || arg == "--inspect-window-size"
                 || arg.hasPrefix("--inspect-window-size=")
         }
     }

@@ -199,7 +199,7 @@ public struct SettingsView: View {
                 Text(L10n.string("settings.saving"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-            } else if let err = model.errorMessage {
+            } else if let err = model.unavailableMessage ?? model.errorMessage {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 12, weight: .medium))
@@ -720,8 +720,11 @@ public struct SettingsView: View {
 
     private func toolAdvancedCard(_ draft: EngineDraftItem) -> some View {
         let envUnsetBinding = Binding<String>(
-            get: { model.selectedDraft?.envUnsetText ?? "" },
-            set: { val in model.updateSelectedDraft { $0.envUnsetText = val } }
+            get: { model.drafts.first(where: { $0.id == draft.id })?.envUnsetText ?? "" },
+            set: { val in
+                guard model.selectedDraftId == draft.id else { return }
+                model.updateSelectedDraft { $0.envUnsetText = val }
+            }
         )
         let protoROBinding = Binding<String>(
             get: { model.selectedDraft?.protocolReadOnlyArgsText ?? "" },

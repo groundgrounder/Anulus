@@ -114,8 +114,9 @@ public enum L10n {
         let bundle = state.customBundle ?? Bundle.main
         state.lock.unlock()
 
-        if let path = bundle.path(forResource: language, ofType: "lproj"),
-           let langBundle = Bundle(path: path) {
+        for candidate in language == "en" ? ["en"] : [language, "en"] {
+            guard let path = bundle.path(forResource: candidate, ofType: "lproj"),
+                  let langBundle = Bundle(path: path) else { continue }
             let sentinel = "\u{001F}__ANULUS_MISSING__\u{001F}"
             let resolved = langBundle.localizedString(forKey: key, value: sentinel, table: nil)
             if resolved != sentinel {
@@ -177,11 +178,13 @@ public enum L10n {
             return URL(fileURLWithPath: envPath)
         }
         var candidates: [URL] = []
+        #if DEBUG
         let sourceDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // AnulusUI
             .deletingLastPathComponent() // Sources
             .deletingLastPathComponent() // macos
         candidates.append(sourceDir.appending(path: "Localizable.xcstrings"))
+        #endif
 
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
         candidates.append(cwd.appending(path: "apps/macos/Localizable.xcstrings"))

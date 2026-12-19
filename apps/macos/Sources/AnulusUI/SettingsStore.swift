@@ -70,7 +70,8 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
 
     public static func fromExisting(_ entry: EngineConfigEntryInfo) -> EngineDraftItem {
         let inferredProtocol: ProtocolKindInfo = entry.protocol
-            ?? (entry.adapter == .codex || entry.id.lowercased() == "codex" ? .codex : .acp)
+            ?? (entry.adapter == .codex || entry.id.lowercased() == "codex"
+            || URL(fileURLWithPath: entry.program).lastPathComponent.lowercased() == "codex" ? .codex : .acp)
         let effectivePermission: PermissionModeInfo? = {
             if inferredProtocol == .acp && entry.protocolPermissionMode == .readOnly {
                 return nil
@@ -351,6 +352,12 @@ public enum SettingsValidation {
 
     public static func localizeRawSettingsMessage(_ raw: String) -> String {
         let lower = raw.lowercased()
+        if lower.contains("changed on disk") || lower.contains("conflict") {
+            return L10n.string("settings.error.disk_conflict")
+        }
+        if lower.contains("config_path") || lower.contains("host_id") {
+            return L10n.string("error.startup_config")
+        }
         if lower.contains("duplicate engines.id") {
             return L10n.string("settings.error.engine_duplicate")
         }
@@ -402,6 +409,7 @@ public final class SettingsStore {
     @ObservationIgnored private(set) var probeTask: Task<Void, Never>?
     @ObservationIgnored private var probeGeneration: UInt64 = 0
     private var scanTask: Task<Void, Never>?
+    private var isTornDown = false
     private var cachedResolvedByCommand: [String: CommandProbeInfo] = [:]
 
     public init(
@@ -479,8 +487,12 @@ public final class SettingsStore {
         }
     }
 
+    var unavailableMessage: String? {
+        host == nil ? L10n.string("settings.error.no_host") : nil
+    }
+
     public var canSave: Bool {
-        !isLoading && !isSaving && externalEditorValidationError == nil
+        host != nil && !isLoading && !isSaving && externalEditorValidationError == nil
     }
 
     public func load() async {
@@ -499,6 +511,7 @@ public final class SettingsStore {
                 }
             }.value
 
+        guard !isTornDown, !Task.isCancelled else { return }
         isLoading = false
         switch loaded {
         case let .success((settings, engines)):
@@ -676,7 +689,11 @@ public final class SettingsStore {
 
     /// Validates all drafts and atomically persists settings and engines via `host.saveSettingsAndEngines`.
     public func save() async -> (choices: HostChoicesInfo, externalEditor: [String]?)? {
-        guard let host else { return nil }
+        guard let host else {
+            errorMessage = unavailableMessage
+            return nil
+        }
+        guard !isSaving, !isTornDown else { return nil }
         isSaving = true
         errorMessage = nil
         defer { isSaving = false }
@@ -744,6 +761,7 @@ public final class SettingsStore {
     }
 
     public func teardown() {
+        isTornDown = true
         invalidateCommandProbe()
         scanTask?.cancel()
     }

@@ -130,6 +130,22 @@ public enum ErrorLocalizer {
 
     public static func localizeRawHostError(_ raw: String) -> LocalizedSessionError {
         let lower = raw.lowercased()
+        if lower.contains("config_path") || lower.contains("host_id") {
+            return LocalizedSessionError(message: L10n.string("error.startup_config"), retryable: false)
+        }
+        if lower.contains("invalid proxy_toml") {
+            return LocalizedSessionError(message: L10n.string("settings.error.proxy_toml"), retryable: false)
+        }
+        if lower.contains("changed on disk") || lower.contains("configuration conflict") {
+            return LocalizedSessionError(message: L10n.string("settings.error.disk_conflict"), retryable: false)
+        }
+        if lower.contains("missing engine") || lower.contains("unknown engine")
+            || lower.contains("is not configured") || lower.contains("no longer configured") {
+            return LocalizedSessionError(message: L10n.string("error.history_missing_engine"), retryable: false)
+        }
+        if lower.contains("exceeds 128") || lower.contains("128 kib") {
+            return LocalizedSessionError(message: L10n.string("error.message_too_long"), retryable: false)
+        }
         if lower.contains("spawnfailed")
             || lower.contains("executable not found")
             || lower.contains("no such file or directory") {
@@ -169,12 +185,6 @@ public enum ErrorLocalizer {
         }
         if lower.contains("approvalexpired") || lower.contains("approval is no longer pending") {
             return LocalizedSessionError(message: L10n.string("error.approval_expired"), retryable: false)
-        }
-        if lower.contains("missing engine") || lower.contains("unknown engine") {
-            return LocalizedSessionError(
-                message: L10n.string("error.history_missing_engine"),
-                retryable: false
-            )
         }
         return LocalizedSessionError(message: L10n.string("error.generic"), retryable: true)
     }

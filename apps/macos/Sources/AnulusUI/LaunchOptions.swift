@@ -95,12 +95,12 @@ public struct LaunchOptions: Equatable, Sendable {
                 inspectScene = SnapshotScenePreset(
                     rawValue: String(arg.dropFirst("--inspect-scene=".count)).lowercased()
                 )
+            } else if arg == "--inspect-window-size", index + 1 < arguments.count {
+                windowSize = parseWindowSize(arguments[index + 1])
+                index += 2
+                continue
             } else if arg.hasPrefix("--inspect-window-size=") {
-                let raw = String(arg.dropFirst("--inspect-window-size=".count))
-                let parts = raw.split(separator: "x")
-                if parts.count == 2, let w = Double(parts[0]), let h = Double(parts[1]), w >= 600, h >= 400 {
-                    windowSize = CGSize(width: w, height: h)
-                }
+                windowSize = parseWindowSize(String(arg.dropFirst("--inspect-window-size=".count)))
             }
             index += 1
         }
@@ -124,6 +124,13 @@ public struct LaunchOptions: Equatable, Sendable {
             inspectScene: inspectScene,
             windowSize: windowSize
         )
+    }
+
+    private static func parseWindowSize(_ raw: String) -> CGSize? {
+        let parts = raw.split(separator: "x")
+        guard parts.count == 2, let width = Double(parts[0]), let height = Double(parts[1]),
+              width.isFinite, height.isFinite, width >= 600, height >= 400 else { return nil }
+        return CGSize(width: width, height: height)
     }
 
     private static func parseColorScheme(_ raw: String) -> AppColorSchemePreference {
@@ -169,10 +176,14 @@ public struct LaunchOptions: Equatable, Sendable {
         if let envData = environment["ANULUS_DATA_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !envData.isEmpty {
-            return expandTilde(envData, homeDir: homeDir)
+            return absolutePath(envData, homeDir: homeDir)
         }
         return URL(fileURLWithPath: homeDir)
             .appending(path: "Library/Application Support/Anulus").path
+    }
+
+    static func absolutePath(_ path: String, homeDir: String) -> String {
+        URL(fileURLWithPath: expandTilde(path, homeDir: homeDir)).standardizedFileURL.path
     }
 
     public static func expandTilde(_ path: String, homeDir: String) -> String {
@@ -189,49 +200,30 @@ public struct LaunchOptions: Equatable, Sendable {
 
 /// Locates `anulus` MCP helper executable and `workflow/skills` root across bundle, repo, and PATH layouts.
 public enum RuntimeLocator {
-    /// Precedence: `ANULUS_CLI` > `Contents/Helpers/anulus` > sibling `anulus` > `target/release/anulus` > `PATH`.
+    /// Precedence: `ANULUS_CLI` > bundled helper > sibling > repository release > PATH.
     public static func resolveMcpProgram(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         bundleURL: URL? = Bundle.main.bundleURL,
         executableURL: URL? = Bundle.main.executableURL,
-        pathEnv: String? = nil
-    ) -> String {
-        let fm = FileManager.default
-        if let envCli = environment["ANULUS_CLI"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
+        pathEnv: String? = nil,
+        homeDir: String = NSHomeDirectory()
+    ) -> String? {
+        if let envCli = environment["ANULUS_CLI"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envCli.isEmpty {
-            return envCli
+            return probeCommandExecutable(command: LaunchOptions.absolutePath(envCli, homeDir: homeDir), pathEnv: pathEnv).resolvedPath
         }
-        if let bundleURL {
-            let helper = bundleURL.appending(path: "Contents/Helpers/anulus")
-            if fm.isExecutableFile(atPath: helper.path) {
-                return helper.path
-            }
-        }
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let bundleURL { candidates.append(bundleURL.appending(path: "Contents/Helpers/anulus")) }
         if let executableURL {
-            let sibling = executableURL.deletingLastPathComponent().appending(path: "anulus")
-            if fm.isExecutableFile(atPath: sibling.path) {
-                return sibling.path
-            }
-            var ancestor = executableURL.deletingLastPathComponent()
-            for _ in 0..<6 {
-                let releaseBin = ancestor.appending(path: "target/release/anulus")
-                if fm.isExecutableFile(atPath: releaseBin.path) {
-                    return releaseBin.path
-                }
-                ancestor.deleteLastPathComponent()
-            }
+            let directory = executableURL.resolvingSymlinksInPath().deletingLastPathComponent()
+            candidates.append(directory.appending(path: "anulus"))
+            candidates += ancestors(startingAt: directory).map { $0.appending(path: "target/release/anulus") }
         }
-        let cwdRelease = URL(fileURLWithPath: fm.currentDirectoryPath)
-            .appending(path: "target/release/anulus")
-        if fm.isExecutableFile(atPath: cwdRelease.path) {
-            return cwdRelease.path
-        }
-        let probed = probeCommandExecutable(command: "anulus", pathEnv: pathEnv)
-        if let resolved = probed.resolvedPath {
-            return resolved
-        }
-        return "anulus"
+        candidates.append(URL(fileURLWithPath: fm.currentDirectoryPath).appending(path: "target/release/anulus"))
+        return candidates.lazy.compactMap {
+            probeCommandExecutable(command: $0.path, pathEnv: pathEnv).resolvedPath
+        }.first ?? probeCommandExecutable(command: "anulus", pathEnv: pathEnv).resolvedPath
     }
 
     /// Precedence: `ANULUS_SKILLS` > `Contents/Resources/workflow/skills` > repo `workflow/skills` > `~/.config/anulus/skills`.
@@ -245,7 +237,7 @@ public enum RuntimeLocator {
         if let envSkills = environment["ANULUS_SKILLS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !envSkills.isEmpty {
-            return LaunchOptions.expandTilde(envSkills, homeDir: homeDir)
+            return LaunchOptions.absolutePath(envSkills, homeDir: homeDir)
         }
         if let bundleURL {
             let bundled = bundleURL.appending(path: "Contents/Resources/workflow/skills")
@@ -254,13 +246,10 @@ public enum RuntimeLocator {
             }
         }
         if let executableURL {
-            var ancestor = executableURL.deletingLastPathComponent()
-            for _ in 0..<6 {
+            let directory = executableURL.resolvingSymlinksInPath().deletingLastPathComponent()
+            for ancestor in ancestors(startingAt: directory) {
                 let candidate = ancestor.appending(path: "workflow/skills")
-                if isDirectory(candidate.path, fm: fm) {
-                    return candidate.path
-                }
-                ancestor.deleteLastPathComponent()
+                if isDirectory(candidate.path, fm: fm) { return candidate.path }
             }
         }
         let cwdCandidate = URL(fileURLWithPath: fm.currentDirectoryPath)
@@ -270,6 +259,18 @@ public enum RuntimeLocator {
         }
         return URL(fileURLWithPath: homeDir)
             .appending(path: ".config/anulus/skills").path
+    }
+
+    private static func ancestors(startingAt directory: URL) -> [URL] {
+        var result = [directory]
+        var ancestor = directory
+        while ancestor.path != "/" {
+            let parent = ancestor.deletingLastPathComponent()
+            if parent.path.isEmpty || parent.path == ancestor.path { break }
+            result.append(parent)
+            ancestor = parent
+        }
+        return result
     }
 
     private static func isDirectory(_ path: String, fm: FileManager) -> Bool {

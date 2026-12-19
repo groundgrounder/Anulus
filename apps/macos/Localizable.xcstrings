@@ -529,6 +529,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "输入内容无效或超过长度上限，请精简后重试。" } }
       }
     },
+    "error.message_too_long": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This message exceeds 128 KB. Shorten it and try again." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "单条消息超过 128 KB，请精简后重试。" } }
+      }
+    },
     "error.protocol": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Tool communication failed with a protocol error. Retry connection or start a new session." } },
@@ -557,6 +563,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Could not start the tool process. Verify the command is installed and executable." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法启动工具进程，请检查工具命令是否已安装且可执行。" } }
+      }
+    },
+    "error.startup_config": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The configuration file is missing or invalid. Check it and reload configuration." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配置文件缺失或无效，请检查后重新加载配置。" } }
       }
     },
     "error.timeout": {
@@ -1037,6 +1049,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "独立验收" } }
       }
     },
+    "settings.error.disk_conflict": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The configuration changed on disk. Reload it before saving." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "磁盘上的配置已更改，请重新加载配置后再保存。" } }
+      }
+    },
     "settings.error.editor_quotes": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Unmatched quotes in the external editor command" } },
@@ -1071,6 +1089,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Tool ID may only use letters, digits, dots, underscores, or hyphens" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "工具标识仅支持字母、数字、点、下划线或连字符" } }
+      }
+    },
+    "settings.error.no_host": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Settings can be saved after the configuration loads." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配置加载成功后才能保存设置" } }
       }
     },
     "settings.error.profile_ref": {
