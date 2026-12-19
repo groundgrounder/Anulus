@@ -1243,6 +1243,7 @@ impl AssistantTurnCard {
                 title: tool.title.clone(),
                 status: tool.status.clone(),
                 structured_content,
+                content: Vec::new(),
             });
         }
         for appr in &entry.approvals {

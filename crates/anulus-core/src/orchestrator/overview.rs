@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     RuntimeSettings,
+    config::{ConfigError, EngineConfig, WorkspacesConfig},
     guardrails::WorkspaceLock,
     ledger::{
         ActiveJob, DerivedTaskState, Plan, PlanTask, TaskStatus, derive_task_state, discover_plans,
@@ -43,6 +44,8 @@ pub struct TaskOverview {
 pub struct SessionOverview {
     pub session_id: String,
     pub label: Option<String>,
+    pub title: Option<String>,
+    pub brief_version: Option<String>,
     pub role: Role,
     pub workspace: String,
     pub cwd: PathBuf,
@@ -79,6 +82,14 @@ pub struct BatchOverview {
     pub total: usize,
 }
 
+pub(super) fn history_title(
+    entry: &SessionHistoryEntry,
+    filter: &RuntimeOutputFilter,
+) -> Option<String> {
+    (!entry.title.trim().is_empty() && entry.title != entry.session_id)
+        .then(|| filter.text(entry.title.clone()))
+}
+
 impl AnulusHost {
     /// Read the planning files and runtime state for the local human interface.
     pub fn overview_status(&self) -> Result<HostOverview> {
@@ -101,6 +112,17 @@ impl AnulusHost {
                     Phase::AwaitingApproval | Phase::Running | Phase::Verifying | Phase::GapBlocked
                 )
             })
+    }
+
+    pub fn configured_profiles(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .config
+            .profiles
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn configured_engines(&self) -> BTreeMap<String, crate::config::EngineConfig> {
@@ -178,6 +200,37 @@ impl AnulusHost {
         Ok(())
     }
 
+    pub fn configured_workspaces(&self) -> WorkspacesConfig {
+        self.state
+            .lock()
+            .unwrap()
+            .config
+            .configured_workspaces()
+            .clone()
+    }
+
+    pub fn update_all_settings(
+        &self,
+        settings: RuntimeSettings,
+        workspaces: WorkspacesConfig,
+        engines: BTreeMap<String, EngineConfig>,
+        path: &Path,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let saved = state
+            .config
+            .merge_all_settings(path, settings, engines, Some(&workspaces), |saved| {
+                state.validate_workspace_changes(saved)
+            })
+            .map_err(|error| match error {
+                ConfigError::Workspace(message) => HostError::invalid(message),
+                error => HostError::operation(error),
+            })?;
+        state.config = saved;
+        state.output_filter.remember_config(&state.config);
+        Ok(())
+    }
+
     pub fn record_human_event(
         &self,
         workspace: &str,
@@ -222,6 +275,51 @@ impl AnulusHost {
 }
 
 impl State {
+    fn validate_workspace_changes(&self, saved: &Config) -> std::result::Result<(), ConfigError> {
+        let locks = self.locks.snapshot();
+        let before = self.config.configured_workspaces();
+        let after = saved.configured_workspaces();
+        let ids = std::iter::once(&before.level1.id)
+            .chain(before.level2.iter().map(|entry| &entry.id))
+            .chain(before.level3.iter().map(|entry| &entry.id));
+        for id in ids {
+            let old_path = self.config.workspace_path(id);
+            if before.entry(id) == after.entry(id)
+                && old_path == saved.workspace_path(id)
+                && (id == &before.level1.id) == (id == &after.level1.id)
+            {
+                continue;
+            }
+            let active_session = self.sessions.iter().any(|(session_id, session)| {
+                session.workspace == *id
+                    && self
+                        .protocols
+                        .get(session_id)
+                        .is_some_and(|protocol| protocol.exit().is_none())
+            });
+            let active_job = self.jobs.values().any(|job| {
+                job.phase != Phase::Complete
+                    && (job.workspace == *id
+                        || job.target == *id
+                        || job
+                            .handoff
+                            .as_ref()
+                            .is_some_and(|handoff| handoff.origin == *id))
+            });
+            let locked = old_path.is_some_and(|path| {
+                locks
+                    .iter()
+                    .any(|lock| lock.path.starts_with(path) || path.starts_with(&lock.path))
+            });
+            if active_session || active_job || locked {
+                return Err(ConfigError::Workspace(format!(
+                    "workspace {id} has an active session, job, or directory lock and cannot be changed"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn structured_overview(
         &self,
         id: &str,
@@ -236,6 +334,14 @@ impl State {
         SessionOverview {
             session_id: id.into(),
             label: session.label.clone(),
+            title: self
+                .history
+                .as_ref()
+                .and_then(|history| history.get(id).ok())
+                .and_then(|entry| history_title(&entry, &self.output_filter)),
+            brief_version: job
+                .filter(|job| job.role != Role::L2Handoff)
+                .map(|job| job.version.to_string()),
             role: session.role,
             workspace: session.workspace.clone(),
             cwd: session.cwd.clone(),

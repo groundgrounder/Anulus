@@ -438,8 +438,54 @@ fn a7_l1_reads_locks_and_denies_control_tools_before_argument_validation() {
 }
 
 #[test]
+fn automatic_codex_verification_remains_read_only_after_parent_auto_approval() {
+    let fixture = Fixture::new(false);
+    let host = fixture.host();
+    let mut engines = host.configured_engines();
+    let review = engines.get_mut("engine-b").unwrap();
+    review.protocol = Some(anulus_core::ProtocolKind::Codex);
+    let args = &mut review.protocol_args;
+    args[2] = "codex".into();
+    args.push("--expect-read-only".into());
+    host.update_engines(engines, None).unwrap();
+    host.set_session_permission_mode(
+        &fixture.l2,
+        anulus_core::ProtocolPermissionMode::AutoApprove,
+    )
+    .unwrap();
+    let (job, session) = fixture.run_job(&fixture.dispatch("TASK", json!({})));
+    fixture.key(&session, "DELIVER");
+    let mut verify = None;
+    wait(|| {
+        verify = host
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|row| row.role == Role::Verify && row.parent_job_id.as_deref() == Some(&job));
+        verify.is_some()
+    });
+    let verify = verify.unwrap();
+    assert_eq!(verify.brief_version.as_deref(), Some("v1"));
+    assert_eq!(verify.protocol.protocol, anulus_core::ProtocolKind::Codex);
+    assert!(verify.protocol.permission_locked);
+    assert_eq!(
+        verify.protocol.permission_mode,
+        anulus_core::agent::PermissionMode::ReadOnly
+    );
+    fixture.wait_for(&verify.session_id, "[ANULUS START]");
+}
+
+#[test]
 fn a7_single_dispatch_auto_verifies_and_wakes_l2_once() {
     let fixture = Fixture::new(false);
+    fixture
+        .host()
+        .set_session_permission_mode(
+            &fixture.l2,
+            anulus_core::ProtocolPermissionMode::AutoApprove,
+        )
+        .unwrap();
     let (job, session) = fixture.run_job(&fixture.dispatch("TASK", json!({})));
     assert_caller(
         &fixture.credentials(&session),
@@ -462,6 +508,20 @@ fn a7_single_dispatch_auto_verifies_and_wakes_l2_once() {
         !verify.is_null()
     });
     let verify_session = verify["session_id"].as_str().unwrap();
+    let verify_view = fixture
+        .host()
+        .overview_status()
+        .unwrap()
+        .sessions
+        .into_iter()
+        .find(|row| row.session_id == verify_session)
+        .unwrap();
+    assert_eq!(verify_view.brief_version.as_deref(), Some("v1"));
+    assert!(verify_view.protocol.permission_locked);
+    assert_eq!(
+        verify_view.protocol.permission_mode,
+        anulus_core::agent::PermissionMode::Interactive
+    );
     assert_eq!(verify["engine"], "engine-b");
     assert_eq!(verify["parent_job_id"], job);
     #[cfg(target_os = "linux")]
@@ -790,7 +850,16 @@ fn brief_gate_accepts_bilingual_initial_and_rework_and_base_only_verify() {
             "REPRODUCTION: run a complete turn.\nREGRESSION: compare the output.\n"
         };
         fs::write(&rework, delta).unwrap();
-        let _ = launch(dispatch_rework());
+        let (_, rework_session) = launch(dispatch_rework());
+        let rework_view = fixture
+            .host()
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|row| row.session_id == rework_session)
+            .unwrap();
+        assert_eq!(rework_view.brief_version.as_deref(), Some("v2"));
         let prepared = fs::read_to_string(&rework).unwrap();
         assert_eq!(
             prepared

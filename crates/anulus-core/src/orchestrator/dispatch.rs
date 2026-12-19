@@ -11,7 +11,24 @@ use crate::{
 };
 
 impl State {
-    pub(super) fn prepare_dispatch(&self, identity: &Identity, request: Dispatch) -> Result<(Job, PathBuf)> {
+    pub(super) fn inherited_permission_mode(&self, caller: &str) -> Option<ProtocolPermissionMode> {
+        use anulus_agent::{PermissionMode, SessionState};
+        let protocol = self.protocols.get(caller)?.overview();
+        if matches!(protocol.state, SessionState::Closing | SessionState::Exited) {
+            return None;
+        }
+        match protocol.permission_mode {
+            PermissionMode::AutoApprove => Some(ProtocolPermissionMode::AutoApprove),
+            PermissionMode::Interactive => Some(ProtocolPermissionMode::Interactive),
+            PermissionMode::ReadOnly => None,
+        }
+    }
+
+    pub(super) fn prepare_dispatch(
+        &self,
+        identity: &Identity,
+        request: Dispatch,
+    ) -> Result<(Job, PathBuf)> {
         if !self.registry.contains(&identity.session_id) {
             return Err(denied("the dispatching session has ended"));
         }
@@ -177,6 +194,29 @@ impl State {
                 paths.verify_report =
                     self.artifact_path(&workspace, &derived_verify, &default_paths.verify_report)?;
             }
+        }
+        let brief_prefix = artifact_subproject(&canonical_root, &paths.brief, &default_paths.brief);
+        let subproject = brief_prefix.or_else(|| {
+            if paths.brief != default_paths.brief || request.report_path.is_none() {
+                return None;
+            }
+            artifact_subproject(
+                &canonical_root,
+                result_path(request.role, &paths),
+                result_path(request.role, &default_paths),
+            )
+        });
+        if let Some(subproject) = subproject {
+            paths.evidence = self
+                .config
+                .resolve_subproject_evidence(
+                    &workspace,
+                    &request.task_id,
+                    version.unwrap_or(BriefVersion::FIRST),
+                    &subproject,
+                    &default_paths.evidence,
+                )
+                .map_err(HostError::operation)?;
         }
         let report = result_path(request.role, &paths);
         if paths.report == paths.verify_report
@@ -478,7 +518,11 @@ impl State {
                 job: Some(job),
                 label: None,
                 external_id: None,
-                permission_mode: None,
+                permission_mode: if job.role == Role::L3 && job.access == AccessMode::Write {
+                    self.inherited_permission_mode(&job.caller_session)
+                } else {
+                    None
+                },
                 reuse_history: false,
             })?;
             let kind = if job.role == Role::Verify {
@@ -646,6 +690,17 @@ impl State {
 }
 
 const MAX_ARTIFACT_SUBPROJECT_DEPTH: usize = 3;
+
+fn artifact_subproject(root: &Path, path: &Path, default: &Path) -> Option<PathBuf> {
+    crate::paths::match_subproject_dir(
+        root,
+        path.parent()?,
+        default.parent()?,
+        MAX_ARTIFACT_SUBPROJECT_DEPTH,
+    )
+    .ok()
+    .flatten()
+}
 
 fn apply_subproject(root: &Path, subproject: &Path, default_path: &Path) -> Result<PathBuf> {
     let relative = default_path

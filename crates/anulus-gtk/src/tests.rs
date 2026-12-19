@@ -567,6 +567,8 @@ fn paths_syntax_and_external_editing() {
         parent_job_id: None,
         handoff_origin: None,
         batch_id: None,
+        title: None,
+        brief_version: None,
         waiting_reply: false,
         protocol: anulus_core::ProtocolSessionOverview {
             protocol: anulus_core::ProtocolKind::Acp,
@@ -980,6 +982,7 @@ fn xvfb_chat_approval_row_trace_group_and_streaming_markdown_convergence() {
                 title: Some("cargo test".into()),
                 status: Some("completed".into()),
                 structured_content: vec![StructuredContent("\"ok\"".into())],
+                content: Vec::new(),
             });
             let trace = card.trace_group().expect("trace group created");
             assert_eq!(trace.step_count(), 2);
@@ -2588,6 +2591,8 @@ fn xvfb_chat_queued_turns_withdraw_refill_preserve_and_system_hiding() {
             parent_job_id: None,
             handoff_origin: None,
             batch_id: None,
+            title: None,
+            brief_version: None,
             waiting_reply: false,
             protocol: ProtocolSessionOverview {
                 protocol: ProtocolKind::Acp,
@@ -3811,6 +3816,8 @@ fn window_resume_profile_and_retry_latest_permission_mode_follow_live_state() {
         parent_job_id: None,
         handoff_origin: None,
         batch_id: None,
+        title: None,
+        brief_version: None,
         waiting_reply: false,
         protocol: ProtocolSessionOverview {
             protocol: ProtocolKind::Acp,

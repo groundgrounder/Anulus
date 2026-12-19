@@ -1,6 +1,6 @@
 use super::*;
 use crate::{RuntimeSettings, ledger::TaskStatus};
-use anulus_agent::{AgentEvent, SessionState, TurnStatus};
+use anulus_agent::{AgentEvent, PermissionMode, SessionState, TurnStatus};
 use std::sync::mpsc::RecvTimeoutError;
 
 const MOCK_ACP: &str = r#"import json, os, sys, time
@@ -26,6 +26,9 @@ for raw in sys.stdin:
         }}), flush=True)
     elif method in ("session/new", "session/load"):
         env = {item["name"]: item["value"] for item in params["mcpServers"][0]["env"]}
+        if "--fail-open" in sys.argv:
+            print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"error":{"code":429,"message":"Fixture quota reached"}}), flush=True)
+            continue
         credential = os.environ.get("FIXTURE_API_KEY")
         if credential:
             session = "engine-" + credential
@@ -42,6 +45,9 @@ for raw in sys.stdin:
         }}), flush=True)
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
+        if "--capture-evidence" in sys.argv:
+            with open("evidence-path.txt", "w", encoding="utf-8") as path:
+                path.write(env.get("ANULUS_EVIDENCE_DIR", ""))
         if text == "burst":
             for i in range(60):
                 print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -587,6 +593,8 @@ general = [{{engine = "mock"}}]
             .any(|s| s.role == Role::L2Handoff)
     );
 
+    host.set_session_permission_mode(&origin, ProtocolPermissionMode::AutoApprove)
+        .unwrap();
     let pending2 = State::call(
         &host.state,
         &identity,
@@ -608,10 +616,32 @@ general = [{{engine = "mock"}}]
         .iter()
         .find(|s| s.session_id == handoff_session)
         .unwrap();
+    assert_eq!(row.protocol.permission_mode, PermissionMode::AutoApprove);
+    assert_eq!(row.brief_version, None);
     assert_eq!(row.role, Role::L2Handoff);
     assert_eq!(row.workspace, "target");
     assert_eq!(row.handoff_origin.as_deref(), Some("origin"));
     assert_eq!(row.parent_session_id.as_deref(), Some(origin.as_str()));
+    host.set_session_permission_mode(&origin, ProtocolPermissionMode::Interactive)
+        .unwrap();
+    let next = State::call(
+        &host.state,
+        &identity,
+        Tool::AnulusHandoff,
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "bug_report"
+        }),
+    );
+    assert_eq!(next["ok"], true, "{next}");
+    let next = host
+        .confirm_dispatch(next["job_id"].as_str().unwrap(), true)
+        .unwrap();
+    let protocol = host
+        .session_protocol(next["session_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(protocol.permission_mode, PermissionMode::Interactive);
 }
 
 #[test]
@@ -1058,4 +1088,494 @@ fn confirmation_rejects_a_report_replaced_with_a_symlink() {
     assert!(error.to_string().contains("symbolic link"));
     assert!(fixture.host.session_protocol(&session).is_none());
     assert!(fixture.host.overview_status().unwrap().locks.is_empty());
+}
+
+fn caller(fixture: &Fixture) -> Identity {
+    Identity {
+        session_id: fixture.parent.clone(),
+        role: Role::L2Interactive,
+        workspace: "area".into(),
+    }
+}
+
+#[test]
+fn dispatch_inherits_current_mode_only_for_writable_children() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let (first, first_session) = fixture.dispatch("one");
+    let (second, second_session) = fixture.dispatch("two");
+    host.set_session_permission_mode(&fixture.parent, ProtocolPermissionMode::AutoApprove)
+        .unwrap();
+    host.confirm_dispatch(&first, true).unwrap();
+    assert_eq!(
+        host.session_protocol(&first_session)
+            .unwrap()
+            .permission_mode,
+        PermissionMode::AutoApprove
+    );
+    host.set_session_permission_mode(&fixture.parent, ProtocolPermissionMode::Interactive)
+        .unwrap();
+    host.confirm_dispatch(&second, true).unwrap();
+    assert_eq!(
+        host.session_protocol(&second_session)
+            .unwrap()
+            .permission_mode,
+        PermissionMode::Interactive
+    );
+    for row in host.overview_status().unwrap().sessions {
+        if row.session_id == fixture.parent {
+            assert_eq!(row.brief_version, None);
+        } else {
+            assert_eq!(row.brief_version.as_deref(), Some("v1"));
+        }
+    }
+    host.set_session_permission_mode(&fixture.parent, ProtocolPermissionMode::AutoApprove)
+        .unwrap();
+    let cwd = fixture.root.path().join("code/readonly");
+    fs::create_dir(&cwd).unwrap();
+    let readonly = State::call(
+        &host.state,
+        &caller(&fixture),
+        Tool::AnulusDispatch,
+        json!({
+            "role":"L3","task_id":"TASK","brief_version":"v1","tier":"strict",
+            "execution_cwd":cwd,"report_path":"reports/TASK-readonly.md",
+            "access_mode":"read_only","batch_id":"parallel","auto_verify":false,
+        }),
+    );
+    assert_eq!(readonly["ok"], true, "{readonly}");
+    let session = readonly["session_id"].as_str().unwrap();
+    host.confirm_dispatch(readonly["job_id"].as_str().unwrap(), true)
+        .unwrap();
+    let view = host.session_protocol(session).unwrap();
+    assert_eq!(view.permission_mode, PermissionMode::Interactive);
+    assert!(view.permission_locked);
+    assert!(
+        host.set_session_permission_mode(session, ProtocolPermissionMode::AutoApprove)
+            .is_err()
+    );
+}
+
+#[test]
+fn overview_title_tracks_the_first_message_and_an_explicit_rename() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let title = || {
+        host.overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|session| session.session_id == fixture.parent)
+            .unwrap()
+            .title
+    };
+    assert_eq!(title(), None);
+    let private = "synthetic-title-token";
+    host.state
+        .lock()
+        .unwrap()
+        .output_filter
+        .remember_environment([("FIXTURE_API_TOKEN".into(), private.into())]);
+    host.submit_turn(&fixture.parent, format!("Question {private}"))
+        .unwrap();
+    assert_eq!(title().as_deref(), Some("Question [redacted]"));
+    host.update_session_title(&fixture.parent, &format!("Renamed {private}"))
+        .unwrap();
+    assert_eq!(title().as_deref(), Some("Renamed [redacted]"));
+}
+
+#[test]
+fn workspace_updates_validate_before_writing_and_merge_unrelated_disk_edits() {
+    use crate::config::WorkspaceConfigEntry;
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let path = fixture.root.path().join("config.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    let mut settings = host.runtime_settings();
+    let mut engines = host.configured_engines();
+    let before = host.configured_workspaces();
+    let (pending, _) = fixture.dispatch("one");
+
+    let mut edited = before.clone();
+    edited.level1.path = "".into();
+    assert!(
+        host.update_all_settings(settings.clone(), edited, engines.clone(), &path)
+            .is_err()
+    );
+    let mut edited = before.clone();
+    edited.level2[0].id = "invalid id".into();
+    assert!(
+        host.update_all_settings(settings.clone(), edited, engines.clone(), &path)
+            .is_err()
+    );
+    let mut edited = before.clone();
+    edited.level2.push(edited.level1.clone());
+    assert!(
+        host.update_all_settings(settings.clone(), edited, engines.clone(), &path)
+            .is_err()
+    );
+    let mut edited = before.clone();
+    edited.level3[0].level2 = "missing".into();
+    assert!(
+        host.update_all_settings(settings.clone(), edited, engines.clone(), &path)
+            .is_err()
+    );
+    let mut edited = before.clone();
+    edited.level2[0].path = "~/replacement".into();
+    assert!(
+        host.update_all_settings(settings.clone(), edited, engines.clone(), &path)
+            .unwrap_err()
+            .to_string()
+            .contains("active session")
+    );
+    let mut edited = before.clone();
+    edited.level3.clear();
+    assert!(
+        host.update_all_settings(settings.clone(), edited.clone(), engines.clone(), &path)
+            .unwrap_err()
+            .to_string()
+            .contains("active session, job, or directory lock")
+    );
+    host.confirm_dispatch(&pending, false).unwrap();
+    {
+        let mut state = host.state.lock().unwrap();
+        state
+            .locks
+            .acquire(
+                &fixture.root.path().join("code/one"),
+                "external-lock",
+                Role::L3,
+                AccessMode::Write,
+            )
+            .unwrap();
+    }
+    assert!(
+        host.update_all_settings(settings.clone(), edited.clone(), engines.clone(), &path)
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(host.configured_workspaces(), before);
+    host.state.lock().unwrap().locks.release("external-lock");
+
+    let unrelated = original.replace(
+        "[profiles]",
+        r#"[paths]
+ledger = "runs/{host}.jsonl"
+
+[profiles]"#,
+    );
+    fs::write(&path, &unrelated).unwrap();
+    edited.level1.path = "~/new-root".into();
+    edited.level2.push(WorkspaceConfigEntry {
+        id: "extra".into(),
+        path: "~/extra".into(),
+    });
+    settings.confirm_before_dispatch = false;
+    engines.get_mut("mock").unwrap().default_family = Some("changed".into());
+    host.update_all_settings(settings.clone(), edited.clone(), engines.clone(), &path)
+        .unwrap();
+    assert_eq!(host.configured_workspaces(), edited);
+    assert_eq!(
+        host.runtime_settings().confirm_before_dispatch,
+        settings.confirm_before_dispatch
+    );
+    assert_eq!(host.configured_engines(), engines);
+    assert!(
+        host.overview_status()
+            .unwrap()
+            .workspaces
+            .iter()
+            .any(|entry| entry.id == "extra")
+    );
+    let on_disk = fs::read_to_string(&path).unwrap();
+    let parsed: toml::Value = toml::from_str(&on_disk).unwrap();
+    assert_eq!(
+        parsed["paths"]["ledger"].as_str(),
+        Some("runs/{host}.jsonl")
+    );
+    assert_eq!(
+        parsed["profiles"]["general"][0]["engine"].as_str(),
+        Some("mock")
+    );
+    assert!(on_disk.contains("~/new-root"));
+    fs::write(&path, on_disk.replace("~/new-root", "~/disk-root")).unwrap();
+    let mut conflict = edited.clone();
+    conflict.level1.path = "~/form-root".into();
+    assert!(
+        host.update_all_settings(settings, conflict, engines, &path)
+            .unwrap_err()
+            .to_string()
+            .contains("conflict")
+    );
+    assert!(fs::read_to_string(&path).unwrap().contains("~/disk-root"));
+    assert_eq!(host.configured_workspaces(), edited);
+}
+
+#[test]
+fn dispatch_schema_errors_identify_known_fields_without_echoing_arguments() {
+    let fixture = Fixture::new();
+    for (args, expected) in [
+        (
+            json!({"role":"L3","brief_version":"v1","execution_cwd":"fixture-value"}),
+            "missing field `task_id`",
+        ),
+        (
+            json!({"role":"L3","task_id":"TASK","brief_version":"v1","execution_cwd":"code","fixture-value":42}),
+            "unknown field",
+        ),
+        (
+            json!({"role":"fixture-value","task_id":"TASK","brief_version":"v1","execution_cwd":"code"}),
+            "field `role`",
+        ),
+        (
+            json!({"role":"L3","task_id":{"fixture-value":true},"brief_version":"v1","execution_cwd":"code"}),
+            "field `task_id`",
+        ),
+    ] {
+        let response = State::call(
+            &fixture.host.state,
+            &caller(&fixture),
+            Tool::AnulusDispatch,
+            args,
+        );
+        let error = response.to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("fixture-value"));
+    }
+}
+
+#[test]
+fn abort_reply_retires_child_and_leaves_only_batch_notifications() {
+    let fixture = Fixture::new();
+    for (index, mode) in ["each", "on_batch_complete"].into_iter().enumerate() {
+        let task = format!("ABORT-{index}");
+        let cwd = fixture.root.path().join(format!("code/abort-{index}"));
+        fs::create_dir(&cwd).unwrap();
+        fs::write(
+            fixture
+                .root
+                .path()
+                .join(format!("area/prompts/{task}-v1.md")),
+            "# Fixture
+
+Scope: checkout.
+A1: simulated turn.
+",
+        )
+        .unwrap();
+        let host = &fixture.host;
+        let id = caller(&fixture);
+        let dispatch = State::call(
+            &host.state,
+            &id,
+            Tool::AnulusDispatch,
+            json!({
+                "role":"L3","task_id":task,"brief_version":"v1","tier":"strict",
+                "execution_cwd":cwd,"batch_id":format!("batch-{index}"),"notify_mode":mode,"auto_verify":false,
+            }),
+        );
+        assert_eq!(dispatch["ok"], true, "{dispatch}");
+        let job = dispatch["job_id"].as_str().unwrap();
+        let child = dispatch["session_id"].as_str().unwrap();
+        host.confirm_dispatch(job, true).unwrap();
+        let child_identity = Identity {
+            session_id: child.into(),
+            role: Role::L3,
+            workspace: "area/code".into(),
+        };
+        let gap = State::call(
+            &host.state,
+            &child_identity,
+            Tool::AnulusReportOutcome,
+            json!({
+                "job_id":job,"status":"gap_blocked","reason_code":"spec_gap","summary":"Need clarification",
+            }),
+        );
+        assert_eq!(gap["ok"], true, "{gap}");
+        let (_, events) = host.subscribe_session_events(&fixture.parent).unwrap();
+        let aborted = State::call(
+            &host.state,
+            &id,
+            Tool::AnulusReply,
+            json!({
+                "job_id":job,"action":"abort","message":"Stop fixture job",
+            }),
+        );
+        assert_eq!(aborted, json!({"ok":true,"job_id":job,"status":"aborted"}));
+        wait(|| host.session_protocol(child).unwrap().state == SessionState::Exited);
+        assert!(!host.state.lock().unwrap().registry.contains(child));
+        assert!(
+            host.overview_status()
+                .unwrap()
+                .locks
+                .iter()
+                .all(|lock| lock.job_id != job)
+        );
+        assert!(
+            fs::read_to_string(fixture.root.path().join("area/runs/sample.jsonl"))
+                .unwrap()
+                .lines()
+                .any(|row| row.contains(job) && row.contains(r#""event":"aborted""#))
+        );
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut saw_batch = false;
+        while let Ok(event) =
+            events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if let HostSessionEvent::TurnSubmitted {
+                text,
+                origin: TurnOrigin::Receipt,
+                ..
+            } = event
+            {
+                assert!(!(text.starts_with("[ANULUS OUTCOME]") && text.contains("status=aborted")));
+                saw_batch |= text.starts_with("[ANULUS BATCH");
+            }
+        }
+        assert_eq!(saw_batch, mode == "on_batch_complete");
+    }
+}
+
+#[test]
+fn opening_failure_with_zero_exit_code_is_recorded_as_failed() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    {
+        let mut state = host.state.lock().unwrap();
+        state
+            .config
+            .engines
+            .get_mut("mock")
+            .unwrap()
+            .protocol_args
+            .push("--fail-open".into());
+    }
+    let failed = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait(|| host.session_protocol(&failed).unwrap().state == SessionState::Exited);
+    assert_eq!(
+        host.session_protocol(&failed)
+            .unwrap()
+            .exit
+            .unwrap()
+            .exit_code,
+        Some(0)
+    );
+    let history = host.history.as_ref().unwrap();
+    assert_eq!(
+        history.get(&failed).unwrap().status,
+        HistorySessionStatus::Failed
+    );
+    host.kill_session(&fixture.parent).unwrap();
+    wait(|| host.session_protocol(&fixture.parent).unwrap().state == SessionState::Exited);
+    assert_eq!(
+        history.get(&fixture.parent).unwrap().status,
+        HistorySessionStatus::Exited
+    );
+}
+
+#[test]
+fn dispatch_evidence_follows_the_validated_subproject_in_all_root_modes() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let root = fixture.root.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("area/subproj/prompts")).unwrap();
+    fs::create_dir_all(root.join("area/subproj/reports")).unwrap();
+    fs::copy(
+        root.join("area/prompts/TASK-v1.md"),
+        root.join("area/subproj/prompts/TASK-v1.md"),
+    )
+    .unwrap();
+    let source = fs::read_to_string(root.join("config.toml")).unwrap();
+    let id = caller(&fixture);
+    let request = json!({
+        "role":"L3","task_id":"TASK","brief_version":"v1","tier":"strict",
+        "execution_cwd":root.join("code/one"),"brief_path":"subproj/prompts/TASK-v1.md","auto_verify":false,
+    });
+    for (extra, expected) in [
+        ("", "area/subproj/evidence/TASK-v1"),
+        (
+            r#"evidence_root = "external"
+"#,
+            "external/subproj/TASK-v1",
+        ),
+        (
+            r#"evidence_root = "external"
+evidence_dir_template = "{workspace}/evidence/{task_id}-{brief_version}"
+"#,
+            "external/area/subproj/evidence/TASK-v1",
+        ),
+    ] {
+        let mut state = host.state.lock().unwrap();
+        state.config = Config::parse(&format!("{extra}{source}"), &root, &root).unwrap();
+        let (job, _) = state
+            .prepare_dispatch(&id, decode(Tool::AnulusDispatch, request.clone()).unwrap())
+            .unwrap();
+        assert_eq!(job.paths.evidence, root.join(expected));
+    }
+    let mut from_report = request.clone();
+    from_report.as_object_mut().unwrap().remove("brief_path");
+    from_report["report_path"] = json!("subproj/reports/TASK-v1.md");
+    {
+        let mut state = host.state.lock().unwrap();
+        let (job, _) = state
+            .prepare_dispatch(
+                &id,
+                decode(Tool::AnulusDispatch, from_report.clone()).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            job.paths.evidence,
+            root.join("external/area/subproj/evidence/TASK-v1")
+        );
+        let mut single = from_report;
+        single.as_object_mut().unwrap().remove("report_path");
+        let (job, _) = state
+            .prepare_dispatch(&id, decode(Tool::AnulusDispatch, single).unwrap())
+            .unwrap();
+        assert_eq!(
+            job.paths.evidence,
+            root.join("external/area/evidence/TASK-v1")
+        );
+        let mut escape = request.clone();
+        escape["brief_path"] = json!("subproj/../prompts/TASK-v1.md");
+        assert!(
+            state
+                .prepare_dispatch(&id, decode(Tool::AnulusDispatch, escape).unwrap())
+                .is_err()
+        );
+        fs::create_dir_all(root.join("external/area")).unwrap();
+        std::os::unix::fs::symlink(root.join("code"), root.join("external/area/subproj")).unwrap();
+        assert!(
+            state
+                .prepare_dispatch(&id, decode(Tool::AnulusDispatch, request.clone()).unwrap())
+                .is_err()
+        );
+        fs::remove_file(root.join("external/area/subproj")).unwrap();
+        state
+            .config
+            .engines
+            .get_mut("mock")
+            .unwrap()
+            .protocol_args
+            .push("--capture-evidence".into());
+    }
+    let dispatched = State::call(&host.state, &id, Tool::AnulusDispatch, request);
+    assert_eq!(dispatched["ok"], true, "{dispatched}");
+    let job_id = dispatched["job_id"].as_str().unwrap();
+    let linked = root.join("external/area/subproj");
+    std::os::unix::fs::symlink(root.join("code"), &linked).unwrap();
+    assert!(host.confirm_dispatch(job_id, true).is_err());
+    assert!(!root.join("code/evidence").exists());
+    fs::remove_file(linked).unwrap();
+    host.confirm_dispatch(job_id, true).unwrap();
+    let captured = root.join("code/one/evidence-path.txt");
+    wait(|| fs::read_to_string(&captured).is_ok_and(|path| !path.is_empty()));
+    assert_eq!(
+        fs::read_to_string(captured).unwrap(),
+        root.join("external/area/subproj/evidence/TASK-v1")
+            .to_str()
+            .unwrap()
+    );
 }

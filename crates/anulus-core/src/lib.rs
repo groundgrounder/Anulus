@@ -15,8 +15,9 @@ pub mod stats;
 
 pub use anulus_agent as agent;
 pub use config::{
-    Config, DiscoveredProtocolAgent, HomeMode, ProtocolKind, ProtocolPermissionMode,
-    RuntimeSettings, discover_protocol_agents,
+    Config, DiscoveredProtocolAgent, ExecutionWorkspaceConfigEntry, HomeMode, ProtocolKind,
+    ProtocolPermissionMode, RuntimeSettings, WorkspaceConfigEntry, WorkspacesConfig,
+    discover_protocol_agents,
 };
 pub use engines::EngineAdapter;
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
@@ -27,7 +28,7 @@ pub use orchestrator::{
     TurnOrigin, WorkspaceOverview,
 };
 pub use routing::StackCandidate;
-pub use session_history::{HistorySessionStatus, SessionHistoryEntry};
+pub use session_history::{HistorySessionStatus, SessionHistoryEntry, trim_transcript_json};
 pub use stats::{StatsFilter, StatsReport};
 
 use serde::{Deserialize, Serialize};

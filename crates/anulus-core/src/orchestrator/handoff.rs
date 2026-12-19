@@ -131,7 +131,7 @@ impl State {
                 job: Some(job),
                 label: None,
                 external_id: None,
-                permission_mode: None,
+                permission_mode: self.inherited_permission_mode(&job.caller_session),
                 reuse_history: false,
             })?;
             let mut event = self.job_event(job, EventKind::HandoffStarted, None)?;

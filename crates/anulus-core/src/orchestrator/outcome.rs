@@ -169,6 +169,10 @@ impl State {
             .and_then(|id| self.jobs.get(id))
             .filter(|job| job.role == Role::L3 && job.phase == Phase::GapBlocked);
         let protocol = self.protocol_session(session_id)?;
+        let title = self
+            .history
+            .as_ref()
+            .map(|_| self.output_filter.text(text.clone()));
         if let Some(job) = blocked {
             let mut event = self.job_event(job, EventKind::Replied, None)?;
             event.summary = Some("Resumed from the session by the user".into());
@@ -181,6 +185,14 @@ impl State {
             job.result = None;
         } else {
             protocol.enqueue(text, TurnOrigin::User)?;
+        }
+        if let (Some(history), Some(title)) = (&self.history, title)
+            && history.first_user_message(session_id, &title).is_err()
+        {
+            self.diagnostics.insert(
+                session_id.into(),
+                "could not save first session title".into(),
+            );
         }
         Ok(())
     }
@@ -302,7 +314,7 @@ impl State {
                 let mut result = JobResult::internal(ReasonCode::HumanGate, &request.message);
                 result.aborted = true;
                 result.observed = self.observed(&job);
-                self.finish(&job.id, result);
+                self.finish_job(&job.id, result, false);
                 recorded?;
                 Ok(json!({"ok":true,"job_id":job.id,"status":"aborted"}))
             }
@@ -422,7 +434,11 @@ impl State {
         }
     }
 
-    pub(super) fn finish(&mut self, id: &str, mut result: JobResult) {
+    pub(super) fn finish(&mut self, id: &str, result: JobResult) {
+        self.finish_job(id, result, true);
+    }
+
+    fn finish_job(&mut self, id: &str, mut result: JobResult, notify_caller: bool) {
         let job = self.jobs[id].clone();
         self.waiting_handoff_turns.remove(id);
         self.retire(&job);
@@ -470,7 +486,7 @@ impl State {
                         .iter()
                         .any(|member| member == id || job.parent.as_ref() == Some(member))
             });
-        if !batch_only || result.missing_outcome {
+        if notify_caller && (!batch_only || result.missing_outcome) {
             self.notify_outcome(&job, &result);
         }
         self.notify_batches();

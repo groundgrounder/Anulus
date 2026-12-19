@@ -20,8 +20,84 @@ use std::{
 
 type Result<T> = std::result::Result<T, HostError>;
 
-const MAX_TRANSCRIPT: usize = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT: usize = 8 * 1024 * 1024;
 const FORMAT: u32 = 1;
+const RETAINED_TEXT_BYTES: usize = 4096;
+
+/// Bound an Anulus v1 transcript without changing JSON already within the limit.
+pub fn trim_transcript_json(json: &str, max_bytes: usize) -> Result<(String, bool)> {
+    if json.len() <= max_bytes {
+        serde_json::from_str::<serde::de::IgnoredAny>(json)
+            .map_err(|_| HostError::invalid("invalid transcript JSON"))?;
+        return Ok((json.to_owned(), false));
+    }
+    use serde_json::Value;
+    let too_large = || HostError::invalid("transcript cannot fit within the size limit");
+    let mut root: Value =
+        serde_json::from_str(json).map_err(|_| HostError::invalid("invalid transcript JSON"))?;
+    let object = root.as_object_mut().ok_or_else(too_large)?;
+    if object.get("version").and_then(Value::as_u64) != Some(1) {
+        return Err(too_large());
+    }
+    let mut entries = match object.insert("entries".into(), Value::Array(Vec::new())) {
+        Some(Value::Array(entries)) => entries,
+        _ => return Err(too_large()),
+    };
+    object.insert("truncated".into(), Value::Bool(true));
+    let mut length = root.to_string().len();
+    if length > max_bytes {
+        return Err(too_large());
+    }
+    let mut sizes: Vec<_> = entries
+        .iter()
+        .map(|entry| entry.to_string().len())
+        .collect();
+    length += sizes.iter().sum::<usize>() + entries.len().saturating_sub(1);
+
+    for field in ["tools", "thoughts"] {
+        for (entry, size) in entries.iter_mut().zip(&mut sizes) {
+            if length <= max_bytes {
+                break;
+            }
+            if entry["kind"] != "assistant" {
+                continue;
+            }
+            let Some(items) = entry.get_mut(field).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for item in items {
+                let target = if field == "tools" {
+                    item.get_mut("output")
+                } else {
+                    Some(item)
+                };
+                let Some(Value::String(text)) = target else {
+                    continue;
+                };
+                if text.len() <= RETAINED_TEXT_BYTES + '…'.len_utf8() {
+                    continue;
+                }
+                let before = serde_json::to_string(text).map_err(operation)?.len();
+                text.truncate(text.floor_char_boundary(RETAINED_TEXT_BYTES));
+                text.push('…');
+                let saved = before - serde_json::to_string(text).map_err(operation)?.len();
+                *size -= saved;
+                length -= saved;
+                if length <= max_bytes {
+                    break;
+                }
+            }
+        }
+    }
+    let mut removed = 0;
+    while length > max_bytes {
+        length -= sizes[removed] + usize::from(removed + 1 < sizes.len());
+        removed += 1;
+    }
+    entries.drain(..removed);
+    root["entries"] = Value::Array(entries);
+    Ok((root.to_string(), true))
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -176,7 +252,14 @@ impl HistoryStore {
             .collect::<Vec<_>>();
         entries.sort_by_key(|entry| std::cmp::Reverse((entry.has_transcript, entry.updated_at_ms)));
         entries.retain(|entry| {
-            usable_id(entry).is_none_or(|id| seen.insert((entry.adapter, id.to_owned())))
+            usable_id(entry).is_none_or(|id| {
+                seen.insert((
+                    entry.workspace.clone(),
+                    entry.adapter,
+                    entry.engine.clone(),
+                    id.to_owned(),
+                ))
+            })
         });
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at_ms));
         entries
@@ -255,13 +338,26 @@ impl HistoryStore {
     ) -> Result<()> {
         let version = self.next_version.fetch_add(1, Ordering::Relaxed) + 1;
         if json.len() > MAX_TRANSCRIPT {
-            return Err(HostError::invalid("transcript exceeds 4 MiB"));
+            return Err(HostError::invalid("transcript exceeds 8 MiB"));
         }
         let filtered = filter.scrub_json(json)?;
         if filtered.len() > MAX_TRANSCRIPT {
-            return Err(HostError::invalid("transcript exceeds 4 MiB"));
+            return Err(HostError::invalid("transcript exceeds 8 MiB"));
         }
         self.write_transcript(id, &filtered, version)
+    }
+
+    pub(crate) fn save_transcript_bounded(
+        &self,
+        id: &str,
+        json: &str,
+        filter: &RuntimeOutputFilter,
+    ) -> Result<bool> {
+        let version = self.next_version.fetch_add(1, Ordering::Relaxed) + 1;
+        let filtered = filter.scrub_json(json)?;
+        let (transcript, truncated) = trim_transcript_json(&filtered, MAX_TRANSCRIPT)?;
+        self.write_transcript(id, &transcript, version)?;
+        Ok(truncated)
     }
 
     fn write_transcript(&self, id: &str, json: &str, version: u64) -> Result<()> {
@@ -472,7 +568,7 @@ mod tests {
                 .save_transcript("one", &format!("{exact} "), &RuntimeOutputFilter::default())
                 .unwrap_err()
                 .to_string()
-                .contains("4 MiB")
+                .contains("8 MiB")
         );
         assert!(
             store
@@ -506,6 +602,100 @@ mod tests {
             store.load_transcript("one").unwrap().as_deref(),
             Some(exact.as_str())
         );
+    }
+
+    #[test]
+    fn bounded_transcript_trims_tools_then_thoughts_then_oldest_entries() {
+        use serde_json::{Value, json};
+        let tool = "界".repeat(2000);
+        let thought = "語".repeat(2000);
+        let sample = json!({"version":1,"entries":[
+            {"kind":"user","text":"oldest"},
+            {"kind":"assistant","tools":[{"output":tool}],"thoughts":[thought]},
+            {"kind":"user","text":"newest"}
+        ]})
+        .to_string();
+        let (tool_trimmed, true) = trim_transcript_json(&sample, sample.len() - 1).unwrap() else {
+            panic!("expected a trimmed tool");
+        };
+        let tool_only: Value = serde_json::from_str(&tool_trimmed).unwrap();
+        assert_eq!(
+            tool_only["entries"][1]["tools"][0]["output"],
+            format!("{}…", "界".repeat(1365))
+        );
+        assert_eq!(tool_only["entries"][1]["thoughts"][0], thought);
+        let (trimmed, true) = trim_transcript_json(&sample, tool_trimmed.len() - 1000).unwrap()
+        else {
+            panic!("expected a trimmed thought");
+        };
+        let both: Value = serde_json::from_str(&trimmed).unwrap();
+        assert_eq!(
+            both["entries"][1]["thoughts"][0],
+            format!("{}…", "語".repeat(1365))
+        );
+        let (evicted, _) = trim_transcript_json(&sample, trimmed.len() - 1).unwrap();
+        let evicted: Value = serde_json::from_str(&evicted).unwrap();
+        assert_eq!(evicted["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(evicted["entries"][1]["text"], "newest");
+        assert_eq!(evicted["truncated"], true);
+
+        let root = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(root.path().into()).unwrap();
+        store
+            .start(entry("one", "first", ProtocolKind::Acp), false)
+            .unwrap();
+        let filter = RuntimeOutputFilter::default();
+        let exact = format!(r#""{}""#, "a".repeat(MAX_TRANSCRIPT - 2));
+        assert!(
+            !store
+                .save_transcript_bounded("one", &exact, &filter)
+                .unwrap()
+        );
+        assert_eq!(
+            store.load_transcript("one").unwrap().as_deref(),
+            Some(exact.as_str())
+        );
+        let large = json!({"version":1,"entries":[
+            {"kind":"user","text":"x".repeat(MAX_TRANSCRIPT)}, {"kind":"user","text":"last"}
+        ]})
+        .to_string();
+        assert!(
+            store
+                .save_transcript_bounded("one", &large, &filter)
+                .unwrap()
+        );
+        let stored = store.load_transcript("one").unwrap().unwrap();
+        assert!(stored.len() <= MAX_TRANSCRIPT);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored).unwrap()["entries"][0]["text"],
+            "last"
+        );
+        let file = root.path().join("sessions/one/transcript.json");
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn history_deduplicates_only_within_the_same_workspace_engine_and_adapter() {
+        let root = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(root.path().into()).unwrap();
+        for (id, workspace, engine, adapter) in [
+            ("a", "first", "engine", ProtocolKind::Acp),
+            ("b", "first", "other", ProtocolKind::Acp),
+            ("c", "second", "engine", ProtocolKind::Acp),
+            ("d", "first", "engine", ProtocolKind::Codex),
+            ("e", "first", "engine", ProtocolKind::Acp),
+        ] {
+            let mut record = entry(id, workspace, adapter);
+            record.engine = engine.into();
+            store.start(record, false).unwrap();
+            store.ready(id, "same-id".into(), None).unwrap();
+        }
+        assert_eq!(store.list(None).len(), 4);
+        assert_eq!(store.list(Some("first")).len(), 3);
+        assert_eq!(store.list(Some("second"))[0].session_id, "c");
     }
 
     #[test]
@@ -571,7 +761,10 @@ mod tests {
                 .map(|entry| entry.session_id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(list(None), ["codex", "with-transcript"]);
+        assert_eq!(
+            list(None),
+            ["codex", "with-transcript", "another-workspace"]
+        );
         assert_eq!(list(Some("first")), ["codex", "with-transcript"]);
         assert_eq!(list(Some("second")), ["another-workspace"]);
         assert!(list(Some("other")).is_empty());

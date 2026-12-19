@@ -226,7 +226,7 @@ impl RuntimeOutputFilter {
         }
     }
 
-    fn redact_error(&self, error: &mut anulus_agent::RuntimeError) {
+    pub fn redact_error(&self, error: &mut anulus_agent::RuntimeError) {
         if let Some(detail) = &mut error.detail {
             *detail = if detail.len() >= 508 {
                 // Agent details can end midway through a credential at the 512-byte limit.
@@ -559,6 +559,12 @@ impl AnulusHost {
         })
     }
 
+    pub fn save_session_transcript_bounded(&self, session_id: &str, json: &str) -> Result<bool> {
+        self.history.as_ref().map_or(Ok(false), |history| {
+            history.save_transcript_bounded(session_id, json, &self.runtime_output_filter())
+        })
+    }
+
     pub fn load_session_transcript(&self, session_id: &str) -> Result<Option<String>> {
         let Some(history) = &self.history else {
             return Ok(None);
@@ -581,6 +587,9 @@ impl AnulusHost {
             .ok_or_else(|| HostError::invalid("session history is disabled"))?
             .update_title(session_id, &filter.text(title.into()))?;
         filter.scrub_history(&mut entry);
+        if let Some((overview, _)) = self.state.lock().unwrap().exited.get_mut(session_id) {
+            overview.title = overview::history_title(&entry, &filter);
+        }
         Ok(entry)
     }
 
@@ -978,13 +987,13 @@ impl State {
             .and_then(|()| match tool {
                 AnulusDispatch => {
                     drop(guard);
-                    dispatch::dispatch(state, identity, decode::<Dispatch>(args)?)
+                    dispatch::dispatch(state, identity, decode::<Dispatch>(tool, args)?)
                 }
-                AnulusReply => guard.reply(identity, decode::<Reply>(args)?),
-                AnulusReportOutcome => guard.outcome(identity, decode::<Outcome>(args)?),
-                AnulusRecordEvent => guard.record(identity, decode::<Record>(args)?),
-                AnulusStatus => guard.status(identity, decode::<Status>(args)?),
-                AnulusHandoff => guard.handoff(identity, decode::<Handoff>(args)?),
+                AnulusReply => guard.reply(identity, decode::<Reply>(tool, args)?),
+                AnulusReportOutcome => guard.outcome(identity, decode::<Outcome>(tool, args)?),
+                AnulusRecordEvent => guard.record(identity, decode::<Record>(tool, args)?),
+                AnulusStatus => guard.status(identity, decode::<Status>(tool, args)?),
+                AnulusHandoff => guard.handoff(identity, decode::<Handoff>(tool, args)?),
             });
         match response {
             Ok(response) if tool == AnulusStatus => response,
@@ -1081,6 +1090,8 @@ impl State {
             if is_read_only { "read_only" } else { "write" }.into(),
         );
         if let Some(job) = task_job {
+            self.config.validate_evidence_path(&job.workspace, &job.paths.evidence)
+                .map_err(HostError::operation)?;
             fs::create_dir_all(&job.paths.evidence).map_err(HostError::operation)?;
         }
         let proxy = resolve_proxy_plan(
@@ -1526,9 +1537,86 @@ fn new_id(prefix: &str) -> Result<String> {
     ))
 }
 
-fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value)
-        .map_err(|_| HostError::invalid("arguments do not match the tool schema"))
+fn decode<T: DeserializeOwned>(tool: Tool, value: Value) -> Result<T> {
+    T::deserialize(&value).map_err(|error| {
+        let message = error.to_string();
+        let name = serde_json::to_value(tool).expect("tool names serialize");
+        let schema_reason = crate::bus::schema::tools()
+            .into_iter()
+            .find(|schema| schema["name"] == name)
+            .and_then(|schema| schema_error(&schema["inputSchema"], &value));
+        let reason = schema_reason.unwrap_or_else(|| {
+            // Serde names missing fields from the destination struct. Its other
+            // diagnostics may contain caller-supplied data.
+            if message.starts_with("missing field `") {
+                message
+            } else {
+                "invalid field type or value".into()
+            }
+        });
+        HostError::invalid(format!("arguments do not match the tool schema: {reason}"))
+    })
+}
+
+fn schema_error(schema: &Value, value: &Value) -> Option<String> {
+    if let Some(expected) = schema["type"].as_str() {
+        let matches = match expected {
+            "object" => value.is_object(),
+            "string" => value.is_string(),
+            "array" => value.is_array(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            _ => true,
+        };
+        if !matches {
+            return Some(format!("invalid type, expected {expected}"));
+        }
+    }
+    if let Some(expected) = schema["enum"].as_array()
+        && !expected.contains(value)
+    {
+        return Some(format!(
+            "unknown variant, expected one of {}",
+            schema["enum"]
+        ));
+    }
+    if let (Some(properties), Some(fields)) = (schema["properties"].as_object(), value.as_object())
+    {
+        if fields.keys().any(|name| !properties.contains_key(name)) {
+            let names = properties
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!("unknown field, expected one of {names}"));
+        }
+        for field in schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !fields.contains_key(field) {
+                return Some(format!("missing field `{field}`"));
+            }
+        }
+        for (name, spec) in properties {
+            if let Some(data) = fields.get(name)
+                && !data.is_null()
+                && let Some(error) = schema_error(spec, data)
+            {
+                return Some(format!("field `{name}`: {error}"));
+            }
+        }
+    }
+    if let Some(items) = value.as_array()
+        && let Some(item_schema) = schema.get("items")
+    {
+        return items
+            .iter()
+            .find_map(|item| schema_error(item_schema, item));
+    }
+    None
 }
 
 fn path_value(path: &Path) -> Result<String> {
@@ -1793,7 +1881,7 @@ verify_standard = [{{ engine = "verifier" }}]
                 .map(String::is_empty),
             Some(false)
         );
-        assert!(overview.diagnostics.get("domain/alpha:plan").is_none());
+        assert!(!overview.diagnostics.contains_key("domain/alpha:plan"));
 
         let root_task = overview
             .tasks

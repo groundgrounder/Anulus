@@ -43,6 +43,8 @@ pub enum ConfigError {
     },
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    Workspace(String),
 }
 
 fn path_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> ConfigError {
@@ -81,14 +83,15 @@ pub struct Config {
     pub evidence_dir_template: String,
     home_dir: PathBuf,
     evidence_root: Option<PathBuf>,
+    workspaces: WorkspacesConfig,
 }
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
-    level1: Option<RawWorkspace>,
-    level2: Vec<RawWorkspace>,
-    level3: Vec<RawExecutionWorkspace>,
+    level1: Option<WorkspaceConfigEntry>,
+    level2: Vec<WorkspaceConfigEntry>,
+    level3: Vec<ExecutionWorkspaceConfigEntry>,
     engines: BTreeMap<String, EngineConfig>,
     profiles: Profiles,
     family_rules: Vec<FamilyRule>,
@@ -143,19 +146,104 @@ pub struct ExecutionWorkspace {
     pub level2: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RawWorkspace {
-    id: String,
-    path: String,
+pub struct WorkspaceConfigEntry {
+    pub id: String,
+    pub path: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RawExecutionWorkspace {
-    id: String,
-    path: String,
-    level2: String,
+pub struct ExecutionWorkspaceConfigEntry {
+    pub id: String,
+    pub path: String,
+    pub level2: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkspacesConfig {
+    pub level1: WorkspaceConfigEntry,
+    pub level2: Vec<WorkspaceConfigEntry>,
+    pub level3: Vec<ExecutionWorkspaceConfigEntry>,
+}
+
+impl WorkspacesConfig {
+    pub(crate) fn entry(&self, id: &str) -> Option<(&str, Option<&str>)> {
+        std::iter::once(&self.level1)
+            .chain(&self.level2)
+            .find(|entry| entry.id == id)
+            .map(|entry| (entry.path.as_str(), None))
+            .or_else(|| {
+                self.level3
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| (entry.path.as_str(), Some(entry.level2.as_str())))
+            })
+    }
+
+    fn merge(&self, form: &Self, disk: &Self) -> Result<Self, ConfigError> {
+        let mut ids = BTreeSet::new();
+        for id in std::iter::once(&form.level1.id)
+            .chain(form.level2.iter().map(|entry| &entry.id))
+            .chain(form.level3.iter().map(|entry| &entry.id))
+        {
+            validate_workspace_id(&mut ids, id)?;
+        }
+        Ok(Self {
+            level1: merge_setting("level1", &self.level1, &form.level1, &disk.level1)?.clone(),
+            level2: merge_workspace_list(
+                "level2",
+                &self.level2,
+                &form.level2,
+                &disk.level2,
+                |entry| &entry.id,
+            )?,
+            level3: merge_workspace_list(
+                "level3",
+                &self.level3,
+                &form.level3,
+                &disk.level3,
+                |entry| &entry.id,
+            )?,
+        })
+    }
+}
+
+fn merge_workspace_list<T: Clone + Eq>(
+    name: &str,
+    baseline: &[T],
+    form: &[T],
+    disk: &[T],
+    id: impl Fn(&T) -> &String,
+) -> Result<Vec<T>, ConfigError> {
+    let mut seen = BTreeSet::new();
+    let mut merged = Vec::new();
+    for key in form.iter().chain(disk).chain(baseline).map(&id) {
+        if seen.insert(key)
+            && let Some(entry) = merge_setting(
+                &format!("{name}.{key}"),
+                &baseline.iter().find(|entry| id(entry) == key),
+                &form.iter().find(|entry| id(entry) == key),
+                &disk.iter().find(|entry| id(entry) == key),
+            )?
+        {
+            merged.push((*entry).clone());
+        }
+    }
+    Ok(merged)
+}
+
+fn validate_workspace_id(ids: &mut BTreeSet<String>, id: &str) -> Result<(), ConfigError> {
+    if !workspace_id(id) {
+        return Err(ConfigError::Workspace("invalid workspace ID".into()));
+    }
+    if !ids.insert(id.to_owned()) {
+        return Err(ConfigError::Workspace(format!(
+            "duplicate workspace ID: {id}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -428,40 +516,45 @@ impl Config {
             let path = expand_home(value, &home_dir).map_err(path_error(value))?;
             resolve_absolute(&base_dir.join(path)).map_err(path_error(value))
         };
+        let workspaces = WorkspacesConfig {
+            level1: raw
+                .level1
+                .ok_or_else(|| ConfigError::Workspace("missing level1 workspace".into()))?,
+            level2: raw.level2,
+            level3: raw.level3,
+        };
         let mut ids = BTreeSet::new();
-        let mut workspace = |id: String, path: &str| {
-            if !workspace_id(&id) || !ids.insert(id.clone()) {
-                return Err(ConfigError::Invalid(format!(
-                    "invalid or duplicate workspace ID: {id}"
+        let mut workspace = |id: &str, path: &str| {
+            validate_workspace_id(&mut ids, id)?;
+            if !nonblank(path) {
+                return Err(ConfigError::Workspace(format!(
+                    "workspace {id}: invalid path"
                 )));
             }
             Ok(Workspace {
-                id,
+                id: id.to_owned(),
                 path: resolve_root(path)?,
             })
         };
-        let root = raw
-            .level1
-            .ok_or_else(|| ConfigError::Invalid("missing level1 workspace".into()))?;
-        let level1 = workspace(root.id, &root.path)?;
-        let level2: Vec<_> = raw
+        let level1 = workspace(&workspaces.level1.id, &workspaces.level1.path)?;
+        let level2: Vec<_> = workspaces
             .level2
-            .into_iter()
-            .map(|entry| workspace(entry.id, &entry.path))
+            .iter()
+            .map(|entry| workspace(&entry.id, &entry.path))
             .collect::<Result<_, _>>()?;
-        let level3: Vec<_> = raw
+        let level3: Vec<_> = workspaces
             .level3
-            .into_iter()
+            .iter()
             .map(|entry| {
                 if !level2.iter().any(|parent| parent.id == entry.level2) {
-                    return Err(ConfigError::Invalid(format!(
+                    return Err(ConfigError::Workspace(format!(
                         "execution workspace {} references unknown level2 workspace {}",
                         entry.id, entry.level2
                     )));
                 }
                 Ok(ExecutionWorkspace {
-                    workspace: workspace(entry.id, &entry.path)?,
-                    level2: entry.level2,
+                    workspace: workspace(&entry.id, &entry.path)?,
+                    level2: entry.level2.clone(),
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -481,6 +574,7 @@ impl Config {
             level1,
             level2,
             level3,
+            workspaces,
             home_dir,
             evidence_root,
             engines: raw.engines,
@@ -504,6 +598,18 @@ impl Config {
             config.resolve_ledger_path(&project.id, "host")?;
         }
         Ok(config)
+    }
+
+    pub fn configured_workspaces(&self) -> &WorkspacesConfig {
+        &self.workspaces
+    }
+
+    pub(crate) fn workspace_path(&self, id: &str) -> Option<&Path> {
+        std::iter::once(&self.level1)
+            .chain(&self.level2)
+            .chain(self.level3.iter().map(|entry| &entry.workspace))
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.path.as_path())
     }
 
     pub(crate) fn home_dir(&self) -> &Path {
@@ -636,63 +742,94 @@ impl Config {
         settings: RuntimeSettings,
         engines: BTreeMap<String, EngineConfig>,
     ) -> Result<Self, ConfigError> {
-        Self::save_table(path, self.home_dir(), |document, disk| {
-            let baseline = self.runtime_settings();
-            let disk_settings = disk.runtime_settings();
-            let settings = RuntimeSettings {
-                confirm_before_dispatch: *merge_setting(
-                    "confirm_before_dispatch",
-                    &baseline.confirm_before_dispatch,
-                    &settings.confirm_before_dispatch,
-                    &disk_settings.confirm_before_dispatch,
-                )?,
-                proxy: merge_setting(
-                    "proxy",
-                    &baseline.proxy,
-                    &settings.proxy,
-                    &disk_settings.proxy,
-                )?
-                .clone(),
-                external_editor: merge_setting(
-                    "external_editor",
-                    &baseline.external_editor,
-                    &settings.external_editor,
-                    &disk_settings.external_editor,
-                )?
-                .clone(),
-            };
-            let mut merged = BTreeMap::new();
-            for id in self
-                .engines
-                .keys()
-                .chain(engines.keys())
-                .chain(disk.engines.keys())
-                .collect::<std::collections::BTreeSet<_>>()
-            {
-                if let Some(engine) = merge_setting(
-                    &format!("engines.{id}"),
-                    &self.engines.get(id),
-                    &engines.get(id),
-                    &disk.engines.get(id),
-                )? {
-                    merged.insert(id.clone(), (*engine).clone());
+        self.merge_all_settings(path, settings, engines, None, |_| Ok(()))
+    }
+
+    pub(crate) fn merge_all_settings(
+        &self,
+        path: &Path,
+        settings: RuntimeSettings,
+        engines: BTreeMap<String, EngineConfig>,
+        workspaces: Option<&WorkspacesConfig>,
+        validate: impl FnOnce(&Self) -> Result<(), ConfigError>,
+    ) -> Result<Self, ConfigError> {
+        Self::save_validated_table(
+            path,
+            self.home_dir(),
+            |document, disk| {
+                if let Some(workspaces) = workspaces {
+                    let merged = self.workspaces.merge(workspaces, &disk.workspaces)?;
+                    document.insert("level1".into(), toml::Value::try_from(merged.level1)?);
+                    document.insert("level2".into(), toml::Value::try_from(merged.level2)?);
+                    document.insert("level3".into(), toml::Value::try_from(merged.level3)?);
                 }
-            }
-            let keys = toml::Value::try_from(&settings)?;
-            let toml::Value::Table(keys) = keys else {
-                return Err(ConfigError::Invalid("settings must be a table".into()));
-            };
-            document.remove("external_editor");
-            document.extend(keys);
-            document.insert("engines".into(), toml::Value::try_from(&merged)?);
-            Ok(())
-        })
+                let baseline = self.runtime_settings();
+                let disk_settings = disk.runtime_settings();
+                let settings = RuntimeSettings {
+                    confirm_before_dispatch: *merge_setting(
+                        "confirm_before_dispatch",
+                        &baseline.confirm_before_dispatch,
+                        &settings.confirm_before_dispatch,
+                        &disk_settings.confirm_before_dispatch,
+                    )?,
+                    proxy: merge_setting(
+                        "proxy",
+                        &baseline.proxy,
+                        &settings.proxy,
+                        &disk_settings.proxy,
+                    )?
+                    .clone(),
+                    external_editor: merge_setting(
+                        "external_editor",
+                        &baseline.external_editor,
+                        &settings.external_editor,
+                        &disk_settings.external_editor,
+                    )?
+                    .clone(),
+                };
+                let mut merged = BTreeMap::new();
+                for id in self
+                    .engines
+                    .keys()
+                    .chain(engines.keys())
+                    .chain(disk.engines.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    if let Some(engine) = merge_setting(
+                        &format!("engines.{id}"),
+                        &self.engines.get(id),
+                        &engines.get(id),
+                        &disk.engines.get(id),
+                    )? {
+                        merged.insert(id.clone(), (*engine).clone());
+                    }
+                }
+                let keys = toml::Value::try_from(&settings)?;
+                let toml::Value::Table(keys) = keys else {
+                    return Err(ConfigError::Invalid("settings must be a table".into()));
+                };
+                document.remove("external_editor");
+                document.extend(keys);
+                document.insert("engines".into(), toml::Value::try_from(&merged)?);
+                Ok(())
+            },
+            validate,
+        )
     }
 
     fn save_table(
         path: &Path,
         home: &Path,
         update: impl FnOnce(&mut toml::Table, &Self) -> Result<(), ConfigError>,
+    ) -> Result<Self, ConfigError> {
+        Self::save_validated_table(path, home, update, |_| Ok(()))
+    }
+
+    fn save_validated_table(
+        path: &Path,
+        home: &Path,
+        update: impl FnOnce(&mut toml::Table, &Self) -> Result<(), ConfigError>,
+        validate: impl FnOnce(&Self) -> Result<(), ConfigError>,
     ) -> Result<Self, ConfigError> {
         let location = std::path::absolute(path).map_err(path_error("configuration file"))?;
         let base = location
@@ -710,6 +847,7 @@ impl Config {
         update(&mut document, &disk)?;
         let source = toml::to_string_pretty(&document)?;
         let saved = Self::parse(&source, base, home)?;
+        validate(&saved)?;
         let mut staged = tempfile::NamedTempFile::new_in(destination)
             .map_err(path_error("stage configuration"))?;
         staged
@@ -783,6 +921,63 @@ impl Config {
             ));
         }
         Ok(paths)
+    }
+
+    pub(crate) fn resolve_subproject_evidence(
+        &self,
+        workspace: &str,
+        task_id: &str,
+        version: BriefVersion,
+        subproject: &Path,
+        default: &Path,
+    ) -> Result<PathBuf, ConfigError> {
+        let project = self.project(workspace)?;
+        let template = &self.evidence_dir_template;
+        let Some(root) = &self.evidence_root else {
+            let relative = default.strip_prefix(&project.path).map_err(|_| {
+                ConfigError::Invalid("evidence directory is outside workspace".into())
+            })?;
+            return resolve_under(&project.path, &subproject.join(relative))
+                .map_err(path_error(template));
+        };
+        if !template.contains("{workspace}") {
+            let relative = default.strip_prefix(root).map_err(|_| {
+                ConfigError::Invalid("evidence directory is outside its root".into())
+            })?;
+            return resolve_under(root, &subproject.join(relative)).map_err(path_error(template));
+        }
+        let workspace = Path::new(workspace).join(subproject);
+        let workspace = workspace
+            .to_str()
+            .ok_or_else(|| ConfigError::Invalid("invalid subproject path".into()))?;
+        self.resolve_template(
+            root,
+            template,
+            &[
+                ("workspace", workspace),
+                ("task_id", task_id),
+                ("brief_version", &version.to_string()),
+            ],
+            false,
+        )
+    }
+
+    pub(crate) fn validate_evidence_path(
+        &self,
+        workspace: &str,
+        path: &Path,
+    ) -> Result<(), ConfigError> {
+        let root = match &self.evidence_root {
+            Some(root) => root.as_path(),
+            None => &self.project(workspace)?.path,
+        };
+        let resolved = resolve_under(root, path).map_err(path_error("evidence directory"))?;
+        if resolved != path || resolved == root {
+            return Err(ConfigError::Invalid(
+                "evidence directory changed after dispatch".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn resolve_ledger_path(&self, workspace: &str, host: &str) -> Result<PathBuf, ConfigError> {

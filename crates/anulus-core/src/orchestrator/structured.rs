@@ -92,6 +92,7 @@ pub(super) struct ProtocolLaunch {
     pub read_only_launcher: Option<PathBuf>,
     pub writable: Vec<PathBuf>,
     pub secret_token: Option<String>,
+    error_filter: RuntimeOutputFilter,
     path_env: Option<OsString>,
 }
 
@@ -155,6 +156,10 @@ impl ProtocolLaunch {
             path_value(&state.options.mcp_program)?,
         );
         let secret_token = identity_env.get("ANULUS_SESSION_TOKEN").cloned();
+        let mut error_secrets = BTreeSet::new();
+        for value in identity_env.values() {
+            super::remember_secret(&mut error_secrets, value);
+        }
         let mcp = McpServer::Stdio {
             name: "anulus".into(),
             command: state.options.mcp_program.clone(),
@@ -172,6 +177,16 @@ impl ProtocolLaunch {
             &parent,
             env,
         );
+        for (key, value) in &command.env {
+            if key.as_encoded_bytes().starts_with(b"ANULUS_")
+                && let Some(value) = value.as_deref().and_then(OsStr::to_str)
+            {
+                super::remember_secret(&mut error_secrets, value);
+            }
+        }
+        let error_filter = RuntimeOutputFilter {
+            secrets: RwLock::new(error_secrets),
+        };
         if !read_only
             && adapter == Adapter::Acp
             && launch.permission_mode == Some(ProtocolPermissionMode::ReadOnly)
@@ -269,6 +284,7 @@ impl ProtocolLaunch {
             read_only_launcher: None,
             writable,
             secret_token,
+            error_filter,
             path_env: state.options.path_env.clone(),
         })
     }
@@ -410,6 +426,7 @@ struct SessionView {
     outcome_pending: bool,
     exit: Option<SessionExit>,
     secret_token: Option<String>,
+    error_filter: RuntimeOutputFilter,
     output_filter: Arc<RuntimeOutputFilter>,
     pending_delta: Option<PendingDelta>,
     completed_turns: u64,
@@ -445,6 +462,7 @@ impl Default for SessionView {
             outcome_pending: false,
             exit: None,
             secret_token: None,
+            error_filter: RuntimeOutputFilter::default(),
             output_filter: Arc::default(),
             pending_delta: None,
             completed_turns: 0,
@@ -477,9 +495,16 @@ impl SessionView {
                 }
             }
             HostSessionEvent::Agent(AgentEvent::Error(error)) => {
-                self.output_filter.redact_error(error);
                 if let Some(detail) = &mut error.detail {
-                    scrub(detail);
+                    let bounded = detail.len() >= 508;
+                    self.error_filter.redact_error(error);
+                    if bounded && let Some(detail) = &mut error.detail {
+                        // The first filter may have shortened the string. Treat
+                        // the final suffix as incomplete for both filters.
+                        *detail = self.output_filter.take_text(detail, false);
+                    } else {
+                        self.output_filter.redact_error(error);
+                    }
                 }
             }
             HostSessionEvent::Agent(AgentEvent::Ready { identity, .. }) => {
@@ -501,6 +526,9 @@ impl SessionView {
             HostSessionEvent::Agent(AgentEvent::ToolUpdated(update)) => {
                 if let Some(title) = &mut update.title {
                     scrub(title);
+                }
+                for text in &mut update.content {
+                    scrub(text);
                 }
                 for item in &mut update.structured_content {
                     scrub(&mut item.0);
@@ -676,7 +704,12 @@ pub(super) struct HistorySession {
 }
 
 impl HistorySession {
-    fn record(&self, event: &HostSessionEvent, observed_model: Option<String>) -> Result<()> {
+    fn record(
+        &self,
+        event: &HostSessionEvent,
+        observed_model: Option<String>,
+        was_ready: bool,
+    ) -> Result<()> {
         match event {
             HostSessionEvent::Agent(AgentEvent::Ready { identity, .. }) => self.store.ready(
                 &self.id,
@@ -701,9 +734,10 @@ impl HistorySession {
                         .or(observed_model),
                 )
             }
-            HostSessionEvent::Agent(AgentEvent::Exited(exit)) => self
-                .store
-                .exit(&self.id, exit.requested || exit.code == Some(0)),
+            HostSessionEvent::Agent(AgentEvent::Exited(exit)) => self.store.exit(
+                &self.id,
+                exit.requested || (was_ready && exit.code == Some(0)),
+            ),
             _ => Ok(()),
         }
     }
@@ -732,7 +766,8 @@ impl ProtocolSession {
             })
             .collect();
         let view = Arc::new(Mutex::new(SessionView {
-            secret_token: launch.secret_token.clone(),
+            secret_token: launch.secret_token.take(),
+            error_filter: std::mem::take(&mut launch.error_filter),
             output_filter,
             inbox,
             permission_mode,
@@ -1034,7 +1069,9 @@ fn record_history(
     } else {
         None
     };
-    if history.record(event, observed_model).is_err() {
+    let was_ready = matches!(event, HostSessionEvent::Agent(AgentEvent::Exited(_)))
+        && view.lock().unwrap().capabilities.is_some();
+    if history.record(event, observed_model, was_ready).is_err() {
         view.lock()
             .unwrap()
             .publish(HostSessionEvent::Agent(AgentEvent::Error(
@@ -1660,6 +1697,7 @@ mod tests {
             read_only_launcher: None,
             writable: Vec::new(),
             secret_token: None,
+            error_filter: RuntimeOutputFilter::default(),
             path_env: None,
         };
         ProtocolSession::spawn(runtime, launch, None, Arc::default()).unwrap()
