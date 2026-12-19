@@ -178,6 +178,13 @@ public final class StatsStore {
         }
     }
 
+    func teardown() {
+        reloadGeneration &+= 1
+        reloadTask?.cancel()
+        reloadTask = nil
+        isLoading = false
+    }
+
     public func seedOfflineShowcase(
         report: StatsReportInfo,
         workspaces: [String],

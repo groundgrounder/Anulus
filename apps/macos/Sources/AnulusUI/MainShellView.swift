@@ -102,11 +102,11 @@ public struct MainShellView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                     .allowsHitTesting(false)
             }
-            if InspectionWindowPolicy.isBackground, let panel = store.activePanelSheet {
+            if InspectionWindowPolicy.isBackground, let sheet = store.activeSheet {
                 ZStack {
                     Color.black.opacity(dark ? 0.36 : 0.20)
                         .ignoresSafeArea()
-                    panelSheetContent(panel)
+                    sheetContent(sheet)
                         .background(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .fill(Color(nsColor: .windowBackgroundColor))
@@ -126,67 +126,54 @@ public struct MainShellView: View {
         }
         .preferredColorScheme(store.preferredSwiftUIColorScheme)
         .background(InspectionWindowProbe(onWindowAvailable: onWindowAvailable))
-        .sheet(
-            isPresented: Binding(
-                get: { store.newSessionDraft != nil },
-                set: { presented in
-                    if !presented { store.newSessionDraft = nil }
-                }
-            )
-        ) {
-            if let draftBinding = Binding($store.newSessionDraft) {
-                NewSessionSheetView(
-                    draft: draftBinding,
-                    choices: store.choices,
-                    onCancel: { store.newSessionDraft = nil },
-                    onCreate: { store.submitNewSession() }
-                )
-            }
-        }
-        .sheet(
-            item: Binding(
-                get: { InspectionWindowPolicy.isBackground ? nil : store.activePanelSheet },
-                set: { next in
-                    if next == nil {
-                        store.dismissActivePanelSheet()
-                    }
-                }
-            ),
-            onDismiss: {
-                store.dismissActivePanelSheet()
-            }
-        ) { panel in
-            panelSheetContent(panel)
+        .sheet(item: nativeSheet, onDismiss: store.sheetDidDismiss) { sheet in
+            sheetContent(sheet)
         }
     }
 
+    private var nativeSheet: Binding<AppSheet?> {
+        let presentedID = store.activeSheet?.id
+        return Binding(
+            get: { InspectionWindowPolicy.isBackground ? nil : store.activeSheet },
+            set: { next in
+                if next == nil, let presentedID { store.dismissSheet(id: presentedID) }
+            }
+        )
+    }
+
     @ViewBuilder
-    private func panelSheetContent(_ panel: ActivePanelSheet) -> some View {
-        switch panel {
-        case .settings:
-            if let settingsStore = store.activeSettingsStore {
-                SettingsView(
-                    model: settingsStore,
-                    autoLoad: store.activePanelAutoLoads,
-                    onCancel: { store.dismissActivePanelSheet() },
-                    onSaved: { choices, externalEditor in
-                        store.applySavedSettings(choices: choices, externalEditor: externalEditor)
-                    }
-                )
-            }
-        case .stats:
-            if let statsStore = store.activeStatsStore {
-                StatsView(
-                    model: statsStore,
-                    autoLoad: store.activePanelAutoLoads,
-                    onClose: { store.dismissActivePanelSheet() },
-                    onExported: { message in store.showToast(message) }
-                )
-            }
+    private func sheetContent(_ sheet: AppSheet) -> some View {
+        switch sheet.content {
+        case let .newSession(draft):
+            NewSessionSheetView(
+                initialDraft: draft,
+                choices: store.choices,
+                onCancel: { store.dismissSheet(id: sheet.id) },
+                onCreate: { draft in
+                    guard store.activeSheet?.id == sheet.id else { return }
+                    store.submitNewSession(draft)
+                }
+            )
+        case let .settings(settingsStore, autoLoad):
+            SettingsView(
+                model: settingsStore,
+                autoLoad: autoLoad,
+                onCancel: { store.dismissSheet(id: sheet.id) },
+                onSaved: { choices, externalEditor in
+                    store.applySavedSettings(choices: choices, externalEditor: externalEditor, from: settingsStore)
+                }
+            )
+        case let .stats(statsStore, autoLoad):
+            StatsView(
+                model: statsStore,
+                autoLoad: autoLoad,
+                onClose: { store.dismissSheet(id: sheet.id) },
+                onExported: { message in store.showToast(message) }
+            )
         case .diagnostics:
             DiagnosticsView(
                 store: store,
-                onClose: { store.dismissActivePanelSheet() }
+                onClose: { store.dismissSheet(id: sheet.id) }
             )
         }
     }

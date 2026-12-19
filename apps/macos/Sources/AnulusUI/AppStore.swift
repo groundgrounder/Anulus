@@ -3,16 +3,23 @@ import AppKit
 import Foundation
 import SwiftUI
 
-public enum ActivePanelSheet: Identifiable, Equatable, Sendable {
-    case stats
-    case settings
-    case diagnostics
+@MainActor
+struct AppSheet: Identifiable {
+    enum Content {
+        case newSession(NewSessionDraft)
+        case settings(SettingsStore, autoLoad: Bool)
+        case stats(StatsStore, autoLoad: Bool)
+        case diagnostics
+    }
 
-    public var id: String {
-        switch self {
-        case .stats: return "stats"
-        case .settings: return "settings"
-        case .diagnostics: return "diagnostics"
+    let id = UUID()
+    let content: Content
+
+    func teardown() {
+        switch content {
+        case let .settings(store, _): store.teardown()
+        case let .stats(store, _): store.teardown()
+        case .newSession, .diagnostics: break
         }
     }
 }
@@ -39,7 +46,11 @@ public struct NewSessionDraft: Equatable, Sendable {
 public final class AppStore {
     public var launchOptions: LaunchOptions
     public var colorSchemePreference: AppColorSchemePreference
-    public var leftSidebarVisible: Bool = true
+    public var leftSidebarVisible: Bool = true {
+        didSet {
+            if !leftSidebarVisible { historyWorkspaceId = nil }
+        }
+    }
     public var rightInspectorVisible: Bool = true
     public var leftSidebarWidth: CGFloat = ChromeMetrics.defaultLeftWidth
     public var rightInspectorWidth: CGFloat = ChromeMetrics.defaultRightWidth
@@ -66,11 +77,9 @@ public final class AppStore {
     public var historyEntries: [SessionHistoryEntryInfo] = []
     public var loadingHistory: Bool = false
 
-    public var newSessionDraft: NewSessionDraft?
-    public var activePanelSheet: ActivePanelSheet?
-    public var activeSettingsStore: SettingsStore?
-    public var activeStatsStore: StatsStore?
-    public var activePanelAutoLoads: Bool = true
+    private(set) var activeSheet: AppSheet?
+    private(set) var dismissingSheet: AppSheet?
+    private var queuedSheet: AppSheet?
     public var toastMessage: String?
 
     private var host: (any AnulusHostHandleProtocol)?
@@ -118,8 +127,8 @@ public final class AppStore {
 
     public var anyOverlayPresented: Bool {
         historyWorkspaceId != nil
-            || newSessionDraft != nil
-            || activePanelSheet != nil
+            || activeSheet != nil
+            || dismissingSheet != nil
             || (activeSession?.anyPopoverPresented == true)
     }
 
@@ -240,6 +249,7 @@ public final class AppStore {
         sessionStores.removeAll()
         seenBatches.removeAll()
         expandedBatches.removeAll()
+        clearSheets()
         host?.closeHost()
         host = nil
     }
@@ -311,6 +321,10 @@ public final class AppStore {
     public func selectSession(_ sessionId: String) {
         guard let sessionOverview = overview.sessions.first(where: { $0.sessionId == sessionId }) else {
             return
+        }
+        if activeSessionId != sessionId {
+            activeSession?.modelPopoverPresented = false
+            activeSession?.permissionPopoverPresented = false
         }
         activeSessionId = sessionId
         let store: SessionStore
@@ -534,19 +548,24 @@ public final class AppStore {
         let defaultProfile = choices.profiles.contains("general")
             ? "general"
             : (choices.profiles.first ?? "general")
-        newSessionDraft = NewSessionDraft(
+        presentSheet(.newSession(NewSessionDraft(
             workspace: target,
             profile: defaultProfile,
             engine: "",
             model: "",
             label: "",
             proxyMode: .followRules
-        )
+        )))
     }
 
     public func submitNewSession() {
-        guard let draft = newSessionDraft else { return }
-        newSessionDraft = nil
+        guard case let .newSession(draft) = activeSheet?.content else { return }
+        submitNewSession(draft)
+    }
+
+    public func submitNewSession(_ draft: NewSessionDraft) {
+        guard let sheet = activeSheet, case .newSession = sheet.content else { return }
+        dismissSheet(id: sheet.id)
         guard let host else { return }
 
         let trimmedModel = draft.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -647,44 +666,79 @@ public final class AppStore {
     }
 
     public func openSettingsSheet(seeded: SettingsStore? = nil) {
-        if let seeded {
-            activeSettingsStore = seeded
-            activePanelAutoLoads = false
-        } else {
-            activeSettingsStore = SettingsStore(host: host, pathEnv: resolvedPathEnv)
-            activePanelAutoLoads = true
-        }
-        activePanelSheet = .settings
+        if case .settings = (queuedSheet ?? activeSheet)?.content { return }
+        presentSheet(.settings(
+            seeded ?? SettingsStore(host: host, pathEnv: resolvedPathEnv),
+            autoLoad: seeded == nil
+        ))
     }
 
     public func openStatsSheet(seeded: StatsStore? = nil) {
-        if let seeded {
-            activeStatsStore = seeded
-            activePanelAutoLoads = false
-        } else {
-            let workspaces = overview.workspaces.map(\.id)
-            activeStatsStore = StatsStore(host: host, knownWorkspaces: workspaces)
-            activePanelAutoLoads = true
-        }
-        activePanelSheet = .stats
+        if case .stats = (queuedSheet ?? activeSheet)?.content { return }
+        presentSheet(.stats(
+            seeded ?? StatsStore(host: host, knownWorkspaces: overview.workspaces.map(\.id)),
+            autoLoad: seeded == nil
+        ))
     }
 
     public func openDiagnosticsSheet() {
-        activePanelSheet = .diagnostics
+        if case .diagnostics = (queuedSheet ?? activeSheet)?.content { return }
+        presentSheet(.diagnostics)
     }
 
-    public func dismissActivePanelSheet() {
-        activePanelSheet = nil
-        activeSettingsStore?.teardown()
-        activeSettingsStore = nil
-        activeStatsStore = nil
-        activePanelAutoLoads = true
+    private func presentSheet(_ content: AppSheet.Content) {
+        let next = AppSheet(content: content)
+        if let activeSheet {
+            dismissSheet(id: activeSheet.id)
+        }
+        if dismissingSheet == nil {
+            activeSheet = next
+        } else {
+            queuedSheet?.teardown()
+            queuedSheet = next
+        }
     }
 
-    public func applySavedSettings(choices: HostChoicesInfo, externalEditor: [String]?) {
+    func dismissSheet(id: UUID) {
+        guard let sheet = activeSheet, sheet.id == id else { return }
+        activeSheet = nil
+        if InspectionWindowPolicy.isBackground {
+            sheet.teardown()
+        } else {
+            dismissingSheet = sheet
+        }
+    }
+
+    func sheetDidDismiss() {
+        dismissingSheet?.teardown()
+        dismissingSheet = nil
+        if let next = queuedSheet {
+            queuedSheet = nil
+            activeSheet = next
+        }
+    }
+
+    private func clearSheets() {
+        activeSheet?.teardown()
+        dismissingSheet?.teardown()
+        queuedSheet?.teardown()
+        activeSheet = nil
+        dismissingSheet = nil
+        queuedSheet = nil
+    }
+
+    public func applySavedSettings(
+        choices: HostChoicesInfo,
+        externalEditor: [String]?,
+        from source: SettingsStore? = nil
+    ) {
         self.choices = choices
         self.cachedExternalEditor = externalEditor
-        dismissActivePanelSheet()
+        if let sheet = activeSheet,
+           case let .settings(current, _) = sheet.content,
+           current === source {
+            dismissSheet(id: sheet.id)
+        }
         showToast(L10n.string("toast.settings_saved"))
     }
 

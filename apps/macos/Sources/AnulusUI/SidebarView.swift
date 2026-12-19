@@ -798,10 +798,28 @@ private struct HistoryPopoverRow: View {
 
 /// Native modal sheet for creating a new session under any workspace.
 public struct NewSessionSheetView: View {
-    @Binding var draft: NewSessionDraft
+    let initialDraft: NewSessionDraft
+    @State private var draft: NewSessionDraft
     let choices: HostChoicesInfo
     let onCancel: () -> Void
-    let onCreate: () -> Void
+    let onCreate: (NewSessionDraft) -> Void
+
+    init(
+        initialDraft: NewSessionDraft,
+        choices: HostChoicesInfo,
+        onCancel: @escaping () -> Void,
+        onCreate: @escaping (NewSessionDraft) -> Void
+    ) {
+        self.initialDraft = initialDraft
+        _draft = State(initialValue: initialDraft)
+        self.choices = choices
+        self.onCancel = onCancel
+        self.onCreate = onCreate
+    }
+
+    private var profiles: [String] {
+        choices.profiles.contains(draft.profile) ? choices.profiles : choices.profiles + [draft.profile]
+    }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -832,7 +850,7 @@ public struct NewSessionSheetView: View {
                 }
 
                 Picker(L10n.string("new_session.profile"), selection: $draft.profile) {
-                    ForEach(choices.profiles, id: \.self) { profile in
+                    ForEach(profiles, id: \.self) { profile in
                         Text(profile).tag(profile)
                     }
                 }
@@ -872,7 +890,7 @@ public struct NewSessionSheetView: View {
                 Spacer()
                 Button(L10n.string("action.cancel"), action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button(L10n.string("action.create"), action: onCreate)
+                Button(L10n.string("action.create")) { onCreate(draft) }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             }
