@@ -194,7 +194,11 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     public func requestQuit() {
-        NSApp.terminate(nil)
+        // AppKit may enter a nested run loop while awaiting the termination reply.
+        // Call it from the run loop so an executing main-actor job can return first.
+        RunLoop.main.perform {
+            MainActor.assumeIsolated { NSApp.terminate(nil) }
+        }
     }
 
     public override func responds(to selector: Selector!) -> Bool {
@@ -220,8 +224,10 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 return
             }
             confirmedTermination = true
-            store.shutdown()
-            sender.performClose(nil)
+            await store.shutdown().value
+            RunLoop.main.perform {
+                MainActor.assumeIsolated { sender.performClose(nil) }
+            }
         }
         return false
     }
@@ -263,8 +269,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             do {
                 try await SnapshotRunner.run(store: store, window: window, outputPath: outputPath)
                 self.confirmedTermination = true
-                store.shutdown()
-                NSApp.terminate(nil)
+                self.requestQuit()
             } catch {
                 fputs("Anulus snapshot failed: \(error)\n", stderr)
                 await store.shutdown().value

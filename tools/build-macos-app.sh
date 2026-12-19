@@ -100,10 +100,11 @@ ffi_linker_flags=(
   -Xlinker -liconv
 )
 
-swift build --package-path apps/macos -c "$config" \
-  -Xswiftc -warnings-as-errors \
-  -Xswiftc -file-prefix-map -Xswiftc "$repo_root=/anulus" \
-  "${ffi_linker_flags[@]}"
+swift_compile_flags=(-Xswiftc -warnings-as-errors -Xswiftc -file-prefix-map -Xswiftc "$repo_root=/anulus")
+if [[ "$config" == release ]]; then
+  swift_compile_flags+=(-Xswiftc -gnone)
+fi
+swift build --package-path apps/macos -c "$config" "${swift_compile_flags[@]}" "${ffi_linker_flags[@]}"
 swift_bin_dir="$(swift build --package-path apps/macos -c "$config" --show-bin-path)"
 swift_executable="$swift_bin_dir/Anulus"
 test -x "$swift_executable"
