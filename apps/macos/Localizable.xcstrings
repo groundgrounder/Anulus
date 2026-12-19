@@ -1169,12 +1169,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "无匹配规则时严格直连" } }
       }
     },
-    "settings.permission.default": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Tool Default" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "按默认" } }
-      }
-    },
     "settings.probe.checking": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Checking executable…" } },

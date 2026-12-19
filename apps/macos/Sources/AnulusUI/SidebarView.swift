@@ -300,7 +300,7 @@ private struct WorkspaceSectionView: View {
     @State private var chevronHovered = false
 
     var body: some View {
-        let hasSessions = !node.sessions.isEmpty
+        let hasSessions = !node.sessions.isEmpty || !node.batches.isEmpty
         let isCollapsed = store.collapsedWorkspaces.contains(node.workspace.id)
 
         VStack(alignment: .leading, spacing: 1) {
@@ -389,44 +389,20 @@ private struct WorkspaceSectionView: View {
                         onSelect: { store.selectSession(sessionNode.id) },
                         onKillSession: { store.killSession(sessionNode.id) }
                     )
+                }
 
-                    if !sessionNode.directChildren.isEmpty || !sessionNode.batches.isEmpty {
-                        HStack(alignment: .top, spacing: 7) {
-                            Rectangle()
-                                .fill(ChromePalette.guideLine(dark: dark, increasedContrast: increasedContrast))
-                                .frame(width: 1)
-                                .padding(.vertical, 2)
-
-                            VStack(alignment: .leading, spacing: 1) {
-                                ForEach(sessionNode.directChildren) { child in
-                                    SidebarSessionRow(
-                                        node: child,
-                                        selected: store.activeSessionId == child.id,
-                                        indented: false,
-                                        dark: dark,
-                                        increasedContrast: increasedContrast,
-                                        onSelect: { store.selectSession(child.id) },
-                                        onKillSession: { store.killSession(child.id) }
-                                    )
-                                }
-
-                                ForEach(sessionNode.batches) { batch in
-                                    SidebarBatchDisclosureView(
-                                        batch: batch,
-                                        expanded: store.expandedBatches.contains(batch.id),
-                                        activeSessionId: store.activeSessionId,
-                                        dark: dark,
-                                        increasedContrast: increasedContrast,
-                                        onToggle: { store.toggleBatchExpanded(batch.id) },
-                                        onSelectSession: { sid in store.selectSession(sid) },
-                                        onKillSession: { sid in store.killSession(sid) }
-                                    )
-                                }
-                            }
-                        }
-                        .padding(.leading, 26)
-                        .padding(.vertical, 1)
-                    }
+                ForEach(node.batches) { batch in
+                    SidebarBatchDisclosureView(
+                        batch: batch,
+                        expanded: store.expandedBatches.contains(batch.id),
+                        activeSessionId: store.activeSessionId,
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        onToggle: { store.toggleBatchExpanded(batch.id) },
+                        onSelectSession: { sid in store.selectSession(sid) },
+                        onKillSession: { sid in store.killSession(sid) }
+                    )
+                    .padding(.leading, 16)
                 }
             }
         }

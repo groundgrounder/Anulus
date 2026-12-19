@@ -490,7 +490,7 @@ private struct SessionTimelineStreamView: View {
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if error.retryable {
+            if session.showsRetryInErrorBanner {
                 Button(L10n.string("action.retry_connect")) {
                     session.triggerRetry()
                 }

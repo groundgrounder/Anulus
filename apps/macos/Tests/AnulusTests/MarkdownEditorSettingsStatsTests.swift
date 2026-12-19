@@ -87,13 +87,16 @@ struct MarkdownEditorSettingsStatsTests {
             diagnostics: [:]
         )
 
-        // Check sidebar termination eligibility on main, flat child, and semantic batch children.
+        // Check sidebar termination eligibility on main, flat L3 child, and L3 semantic batch children.
         let sections = SidebarProjection.buildSections(from: overview)
         let l2Node = try #require(sections.first(where: { $0.role == .l2Interactive })?.workspaces.first?.sessions.first)
         #expect(l2Node.canTerminate)
-        #expect(l2Node.directChildren.first?.id == "sess-child")
-        #expect(l2Node.directChildren.first?.canTerminate == true)
-        let batchChildren = l2Node.batches.first?.children ?? []
+        #expect(l2Node.directChildren.isEmpty)
+        #expect(l2Node.batches.isEmpty)
+        let l3Workspace = try #require(sections.first(where: { $0.role == .l3 })?.workspaces.first)
+        #expect(l3Workspace.sessions.first?.id == "sess-child")
+        #expect(l3Workspace.sessions.first?.canTerminate == true)
+        let batchChildren = l3Workspace.batches.first?.children ?? []
         #expect(batchChildren.first(where: { $0.id == "sess-verify-live" })?.canTerminate == true)
         #expect(batchChildren.first(where: { $0.id == "sess-exited" })?.canTerminate == false)
 
@@ -1473,14 +1476,14 @@ private func waitUntilAsync(
     throw CancellationError()
 }
 
-private final class KillTrackingStubHost: AnulusHostHandle, @unchecked Sendable {
+private final class KillTrackingStubHost: BaseStubHostHandle, @unchecked Sendable {
     private let lock = NSLock()
     private let initialOverview: HostOverviewInfo
     private var _killed: [String] = []
 
     init(initialOverview: HostOverviewInfo) {
         self.initialOverview = initialOverview
-        super.init(noHandle: .init())
+        super.init()
     }
 
     required init(unsafeFromHandle handle: UInt64) {
@@ -1525,12 +1528,12 @@ private final class BackgroundCallGate: @unchecked Sendable {
     }
 }
 
-private final class SettingsSaveStubHost: AnulusHostHandle, @unchecked Sendable {
+private final class SettingsSaveStubHost: BaseStubHostHandle, @unchecked Sendable {
     private let gate: BackgroundCallGate
 
     init(gate: BackgroundCallGate) {
         self.gate = gate
-        super.init(noHandle: .init())
+        super.init()
     }
 
     required init(unsafeFromHandle handle: UInt64) {
@@ -1548,12 +1551,12 @@ private final class SettingsSaveStubHost: AnulusHostHandle, @unchecked Sendable 
     }
 }
 
-private final class StatsReloadStubHost: AnulusHostHandle, @unchecked Sendable {
+private final class StatsReloadStubHost: BaseStubHostHandle, @unchecked Sendable {
     private let loadReport: @Sendable (String?, String?) throws -> StatsReportInfo
 
     init(loadReport: @escaping @Sendable (String?, String?) throws -> StatsReportInfo) {
         self.loadReport = loadReport
-        super.init(noHandle: .init())
+        super.init()
     }
 
     required init(unsafeFromHandle handle: UInt64) {

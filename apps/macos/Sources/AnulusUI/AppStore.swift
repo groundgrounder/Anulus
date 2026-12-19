@@ -98,6 +98,7 @@ public final class AppStore {
     private var toastTask: Task<Void, Never>?
     private var launchMetaBySession: [String: SessionRequestInput] = [:]
     private var seenBatches: Set<String> = []
+    private var hasAppliedOverview = false
     private var isShutDown: Bool = false
 
     public init(launchOptions: LaunchOptions = .parse()) {
@@ -331,6 +332,7 @@ public final class AppStore {
         choices = HostChoicesInfo(profiles: [], engines: [])
         launchMetaBySession.removeAll()
         seenBatches.removeAll()
+        hasAppliedOverview = false
         expandedBatches.removeAll()
         collapsedWorkspaces.removeAll()
         historyWorkspaceId = nil
@@ -387,6 +389,9 @@ public final class AppStore {
     }
 
     public func applyOverview(_ next: HostOverviewInfo) {
+        guard !hasAppliedOverview || overview != next else { return }
+        let previousSessionsByID = Dictionary(uniqueKeysWithValues: overview.sessions.map { ($0.sessionId, $0) })
+        hasAppliedOverview = true
         let survivingIDs = Set(next.sessions.map(\.sessionId))
         for (id, store) in sessionStores where store.exited && !survivingIDs.contains(id) {
             store.teardown()
@@ -414,7 +419,9 @@ public final class AppStore {
         for session in next.sessions {
             if let existing = sessionStores[session.sessionId],
                !existing.exited || session.protocol.state == .exited || session.protocol.exit != nil {
-                existing.syncOverview(session)
+                if previousSessionsByID[session.sessionId] != session || existing.overview != session {
+                    existing.syncOverview(session)
+                }
             } else {
                 let previous = sessionStores[session.sessionId]
                 previous?.teardown()
@@ -462,9 +469,11 @@ public final class AppStore {
         store.attachIfNeeded()
         store.forceScrollToBottomCounter += 1
         if inspector.mode == .files {
+            let displayName = SidebarProjection.directoryLeafName(for: sessionOverview.cwd)
+                ?? sessionOverview.workspace
             inspector.browseWorkspace(
                 path: sessionOverview.cwd,
-                displayName: sessionOverview.workspace,
+                displayName: displayName,
                 switchToFiles: true
             )
         }

@@ -35,7 +35,7 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
     public var protocolKind: ProtocolKindInfo
     public var program: String
     public var argsText: String
-    public var permissionMode: PermissionModeInfo?
+    public var permissionMode: PermissionModeInfo
     public var envEntries: [EnvEntryDraft]
     public var envUnsetText: String
     public var protocolReadOnlyArgsText: String
@@ -48,7 +48,7 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
         protocolKind: ProtocolKindInfo,
         program: String,
         argsText: String,
-        permissionMode: PermissionModeInfo?,
+        permissionMode: PermissionModeInfo,
         envEntries: [EnvEntryDraft],
         envUnsetText: String,
         protocolReadOnlyArgsText: String,
@@ -72,11 +72,14 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
         let inferredProtocol: ProtocolKindInfo = entry.protocol
             ?? (entry.adapter == .codex || entry.id.lowercased() == "codex"
             || URL(fileURLWithPath: entry.program).lastPathComponent.lowercased() == "codex" ? .codex : .acp)
-        let effectivePermission: PermissionModeInfo? = {
-            if inferredProtocol == .acp && entry.protocolPermissionMode == .readOnly {
-                return nil
+        let effectivePermission: PermissionModeInfo = {
+            guard let mode = entry.protocolPermissionMode else {
+                return .interactive
             }
-            return entry.protocolPermissionMode
+            if inferredProtocol == .acp && mode == .readOnly {
+                return .interactive
+            }
+            return mode
         }()
         let sortedEnv = entry.protocolEnv.keys.sorted().map { key in
             EnvEntryDraft(key: key, value: entry.protocolEnv[key] ?? "")
@@ -194,9 +197,9 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
             }
         }
 
-        let effectivePermission: PermissionModeInfo? = {
+        let effectivePermission: PermissionModeInfo = {
             if protocolKind == .acp && permissionMode == .readOnly {
-                return nil
+                return .interactive
             }
             return permissionMode
         }()
@@ -563,7 +566,7 @@ public final class SettingsStore {
         let oldProgram = drafts[idx].program
         mutate(&drafts[idx])
         if drafts[idx].protocolKind == .acp && drafts[idx].permissionMode == .readOnly {
-            drafts[idx].permissionMode = nil
+            drafts[idx].permissionMode = .interactive
         }
         errorMessage = nil
         if drafts[idx].program != oldProgram {

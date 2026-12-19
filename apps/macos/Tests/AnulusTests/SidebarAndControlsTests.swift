@@ -128,11 +128,17 @@ struct SidebarAndControlsTests {
         let l2Node = try #require(l2Ws.sessions.first)
         #expect(l2Node.visualState == .running)
         #expect(l2Node.unreadCount == 2)
-        // Single child is flattened directly under parent L2.
-        #expect(l2Node.directChildren.map(\.id) == ["s-l3-direct"])
-        // Two semantic batches: all-VERIFY vs parallel execution.
-        #expect(l2Node.batches.count == 2)
-        let verifyBatch = try #require(l2Node.batches.first { $0.batchId == "b-ver" })
+        // L2 sessions never nest L3/VERIFY children or batches.
+        #expect(l2Node.directChildren.isEmpty)
+        #expect(l2Node.batches.isEmpty)
+        #expect(l2Ws.batches.isEmpty)
+
+        // All L3/VERIFY sessions live directly under their target L3 workspace:
+        // flat single tasks/manual sessions in `.sessions`, multi-member batches in `.batches`.
+        let l3Ws = try #require(sections[2].workspaces.first)
+        #expect(l3Ws.sessions.map(\.id) == ["s-l3-direct", "s-l3-man"])
+        #expect(l3Ws.batches.count == 2)
+        let verifyBatch = try #require(l3Ws.batches.first { $0.batchId == "b-ver" })
         #expect(verifyBatch.isAllVerify)
         #expect(verifyBatch.title == "独立验收 · TASK-02")
         #expect(verifyBatch.progressText == "1/2")
@@ -140,7 +146,7 @@ struct SidebarAndControlsTests {
         let allLocked = verifyBatch.children.allSatisfy(\.isReadOnlyLocked)
         #expect(allLocked)
 
-        let parallelBatch = try #require(l2Node.batches.first { $0.batchId == "b-par" })
+        let parallelBatch = try #require(l3Ws.batches.first { $0.batchId == "b-par" })
         #expect(!parallelBatch.isAllVerify)
         #expect(parallelBatch.title == "并行执行 · TASK-03")
         #expect(parallelBatch.children.first?.visualState == .attention(reason: .waitingReply))
@@ -148,10 +154,6 @@ struct SidebarAndControlsTests {
         let taskNode = try #require(SidebarProjection.pendingSignOffTasks(from: overview).first)
         #expect(taskNode.taskId == "TASK-02")
         #expect(taskNode.canSignOff)
-
-        // Manual L3 session still appears under L3 workspace without duplicating L2-dispatched children.
-        let l3Sessions = sections[2].workspaces.first?.sessions.map(\.id) ?? []
-        #expect(l3Sessions == ["s-l3-man"])
     }
 
     @Test("ModelPickerLogic searches >=100 models and disambiguates duplicate names by provider")
@@ -699,11 +701,11 @@ struct SidebarAndControlsTests {
         let app = AppStore()
         app.applyOverview(overview)
         let nodes = app.sidebarSections.flatMap(\.workspaces).flatMap(\.sessions)
-        #expect(nodes.map(\.id) == ["parent", "handoff", "exited"])
+        #expect(nodes.map(\.id) == ["parent", "handoff", "child", "verify", "exited"])
         let handoffNode = try #require(nodes.first { $0.id == handoff.sessionId })
-        #expect(handoffNode.directChildren.map(\.id) == ["child"])
-        let verifyNode = try #require(handoffNode.batches.first?.children.first)
-        #expect(verifyNode.id == verifier.sessionId)
+        #expect(handoffNode.directChildren.isEmpty)
+        #expect(handoffNode.batches.isEmpty)
+        let verifyNode = try #require(nodes.first { $0.id == verifier.sessionId })
         #expect(verifyNode.isReadOnlyLocked)
         #expect(verifyNode.tooltip.contains(verifier.protocol.permissionMode.localizedLabel))
         #expect(!verifyNode.tooltip.contains(L10n.string("permission.read_only")))
@@ -1064,14 +1066,14 @@ private func waitUntilCondition(
     throw CancellationError()
 }
 
-private final class StubTestHostHandle: AnulusHostHandle, @unchecked Sendable {
+private final class StubTestHostHandle: BaseStubHostHandle, @unchecked Sendable {
     private let lock = NSLock()
     private var submitHandler: (@Sendable (String, String) throws -> Void)?
     private var _saveTranscriptCallCount: Int = 0
     private var _recordedHumanEvents: [String] = []
 
-    init() {
-        super.init(noHandle: .init())
+    override init() {
+        super.init()
     }
 
     required init(unsafeFromHandle handle: UInt64) {

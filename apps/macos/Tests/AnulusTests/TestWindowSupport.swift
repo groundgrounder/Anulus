@@ -1,3 +1,4 @@
+import AnulusCore
 import AppKit
 import SwiftUI
 @testable import AnulusUI
@@ -115,4 +116,91 @@ func waitForNativeSheet(in window: NSWindow) async throws -> NSWindow {
         }
     }
     throw CocoaError(.userCancelled)
+}
+
+/// Safe `AnulusHostHandle` test base overriding every UniFFI method so zero-handle
+/// stubs can never dereference a null Rust handle (preventing SIGSEGV).
+class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
+    init() {
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+
+    override func busAddress() throws -> String { "" }
+    override func cancelQueuedTurn(sessionId: String, queuedId: UInt64) throws -> String? { nil }
+    override func cancelTurn(sessionId: String) throws {}
+    override func choices() throws -> HostChoicesInfo { HostChoicesInfo(profiles: [], engines: []) }
+    override func closeHost() {}
+    override func configuredEngines() throws -> [EngineConfigEntryInfo] { [] }
+    override func configuredWorkspaces() throws -> WorkspacesConfigInfo {
+        WorkspacesConfigInfo(
+            level1: WorkspaceConfigEntryInfo(id: "root", path: "~/root"),
+            level2: [],
+            level3: []
+        )
+    }
+    override func confirmDispatch(jobId: String, allow: Bool) throws -> String { "" }
+    override func decideApproval(sessionId: String, approvalId: UInt64, decision: ApprovalDecisionInput) throws {}
+    override func exportStats(format: StatsFormat, workspace: String?, hostFilter: String?) throws -> String { "" }
+    override func hasActiveSessions() -> Bool { false }
+    override func hasRunningWork() -> Bool { false }
+    override func killSession(sessionId: String) throws {}
+    override func listSessionHistory(workspace: String?) throws -> [SessionHistoryEntryInfo] { [] }
+    override func loadSessionTranscript(sessionId: String) throws -> String? { nil }
+    override func openSession(request: SessionRequestInput) throws -> String {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+    override func overview() throws -> HostOverviewInfo { AppStore.emptyOverview }
+    override func recordHumanEvent(
+        workspace: String,
+        taskId: String,
+        kind: EventKindInfo,
+        reportPath: String?,
+        artifactVersion: String?,
+        summary: String
+    ) throws -> String { "evt-stub" }
+    override func resumeHistorySession(historySessionId: String, request: SessionRequestInput) throws -> String {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+    override func resumeSession(request: SessionRequestInput, externalSessionId: String) throws -> String {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+    override func runtimeSettings() throws -> RuntimeSettingsInfo {
+        RuntimeSettingsInfo(confirmBeforeDispatch: false, strictDirect: false, proxyToml: "", externalEditor: nil)
+    }
+    override func saveAllSettings(
+        settings: RuntimeSettingsUpdateInput,
+        workspaces: WorkspacesConfigInfo,
+        engines: [EngineConfigEntryInfo]
+    ) throws -> HostChoicesInfo {
+        HostChoicesInfo(profiles: [], engines: engines.map(\.id))
+    }
+    override func saveSessionTranscript(sessionId: String, json: String) throws {}
+    override func saveSessionTranscriptBounded(sessionId: String, json: String) throws -> Bool { false }
+    override func saveSettingsAndEngines(
+        settings: RuntimeSettingsUpdateInput,
+        engines: [EngineConfigEntryInfo]
+    ) throws -> HostChoicesInfo {
+        HostChoicesInfo(profiles: [], engines: engines.map(\.id))
+    }
+    override func sessionControls(sessionId: String) throws -> SessionControlsInfo? { nil }
+    override func sessionObservability(sessionId: String) throws -> ObservabilityInfo? { nil }
+    override func sessionProtocol(sessionId: String) throws -> ProtocolSessionOverviewInfo? { nil }
+    override func sessionReplayedEntries(sessionId: String) throws -> [ReplayedEntryInfo] { [] }
+    override func setSessionModel(sessionId: String, modelId: String) throws {}
+    override func setSessionPermissionMode(sessionId: String, mode: PermissionModeInfo) throws {}
+    override func setSessionThoughtLevel(sessionId: String, levelId: String) throws {}
+    override func statsReport(workspace: String?, hostFilter: String?) throws -> StatsReportInfo {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+    override func submitTurn(sessionId: String, text: String) throws {}
+    override func subscribeSessionEvents(sessionId: String) throws -> SessionEventStream {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+    override func updateSessionTitle(sessionId: String, title: String) throws -> SessionHistoryEntryInfo {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
 }

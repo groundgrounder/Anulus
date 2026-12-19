@@ -296,6 +296,10 @@ public final class SessionStore {
     private(set) var pollTask: Task<Void, Never>?
     private var pollGeneration: UInt64 = 0
     private var turnIndexById: [UInt64: UUID] = [:]
+    private var appliedSubmittedTurnIds: Set<UInt64> = []
+    private var completedTurnIds: Set<UInt64> = []
+    private var completedExitedAttach = false
+    internal private(set) var overviewSyncCount: Int = 0
     private var pendingUsageByTurn: [UInt64: TurnUsageInfo] = [:]
     private var restoredHistory: Bool = false
     private var replayChecked: Bool = false
@@ -365,8 +369,17 @@ public final class SessionStore {
         return capabilities?.loadSession == true || capabilities?.resumeSession == true
     }
 
+    public var isDispatchedJobSession: Bool {
+        overview.jobId != nil
+    }
+
     public var showsRetryOnExit: Bool {
-        exited && (abnormalExit || hadRetryableError)
+        exited && !isDispatchedJobSession && (abnormalExit || hadRetryableError)
+    }
+
+    public var showsRetryInErrorBanner: Bool {
+        guard let errorBanner else { return false }
+        return errorBanner.retryable && !isDispatchedJobSession
     }
 
     public var showsResumeOnExit: Bool {
@@ -393,7 +406,7 @@ public final class SessionStore {
 
     /// Loads saved local transcript, subscribes to live event stream, and starts background polling.
     public func attachIfNeeded() {
-        guard pollTask == nil, let host else { return }
+        guard pollTask == nil, !completedExitedAttach, let host else { return }
         pollGeneration += 1
         let generation = pollGeneration
         let sid = sessionId
@@ -409,6 +422,9 @@ public final class SessionStore {
             defer {
                 bootstrap?.1.closeStream()
                 if let self, self.pollGeneration == generation {
+                    if bootstrap != nil && self.exited {
+                        self.completedExitedAttach = true
+                    }
                     self.pollTask = nil
                     self.stream = nil
                 }
@@ -451,8 +467,13 @@ public final class SessionStore {
     }
 
     public func syncOverview(_ next: SessionOverviewInfo) {
-        self.overview = next
-        self.waitingReply = next.waitingReply
+        overviewSyncCount += 1
+        if self.overview != next {
+            self.overview = next
+        }
+        if self.waitingReply != next.waitingReply {
+            self.waitingReply = next.waitingReply
+        }
         if let cap = next.protocol.capabilities, capabilities == nil {
             self.capabilities = cap
         }
@@ -460,21 +481,33 @@ public final class SessionStore {
             self.engineSessionId = ext
         }
         let nextFallback = next.model ?? next.requestedModel
-        if let nextFallback, !nextFallback.isEmpty {
+        if let nextFallback, !nextFallback.isEmpty, self.fallbackModel != nextFallback {
             self.fallbackModel = nextFallback
         }
-        if !next.protocol.controls.models.isEmpty || !next.protocol.controls.thoughtLevels.isEmpty || controls != next.protocol.controls {
+        if controls != next.protocol.controls {
             self.controls = next.protocol.controls
         }
-        self.permissionMode = next.protocol.permissionMode
-        self.permissionLocked = next.protocol.permissionLocked || next.role == .verify
-        self.canSwitchPermissionLive = next.protocol.canSwitchPermissionLive
-        self.pendingInboxCount = next.protocol.pendingInboxCount
-        self.queuedUserTurns = next.protocol.queuedUserTurns
+        if self.permissionMode != next.protocol.permissionMode {
+            self.permissionMode = next.protocol.permissionMode
+        }
+        let nextLocked = next.protocol.permissionLocked || next.role == .verify
+        if self.permissionLocked != nextLocked {
+            self.permissionLocked = nextLocked
+        }
+        if self.canSwitchPermissionLive != next.protocol.canSwitchPermissionLive {
+            self.canSwitchPermissionLive = next.protocol.canSwitchPermissionLive
+        }
+        if self.pendingInboxCount != next.protocol.pendingInboxCount {
+            self.pendingInboxCount = next.protocol.pendingInboxCount
+        }
+        if self.queuedUserTurns != next.protocol.queuedUserTurns {
+            self.queuedUserTurns = next.protocol.queuedUserTurns
+        }
 
         if !exited {
             let incomingState = next.protocol.state
-            if !(sessionState == .cancelling && (incomingState == .running || incomingState == .awaitingApproval)) {
+            if !(sessionState == .cancelling && (incomingState == .running || incomingState == .awaitingApproval)),
+               sessionState != incomingState {
                 sessionState = incomingState
             }
         }
@@ -584,19 +617,30 @@ public final class SessionStore {
             queuedUserTurns = items
 
         case let .turnSubmitted(turnId, text, origin):
+            guard appliedSubmittedTurnIds.insert(turnId).inserted else { return }
             if origin == .user {
                 // Deduplicate identical trailing user entry when replaying initial events right after transcript load.
+                let alreadyRestored = restoredHistory && timeline.contains {
+                    if case let .user(_, existing) = $0 { return existing == text }
+                    return false
+                }
                 if case let .user(_, existing) = timeline.last, existing == text {
                     // Already restored from local transcript.
-                } else {
+                } else if !alreadyRestored {
                     timeline.append(.user(id: UUID(), text: text))
                 }
             } else {
+                let alreadyRestored = restoredHistory && timeline.contains {
+                    if case let .governance(_, existingOrigin, existingText, _) = $0 {
+                        return existingOrigin == origin && existingText == text
+                    }
+                    return false
+                }
                 if case let .governance(_, existingOrigin, existingText, _) = timeline.last,
                    existingOrigin == origin,
                    existingText == text {
                     // Already restored.
-                } else {
+                } else if !alreadyRestored {
                     timeline.append(.governance(id: UUID(), origin: origin, text: text, expanded: false))
                 }
             }
@@ -624,11 +668,13 @@ public final class SessionStore {
             controls = nextControls
 
         case let .turnStarted(turnId):
+            guard !completedTurnIds.contains(turnId) else { return }
             _ = ensureAssistantTurn(turnId: turnId)
             sessionState = .running
             softScrollToBottomCounter += 1
 
         case let .textDelta(turnId, _, text):
+            guard !completedTurnIds.contains(turnId) else { return }
             mutateAssistantTurn(turnId: turnId) { model in
                 model.text.append(text)
             }
@@ -636,6 +682,7 @@ public final class SessionStore {
             softScrollToBottomCounter += 1
 
         case let .thoughtDelta(turnId, itemId, text):
+            guard !completedTurnIds.contains(turnId) else { return }
             mutateAssistantTurn(turnId: turnId) { model in
                 if let idx = model.steps.firstIndex(where: {
                     if case let .thought(step) = $0 { return step.itemId == itemId }
@@ -651,6 +698,7 @@ public final class SessionStore {
             softScrollToBottomCounter += 1
 
         case let .toolUpdated(update):
+            guard !completedTurnIds.contains(update.turnId) else { return }
             let formattedOutput = Self.formatStructuredContent(update.structuredContent)
             let resolvedTitle: String = {
                 if let raw = update.title?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
@@ -734,6 +782,7 @@ public final class SessionStore {
             }
 
         case let .turnFinished(turnId, status, usage, resolvedModel):
+            guard completedTurnIds.insert(turnId).inserted else { return }
             let effectiveUsage = usage ?? pendingUsageByTurn.removeValue(forKey: turnId)
             mutateAssistantTurn(turnId: turnId) { model in
                 model.isStreaming = false
@@ -758,8 +807,8 @@ public final class SessionStore {
             enqueueTranscriptWrite()
             softScrollToBottomCounter += 1
 
-        case let .error(code, _, _, _):
-            let localized = ErrorLocalizer.localizeProtocolError(code: code)
+        case let .error(code, _, _, detail):
+            let localized = ErrorLocalizer.localizeProtocolError(code: code, detail: detail)
             showLocalizedError(localized)
 
         case let .exited(code, signal, requested, _):

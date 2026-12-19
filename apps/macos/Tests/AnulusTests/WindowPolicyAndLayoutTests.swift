@@ -417,7 +417,7 @@ struct WindowPolicyAndLayoutTests {
     }
 }
 
-private final class LifecycleStubHost: AnulusHostHandle, @unchecked Sendable {
+private final class LifecycleStubHost: BaseStubHostHandle, @unchecked Sendable {
     private let lock = NSLock()
     private var closed = 0
     private var mainThread = false
@@ -427,7 +427,7 @@ private final class LifecycleStubHost: AnulusHostHandle, @unchecked Sendable {
     var startupEntered: Bool { lock.withLock { enteredStartup } }
     func markStartupEntered() { lock.withLock { enteredStartup = true } }
 
-    init() { super.init(noHandle: .init()) }
+    override init() { super.init() }
 
     required init(unsafeFromHandle handle: UInt64) {
         fatalError("Use init() for this stub")

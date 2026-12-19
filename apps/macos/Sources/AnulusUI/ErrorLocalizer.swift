@@ -13,70 +13,106 @@ public struct LocalizedSessionError: Equatable, Sendable {
 }
 
 public enum ErrorLocalizer {
-    public static func localizeProtocolError(code: String) -> LocalizedSessionError {
+    public static func localizeProtocolError(code: String, detail: String? = nil) -> LocalizedSessionError {
         let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: LocalizedSessionError
         switch normalized {
         case "SpawnFailed":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.spawn_failed"),
                 retryable: true
             )
         case "TransportClosed":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.transport_closed"),
                 retryable: true
             )
         case "Timeout":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.timeout"),
                 retryable: true
             )
         case "ResumeUnavailable":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.resume_unavailable"),
                 retryable: true
             )
         case "TurnBusy":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.turn_busy"),
                 retryable: false
             )
         case "UnsupportedCapability":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.unsupported_capability"),
                 retryable: false
             )
         case "ProtocolError", "InvalidFrame":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.protocol"),
                 retryable: true
             )
         case "InvalidConfig":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.invalid_config"),
                 retryable: true
             )
         case "InvalidInput":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.invalid_input"),
                 retryable: false
             )
         case "QueueFull":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.queue_full"),
                 retryable: false
             )
         case "ApprovalExpired":
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.approval_expired"),
                 retryable: false
             )
         default:
-            return LocalizedSessionError(
+            base = LocalizedSessionError(
                 message: L10n.string("error.generic"),
                 retryable: true
             )
         }
+        guard let sanitized = sanitizeDetail(detail) else {
+            return base
+        }
+        return LocalizedSessionError(
+            message: "\(base.message) · \(sanitized)",
+            retryable: base.retryable
+        )
+    }
+
+    public nonisolated static func sanitizeDetail(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+
+        var redacted = collapsed
+        let patterns: [(String, String)] = [
+            (#"ANULUS_[A-Z0-9_]*=[^\s,;]+"#, "[REDACTED]"),
+            (#"(?i)(?:authorization\s*:\s*bearer|bearer)\s+[A-Za-z0-9._~+/=-]+"#, "Bearer [REDACTED]"),
+            (#"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"#, "$1[REDACTED]@"),
+            (#"(?i)\b(api[_-]?key|access[_-]?token|session[_-]?token|password|secret)\s*([:=])\s*[^\s,;\"']+"#, "$1$2[REDACTED]"),
+        ]
+        for (pattern, template) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(location: 0, length: (redacted as NSString).length)
+                redacted = regex.stringByReplacingMatches(in: redacted, range: range, withTemplate: template)
+            }
+        }
+        let maxLen = 280
+        if redacted.count > maxLen {
+            return String(redacted.prefix(maxLen - 1)) + "…"
+        }
+        return redacted
     }
 
     public static func localizeHostError(_ error: Error) -> LocalizedSessionError {

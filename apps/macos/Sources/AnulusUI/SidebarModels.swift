@@ -116,6 +116,19 @@ public struct SidebarWorkspaceNode: Identifiable, Equatable, Sendable {
     public let workspace: WorkspaceOverviewInfo
     public let displayName: String
     public let sessions: [SidebarSessionNode]
+    public let batches: [SidebarBatchNode]
+
+    public init(
+        workspace: WorkspaceOverviewInfo,
+        displayName: String,
+        sessions: [SidebarSessionNode],
+        batches: [SidebarBatchNode] = []
+    ) {
+        self.workspace = workspace
+        self.displayName = displayName
+        self.sessions = sessions
+        self.batches = batches
+    }
 }
 
 public struct SidebarTierSection: Identifiable, Equatable, Sendable {
@@ -182,42 +195,71 @@ public enum SidebarProjection {
         overview: HostOverviewInfo
     ) -> SidebarWorkspaceNode {
         var workspaceSessions = overview.sessions.filter { $0.workspace == workspace.id }
-        let displayableWorkspaces = Set(overview.workspaces.filter { $0.role == .l2Interactive }.map(\.id))
-        let parentIDs = Set(overview.sessions.filter {
-            ($0.role == .l2Interactive || $0.role == .l2Handoff) && displayableWorkspaces.contains($0.workspace)
-        }.map(\.sessionId))
-        workspaceSessions.removeAll { session in
-            // A handoff appears at the top level of its target workspace.
-            guard session.role != .l2Handoff, let parentId = session.parentSessionId else { return false }
-            return parentIDs.contains(parentId)
-        }
         workspaceSessions.sort { lhs, rhs in
             (lhs.role == .l2Handoff ? 1 : 0) < (rhs.role == .l2Handoff ? 1 : 0)
         }
 
-        let sessionNodes = workspaceSessions.map { session in
-            buildSessionNode(session, overview: overview, isChild: false, includeChildren: parentIDs.contains(session.sessionId))
+        var batchNodes: [SidebarBatchNode] = []
+        var batchedSessionIDs: Set<String> = []
+        if workspace.role == .l3 {
+            for batch in overview.batches {
+                let members = workspaceSessions.filter {
+                    $0.batchId == batch.batchId && $0.parentSessionId == batch.parentSessionId
+                }
+                guard members.count > 1 || (batch.total > 1 && !members.isEmpty) else { continue }
+                batchedSessionIDs.formUnion(members.map(\.sessionId))
+                let memberNodes = members.map {
+                    buildSessionNode($0, isChild: true)
+                }
+                let allVerify = !memberNodes.isEmpty && memberNodes.allSatisfy { $0.session.role == .verify }
+                let prefix = allVerify
+                    ? L10n.string("role.verify")
+                    : L10n.string("sidebar.batch.parallel")
+                let title = "\(prefix) · \(batch.taskId)"
+                let progress = "\(batch.completed)/\(batch.total)"
+                let tip = allVerify
+                    ? L10n.format("sidebar.batch.verify_tooltip", batch.taskId, Int64(clamping: batch.total))
+                    : L10n.format("sidebar.batch.parallel_tooltip", batch.taskId, Int64(clamping: batch.total))
+                batchNodes.append(SidebarBatchNode(
+                    batchId: batch.batchId,
+                    parentSessionId: batch.parentSessionId,
+                    taskId: batch.taskId,
+                    title: title,
+                    progressText: progress,
+                    isAllVerify: allVerify,
+                    tooltip: tip,
+                    children: memberNodes
+                ))
+            }
         }
+
+        let sessionNodes = workspaceSessions
+            .filter { !batchedSessionIDs.contains($0.sessionId) }
+            .map { buildSessionNode($0, isChild: $0.parentSessionId != nil && $0.role != .l2Handoff) }
 
         return SidebarWorkspaceNode(
             workspace: workspace,
             displayName: workspace.id,
-            sessions: sessionNodes
+            sessions: sessionNodes,
+            batches: batchNodes
         )
     }
 
     private static func buildSessionNode(
         _ session: SessionOverviewInfo,
-        overview: HostOverviewInfo,
-        isChild: Bool,
-        includeChildren: Bool
+        isChild: Bool
     ) -> SidebarSessionNode {
         let name = sessionDisplayName(session, isChild: isChild)
         let state = visualState(for: session)
         let mode = session.protocol.permissionMode
         let isLocked = session.role == .verify || session.protocol.permissionLocked || mode == .readOnly
         let unread = session.protocol.pendingInboxCount
-        var tipParts = [name, state.localizedLabel]
+        let cwdLeaf = directoryLeafName(for: session.cwd)
+        var tipParts = [name]
+        if let cwdLeaf {
+            tipParts.append(cwdLeaf)
+        }
+        tipParts.append(state.localizedLabel)
         if isLocked {
             tipParts += [mode.localizedLabel, L10n.string("permission.locked_tooltip")]
         }
@@ -226,53 +268,6 @@ public enum SidebarProjection {
         }
         let tooltip = tipParts.joined(separator: " · ")
 
-        guard includeChildren else {
-            return SidebarSessionNode(
-                session: session,
-                displayName: name,
-                visualState: state,
-                isReadOnlyLocked: isLocked,
-                unreadCount: unread,
-                tooltip: tooltip,
-                directChildren: [],
-                batches: []
-            )
-        }
-
-        let allChildren = overview.sessions.filter {
-            $0.parentSessionId == session.sessionId && $0.role != .l2Handoff
-        }
-        let parentBatches = overview.batches.filter { $0.parentSessionId == session.sessionId }
-        let batchIDs = Set(parentBatches.map(\.batchId))
-        let directChildren = allChildren
-            .filter { child in child.batchId.map { !batchIDs.contains($0) } ?? true }
-            .map { buildSessionNode($0, overview: overview, isChild: true, includeChildren: false) }
-
-        let batchNodes: [SidebarBatchNode] = parentBatches.map { batch in
-            let members = allChildren
-                .filter { $0.batchId == batch.batchId }
-                .map { buildSessionNode($0, overview: overview, isChild: true, includeChildren: false) }
-            let allVerify = !members.isEmpty && members.allSatisfy { $0.session.role == .verify }
-            let prefix = allVerify
-                ? L10n.string("role.verify")
-                : L10n.string("sidebar.batch.parallel")
-            let title = "\(prefix) · \(batch.taskId)"
-            let progress = "\(batch.completed)/\(batch.total)"
-            let tip = allVerify
-                ? L10n.format("sidebar.batch.verify_tooltip", batch.taskId, Int64(clamping: batch.total))
-                : L10n.format("sidebar.batch.parallel_tooltip", batch.taskId, Int64(clamping: batch.total))
-            return SidebarBatchNode(
-                batchId: batch.batchId,
-                parentSessionId: batch.parentSessionId,
-                taskId: batch.taskId,
-                title: title,
-                progressText: progress,
-                isAllVerify: allVerify,
-                tooltip: tip,
-                children: members
-            )
-        }
-
         return SidebarSessionNode(
             session: session,
             displayName: name,
@@ -280,9 +275,28 @@ public enum SidebarProjection {
             isReadOnlyLocked: isLocked,
             unreadCount: unread,
             tooltip: tooltip,
-            directChildren: directChildren,
-            batches: batchNodes
+            directChildren: [],
+            batches: []
         )
+    }
+
+    public static func directoryLeafName(for path: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let leaf = URL(fileURLWithPath: trimmed).lastPathComponent
+        guard !leaf.isEmpty, leaf != "/", leaf != "." else { return nil }
+        return leaf
+    }
+
+    public static func normalizedBriefVersion(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            let suffix = trimmed.dropFirst()
+            return suffix.isEmpty ? nil : "v\(suffix)"
+        }
+        return "v\(trimmed)"
     }
 
     public static func visualState(for session: SessionOverviewInfo) -> SidebarSessionVisualState {
@@ -305,7 +319,7 @@ public enum SidebarProjection {
         }
     }
 
-    public static func sessionDisplayName(_ session: SessionOverviewInfo, isChild: Bool) -> String {
+    public static func sessionDisplayName(_ session: SessionOverviewInfo, isChild: Bool = false) -> String {
         if let custom = session.label?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             return custom
         }
@@ -313,22 +327,31 @@ public enum SidebarProjection {
             let detail: String? = isChild
                 ? session.workspace
                 : (session.handoffOrigin ?? session.taskId)
-            if let detail, !detail.isEmpty {
+            if let detail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
                 return "\(L10n.string("role.handoff")) · \(detail)"
             }
             return L10n.string("role.handoff")
         }
-        if let task = session.taskId, !task.isEmpty {
+        if (session.role == .l3 || session.role == .verify),
+           let rawTask = session.taskId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTask.isEmpty {
+            let engine = session.engine.trimmingCharacters(in: .whitespacesAndNewlines)
+            var parts: [String] = []
             if session.role == .verify {
-                return "\(L10n.string("role.verify")) · \(task)"
+                parts.append(L10n.string("role.verify"))
             }
-            if isChild {
-                let leaf = URL(fileURLWithPath: session.cwd).lastPathComponent
-                if !leaf.isEmpty {
-                    return "\(task) · \(leaf)"
-                }
+            parts.append(rawTask)
+            if !engine.isEmpty {
+                parts.append(engine)
             }
-            return task
+            let base = parts.joined(separator: " · ")
+            if let version = normalizedBriefVersion(session.briefVersion) {
+                return "\(base) (\(version))"
+            }
+            return base
+        }
+        if let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
         }
         return session.engine
     }

@@ -621,11 +621,8 @@ public struct SettingsView: View {
 
             formRow(label: L10n.string("settings.tool.permission")) {
                 Picker(L10n.string("settings.tool.permission"), selection: permissionBinding) {
-                    Text(L10n.string("settings.permission.default")).tag(PermissionPickerChoice.toolDefault)
-                    Text(L10n.string("permission.ask")).tag(PermissionPickerChoice.interactive)
-                    Text(L10n.string("permission.auto")).tag(PermissionPickerChoice.autoApprove)
-                    if draft.protocolKind == .codex {
-                        Text(L10n.string("permission.read_only")).tag(PermissionPickerChoice.readOnly)
+                    ForEach(PermissionPickerChoice.availableChoices(for: draft.protocolKind), id: \.self) { choice in
+                        Text(choice.localizedLabel).tag(choice)
                     }
                 }
                 .labelsHidden()
@@ -965,27 +962,41 @@ public struct SettingsView: View {
     }
 }
 
-private enum PermissionPickerChoice: String, Hashable {
-    case toolDefault
+public enum PermissionPickerChoice: String, Hashable, Sendable {
     case interactive
     case autoApprove
     case readOnly
 
-    init(from mode: PermissionModeInfo?) {
+    public init(from mode: PermissionModeInfo?) {
         switch mode {
-        case nil: self = .toolDefault
-        case .interactive: self = .interactive
+        case nil, .interactive: self = .interactive
         case .autoApprove: self = .autoApprove
         case .readOnly: self = .readOnly
         }
     }
 
-    var mode: PermissionModeInfo? {
+    public var mode: PermissionModeInfo {
         switch self {
-        case .toolDefault: return nil
         case .interactive: return .interactive
         case .autoApprove: return .autoApprove
         case .readOnly: return .readOnly
+        }
+    }
+
+    public var localizedLabel: String {
+        switch self {
+        case .interactive: return L10n.string("permission.ask")
+        case .autoApprove: return L10n.string("permission.auto")
+        case .readOnly: return L10n.string("permission.read_only")
+        }
+    }
+
+    public static func availableChoices(for protocolKind: ProtocolKindInfo) -> [PermissionPickerChoice] {
+        switch protocolKind {
+        case .acp:
+            return [.interactive, .autoApprove]
+        case .codex:
+            return [.interactive, .autoApprove, .readOnly]
         }
     }
 }

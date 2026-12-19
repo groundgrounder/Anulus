@@ -209,7 +209,7 @@ public enum InspectionWindowPolicy {
 }
 
 /// Lightweight probe attached to SwiftUI windows so background layering is applied
-/// as soon as the backing `NSWindow` mounts.
+/// asynchronously off Core Animation commit as soon as the backing `NSWindow` mounts.
 public struct InspectionWindowProbe: NSViewRepresentable {
     public var onWindowAvailable: ((NSWindow) -> Void)?
 
@@ -225,21 +225,34 @@ public struct InspectionWindowProbe: NSViewRepresentable {
 
     public func updateNSView(_ view: ProbeView, context: Context) {
         view.onWindowAvailable = onWindowAvailable
-        view.applyIfNeeded()
+        view.scheduleApplyIfNeeded()
     }
 
     public final class ProbeView: NSView {
         var onWindowAvailable: ((NSWindow) -> Void)?
+        private weak var lastConfiguredWindow: NSWindow?
+        private var applyScheduled = false
 
         public override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            applyIfNeeded()
+            scheduleApplyIfNeeded()
         }
 
-        func applyIfNeeded() {
-            guard let window else { return }
-            InspectionWindowPolicy.prepareWindow(window)
-            onWindowAvailable?(window)
+        func scheduleApplyIfNeeded() {
+            guard let window else {
+                lastConfiguredWindow = nil
+                return
+            }
+            guard lastConfiguredWindow !== window, !applyScheduled else { return }
+            applyScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.applyScheduled = false
+                guard let currentWindow = self.window, self.lastConfiguredWindow !== currentWindow else { return }
+                self.lastConfiguredWindow = currentWindow
+                InspectionWindowPolicy.prepareWindow(currentWindow)
+                self.onWindowAvailable?(currentWindow)
+            }
         }
     }
 }
