@@ -1090,7 +1090,8 @@ impl State {
             if is_read_only { "read_only" } else { "write" }.into(),
         );
         if let Some(job) = task_job {
-            self.config.validate_evidence_path(&job.workspace, &job.paths.evidence)
+            self.config
+                .validate_evidence_path(&job.workspace, &job.paths.evidence)
                 .map_err(HostError::operation)?;
             fs::create_dir_all(&job.paths.evidence).map_err(HostError::operation)?;
         }
