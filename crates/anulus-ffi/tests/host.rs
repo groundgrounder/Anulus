@@ -333,6 +333,25 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
         })
         .collect();
     assert_eq!(thoughts, "environment: [redacted]");
+    assert!(events.iter().any(|event| matches!(event,
+        HostSessionEventInfo::ToolUpdated { update } if update.content == ["[redacted]"]
+    )));
+    host.submit_turn(session.clone(), "FFI_ERROR".into())
+        .unwrap();
+    let errors = finish(&stream);
+    let detail = errors
+        .iter()
+        .find_map(|event| match event {
+            HostSessionEventInfo::Error {
+                detail: Some(detail),
+                ..
+            } => Some(detail),
+            _ => None,
+        })
+        .unwrap();
+    assert!(detail.contains("Quota exhausted: [redacted]"));
+    assert!(clean(detail));
+    assert!(!detail.contains(WORKSPACE));
     let state = host.overview().unwrap();
     let overview_session = state
         .sessions

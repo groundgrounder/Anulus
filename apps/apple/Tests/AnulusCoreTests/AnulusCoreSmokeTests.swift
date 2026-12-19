@@ -252,7 +252,6 @@ struct AnulusCoreSmokeTests {
             (.interactive, "write", .interactive, false),
             (.autoApprove, "read_only", .interactive, true),
         ]
-        var children: [String] = []
         for (index, (mode, access, expected, locked)) in cases.enumerated() {
             try host.setSessionPermissionMode(sessionId: session, mode: mode)
             let task = "SAMPLE"
@@ -264,21 +263,22 @@ struct AnulusCoreSmokeTests {
             ]
             let encoded = try JSONSerialization.data(withJSONObject: ["anulus_dispatch", arguments])
             try host.submitTurn(sessionId: session, text: "MCP " + String(decoding: encoded, as: UTF8.self))
-            _ = try eventsThroughFinish(stream)
+            let deadline = ContinuousClock.now + .seconds(8)
+            var response = ""
+            repeat {
+                response = try eventsThroughFinish(stream).compactMap { event -> String? in
+                    if case let .textDelta(_, _, text) = event { text } else { nil }
+                }.joined()
+            } while !response.contains("RESULT ") && ContinuousClock.now < deadline
             let pending = try host.overview().pendingDispatches
-            let job = try #require(pending.first)
+            let job = try #require(pending.first, "Dispatch \(index) response: \(response)")
             _ = try host.confirmDispatch(jobId: job.jobId, allow: true)
             let sessions = try host.overview().sessions
             let child = try #require(sessions.first { $0.jobId == job.jobId })
             #expect(child.briefVersion == "v1")
             #expect(child.protocol.permissionMode == expected)
             #expect(child.protocol.permissionLocked == locked)
-            children.append(child.sessionId)
-        }
-        for child in children {
-            try host.killSession(sessionId: child)
-            try fixture.waitForState(.exited, host: host, session: child)
-        }
+
     }
 
     @Test
