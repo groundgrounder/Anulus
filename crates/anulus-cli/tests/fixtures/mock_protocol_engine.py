@@ -497,7 +497,7 @@ def handle(frame):
         if ACP:
             mount = params["mcpServers"][0]
             env = {entry["name"]: entry["value"] for entry in mount["env"]}
-            session = params.get("sessionId", "engine-" + env["ANULUS_SESSION_ID"])
+            session = params.get("sessionId", "engine-" + (opt("--fixture-session-id") or env["ANULUS_SESSION_ID"]))
             dump_credentials()
             if method == "session/load":
                 update("user_message_chunk", content={"type": "text", "text": "Prior question"})

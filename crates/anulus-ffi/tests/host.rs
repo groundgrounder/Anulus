@@ -585,3 +585,41 @@ fn reports_proxy_error_and_external_settings_conflict() {
     );
     assert_eq!(fs::read_to_string(path).unwrap(), source);
 }
+
+#[test]
+fn ffi_redacts_engine_identifiers_and_requested_models() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("config.toml");
+    let marker = format!("{:?}]", fixture.root.join("credentials"));
+    let source = fs::read_to_string(&path).unwrap().replace(
+        &marker,
+        &format!(
+            "{:?}, \"--fixture-session-id\", \"{ENGINE_VALUE}\"]",
+            fixture.root.join("credentials")
+        ),
+    );
+    fs::write(path, source).unwrap();
+    let host = fixture.host();
+    let mut request = Fixture::request();
+    request.model_override = Some(ENGINE_VALUE.into());
+    let id = host.open_session(request).unwrap();
+    wait_state(&host, &id, SessionStateInfo::Ready);
+    let protocol = host.session_protocol(id.clone()).unwrap().unwrap();
+    assert_eq!(
+        protocol.engine_session_id.as_deref(),
+        Some("engine-[redacted]")
+    );
+    let overview = host.overview().unwrap();
+    let session = overview
+        .sessions
+        .iter()
+        .find(|session| session.session_id == id)
+        .unwrap();
+    assert_eq!(session.requested_model.as_deref(), Some("[redacted]"));
+    let history = host.list_session_history(None).unwrap();
+    let entry = history.iter().find(|entry| entry.session_id == id).unwrap();
+    assert_eq!(
+        entry.external_session_id.as_deref(),
+        Some("engine-[redacted]")
+    );
+}
