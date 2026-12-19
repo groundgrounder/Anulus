@@ -28,8 +28,9 @@ pub fn session_instructions(context: &SessionInstructionContext) -> String {
                 "For standard or strict work, save a brief with Context & Pointers, Deliverables & Editable Whitelist, ",
                 "and a Verifiable Acceptance Checklist (A1..An) before calling anulus_dispatch. Delegate implementation to L3. ",
                 "For rework, increment vN and save the gaps and reproduction steps, required re-verification checks, and pointers to inherited acceptance records. ",
-                "Use anulus_reply only for gap_blocked; anulus_handoff for symptoms and reproduction only (one hop maximum); ",
+                "Use anulus_reply only for gap_blocked (including mid-execution pauses; resume in place or abort before restructuring); anulus_handoff for symptoms and reproduction only (one hop maximum); ",
                 "and anulus_record_event for lightweight completion or human sign-off. ",
+                "Pause for the user only on hard boundaries (irreversible external effects, confirm_before_dispatch, hard-stop error codes) or genuine goal/scope/ambiguity questions; treat VERIFY needs_human as objective unverified facts and decide when to confirm. ",
                 "Use anulus_status for caller, next_brief_version and active locks. The host derives runtime state from the run ledger, so do not edit it in plan.yaml."
             ),
             &[],
@@ -38,6 +39,7 @@ pub fn session_instructions(context: &SessionInstructionContext) -> String {
             concat!(
                 "Treat the original handoff as read-only. Never call anulus_handoff again. ",
                 "Save a compliant brief before dispatching a write-mode L3 and set auto_verify=true. ",
+                "If a dispatch hits a checkable environment issue such as ERR_DIRTY_WORKTREE, inspect and retry once with a clean isolated worktree within retry limits before escalating. ",
                 "Close the handoff with anulus_report_outcome (delivered or escalated)."
             ),
             &[
@@ -48,7 +50,8 @@ pub fn session_instructions(context: &SessionInstructionContext) -> String {
         Some(Role::L3) => (
             concat!(
                 "Follow the brief's editable whitelist and access_mode. ",
-                "If prerequisites are missing before starting, change nothing and report gap_blocked. ",
+                "If blocked by missing prerequisites, ambiguity, or a whitelist gap before starting or mid-execution, pause and keep the current worktree intact (no rollback required), then report gap_blocked to L2 with confirmed facts, the blocker, options with trade-offs, and current worktree state; resume from that worktree after [ANULUS CLARIFICATION]. ",
+                "Collaborate only with L2 rather than deciding to escalate directly to the user. ",
                 "Always report the job outcome with anulus_report_outcome."
             ),
             &[
@@ -61,7 +64,8 @@ pub fn session_instructions(context: &SessionInstructionContext) -> String {
         Some(Role::Verify) => (
             concat!(
                 "The target checkout is read-only. Never modify target code. ",
-                "Write an independent acceptance record at verify_report_path and close the job with anulus_report_outcome."
+                "Write an independent acceptance record at verify_report_path and close the job with anulus_report_outcome. ",
+                "Use needs_human (human_gate) only as an objective marker of items that could not be verified automatically after automated checks pass; do not instruct L2 to stop immediately for the user."
             ),
             &[
                 ("job_id", &context.job_id),
@@ -150,11 +154,11 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_reply",
-            "Resolve a live L3 job in gap_blocked from its dispatching L2 session. Send clarification or abort and release its lock.",
+            "Resolve a live L3 job paused in gap_blocked (before starting or mid-execution) from its dispatching L2 session. Resume in place over its current worktree or abort and release its lock.",
             object(
                 json!({
                     "job_id":text(), "action":describe(choices(&["resume","abort"]),
-                        "Resume in place with clarification or whitelist additions at the same version, or abort the blocked job. Use a new dispatch for verification rework."), "message":text(),
+                        "Resume in place over the retained worktree with clarification or whitelist additions at the same version, or abort the blocked job. Use a new dispatch for verification rework."), "message":text(),
                     "whitelist_additions":strings()
                 }),
                 &["job_id"],
@@ -166,7 +170,7 @@ pub fn tools() -> Vec<Value> {
             object(
                 json!({
                     "job_id":text(), "status":describe(choices(&["delivered","gap_blocked","external_blocked","passed","rework","needs_human","escalated","failed"]),
-                        "L3: delivered, gap_blocked before edits, external_blocked or failed. VERIFY: passed, rework, needs_human or failed. L2_HANDOFF: delivered, escalated or failed."),
+                        "L3: delivered, gap_blocked (before starting or mid-execution, keeping the current worktree intact for L2 reply), external_blocked or failed. VERIFY: passed, rework, needs_human (objective marker for items that could not be automatically verified, for L2 to decide confirmation timing) or failed. L2_HANDOFF: delivered, escalated or failed."),
                     "reason_code":describe(reason_codes,
                         "Use ok for delivered/passed, spec_gap or whitelist_gap for gap_blocked, external_dep for external_blocked, tech_bug/spec_gap/env_issue for rework, human_gate for needs_human, and a non-ok reason for escalated/failed."), "report_path":text(), "artifact_version":text(), "summary":text(),
                     "details":object(json!({

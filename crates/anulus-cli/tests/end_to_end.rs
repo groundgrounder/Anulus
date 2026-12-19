@@ -953,8 +953,11 @@ fn mcp_initialize_exposes_role_contracts_without_credentials() {
                 "re-verification",
                 "inherited acceptance records",
                 "anulus_reply only for gap_blocked",
+                "mid-execution pauses",
                 "one hop maximum",
                 "anulus_record_event",
+                "Pause for the user only on hard boundaries",
+                "VERIFY needs_human as objective unverified facts",
                 "next_brief_version",
                 "plan.yaml",
             ][..],
@@ -967,6 +970,8 @@ fn mcp_initialize_exposes_role_contracts_without_credentials() {
                 "original handoff as read-only",
                 "Never call anulus_handoff again",
                 "auto_verify=true",
+                "ERR_DIRTY_WORKTREE",
+                "clean isolated worktree",
                 "anulus_report_outcome (delivered or escalated)",
             ][..],
         ),
@@ -978,7 +983,12 @@ fn mcp_initialize_exposes_role_contracts_without_credentials() {
                 "access_mode: write",
                 "brief_path: brief.md",
                 "report_path: report.md",
-                "change nothing and report gap_blocked",
+                "before starting or mid-execution",
+                "keep the current worktree intact",
+                "report gap_blocked to L2",
+                "options with trade-offs",
+                "current worktree state",
+                "Collaborate only with L2",
                 "anulus_report_outcome",
             ][..],
         ),
@@ -993,6 +1003,8 @@ fn mcp_initialize_exposes_role_contracts_without_credentials() {
                 "verify_report_path: verify.md",
                 "independent acceptance record",
                 "anulus_report_outcome",
+                "objective marker",
+                "do not instruct L2 to stop immediately",
             ][..],
         ),
         (
@@ -1050,6 +1062,8 @@ fn mcp_initialize_exposes_role_contracts_without_credentials() {
             bus_sentinel,
             "ANULUS_SESSION_TOKEN",
             "ANULUS_BUS_ADDR",
+            "change nothing and report gap_blocked",
+            "before edits",
         ] {
             assert!(
                 !instructions.contains(forbidden),
@@ -1105,6 +1119,13 @@ fn mcp_tools_list_retains_six_tools_and_describes_their_contracts() {
             assert!(!property["description"].as_str().unwrap().is_empty());
         }
     }
+    let outcome_status_desc = tools[2]["inputSchema"]["properties"]["status"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(!outcome_status_desc.contains("before edits"));
+    assert!(outcome_status_desc.contains("mid-execution"));
+    assert!(outcome_status_desc.contains("keeping the current worktree intact"));
+    assert!(outcome_status_desc.contains("objective marker"));
 }
 
 #[test]
