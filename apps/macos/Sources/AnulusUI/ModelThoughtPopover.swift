@@ -146,7 +146,7 @@ public struct ModelThoughtPopoverView: View {
     }
 }
 
-/// Permission Mode Popover (`询问` / `自动放行` / `只读`).
+/// Permission Mode Popover (`询问` / `自动放行`).
 public struct PermissionPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -203,18 +203,6 @@ public struct PermissionPopoverView: View {
                 increasedContrast: increasedContrast
             ) {
                 onSelectMode(.autoApprove)
-            }
-
-            PopoverCheckRow(
-                title: L10n.string("permission.read_only"),
-                tag: nil,
-                selected: locked || currentMode == .readOnly,
-                tooltip: L10n.string("permission.read_only"),
-                disabled: locked,
-                dark: dark,
-                increasedContrast: increasedContrast
-            ) {
-                onSelectMode(.readOnly)
             }
 
             if !canAsk && !locked {

@@ -357,7 +357,7 @@ public final class SessionStore {
         self.controls = overview.protocol.controls
         self.fallbackModel = overview.model ?? overview.requestedModel
         self.permissionMode = overview.protocol.permissionMode
-        self.permissionLocked = overview.protocol.permissionLocked || overview.role == .verify
+        self.permissionLocked = overview.protocol.permissionLocked
         self.canSwitchPermissionLive = overview.protocol.canSwitchPermissionLive
         self.sessionState = overview.protocol.state
         self.waitingReply = overview.waitingReply
@@ -421,8 +421,8 @@ public final class SessionStore {
         exited && !showsRetryOnExit && canResumeExternal
     }
 
-    public var effectivePermissionLocked: Bool {
-        permissionLocked || permissionMode == .readOnly || overview.role == .verify
+    public var isReadOnly: Bool {
+        overview.role == .verify || overview.protocol.accessMode == .readOnly
     }
 
     public var anyPopoverPresented: Bool {
@@ -530,7 +530,7 @@ public final class SessionStore {
         if self.permissionMode != next.protocol.permissionMode {
             self.permissionMode = next.protocol.permissionMode
         }
-        let nextLocked = next.protocol.permissionLocked || next.role == .verify
+        let nextLocked = next.protocol.permissionLocked
         if self.permissionLocked != nextLocked {
             self.permissionLocked = nextLocked
         }
@@ -1194,15 +1194,12 @@ public final class SessionStore {
 
     public func selectPermissionMode(_ mode: PermissionModeInfo) {
         permissionPopoverPresented = false
-        guard !effectivePermissionLocked, permissionMode != mode else { return }
+        guard !permissionLocked, permissionMode != mode else { return }
         if mode == .interactive && !canSwitchPermissionLive {
             return
         }
         guard let host else {
             permissionMode = mode
-            if mode == .readOnly {
-                permissionLocked = true
-            }
             if mode != .autoApprove {
                 revealHiddenAutoApprovals()
             }
@@ -1222,9 +1219,6 @@ public final class SessionStore {
             switch result {
             case .success:
                 self.permissionMode = mode
-                if mode == .readOnly {
-                    self.permissionLocked = true
-                }
                 if mode != .autoApprove {
                     self.revealHiddenAutoApprovals()
                 }

@@ -109,13 +109,7 @@ impl EngineDraft {
         let protocol = config.resolve_protocol(&id).unwrap_or(ProtocolKind::Acp);
         let program = config.program.clone();
         let args_text = shell_words::join(&config.protocol_args);
-        let permission_mode = if protocol == ProtocolKind::Acp
-            && config.protocol_permission_mode == Some(ProtocolPermissionMode::ReadOnly)
-        {
-            None
-        } else {
-            config.protocol_permission_mode
-        };
+        let permission_mode = config.protocol_permission_mode;
         let env_add_text = config
             .protocol_env
             .iter()
@@ -241,13 +235,7 @@ impl EngineDraft {
         config.protocol_args = protocol_args;
         config.protocol_env = protocol_env;
         config.protocol_env_unset = protocol_env_unset;
-        config.protocol_permission_mode = if self.protocol == ProtocolKind::Acp
-            && self.permission_mode == Some(ProtocolPermissionMode::ReadOnly)
-        {
-            None
-        } else {
-            self.permission_mode
-        };
+        config.protocol_permission_mode = self.permission_mode;
         if self.protocol == ProtocolKind::Acp {
             config.codex_sandbox = None;
             config.codex_approval_policy = None;
@@ -263,22 +251,12 @@ pub fn protocol_label(protocol: ProtocolKind) -> &'static str {
     }
 }
 
-pub fn permission_options(protocol: ProtocolKind) -> &'static [Option<ProtocolPermissionMode>] {
-    const ACP_OPTIONS: [Option<ProtocolPermissionMode>; 3] = [
+pub fn permission_options() -> &'static [Option<ProtocolPermissionMode>] {
+    &[
         None,
         Some(ProtocolPermissionMode::Interactive),
         Some(ProtocolPermissionMode::AutoApprove),
-    ];
-    const CODEX_OPTIONS: [Option<ProtocolPermissionMode>; 4] = [
-        None,
-        Some(ProtocolPermissionMode::Interactive),
-        Some(ProtocolPermissionMode::AutoApprove),
-        Some(ProtocolPermissionMode::ReadOnly),
-    ];
-    match protocol {
-        ProtocolKind::Acp => &ACP_OPTIONS,
-        ProtocolKind::Codex => &CODEX_OPTIONS,
-    }
+    ]
 }
 
 pub fn permission_option_label(mode: Option<ProtocolPermissionMode>) -> &'static str {
@@ -286,7 +264,6 @@ pub fn permission_option_label(mode: Option<ProtocolPermissionMode>) -> &'static
         None => text(Key::SettingsPermissionDefaultOption),
         Some(ProtocolPermissionMode::Interactive) => text(Key::ChatPermissionAsk),
         Some(ProtocolPermissionMode::AutoApprove) => text(Key::ChatPermissionAuto),
-        Some(ProtocolPermissionMode::ReadOnly) => text(Key::ChatPermissionReadOnly),
     }
 }
 

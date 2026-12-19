@@ -252,7 +252,7 @@ public enum SidebarProjection {
         let name = sessionDisplayName(session, isChild: isChild)
         let state = visualState(for: session)
         let mode = session.protocol.permissionMode
-        let isLocked = session.role == .verify || session.protocol.permissionLocked || mode == .readOnly
+        let isReadOnly = session.role == .verify || session.protocol.accessMode == .readOnly
         let unread = session.protocol.pendingInboxCount
         let cwdLeaf = directoryLeafName(for: session.cwd)
         var tipParts = [name]
@@ -260,8 +260,8 @@ public enum SidebarProjection {
             tipParts.append(cwdLeaf)
         }
         tipParts.append(state.localizedLabel)
-        if isLocked {
-            tipParts += [mode.localizedLabel, L10n.string("permission.locked_tooltip")]
+        if isReadOnly {
+            tipParts += [L10n.string("permission.read_only"), mode.localizedLabel]
         }
         if unread > 0 {
             tipParts.append(L10n.format("sidebar.unread_receipts", Int64(clamping: unread)))
@@ -272,7 +272,7 @@ public enum SidebarProjection {
             session: session,
             displayName: name,
             visualState: state,
-            isReadOnlyLocked: isLocked,
+            isReadOnlyLocked: isReadOnly,
             unreadCount: unread,
             tooltip: tooltip,
             directChildren: [],
@@ -429,7 +429,6 @@ extension PermissionModeInfo {
         switch self {
         case .interactive: L10n.string("permission.ask")
         case .autoApprove: L10n.string("permission.auto")
-        case .readOnly: L10n.string("permission.read_only")
         }
     }
 }

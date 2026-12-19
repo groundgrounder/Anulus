@@ -328,11 +328,13 @@ L3 家族已知时，宿主先选择链中第一个已知且不同家族的候�
 [ANULUS BATCH OUTCOME] batch=batch_01jf... task=TEST-01 total=2 passed=2 failed=0 reports=[reports/TEST-01-a.md,reports/TEST-01-b.md] | 摘要：2 路双盲测试全部完成，请对比裁决
 ```
 
-单作业回执的 `rework` 与 `gap_blocked` 在摘要后另附父会话规范路径和下一步操作：前者提示升版并以 `kind="rework"` 派发，后者提示调用 `anulus_reply(action="resume" 或 "abort")`（当前宿主提示文案尚未额外写出保留工作树与协作包要点，实际执行语义以本协议及 `level2-core` / `level3-core` 为准）。回执头和并行批汇总格式保持兼容。
+单作业回执的 `rework` 与 `gap_blocked` 在摘要后另附父会话规范路径和下一步操作：前者提示升版并以 `kind="rework"` 派发，后者提示调用 `anulus_reply(action="resume" 或 "abort")`。回执头和并行批汇总格式保持兼容。
 
 ## 9. 结构化审批、权限与观测
 
 - **原生审批闭环**：结构化会话直接转发原生 `ApprovalRequested` 与 `ApprovalResolved`。宿主通过 `decide_approval` 回应指定会话的指定请求，通过 `cancel_turn` 取消当前回合（与终止整个会话分离）；桌面前端以消息流内行内审批行交互并在解析后原地收拢，侧栏「待确认」状态灯由 `protocol.pending_approvals` 实时驱动。订阅接口原子返回有界历史与实时事件，已退出会话仍可读取保留历史并在引擎声明 `load_session` / `resume_session` 能力时支持冷恢复。
-- **权限与只读沙盒**：Codex 使用 `thread/start` 或 `thread/resume` 的沙盒与审批策略；只读作业默认使用 `read-only` 与 `never`，可由引擎显式配置覆盖。ACP 作业通过 `protocol_read_only_args`（可回落 `read_only_args`）配合目录读锁；对隔离环境或显式启用 `enforce_landlock = true` 的引擎，宿主以 Linux Landlock 仅允许写入会话运行目录和预留报告、证据目录。模型参数支持经 `protocol_model_arg`（可回落 `model_arg`）或协议 RPC 传递。
-- **状态与可观测性**：`anulus_status` 返回结构化会话的协议类型、状态、待审批 ID、待发队列数、活动回合、已协商能力、`engine_session_id` 与退出信息。执行账本只采用引擎确认的模型，优先使用最近回合确认值，其次使用会话确认值；调度请求模型单列为 `requested_model`，未知模型保持空值。
+- **权限与只读沙盒**。会话的写入范围 `access_mode` 为 `write` 或 `read_only`，启动后固定。审批策略有 `interactive`（每次询问）与 `auto_approve`（自动放行）两档。派发的 L3 与 VERIFY 继承父会话当前的审批策略，父会话不可用时使用引擎默认值。ACP 支持实时切换，Codex 以启动时的 `approvalPolicy` 决定能否切换到询问。旧配置中的 `protocol_permission_mode = "read_only"` 读取为 `interactive`。
+- **引擎沙盒**。Codex 通过 `thread/start` 或 `thread/resume` 启动。无预留可写目录的只读会话使用 `read-only` 沙盒，自动放行时使用 `never`，每次询问时使用引擎配置中的非 `never` 策略或 `on-request`。有预留报告与证据目录的只读作业默认使用 `workspace-write`、`writable_roots` 与 `on-request`，也接受引擎显式配置。ACP 使用 `protocol_read_only_args`（可回落 `read_only_args`）。Linux Landlock 启用时，仅允许 ACP 写入会话运行目录和位于目标目录之外的预留报告、证据目录。模型参数可经 `protocol_model_arg`（可回落 `model_arg`）或协议 RPC 传递。
+- **只读作业校验**。ACP 的编辑、删除、移动审批和 Codex 的文件变更审批必须提供目标路径，且所有规范化路径均须位于预留可写目录内，否则直接拒绝。命令执行及其他审批遵循会话策略。宿主在只读作业和 VERIFY 启动前记录目标 Git 工作树的 HEAD 与状态，排除预留报告文件、证据目录和 Git 忽略的构建产物。受理回执时发现变更会返回 `ERR_DIRTY_WORKTREE`。终态落账前再次校验，发现变更则记录为 `failed` 与 `scope_conflict`。非 Git 目录跳过 Git 校验。
+- **状态与可观测性**：`anulus_status` 返回结构化会话的协议类型、写入范围、状态、待审批 ID、待发队列数、活动回合、已协商能力、`engine_session_id` 与退出信息。执行账本只采用引擎确认的模型，优先使用最近回合确认值，其次使用会话确认值；调度请求模型单列为 `requested_model`，未知模型保持空值。
 - **用量口径**：用量按作用域去重。会话累计（`UsageScope::Session`）采用按字段合并的最新快照（新快照缺项保留先前已确认值）；回合用量仅保留每回合最新快照后求和；未声明作用域的数据按回合或最新快照保留。缺失分项保持空值，支持缓存写入 token，USD 费用按引擎报告值记录。结构化会话在完成回执所在回合后提交终态账本，以收齐最后一笔用量。

@@ -622,12 +622,6 @@ impl SettingsController {
                     let mut drafts = this.drafts.borrow_mut();
                     if let Some(draft) = drafts.iter_mut().find(|d| d.key == key) {
                         draft.protocol = protocol;
-                        if protocol == ProtocolKind::Acp
-                            && draft.permission_mode
-                                == Some(anulus_core::ProtocolPermissionMode::ReadOnly)
-                        {
-                            draft.permission_mode = None;
-                        }
                     }
                 }
                 this.sync_protocol_dependent_controls();
@@ -700,7 +694,7 @@ impl SettingsController {
                 };
                 let mut drafts = this.drafts.borrow_mut();
                 if let Some(draft) = drafts.iter_mut().find(|d| d.key == key) {
-                    let options = permission_options(draft.protocol);
+                    let options = permission_options();
                     let selected = combo.selected() as usize;
                     if let Some(&mode) = options.get(selected) {
                         draft.permission_mode = mode;
@@ -1024,7 +1018,7 @@ impl SettingsController {
         };
 
         self.syncing_form.set(true);
-        let options = permission_options(draft.protocol);
+        let options = permission_options();
         let labels: Vec<&str> = options
             .iter()
             .map(|&mode| permission_option_label(mode))

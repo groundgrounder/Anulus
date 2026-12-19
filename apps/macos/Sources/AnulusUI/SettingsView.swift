@@ -1237,13 +1237,11 @@ public struct SettingsView: View {
 public enum PermissionPickerChoice: String, Hashable, Sendable {
     case interactive
     case autoApprove
-    case readOnly
 
     public init(from mode: PermissionModeInfo?) {
         switch mode {
         case nil, .interactive: self = .interactive
         case .autoApprove: self = .autoApprove
-        case .readOnly: self = .readOnly
         }
     }
 
@@ -1251,7 +1249,6 @@ public enum PermissionPickerChoice: String, Hashable, Sendable {
         switch self {
         case .interactive: return .interactive
         case .autoApprove: return .autoApprove
-        case .readOnly: return .readOnly
         }
     }
 
@@ -1259,16 +1256,10 @@ public enum PermissionPickerChoice: String, Hashable, Sendable {
         switch self {
         case .interactive: return L10n.string("permission.ask")
         case .autoApprove: return L10n.string("permission.auto")
-        case .readOnly: return L10n.string("permission.read_only")
         }
     }
 
-    public static func availableChoices(for protocolKind: ProtocolKindInfo) -> [PermissionPickerChoice] {
-        switch protocolKind {
-        case .acp:
-            return [.interactive, .autoApprove]
-        case .codex:
-            return [.interactive, .autoApprove, .readOnly]
-        }
+    public static func availableChoices(for _: ProtocolKindInfo) -> [PermissionPickerChoice] {
+        [.interactive, .autoApprove]
     }
 }

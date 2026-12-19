@@ -332,23 +332,26 @@ struct AnulusCoreSmokeTests {
         )
         var workspaces = try host.configuredWorkspaces()
         workspaces.level3 = [ExecutionWorkspaceConfigEntryInfo(id: "checkout", path: "~/checkout", level2: HostFixture.workspace)]
-        _ = try host.saveAllSettings(settings: settings, workspaces: workspaces, engines: host.configuredEngines())
-        let cases: [(PermissionModeInfo, String, PermissionModeInfo, Bool)] = [
-            (PermissionModeInfo.autoApprove, "write", PermissionModeInfo.autoApprove, false),
-            (.interactive, "write", .interactive, false),
-            (.autoApprove, "read_only", .interactive, true),
-        ]
-        for (index, (mode, access, expected, locked)) in cases.enumerated() {
-            try host.setSessionPermissionMode(sessionId: session, mode: mode)
-            let task = "SAMPLE"
-            let report = "reports/SAMPLE-\(index).md"
-            let arguments: [String: String] = [
-                "role": "L3", "task_id": task, "brief_version": "v1",
-                "execution_cwd": fixture.root.appending(path: "checkout/case-\(index)").path,
-                "access_mode": access, "batch_id": "test-batch", "report_path": report,
-            ]
-            let encoded = try JSONSerialization.data(withJSONObject: ["anulus_dispatch", arguments])
-            try host.submitTurn(sessionId: session, text: "MCP " + String(decoding: encoded, as: UTF8.self))
+        var engines = try host.configuredEngines()
+        var verifier = try #require(engines.first)
+        verifier.id = "verifier"
+        verifier.defaultFamily = "verifier-family"
+        engines.append(verifier)
+        var profiles = try host.configuredProfiles()
+        profiles.removeAll { $0.id == "verify" }
+        profiles.append(ProfileConfigEntryInfo(id: "verify", candidates: [
+            ProfileCandidateConfigInfo(engine: "verifier", model: nil, modelFamily: nil, thoughtLevel: nil),
+        ]))
+        _ = try host.saveFullSettings(settings: settings, workspaces: workspaces, engines: engines, profiles: profiles)
+        try FileManager.default.createDirectory(at: project.appending(path: "reports"), withIntermediateDirectories: true)
+
+        func submitMcp(_ name: String, _ arguments: [String: Any], in sessionId: String) throws {
+            let encoded = try JSONSerialization.data(withJSONObject: [name, arguments])
+            try host.submitTurn(sessionId: sessionId, text: "MCP " + String(decoding: encoded, as: UTF8.self))
+        }
+
+        func dispatch(_ arguments: [String: Any]) throws -> SessionOverviewInfo {
+            try submitMcp("anulus_dispatch", arguments, in: session)
             let deadline = ContinuousClock.now + .seconds(8)
             var response = ""
             repeat {
@@ -357,14 +360,76 @@ struct AnulusCoreSmokeTests {
                 }.joined()
             } while !response.contains("RESULT ") && ContinuousClock.now < deadline
             let pending = try host.overview().pendingDispatches
-            let job = try #require(pending.first, "Dispatch \(index) response: \(response)")
+            let job = try #require(pending.first, "Dispatch response: \(response)")
             _ = try host.confirmDispatch(jobId: job.jobId, allow: true)
             let sessions = try host.overview().sessions
-            let child = try #require(sessions.first { $0.jobId == job.jobId })
-            #expect(child.briefVersion == "v1")
-            #expect(child.protocol.permissionMode == expected)
-            #expect(child.protocol.permissionLocked == locked)
+            return try #require(sessions.first { $0.jobId == job.jobId })
         }
+
+        let cases: [(PermissionModeInfo, String, AccessModeInfo)] = [
+            (.autoApprove, "write", .write),
+            (.interactive, "write", .write),
+            (.autoApprove, "read_only", .readOnly),
+        ]
+        for (index, (mode, access, expectedAccess)) in cases.enumerated() {
+            try host.setSessionPermissionMode(sessionId: session, mode: mode)
+            let task = "SAMPLE"
+            let report = "reports/SAMPLE-\(index).md"
+            let arguments: [String: Any] = [
+                "role": "L3", "task_id": task, "brief_version": "v1",
+                "execution_cwd": fixture.root.appending(path: "checkout/case-\(index)").path,
+                "access_mode": access, "batch_id": "test-batch", "report_path": report,
+                "auto_verify": false,
+            ]
+            let child = try dispatch(arguments)
+            #expect(child.briefVersion == "v1")
+            #expect(child.protocol.permissionMode == mode)
+            #expect(child.protocol.accessMode == expectedAccess)
+            #expect(!child.protocol.permissionLocked)
+            if expectedAccess == .readOnly {
+                try fixture.waitForState(.ready, host: host, session: child.sessionId)
+                for next in [PermissionModeInfo.interactive, .autoApprove] {
+                    try host.setSessionPermissionMode(sessionId: child.sessionId, mode: next)
+                    let current = try #require(try host.sessionProtocol(sessionId: child.sessionId))
+                    #expect(current.permissionMode == next)
+                    #expect(current.accessMode == .readOnly)
+                }
+            }
+        }
+
+        try Data(brief.utf8).write(to: project.appending(path: "prompts/REVIEW-v1.md"))
+        let reviewCheckout = fixture.root.appending(path: "checkout/review")
+        try FileManager.default.createDirectory(at: reviewCheckout, withIntermediateDirectories: true)
+        let delivered = try dispatch([
+            "role": "L3", "task_id": "REVIEW", "brief_version": "v1",
+            "execution_cwd": reviewCheckout.path,
+            "auto_verify": false,
+        ])
+        let deliveredId = try #require(delivered.jobId)
+        let childStream = try host.subscribeSessionEvents(sessionId: delivered.sessionId)
+        try fixture.waitForState(.ready, host: host, session: delivered.sessionId)
+        try Data("# Sample delivery\n".utf8).write(to: project.appending(path: "reports/REVIEW-v1.md"))
+        try submitMcp("anulus_report_outcome", [
+            "job_id": deliveredId, "status": "delivered", "reason_code": "ok",
+            "artifact_version": "sample", "summary": "Sample delivery",
+        ], in: delivered.sessionId)
+        let outcomeDeadline = ContinuousClock.now + .seconds(8)
+        var receivedOutcome = false
+        repeat {
+            receivedOutcome = try eventsThroughFinish(childStream).contains {
+                if case let .textDelta(_, _, text) = $0 { text.contains("RESULT ") } else { false }
+            }
+        } while !receivedOutcome && ContinuousClock.now < outcomeDeadline
+        try #require(receivedOutcome)
+        try fixture.waitForState(.exited, host: host, session: delivered.sessionId)
+        let checked = try dispatch([
+            "role": "VERIFY", "task_id": "REVIEW", "brief_version": "v1",
+            "execution_cwd": delivered.cwd, "parent_job_id": deliveredId, "profile": "verify",
+        ])
+        #expect(checked.role == .verify)
+        #expect(checked.protocol.accessMode == .readOnly)
+        #expect(checked.protocol.permissionMode == .autoApprove)
+        #expect(!checked.protocol.permissionLocked)
     }
 
     @Test

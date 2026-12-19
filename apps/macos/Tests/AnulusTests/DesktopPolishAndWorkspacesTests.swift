@@ -74,6 +74,7 @@ struct DesktopPolishAndWorkspacesTests {
                 pendingInboxCount: 0,
                 queuedUserTurns: [],
                 permissionMode: permissionMode,
+                accessMode: role == .verify ? .readOnly : .write,
                 permissionLocked: permissionLocked,
                 canSwitchPermissionLive: !permissionLocked,
                 controls: controls ?? makeControls(),
@@ -152,8 +153,8 @@ struct DesktopPolishAndWorkspacesTests {
             parentId: "s-l2",
             batchId: "batch-v",
             state: .running,
-            permissionMode: .readOnly,
-            permissionLocked: true
+            permissionMode: .autoApprove,
+            permissionLocked: false
         )
         let verifyB = makeSession(
             id: "s-ver-b",
@@ -167,8 +168,8 @@ struct DesktopPolishAndWorkspacesTests {
             parentId: "s-l2",
             batchId: "batch-v",
             state: .exited,
-            permissionMode: .readOnly,
-            permissionLocked: true,
+            permissionMode: .autoApprove,
+            permissionLocked: false,
             exit: SessionExitInfo(exitCode: 0, signal: nil)
         )
 
@@ -219,7 +220,7 @@ struct DesktopPolishAndWorkspacesTests {
         ])
         #expect(batch.children.allSatisfy { !$0.displayName.contains("vv") })
         #expect(batch.children[0].tooltip.contains("Anulus-verify-a"))
-        #expect(batch.children[0].tooltip.contains(L10n.string("permission.locked_tooltip")))
+        #expect(batch.children[0].tooltip.contains(L10n.string("permission.read_only")))
 
         // Selecting a worktree child updates right inspector display name to actual cwd leaf,
         // and returnToParentSession navigates cleanly back to parent L2.
@@ -935,7 +936,7 @@ struct DesktopPolishAndWorkspacesTests {
     func a4PermissionsAndWorkspacesEndToEnd() async throws {
         // 1. Permission picker options and nil -> .interactive mapping.
         #expect(PermissionPickerChoice.availableChoices(for: .acp) == [.interactive, .autoApprove])
-        #expect(PermissionPickerChoice.availableChoices(for: .codex) == [.interactive, .autoApprove, .readOnly])
+        #expect(PermissionPickerChoice.availableChoices(for: .codex) == [.interactive, .autoApprove])
         #expect(PermissionPickerChoice(from: nil) == .interactive)
         #expect(LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=settings-workspaces"]).inspectScene == .settingsWorkspaces)
 

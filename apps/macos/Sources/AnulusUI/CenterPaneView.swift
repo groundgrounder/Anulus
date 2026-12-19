@@ -393,7 +393,7 @@ private struct SessionTimelineStreamView: View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 14) {
-                    if session.effectivePermissionLocked {
+                    if session.isReadOnly {
                         readOnlyNoticeStrip
                     }
 
@@ -505,7 +505,7 @@ private struct SessionTimelineStreamView: View {
             AssistantTurnRowView(
                 model: model,
                 engineName: session.overview.engine,
-                isReadOnlyVerify: session.overview.role == .verify,
+                isReadOnlyVerify: session.isReadOnly,
                 baseDir: session.overview.cwd,
                 dark: dark,
                 increasedContrast: increasedContrast,
@@ -866,21 +866,19 @@ private struct DockedComposerView: View {
     }
 
     private var permissionPillButton: some View {
-        let locked = session.effectivePermissionLocked
+        let locked = session.permissionLocked
         let mode = session.permissionMode
         let label = mode.localizedLabel
         let symbol: String = {
             switch mode {
             case .interactive: return "shield"
             case .autoApprove: return "bolt.shield"
-            case .readOnly: return "lock.shield"
             }
         }()
         let tint: Color = {
             switch mode {
             case .interactive: return .secondary
             case .autoApprove: return ChromePalette.amber(dark: dark)
-            case .readOnly: return Color.accentColor
             }
         }()
         let tooltip = locked
@@ -897,10 +895,10 @@ private struct DockedComposerView: View {
                 Text(label)
                     .font(.system(size: 11.5, weight: .medium))
                     .lineLimit(1)
-                if locked && mode != .readOnly {
+                if locked {
                     Image(systemName: "lock")
                         .font(.system(size: 8.5, weight: .semibold))
-                } else if !locked {
+                } else {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .opacity(0.75)

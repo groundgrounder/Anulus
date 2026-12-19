@@ -29,7 +29,6 @@ use std::{
 struct SessionLaunchMeta {
     profile: String,
     proxy_override: ProxyOverride,
-    permission_mode: Option<ProtocolPermissionMode>,
     known_external_id: Option<EngineSessionId>,
 }
 
@@ -647,7 +646,6 @@ impl Window {
         let meta = SessionLaunchMeta {
             profile,
             proxy_override: ProxyOverride::FollowRules,
-            permission_mode: None,
             known_external_id: external_id.map(EngineSessionId),
         };
         let history_id = entry.session_id.clone();
@@ -698,17 +696,8 @@ impl Window {
     }
 
     fn render(self: &Rc<Self>, overview: HostOverview) {
-        {
-            let mut metas = self.launch_meta.borrow_mut();
-            for session in &overview.sessions {
-                self.stage.sync_overview(session);
-                if let Some(meta) = metas.get_mut(&session.session_id)
-                    && !session.protocol.permission_locked
-                {
-                    meta.permission_mode =
-                        resolve_latest_permission_mode(session, meta.permission_mode);
-                }
-            }
+        for session in &overview.sessions {
+            self.stage.sync_overview(session);
         }
         *self.overview.borrow_mut() = Some(overview);
         let request = self.selecting.borrow().clone();
@@ -892,10 +881,7 @@ impl Window {
             .as_ref()
             .map(|m| m.proxy_override.clone())
             .unwrap_or(ProxyOverride::FollowRules);
-        let permission_mode = resolve_latest_permission_mode(
-            session,
-            saved_meta.as_ref().and_then(|m| m.permission_mode),
-        );
+        let permission_mode = resolve_latest_permission_mode(session);
         let known_external = target.external_id.clone().or_else(|| {
             saved_meta
                 .as_ref()
@@ -921,7 +907,6 @@ impl Window {
         let next_meta = SessionLaunchMeta {
             profile: profile.clone(),
             proxy_override: proxy_override.clone(),
-            permission_mode,
             known_external_id: known_external.clone(),
         };
         let session_id = target.session_id.clone();
@@ -993,10 +978,7 @@ impl Window {
             .as_ref()
             .map(|m| m.proxy_override.clone())
             .unwrap_or(ProxyOverride::FollowRules);
-        let permission_mode = resolve_latest_permission_mode(
-            session,
-            saved_meta.as_ref().and_then(|m| m.permission_mode),
-        );
+        let permission_mode = resolve_latest_permission_mode(session);
         let mut request = SessionRequest::new(session.role, session.workspace.clone(), profile);
         request.label = session.label.clone();
         request.model_override = session.requested_model.clone();
@@ -1022,7 +1004,6 @@ impl Window {
         let meta = SessionLaunchMeta {
             profile: request.profile.clone(),
             proxy_override: request.proxy_override.clone(),
-            permission_mode: request.permission_mode,
             known_external_id: Some(external_id.clone()),
         };
         self.worker.call::<Outcome<String>>(
@@ -1275,7 +1256,6 @@ impl Window {
                 let meta = SessionLaunchMeta {
                     profile: chosen_profile,
                     proxy_override: request.proxy_override.clone(),
-                    permission_mode: request.permission_mode,
                     known_external_id: None,
                 };
                 dialog.close();
@@ -1361,7 +1341,6 @@ pub(crate) fn resolve_session_profile(
 
 pub(crate) fn resolve_latest_permission_mode(
     session: &anulus_core::SessionOverview,
-    saved: Option<ProtocolPermissionMode>,
 ) -> Option<ProtocolPermissionMode> {
     if session.protocol.permission_locked {
         return None;
@@ -1369,12 +1348,6 @@ pub(crate) fn resolve_latest_permission_mode(
     match session.protocol.permission_mode {
         PermissionMode::Interactive => Some(ProtocolPermissionMode::Interactive),
         PermissionMode::AutoApprove => Some(ProtocolPermissionMode::AutoApprove),
-        PermissionMode::ReadOnly => match session.protocol.protocol {
-            anulus_core::ProtocolKind::Codex => Some(ProtocolPermissionMode::ReadOnly),
-            anulus_core::ProtocolKind::Acp => {
-                saved.filter(|mode| *mode != ProtocolPermissionMode::ReadOnly)
-            }
-        },
     }
 }
 

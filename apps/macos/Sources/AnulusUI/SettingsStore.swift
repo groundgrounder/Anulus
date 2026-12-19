@@ -107,15 +107,6 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
         let inferredProtocol: ProtocolKindInfo = entry.protocol
             ?? (entry.adapter == .codex || entry.id.lowercased() == "codex"
             || URL(fileURLWithPath: entry.program).lastPathComponent.lowercased() == "codex" ? .codex : .acp)
-        let effectivePermission: PermissionModeInfo = {
-            guard let mode = entry.protocolPermissionMode else {
-                return .interactive
-            }
-            if inferredProtocol == .acp && mode == .readOnly {
-                return .interactive
-            }
-            return mode
-        }()
         let sortedEnv = entry.protocolEnv.keys.sorted().map { key in
             EnvEntryDraft(key: key, value: entry.protocolEnv[key] ?? "")
         }
@@ -124,7 +115,7 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
             protocolKind: inferredProtocol,
             program: entry.program,
             argsText: formatShellArguments(args: entry.protocolArgs),
-            permissionMode: effectivePermission,
+            permissionMode: entry.protocolPermissionMode ?? .interactive,
             envEntries: sortedEnv,
             envUnsetText: entry.protocolEnvUnset.joined(separator: "\n"),
             protocolReadOnlyArgsText: formatShellArguments(args: entry.protocolReadOnlyArgs),
@@ -232,13 +223,6 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
             }
         }
 
-        let effectivePermission: PermissionModeInfo = {
-            if protocolKind == .acp && permissionMode == .readOnly {
-                return .interactive
-            }
-            return permissionMode
-        }()
-
         return EngineConfigEntryInfo(
             id: trimmedId,
             program: trimmedProgram,
@@ -254,7 +238,7 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
             protocolModelArg: base.protocolModelArg,
             protocolEnv: envMap,
             protocolEnvUnset: envUnset,
-            protocolPermissionMode: effectivePermission,
+            protocolPermissionMode: permissionMode,
             codexSandbox: protocolKind == .acp ? nil : base.codexSandbox,
             codexApprovalPolicy: protocolKind == .acp ? nil : base.codexApprovalPolicy
         )
@@ -834,9 +818,6 @@ public final class SettingsStore {
         guard let idx = selectedDraftIndex else { return }
         let oldProgram = drafts[idx].program
         mutate(&drafts[idx])
-        if drafts[idx].protocolKind == .acp && drafts[idx].permissionMode == .readOnly {
-            drafts[idx].permissionMode = .interactive
-        }
         errorMessage = nil
         if drafts[idx].program != oldProgram {
             scheduleCommandProbe(immediate: false)

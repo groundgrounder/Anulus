@@ -37,6 +37,7 @@ struct SidebarAndControlsTests {
         unread: UInt64 = 0,
         permissionLocked: Bool = false,
         permissionMode: PermissionModeInfo = .interactive,
+        accessMode: AccessModeInfo? = nil,
         exit: SessionExitInfo? = nil
     ) -> SessionOverviewInfo {
         SessionOverviewInfo(
@@ -65,6 +66,7 @@ struct SidebarAndControlsTests {
                 pendingInboxCount: unread,
                 queuedUserTurns: [],
                 permissionMode: permissionMode,
+                accessMode: accessMode ?? (role == .verify ? .readOnly : .write),
                 permissionLocked: permissionLocked,
                 canSwitchPermissionLive: !permissionLocked,
                 controls: makeControls(),
@@ -84,8 +86,8 @@ struct SidebarAndControlsTests {
         let l1 = makeSession(id: "s-l1", role: .l1, workspace: "global", state: .ready)
         let l2 = makeSession(id: "s-l2", role: .l2Interactive, workspace: "app", state: .running, unread: 2)
         let directL3 = makeSession(id: "s-l3-direct", role: .l3, workspace: "app/code", parentId: "s-l2", taskId: "TASK-01", state: .running)
-        let v1 = makeSession(id: "s-v1", role: .verify, workspace: "app/code", parentId: "s-l2", batchId: "b-ver", taskId: "TASK-02", state: .awaitingApproval, pendingApprovals: [1], permissionLocked: true, permissionMode: .readOnly)
-        let v2 = makeSession(id: "s-v2", role: .verify, workspace: "app/code", parentId: "s-l2", batchId: "b-ver", taskId: "TASK-02", state: .exited, permissionLocked: true, permissionMode: .readOnly, exit: SessionExitInfo(exitCode: 0, signal: nil))
+        let v1 = makeSession(id: "s-v1", role: .verify, workspace: "app/code", parentId: "s-l2", batchId: "b-ver", taskId: "TASK-02", state: .awaitingApproval, pendingApprovals: [1], permissionMode: .autoApprove)
+        let v2 = makeSession(id: "s-v2", role: .verify, workspace: "app/code", parentId: "s-l2", batchId: "b-ver", taskId: "TASK-02", state: .exited, permissionMode: .autoApprove, exit: SessionExitInfo(exitCode: 0, signal: nil))
         let p1 = makeSession(id: "s-p1", role: .l3, workspace: "app/code", parentId: "s-l2", batchId: "b-par", taskId: "TASK-03", waitingReply: true)
         let p2 = makeSession(id: "s-p2", role: .l3, workspace: "app/code", parentId: "s-l2", batchId: "b-par", taskId: "TASK-03", state: .running)
         let manualL3 = makeSession(id: "s-l3-man", role: .l3, workspace: "app/code", state: .ready)
@@ -221,30 +223,25 @@ struct SidebarAndControlsTests {
         #expect(!EscapeRoutePolicy.shouldCancelTurn(EscapeRoutingContext(isUnmodifiedEscape: true, canCancelTurn: false)))
     }
 
-    @Test("Permission switching respects VERIFY read-only hard lock")
-    func permissionHardLockForVerify() {
-        let verifySession = makeSession(
-            id: "s-ver",
-            role: .verify,
-            workspace: "app/code",
-            permissionLocked: true,
-            permissionMode: .readOnly
-        )
-        let store = SessionStore(overview: verifySession, host: nil)
-        #expect(store.effectivePermissionLocked)
-        store.selectPermissionMode(.autoApprove)
-        #expect(store.permissionMode == .readOnly)
-        store.selectPermissionMode(.interactive)
-        #expect(store.permissionMode == .readOnly)
+    @Test("Read-only access keeps its badge when the approval strategy changes")
+    func readOnlyAccessAndApprovalStrategy() {
+        for role in [RoleInfo.verify, .l3] {
+            let session = makeSession(id: "read-only", role: role, workspace: "app/code", accessMode: .readOnly)
+            let store = SessionStore(overview: session, host: nil)
+            #expect(store.isReadOnly)
+            #expect(!store.permissionLocked)
+            store.selectPermissionMode(.autoApprove)
+            #expect(store.permissionMode == .autoApprove)
+            store.selectPermissionMode(.interactive)
+            #expect(store.permissionMode == .interactive)
+            #expect(store.isReadOnly)
+        }
 
-        let interactiveSession = makeSession(id: "s-l2", role: .l2Interactive, workspace: "app")
-        let interactiveStore = SessionStore(overview: interactiveSession, host: nil)
-        #expect(!interactiveStore.effectivePermissionLocked)
-        interactiveStore.selectPermissionMode(.autoApprove)
-        #expect(interactiveStore.permissionMode == .autoApprove)
-        interactiveStore.selectPermissionMode(.readOnly)
-        #expect(interactiveStore.permissionMode == .readOnly)
-        #expect(interactiveStore.effectivePermissionLocked)
+        let session = makeSession(id: "locked", role: .l3, workspace: "app/code", permissionLocked: true)
+        let store = SessionStore(overview: session, host: nil)
+        store.selectPermissionMode(.autoApprove)
+        #expect(store.permissionMode == .interactive)
+        #expect(!store.isReadOnly)
     }
 
     @Test("ErrorLocalizer maps all runtime codes to humanized copy without leaking raw details")
@@ -687,7 +684,7 @@ struct SidebarAndControlsTests {
         let child = makeSession(id: "child", role: .l3, workspace: l3.id, parentId: handoff.sessionId)
         let verifier = makeSession(
             id: "verify", role: .verify, workspace: l3.id, parentId: handoff.sessionId,
-            batchId: "batch", state: .awaitingApproval, permissionLocked: true, permissionMode: .interactive
+            batchId: "batch", state: .awaitingApproval
         )
         let exited = makeSession(id: "exited", role: .l3, workspace: l3.id, state: .exited)
         var overview = AppStore.emptyOverview
@@ -708,7 +705,7 @@ struct SidebarAndControlsTests {
         let verifyNode = try #require(nodes.first { $0.id == verifier.sessionId })
         #expect(verifyNode.isReadOnlyLocked)
         #expect(verifyNode.tooltip.contains(verifier.protocol.permissionMode.localizedLabel))
-        #expect(!verifyNode.tooltip.contains(L10n.string("permission.read_only")))
+        #expect(verifyNode.tooltip.contains(L10n.string("permission.read_only")))
 
         app.openHistoryPopover(for: l2A.id)
         app.leftSidebarVisible = false
@@ -718,9 +715,9 @@ struct SidebarAndControlsTests {
         oldSelection.permissionPopoverPresented = true
         app.selectSession(verifier.sessionId)
         #expect(!oldSelection.anyPopoverPresented)
-        #expect(app.activeSession?.effectivePermissionLocked == true)
+        #expect(app.activeSession?.isReadOnly == true)
         app.activeSession?.selectPermissionMode(.autoApprove)
-        #expect(app.activeSession?.permissionMode == .interactive)
+        #expect(app.activeSession?.permissionMode == .autoApprove)
 
         app.selectSession(exited.sessionId)
         overview.sessions.removeLast()

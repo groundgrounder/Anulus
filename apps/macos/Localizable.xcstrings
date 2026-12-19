@@ -303,8 +303,8 @@
     },
     "chat.readonly.notice": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "The session’s permission mode is locked mode. Writes to the checkout directory are disabled." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "当前会话的权限模式已锁定，目标代码目录不可写入，完成后经回执唤醒上级。" } }
+        "en": { "stringUnit": { "state": "translated", "value": "The checkout is read-only for this session." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "此会话对目标代码目录拥有只读访问权限。" } }
       }
     },
     "chat.session.exited": {

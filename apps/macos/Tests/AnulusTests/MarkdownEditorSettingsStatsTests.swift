@@ -1442,8 +1442,9 @@ struct MarkdownEditorSettingsStatsTests {
                 pendingApprovals: state == .awaitingApproval ? [1] : [],
                 pendingInboxCount: 0,
                 queuedUserTurns: [],
-                permissionMode: role == .verify ? .readOnly : .interactive,
-                permissionLocked: role == .verify,
+                permissionMode: .interactive,
+                accessMode: role == .verify ? .readOnly : .write,
+                permissionLocked: false,
                 canSwitchPermissionLive: role != .verify,
                 controls: SessionControlsInfo(
                     models: [],

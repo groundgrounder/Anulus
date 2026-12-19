@@ -6,6 +6,56 @@ import Testing
 @Suite("Offline Protocol Host End-to-End")
 @MainActor
 struct OfflineProtocolEndToEndTests {
+    @Test("Live Codex tool titles and output reach the chat timeline")
+    func liveCodexToolTimeline() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let fixture = try OfflineHostFixture(protocolKind: "codex")
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let app = AppStore(launchOptions: LaunchOptions(
+            configPath: fixture.config.path, dataDir: fixture.dataDir.path, homeDir: fixture.root.path
+        ))
+        defer { app.shutdown() }
+        app.attachOpenedHost(host, choices: try host.choices(), initialOverview: try host.overview())
+        let id = try host.openSession(request: fixture.request)
+        await app.refreshOverview()
+        app.selectSession(id)
+        let session = try #require(app.activeSession)
+        try await waitUntil(timeout: .seconds(8)) { session.isReady }
+        session.composerText = "DEMO_CODEX_TOOLS"
+        #expect(session.submitComposerPrompt())
+
+        var turn: AssistantTurnModel?
+        try await waitUntil(timeout: .seconds(8)) {
+            turn = session.timeline.compactMap {
+                if case let .assistant(model) = $0, !model.isStreaming,
+                   model.text.contains("The sample checks are complete.") {
+                    return model
+                }
+                return nil
+            }.last
+            return turn != nil
+        }
+        let observed = try #require(turn)
+        let tools = observed.steps.compactMap { step -> TraceStepModel.ToolStep? in
+            if case let .tool(tool) = step { return tool }
+            return nil
+        }
+        #expect(tools.map(\.title) == ["cargo test", "src/lib.rs", "read_report", "Rust documentation"])
+        #expect(tools.map(\.output) == ["3 tests passed", "+ pub mod report;", "Report loaded", ""])
+
+        if let path = ProcessInfo.processInfo.environment["ANULUS_CODEX_TIMELINE_SNAPSHOT"] {
+            let window = mountTestWindow(CenterPaneView(store: app))
+            defer { window.close() }
+            if !observed.traceExpanded { session.toggleTraceGroup(turnItemId: observed.id) }
+            for step in observed.steps {
+                session.toggleTraceStep(turnItemId: observed.id, stepId: step.id)
+            }
+            await pumpTestWindow(window)
+            try await SnapshotRunner.captureWindowComposite(window: window, to: path)
+        }
+    }
+
     @Test("Full end-to-end session lifecycle: streaming, approvals, queue withdraw, redaction, path jump, close guard, and cross-restart recovery")
     func fullOfflineProtocolLifecycle() async throws {
         TestWindowSupport.ensureBackgroundHost()
@@ -247,7 +297,7 @@ private final class OfflineHostFixture {
         )
     }
 
-    init() throws {
+    init(protocolKind: String = "acp") throws {
         repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
             url.deletingLastPathComponent()
         }
@@ -298,8 +348,8 @@ private final class OfflineHostFixture {
         program = "example-agent"
         adapter = "generic"
         home_mode = "isolated"
-        protocol = "acp"
-        protocol_args = ["-u", "\(mockDst.path)", "acp", "desktop", "--ffi", "--cred-dir", "\(root.appending(path: "credentials").path)"]
+        protocol = "\(protocolKind)"
+        protocol_args = ["-u", "\(mockDst.path)", "\(protocolKind)", "desktop", "--ffi", "--cred-dir", "\(root.appending(path: "credentials").path)"]
         read_only_args = ["--legacy-read"]
         protocol_read_only_args = ["--readonly"]
         model_arg = "--model"

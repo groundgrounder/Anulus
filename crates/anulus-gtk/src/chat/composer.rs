@@ -695,37 +695,22 @@ impl ChatComposer {
 
         // Permission mode shield button (live-switchable while running unless locked/exited/not-ready).
         let mode = self.permission_mode.get();
-        let locked = self.permission_locked.get() || mode == PermissionMode::ReadOnly;
+        let locked = self.permission_locked.get();
         self.perm_btn.remove_css_class("perm-auto");
         self.perm_btn.remove_css_class("perm-readonly");
-        let (perm_text, icon_name, tooltip) = if locked {
-            self.perm_btn.add_css_class("perm-readonly");
-            (
-                text(Key::ChatPermissionReadOnly),
-                "security-high-symbolic",
-                text(Key::ChatPermissionLockedTooltip).to_owned(),
-            )
-        } else if mode == PermissionMode::AutoApprove {
-            self.perm_btn.add_css_class("perm-auto");
-            (
-                text(Key::ChatPermissionAuto),
-                "security-medium-symbolic",
-                format!(
-                    "{}：{}",
-                    text(Key::ChatPermissionLabel),
-                    text(Key::ChatPermissionAuto)
-                ),
-            )
+        let (perm_text, icon_name) = if mode == PermissionMode::AutoApprove {
+            (text(Key::ChatPermissionAuto), "security-medium-symbolic")
         } else {
-            (
-                text(Key::ChatPermissionAsk),
-                "security-high-symbolic",
-                format!(
-                    "{}：{}",
-                    text(Key::ChatPermissionLabel),
-                    text(Key::ChatPermissionAsk)
-                ),
-            )
+            (text(Key::ChatPermissionAsk), "security-high-symbolic")
+        };
+        let tooltip = if locked {
+            self.perm_btn.add_css_class("perm-readonly");
+            text(Key::ChatPermissionLockedTooltip).to_owned()
+        } else {
+            if mode == PermissionMode::AutoApprove {
+                self.perm_btn.add_css_class("perm-auto");
+            }
+            format!("{}：{perm_text}", text(Key::ChatPermissionLabel))
         };
         self.perm_icon.set_icon_name(Some(icon_name));
         self.perm_label.set_text(perm_text);
@@ -873,7 +858,7 @@ impl ChatComposer {
 
     fn rebuild_perm_popover(self: &Rc<Self>) {
         let mode = self.permission_mode.get();
-        let locked = self.permission_locked.get() || mode == PermissionMode::ReadOnly;
+        let locked = self.permission_locked.get();
         let can_ask = self.can_switch_permission_live.get() && !locked;
 
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);

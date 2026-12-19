@@ -933,6 +933,8 @@ def run_chat_v2(root, scheme, output):
         session = open_named_l2(desktop, 250, 252, "controls-l2", "studio", perm_steps=2)
         row = desktop.session_row(session)
         assert row and row["protocol"]["permission_mode"] == "auto_approve", row
+        assert row["protocol"]["access_mode"] == "write", row
+        assert row["protocol"]["permission_locked"] is False, row
 
         # 2. Switch Model (sample-v2 -> sample-pro), Thought (medium -> high), and Permission (Auto -> Ask) from composer bar.
         click(344, 762)

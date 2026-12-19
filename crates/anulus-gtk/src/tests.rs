@@ -577,6 +577,7 @@ fn paths_syntax_and_external_editing() {
             pending_inbox_count: 0,
             queued_user_turns: Vec::new(),
             permission_mode: anulus_core::agent::PermissionMode::Interactive,
+            access_mode: anulus_core::AccessMode::Write,
             permission_locked: false,
             can_switch_permission_live: true,
             controls: anulus_core::agent::SessionControls::default(),
@@ -2601,6 +2602,7 @@ fn xvfb_chat_queued_turns_withdraw_refill_preserve_and_system_hiding() {
                 pending_inbox_count: 2,
                 queued_user_turns: Vec::new(),
                 permission_mode: PermissionMode::Interactive,
+                access_mode: anulus_core::AccessMode::Write,
                 permission_locked: false,
                 can_switch_permission_live: true,
                 controls: SessionControls::default(),
@@ -3263,7 +3265,7 @@ fn settings_model_discovery_filter_args_env_probe_and_advanced_preservation() {
         protocol_model_arg: Some("--proto-model".into()),
         protocol_env: BTreeMap::from([("NO_COLOR".into(), "1".into())]),
         protocol_env_unset: vec!["HTTP_PROXY".into()],
-        protocol_permission_mode: Some(ProtocolPermissionMode::ReadOnly),
+        protocol_permission_mode: Some(ProtocolPermissionMode::AutoApprove),
         codex_sandbox: Some("workspace-write".into()),
         codex_approval_policy: Some("on-request".into()),
     };
@@ -3294,7 +3296,7 @@ fn settings_model_discovery_filter_args_env_probe_and_advanced_preservation() {
     );
     assert_eq!(
         saved_codex.protocol_permission_mode,
-        Some(ProtocolPermissionMode::ReadOnly)
+        Some(ProtocolPermissionMode::AutoApprove)
     );
 
     // Unmatched quotes in args are rejected cleanly.
@@ -3305,13 +3307,16 @@ fn settings_model_discovery_filter_args_env_probe_and_advanced_preservation() {
         Key::SettingsEngineArgsError
     );
 
-    // Switching Codex -> ACP clears mutually exclusive codex_* fields & ReadOnly mode while keeping others.
+    // Switching protocols preserves the approval preference.
     draft.protocol = ProtocolKind::Acp;
     let (_, saved_acp) = draft.to_engine_config().unwrap();
     assert_eq!(saved_acp.protocol, Some(ProtocolKind::Acp));
     assert_eq!(saved_acp.codex_sandbox, None);
     assert_eq!(saved_acp.codex_approval_policy, None);
-    assert_eq!(saved_acp.protocol_permission_mode, None);
+    assert_eq!(
+        saved_acp.protocol_permission_mode,
+        rich.protocol_permission_mode
+    );
     assert_eq!(saved_acp.home_mode, rich.home_mode);
     assert_eq!(saved_acp.default_family, rich.default_family);
     assert_eq!(
@@ -3383,8 +3388,8 @@ fn xvfb_settings_discovery_append_without_overwrite_probe_and_auto_hide() {
         assert!(!ctrl.env_expanded(), "env section must start collapsed");
         assert_eq!(
             ctrl.perm_option_count(),
-            4,
-            "Codex exposes 4 permission options"
+            3,
+            "Codex exposes a default and two approval strategies"
         );
         assert!(
             ctrl.protocol_subtitle().contains("Codex"),
@@ -3405,16 +3410,16 @@ fn xvfb_settings_discovery_append_without_overwrite_probe_and_auto_hide() {
             ctrl.probe_is_ok() && !ctrl.probe_text().is_empty()
         });
 
-        // Switch Codex -> ACP: permission choices drop ReadOnly (4 -> 3) and subtitle reflects clearing.
+        // Both protocols expose the same approval strategies.
         ctrl.set_protocol_index(0);
         assert_eq!(
             ctrl.perm_option_count(),
             3,
-            "ACP must never expose ReadOnly"
+            "ACP exposes a default and two approval strategies"
         );
         assert!(ctrl.protocol_subtitle().contains("ACP"));
         ctrl.set_protocol_index(1);
-        assert_eq!(ctrl.perm_option_count(), 4);
+        assert_eq!(ctrl.perm_option_count(), 3);
 
         // Inject 2 discovered CLIs -> discovered group becomes visible.
         let agy = DiscoveredProtocolAgent {
@@ -3826,6 +3831,7 @@ fn window_resume_profile_and_retry_latest_permission_mode_follow_live_state() {
             pending_inbox_count: 0,
             queued_user_turns: Vec::new(),
             permission_mode: PermissionMode::AutoApprove,
+            access_mode: anulus_core::AccessMode::Write,
             permission_locked: false,
             can_switch_permission_live: true,
             controls: SessionControls::default(),
@@ -3836,23 +3842,24 @@ fn window_resume_profile_and_retry_latest_permission_mode_follow_live_state() {
         },
     };
     assert_eq!(
-        window::resolve_latest_permission_mode(&session, Some(ProtocolPermissionMode::Interactive)),
+        window::resolve_latest_permission_mode(&session),
         Some(ProtocolPermissionMode::AutoApprove)
     );
 
     session.protocol.permission_mode = PermissionMode::Interactive;
     assert_eq!(
-        window::resolve_latest_permission_mode(&session, Some(ProtocolPermissionMode::AutoApprove)),
+        window::resolve_latest_permission_mode(&session),
         Some(ProtocolPermissionMode::Interactive)
     );
 
-    // Locked read-only sessions (e.g. VERIFY) never emit an override permission mode.
-    session.protocol.permission_locked = true;
-    session.protocol.permission_mode = PermissionMode::ReadOnly;
+    // Read-only access preserves the approval preference.
+    session.protocol.access_mode = anulus_core::AccessMode::ReadOnly;
     assert_eq!(
-        window::resolve_latest_permission_mode(&session, Some(ProtocolPermissionMode::AutoApprove)),
-        None
+        window::resolve_latest_permission_mode(&session),
+        Some(ProtocolPermissionMode::Interactive)
     );
+    session.protocol.permission_locked = true;
+    assert_eq!(window::resolve_latest_permission_mode(&session), None);
 }
 
 fn collect_separators_in_widget(root: &gtk4::Widget, out: &mut Vec<gtk4::Separator>) {
