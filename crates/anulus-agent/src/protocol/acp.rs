@@ -87,6 +87,7 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
                         title: string(&update["title"]),
                         status: string(&update["status"]),
                         structured,
+                        content: tool_text(update),
                     },
                 }
             })
@@ -211,4 +212,26 @@ fn form(params: &Value) -> Option<Approval> {
         item: None,
         choices,
     })
+}
+
+fn tool_text(update: &Value) -> Vec<String> {
+    let mut remaining = 1024 * 1024;
+    update["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| {
+            let content = &block["content"];
+            (content["type"] == "text")
+                .then(|| content["text"].as_str())
+                .flatten()
+        })
+        .filter(|text| !text.is_empty())
+        .take(256)
+        .map_while(|text| {
+            let end = text.floor_char_boundary(text.len().min(remaining));
+            remaining -= end;
+            (end != 0).then(|| text[..end].to_owned())
+        })
+        .collect()
 }

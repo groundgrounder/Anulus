@@ -8,7 +8,7 @@ use replay::Replay;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -278,7 +278,17 @@ impl SessionHandle {
         }
         let (reply, result) = mpsc::sync_channel(1);
         match self.commands.try_send(build(reply)) {
-            Ok(()) => result.recv().unwrap_or_else(|_| Err(closed("session"))),
+            Ok(()) => loop {
+                if self.shared.closing.load(Ordering::Acquire) {
+                    return Err(closed("session"));
+                }
+                match result.recv_timeout(POLL) {
+                    Ok(reply) if !self.shared.closing.load(Ordering::Acquire) => return reply,
+                    Ok(_) => return Err(closed("session")),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Err(closed("session")),
+                }
+            },
             Err(TrySendError::Full(_)) => Err(RuntimeError::new(ErrorCode::QueueFull, "command")),
             Err(TrySendError::Disconnected(_)) => Err(closed("session")),
         }
@@ -321,12 +331,14 @@ struct Active {
     prompt: u64,
     interrupt: Option<u64>,
     external: Option<String>,
+    started: Instant,
     begun: Instant,
     last_activity: Instant,
     heard: bool,
     text_bytes: usize,
     cancel_requested: bool,
     cancelling: Option<Instant>,
+    timed_out_stage: Option<&'static str>,
     usage: Option<TurnUsage>,
     session_usage: Option<TurnUsage>,
     unspecified_usage: Option<TurnUsage>,
@@ -368,6 +380,7 @@ impl Worker {
         let (method, params) = self.protocol.open(resume, &self.caps)?;
         let open = self.request(method, params)?;
         let mut replay = Replay::default();
+        let mut opening_controls: BTreeMap<String, AcpControls> = BTreeMap::new();
         let result = self
             .wait_response(
                 open,
@@ -380,6 +393,18 @@ impl Worker {
                     {
                         worker.acp_controls.notification(params);
                         replay.capture(&params["update"]);
+                    } else if method == "session/new"
+                        && name == "session/update"
+                        && AcpControls::is_notification(params)
+                        && let Some(session) = worker.protocol.session_of(params)
+                    {
+                        if let Some(controls) = opening_controls.get_mut(session) {
+                            controls.notification(params);
+                        } else if opening_controls.len() < MAX_APPROVALS {
+                            let mut controls = AcpControls::default();
+                            controls.notification(params);
+                            opening_controls.insert(session.to_owned(), controls);
+                        }
                     }
                 },
             )?
@@ -394,6 +419,9 @@ impl Worker {
         let mut identity = self.protocol.identity(&result, resume)?;
         match self.protocol.adapter {
             Adapter::Acp => {
+                if let Some(controls) = opening_controls.remove(&identity.engine_session_id.0) {
+                    self.acp_controls = controls;
+                }
                 self.acp_controls.read(&result);
                 self.identity = Some(identity.clone());
                 self.configure_acp_model(&result)?;
@@ -449,6 +477,7 @@ impl Worker {
                 "session/set_config_option",
                 params,
                 self.timeouts.opening,
+                Control::Model,
             )? {
                 Ok(result) => {
                     self.acp_controls.read(&result);
@@ -468,7 +497,7 @@ impl Worker {
         let method = "session/set_model";
         let params = json!({"sessionId":self.session().0,"modelId":model});
         let result = self
-            .acp_control_response(method, params, self.timeouts.opening)?
+            .acp_control_response(method, params, self.timeouts.opening, Control::Model)?
             .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
         self.acp_controls.read_legacy_response(&result);
         Ok(())
@@ -479,11 +508,33 @@ impl Worker {
         method: &'static str,
         params: Value,
         timeout: Duration,
+        control: Control,
     ) -> RuntimeResult<Result<Value, wire::RemoteError>> {
+        let config_id = params["configId"].as_str().map(str::to_owned);
+        let requested = params["value"].as_str().map(str::to_owned);
         let id = self.request(method, params)?;
+        let mut notified = false;
         let result = self.wait_response(id, timeout, method, |worker, name, params| {
-            worker.acp_controls_notification(name, params);
+            if worker.acp_controls_notification(name, params)
+                && let Some(config_id) = &config_id
+            {
+                notified |= params["update"]["configOptions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|option| {
+                        option["id"] == config_id.as_str() && option["currentValue"].is_string()
+                    });
+            }
         });
+        if !notified
+            && let Ok(Ok(response)) = &result
+            && !response["configOptions"].is_array()
+            && let (Some(config_id), Some(requested)) = (config_id, requested)
+        {
+            self.acp_controls
+                .set_current(control, &config_id, requested);
+        }
         if self.state() != SessionState::Opening
             && result
                 .as_ref()
@@ -519,9 +570,15 @@ impl Worker {
                 self.command(command);
             }
             self.check_deadlines()?;
-            if let Some(result) = self.receive(POLL)? {
+            let result = match self.receive(POLL) {
+                Ok(result) => result,
+                Err(error) => return Err(self.timeout_stage().map_or(error, timeout)),
+            };
+            if let Some(result) = result {
                 match result {
-                    Ok(message) => self.message(message)?,
+                    Ok(message) => self
+                        .message(message)
+                        .map_err(|error| self.timeout_stage().map_or(error, timeout))?,
                     Err(error) => self.events.emit(AgentEvent::Error(error)),
                 }
             }
@@ -564,17 +621,16 @@ impl Worker {
             let mut result = Ok(());
             for id in ids {
                 let pending = &self.active.as_ref().unwrap().approvals[&id];
-                let decision =
-                    if self.clock.now().duration_since(pending.begun) >= self.timeouts.approval {
-                        self.reject(id, ApprovalDisposition::Expired, true)
-                    } else {
-                        match self.auto_decide(id) {
-                            Err(error) if error.code == ErrorCode::ApprovalExpired => {
-                                self.reject(id, ApprovalDisposition::Expired, true)
-                            }
-                            decision => decision,
+                let decision = if self.approval_expired(pending, self.clock.now()) {
+                    self.reject(id, ApprovalDisposition::Expired, true)
+                } else {
+                    match self.auto_decide(id) {
+                        Err(error) if error.code == ErrorCode::ApprovalExpired => {
+                            self.reject(id, ApprovalDisposition::Expired, true)
                         }
-                    };
+                        decision => decision,
+                    }
+                };
                 result = decision.and(result);
             }
             result?;
@@ -586,20 +642,13 @@ impl Worker {
         let choices = &self.active.as_ref().unwrap().approvals[&id]
             .approval
             .choices;
-        let decision = if choices
+        if choices
             .iter()
             .any(|choice| choice.option.kind == ApprovalOptionKind::AllowOnce)
         {
-            ApprovalDecision::AllowOnce
-        } else if choices
-            .iter()
-            .any(|choice| choice.option.kind == ApprovalOptionKind::AllowAlways)
-        {
-            ApprovalDecision::AllowAlways
-        } else {
-            ApprovalDecision::Deny
-        };
-        self.decide(id, decision)
+            self.decide(id, ApprovalDecision::AllowOnce)?;
+        }
+        Ok(())
     }
 
     fn set_control(&mut self, control: Control, value: String) -> RuntimeResult<()> {
@@ -611,7 +660,7 @@ impl Worker {
                 let (method, params) =
                     self.acp_controls.request(control, self.session(), &value)?;
                 let result = self
-                    .acp_control_response(method, params, self.timeouts.handshake)?
+                    .acp_control_response(method, params, self.timeouts.handshake, control)?
                     .map_err(|error| {
                         let kind = if error.code == -32601 {
                             ErrorCode::UnsupportedCapability
@@ -680,14 +729,14 @@ impl Worker {
         self.events.emit(AgentEvent::ControlsUpdated(controls));
     }
 
-    fn acp_controls_notification(&mut self, method: &str, params: &Value) {
-        if method == "session/update"
+    fn acp_controls_notification(&mut self, method: &str, params: &Value) -> bool {
+        let applied = method == "session/update"
             && self.protocol.session_of(params) == Some(self.session().0.as_str())
-            && self.acp_controls.notification(params)
-            && self.state() != SessionState::Opening
-        {
+            && self.acp_controls.notification(params);
+        if applied && self.state() != SessionState::Opening {
             self.publish_controls(self.acp_controls.controls());
         }
+        applied
     }
 
     fn submit(&mut self, input: TurnInput) -> RuntimeResult<TurnId> {
@@ -715,12 +764,14 @@ impl Worker {
             prompt,
             interrupt: None,
             external: None,
+            started: now,
             begun: now,
             last_activity: now,
             heard: false,
             text_bytes: 0,
             cancel_requested: false,
             cancelling: None,
+            timed_out_stage: None,
             usage: None,
             session_usage: None,
             unspecified_usage: None,
@@ -763,7 +814,7 @@ impl Worker {
         let Some(active) = self.active.as_ref() else {
             return Ok(());
         };
-        if active.cancelling.is_none()
+        if active.interrupt.is_none()
             && active.cancel_requested
             && let Some(external) = &active.external
         {
@@ -772,23 +823,27 @@ impl Worker {
                 json!({"threadId":self.session().0,"turnId":external}),
             )?;
             self.active.as_mut().unwrap().interrupt = Some(id);
-            self.cancel_sent();
+            if self.active.as_ref().unwrap().cancelling.is_none() {
+                self.cancel_sent();
+            }
         }
         Ok(())
     }
 
-    fn interrupt_deferred(&mut self) {
+    fn interrupt_deferred(&mut self) -> RuntimeResult<()> {
         if let Err(error) = self.interrupt() {
+            if let Some(stage) = self.timeout_stage() {
+                return Err(timeout(stage));
+            }
             self.events.emit(AgentEvent::Error(error));
         }
+        Ok(())
     }
 
     fn decide(&mut self, id: ApprovalId, decision: ApprovalDecision) -> RuntimeResult<()> {
         let active = self.active.as_ref().ok_or_else(expired)?;
         let pending = active.approvals.get(&id).ok_or_else(expired)?;
-        if active.cancelling.is_some()
-            || self.clock.now().duration_since(pending.begun) >= self.timeouts.approval
-        {
+        if active.cancelling.is_some() || self.approval_expired(pending, self.clock.now()) {
             return Err(expired());
         }
         let choices = &pending.approval.choices;
@@ -823,6 +878,9 @@ impl Worker {
             if let Some(pending) = resolved {
                 active.answered.push(pending.wire_id);
                 active.last_activity = self.clock.now();
+                if !active.heard {
+                    active.begun = active.last_activity;
+                }
                 (true, active.approvals.is_empty())
             } else {
                 (false, active.approvals.is_empty())
@@ -845,10 +903,12 @@ impl Worker {
     ) -> RuntimeResult<()> {
         let pending = &self.active.as_ref().unwrap().approvals[&id];
         let wire_id = pending.wire_id.clone();
-        let result = pending
-            .approval
-            .route
-            .result(denial(&pending.approval.choices));
+        let route = pending.approval.route;
+        let choice = match (disposition, route) {
+            (ApprovalDisposition::Cancelled, ApprovalRoute::AcpPermission) => None,
+            _ => denial(&pending.approval.choices),
+        };
+        let result = route.result(choice);
         let sent = if write {
             self.respond(&wire_id, result)
         } else {
@@ -875,18 +935,24 @@ impl Worker {
         result
     }
 
+    fn approval_expired(&self, pending: &PendingApproval, now: Instant) -> bool {
+        self.timeouts
+            .approval
+            .is_some_and(|limit| now.duration_since(pending.begun) >= limit)
+    }
+
+    fn timeout_stage(&self) -> Option<&'static str> {
+        self.active.as_ref()?.timed_out_stage
+    }
+
     fn check_deadlines(&mut self) -> RuntimeResult<()> {
         let Some(active) = self.active.as_ref() else {
             return Ok(());
         };
         let now = self.clock.now();
-        let elapsed = now.duration_since(active.begun);
-        if elapsed >= self.timeouts.turn {
-            return Err(timeout("turn"));
-        }
         if let Some(cancelled) = active.cancelling {
             return if now.duration_since(cancelled) >= self.timeouts.cancel {
-                Err(timeout("cancel"))
+                Err(timeout(active.timed_out_stage.unwrap_or("cancel")))
             } else {
                 Ok(())
             };
@@ -894,21 +960,36 @@ impl Worker {
         let expired = active
             .approvals
             .iter()
-            .filter(|(_, pending)| now.duration_since(pending.begun) >= self.timeouts.approval)
+            .filter(|(_, pending)| self.approval_expired(pending, now))
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
-        let heard = active.heard;
         for id in expired {
             self.reject(id, ApprovalDisposition::Expired, true)?;
         }
         let active = self.active.as_ref().unwrap();
-        if active.approvals.is_empty() {
-            if now.saturating_duration_since(active.last_activity) >= self.timeouts.turn_idle {
-                return Err(timeout("turn_idle"));
-            }
-            if !heard && elapsed >= self.timeouts.first_response {
+        let now = self.clock.now();
+        let stage = if now.duration_since(active.started) >= self.timeouts.turn {
+            "turn"
+        } else if active.approvals.is_empty() {
+            if now.duration_since(active.last_activity) >= self.timeouts.turn_idle {
+                "turn_idle"
+            } else if !active.heard
+                && now.duration_since(active.begun) >= self.timeouts.first_response
+            {
                 return Err(timeout("first_response"));
+            } else {
+                return Ok(());
             }
+        } else {
+            return Ok(());
+        };
+        let turn = active.id;
+        self.active.as_mut().unwrap().timed_out_stage = Some(stage);
+        self.cancel(turn).map_err(|_| timeout(stage))?;
+        // Codex may not have sent the turn ID yet. Start the grace period
+        // even then, and send the interrupt when the ID arrives.
+        if self.active.as_ref().unwrap().cancelling.is_none() {
+            self.cancel_sent();
         }
         Ok(())
     }
@@ -976,6 +1057,9 @@ impl Worker {
         };
         if active.interrupt == Some(id) {
             if let Err(error) = result {
+                if let Some(stage) = active.timed_out_stage {
+                    return Err(timeout(stage));
+                }
                 self.events.emit(AgentEvent::Error(
                     error.at(ErrorCode::ProtocolError, "interrupt"),
                 ));
@@ -1017,8 +1101,7 @@ impl Worker {
                     return Err(protocol::error("turn_identity"));
                 }
                 active.external = Some(id.into());
-                self.interrupt_deferred();
-                Ok(())
+                self.interrupt_deferred()
             }
         }
     }
@@ -1084,8 +1167,7 @@ impl Worker {
                     active.external = Some(id.into());
                     active.heard = true;
                     active.last_activity = self.clock.now();
-                    self.interrupt_deferred();
-                    return Ok(());
+                    return self.interrupt_deferred();
                 }
                 if active.external.as_deref() != Some(id) {
                     return Ok(());
@@ -1142,7 +1224,6 @@ impl Worker {
             active.answered.push(id.clone());
             return self.respond(&id, route.result(None));
         };
-        active.heard = true;
         active.last_activity = self.clock.now();
         let can_allow = approval.choices.iter().any(allowed);
         if !can_allow
@@ -1150,6 +1231,7 @@ impl Worker {
             || active.approvals.len() >= MAX_APPROVALS
             || self.protocol.mode == PermissionMode::ReadOnly
         {
+            active.heard = true;
             active.answered.push(id.clone());
             return self.respond(&id, route.result(denial(&approval.choices)));
         }
@@ -1223,6 +1305,7 @@ impl Worker {
                     title: item.title.clone(),
                     status: item.status.clone(),
                     structured_content: tool.structured,
+                    content: tool.content,
                 };
                 self.events.emit(AgentEvent::ToolUpdated(update));
             }
@@ -1286,12 +1369,16 @@ impl Worker {
         }
     }
 
-    fn finish(&mut self, finish: Finish, write: bool) -> RuntimeResult<()> {
+    fn finish(&mut self, mut finish: Finish, write: bool) -> RuntimeResult<()> {
         let rejected = self.reject_approvals(ApprovalDisposition::Cancelled, write);
         if let Some(usage) = finish.usage {
             self.usage(usage);
         }
         if let Some(active) = self.active.take() {
+            if let Some(stage) = active.timed_out_stage {
+                finish.status = TurnStatus::Failed;
+                finish.error = Some(timeout(stage));
+            }
             if let Some(error) = finish.error {
                 self.events.emit(AgentEvent::Error(error));
             }
@@ -1318,6 +1405,7 @@ impl Worker {
     fn terminate(&mut self, requested: bool, error: Option<RuntimeError>) {
         self.set_state(SessionState::Closing);
         let mut close_result = Ok(());
+        let reported_timeout = self.timeout_stage().is_some();
         if self.active.is_some() {
             let status = if requested {
                 TurnStatus::Cancelled
@@ -1337,7 +1425,9 @@ impl Worker {
         if requested && self.caps.close_session && self.identity.is_some() {
             close_result = self.close_protocol().and(close_result);
         }
-        if let Some(error) = error {
+        if let Some(error) = error
+            && !reported_timeout
+        {
             self.events.emit(AgentEvent::Error(error));
         }
         let mut outcome = match self.transport.shutdown(&self.timeouts) {
@@ -1548,8 +1638,11 @@ impl Publisher {
             return;
         }
         if self.pending.len() >= MAX_EVENTS {
-            self.overflow = true;
-            if self.pending.len() >= MAX_EVENTS + MAX_APPROVALS + 8 || !essential(&event) {
+            if !essential(&event) {
+                return;
+            }
+            if self.pending.len() >= MAX_EVENTS + MAX_APPROVALS + 8 {
+                self.overflow = true;
                 return;
             }
         }
@@ -1574,22 +1667,19 @@ impl Publisher {
     }
 
     fn complete(&mut self) {
-        self.flush();
-        if !self.pending.is_empty() {
-            let sender = self.sender.clone();
-            let pending = std::mem::take(&mut self.pending);
-            // The process is already reaped. A slow consumer may drain the
-            // final events after close() returns without delaying cleanup.
-            let _ = thread::Builder::new()
-                .name("agent-events".into())
-                .spawn(move || {
-                    for event in pending {
-                        if sender.send(event).is_err() {
-                            break;
-                        }
-                    }
-                });
+        let deadline = Instant::now() + Duration::from_millis(125);
+        loop {
+            self.flush();
+            if self.pending.is_empty() {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(POLL.min(remaining));
         }
+        self.pending.clear();
     }
 }
 
@@ -1634,5 +1724,75 @@ fn merge_delta(left: &mut AgentEvent, right: &AgentEvent) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publisher_reserves_space_for_critical_events_and_flushes_with_a_deadline() {
+        let (sender, _receiver) = mpsc::sync_channel(0);
+        let mut events = Publisher {
+            sender,
+            pending: VecDeque::new(),
+            overflow: false,
+        };
+        for n in 0..(MAX_EVENTS + 8) {
+            events.emit(AgentEvent::TextDelta {
+                turn: TurnId(1),
+                item: ItemId(n as u64),
+                text: "delta".into(),
+            });
+        }
+        assert_eq!(events.pending.len(), MAX_EVENTS);
+        assert!(!events.overflow);
+        for _ in 0..MAX_APPROVALS + 8 {
+            events.emit(AgentEvent::Error(timeout("fixture")));
+        }
+        assert!(!events.overflow);
+        events.emit(AgentEvent::Error(timeout("fixture")));
+        assert!(events.overflow);
+        let start = Instant::now();
+        events.complete();
+        assert!(start.elapsed() <= Duration::from_millis(250));
+        assert!(events.pending.is_empty());
+    }
+
+    #[test]
+    fn waiting_command_returns_when_closing_even_if_the_worker_retains_the_reply() {
+        let (commands, receiver) = mpsc::sync_channel(1);
+        let (sender, events) = mpsc::sync_channel(1);
+        let shared = Arc::new(Shared {
+            info: Mutex::new(Info {
+                state: SessionState::Ready,
+                identity: None,
+                controls: SessionControls::default(),
+                replay: Vec::new(),
+                permission_mode: PermissionMode::Interactive,
+                close_result: Ok(()),
+            }),
+            closing: AtomicBool::new(false),
+        });
+        let caller_shared = Arc::clone(&shared);
+        let caller = thread::spawn(move || {
+            let handle = SessionHandle {
+                commands,
+                events,
+                shared: caller_shared,
+                join: Mutex::new(None),
+            };
+            handle.set_model("sample")
+        });
+        let _command = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+        let start = Instant::now();
+        shared.closing.store(true, Ordering::Release);
+        assert_eq!(
+            caller.join().unwrap().unwrap_err().code,
+            ErrorCode::TransportClosed
+        );
+        assert!(start.elapsed() <= Duration::from_millis(100));
+        drop(sender);
     }
 }

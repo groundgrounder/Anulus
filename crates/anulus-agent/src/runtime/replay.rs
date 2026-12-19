@@ -42,6 +42,10 @@ impl Replay {
                     Some("userMessage") => ReplayedEntryKind::UserMessage,
                     Some("agentMessage") => ReplayedEntryKind::AgentMessage,
                     Some("reasoning") => ReplayedEntryKind::AgentThought,
+                    Some(
+                        "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall"
+                        | "webSearch",
+                    ) => ReplayedEntryKind::Tool,
                     _ => continue,
                 };
                 if let Some(id) = item["id"].as_str()
@@ -78,10 +82,50 @@ impl Replay {
                             self.message(kind, text);
                         }
                     }
-                    ReplayedEntryKind::Tool => unreachable!(),
+                    ReplayedEntryKind::Tool => self.codex_tool(item),
                 }
             }
         }
+    }
+
+    fn codex_tool(&mut self, item: &Value) {
+        let kind = item["type"].as_str().unwrap();
+        let title = ["command", "tool", "query"]
+            .into_iter()
+            .find_map(|key| item[key].as_str());
+        let id = item["id"].as_str().filter(|id| !id.is_empty());
+        let id = id.map_or_else(|| format!("tool-{}", self.entries.len()), str::to_owned);
+        let mut bytes = self.bytes;
+        if bytes + id.len() >= MAX_TEXT {
+            return;
+        }
+        bytes += id.len();
+        let mut entry = ReplayedEntry {
+            kind: ReplayedEntryKind::Tool,
+            id,
+            text: None,
+            tool_kind: bounded_field(Some(kind), &mut bytes),
+            title: bounded_field(title, &mut bytes),
+            status: bounded_field(item["status"].as_str(), &mut bytes),
+            content: vec![],
+        };
+        for text in item["aggregatedOutput"].as_str().into_iter().chain(
+            [&item["result"]["content"], &item["contentItems"]]
+                .into_iter()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter_map(text_content),
+        ) {
+            if self.tool_blocks == MAX_ITEMS || bytes == MAX_TEXT {
+                break;
+            }
+            if let Some(text) = bounded_field(Some(text), &mut bytes) {
+                entry.content.push(text);
+                self.tool_blocks += 1;
+            }
+        }
+        self.entries.push(entry);
+        self.bytes = bytes;
     }
 
     fn message(&mut self, kind: ReplayedEntryKind, text: &str) {
@@ -180,7 +224,7 @@ impl Replay {
 }
 
 fn text_content(content: &Value) -> Option<&str> {
-    if content["type"] == "text" {
+    if matches!(content["type"].as_str(), Some("text" | "inputText")) {
         content["text"].as_str()
     } else {
         None
@@ -191,4 +235,10 @@ fn append(target: &mut String, text: &str, bytes: &mut usize) {
     let end = text.floor_char_boundary(text.len().min(MAX_TEXT - *bytes));
     target.push_str(&text[..end]);
     *bytes += end;
+}
+
+fn bounded_field(value: Option<&str>, bytes: &mut usize) -> Option<String> {
+    let mut field = String::new();
+    append(&mut field, value?, bytes);
+    (!field.is_empty()).then_some(field)
 }

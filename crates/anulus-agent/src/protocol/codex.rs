@@ -144,6 +144,7 @@ fn tool(value: &Value) -> Option<Update> {
             kind: Some(kind.into()),
             title,
             status: string(&value["status"]),
+            content: Vec::new(),
             structured: value["result"]
                 .get("structuredContent")
                 .filter(|value| !value.is_null())

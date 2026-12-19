@@ -548,7 +548,7 @@ fn timed_acp() -> (SessionHandle, Peer, ManualClock, TurnId) {
         .with_timeouts(Timeouts {
             turn_idle: Duration::from_secs(10),
             turn: Duration::from_secs(40),
-            approval: Duration::from_secs(25),
+            approval: Some(Duration::from_secs(25)),
             ..Timeouts::default()
         })
         .start(config(Adapter::Acp))
@@ -560,12 +560,11 @@ fn timed_acp() -> (SessionHandle, Peer, ManualClock, TurnId) {
 }
 
 fn expect_turn_timeout(session: &SessionHandle, turn: TurnId, stage: &str) {
+    assert!(matches!(next(session), AgentEvent::Error(error)
+        if error.code == ErrorCode::Timeout && error.stage == stage));
     assert!(matches!(next(session), AgentEvent::TurnFinished {
         turn: actual, status: TurnStatus::Failed, ..
     } if actual == turn));
-    assert!(matches!(next(session), AgentEvent::Error(error)
-        if error.code == ErrorCode::Timeout && error.stage == stage));
-    assert!(matches!(next(session), AgentEvent::Exited(outcome) if !outcome.requested));
 }
 
 fn activity(session: &SessionHandle, peer: &Peer) {
@@ -589,10 +588,15 @@ fn active_output_can_continue_past_the_idle_timeout() {
 #[test]
 fn silent_turn_expires_at_the_idle_limit() {
     let (session, peer, clock, turn) = timed_acp();
-    peer.call("session/prompt");
+    let prompt = peer.call("session/prompt");
     activity(&session, &peer);
     clock.advance_by(10);
+    peer.call("session/cancel");
+    clock.advance_by(1);
+    peer.acp_finish(&prompt, "cancelled", None);
     expect_turn_timeout(&session, turn, "turn_idle");
+    assert_eq!(session.state(), SessionState::Ready);
+    peer.close_acp(&session);
 }
 
 #[test]
@@ -604,7 +608,74 @@ fn active_turn_is_still_bounded_by_the_total_limit() {
         activity(&session, &peer);
     }
     clock.advance_by(8);
+    peer.call("session/cancel");
+    clock.advance_by(1);
+    assert!(
+        session
+            .events()
+            .recv_timeout(Duration::from_millis(30))
+            .is_err()
+    );
+    clock.advance_by(10);
     expect_turn_timeout(&session, turn, "turn");
+    assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
+}
+
+#[test]
+fn timeout_cancel_preserves_the_deadline_stage_on_cancel_send_failure() {
+    let (mut engine, peer) = mock(ACP);
+    engine.fail_cancel_once = true;
+    let clock = ManualClock::new();
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .with_timeouts(Timeouts {
+            turn_idle: Duration::from_secs(10),
+            ..Timeouts::default()
+        })
+        .start(config(Adapter::Acp))
+        .unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    let turn = started(&session, "timeout with failed cancellation");
+    peer.call("session/prompt");
+    activity(&session, &peer);
+    clock.advance_by(10);
+    expect_turn_timeout(&session, turn, "turn_idle");
+    assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
+}
+
+#[test]
+fn codex_timeout_grace_starts_before_the_turn_id_is_available() {
+    let (engine, peer) = mock(Handshake::Codex);
+    let clock = ManualClock::new();
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .with_timeouts(Timeouts {
+            turn: Duration::from_secs(10),
+            cancel: Duration::from_secs(5),
+            ..Timeouts::default()
+        })
+        .start(config(Adapter::Codex))
+        .unwrap();
+    peer.init(Adapter::Codex, "thread/start");
+    ready(&session);
+    let turn = started(&session, "wait for delayed turn identity");
+    let prompt = peer.call("turn/start");
+    clock.advance_by(10);
+    let deadline = Instant::now() + WAIT;
+    while session.state() != SessionState::Cancelling {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    clock.advance_by(4);
+    peer.codex_ack(&prompt, "delayed-turn");
+    assert_eq!(
+        peer.call("turn/interrupt")["params"]["turnId"],
+        "delayed-turn"
+    );
+    clock.advance_by(1);
+    expect_turn_timeout(&session, turn, "turn");
+    assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
 }
 
 #[test]
@@ -634,7 +705,10 @@ fn pending_approval_uses_its_own_deadline_and_resets_idle() {
         }
     );
     clock.advance_by(10);
+    peer.call("session/cancel");
+    peer.inbound.send(TransportEvent::Eof).unwrap();
     expect_turn_timeout(&session, turn, "turn_idle");
+    assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
 }
 
 #[test]
@@ -730,7 +804,7 @@ fn cancel_rejects_waiting_approval_before_notifying_engine() {
     session.cancel(turn).unwrap();
     let denial = peer.outbound.recv_timeout(WAIT).unwrap();
     assert_eq!(denial["id"], 51);
-    assert_eq!(denial["result"]["outcome"]["optionId"], "deny-example");
+    assert_eq!(denial["result"], json!({"outcome":{"outcome":"cancelled"}}));
     assert_eq!(
         peer.call("session/cancel")["params"]["sessionId"],
         "acp-engine"
@@ -1085,7 +1159,7 @@ fn close_and_timeout_decline_pending_acp_forms() {
     let (engine, peer) = mock(ACP);
     let clock = ManualClock::new();
     let timeouts = Timeouts {
-        approval: Duration::from_secs(10),
+        approval: Some(Duration::from_secs(10)),
         ..Timeouts::default()
     };
     let session = runtime([engine])
@@ -1584,17 +1658,14 @@ fn codex_discovery_is_async_and_control_changes_apply_to_the_next_turn() {
     engine.opening = Some((
         "thread/start",
         json!({"thread":{"id":"codex-engine"},
-            "model":"first","reasoningEffort":"low"
+            "model":"first"
         }),
         vec![],
     ));
     let session = runtime([engine]).start(config(Adapter::Codex)).unwrap();
     peer.init(Adapter::Codex, "thread/start");
     ready(&session);
-    assert_eq!(
-        session.controls().current_thought_level_id.as_deref(),
-        Some("low")
-    );
+    assert_eq!(session.controls().current_thought_level_id, None);
     let list = peer.call("model/list");
     assert_eq!(
         session.set_model("second").unwrap_err().code,
@@ -1614,6 +1685,7 @@ fn codex_discovery_is_async_and_control_changes_apply_to_the_next_turn() {
     ],"nextCursor":"more"}}));
     let controls = control_update(&session);
     assert_eq!(controls.models.len(), 1);
+    assert_eq!(controls.current_thought_level_id.as_deref(), Some("medium"));
     let page = peer.call("model/list");
     assert_eq!(page["params"]["cursor"], "more");
     peer.frame(json!({"id":page["id"],"result":{"data":[
@@ -1626,7 +1698,7 @@ fn codex_discovery_is_async_and_control_changes_apply_to_the_next_turn() {
         controls.thought_levels[0].description.as_deref(),
         Some("Faster")
     );
-    assert_eq!(controls.current_thought_level_id.as_deref(), Some("low"));
+    assert_eq!(controls.current_thought_level_id.as_deref(), Some("medium"));
     session.set_model("second").unwrap();
     let controls = control_update(&session);
     assert_eq!(controls.current_model_id.as_deref(), Some("second"));
@@ -1770,7 +1842,16 @@ fn permissions_switch_live_and_resolve_an_existing_prompt() {
     let (session, peer) = acp();
     let turn = started(&session, "needs permission");
     let prompt = peer.call("session/prompt");
-    peer.approval(json!("pending"), "tool-1");
+    peer.frame(json!({
+        "jsonrpc":"2.0","method":"session/request_permission","id":"pending","params":{
+            "sessionId":"acp-engine","toolCall":{"toolCallId":"tool-1"},
+            "options":[
+                {"optionId":"allow-always","kind":"allow_always","name":"Allow always"},
+                {"optionId":"approve-example","kind":"allow_once","name":"Allow once"},
+                {"optionId":"deny-example","kind":"reject_once","name":"Deny"}
+            ]
+        }
+    }));
     let request = approval(&session, turn);
     session
         .set_permission_mode(PermissionMode::AutoApprove)
@@ -1778,7 +1859,10 @@ fn permissions_switch_live_and_resolve_an_existing_prompt() {
     assert_eq!(session.permission_mode(), PermissionMode::AutoApprove);
     let reply = peer.outbound.recv_timeout(WAIT).unwrap();
     assert_eq!(reply["id"], "pending");
-    assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(
+        reply["result"]["outcome"],
+        json!({"outcome":"selected","optionId":"approve-example"})
+    );
     assert_eq!(
         next(&session),
         AgentEvent::ApprovalResolved {
@@ -1800,11 +1884,29 @@ fn permissions_switch_live_and_resolve_an_existing_prompt() {
         panic!("expected always-only approval");
     };
     assert_eq!(always_request.turn, turn);
-    let reply = peer.outbound.recv_timeout(WAIT).unwrap();
-    assert_eq!(reply["id"], "always-only");
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(35))
+            .is_err()
+    );
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+    session
+        .set_permission_mode(PermissionMode::Interactive)
+        .unwrap();
+    session
+        .set_permission_mode(PermissionMode::AutoApprove)
+        .unwrap();
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(35))
+            .is_err()
+    );
+    session
+        .decide(always_request.id, ApprovalDecision::AllowAlways)
+        .unwrap();
     assert_eq!(
-        reply["result"]["outcome"],
-        json!({"outcome":"selected","optionId":"allow-always"})
+        peer.outbound.recv_timeout(WAIT).unwrap()["result"]["outcome"]["optionId"],
+        "allow-always"
     );
     assert_eq!(
         next(&session),
@@ -1813,7 +1915,6 @@ fn permissions_switch_live_and_resolve_an_existing_prompt() {
             disposition: ApprovalDisposition::Allowed,
         }
     );
-    assert_eq!(session.state(), SessionState::Running);
     session
         .set_permission_mode(PermissionMode::Interactive)
         .unwrap();
@@ -2149,4 +2250,205 @@ fn auto_approval_expires_stale_request_and_resolves_other_pending_requests() {
     );
     peer.acp_finish(&prompt, "end_turn", None);
     finished(&session, turn, TurnStatus::Completed);
+}
+
+#[test]
+fn default_approval_can_wait_before_the_first_engine_response() {
+    assert_eq!(Timeouts::default().approval, None);
+    let (engine, peer) = mock(ACP);
+    let clock = ManualClock::new();
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .with_timeouts(Timeouts {
+            first_response: Duration::from_secs(5),
+            ..Timeouts::default()
+        })
+        .start(config(Adapter::Acp))
+        .unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    let turn = started(&session, "approve before output");
+    let prompt = peer.call("session/prompt");
+    peer.approval(json!(14), "first-tool");
+    let request = approval(&session, turn);
+    clock.advance_by(180);
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(35))
+            .is_err()
+    );
+    session
+        .decide(request.id, ApprovalDecision::AllowOnce)
+        .unwrap();
+    assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], 14);
+    assert!(matches!(
+        next(&session),
+        AgentEvent::ApprovalResolved {
+            disposition: ApprovalDisposition::Allowed,
+            ..
+        }
+    ));
+    clock.advance_by(4);
+    activity(&session, &peer);
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn opening_config_patches_and_empty_control_replies_preserve_choices() {
+    let (mut engine, peer) = mock(ACP);
+    engine.opening = Some((
+        "session/new",
+        json!({
+            "sessionId":"acp-engine",
+            "configOptions":[{"id":"model","category":"model","options":[{"value":"a"},{"value":"b"}]}]
+        }),
+        vec![
+            replay_frame(
+                "other-session",
+                json!({
+                    "sessionUpdate":"config_option_update","configOptions":[{"category":"model","currentValue":"wrong"}]
+                }),
+            ),
+            replay_frame(
+                "acp-engine",
+                json!({
+                    "sessionUpdate":"config_option_update","configOptions":[{"category":"model","id":"model","currentValue":"a"}]
+                }),
+            ),
+        ],
+    ));
+    let session = runtime([engine]).start(config(Adapter::Acp)).unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    assert_eq!(session.controls().current_model_id.as_deref(), Some("a"));
+    peer.update("acp-engine", json!({
+        "sessionUpdate":"config_options_update","configOptions":[
+            {"category":"thought_level","id":"effort","currentValue":"low","options":[{"value":"low"},{"value":"high"}]}
+        ]
+    }));
+    assert_eq!(control_update(&session).thought_levels.len(), 2);
+    peer.update("acp-engine", json!({
+        "sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"b"}]
+    }));
+    let controls = control_update(&session);
+    assert_eq!(controls.current_model_id.as_deref(), Some("b"));
+    assert_eq!(controls.models.len(), 2);
+    assert_eq!(controls.thought_levels.len(), 2);
+    let (session, peer) = std::thread::scope(|scope| {
+        let change = scope.spawn(move || {
+            session.set_model("a").unwrap();
+            session
+        });
+        let call = peer.call("session/set_config_option");
+        peer.frame(json!({"jsonrpc":"2.0","id":call["id"],"result":{}}));
+        (change.join().unwrap(), peer)
+    });
+    assert_eq!(
+        control_update(&session).current_model_id.as_deref(),
+        Some("a")
+    );
+    let session = std::thread::scope(|scope| {
+        let change = scope.spawn(move || {
+            session.set_thought_level("high").unwrap();
+            session
+        });
+        let call = peer.call("session/set_config_option");
+        peer.update("acp-engine", json!({
+            "sessionUpdate":"config_option_update","configOptions":[{"id":"effort","currentValue":"low"}]
+        }));
+        peer.frame(json!({"jsonrpc":"2.0","id":call["id"],"result":{}}));
+        change.join().unwrap()
+    });
+    assert_eq!(
+        session.controls().current_thought_level_id.as_deref(),
+        Some("low")
+    );
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_tool_text_accepts_large_frames_and_bounds_bytes_and_blocks() {
+    let (session, peer) = acp();
+    let input = "x".repeat(1024 * 1024 + 1);
+    let turn = started(&session, &input);
+    let prompt = peer.call("session/prompt");
+    assert_eq!(
+        prompt["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap()
+            .len(),
+        input.len()
+    );
+    for (blocks, expected) in [
+        (
+            vec!["界".repeat(400_000)],
+            vec!["界".repeat((1024 * 1024) / 3)],
+        ),
+        (vec!["block".to_owned(); 280], vec!["block".to_owned(); 256]),
+    ] {
+        let mut content =
+            vec![json!({"type":"content","content":{"type":"image","text":"ignored"}})];
+        content.extend(
+            blocks
+                .into_iter()
+                .map(|text| json!({"type":"content","content":{"type":"text","text":text}})),
+        );
+        peer.update(
+            "acp-engine",
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"fixture","content":content}),
+        );
+        let AgentEvent::ToolUpdated(tool) = next(&session) else {
+            panic!("missing tool event");
+        };
+        assert_eq!(tool.content, expected);
+    }
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn codex_resume_replays_all_supported_tool_kinds() {
+    let (mut engine, peer) = mock(Handshake::Codex);
+    engine.opening = Some((
+        "thread/resume",
+        json!({"thread":{"id":"codex-engine","turns":[{
+            "id":"turn-1","items":[
+                {"type":"commandExecution","id":"cmd","command":"sample command","status":"completed","aggregatedOutput":"stdout"},
+                {"type":"fileChange","id":"file","status":"completed"},
+                {"type":"mcpToolCall","id":"mcp","tool":"lookup","result":{"content":[{"type":"text","text":"result"}]}},
+                {"type":"dynamicToolCall","id":"dynamic","tool":"convert","contentItems":[{"type":"inputText","text":"converted"}]},
+                {"type":"webSearch","id":"web","query":"sample query"}
+            ]
+        }]}}),
+        vec![],
+    ));
+    let session = runtime([engine])
+        .resume(
+            config(Adapter::Codex),
+            EngineSessionId("codex-engine".into()),
+        )
+        .unwrap();
+    peer.init(Adapter::Codex, "thread/resume");
+    ready(&session);
+    let entries = session.replayed_entries();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.tool_kind.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "commandExecution",
+            "fileChange",
+            "mcpToolCall",
+            "dynamicToolCall",
+            "webSearch"
+        ]
+    );
+    assert_eq!(entries[0].content, ["stdout"]);
+    assert_eq!(entries[2].content, ["result"]);
+    assert_eq!(entries[3].content, ["converted"]);
+    assert_eq!(entries[4].title.as_deref(), Some("sample query"));
 }

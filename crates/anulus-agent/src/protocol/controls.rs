@@ -80,27 +80,75 @@ impl AcpControls {
             self.legacy_current_model = Some(model);
         }
         if let Some(config) = value["configOptions"].as_array() {
-            self.model = config
-                .iter()
-                .find(|option| option["category"] == "model")
-                .map(acp_option);
-            self.thought_level = config
-                .iter()
-                .find(|option| option["category"] == "thought_level")
-                .map(acp_option);
+            let mut full_model = false;
+            let mut has_thought_level = false;
+            for option in config {
+                let id = option["id"].as_str();
+                let known = |entry: &Option<AcpOption>| {
+                    id.is_some() && entry.as_ref().and_then(|entry| entry.id.as_deref()) == id
+                };
+                let full = option["options"].is_array();
+                let target = match option["category"].as_str() {
+                    Some("model") => {
+                        full_model |= full;
+                        &mut self.model
+                    }
+                    Some("thought_level") => {
+                        has_thought_level = true;
+                        &mut self.thought_level
+                    }
+                    None if known(&self.model) => {
+                        full_model |= full;
+                        &mut self.model
+                    }
+                    None if known(&self.thought_level) => {
+                        has_thought_level = true;
+                        &mut self.thought_level
+                    }
+                    _ => continue,
+                };
+                let mut patch = acp_option(option);
+                if patch.current.is_none() && known(target) {
+                    patch.current = target.as_ref().and_then(|entry| entry.current.clone());
+                }
+                if full || target.is_none() {
+                    *target = Some(patch);
+                } else if let Some(current) = target {
+                    current.id = patch.id.or(current.id.take());
+                    current.current = patch.current.or(current.current.take());
+                }
+            }
+            if full_model && !has_thought_level {
+                self.thought_level = None;
+            }
         }
     }
 
-    pub(crate) fn notification(&mut self, params: &Value) -> bool {
-        let update = &params["update"];
-        if !matches!(
-            update["sessionUpdate"].as_str(),
+    pub(crate) fn is_notification(params: &Value) -> bool {
+        matches!(
+            params["update"]["sessionUpdate"].as_str(),
             Some("config_option_update" | "config_options_update")
-        ) {
+        )
+    }
+
+    pub(crate) fn notification(&mut self, params: &Value) -> bool {
+        if !Self::is_notification(params) {
             return false;
         }
-        self.read(update);
+        self.read(&params["update"]);
         true
+    }
+
+    pub(crate) fn set_current(&mut self, control: Control, config_id: &str, value: String) {
+        let target = match control {
+            Control::Model => &mut self.model,
+            Control::ThoughtLevel => &mut self.thought_level,
+        };
+        if let Some(option) = target
+            && option.id.as_deref() == Some(config_id)
+        {
+            option.current = Some(value);
+        }
     }
 
     pub(crate) fn controls(&self) -> SessionControls {
@@ -261,13 +309,16 @@ pub(crate) fn codex_thought_levels(controls: &mut SessionControls, model_changed
         .iter()
         .find(|model| Some(&model.id) == controls.current_model_id.as_ref());
     controls.thought_levels = model.map_or_else(Vec::new, |model| model.thought_levels.clone());
-    if model_changed
-        && !controls
-            .thought_levels
-            .iter()
-            .any(|level| Some(&level.id) == controls.current_thought_level_id.as_ref())
+    if controls.current_thought_level_id.is_none()
+        || (model_changed
+            && !controls
+                .thought_levels
+                .iter()
+                .any(|level| Some(&level.id) == controls.current_thought_level_id.as_ref()))
     {
-        controls.current_thought_level_id =
-            model.and_then(|model| model.default_thought_level_id.clone());
+        controls.current_thought_level_id = model
+            .and_then(|model| model.default_thought_level_id.as_ref())
+            .filter(|id| controls.thought_levels.iter().any(|level| &level.id == *id))
+            .cloned();
     }
 }

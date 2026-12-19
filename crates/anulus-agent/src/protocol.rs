@@ -46,6 +46,7 @@ pub(crate) struct ToolFields {
     pub title: Option<String>,
     pub status: Option<String>,
     pub structured: Vec<StructuredContent>,
+    pub content: Vec<String>,
 }
 
 pub(crate) struct Finish {

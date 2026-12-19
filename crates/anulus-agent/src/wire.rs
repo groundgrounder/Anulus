@@ -1,7 +1,7 @@
 use crate::{Adapter, ErrorCode, RuntimeError, RuntimeResult, Transport};
 use serde_json::{Value, json};
 
-pub(crate) const MAX_FRAME: usize = 1024 * 1024;
+pub(crate) const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Lines {
@@ -157,4 +157,14 @@ pub(crate) fn send(
     }
     frame.push(b'\n');
     transport.send(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_limit_is_sixteen_mib() {
+        assert_eq!(MAX_FRAME, 16 * 1024 * 1024);
+    }
 }
