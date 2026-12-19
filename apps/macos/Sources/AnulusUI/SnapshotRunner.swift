@@ -219,6 +219,8 @@ public enum SnapshotRunner {
         let l1Overview = SessionOverviewInfo(
             sessionId: "sess-l1",
             label: L10n.string("showcase.session.l1"),
+            title: nil,
+            briefVersion: nil,
             role: .l1,
             workspace: "global",
             cwd: baseDir.path,
@@ -253,6 +255,8 @@ public enum SnapshotRunner {
         let l2Overview = SessionOverviewInfo(
             sessionId: "sess-l2",
             label: L10n.string("showcase.session.l2"),
+            title: nil,
+            briefVersion: nil,
             role: .l2Interactive,
             workspace: "workspace-app",
             cwd: wsApp.path,
@@ -298,6 +302,8 @@ public enum SnapshotRunner {
         let verifyOne = SessionOverviewInfo(
             sessionId: "sess-verify-1",
             label: L10n.string("showcase.session.verify_a"),
+            title: nil,
+            briefVersion: nil,
             role: .verify,
             workspace: "workspace-app/checkout",
             cwd: wsCheckout.path,
@@ -332,6 +338,8 @@ public enum SnapshotRunner {
         let verifyTwo = SessionOverviewInfo(
             sessionId: "sess-verify-2",
             label: L10n.string("showcase.session.verify_b"),
+            title: nil,
+            briefVersion: nil,
             role: .verify,
             workspace: "workspace-app/checkout",
             cwd: wsCheckout.path,
@@ -366,6 +374,8 @@ public enum SnapshotRunner {
         let l3Manual = SessionOverviewInfo(
             sessionId: "sess-l3-manual",
             label: L10n.string("showcase.session.l3_manual"),
+            title: nil,
+            briefVersion: nil,
             role: .l3,
             workspace: "workspace-app/checkout",
             cwd: wsCheckout.path,

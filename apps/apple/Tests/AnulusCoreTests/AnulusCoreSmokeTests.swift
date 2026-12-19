@@ -97,7 +97,23 @@ struct AnulusCoreSmokeTests {
         }.joined()
         #expect(thought == "environment: [redacted]")
         let overview = try host.overview()
+        #expect(privacyEvents.contains {
+            if case let .toolUpdated(tool) = $0 { tool.content == ["[redacted]"] } else { false }
+        })
+        try host.submitTurn(sessionId: session, text: "FFI_ERROR")
+        let errors = try eventsThroughFinish(stream)
+        let detail = errors.compactMap { event -> String? in
+            if case let .error(_, _, _, detail) = event { detail } else { nil }
+        }.first
+        let quota = try #require(detail)
+        #expect(quota.contains("Quota exhausted: [redacted]"))
+        #expect(isRedacted(quota))
+        #expect(!quota.contains(HostFixture.workspace))
         let liveSession = try #require(overview.sessions.first { $0.sessionId == session })
+        #expect(liveSession.title == "FFI_CHUNKS")
+        #expect(liveSession.briefVersion == nil)
+        _ = try host.updateSessionTitle(sessionId: session, title: "Swift title \(token)")
+        #expect(try host.overview().sessions.first { $0.sessionId == session }?.title == "Swift title [redacted]")
         #expect(liveSession.workspace == HostFixture.workspace)
         let liveDirectory = URL(fileURLWithPath: liveSession.cwd).resolvingSymlinksInPath()
         let expectedDirectory = fixture.root.appending(path: HostFixture.workspace).resolvingSymlinksInPath()
@@ -139,6 +155,17 @@ struct AnulusCoreSmokeTests {
 
         let entries: [TranscriptEntryInfo] = [.user(text: "saved v1 dialogue")]
         let transcript = encodeTranscriptJson(entries: entries)
+        let largeTranscript = encodeTranscriptJson(entries: [
+            .user(text: String(repeating: "large", count: 1_700_000)),
+            .user(text: "latest \(token)"),
+        ])
+        #expect(try host.saveSessionTranscriptBounded(sessionId: session, json: largeTranscript))
+        let boundedTranscript = try host.loadSessionTranscript(sessionId: session)
+        let bounded = try #require(boundedTranscript)
+        #expect(bounded.utf8.count <= 8 * 1024 * 1024)
+        #expect(transcriptIsTruncated(raw: bounded))
+        #expect(parseTranscriptJson(raw: bounded) == [.user(text: "latest [redacted]")])
+        #expect(try !host.saveSessionTranscriptBounded(sessionId: session, json: transcript))
         try host.saveSessionTranscript(sessionId: session, json: transcript)
         _ = try host.updateSessionTitle(sessionId: session, title: "Saved in Swift")
         stream.closeStream()
@@ -193,6 +220,107 @@ struct AnulusCoreSmokeTests {
         #expect(try reopened.exportStats(format: .json, workspace: nil, hostFilter: nil).contains(#""overall""#))
         #expect(try reopened.exportStats(format: .csv, workspace: nil, hostFilter: nil).hasPrefix("view,group,"))
         #expect(try reopened.exportStats(format: .markdown, workspace: nil, hostFilter: nil).hasPrefix("# "))
+    }
+
+    @Test
+    func dispatchUsesLivePermissionAndReportsTheBriefVersion() throws {
+        let fixture = try HostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let project = fixture.root.appending(path: HostFixture.workspace)
+        try FileManager.default.createDirectory(at: project.appending(path: "prompts"), withIntermediateDirectories: true)
+        for index in 0..<3 {
+            try FileManager.default.createDirectory(
+                at: fixture.root.appending(path: "checkout/case-\(index)"), withIntermediateDirectories: true
+            )
+        }
+        let brief = "# Fixture\n\nScope: checkout.\nA1: verify permission inheritance.\n"
+        try Data(brief.utf8).write(to: project.appending(path: "prompts/SAMPLE-v1.md"))
+        let session = try host.openSession(request: fixture.request)
+        let stream = try host.subscribeSessionEvents(sessionId: session)
+        try fixture.waitForState(.ready, host: host, session: session)
+        let old = try host.runtimeSettings()
+        let settings = RuntimeSettingsUpdateInput(
+            confirmBeforeDispatch: true, strictDirect: old.strictDirect,
+            proxyToml: old.proxyToml, externalEditor: nil
+        )
+        var workspaces = try host.configuredWorkspaces()
+        workspaces.level3 = [ExecutionWorkspaceConfigEntryInfo(id: "checkout", path: "~/checkout", level2: HostFixture.workspace)]
+        _ = try host.saveAllSettings(settings: settings, workspaces: workspaces, engines: host.configuredEngines())
+        let cases: [(PermissionModeInfo, String, PermissionModeInfo, Bool)] = [
+            (PermissionModeInfo.autoApprove, "write", PermissionModeInfo.autoApprove, false),
+            (.interactive, "write", .interactive, false),
+            (.autoApprove, "read_only", .interactive, true),
+        ]
+        var children: [String] = []
+        for (index, (mode, access, expected, locked)) in cases.enumerated() {
+            try host.setSessionPermissionMode(sessionId: session, mode: mode)
+            let task = "SAMPLE"
+            let report = "reports/SAMPLE-\(index).md"
+            let arguments: [String: String] = [
+                "role": "L3", "task_id": task, "brief_version": "v1",
+                "execution_cwd": fixture.root.appending(path: "checkout/case-\(index)").path,
+                "access_mode": access, "batch_id": "test-batch", "report_path": report,
+            ]
+            let encoded = try JSONSerialization.data(withJSONObject: ["anulus_dispatch", arguments])
+            try host.submitTurn(sessionId: session, text: "MCP " + String(decoding: encoded, as: UTF8.self))
+            _ = try eventsThroughFinish(stream)
+            let pending = try host.overview().pendingDispatches
+            let job = try #require(pending.first)
+            _ = try host.confirmDispatch(jobId: job.jobId, allow: true)
+            let sessions = try host.overview().sessions
+            let child = try #require(sessions.first { $0.jobId == job.jobId })
+            #expect(child.briefVersion == "v1")
+            #expect(child.protocol.permissionMode == expected)
+            #expect(child.protocol.permissionLocked == locked)
+            children.append(child.sessionId)
+        }
+        for child in children {
+            try host.killSession(sessionId: child)
+            try fixture.waitForState(.exited, host: host, session: child)
+        }
+    }
+
+    @Test
+    func atomicallySavesWorkspaceTopologyWithRuntimeAndEngineSettings() throws {
+        let fixture = try HostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let config = try host.configuredWorkspaces()
+        #expect(config.level1.path == "~/root")
+        #expect(config.level2.first?.path == "~/\(HostFixture.workspace)")
+        let session = try host.openSession(request: fixture.request)
+        try fixture.waitForState(.ready, host: host, session: session)
+        let settings = try host.runtimeSettings()
+        let update = RuntimeSettingsUpdateInput(
+            confirmBeforeDispatch: true, strictDirect: settings.strictDirect,
+            proxyToml: settings.proxyToml, externalEditor: ["example-editor"]
+        )
+        var engines = try host.configuredEngines()
+        engines[0].defaultFamily = "updated-family"
+        let original = try Data(contentsOf: fixture.config)
+        var invalid = config
+        invalid.level2.removeAll()
+        #expect(throws: AnulusFfiError.self) {
+            try host.saveAllSettings(settings: update, workspaces: invalid, engines: engines)
+        }
+        #expect(try Data(contentsOf: fixture.config) == original)
+        #expect(try host.configuredWorkspaces() == config)
+
+        var proposed = config
+        proposed.level1.path = "~/governance"
+        proposed.level2.append(WorkspaceConfigEntryInfo(id: "extra", path: "~/extra"))
+        proposed.level3.append(ExecutionWorkspaceConfigEntryInfo(id: "checkout", path: "~/checkout", level2: "extra"))
+        #expect(try host.saveAllSettings(settings: update, workspaces: proposed, engines: engines).engines == ["sample"])
+        #expect(try host.configuredWorkspaces() == proposed)
+        #expect(try host.runtimeSettings().confirmBeforeDispatch)
+        #expect(try host.configuredEngines().first?.defaultFamily == "updated-family")
+        #expect(try host.overview().workspaces.contains { $0.id == "checkout" && $0.parent == "extra" })
+        proposed.level3.removeAll()
+        proposed.level2.removeAll { $0.id == "extra" }
+        _ = try host.saveAllSettings(settings: update, workspaces: proposed, engines: engines)
+        #expect(try host.configuredWorkspaces() == proposed)
+        #expect(try !host.overview().workspaces.contains { $0.id == "checkout" || $0.id == "extra" })
     }
 
     @Test
@@ -310,11 +438,11 @@ private struct HostFixture {
         let source = """
         [level1]
         id = "root"
-        path = "root"
+        path = "~/root"
 
         [[level2]]
         id = "\(Self.workspace)"
-        path = "\(Self.workspace)"
+        path = "~/\(Self.workspace)"
 
         [engines.sample]
         program = "example-agent"

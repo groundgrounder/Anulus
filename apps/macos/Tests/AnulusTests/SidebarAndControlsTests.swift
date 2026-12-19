@@ -42,6 +42,8 @@ struct SidebarAndControlsTests {
         SessionOverviewInfo(
             sessionId: id,
             label: nil,
+            title: nil,
+            briefVersion: nil,
             role: role,
             workspace: workspace,
             cwd: "/tmp/ws",

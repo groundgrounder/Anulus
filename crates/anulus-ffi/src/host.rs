@@ -2,8 +2,8 @@ use crate::{
     AnulusFfiError, EngineConfigEntryInfo, EventKindInfo, HostOverviewInfo, ObservabilityInfo,
     PermissionModeInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo, RoleInfo,
     RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo, SessionEventStream,
-    SessionHistoryEntryInfo, StatsFormat, StatsReportInfo, models::brief_version,
-    scrub::scrub_json, settings::load_config, stats,
+    SessionHistoryEntryInfo, StatsFormat, StatsReportInfo, WorkspacesConfigInfo,
+    models::brief_version, scrub::scrub_json, settings::load_config, stats,
 };
 use anulus_core::{
     AnulusHost, StackCandidate, StatsFilter, StatsReport,
@@ -99,14 +99,13 @@ impl From<ApprovalDecisionInput> for ApprovalDecision {
 struct OpenHost {
     host: AnulusHost,
     config_path: PathBuf,
-    profiles: Vec<String>,
     filter: Arc<RuntimeOutputFilter>,
 }
 
 impl OpenHost {
     fn choices(&self) -> HostChoicesInfo {
         HostChoicesInfo {
-            profiles: self.profiles.clone(),
+            profiles: self.host.configured_profiles(),
             engines: self.host.configured_engines().into_keys().collect(),
         }
     }
@@ -154,7 +153,6 @@ impl AnulusHostHandle {
         let config_path = std::path::absolute(config_path)
             .map_err(|_| AnulusFfiError::invalid("invalid config_path"))?;
         let config = load_config(&config_path, Path::new(&home_dir))?;
-        let profiles = config.profiles.keys().cloned().collect();
         let mut options = HostOptions::new(host_id, mcp_program.into(), skills_root.into());
         if let Some(data_dir) = data_dir {
             options = options.with_data_dir(data_dir.into());
@@ -173,7 +171,6 @@ impl AnulusHostHandle {
             inner: RwLock::new(Some(OpenHost {
                 host,
                 config_path,
-                profiles,
                 filter,
             })),
             streams: Mutex::new(Vec::new()),
@@ -444,6 +441,18 @@ impl AnulusHostHandle {
         })
     }
 
+    pub fn save_session_transcript_bounded(
+        &self,
+        session_id: String,
+        json: String,
+    ) -> Result<bool, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .save_session_transcript_bounded(&session_id, &json)
+                .map_err(|error| open.error(error))
+        })
+    }
+
     pub fn load_session_transcript(
         &self,
         session_id: String,
@@ -493,17 +502,40 @@ impl AnulusHostHandle {
     ) -> Result<HostChoicesInfo, AnulusFfiError> {
         self.with_open(|open| {
             let settings = settings.try_into()?;
-            let mut entries = BTreeMap::new();
-            for entry in engines {
-                let (id, engine) = entry.into();
-                if entries.insert(id, engine).is_some() {
-                    return Err(AnulusFfiError::invalid("duplicate engines.id"));
-                }
-            }
+            let entries = engine_entries(engines)?;
             open.host
                 .update_settings_and_engines(settings, entries, Some(&open.config_path))
                 .map_err(settings_error)?;
             open.host.runtime_output_filter();
+            Ok(open.choices())
+        })
+    }
+
+    pub fn configured_workspaces(&self) -> Result<WorkspacesConfigInfo, AnulusFfiError> {
+        self.with_open(|open| Ok(open.host.configured_workspaces().into()))
+    }
+
+    pub fn save_all_settings(
+        &self,
+        settings: RuntimeSettingsUpdateInput,
+        workspaces: WorkspacesConfigInfo,
+        engines: Vec<EngineConfigEntryInfo>,
+    ) -> Result<HostChoicesInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .update_all_settings(
+                    settings.try_into()?,
+                    workspaces.into(),
+                    engine_entries(engines)?,
+                    &open.config_path,
+                )
+                .map_err(|error| {
+                    if let HostError::Invalid(message) = error {
+                        AnulusFfiError::invalid(open.filter.text(message))
+                    } else {
+                        settings_error(error)
+                    }
+                })?;
             Ok(open.choices())
         })
     }
@@ -555,6 +587,19 @@ impl Drop for AnulusHostHandle {
     fn drop(&mut self) {
         self.close_host();
     }
+}
+
+fn engine_entries(
+    engines: Vec<EngineConfigEntryInfo>,
+) -> Result<BTreeMap<String, anulus_core::config::EngineConfig>, AnulusFfiError> {
+    let mut entries = BTreeMap::new();
+    for entry in engines {
+        let (id, engine) = entry.into();
+        if entries.insert(id, engine).is_some() {
+            return Err(AnulusFfiError::invalid("duplicate engines.id"));
+        }
+    }
+    Ok(entries)
 }
 
 fn convert_error(error: HostError, filter: &RuntimeOutputFilter) -> AnulusFfiError {

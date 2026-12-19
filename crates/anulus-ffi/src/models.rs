@@ -237,6 +237,8 @@ impl From<PendingDispatch> for PendingDispatchInfo {
 pub struct SessionOverviewInfo {
     pub session_id: String,
     pub label: Option<String>,
+    pub title: Option<String>,
+    pub brief_version: Option<String>,
     pub role: RoleInfo,
     pub workspace: String,
     pub cwd: String,
@@ -259,6 +261,8 @@ impl SessionOverviewInfo {
         Self {
             session_id: value.session_id,
             label: value.label.map(|item| filter.text(item)),
+            title: value.title.map(|item| filter.text(item)),
+            brief_version: value.brief_version.map(|item| filter.text(item)),
             role: value.role.into(),
             workspace: value.workspace,
             cwd: value.cwd.to_string_lossy().into_owned(),

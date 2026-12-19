@@ -1,6 +1,7 @@
 use crate::AnulusFfiError;
 use anulus_core::{
-    Config, EngineAdapter, HomeMode, ProtocolKind, ProtocolPermissionMode, RuntimeSettings,
+    Config, EngineAdapter, ExecutionWorkspaceConfigEntry, HomeMode, ProtocolKind,
+    ProtocolPermissionMode, RuntimeSettings, WorkspaceConfigEntry, WorkspacesConfig,
     config::{ConfigError, EngineConfig, proxy::ProxyConfig},
 };
 use std::{collections::HashMap, path::Path};
@@ -166,4 +167,68 @@ pub(crate) fn load_config(path: &Path, home: &Path) -> Result<Config, AnulusFfiE
         ConfigError::Toml(_) => AnulusFfiError::invalid("invalid config_path TOML"),
         _ => AnulusFfiError::invalid("invalid config_path settings"),
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WorkspaceConfigEntryInfo {
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ExecutionWorkspaceConfigEntryInfo {
+    pub id: String,
+    pub path: String,
+    pub level2: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WorkspacesConfigInfo {
+    pub level1: WorkspaceConfigEntryInfo,
+    pub level2: Vec<WorkspaceConfigEntryInfo>,
+    pub level3: Vec<ExecutionWorkspaceConfigEntryInfo>,
+}
+
+impl From<WorkspacesConfig> for WorkspacesConfigInfo {
+    fn from(value: WorkspacesConfig) -> Self {
+        let convert = |entry: WorkspaceConfigEntry| WorkspaceConfigEntryInfo {
+            id: entry.id,
+            path: entry.path,
+        };
+        Self {
+            level1: convert(value.level1),
+            level2: value.level2.into_iter().map(convert).collect(),
+            level3: value
+                .level3
+                .into_iter()
+                .map(|entry| ExecutionWorkspaceConfigEntryInfo {
+                    id: entry.id,
+                    path: entry.path,
+                    level2: entry.level2,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<WorkspacesConfigInfo> for WorkspacesConfig {
+    fn from(value: WorkspacesConfigInfo) -> Self {
+        let convert = |entry: WorkspaceConfigEntryInfo| WorkspaceConfigEntry {
+            id: entry.id,
+            path: entry.path,
+        };
+        Self {
+            level1: convert(value.level1),
+            level2: value.level2.into_iter().map(convert).collect(),
+            level3: value
+                .level3
+                .into_iter()
+                .map(|entry| ExecutionWorkspaceConfigEntry {
+                    id: entry.id,
+                    path: entry.path,
+                    level2: entry.level2,
+                })
+                .collect(),
+        }
+    }
 }

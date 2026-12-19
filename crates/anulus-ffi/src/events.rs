@@ -43,6 +43,7 @@ pub struct ToolUpdateInfo {
     pub title: Option<String>,
     pub status: Option<String>,
     pub structured_content: Vec<String>,
+    pub content: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -114,6 +115,7 @@ pub enum HostSessionEventInfo {
         code: String,
         stage: String,
         protocol_code: Option<i64>,
+        detail: Option<String>,
     },
     Exited {
         code: Option<i32>,
@@ -176,6 +178,11 @@ impl HostSessionEventInfo {
                         kind: optional(update.kind),
                         title: optional(update.title),
                         status: optional(update.status),
+                        content: update
+                            .content
+                            .into_iter()
+                            .map(|text| filter.text(text))
+                            .collect(),
                         structured_content: update
                             .structured_content
                             .into_iter()
@@ -218,11 +225,15 @@ impl HostSessionEventInfo {
                     usage: usage.map(|usage| TurnUsageInfo::from_core(usage, filter)),
                     resolved_model: model(resolved_model),
                 },
-                AgentEvent::Error(error) => Self::Error {
-                    code: format!("{:?}", error.code),
-                    stage: error.stage.into(),
-                    protocol_code: error.protocol_code,
-                },
+                AgentEvent::Error(mut error) => {
+                    filter.redact_error(&mut error);
+                    Self::Error {
+                        code: format!("{:?}", error.code),
+                        stage: error.stage.into(),
+                        protocol_code: error.protocol_code,
+                        detail: optional(error.detail),
+                    }
+                }
                 AgentEvent::Exited(exit) => Self::Exited {
                     code: exit.code,
                     signal: exit.signal,

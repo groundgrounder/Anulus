@@ -70,6 +70,15 @@ pub fn parse_transcript_json(raw: String) -> Vec<TranscriptEntryInfo> {
         .unwrap_or_default()
 }
 
+#[uniffi::export]
+pub fn transcript_is_truncated(raw: String) -> bool {
+    serde_json::from_str::<Value>(&raw).is_ok_and(|value| {
+        value["version"].as_u64() == Some(TRANSCRIPT_VERSION)
+            && value["entries"].is_array()
+            && value["truncated"].as_bool() == Some(true)
+    })
+}
+
 fn from_replayed_entries(replayed: &[ReplayedEntryInfo]) -> Vec<TranscriptEntryInfo> {
     let mut entries = Vec::new();
     let mut current: Option<TranscriptAssistantInfo> = None;

@@ -293,6 +293,11 @@ def turn_desktop(text):
         tool_update("sealed", secret, "completed", os.environ["HTTP_PROXY"])
         say("synthetic output complete")
         say("Step 1: info is true")
+    elif text == "FFI_ERROR" and "--ffi" in ARGS:
+        finish(error="Quota exhausted: " + env["ANULUS_SESSION_TOKEN"] + " "
+               + os.environ["EXAMPLE_ENGINE_VALUE"] + " " + os.environ["HTTP_PROXY"]
+               + " " + env["ANULUS_EXECUTION_CWD"])
+        return
     elif text == "DEMO_PATH":
         say("请打开 src.rs:4 或 01-preview.md:9 查看源码。")
         log_desktop_turn({"text": text, "kind": "path"})

@@ -758,7 +758,7 @@ public final class SessionStore {
             enqueueTranscriptWrite()
             softScrollToBottomCounter += 1
 
-        case let .error(code, _, _):
+        case let .error(code, _, _, _):
             let localized = ErrorLocalizer.localizeProtocolError(code: code)
             showLocalizedError(localized)
 

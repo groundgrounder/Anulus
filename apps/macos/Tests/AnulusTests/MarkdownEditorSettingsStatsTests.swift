@@ -1415,6 +1415,8 @@ struct MarkdownEditorSettingsStatsTests {
         SessionOverviewInfo(
             sessionId: id,
             label: id,
+            title: nil,
+            briefVersion: nil,
             role: role,
             workspace: workspace,
             cwd: "/tmp/ws",
