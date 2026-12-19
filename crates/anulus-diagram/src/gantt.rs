@@ -218,7 +218,12 @@ pub(crate) fn parse(source: &str) -> Result<GanttDiagram, DiagramError> {
             continue;
         }
         if let Some(rest) = strip_keyword(line.text, "excludes") {
-            parse_excludes(rest.trim(), &date_format, &mut excludes, &mut exclude_weekends);
+            parse_excludes(
+                rest.trim(),
+                &date_format,
+                &mut excludes,
+                &mut exclude_weekends,
+            );
             continue;
         }
         if let Some(rest) = strip_keyword(line.text, "weekend") {

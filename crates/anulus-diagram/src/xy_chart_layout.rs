@@ -212,10 +212,7 @@ pub fn layout_xy_chart(
                     .with_alpha(if theme.dark { 0.55 } else { 0.78 })
             };
             primitives.push(Primitive::Line {
-                from: Point {
-                    x: tx,
-                    y: plot_top,
-                },
+                from: Point { x: tx, y: plot_top },
                 to: Point {
                     x: tx,
                     y: plot_bottom,
@@ -320,10 +317,14 @@ pub fn layout_xy_chart(
                     let bar_y = slot_centers_y[p_idx] + group_offset;
                     let px = map_val(pt.value);
                     let (rect_x, rect_w, positive) = if pt.value >= baseline_val {
-                        let w = (px - baseline_x).max(1.5).min((plot_right - baseline_x).max(1.5));
+                        let w = (px - baseline_x)
+                            .max(1.5)
+                            .min((plot_right - baseline_x).max(1.5));
                         (baseline_x, w, true)
                     } else {
-                        let w = (baseline_x - px).max(1.5).min((baseline_x - plot_left).max(1.5));
+                        let w = (baseline_x - px)
+                            .max(1.5)
+                            .min((baseline_x - plot_left).max(1.5));
                         ((baseline_x - w).max(plot_left), w, false)
                     };
                     let bar_rect = Rect {
@@ -766,7 +767,9 @@ pub fn layout_xy_chart(
                             .filter(|lp| (lp.x - (vx + m.width / 2.0)).abs() < m.width / 2.0 + 7.0)
                             .map(|lp| lp.y)
                             .fold(f64::INFINITY, f64::min);
-                        if positive && nearest_line_y.is_finite() && baseline > nearest_line_y - 10.0
+                        if positive
+                            && nearest_line_y.is_finite()
+                            && baseline > nearest_line_y - 10.0
                         {
                             baseline = baseline.min(nearest_line_y - 10.0);
                         }
@@ -1138,11 +1141,7 @@ fn compute_y_ticks(
         }
     }
     if hi <= lo || (hi - lo) <= hi.abs().max(lo.abs()).max(1e-30) * 1e-12 {
-        let pad = if lo.abs() > 0.0 {
-            lo.abs() * 0.25
-        } else {
-            1.0
-        };
+        let pad = if lo.abs() > 0.0 { lo.abs() * 0.25 } else { 1.0 };
         lo -= pad;
         hi += pad;
     }

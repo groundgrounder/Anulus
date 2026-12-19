@@ -152,17 +152,18 @@ pub(super) fn push_dashed_outline(
         }
     }
 
-    let advance_non_zero = |pattern: &[f64], index: &mut usize, visible: &mut bool| -> Option<f64> {
-        for _ in 0..pattern.len() {
-            let value = pattern[*index];
-            if value > DASH_EPS {
-                return Some(value);
+    let advance_non_zero =
+        |pattern: &[f64], index: &mut usize, visible: &mut bool| -> Option<f64> {
+            for _ in 0..pattern.len() {
+                let value = pattern[*index];
+                if value > DASH_EPS {
+                    return Some(value);
+                }
+                *index = (*index + 1) % pattern.len();
+                *visible = !*visible;
             }
-            *index = (*index + 1) % pattern.len();
-            *visible = !*visible;
-        }
-        None
-    };
+            None
+        };
 
     let mut pattern_index = 0usize;
     let mut visible = true;

@@ -533,3 +533,122 @@ pub(super) fn vertical_bands(rects: &[Rect]) -> Vec<usize> {
     }
     bands
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Color, Diagram, Shape};
+
+    #[test]
+    fn retain_horizontal_bands_handles_ulp_rounding_boundary_without_panic() {
+        let Diagram::Graph(graph) =
+            crate::parse_diagram("flowchart LR\n  A --> B --> C\n").unwrap()
+        else {
+            panic!("expected flowchart");
+        };
+        let width = 380.0;
+        let outer = outer_margin(width);
+        assert_eq!(outer, 30.0);
+
+        // 构造 IEEE-754 非结合性临界行宽：
+        // 原始顺序 (256 + 2e-14) + 2e-14 + 64 == 320.0 <= 380 - 60，
+        // 按旧 X 坐标排序反转后 (2e-14 + 2e-14) + 256 + 64 > 320.0，
+        // 若未用 .max(outer) 保护会触发 f64::clamp min > max Panic。
+        let widths = [256.0_f64, 2.0e-14_f64, 2.0e-14_f64];
+        let unsorted = widths[0] + widths[1] + widths[2] + 64.0;
+        let sorted = widths[2] + widths[1] + widths[0] + 64.0;
+        assert!(unsorted <= width - 2.0 * outer);
+        assert!(width - outer - sorted < outer);
+
+        let make_box = |w: f64| BoxedNode {
+            rect: Rect {
+                x: 0.0,
+                y: outer,
+                width: w,
+                height: 40.0,
+            },
+            shape: Shape::Rounded,
+            fill: Color::TRANSPARENT,
+            stroke: Color::TRANSPARENT,
+            text_color: Color::TRANSPARENT,
+            stroke_width: 1.0,
+            stroke_dasharray: Vec::new(),
+            label_lines: Vec::new(),
+            display_label: String::new(),
+            link_target: None,
+            link_heading: None,
+        };
+        let mut boxes = vec![
+            make_box(widths[0]),
+            make_box(widths[1]),
+            make_box(widths[2]),
+        ];
+        let mut groups = vec![0, 0, 0];
+        let previous = crate::PreviousGraph {
+            direction: Direction::LeftToRight,
+            width: 500.0,
+            nodes: vec![
+                crate::GraphAnchor {
+                    node_id: "A".into(),
+                    rect: Rect {
+                        x: 300.0,
+                        y: outer,
+                        width: widths[0],
+                        height: 40.0,
+                    },
+                    rank: 0,
+                    group: 0,
+                },
+                crate::GraphAnchor {
+                    node_id: "B".into(),
+                    rect: Rect {
+                        x: 200.0,
+                        y: outer,
+                        width: widths[1],
+                        height: 40.0,
+                    },
+                    rank: 1,
+                    group: 0,
+                },
+                crate::GraphAnchor {
+                    node_id: "C".into(),
+                    rect: Rect {
+                        x: 100.0,
+                        y: outer,
+                        width: widths[2],
+                        height: 40.0,
+                    },
+                    rank: 2,
+                    group: 0,
+                },
+            ],
+            edges: Vec::new(),
+        };
+        let previous_index: HashMap<&str, usize> = previous
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, anchor)| (anchor.node_id.as_str(), i))
+            .collect();
+        let options = LayoutOptions {
+            width,
+            ..LayoutOptions::default()
+        };
+
+        let (retained, reason) = retain_horizontal_bands(
+            &graph,
+            &options,
+            &mut boxes,
+            &mut groups,
+            &previous,
+            &previous_index,
+            None,
+        );
+        assert_eq!(retained, 3);
+        assert_eq!(reason, "retained_horizontal_bands");
+        for boxed in &boxes {
+            assert!(boxed.rect.x.is_finite() && boxed.rect.x >= outer - 1e-9);
+            assert!(boxed.rect.y.is_finite() && boxed.rect.y >= outer - 1e-9);
+        }
+    }
+}

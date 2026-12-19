@@ -541,4 +541,50 @@ mod tests {
         assert!(!chinese.runs.is_empty());
         assert!(!fonts.used_fonts().is_empty());
     }
+
+    #[test]
+    fn empty_families_and_missing_face_fallback_do_not_panic() {
+        let paths = sample_system_font_paths();
+        assert!(!paths.is_empty(), "expected at least one system font");
+        let bytes = std::fs::read(&paths[0]).expect("read system font");
+
+        // 1. 构造含空 families 且缺失源文件的字体条目，以及可加载的空 families 二进制字体条目。
+        let mut db = Database::new();
+        db.push_face_info(fontdb::FaceInfo {
+            id: ID::dummy(),
+            source: Source::File(PathBuf::from("/nonexistent/anulus-missing-face.ttf")),
+            index: 0,
+            families: Vec::new(),
+            post_script_name: String::new(),
+            style: fontdb::Style::Normal,
+            weight: Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        });
+        db.push_face_info(fontdb::FaceInfo {
+            id: ID::dummy(),
+            source: Source::Binary(Arc::new(bytes)),
+            index: 0,
+            families: Vec::new(),
+            post_script_name: String::new(),
+            style: fontdb::Style::Normal,
+            weight: Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        });
+
+        let mut fonts = SystemFonts::from_database(db).expect("应跳过坏字体并加载可用空族字体");
+        let measured = fonts.measure("Fallback 测试 \u{E000}", 15.0, 500);
+        assert!(measured.width.is_finite() && measured.width > 0.0);
+        assert!(!measured.runs.is_empty());
+
+        // 2. 模拟运行期已缓存字形被外部清空或全部失效时安全回退近似度量，绝不 Panic。
+        fonts.faces.clear();
+        fonts.files.clear();
+        fonts.cache.clear();
+        let fallback = fonts.measure("Approximation 回退 \u{E001}", 14.0, 600);
+        assert!(fallback.width.is_finite() && fallback.width > 0.0);
+        assert!(fallback.ascent.is_finite() && fallback.ascent > 0.0);
+        assert!(!fallback.runs.is_empty());
+    }
 }

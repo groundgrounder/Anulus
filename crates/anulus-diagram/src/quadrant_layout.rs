@@ -786,9 +786,10 @@ fn clamp_rect_inside(rect: &mut Rect, bounds: Rect) {
     if rect.width >= bounds.width {
         rect.x = bounds.x;
     } else {
-        rect.x = rect
-            .x
-            .clamp(bounds.x, (bounds.x + bounds.width - rect.width).max(bounds.x));
+        rect.x = rect.x.clamp(
+            bounds.x,
+            (bounds.x + bounds.width - rect.width).max(bounds.x),
+        );
     }
     if rect.height >= bounds.height {
         rect.y = bounds.y;
