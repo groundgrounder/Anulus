@@ -178,3 +178,23 @@ wait
         );
     }
 }
+
+#[test]
+fn shutdown_drains_backlogged_stdout_and_allows_clean_exit() {
+    let script = r#"
+dd if=/dev/zero bs=65536 count=64 2>/dev/null
+while IFS= read -r line; do :; done
+exit 0
+"#;
+    let mut transport = ProcessTransport::spawn(&shell(script, std::env::temp_dir())).unwrap();
+    // Let the child fill the transport's output queue before requesting shutdown.
+    std::thread::sleep(Duration::from_millis(80));
+    let outcome = transport
+        .shutdown(&Timeouts {
+            exit_grace: Duration::from_secs(2),
+            ..Timeouts::default()
+        })
+        .unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(outcome.group_reaped);
+}

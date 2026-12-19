@@ -211,6 +211,7 @@ mod unix {
         }
 
         fn shutdown(&mut self, timeouts: &Timeouts) -> RuntimeResult<ExitOutcome> {
+            let output = self.output.take();
             self.input.take();
             let Some(mut child) = self.child.take() else {
                 return Ok(ExitOutcome::default());
@@ -219,7 +220,14 @@ mod unix {
 
             // Keep the root PID reserved until the final group signal. Even if it
             // has exited, its group may still contain a wrapper's descendants.
-            let group_drained = || root_exited(pid) && !group_has_descendants(pid);
+            let group_drained = || {
+                // Keep the pipe open while draining each bounded batch, so final
+                // writes can complete without blocking or raising SIGPIPE.
+                if let Some(output) = &output {
+                    output.try_iter().take(32).for_each(drop);
+                }
+                root_exited(pid) && !group_has_descendants(pid)
+            };
             let mut signalled = true;
             if !wait_for(timeouts.exit_grace, group_drained) {
                 signalled = signal_group(pid, libc::SIGTERM);

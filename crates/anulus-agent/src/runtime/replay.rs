@@ -1,7 +1,7 @@
 use super::{MAX_ITEMS, MAX_TEXT};
 use crate::{ReplayedEntry, ReplayedEntryKind};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Replay {
@@ -28,6 +28,63 @@ impl Replay {
         let Some(text) = text_content(&update["content"]) else {
             return;
         };
+        self.message(kind, text);
+    }
+
+    pub fn capture_codex(&mut self, turns: &Value) {
+        let mut seen = HashSet::new();
+        for turn in turns.as_array().into_iter().flatten() {
+            for item in turn["items"].as_array().into_iter().flatten() {
+                if self.entries.len() == MAX_ITEMS || self.bytes >= MAX_TEXT {
+                    return;
+                }
+                let kind = match item["type"].as_str() {
+                    Some("userMessage") => ReplayedEntryKind::UserMessage,
+                    Some("agentMessage") => ReplayedEntryKind::AgentMessage,
+                    Some("reasoning") => ReplayedEntryKind::AgentThought,
+                    _ => continue,
+                };
+                if let Some(id) = item["id"].as_str()
+                    && !seen.insert((turn["id"].as_str(), id))
+                {
+                    continue;
+                }
+                self.text_open = false;
+                match kind {
+                    ReplayedEntryKind::UserMessage => {
+                        for text in item["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(text_content)
+                        {
+                            self.message(kind, text);
+                        }
+                    }
+                    ReplayedEntryKind::AgentMessage => {
+                        if let Some(text) = item["text"].as_str() {
+                            self.message(kind, text);
+                        }
+                    }
+                    ReplayedEntryKind::AgentThought => {
+                        let texts = item["summary"]
+                            .as_array()
+                            .filter(|parts| !parts.is_empty())
+                            .or_else(|| item["content"].as_array());
+                        for text in texts.into_iter().flatten().filter_map(Value::as_str) {
+                            if self.text_open {
+                                self.message(kind, "\n");
+                            }
+                            self.message(kind, text);
+                        }
+                    }
+                    ReplayedEntryKind::Tool => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn message(&mut self, kind: ReplayedEntryKind, text: &str) {
         if self.text_open
             && let Some(last) = self.entries.last_mut()
             && last.kind == kind

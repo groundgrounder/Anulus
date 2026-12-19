@@ -27,15 +27,25 @@ pub(super) fn open(protocol: &Protocol, resume: Option<&EngineSessionId>) -> (&'
     }
     config.insert("mcp_servers".into(), Value::Object(mcp));
     let (sandbox, approval) = match protocol.mode {
-        PermissionMode::ReadOnly => ("read-only", "never"),
-        PermissionMode::Interactive | PermissionMode::AutoApprove => {
-            ("workspace-write", "on-request")
+        PermissionMode::ReadOnly => {
+            config.remove("sandbox_workspace_write");
+            ("read-only", "never")
         }
+        PermissionMode::Interactive | PermissionMode::AutoApprove => (
+            protocol
+                .codex_sandbox
+                .as_deref()
+                .unwrap_or("workspace-write"),
+            protocol
+                .codex_approval_policy
+                .as_deref()
+                .unwrap_or("on-request"),
+        ),
     };
     let mut params = json!({
         "cwd":protocol.cwd,
-        "sandbox":protocol.codex_sandbox.as_deref().unwrap_or(sandbox),
-        "approvalPolicy":protocol.codex_approval_policy.as_deref().unwrap_or(approval),
+        "sandbox":sandbox,
+        "approvalPolicy":approval,
         "config":config,
     });
     if let Some(model) = &protocol.model {
