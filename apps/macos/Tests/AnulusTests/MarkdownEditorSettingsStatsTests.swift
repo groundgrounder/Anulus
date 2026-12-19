@@ -1228,8 +1228,10 @@ struct MarkdownEditorSettingsStatsTests {
             await app.saveInspectedFile()
             #expect(inspector.isDirty)
             #expect(inspector.draftText == "my local edits")
-            #expect(app.toastMessage == L10n.string("inspector.save_baseline_unavailable"))
+            #expect(inspector.saveErrorMessage == L10n.string("inspector.save_baseline_unavailable"))
+            #expect(app.rightInspectorVisible)
             #expect((try? Data(contentsOf: file)) == external)
+            app.rightInspectorVisible = false
             #expect(await inspector.overwriteSave())
             #expect(try Data(contentsOf: file) == Data("my local edits".utf8))
         }
@@ -1400,7 +1402,7 @@ struct MarkdownEditorSettingsStatsTests {
         await save.value
         #expect(app.activeSheet?.id == replacementID)
         #expect(app.choices.profiles == ["updated"])
-        #expect(app.toastMessage == L10n.string("toast.settings_saved"))
+        #expect(app.globalErrorBanner == nil)
         #expect(await settings.save() == nil)
         #expect(NSApplication.shared.activationPolicy() == .prohibited)
     }

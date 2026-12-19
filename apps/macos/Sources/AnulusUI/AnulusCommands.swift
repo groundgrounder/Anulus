@@ -148,6 +148,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     public weak var store: AppStore?
     public weak var mainWindow: NSWindow?
     nonisolated(unsafe) private weak var originalWindowDelegate: (any NSWindowDelegate)?
+    private var mainWindowFocusGuard: ChromeFocusGuard?
     private var confirmedTermination = false
     private var windowClosePending = false
     private var terminationPending = false
@@ -180,6 +181,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             window.setContentSize(requestedSize)
         }
         InspectionWindowPolicy.prepareWindow(window)
+        mainWindowFocusGuard = ChromeFocusGuard(window: window, mode: .mainWindow)
         if InspectionWindowPolicy.isBackground {
             InspectionWindowPolicy.present(window)
         }

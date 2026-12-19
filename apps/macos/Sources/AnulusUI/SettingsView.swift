@@ -23,9 +23,11 @@ public struct PlainMonospacedEditor: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
+        scrollView.focusRingType = .none
 
         let textView = NSTextView()
         textView.delegate = context.coordinator
+        textView.focusRingType = .none
         textView.isEditable = true
         textView.isSelectable = true
         textView.isRichText = false
@@ -154,6 +156,7 @@ public struct SettingsView: View {
             footerBar
         }
         .frame(width: 760, height: 590)
+        .background(ChromeFocusGuardAnchor(mode: .sheet, sweepTrigger: model.activeTab))
         .task {
             if autoLoad {
                 await model.load()

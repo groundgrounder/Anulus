@@ -35,6 +35,10 @@ public struct RightPaneView: View {
         VStack(spacing: 0) {
             topBar
 
+            if let saveError = inspector.saveErrorMessage {
+                inspectorInlineErrorBar(saveError)
+            }
+
             Group {
                 switch inspector.mode {
                 case .files:
@@ -287,36 +291,6 @@ public struct RightPaneView: View {
                             .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
                     }
 
-                    if let saveError = inspector.saveErrorMessage {
-                        HStack(spacing: 7) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(ChromePalette.danger(dark: dark))
-                            Text(saveError)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.primary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Button {
-                                inspector.dismissSaveError()
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help(L10n.string("action.dismiss"))
-                            .accessibilityLabel(L10n.string("action.dismiss"))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
-                        .overlay(alignment: .bottom) {
-                            Rectangle()
-                                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
-                        }
-                    }
-
                     if inspector.hasExternalConflict {
                         externalConflictBanner
                             .padding(.horizontal, 10)
@@ -353,6 +327,37 @@ public struct RightPaneView: View {
                 .background(ChromePalette.canvasBackground(dark: dark))
             }
         }
+    }
+
+    private func inspectorInlineErrorBar(_ message: String) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(ChromePalette.danger(dark: dark))
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                inspector.dismissSaveError()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(L10n.string("action.dismiss"))
+            .accessibilityLabel(L10n.string("action.dismiss"))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+        }
+        .accessibilityIdentifier("inspector-inline-error-banner")
     }
 
     private var externalConflictBanner: some View {

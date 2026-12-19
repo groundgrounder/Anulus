@@ -83,7 +83,7 @@ public final class AppStore {
     private(set) var dismissingSheet: AppSheet?
     private var queuedSheet: AppSheet?
     private var mountedSheetID: UUID?
-    public var toastMessage: String?
+    public var globalErrorBanner: LocalizedSessionError?
 
     private var host: (any AnulusHostHandleProtocol)?
     private var resolvedPathEnv: String?
@@ -95,7 +95,6 @@ public final class AppStore {
     private var startupTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
     private var isReloading = false
-    private var toastTask: Task<Void, Never>?
     public let controlPreferences: EngineControlPreferences
     private var resumedSessionIds: Set<String> = []
     private var launchMetaBySession: [String: SessionRequestInput] = [:]
@@ -112,13 +111,6 @@ public final class AppStore {
         self.controlPreferences = EngineControlPreferences(userDefaults: userDefaults)
         if let lang = launchOptions.language, !lang.isEmpty {
             L10n.configure(language: lang)
-        }
-        wireInspector()
-    }
-
-    private func wireInspector() {
-        inspector.onSaved = { [weak self] in
-            self?.showToast(L10n.string("toast.saved"))
         }
     }
 
@@ -295,7 +287,6 @@ public final class AppStore {
         guard !isShutDown else { return }
         shutdownTask = nil
         inspector = FileInspectorStore()
-        wireInspector()
         await start()
     }
 
@@ -347,8 +338,7 @@ public final class AppStore {
         loadingHistory = false
         clearSheets()
         isLoading = false
-        toastTask?.cancel()
-        toastMessage = nil
+        globalErrorBanner = nil
 
         let closingHost = host
         host = nil
@@ -449,9 +439,6 @@ public final class AppStore {
             controlPreferences: controlPreferences,
             isResumedSession: resumedSessionIds.contains(session.sessionId)
         )
-        store.onToast = { [weak self] msg in
-            self?.showToast(msg)
-        }
         store.onRetry = { [weak self] sid, externalId, canResume in
             self?.retrySession(sessionId: sid, externalId: externalId, canResume: canResume)
         }
@@ -515,10 +502,9 @@ public final class AppStore {
             guard let self, self.host === host else { return }
             switch result {
             case .success:
-                self.showToast(L10n.string("toast.session_stopped"))
                 await self.refreshOverview()
             case let .failure(error):
-                self.activeSession?.showLocalizedError(ErrorLocalizer.localizeHostError(error))
+                self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
     }
@@ -526,7 +512,6 @@ public final class AppStore {
     public func confirmDispatch(jobId: String, allow: Bool) {
         guard let host else {
             overview.pendingDispatches.removeAll { $0.jobId == jobId }
-            showToast(allow ? L10n.string("toast.dispatch_allowed") : L10n.string("toast.dispatch_denied"))
             return
         }
         Task { [weak self] in
@@ -540,12 +525,9 @@ public final class AppStore {
             guard let self, self.host === host else { return }
             switch result {
             case .success:
-                self.showToast(
-                    allow ? L10n.string("toast.dispatch_allowed") : L10n.string("toast.dispatch_denied")
-                )
                 await self.refreshOverview()
             case let .failure(error):
-                self.showToast(ErrorLocalizer.localizeHostError(error).message)
+                self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
     }
@@ -557,7 +539,6 @@ public final class AppStore {
                 task.derived.status = .completed
                 overview.tasks[idx] = task
             }
-            showToast(L10n.string("toast.human_signed_off"))
             return
         }
         let summary = L10n.string("task.sign_off_summary")
@@ -579,10 +560,9 @@ public final class AppStore {
             guard let self, self.host === host else { return }
             switch result {
             case .success:
-                self.showToast(L10n.string("toast.human_signed_off"))
                 await self.refreshOverview()
             case let .failure(error):
-                self.showToast(ErrorLocalizer.localizeHostError(error).message)
+                self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
     }
@@ -655,24 +635,28 @@ public final class AppStore {
             homeDir: launchOptions.homeDir,
             respectUnsavedGuard: true
         ) {
-            showToast(L10n.string("inspector.file_read_error"))
+            inspector.saveErrorMessage = L10n.string("inspector.file_read_error")
         }
     }
 
     public func saveInspectedFile() async {
         guard inspector.canSave else { return }
-        if await !inspector.saveCurrentDocument(), !rightInspectorVisible || inspector.mode == .preview {
-            showToast(inspector.saveErrorMessage ?? L10n.string("inspector.conflict.message"))
+        if await !inspector.saveCurrentDocument() {
+            if inspector.saveErrorMessage == nil && !inspector.hasExternalConflict {
+                inspector.saveErrorMessage = L10n.string("inspector.conflict.message")
+            }
+            if !rightInspectorVisible {
+                rightInspectorVisible = true
+            }
         }
     }
 
     public func openCurrentFileExternally() {
-        if inspector.openCurrentExternally(
+        if !inspector.openCurrentExternally(
             externalEditor: cachedExternalEditor, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir
         ) {
-            showToast(L10n.string("toast.opened_externally"))
-        } else {
-            showToast(L10n.string("inspector.external_open_error"))
+            rightInspectorVisible = true
+            inspector.saveErrorMessage = L10n.string("inspector.external_open_error")
         }
     }
 
@@ -749,10 +733,8 @@ public final class AppStore {
                 guard self.host === host else { return }
                 self.launchMetaBySession[sessionId] = request
                 self.selectSession(sessionId)
-                let title = entry.title.isEmpty ? entry.engine : entry.title
-                self.showToast(L10n.format("toast.session_resumed", title))
             case let .failure(error):
-                self.showToast(ErrorLocalizer.localizeHostError(error).message)
+                self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
     }
@@ -829,9 +811,8 @@ public final class AppStore {
                 guard self.host === host else { return }
                 self.launchMetaBySession[sessionId] = request
                 self.selectSession(sessionId)
-                self.showToast(L10n.string("toast.session_created"))
             case let .failure(error):
-                self.showToast(ErrorLocalizer.localizeHostError(error).message)
+                self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
     }
@@ -872,7 +853,7 @@ public final class AppStore {
                 self.launchMetaBySession[nextId] = request
                 self.selectSession(nextId)
             case let .failure(error):
-                self.activeSession?.showLocalizedError(ErrorLocalizer.localizeHostError(error))
+                self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
     }
@@ -976,17 +957,20 @@ public final class AppStore {
            current === source {
             dismissSheet(id: sheet.id)
         }
-        showToast(L10n.string("toast.settings_saved"))
+        Task { [weak self] in
+            await self?.refreshOverview()
+        }
     }
 
-    public func showToast(_ message: String) {
-        toastMessage = message
-        toastTask?.cancel()
-        toastTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1800))
-            if !Task.isCancelled {
-                self?.toastMessage = nil
-            }
+    public func reportError(_ error: LocalizedSessionError) {
+        if let activeSession {
+            activeSession.showLocalizedError(error)
+        } else {
+            globalErrorBanner = error
         }
+    }
+
+    public func dismissGlobalErrorBanner() {
+        globalErrorBanner = nil
     }
 }

@@ -21,6 +21,7 @@ public struct DiagnosticsView: View {
     let onClose: () -> Void
 
     @State private var refreshing = false
+    @State private var copiedSummary = false
 
     public init(store: AppStore, onClose: @escaping () -> Void) {
         self.store = store
@@ -55,11 +56,23 @@ public struct DiagnosticsView: View {
                 .help(L10n.string("action.reload"))
                 .accessibilityLabel(L10n.string("action.reload"))
 
-                Button(L10n.string("diagnostics.copy_summary")) {
+                Button {
                     let summary = DiagnosticsFormatter.summary(from: diagnostics)
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(summary, forType: .string)
-                    store.showToast(L10n.string("toast.copied"))
+                    copiedSummary = true
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(1200))
+                        copiedSummary = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if copiedSummary {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        Text(L10n.string("diagnostics.copy_summary"))
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

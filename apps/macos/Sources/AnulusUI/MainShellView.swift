@@ -58,8 +58,7 @@ public struct MainShellView: View {
                         onOpenLink: { dest in
                             let baseDir = store.inspector.document?.url.deletingLastPathComponent().path
                             Task { await store.openWorkspaceLink(dest, relativeTo: baseDir) }
-                        },
-                        onCopiedCode: { store.showToast(L10n.string("toast.copied")) }
+                        }
                     )
                     .frame(width: store.rightInspectorWidth)
                     .background {
@@ -81,31 +80,6 @@ public struct MainShellView: View {
             .frame(minWidth: 960, minHeight: 620)
             .ignoresSafeArea(edges: .top)
 
-            if let toast = store.toastMessage {
-                Text(toast)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background {
-                        if increasedContrast {
-                            Capsule()
-                                .fill(ChromePalette.glassFallbackFill(dark: dark, increasedContrast: true))
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(
-                                            ChromePalette.glassFallbackBorder(dark: dark, increasedContrast: true),
-                                            lineWidth: 1
-                                        )
-                                )
-                        } else {
-                            Color.clear.glassEffect(.regular, in: .capsule)
-                        }
-                    }
-                    .padding(.bottom, 22)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    .allowsHitTesting(false)
-            }
             if usesInlineSheets, let sheet = store.activeSheet {
                 ZStack {
                     Color.black.opacity(dark ? 0.36 : 0.20)
@@ -130,8 +104,11 @@ public struct MainShellView: View {
         }
         .preferredColorScheme(store.preferredSwiftUIColorScheme)
         .background(InspectionWindowProbe(onWindowAvailable: onWindowAvailable))
+        .background(ChromeFocusGuardAnchor(mode: .mainWindow, sweepTrigger: store.activeSessionId))
         .sheet(item: nativeSheet, onDismiss: store.sheetDidDismiss) { sheet in
-            sheetContent(sheet).onAppear { store.sheetDidAppear(id: sheet.id) }
+            sheetContent(sheet)
+                .background(ChromeFocusGuardAnchor(mode: .sheet))
+                .onAppear { store.sheetDidAppear(id: sheet.id) }
         }
     }
 
@@ -171,8 +148,7 @@ public struct MainShellView: View {
             StatsView(
                 model: statsStore,
                 autoLoad: autoLoad,
-                onClose: { store.dismissSheet(id: sheet.id) },
-                onExported: { message in store.showToast(message) }
+                onClose: { store.dismissSheet(id: sheet.id) }
             )
         case .diagnostics:
             DiagnosticsView(

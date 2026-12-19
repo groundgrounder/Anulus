@@ -9,18 +9,15 @@ public struct StatsView: View {
     @Bindable var model: StatsStore
     let autoLoad: Bool
     let onClose: () -> Void
-    let onExported: (String) -> Void
 
     public init(
         model: StatsStore,
         autoLoad: Bool = true,
-        onClose: @escaping () -> Void,
-        onExported: @escaping (String) -> Void
+        onClose: @escaping () -> Void
     ) {
         self.model = model
         self.autoLoad = autoLoad
         self.onClose = onClose
-        self.onExported = onExported
     }
 
     private var dark: Bool { colorScheme == .dark }
@@ -44,6 +41,38 @@ public struct StatsView: View {
             Rectangle()
                 .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
                 .frame(height: hairline)
+
+            if let exportErr = model.exportErrorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(ChromePalette.danger(dark: dark))
+                    Text(exportErr)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        model.dismissExportError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.string("action.dismiss"))
+                    .accessibilityLabel(L10n.string("action.dismiss"))
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                        .frame(height: hairline)
+                }
+                .accessibilityIdentifier("stats-export-error-banner")
+            }
 
             Group {
                 if model.isLoading && model.report == nil {
@@ -582,13 +611,7 @@ public struct StatsView: View {
         guard panel.runModal() == .OK, let destination = panel.url else { return }
 
         Task {
-            do {
-                let content = try await model.generateExportContent(format: format)
-                try model.writeExport(content, to: destination)
-                onExported(L10n.string("toast.stats_exported"))
-            } catch {
-                onExported(L10n.string("stats.error.export"))
-            }
+            _ = await model.exportReport(format: format, to: destination)
         }
     }
 }

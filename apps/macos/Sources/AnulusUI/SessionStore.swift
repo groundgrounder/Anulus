@@ -338,7 +338,6 @@ public final class SessionStore {
     private var transcriptWrite: Task<Void, Never>?
     private var nextSyntheticItemId: UInt64 = 900_000
 
-    public var onToast: ((String) -> Void)?
     public var onRetry: ((String, String?, Bool) -> Void)?
     public var onResume: ((String, String) -> Void)?
 
@@ -1050,7 +1049,6 @@ public final class SessionStore {
                         self.composerText = withdrawnText
                         self.focusInputCounter += 1
                     }
-                    self.onToast?(L10n.string("toast.queued_withdrawn"))
                 }
             case let .failure(error):
                 self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
@@ -1110,7 +1108,6 @@ public final class SessionStore {
                 clearThoughtIfUnsupported: controls.thoughtLevels.isEmpty,
                 for: engineId
             )
-            onToast?(L10n.string("toast.model_switched"))
             return
         }
         let sid = sessionId
@@ -1135,7 +1132,6 @@ public final class SessionStore {
                     clearThoughtIfUnsupported: self.controls.thoughtLevels.isEmpty,
                     for: engineId
                 )
-                self.onToast?(L10n.string("toast.model_switched"))
             case let .failure(error):
                 self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
             }
@@ -1155,7 +1151,6 @@ public final class SessionStore {
                 modelId: controls.currentModelId,
                 for: engineId
             )
-            onToast?(L10n.string("toast.thought_switched"))
             return
         }
         let sid = sessionId
@@ -1179,7 +1174,6 @@ public final class SessionStore {
                     modelId: self.controls.currentModelId,
                     for: engineId
                 )
-                self.onToast?(L10n.string("toast.thought_switched"))
             case let .failure(error):
                 self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
             }
@@ -1197,7 +1191,9 @@ public final class SessionStore {
             if mode == .readOnly {
                 permissionLocked = true
             }
-            onToast?(L10n.string("toast.permission_switched"))
+            if mode != .autoApprove {
+                revealHiddenAutoApprovals()
+            }
             return
         }
         let sid = sessionId
@@ -1220,7 +1216,6 @@ public final class SessionStore {
                 if mode != .autoApprove {
                     self.revealHiddenAutoApprovals()
                 }
-                self.onToast?(L10n.string("toast.permission_switched"))
             case let .failure(error):
                 self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
             }

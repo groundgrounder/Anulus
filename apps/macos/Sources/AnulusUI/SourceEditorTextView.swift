@@ -54,9 +54,11 @@ public struct SourceEditorTextView: NSViewRepresentable {
         scrollView.drawsBackground = false
         scrollView.contentView.drawsBackground = false
         scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.focusRingType = .none
 
         let textView = SourceEditorNSTextView()
         textView.delegate = context.coordinator
+        textView.focusRingType = .none
         textView.isEditable = true
         textView.isSelectable = true
         textView.isRichText = false

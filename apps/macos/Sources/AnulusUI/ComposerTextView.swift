@@ -78,9 +78,11 @@ public struct ChatComposerTextView: NSViewRepresentable {
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
         scrollView.contentView.drawsBackground = false
+        scrollView.focusRingType = .none
 
         let textView = ComposerNSTextView()
         textView.delegate = context.coordinator
+        textView.focusRingType = .none
         textView.drawsBackground = false
         textView.isRichText = false
         textView.importsGraphics = false

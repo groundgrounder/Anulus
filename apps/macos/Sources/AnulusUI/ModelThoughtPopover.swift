@@ -38,6 +38,7 @@ public struct ModelThoughtPopoverView: View {
                         .foregroundStyle(.tertiary)
                     TextField(L10n.string("chat.model.search_placeholder"), text: $searchQuery)
                         .textFieldStyle(.plain)
+                        .focusEffectDisabled()
                         .font(.system(size: 12))
                         .focused($searchFocused)
                         .accessibilityIdentifier("model-picker-search")

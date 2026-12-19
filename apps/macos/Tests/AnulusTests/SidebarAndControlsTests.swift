@@ -865,7 +865,7 @@ struct SidebarAndControlsTests {
 
         store.signOffTask(workspace: node.workspace, taskId: node.taskId)
         #expect(store.pendingSignOffTasks.isEmpty)
-        #expect(store.toastMessage == L10n.string("toast.human_signed_off"))
+        #expect(store.globalErrorBanner == nil)
 
         // Also confirm host-backed signOffTask dispatches recordHumanEvent(.humanSignedOff).
         let stubHost = StubTestHostHandle()

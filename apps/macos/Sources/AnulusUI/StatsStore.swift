@@ -123,6 +123,7 @@ public final class StatsStore {
     public var report: StatsReportInfo?
     public var isLoading: Bool = false
     public var errorMessage: String?
+    public var exportErrorMessage: String?
     public var selectedWorkspace: String?
     public var selectedHost: String?
     public var availableWorkspaces: [String] = []
@@ -223,6 +224,23 @@ public final class StatsStore {
     /// Atomically writes generated export content to the chosen destination URL (decoupled from `NSSavePanel`).
     public nonisolated func writeExport(_ content: String, to url: URL) throws {
         try Data(content.utf8).write(to: url, options: .atomic)
+    }
+
+    @discardableResult
+    public func exportReport(format: StatsFormat, to destination: URL) async -> Bool {
+        exportErrorMessage = nil
+        do {
+            let content = try await generateExportContent(format: format)
+            try writeExport(content, to: destination)
+            return true
+        } catch {
+            exportErrorMessage = L10n.string("stats.error.export")
+            return false
+        }
+    }
+
+    public func dismissExportError() {
+        exportErrorMessage = nil
     }
 
     private func mergeFilterOptions(from loaded: StatsReportInfo) {

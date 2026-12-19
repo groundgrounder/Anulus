@@ -82,7 +82,15 @@ public struct CenterPaneView: View {
                 contentBody
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                topBar
+                VStack(spacing: 8) {
+                    topBar
+
+                    if let globalError = store.globalErrorBanner {
+                        globalErrorBannerView(globalError)
+                            .frame(maxWidth: ChromeMetrics.chatColumnMaxWidth)
+                            .padding(.horizontal, 26)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -254,12 +262,55 @@ public struct CenterPaneView: View {
                 dark: dark,
                 increasedContrast: increasedContrast,
                 onOpenLink: { dest in Task { await store.openWorkspaceLink(dest) } },
-                onCopied: { store.showToast(L10n.string("toast.copied")) }
+                onCopied: {}
             )
             .id(session.sessionId)
         } else {
             emptyWorkspacePrompt
         }
+    }
+
+    private func globalErrorBannerView(_ error: LocalizedSessionError) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(ChromePalette.danger(dark: dark))
+
+            Text(error.message)
+                .font(.system(size: 12))
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                store.dismissGlobalErrorBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help(L10n.string("action.dismiss"))
+            .accessibilityLabel(L10n.string("action.dismiss"))
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                .fill(ChromePalette.canvasBackground(dark: dark))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                        .fill(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                .strokeBorder(
+                    ChromePalette.danger(dark: dark).opacity(dark ? 0.30 : 0.20),
+                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                )
+        )
+        .accessibilityIdentifier("global-error-banner")
     }
 
     private func configErrorState(message: String) -> some View {
