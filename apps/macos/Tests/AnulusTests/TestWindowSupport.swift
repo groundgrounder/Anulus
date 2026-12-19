@@ -51,6 +51,16 @@ enum TestWindowSupport {
 final class NonIntrusiveTestWindow: NSWindow {
     var simulatesKeyWindow = false
 
+    override init(
+        contentRect: NSRect,
+        styleMask style: NSWindow.StyleMask,
+        backing backingStoreType: NSWindow.BackingStoreType,
+        defer flag: Bool
+    ) {
+        super.init(contentRect: contentRect, styleMask: style, backing: backingStoreType, defer: flag)
+        isReleasedWhenClosed = false
+    }
+
     override var canBecomeKey: Bool { true }
     override var isKeyWindow: Bool { simulatesKeyWindow || super.isKeyWindow }
 

@@ -1,0 +1,1267 @@
+import AnulusCore
+import AppKit
+import Foundation
+import SwiftUI
+import Testing
+@testable import AnulusUI
+
+@Suite("A2-A4: Sidebar L3, Timeline M32e, Model Memory, Focus Guard, Status Bar & Workspaces")
+@MainActor
+struct DesktopPolishAndWorkspacesTests {
+    // MARK: - Helpers
+
+    private func makeControls(
+        models: [ModelOptionInfo] = [],
+        thoughtLevels: [ThoughtLevelOptionInfo] = [],
+        currentModelId: String? = nil,
+        currentThoughtLevelId: String? = nil
+    ) -> SessionControlsInfo {
+        SessionControlsInfo(
+            models: models,
+            thoughtLevels: thoughtLevels,
+            currentModelId: currentModelId,
+            currentThoughtLevelId: currentThoughtLevelId,
+            modelConfigId: "model",
+            thoughtLevelConfigId: "thought_level"
+        )
+    }
+
+    private func makeSession(
+        id: String,
+        label: String? = nil,
+        title: String? = nil,
+        briefVersion: String? = nil,
+        role: RoleInfo,
+        workspace: String,
+        cwd: String = "/tmp/ws",
+        engine: String = "sample",
+        model: String? = "default-model",
+        requestedModel: String? = nil,
+        jobId: String? = nil,
+        taskId: String? = nil,
+        parentId: String? = nil,
+        handoffOrigin: String? = nil,
+        batchId: String? = nil,
+        state: SessionStateInfo = .ready,
+        permissionMode: PermissionModeInfo = .interactive,
+        permissionLocked: Bool = false,
+        controls: SessionControlsInfo? = nil,
+        exit: SessionExitInfo? = nil
+    ) -> SessionOverviewInfo {
+        SessionOverviewInfo(
+            sessionId: id,
+            label: label,
+            title: title,
+            briefVersion: briefVersion,
+            role: role,
+            workspace: workspace,
+            cwd: cwd,
+            engine: engine,
+            model: model,
+            requestedModel: requestedModel,
+            jobId: jobId,
+            taskId: taskId,
+            governanceWorkspace: parentId != nil ? "dev" : nil,
+            parentSessionId: parentId,
+            parentJobId: nil,
+            handoffOrigin: handoffOrigin,
+            batchId: batchId,
+            waitingReply: false,
+            protocol: ProtocolSessionOverviewInfo(
+                protocol: .acp,
+                state: state,
+                pendingApprovals: [],
+                pendingInboxCount: 0,
+                queuedUserTurns: [],
+                permissionMode: permissionMode,
+                permissionLocked: permissionLocked,
+                canSwitchPermissionLive: !permissionLocked,
+                controls: controls ?? makeControls(),
+                activeTurn: state == .running ? 1 : nil,
+                capabilities: CapabilitiesInfo(
+                    loadSession: true,
+                    resumeSession: true,
+                    closeSession: true,
+                    mcpStdio: true,
+                    mcpHttp: false,
+                    mcpSse: false,
+                    interactiveApproval: true,
+                    readOnly: true
+                ),
+                engineSessionId: "ext-\(id)",
+                exit: exit
+            )
+        )
+    }
+
+    // MARK: - A2 Tests
+
+    @Test("A2: Sidebar projects L3/VERIFY under L3 workspaces, formats brief versions without vv, and preserves title and cwd leaf")
+    func a2SidebarProjectionNamingAndInspectorLeaf() throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let l2Titled = makeSession(
+            id: "s-l2",
+            label: nil,
+            title: "规划与派发会话",
+            role: .l2Interactive,
+            workspace: "dev",
+            cwd: "/tmp/dev-root",
+            engine: "codex"
+        )
+        let l2Labeled = makeSession(
+            id: "s-l2-labeled",
+            label: "置顶标签",
+            title: "被覆盖标题",
+            role: .l2Interactive,
+            workspace: "dev",
+            cwd: "/tmp/dev-root",
+            engine: "codex"
+        )
+        let l2Fallback = makeSession(
+            id: "s-l2-fallback",
+            label: nil,
+            title: nil,
+            role: .l2Interactive,
+            workspace: "dev",
+            cwd: "/tmp/dev-root",
+            engine: "claude"
+        )
+        let l3Single = makeSession(
+            id: "s-l3-single",
+            briefVersion: "v3",
+            role: .l3,
+            workspace: "dev/code",
+            cwd: "/tmp/Anulus-anl-core-04",
+            engine: "agy",
+            jobId: "job-l3",
+            taskId: "ANL-CORE-04",
+            parentId: "s-l2",
+            state: .running
+        )
+        let verifyA = makeSession(
+            id: "s-ver-a",
+            briefVersion: "v3",
+            role: .verify,
+            workspace: "dev/code",
+            cwd: "/tmp/Anulus-verify-a",
+            engine: "omp",
+            jobId: "job-v1",
+            taskId: "ANL-CORE-04",
+            parentId: "s-l2",
+            batchId: "batch-v",
+            state: .running,
+            permissionMode: .readOnly,
+            permissionLocked: true
+        )
+        let verifyB = makeSession(
+            id: "s-ver-b",
+            briefVersion: "3",
+            role: .verify,
+            workspace: "dev/code",
+            cwd: "/tmp/Anulus-verify-b",
+            engine: "codex",
+            jobId: "job-v2",
+            taskId: "ANL-CORE-04",
+            parentId: "s-l2",
+            batchId: "batch-v",
+            state: .exited,
+            permissionMode: .readOnly,
+            permissionLocked: true,
+            exit: SessionExitInfo(exitCode: 0, signal: nil)
+        )
+
+        let overview = HostOverviewInfo(
+            workspaces: [
+                WorkspaceOverviewInfo(id: "dev", path: "/tmp/dev-root", role: .l2Interactive, parent: nil),
+                WorkspaceOverviewInfo(id: "dev/code", path: "/tmp/code", role: .l3, parent: "dev"),
+            ],
+            tasks: [],
+            sessions: [l2Titled, l2Labeled, l2Fallback, l3Single, verifyA, verifyB],
+            pendingDispatches: [],
+            batches: [
+                BatchOverviewInfo(
+                    batchId: "batch-v",
+                    parentSessionId: "s-l2",
+                    workspace: "dev",
+                    taskId: "ANL-CORE-04",
+                    completed: 1,
+                    total: 2
+                ),
+            ],
+            locks: [],
+            diagnostics: [:]
+        )
+
+        let sections = SidebarProjection.buildSections(from: overview)
+        let l2Ws = try #require(sections.first(where: { $0.role == .l2Interactive })?.workspaces.first)
+        #expect(l2Ws.batches.isEmpty)
+        #expect(l2Ws.sessions.map(\.displayName) == ["规划与派发会话", "置顶标签", "claude"])
+        for l2SessionNode in l2Ws.sessions {
+            #expect(l2SessionNode.directChildren.isEmpty)
+            #expect(l2SessionNode.batches.isEmpty)
+        }
+
+        let l3Ws = try #require(sections.first(where: { $0.role == .l3 })?.workspaces.first)
+        #expect(l3Ws.sessions.map(\.id) == ["s-l3-single"])
+        let singleNode = try #require(l3Ws.sessions.first)
+        #expect(singleNode.displayName == "ANL-CORE-04 · agy (v3)")
+        #expect(!singleNode.displayName.contains("vv"))
+        #expect(singleNode.tooltip.contains("Anulus-anl-core-04"))
+
+        #expect(l3Ws.batches.count == 1)
+        let batch = try #require(l3Ws.batches.first)
+        #expect(batch.isAllVerify)
+        #expect(batch.children.map(\.displayName) == [
+            "独立验收 · ANL-CORE-04 · omp (v3)",
+            "独立验收 · ANL-CORE-04 · codex (v3)",
+        ])
+        #expect(batch.children.allSatisfy { !$0.displayName.contains("vv") })
+        #expect(batch.children[0].tooltip.contains("Anulus-verify-a"))
+        #expect(batch.children[0].tooltip.contains(L10n.string("permission.locked_tooltip")))
+
+        // Selecting a worktree child updates right inspector display name to actual cwd leaf,
+        // and returnToParentSession navigates cleanly back to parent L2.
+        let app = AppStore()
+        app.applyOverview(overview)
+        app.inspector.mode = .files
+        app.selectSession("s-l3-single")
+        #expect(app.activeSessionId == "s-l3-single")
+        #expect(app.inspector.rootDisplayName == "Anulus-anl-core-04")
+        #expect(app.inspector.headerTitle == "Anulus-anl-core-04")
+        let symmetry = TopBarSymmetryLayout.resolve(
+            leftSidebarVisible: true,
+            rightInspectorVisible: true,
+            isChildSession: app.activeSessionOverview?.parentSessionId != nil
+        )
+        #expect(symmetry.showsReturnParentInCenter)
+
+        app.returnToParentSession()
+        #expect(app.activeSessionId == "s-l2")
+    }
+
+    @Test("A2: applyOverview skips identical snapshots and InspectionWindowProbe configures asynchronously")
+    func a2OverviewSkipAndAsyncWindowProbe() async throws {
+        let s1 = makeSession(id: "s-1", role: .l2Interactive, workspace: "dev", state: .ready)
+        let s2 = makeSession(id: "s-2", role: .l2Interactive, workspace: "dev", state: .ready)
+        var overview = HostOverviewInfo(
+            workspaces: [WorkspaceOverviewInfo(id: "dev", path: "/tmp/dev", role: .l2Interactive, parent: nil)],
+            tasks: [],
+            sessions: [s1, s2],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+
+        let app = AppStore()
+        app.applyOverview(overview)
+        let store1 = try #require(app.sessionStores["s-1"])
+        let store2 = try #require(app.sessionStores["s-2"])
+        let initialSync1 = store1.overviewSyncCount
+        let initialSync2 = store2.overviewSyncCount
+
+        // Identical snapshot returns early without touching any SessionStore.
+        for _ in 0..<5 {
+            app.applyOverview(overview)
+        }
+        #expect(store1.overviewSyncCount == initialSync1)
+        #expect(store2.overviewSyncCount == initialSync2)
+
+        // Mutating only s-2 syncs s-2 while skipping unchanged s-1.
+        overview.sessions[1].waitingReply = true
+        app.applyOverview(overview)
+        #expect(store1.overviewSyncCount == initialSync1)
+        #expect(store2.overviewSyncCount == initialSync2 + 1)
+
+        // InspectionWindowProbe never synchronously configures during scheduleApplyIfNeeded;
+        // it runs asynchronously once per window.
+        let window = NonIntrusiveTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        TestWindowSupport.configure(window)
+        defer { window.close() }
+        var configuredCount = 0
+        let probeView = InspectionWindowProbe.ProbeView()
+        probeView.onWindowAvailable = { _ in configuredCount += 1 }
+        window.contentView?.addSubview(probeView)
+        probeView.scheduleApplyIfNeeded()
+        probeView.scheduleApplyIfNeeded()
+        #expect(configuredCount == 0)
+
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(configuredCount == 1)
+
+        // Repeated calls on the same window remain idempotent.
+        probeView.scheduleApplyIfNeeded()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(configuredCount == 1)
+    }
+
+    @Test("A2: Exited session repeated clicks never duplicate ANULUS START or assistant messages")
+    func a2ExitedSessionNoDuplicateReplay() throws {
+        let overview = makeSession(
+            id: "s-exited-job",
+            role: .l3,
+            workspace: "dev/code",
+            jobId: "job-99",
+            taskId: "T-99",
+            parentId: "s-l2",
+            state: .running
+        )
+        let session = SessionStore(overview: overview, host: nil)
+
+        func replayInitialBatch() {
+            session.applyEvent(.turnSubmitted(
+                turnId: 1,
+                text: "[ANULUS START] role=L3 task=T-99 brief=v1",
+                origin: .dispatch
+            ))
+            session.applyEvent(.turnStarted(turnId: 1))
+            session.applyEvent(.textDelta(turnId: 1, itemId: 1, text: "Work done."))
+            session.applyEvent(.turnFinished(turnId: 1, status: .completed, usage: nil, resolvedModel: "m1"))
+            session.applyEvent(.exited(code: 0, signal: nil, requested: false, groupReaped: false))
+        }
+
+        replayInitialBatch()
+        replayInitialBatch()
+        replayInitialBatch()
+
+        let govEntries = session.timeline.filter {
+            if case .governance = $0 { return true }
+            return false
+        }
+        let assistantEntries = session.timeline.compactMap { item -> AssistantTurnModel? in
+            if case let .assistant(model) = item { return model }
+            return nil
+        }
+        #expect(govEntries.count == 1)
+        #expect(assistantEntries.count == 1)
+        #expect(assistantEntries.first?.text == "Work done.")
+    }
+
+    @Test("A2: ErrorLocalizer preserves sanitized detail for all codes and job sessions hide retry actions")
+    func a2ErrorDetailsAndDispatchedJobRetrySuppression() {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let allCodes = [
+            "ProtocolError", "InvalidFrame", "InvalidConfig",
+            "SpawnFailed", "TransportClosed", "Timeout",
+            "ResumeUnavailable", "TurnBusy", "UnsupportedCapability",
+            "InvalidInput", "QueueFull", "ApprovalExpired",
+            "UnexpectedFutureCode",
+        ]
+        for code in allCodes {
+            let localized = ErrorLocalizer.localizeProtocolError(code: code, detail: "quota exhausted (429)")
+            #expect(localized.message.contains("quota exhausted (429)"), "Missing detail for \(code)")
+        }
+
+        let secretDetail = "rate limit ANULUS_SESSION_TOKEN=topsecret999 Bearer secret_bearer_42"
+        let scrubbed = ErrorLocalizer.localizeProtocolError(code: "ProtocolError", detail: secretDetail)
+        #expect(scrubbed.message.contains("rate limit"))
+        #expect(!scrubbed.message.contains("topsecret999"))
+        #expect(!scrubbed.message.contains("secret_bearer_42"))
+
+        // Dispatched job session hides Retry Connection in both error banner and exited strip.
+        let jobSession = SessionStore(
+            overview: makeSession(id: "s-job", role: .l3, workspace: "dev/code", jobId: "job-1", taskId: "T-1"),
+            host: nil
+        )
+        jobSession.applyEvent(.error(code: "ProtocolError", stage: "turn", protocolCode: 429, detail: "quota limit"))
+        #expect(jobSession.errorBanner?.message.contains("quota limit") == true)
+        #expect(!jobSession.showsRetryInErrorBanner)
+        jobSession.applyEvent(.exited(code: 1, signal: nil, requested: false, groupReaped: false))
+        #expect(!jobSession.showsRetryOnExit)
+
+        // Manual session still permits Retry Connection on retryable error and abnormal exit.
+        let manualSession = SessionStore(
+            overview: makeSession(id: "s-manual", role: .l2Interactive, workspace: "dev", jobId: nil),
+            host: nil
+        )
+        manualSession.applyEvent(.error(code: "ProtocolError", stage: "turn", protocolCode: 429, detail: "quota limit"))
+        #expect(manualSession.showsRetryInErrorBanner)
+        manualSession.applyEvent(.exited(code: 1, signal: nil, requested: false, groupReaped: false))
+        #expect(manualSession.showsRetryOnExit)
+    }
+
+    // MARK: - A3 Tests
+
+    @Test("A3: Timeline merges ToolUpdate.content, splits Thought-Tool-Thought, isolates session usage, localizes tool statuses, and retains empty failed turns")
+    func a3TimelineAlignmentUsageIsolationAndStatuses() throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let session = SessionStore(
+            overview: makeSession(id: "s-m32e", role: .l2Interactive, workspace: "dev"),
+            host: nil
+        )
+        session.applyEvent(.turnStarted(turnId: 1))
+        session.applyEvent(.thoughtDelta(turnId: 1, itemId: 1, text: "First "))
+        session.applyEvent(.thoughtDelta(turnId: 1, itemId: 1, text: "thought"))
+        session.applyEvent(.toolUpdated(update: ToolUpdateInfo(
+            turnId: 1,
+            itemId: 2,
+            kind: "command",
+            title: "cargo test",
+            status: "timed_out",
+            structuredContent: ["{\"text\":\"structured detail\"}"],
+            content: ["plain stdout chunk"]
+        )))
+        // Same itemId after a tool must start a new independent thought step.
+        session.applyEvent(.thoughtDelta(turnId: 1, itemId: 1, text: "Second thought"))
+
+        let turnUsage = TurnUsageInfo(
+            input: 210, output: 45, cacheRead: nil, cacheWrite: nil,
+            reasoning: nil, total: 255, cost: nil, scope: .turn
+        )
+        let sessionUsage = TurnUsageInfo(
+            input: 9999, output: 4444, cacheRead: nil, cacheWrite: nil,
+            reasoning: nil, total: 14443, cost: nil, scope: .session
+        )
+        session.applyEvent(.usageUpdated(turnId: 1, usage: turnUsage))
+        session.applyEvent(.usageUpdated(turnId: 1, usage: sessionUsage))
+        session.applyEvent(.turnFinished(turnId: 1, status: .completed, usage: sessionUsage, resolvedModel: "m-1"))
+
+        guard case let .assistant(model) = session.timeline.first else {
+            Issue.record("Missing assistant turn")
+            return
+        }
+        #expect(model.steps.count == 3)
+        guard case let .thought(t1) = model.steps[0],
+              case let .tool(tool) = model.steps[1],
+              case let .thought(t2) = model.steps[2] else {
+            Issue.record("Unexpected trace step order: \(model.steps)")
+            return
+        }
+        #expect(t1.text == "First thought")
+        #expect(t2.text == "Second thought")
+        #expect(model.steps[0].id != model.steps[2].id)
+        #expect(tool.output.contains("plain stdout chunk"))
+        #expect(tool.output.contains("structured detail"))
+        #expect(model.usage == turnUsage)
+        #expect(session.sessionUsage == sessionUsage)
+
+        // All tool statuses map to localized labels, semantic tones, and preserve rawStatus for tooltip.
+        for (raw, expectedTone) in [
+            ("completed", ToolStatusTone.neutral),
+            ("in_progress", .running),
+            ("running", .running),
+            ("pending", .running),
+            ("failed", .error),
+            ("error", .error),
+            ("declined", .error),
+            ("rejected", .error),
+            ("denied", .error),
+            ("aborted", .error),
+            ("cancelled", .error),
+            ("canceled", .error),
+            ("timeout", .error),
+            ("timed_out", .error),
+        ] {
+            let desc = ToolStatusLocalizer.describe(raw)
+            #expect(desc.tone == expectedTone, "Wrong tone for \(raw)")
+            #expect(desc.rawStatus == raw)
+            #expect(!desc.label.isEmpty)
+            #expect(desc.label != raw)
+        }
+
+        // Empty-text terminal .failed and .cancelled assistant turns are retained in transcript snapshot.
+        session.applyEvent(.turnStarted(turnId: 2))
+        session.applyEvent(.turnFinished(turnId: 2, status: .failed, usage: nil, resolvedModel: nil))
+        session.applyEvent(.turnStarted(turnId: 3))
+        session.applyEvent(.turnFinished(turnId: 3, status: .cancelled, usage: nil, resolvedModel: nil))
+        let snapshot = session.snapshotTranscriptEntries()
+        let statuses = snapshot.compactMap { entry -> TurnStatusInfo? in
+            if case let .assistant(info) = entry { return info.status }
+            return nil
+        }
+        #expect(statuses == [.completed, .failed, .cancelled])
+    }
+
+    @Test("A3: AutoApprove hides AllowOnce silently, reveals non-allowed outcomes, and hides checkmark for AllowAlways-only")
+    func a3AutoApproveHidingAndAllowAlwaysOnlyCard() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let session = SessionStore(
+            overview: makeSession(id: "s-auto", role: .l2Interactive, workspace: "dev", state: .running, permissionMode: .autoApprove),
+            host: nil
+        )
+
+        // 1. AllowOnce under AutoApprove stays hidden; resolved as .allowed remains hidden.
+        session.applyEvent(.approvalRequested(request: ApprovalRequestInfo(
+            id: 10, turnId: 1, itemId: nil, title: "read file",
+            options: [ApprovalOptionInfo(kind: .allowOnce, label: "Allow"), ApprovalOptionInfo(kind: .rejectOnce, label: "Deny")]
+        )))
+        #expect(session.sessionState == .running)
+        #expect(session.timeline.isEmpty)
+        session.applyEvent(.approvalResolved(id: 10, disposition: .allowed))
+        #expect(session.timeline.isEmpty)
+
+        // 2. AllowOnce hidden request that resolves as .denied/.cancelled/.expired reveals terminal row.
+        for (idx, disp) in [ApprovalDispositionInfo.denied, .cancelled, .expired].enumerated() {
+            let id = UInt64(20 + idx)
+            session.applyEvent(.approvalRequested(request: ApprovalRequestInfo(
+                id: id, turnId: 1, itemId: nil, title: "cmd-\(id)",
+                options: [ApprovalOptionInfo(kind: .allowOnce, label: "Allow")]
+            )))
+            #expect(session.sessionState == .running)
+            session.applyEvent(.approvalResolved(id: id, disposition: disp))
+        }
+        guard case let .assistant(turn) = session.timeline.first else {
+            Issue.record("Expected assistant turn with revealed approvals")
+            return
+        }
+        #expect(turn.approvals.map(\.disposition) == [.denied, .cancelled, .expired])
+
+        // 3. AllowAlways-only request stays visible in AutoApprove and hides the allow-once checkmark button.
+        session.applyEvent(.approvalRequested(request: ApprovalRequestInfo(
+            id: 30, turnId: 1, itemId: nil, title: "grant workspace write",
+            options: [
+                ApprovalOptionInfo(kind: .allowAlways, label: "Always Allow"),
+                ApprovalOptionInfo(kind: .rejectOnce, label: "Deny"),
+            ]
+        )))
+        #expect(session.sessionState == .awaitingApproval)
+        guard case let .assistant(updated) = session.timeline.first,
+              let alwaysOnly = updated.approvals.first(where: { $0.approvalId == 30 }) else {
+            Issue.record("Missing AllowAlways-only approval row")
+            return
+        }
+        #expect(!alwaysOnly.offersAllowOnce)
+        #expect(!alwaysOnly.showsAllowOnceButton)
+        #expect(alwaysOnly.showsAllowAlwaysButton)
+
+        let window = mountTestWindow(InlineApprovalRowView(
+            item: alwaysOnly,
+            dark: false,
+            increasedContrast: false,
+            onDecide: { _ in }
+        ))
+        defer { window.close() }
+        await pumpTestWindow(window)
+        let allowOnceBtn = findAppKitView(NSButton.self, in: window.contentView) {
+            $0.accessibilityIdentifier() == "approval-allow-once-30"
+        }
+        #expect(allowOnceBtn == nil)
+    }
+
+    @Test("A3: Bounded transcript save distinguishes false, true, and thrown errors, and restores truncated flag")
+    func a3BoundedTranscriptSemantics() async throws {
+        let host = ControlAndTranscriptStubHost()
+        let session = SessionStore(
+            overview: makeSession(id: "s-tr", role: .l2Interactive, workspace: "dev"),
+            host: host
+        )
+
+        // 1. Bounded save returning false -> clean, NOT truncated, no error.
+        host.boundedSaveResult = .success(false)
+        session.applyEvent(.textDelta(turnId: 1, itemId: 1, text: "short"))
+        await session.persistTranscriptNow()
+        #expect(!session.transcriptDirty)
+        #expect(!session.transcriptTruncated)
+        #expect(session.errorBanner == nil)
+
+        // 2. Bounded save returning true -> clean, truncated = true, no error.
+        host.boundedSaveResult = .success(true)
+        session.applyEvent(.textDelta(turnId: 1, itemId: 1, text: " more"))
+        await session.persistTranscriptNow()
+        #expect(!session.transcriptDirty)
+        #expect(session.transcriptTruncated)
+        #expect(session.errorBanner == nil)
+
+        // 3. Bounded save throwing -> stays dirty and shows errorBanner.
+        host.boundedSaveResult = .failure(AnulusFfiError.Operation(message: "disk full"))
+        session.applyEvent(.textDelta(turnId: 1, itemId: 1, text: " failed"))
+        await session.persistTranscriptNow()
+        #expect(session.transcriptDirty)
+        #expect(session.errorBanner?.message == L10n.string("chat.transcript_save_error"))
+
+        // 4. Restoring JSON with `"truncated": true` sets transcriptTruncated.
+        let fresh = SessionStore(
+            overview: makeSession(id: "s-tr2", role: .l2Interactive, workspace: "dev"),
+            host: nil
+        )
+        let truncatedJSON = #"{"version":1,"truncated":true,"entries":[{"kind":"user","text":"hello"}]}"#
+        #expect(fresh.restoreFromTranscriptJSON(truncatedJSON))
+        #expect(fresh.transcriptTruncated)
+    }
+
+    @Test("A3: EngineControlPreferences persists confirmed choices per engine, restores async with TurnBusy retry, and skips jobs/resumed")
+    func a3EngineControlPreferencesLifecycle() async throws {
+        let suiteName = "anulus.engine.prefs.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = EngineControlPreferences(userDefaults: defaults)
+
+        let catalog = makeControls(
+            models: [
+                ModelOptionInfo(id: "m-default", name: "Default", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
+                ModelOptionInfo(id: "m-pro", name: "Pro", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
+            ],
+            thoughtLevels: [
+                ThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                ThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+            ],
+            currentModelId: "m-default",
+            currentThoughtLevelId: "low"
+        )
+
+        // 1. Failing RPC never persists preference.
+        let host = ControlAndTranscriptStubHost()
+        host.controlsToReturn = catalog
+        host.setModelError = AnulusFfiError.Operation(message: "Timeout")
+        let s1 = SessionStore(
+            overview: makeSession(id: "s-1", role: .l2Interactive, workspace: "dev", engine: "eng-a", controls: catalog),
+            host: host,
+            controlPreferences: prefs
+        )
+        s1.selectModel("m-pro")
+        try await waitForCondition(timeout: .seconds(3)) { s1.errorBanner != nil }
+        #expect(prefs.preference(for: "eng-a") == nil)
+
+        // 2. Confirmed RPC saves model and thought level for eng-a only.
+        host.setModelError = nil
+        s1.selectModel("m-pro")
+        try await waitForCondition(timeout: .seconds(3)) { prefs.preference(for: "eng-a")?.modelId == "m-pro" }
+        s1.selectThoughtLevel("high")
+        try await waitForCondition(timeout: .seconds(3)) { prefs.preference(for: "eng-a")?.thoughtLevelId == "high" }
+        #expect(prefs.preference(for: "eng-b") == nil)
+
+        // 3. New manual session (even with engine-filled overview.model != nil, requestedModel == nil)
+        // restores asynchronously off main thread and retries after TurnBusy.
+        let restoreHost = ControlAndTranscriptStubHost()
+        restoreHost.controlsToReturn = catalog
+        restoreHost.failModelOnceWithTurnBusy = true
+        let sManual = SessionStore(
+            overview: makeSession(
+                id: "s-manual-new",
+                role: .l2Interactive,
+                workspace: "dev",
+                engine: "eng-a",
+                model: "m-default",
+                requestedModel: nil,
+                jobId: nil
+            ),
+            host: restoreHost,
+            controlPreferences: prefs
+        )
+        sManual.applyEvent(.controlsUpdated(controls: catalog))
+        try await waitForCondition(timeout: .seconds(3)) { restoreHost.setModelCalls.count == 1 }
+        // First attempt hit TurnBusy -> deferred until turnFinished.
+        sManual.applyEvent(.turnStarted(turnId: 1))
+        sManual.applyEvent(.turnFinished(turnId: 1, status: .completed, usage: nil, resolvedModel: nil))
+        try await waitForCondition(timeout: .seconds(3)) {
+            restoreHost.setModelCalls.count == 2
+                && restoreHost.setThoughtCalls == ["high"]
+                && sManual.controls.currentModelId == "m-pro"
+                && sManual.controls.currentThoughtLevelId == "high"
+        }
+        #expect(!restoreHost.calledControlOnMainThread)
+
+        // 4. Dispatched job, explicit requestedModel, and resumed/restored sessions never override.
+        let guardHost = ControlAndTranscriptStubHost()
+        guardHost.controlsToReturn = catalog
+        let sJob = SessionStore(
+            overview: makeSession(id: "s-job", role: .l3, workspace: "dev/code", engine: "eng-a", jobId: "job-1"),
+            host: guardHost,
+            controlPreferences: prefs
+        )
+        let sExplicit = SessionStore(
+            overview: makeSession(id: "s-req", role: .l2Interactive, workspace: "dev", engine: "eng-a", requestedModel: "m-default"),
+            host: guardHost,
+            controlPreferences: prefs
+        )
+        let sResumed = SessionStore(
+            overview: makeSession(id: "s-res", role: .l2Interactive, workspace: "dev", engine: "eng-a"),
+            host: guardHost,
+            controlPreferences: prefs,
+            isResumedSession: true
+        )
+        sJob.applyEvent(.controlsUpdated(controls: catalog))
+        sExplicit.applyEvent(.controlsUpdated(controls: catalog))
+        sResumed.applyEvent(.controlsUpdated(controls: catalog))
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(guardHost.setModelCalls.isEmpty)
+        #expect(guardHost.setThoughtCalls.isEmpty)
+    }
+
+    // MARK: - A4 Tests
+
+    @Test("A4: ChromeFocusGuard clears chrome control focus on activation/clicks, preserves Tab/Control navigation, and editors set focusRingType none")
+    func a4ChromeFocusGuardAndEditorFocusRingNone() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let window = NonIntrusiveTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 420),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.close() }
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 420))
+        let button = NSButton(title: "Tap", target: nil, action: nil)
+        let segmented = NSSegmentedControl(labels: ["One", "Two"], trackingMode: .selectOne, target: nil, action: nil)
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 40, width: 120, height: 28), pullsDown: false)
+        popup.addItems(withTitles: ["A", "B"])
+        let textField = NSTextField(frame: NSRect(x: 0, y: 80, width: 180, height: 24))
+        for view in [button, segmented, popup, textField] {
+            root.addSubview(view)
+        }
+        window.contentView = root
+        TestWindowSupport.present(window)
+
+        var simulatedEvent: NSEvent?
+        let focusGuard = ChromeFocusGuard(window: window, mode: .sheet) { simulatedEvent }
+        defer { _ = focusGuard }
+
+        // Without keyboard navigation, chrome controls lose focus asynchronously.
+        simulatedEvent = nil
+        for chromeControl in [button, segmented, popup] {
+            _ = window.makeFirstResponder(chromeControl)
+            try await Task.sleep(for: .milliseconds(40))
+            #expect(window.firstResponder !== chromeControl)
+        }
+
+        // Real keyboard Tab navigation preserves focus on chrome buttons.
+        simulatedEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\t",
+            charactersIgnoringModifiers: "\t",
+            isARepeat: false,
+            keyCode: 48
+        )
+        _ = window.makeFirstResponder(button)
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(window.firstResponder === button)
+
+        // Control-key navigation also preserves focus.
+        simulatedEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.control],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "f",
+            charactersIgnoringModifiers: "f",
+            isARepeat: false,
+            keyCode: 3
+        )
+        _ = window.makeFirstResponder(segmented)
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(window.firstResponder === segmented)
+
+        // All three AppKit editors explicitly set focusRingType = .none on scrollView and textView.
+        let editorWindow = mountTestWindow(VStack {
+            ChatComposerTextView(
+                text: .constant(""),
+                isFocused: .constant(false),
+                hasMarkedText: .constant(false),
+                contentHeight: .constant(30),
+                isEnabled: true,
+                focusRequest: 0,
+                onSubmit: {},
+                onCancelAttempt: { _ in false }
+            )
+            .frame(height: 40)
+            SourceEditorTextView(
+                text: .constant("let x = 1"),
+                language: "swift",
+                highlightedLine: nil,
+                documentLoadToken: UUID(),
+                scrollRequestCounter: 0,
+                dark: false,
+                increasedContrast: false,
+                onSave: {}
+            )
+            .frame(height: 80)
+            PlainMonospacedEditor(text: .constant("k = 1"), accessibilityLabel: "Plain")
+                .frame(height: 50)
+        })
+        defer { editorWindow.close() }
+        await pumpTestWindow(editorWindow)
+
+        let composer = try #require(findAppKitView(ComposerNSTextView.self, in: editorWindow.contentView))
+        let source = try #require(findAppKitView(SourceEditorNSTextView.self, in: editorWindow.contentView))
+        let plain = try #require(findAppKitView(NSTextView.self, in: editorWindow.contentView) {
+            $0.accessibilityLabel() == "Plain"
+        })
+        for textView in [composer as NSTextView, source as NSTextView, plain] {
+            #expect(textView.focusRingType == NSFocusRingType.none)
+            let scrollView = try #require(textView.enclosingScrollView)
+            #expect(scrollView.focusRingType == NSFocusRingType.none)
+        }
+        #expect(NSApplication.shared.activationPolicy() == .prohibited)
+    }
+
+    @Test("A4: Inline error routing covers activeSession==nil, inspector read/external open failures, and stats export failure")
+    func a4InlineErrorRoutingWithoutToasts() async throws {
+        let host = ControlAndTranscriptStubHost()
+        host.failAllActions = true
+        let app = AppStore()
+        app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: AppStore.emptyOverview)
+        defer { app.shutdown() }
+
+        // 1. activeSession == nil -> confirmDispatch failure surfaces in globalErrorBanner.
+        #expect(app.activeSession == nil)
+        app.confirmDispatch(jobId: "job-missing", allow: true)
+        try await waitForCondition(timeout: .seconds(3)) { app.globalErrorBanner != nil }
+        #expect(app.globalErrorBanner?.message == L10n.string("error.transport_closed"))
+        app.dismissGlobalErrorBanner()
+        #expect(app.globalErrorBanner == nil)
+
+        // 2. Missing local file -> visible in inspector.errorMessage; unresolvable link -> inspector.saveErrorMessage.
+        await app.openWorkspaceLink("definitely/missing/file.rs")
+        #expect(app.rightInspectorVisible)
+        #expect(app.inspector.errorMessage == L10n.string("inspector.file_read_error"))
+        await app.openWorkspaceLink("")
+        #expect(app.inspector.saveErrorMessage == L10n.string("inspector.file_read_error"))
+        app.inspector.dismissSaveError()
+
+        // 3. Failed external open -> visible in inspector.saveErrorMessage.
+        app.openCurrentFileExternally()
+        #expect(app.inspector.saveErrorMessage == L10n.string("inspector.external_open_error"))
+
+        // 4. Stats export failure -> visible in StatsStore.exportErrorMessage.
+        let stats = StatsStore(host: host)
+        let tmpOut = FileManager.default.temporaryDirectory.appending(path: "anulus-stats-err-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: tmpOut) }
+        let exported = await stats.exportReport(format: .json, to: tmpOut)
+        #expect(!exported)
+        #expect(stats.exportErrorMessage == L10n.string("stats.error.export"))
+        stats.dismissExportError()
+        #expect(stats.exportErrorMessage == nil)
+    }
+
+    @Test("A4: StatusBarController hides/restores without closing host, keeps strong menu targets, and tracks App Nap token")
+    func a4StatusBarBackgroundPersistenceAndAppNap() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+
+        let mockNap = MockAppNapManager()
+        var appliedPolicies: [NSApplication.ActivationPolicy] = []
+        let controller = StatusBarController(
+            appNapManager: mockNap,
+            allowSystemStatusItem: false,
+            applyActivationPolicy: { appliedPolicies.append($0) }
+        )
+
+        // Strong menu item targets stay alive and invoke callbacks.
+        var showClicks = 0
+        var quitClicks = 0
+        controller.onShowWindow = { showClicks += 1 }
+        controller.onRequestQuit = { quitClicks += 1 }
+        #expect(controller.showWindowItem.target != nil)
+        #expect(controller.quitItem.target != nil)
+        let showAction = try #require(controller.showWindowItem.action)
+        let quitAction = try #require(controller.quitItem.action)
+        #expect(NSApplication.shared.sendAction(showAction, to: controller.showWindowItem.target, from: controller.showWindowItem))
+        #expect(NSApplication.shared.sendAction(quitAction, to: controller.quitItem.target, from: controller.quitItem))
+        #expect(showClicks == 1)
+        #expect(quitClicks == 1)
+
+        // Delegate hides main window on close without prompting quit confirmation or shutting down host.
+        let host = ControlAndTranscriptStubHost()
+        let app = AppStore()
+        var overview = HostOverviewInfo(
+            workspaces: [WorkspaceOverviewInfo(id: "dev", path: "/tmp/dev", role: .l2Interactive, parent: nil)],
+            tasks: [],
+            sessions: [makeSession(id: "s-run", role: .l2Interactive, workspace: "dev", state: .running)],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+        app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: overview)
+        defer { app.shutdown() }
+
+        let delegate = AnulusAppDelegate(statusBarController: controller)
+        delegate.bindStore(app)
+        let window = mountTestWindow(EmptyView())
+        defer { window.close() }
+        delegate.registerMainWindow(window)
+
+        // Active running session acquires App Nap token immediately.
+        #expect(controller.state.appNapTokenActive)
+        #expect(mockNap.beginCount == 1)
+        #expect(mockNap.endCount == 0)
+        #expect(controller.statusSummaryItem.title.contains("1"))
+
+        // Closing main window hides to menu bar, switches policy to .accessory, never closes host.
+        #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(NSApplication.shared))
+        #expect(!delegate.windowShouldClose(window))
+        #expect(controller.state.isHiddenToMenuBar)
+        #expect(controller.state.activationPolicy == .accessory)
+        #expect(controller.state.statusItemInstalled)
+        #expect(appliedPolicies.last == .accessory)
+        #expect(host.closeCount == 0)
+
+        // Reopen restores .regular policy.
+        #expect(delegate.applicationShouldHandleReopen(NSApplication.shared, hasVisibleWindows: false))
+        #expect(!controller.state.isHiddenToMenuBar)
+        #expect(controller.state.activationPolicy == .regular)
+        #expect(appliedPolicies.last == .regular)
+
+        // Transitioning to idle releases App Nap token.
+        overview.sessions[0].protocol.state = .ready
+        app.applyOverview(overview)
+        #expect(!controller.state.appNapTokenActive)
+        #expect(mockNap.endCount == 1)
+
+        // Re-acquiring while running then tearing down releases token and uninstalls status item.
+        overview.sessions[0].protocol.state = .running
+        app.applyOverview(overview)
+        #expect(controller.state.appNapTokenActive)
+        #expect(mockNap.beginCount == 2)
+        controller.teardown()
+        #expect(!controller.state.appNapTokenActive)
+        #expect(!controller.state.statusItemInstalled)
+        #expect(mockNap.endCount == 2)
+
+        // Only quit path consults WindowCloseGuard.
+        #expect(WindowCloseGuard.requiresConfirmation(hasRunningWork: true, hasUnsavedFile: false))
+        #expect(!WindowCloseGuard.requiresConfirmation(hasRunningWork: false, hasUnsavedFile: false))
+        #expect(NSApplication.shared.activationPolicy() == .prohibited)
+    }
+
+    @Test("A4: Permission picker drops Tool Default and Workspaces tab validates, abbreviates, saves atomically, and protects active workspaces")
+    func a4PermissionsAndWorkspacesEndToEnd() async throws {
+        // 1. Permission picker options and nil -> .interactive mapping.
+        #expect(PermissionPickerChoice.availableChoices(for: .acp) == [.interactive, .autoApprove])
+        #expect(PermissionPickerChoice.availableChoices(for: .codex) == [.interactive, .autoApprove, .readOnly])
+        #expect(PermissionPickerChoice(from: nil) == .interactive)
+        #expect(LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=settings-workspaces"]).inspectScene == .settingsWorkspaces)
+
+        let nilPermEngine = EngineConfigEntryInfo(
+            id: "acp-nil", program: "sample", adapter: .configured, homeMode: nil, readOnlyArgs: [],
+            enforceLandlock: nil, modelArg: nil, defaultFamily: nil, protocol: .acp, protocolArgs: [],
+            protocolReadOnlyArgs: [], protocolModelArg: nil, protocolEnv: [:], protocolEnvUnset: [],
+            protocolPermissionMode: nil, codexSandbox: nil, codexApprovalPolicy: nil
+        )
+        #expect(EngineDraftItem.fromExisting(nilPermEngine).permissionMode == .interactive)
+
+        // 2. $HOME abbreviation helper.
+        #expect(SettingsValidation.abbreviateHomePath("/sample/home/Projects/app", homeDir: "/sample/home") == "~/Projects/app")
+        #expect(SettingsValidation.abbreviateHomePath("/sample/home", homeDir: "/sample/home") == "~")
+        #expect(SettingsValidation.abbreviateHomePath("/opt/other/app", homeDir: "/sample/home") == "/opt/other/app")
+
+        // 3. Real AnulusHostHandle end-to-end workspaces load (preserving ~/), trim validation, saveAllSettings,
+        // overview refresh, and active-workspace protection error localization without secret leaks.
+        let fixture = try WorkspaceSettingsHostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let appStore = AppStore(
+            launchOptions: LaunchOptions(
+                configPath: fixture.config.path,
+                dataDir: fixture.dataDir.path,
+                homeDir: fixture.root.path
+            )
+        )
+        defer { appStore.shutdown() }
+        appStore.attachOpenedHost(host, choices: try host.choices(), initialOverview: try host.overview())
+
+        let settings = SettingsStore(host: host, pathEnv: fixture.pathEnv, homeDir: fixture.root.path)
+        defer { settings.teardown() }
+        await settings.load()
+        #expect(settings.errorMessage == nil)
+        #expect(settings.level1Workspace.workspaceId == "root")
+        #expect(settings.level1Workspace.path == "~/root")
+        #expect(settings.level2Workspaces.map(\.workspaceId) == ["ws-alpha"])
+        #expect(settings.level2Workspaces.first?.path == "~/ws-alpha")
+
+        // Trim-before-duplicate check catches " ws-alpha " colliding with "ws-alpha".
+        let dupL2 = settings.addLevel2Workspace()
+        settings.updateLevel2Workspace(id: dupL2) {
+            $0.workspaceId = " ws-alpha "
+            $0.path = "~/ws-dup"
+        }
+        #expect(await settings.save() == nil)
+        #expect(settings.errorMessage == L10n.string("settings.error.workspace_duplicate"))
+
+        // Empty path rejected.
+        settings.updateLevel2Workspace(id: dupL2) {
+            $0.workspaceId = " ws-beta "
+            $0.path = "   "
+        }
+        #expect(await settings.save() == nil)
+        #expect(settings.errorMessage == L10n.string("settings.error.workspace_path"))
+
+        // Invalid level2 reference on level3 rejected.
+        let newL3 = settings.addLevel3Workspace()
+        let betaDir = fixture.root.appending(path: "ws-beta").path
+        let repoDir = fixture.root.appending(path: "ws-repo").path
+        settings.setLevel2WorkspacePath(betaDir, id: dupL2)
+        #expect(settings.level2Workspaces.first(where: { $0.id == dupL2 })?.path == "~/ws-beta")
+        settings.updateLevel3Workspace(id: newL3) {
+            $0.workspaceId = " ws-beta/repo "
+            $0.level2Id = "missing-l2"
+        }
+        settings.setLevel3WorkspacePath(repoDir, id: newL3)
+        #expect(await settings.save() == nil)
+        #expect(settings.errorMessage == L10n.string("settings.error.workspace_level2"))
+
+        // Fix level2 ref and save atomically via host.saveAllSettings.
+        settings.updateLevel3Workspace(id: newL3) {
+            $0.level2Id = " ws-beta "
+        }
+        let saved = try #require(await settings.save())
+        appStore.applySavedSettings(choices: saved.choices, externalEditor: saved.externalEditor)
+        try await waitForCondition(timeout: .seconds(3)) {
+            appStore.overview.workspaces.contains { $0.id == "ws-beta" }
+                && appStore.overview.workspaces.contains { $0.id == "ws-beta/repo" }
+        }
+        let persistedWs = try host.configuredWorkspaces()
+        #expect(persistedWs.level2.map(\.id) == ["ws-alpha", "ws-beta"])
+        #expect(persistedWs.level3.map(\.id) == ["ws-beta/repo"])
+        #expect(persistedWs.level3.first?.path == "~/ws-repo")
+        #expect(persistedWs.level3.first?.level2 == "ws-beta")
+
+        // Open an active session in ws-alpha, then try deleting ws-alpha -> backend blocks & localizes cleanly.
+        let sid = try host.openSession(request: SessionRequestInput(
+            role: .l2Interactive,
+            workspace: "ws-alpha",
+            profile: "general",
+            stackOverride: [],
+            modelOverride: nil,
+            proxyOverride: .followRules,
+            label: nil,
+            permissionMode: nil
+        ))
+        defer { try? host.killSession(sessionId: sid) }
+
+        let alphaRowId = try #require(settings.level2Workspaces.first(where: { $0.workspaceId == "ws-alpha" })?.id)
+        settings.removeLevel2Workspace(id: alphaRowId)
+        #expect(await settings.save() == nil)
+        let activeErr = try #require(settings.errorMessage)
+        #expect(activeErr == L10n.string("settings.error.workspace_active"))
+        #expect(!activeErr.contains(WorkspaceSettingsHostFixture.engineSecret))
+        #expect(!activeErr.contains("ANULUS_SESSION_TOKEN"))
+        try? host.killSession(sessionId: sid)
+        await appStore.shutdown().value
+    }
+}
+
+@MainActor
+private func waitForCondition(
+    timeout: Duration,
+    poll: Duration = .milliseconds(15),
+    sourceLocation: SourceLocation = #_sourceLocation,
+    condition: @MainActor () -> Bool
+) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if condition() { return }
+        try await Task.sleep(for: poll)
+    }
+    Issue.record("Timed out waiting for async test condition", sourceLocation: sourceLocation)
+    throw CancellationError()
+}
+
+private final class MockAppNapManager: AppNapActivityManaging {
+    private(set) var beginCount = 0
+    private(set) var endCount = 0
+
+    func beginActivity(reason: String) -> NSObjectProtocol {
+        beginCount += 1
+        return NSObject()
+    }
+
+    func endActivity(_ token: NSObjectProtocol) {
+        endCount += 1
+    }
+}
+
+private final class ControlAndTranscriptStubHost: BaseStubHostHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _boundedSaveResult: Result<Bool, Error> = .success(false)
+    private var _controlsToReturn: SessionControlsInfo?
+    private var _setModelError: Error?
+    private var _failModelOnceWithTurnBusy = false
+    private var _setModelCalls: [String] = []
+    private var _setThoughtCalls: [String] = []
+    private var _calledOnMain = false
+    private var _failAllActions = false
+    private var _closeCount = 0
+
+    var boundedSaveResult: Result<Bool, Error> {
+        get { lock.withLock { _boundedSaveResult } }
+        set { lock.withLock { _boundedSaveResult = newValue } }
+    }
+
+    var controlsToReturn: SessionControlsInfo? {
+        get { lock.withLock { _controlsToReturn } }
+        set { lock.withLock { _controlsToReturn = newValue } }
+    }
+
+    var setModelError: Error? {
+        get { lock.withLock { _setModelError } }
+        set { lock.withLock { _setModelError = newValue } }
+    }
+
+    var failModelOnceWithTurnBusy: Bool {
+        get { lock.withLock { _failModelOnceWithTurnBusy } }
+        set { lock.withLock { _failModelOnceWithTurnBusy = newValue } }
+    }
+
+    var failAllActions: Bool {
+        get { lock.withLock { _failAllActions } }
+        set { lock.withLock { _failAllActions = newValue } }
+    }
+
+    var setModelCalls: [String] { lock.withLock { _setModelCalls } }
+    var setThoughtCalls: [String] { lock.withLock { _setThoughtCalls } }
+    var calledControlOnMainThread: Bool { lock.withLock { _calledOnMain } }
+    var closeCount: Int { lock.withLock { _closeCount } }
+
+    override func closeHost() {
+        lock.withLock { _closeCount += 1 }
+    }
+
+    override func saveSessionTranscriptBounded(sessionId: String, json: String) throws -> Bool {
+        try lock.withLock { _boundedSaveResult }.get()
+    }
+
+    override func setSessionModel(sessionId: String, modelId: String) throws {
+        try lock.withLock {
+            if Thread.isMainThread { _calledOnMain = true }
+            _setModelCalls.append(modelId)
+            if _failModelOnceWithTurnBusy {
+                _failModelOnceWithTurnBusy = false
+                throw AnulusFfiError.Operation(message: "TurnBusy")
+            }
+            if let err = _setModelError {
+                throw err
+            }
+            if var ctrl = _controlsToReturn {
+                ctrl.currentModelId = modelId
+                _controlsToReturn = ctrl
+            }
+        }
+    }
+
+    override func setSessionThoughtLevel(sessionId: String, levelId: String) throws {
+        lock.withLock {
+            if Thread.isMainThread { _calledOnMain = true }
+            _setThoughtCalls.append(levelId)
+            if var ctrl = _controlsToReturn {
+                ctrl.currentThoughtLevelId = levelId
+                _controlsToReturn = ctrl
+            }
+        }
+    }
+
+    override func sessionControls(sessionId: String) throws -> SessionControlsInfo? {
+        lock.withLock { _controlsToReturn }
+    }
+
+    override func confirmDispatch(jobId: String, allow: Bool) throws -> String {
+        if lock.withLock({ _failAllActions }) {
+            throw AnulusFfiError.Closed
+        }
+        return ""
+    }
+
+    override func exportStats(format: StatsFormat, workspace: String?, hostFilter: String?) throws -> String {
+        if lock.withLock({ _failAllActions }) {
+            throw AnulusFfiError.Operation(message: "export unavailable")
+        }
+        return "{}"
+    }
+}
+
+private final class WorkspaceSettingsHostFixture {
+    static let engineSecret = "fixture-ws-secret-7741"
+
+    let root: URL
+    let dataDir: URL
+    let config: URL
+    let repository: URL
+    let pathEnv: String
+
+    init() throws {
+        repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+            url.deletingLastPathComponent()
+        }
+        root = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-ws-settings-\(UUID().uuidString)", directoryHint: .isDirectory)
+            .resolvingSymlinksInPath()
+        dataDir = root.appending(path: "data", directoryHint: .isDirectory)
+        config = root.appending(path: "config.toml")
+
+        for rel in ["root", "ws-alpha", "ws-beta", "ws-repo", "skills", "bin", "credentials", "data"] {
+            try FileManager.default.createDirectory(
+                at: root.appending(path: rel),
+                withIntermediateDirectories: true
+            )
+        }
+
+        let mockDst = root.appending(path: "mock_protocol_engine.py")
+        let mockSrc = try String(
+            contentsOf: repository.appending(path: "crates/anulus-cli/tests/fixtures/mock_protocol_engine.py"),
+            encoding: .utf8
+        )
+        try mockSrc
+            .replacingOccurrences(of: "EXAMPLE_ENGINE_VALUE", with: "EXAMPLE_API_KEY")
+            .write(to: mockDst, atomically: true, encoding: .utf8)
+
+        let runner = root.appending(path: "bin/example-agent")
+        try Data("#!/bin/sh\nexec python3 \"$@\"\n".utf8).write(to: runner)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runner.path)
+
+        pathEnv = effectiveAgentPath(
+            loginPath: root.appending(path: "bin").path,
+            currentPath: ProcessInfo.processInfo.environment["PATH"],
+            homeDir: root.path
+        )
+
+        let toml = """
+        [level1]
+        id = "root"
+        path = "~/root"
+
+        [[level2]]
+        id = "ws-alpha"
+        path = "~/ws-alpha"
+
+        [engines.sample]
+        program = "example-agent"
+        adapter = "generic"
+        home_mode = "isolated"
+        protocol = "acp"
+        protocol_args = ["-u", "\(mockDst.path)", "acp", "desktop", "--ffi", "--cred-dir", "\(root.appending(path: "credentials").path)"]
+        enforce_landlock = false
+        protocol_permission_mode = "interactive"
+
+        [engines.sample.protocol_env]
+        EXAMPLE_API_KEY = "\(Self.engineSecret)"
+
+        [profiles]
+        general = [{engine = "sample"}]
+        """
+        try Data(toml.utf8).write(to: config)
+    }
+
+    func open() throws -> AnulusHostHandle {
+        try AnulusHostHandle.open(
+            configPath: config.path,
+            homeDir: root.path,
+            hostId: "macos-ws-test",
+            mcpProgram: repository.appending(path: "target/release/anulus").path,
+            skillsRoot: root.appending(path: "skills").path,
+            dataDir: dataDir.path,
+            pathEnv: pathEnv
+        )
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: root)
+    }
+}

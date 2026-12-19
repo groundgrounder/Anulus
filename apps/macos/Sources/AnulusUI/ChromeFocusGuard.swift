@@ -44,6 +44,7 @@ public final class ChromeFocusGuard {
     }
 
     deinit {
+        observation?.invalidate()
         if let keyObserver {
             NotificationCenter.default.removeObserver(keyObserver)
         }

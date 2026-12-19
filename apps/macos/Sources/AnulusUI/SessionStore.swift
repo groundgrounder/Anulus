@@ -330,6 +330,7 @@ public final class SessionStore {
     private var appliedEnginePreferenceRestore: Bool = false
     private var pendingDeferredControlRestore: Bool = false
     private var restoringControlsInFlight: Bool = false
+    private var turnFinishedDuringControlRestore: Bool = false
     private var controlRestoreTask: Task<Void, Never>?
     private(set) var transcriptDirty = false
     private var transcriptRevision: UInt64 = 0
@@ -499,6 +500,7 @@ public final class SessionStore {
         controlRestoreTask?.cancel()
         controlRestoreTask = nil
         restoringControlsInFlight = false
+        turnFinishedDuringControlRestore = false
         stream?.closeStream()
         stream = nil
         return enqueueTranscriptWrite()
@@ -899,7 +901,9 @@ public final class SessionStore {
             if !exited {
                 sessionState = .ready
                 onActivityStateChanged?()
-                if pendingDeferredControlRestore {
+                if restoringControlsInFlight {
+                    turnFinishedDuringControlRestore = true
+                } else if pendingDeferredControlRestore {
                     maybeRestorePreferredControls()
                 }
             }
@@ -954,6 +958,7 @@ public final class SessionStore {
         controlRestoreTask?.cancel()
         controlRestoreTask = nil
         restoringControlsInFlight = false
+        turnFinishedDuringControlRestore = false
         modelPopoverPresented = false
         permissionPopoverPresented = false
         if transcriptDirty {
@@ -1484,6 +1489,7 @@ public final class SessionStore {
 
         pendingDeferredControlRestore = false
         restoringControlsInFlight = true
+        turnFinishedDuringControlRestore = false
         let sid = sessionId
         controlRestoreTask = Task { [weak self] in
             let outcome: (appliedAny: Bool, hitTurnBusy: Bool) = await Task.detached(priority: .utility) {
@@ -1517,11 +1523,17 @@ public final class SessionStore {
             self.controlRestoreTask = nil
 
             if outcome.hitTurnBusy {
+                let finishedMeanwhile = self.turnFinishedDuringControlRestore
+                self.turnFinishedDuringControlRestore = false
                 if !self.userSelectedControlsInSession {
                     self.pendingDeferredControlRestore = true
+                    if finishedMeanwhile && !self.isBusy && !self.exited {
+                        self.maybeRestorePreferredControls()
+                    }
                 }
                 return
             }
+            self.turnFinishedDuringControlRestore = false
             if outcome.appliedAny {
                 await self.refreshControlsFromHost(triggerRestore: false)
                 if let savedThoughtID, !savedThoughtID.isEmpty,
