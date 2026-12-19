@@ -65,8 +65,19 @@ else
   app_dir="$repo_root/build/Anulus.app"
 fi
 
-if [[ -z "$app_dir" || "$app_dir" == "/" || "$app_dir" == "$HOME" ]]; then
+app_dir="${app_dir:A}"
+if [[ "$app_dir" != *.app ]]; then
   echo "Refusing unsafe output directory: $app_dir" >&2
+  exit 2
+fi
+for protected_dir in / "${HOME:A}" "$repo_root"; do
+  if [[ "$app_dir" == "$protected_dir" || "$protected_dir" == "$app_dir/"* ]]; then
+    echo "Refusing unsafe output directory: $app_dir" >&2
+    exit 2
+  fi
+done
+if [[ -e "$app_dir" && ! -d "$app_dir" ]]; then
+  echo "The output path is not a directory: $app_dir" >&2
   exit 2
 fi
 
@@ -89,27 +100,37 @@ ffi_linker_flags=(
   -Xlinker -liconv
 )
 
-swift build --package-path apps/macos -c "$config" -Xswiftc -warnings-as-errors "${ffi_linker_flags[@]}"
+swift build --package-path apps/macos -c "$config" \
+  -Xswiftc -warnings-as-errors \
+  -Xswiftc -file-prefix-map -Xswiftc "$repo_root=/anulus" \
+  "${ffi_linker_flags[@]}"
 swift_bin_dir="$(swift build --package-path apps/macos -c "$config" --show-bin-path)"
 swift_executable="$swift_bin_dir/Anulus"
 test -x "$swift_executable"
 
-# 3. Assemble Anulus.app matching RuntimeLocator and L10n bundle contracts.
-contents_dir="$app_dir/Contents"
+# 3. Assemble and validate on the destination volume before publishing.
+mkdir -p "${app_dir:h}"
+staging_dir="$(mktemp -d "${app_dir:h}/.anulus-app.XXXXXX")"
+trap 'rm -rf -- "$staging_dir"' EXIT
+staged_app="$staging_dir/${app_dir:t}"
+contents_dir="$staged_app/Contents"
 macos_dir="$contents_dir/MacOS"
 helpers_dir="$contents_dir/Helpers"
 res_dir="$contents_dir/Resources"
 
-rm -rf "$app_dir"
 mkdir -p "$macos_dir" "$helpers_dir" "$res_dir/workflow"
 
 cp "$swift_executable" "$macos_dir/Anulus"
+if [[ "$config" == release ]]; then
+  strip -S "$macos_dir/Anulus"
+fi
 chmod 755 "$macos_dir/Anulus"
 
 cp "$helper_bin" "$helpers_dir/anulus"
 chmod 755 "$helpers_dir/anulus"
 
 cp -R "$repo_root/workflow/skills" "$res_dir/workflow/skills"
+cp "$repo_root/workflow/protocol.md" "$res_dir/workflow/protocol.md"
 
 xcrun xcstringstool compile apps/macos/Localizable.xcstrings \
   --output-directory "$res_dir" \
@@ -128,8 +149,39 @@ printf 'APPL????' > "$contents_dir/PkgInfo"
 
 # 4. Ad-hoc sign nested helper and bundle, then verify strictly.
 codesign --force --sign - "$helpers_dir/anulus"
-codesign --force --deep --sign - "$app_dir"
-codesign --verify --deep --strict "$app_dir"
+codesign --force --deep --sign - "$staged_app"
+codesign --verify --deep --strict "$staged_app"
+
+# 5. Swap with an existing bundle in one filesystem operation. A failed swap
+# leaves the old bundle in place. Exclusive rename protects a new destination.
+python3 -B - "$staged_app" "$app_dir" <<'PYTHON'
+import ctypes
+import os
+import stat
+import sys
+
+staged, destination = sys.argv[1:]
+rename = ctypes.CDLL(None, use_errno=True).renamex_np
+rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+rename.restype = ctypes.c_int
+try:
+    previous = os.lstat(destination)
+except FileNotFoundError:
+    flag = 0x00000004  # RENAME_EXCL
+else:
+    if not stat.S_ISDIR(previous.st_mode):
+        raise SystemExit("The output path must be a directory.")
+    flag = 0x00000002  # RENAME_SWAP
+
+if rename(os.fsencode(staged), os.fsencode(destination), flag) != 0:
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error), destination)
+PYTHON
+
+contents_dir="$app_dir/Contents"
+macos_dir="$contents_dir/MacOS"
+helpers_dir="$contents_dir/Helpers"
+res_dir="$contents_dir/Resources"
 
 cat <<EOF
 Built Anulus.app ($config): $app_dir
