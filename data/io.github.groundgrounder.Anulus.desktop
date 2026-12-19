@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Anulus
+Comment=Layered multi-agent governance workspace
+Exec=anulus-gtk
+Icon=io.github.groundgrounder.Anulus
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=io.github.groundgrounder.Anulus

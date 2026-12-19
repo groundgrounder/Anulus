@@ -67,6 +67,10 @@
           postInstall = ''
             mkdir -p "$out/share/anulus"
             cp -r workflow/skills "$out/share/anulus/"
+            install -Dm644 data/icons/hicolor/scalable/apps/io.github.groundgrounder.Anulus.svg \
+              "$out/share/icons/hicolor/scalable/apps/io.github.groundgrounder.Anulus.svg"
+            install -Dm644 data/io.github.groundgrounder.Anulus.desktop \
+              "$out/share/applications/io.github.groundgrounder.Anulus.desktop"
           '';
         };
         default = anulus-gtk;

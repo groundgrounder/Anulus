@@ -86,6 +86,7 @@ fn main() -> ExitCode {
                 window.present();
                 return;
             }
+            gtk4::Window::set_default_icon_name("io.github.groundgrounder.Anulus");
             let window = window::Window::new(app, options.clone());
             window.present();
             *state.borrow_mut() = Some(window);
