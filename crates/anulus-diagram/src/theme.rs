@@ -644,6 +644,9 @@ impl DiagramTheme {
 
     /// 绘制统一画布底板：1 px 细腻外描边 + 统一圆角表面色（两层同心 `RoundedRect`）。
     pub fn push_canvas(self, primitives: &mut Vec<Primitive>, width: f64, height: f64) {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
         let outer_r = CANVAS_RADIUS.min(width / 2.0).min(height / 2.0);
         primitives.push(Primitive::RoundedRect {
             rect: Rect {
@@ -697,6 +700,15 @@ impl DiagramTheme {
 
     /// 为圆角矩形/胶囊卡片绘制极克制的纸面微浮底影。
     pub fn push_card_shadow(self, primitives: &mut Vec<Primitive>, rect: Rect, shape: Shape) {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            return;
+        }
         let radius = match shape {
             Shape::Rectangle | Shape::Rounded | Shape::Container => {
                 CARD_RADIUS.min(rect.height / 2.0).min(rect.width / 2.0)
@@ -1059,7 +1071,20 @@ pub(crate) fn push_bordered_pill(
     border: Color,
     border_width: f64,
 ) {
-    let radius = radius.max(0.0).min(rect.width / 2.0).min(rect.height / 2.0);
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return;
+    }
+    let radius = if radius.is_finite() {
+        radius.max(0.0).min(rect.width / 2.0).min(rect.height / 2.0)
+    } else {
+        0.0
+    };
     primitives.push(Primitive::RoundedRect {
         rect,
         radius,

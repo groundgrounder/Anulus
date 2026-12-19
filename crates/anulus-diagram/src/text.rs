@@ -142,23 +142,32 @@ fn trim_end(pieces: &mut Vec<Piece>) {
     }
 }
 
-// 只有一个词组在整行也放不下时才按字素强制断开，禁则标点与前一字素绑定。
+const MAX_EMERGENCY_UNIT_GRAPHEMES: usize = 3;
+
+// 只有一个词组在整行也放不下时才按字素强制断开，禁则标点与前一字素绑定，并限制连续绑定上限。
 fn emergency_units(pieces: Vec<Piece>) -> Vec<Vec<Piece>> {
     let mut units: Vec<Vec<Piece>> = Vec::new();
     let mut opening = false;
     for piece in pieces {
         if piece.badge {
             units.push(vec![piece]);
+            opening = false;
             continue;
         }
         for g in piece.text.graphemes(true) {
-            let ch = g.chars().next().unwrap();
+            let Some(ch) = g.chars().next() else {
+                continue;
+            };
             let next = Piece {
                 text: g.into(),
                 style: piece.style,
                 badge: false,
             };
-            if (opening || forbidden_start(ch)) && !units.is_empty() {
+            if (opening || forbidden_start(ch))
+                && units
+                    .last()
+                    .is_some_and(|unit| unit.len() < MAX_EMERGENCY_UNIT_GRAPHEMES)
+            {
                 units.last_mut().unwrap().push(next);
             } else {
                 units.push(vec![next]);
@@ -310,6 +319,19 @@ fn wrap(
         if width(&token, fonts) > available + 0.001 {
             for unit in emergency_units(token) {
                 let unit_width = width(&unit, fonts);
+                if unit.len() > 1 && unit_width > available + 0.001 {
+                    for piece in unit {
+                        let piece_width = width(std::slice::from_ref(&piece), fonts);
+                        if !line.is_empty() && line_width + piece_width > available + 0.001 {
+                            trim_end(&mut line);
+                            lines.push(std::mem::take(&mut line));
+                            line_width = 0.0;
+                        }
+                        line_width += piece_width;
+                        line.push(piece);
+                    }
+                    continue;
+                }
                 if !line.is_empty() && line_width + unit_width > available + 0.001 {
                     trim_end(&mut line);
                     lines.push(std::mem::take(&mut line));

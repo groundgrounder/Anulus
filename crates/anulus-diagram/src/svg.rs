@@ -112,7 +112,30 @@ impl Scene {
                     radius,
                     color,
                 } => {
-                    writeln!(output, "<rect x=\"{:.3}\" y=\"{:.3}\" width=\"{:.3}\" height=\"{:.3}\" rx=\"{radius:.3}\" {}/>", rect.x, rect.y, rect.width, rect.height, paint("fill", *color)).unwrap();
+                    if !rect.x.is_finite()
+                        || !rect.y.is_finite()
+                        || !rect.width.is_finite()
+                        || !rect.height.is_finite()
+                        || rect.width < 0.0
+                        || rect.height < 0.0
+                    {
+                        continue;
+                    }
+                    let rx = if radius.is_finite() {
+                        radius.clamp(0.0, (rect.width / 2.0).min(rect.height / 2.0))
+                    } else {
+                        0.0
+                    };
+                    writeln!(
+                        output,
+                        "<rect x=\"{:.3}\" y=\"{:.3}\" width=\"{:.3}\" height=\"{:.3}\" rx=\"{rx:.3}\" {}/>",
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        paint("fill", *color)
+                    )
+                    .unwrap();
                 }
                 Primitive::Line {
                     from,
@@ -215,7 +238,25 @@ impl Scene {
                     }
                 }
                 Primitive::LabelBackground { rect, color, .. } => {
-                    writeln!(output, "<rect x=\"{:.3}\" y=\"{:.3}\" width=\"{:.3}\" height=\"{:.3}\" rx=\"3\" {}/>", rect.x, rect.y, rect.width, rect.height, paint("fill", *color)).unwrap();
+                    if !rect.x.is_finite()
+                        || !rect.y.is_finite()
+                        || !rect.width.is_finite()
+                        || !rect.height.is_finite()
+                        || rect.width < 0.0
+                        || rect.height < 0.0
+                    {
+                        continue;
+                    }
+                    writeln!(
+                        output,
+                        "<rect x=\"{:.3}\" y=\"{:.3}\" width=\"{:.3}\" height=\"{:.3}\" rx=\"3\" {}/>",
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        paint("fill", *color)
+                    )
+                    .unwrap();
                 }
                 Primitive::Text(span) => {
                     if span.width > 0.0 {

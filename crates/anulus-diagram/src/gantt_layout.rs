@@ -371,9 +371,9 @@ pub fn layout_gantt(
                         x: inner_table.x + 8.0,
                         y: ry + 6.0,
                         width: 3.0,
-                        height: rh - 12.0,
+                        height: (rh - 12.0).max(0.0),
                     },
-                    radius: 1.5,
+                    radius: 1.5_f64.min((rh - 12.0).max(0.0) / 2.0),
                     color: accent_ink,
                 });
                 translate(&mut title_prims, inner_table.x + 17.0, ry);

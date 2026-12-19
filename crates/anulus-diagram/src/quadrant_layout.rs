@@ -113,11 +113,12 @@ pub fn layout_quadrant(
             y_bot_layout
                 .as_ref()
                 .map_or(0.0, |l| max_text_width(&l.primitives)),
-        );
+        )
+        .min(max_y_label_w);
     let y_gap = (inner_w * 0.12).clamp(12.0, 22.0);
     let y_gutter = if has_y_axis { y_text_w + y_gap } else { 0.0 };
 
-    let plot_max_w = (inner_w - y_gutter).min(640.0);
+    let plot_max_w = (inner_w - y_gutter).max(48.0).min(640.0);
     let total_block_w = y_gutter + plot_max_w;
     let block_x = SIDE + ((inner_w - total_block_w) / 2.0).max(0.0);
     let plot_x = block_x + y_gutter;
@@ -132,7 +133,7 @@ pub fn layout_quadrant(
 
     // 1. 2×2 四象限底板（外框柔和圆角 + 四象限低饱和微底色 + 中心十字分割线）
     let border_w = 1.15;
-    let outer_r = CARD_RADIUS;
+    let outer_r = CARD_RADIUS.min(plot.width / 2.0).min(plot.height / 2.0);
     primitives.push(Primitive::RoundedRect {
         rect: plot,
         radius: outer_r,
@@ -237,7 +238,7 @@ pub fn layout_quadrant(
     // 2. 四角柔和象限名（并登记为标签避让障碍）
     let mut obstacles: Vec<Rect> = Vec::new();
     let q_pad = 10.0_f64.min(half_w * 0.12);
-    let q_avail_w = half_w - q_pad * 2.0;
+    let q_avail_w = (half_w - q_pad * 2.0).max(1.0);
     for (q_idx, q_rect, corner) in quad_rects {
         if let Some(q_label) = &diagram.quadrants[q_idx] {
             let layout = plain_wrap(
@@ -559,7 +560,7 @@ pub fn layout_quadrant(
         // 柔和微透明胶囊背景，保证文字即便靠近中轴线也清晰锐利
         label_prims.push(Primitive::RoundedRect {
             rect: chosen,
-            radius: 4.5,
+            radius: 4.5_f64.min(chosen.width / 2.0).min(chosen.height / 2.0),
             color: theme
                 .card_fill
                 .with_alpha(if theme.dark { 0.84 } else { 0.86 }),
@@ -785,21 +786,24 @@ fn clamp_rect_inside(rect: &mut Rect, bounds: Rect) {
     if rect.width >= bounds.width {
         rect.x = bounds.x;
     } else {
-        rect.x = rect.x.clamp(bounds.x, bounds.x + bounds.width - rect.width);
+        rect.x = rect
+            .x
+            .clamp(bounds.x, (bounds.x + bounds.width - rect.width).max(bounds.x));
     }
     if rect.height >= bounds.height {
         rect.y = bounds.y;
     } else {
-        rect.y = rect
-            .y
-            .clamp(bounds.y, bounds.y + bounds.height - rect.height);
+        rect.y = rect.y.clamp(
+            bounds.y,
+            (bounds.y + bounds.height - rect.height).max(bounds.y),
+        );
     }
 }
 
 fn closest_point_on_rect(rect: Rect, p: Point) -> Point {
     Point {
-        x: p.x.clamp(rect.x, rect.x + rect.width),
-        y: p.y.clamp(rect.y, rect.y + rect.height),
+        x: p.x.clamp(rect.x, (rect.x + rect.width).max(rect.x)),
+        y: p.y.clamp(rect.y, (rect.y + rect.height).max(rect.y)),
     }
 }
 
