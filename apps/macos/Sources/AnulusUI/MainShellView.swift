@@ -9,9 +9,15 @@ public struct MainShellView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var store: AppStore
     var onWindowAvailable: ((NSWindow) -> Void)?
+    private let usesInlineSheets: Bool
 
     public init(store: AppStore, onWindowAvailable: ((NSWindow) -> Void)? = nil) {
+        self.init(store: store, usesInlineSheets: InspectionWindowPolicy.isBackground, onWindowAvailable: onWindowAvailable)
+    }
+
+    init(store: AppStore, usesInlineSheets: Bool, onWindowAvailable: ((NSWindow) -> Void)? = nil) {
         self.store = store
+        self.usesInlineSheets = usesInlineSheets
         self.onWindowAvailable = onWindowAvailable
     }
 
@@ -100,7 +106,7 @@ public struct MainShellView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                     .allowsHitTesting(false)
             }
-            if InspectionWindowPolicy.isBackground, let sheet = store.activeSheet {
+            if usesInlineSheets, let sheet = store.activeSheet {
                 ZStack {
                     Color.black.opacity(dark ? 0.36 : 0.20)
                         .ignoresSafeArea()
@@ -132,7 +138,7 @@ public struct MainShellView: View {
     private var nativeSheet: Binding<AppSheet?> {
         let presentedID = store.activeSheet?.id
         return Binding(
-            get: { InspectionWindowPolicy.isBackground ? nil : store.activeSheet },
+            get: { usesInlineSheets ? nil : store.activeSheet },
             set: { next in
                 if next == nil, let presentedID { store.dismissSheet(id: presentedID) }
             }

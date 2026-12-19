@@ -220,7 +220,8 @@ public enum RuntimeLocator {
             candidates.append(directory.appending(path: "anulus"))
             candidates += ancestors(startingAt: directory).map { $0.appending(path: "target/release/anulus") }
         }
-        candidates.append(URL(fileURLWithPath: fm.currentDirectoryPath).appending(path: "target/release/anulus"))
+        let current = URL(fileURLWithPath: fm.currentDirectoryPath)
+        candidates += ancestors(startingAt: current).map { $0.appending(path: "target/release/anulus") }
         return candidates.lazy.compactMap {
             probeCommandExecutable(command: $0.path, pathEnv: pathEnv).resolvedPath
         }.first ?? probeCommandExecutable(command: "anulus", pathEnv: pathEnv).resolvedPath
@@ -252,10 +253,9 @@ public enum RuntimeLocator {
                 if isDirectory(candidate.path, fm: fm) { return candidate.path }
             }
         }
-        let cwdCandidate = URL(fileURLWithPath: fm.currentDirectoryPath)
-            .appending(path: "workflow/skills")
-        if isDirectory(cwdCandidate.path, fm: fm) {
-            return cwdCandidate.path
+        for ancestor in ancestors(startingAt: URL(fileURLWithPath: fm.currentDirectoryPath)) {
+            let candidate = ancestor.appending(path: "workflow/skills")
+            if isDirectory(candidate.path, fm: fm) { return candidate.path }
         }
         return URL(fileURLWithPath: homeDir)
             .appending(path: ".config/anulus/skills").path

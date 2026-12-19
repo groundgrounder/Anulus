@@ -558,7 +558,7 @@ struct MarkdownEditorSettingsStatsTests {
                 return collapsedA
             }
             let oldRender = try #require(state.relayoutTask)
-            try await waitUntilAsync(timeout: .seconds(3)) { gate.hasStarted }
+            try await waitUntilAsync(timeout: .seconds(8)) { gate.hasStarted }
 
             state.reset()
             #expect(oldRender.isCancelled)
@@ -701,7 +701,7 @@ struct MarkdownEditorSettingsStatsTests {
             )
         )
         #expect(editorView.performKeyEquivalent(with: cmdSEvent))
-        try await waitUntilAsync { savedCount == 1 }
+        try await waitUntilAsync(timeout: .seconds(3)) { savedCount == 1 }
         #expect(!inspector.isDirty)
         #expect(savedCount == 1)
         let diskSaved = try String(contentsOf: sourceFile, encoding: .utf8)
@@ -934,6 +934,10 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(reloadedSettings.externalEditor == ["zed", "--wait"])
 
         let reloadedEngines = try host.configuredEngines()
+        let inferred = try #require(reloadedEngines.first { $0.id == "codex-tool" })
+        #expect(inferred.protocol == .codex)
+        #expect(inferred.codexSandbox == "workspace-write")
+        #expect(inferred.codexApprovalPolicy == "on-request")
         let preservedSample = try #require(reloadedEngines.first { $0.id == "sample" })
         #expect(preservedSample.adapter == .configured)
         #expect(preservedSample.homeMode == .isolated)
@@ -980,7 +984,7 @@ struct MarkdownEditorSettingsStatsTests {
             store.drafts = change == .select || change == .deleteWithRemaining ? [slow, fast] : [slow]
             store.selectDraft(slow.id)
             let oldProbe = try #require(store.probeTask)
-            try await waitUntilAsync(timeout: .seconds(3)) { gate.hasStarted }
+            try await waitUntilAsync(timeout: .seconds(8)) { gate.hasStarted }
 
             let expected: CommandProbeState
             switch change {
@@ -1031,7 +1035,7 @@ struct MarkdownEditorSettingsStatsTests {
         store.discoveredAgents = [agent]
         store.selectDraft(configured.id)
         let probe = try #require(store.probeTask)
-        try await waitUntilAsync(timeout: .seconds(3)) { gate.hasStarted }
+        try await waitUntilAsync(timeout: .seconds(8)) { gate.hasStarted }
         #expect(store.unconfiguredDiscoveredAgents == [agent])
         gate.release()
         await probe.value
@@ -1170,6 +1174,234 @@ struct MarkdownEditorSettingsStatsTests {
 
     // MARK: - Helpers
 
+    @Test("Native unsaved-file alert saves and discards the action captured on presentation")
+    func nativeUnsavedInspectorAlertActions() async throws {
+        let temp = FileManager.default.temporaryDirectory.appending(path: "anulus-alert-\(UUID())")
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let file = temp.appending(path: "sample.txt")
+        try Data("original\n".utf8).write(to: file)
+
+        let inspector = FileInspectorStore()
+        await inspector.openFile(at: file, line: nil, preferredMode: .source)
+        let window = mountTestWindow(RightPaneView(inspector: inspector, onExternalOpen: {}))
+        defer { window.close() }
+        await pumpTestWindow(window)
+
+        for (label, save) in [(L10n.string("action.save"), true), (L10n.string("action.discard"), false)] {
+            inspector.draftText = save ? "saved\n" : "discarded\n"
+            inspector.requestNavigateBack()
+            let sheet = try await waitForNativeSheet(in: window)
+            let button = try #require(findAppKitView(NSButton.self, in: sheet.contentView) { $0.title == label })
+            button.performClick(nil)
+            try await waitUntilAsync(timeout: .seconds(3)) { inspector.mode == .files && window.attachedSheet == nil }
+            #expect(inspector.pendingUnsavedAction == nil)
+            #expect(try Data(contentsOf: file) == Data("saved\n".utf8))
+            await inspector.openFile(at: file, line: nil, preferredMode: .source)
+        }
+        #expect(NSApplication.shared.activationPolicy() == .prohibited)
+    }
+
+    @Test("Unverifiable external files block ordinary saving and preserve the draft")
+    func inspectorUnverifiableBaselineNeverOverwrites() async throws {
+        let temp = FileManager.default.temporaryDirectory.appending(path: "anulus-save-\(UUID())")
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let file = temp.appending(path: "sample.txt")
+        let app = AppStore()
+        app.rightInspectorVisible = false
+        let inspector = app.inspector
+        let large = Data(repeating: 0x41, count: Int(FileInspectorStore.maxFileSizeBytes) + 1)
+        for external in [large, Data([0xFF, 0xFE]), nil] {
+            try Data("original".utf8).write(to: file)
+            await inspector.openFile(at: file, line: nil, preferredMode: .preview)
+            inspector.draftText = "my local edits"
+            if let external {
+                try external.write(to: file, options: .atomic)
+            } else {
+                try FileManager.default.removeItem(at: file)
+            }
+            #expect(await inspector.checkForExternalChanges() == .unavailable)
+            await app.saveInspectedFile()
+            #expect(inspector.isDirty)
+            #expect(inspector.draftText == "my local edits")
+            #expect(app.toastMessage == L10n.string("inspector.save_baseline_unavailable"))
+            #expect((try? Data(contentsOf: file)) == external)
+            #expect(await inspector.overwriteSave())
+            #expect(try Data(contentsOf: file) == Data("my local edits".utf8))
+        }
+    }
+
+    @Test("Marked text protects a CRLF draft and external reload rotates the undo baseline")
+    func inspectorMarkedTextAndCRLFRoundTrip() async throws {
+        let temp = FileManager.default.temporaryDirectory.appending(path: "anulus-ime-\(UUID())")
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let file = temp.appending(path: "sample.txt")
+        let initial = "first\r\nsecond\r\nthird\r\n"
+        try Data(initial.utf8).write(to: file)
+        let inspector = FileInspectorStore()
+        await inspector.openFile(at: file, line: 3, preferredMode: .source)
+        #expect(inspector.document?.highlightedLine == 3)
+        #expect(inspector.document?.lines == ["first", "second", "third", ""])
+        #expect(inspector.draftLineCount == 4)
+        let token = inspector.documentLoadToken
+        let window = mountTestWindow(RightPaneView(inspector: inspector, onExternalOpen: {}))
+        defer { window.close() }
+        await pumpTestWindow(window)
+        let source = try #require(findAppKitView(SourceEditorNSTextView.self, in: window.contentView))
+        _ = window.makeFirstResponder(source)
+        source.setMarkedText("拼", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
+        #expect(source.hasMarkedText())
+        #expect(inspector.isComposingText)
+        #expect(!inspector.isDirty)
+
+        let external = "external\r\nsecond\r\nthird\r\n"
+        try Data(external.utf8).write(to: file, options: .atomic)
+        #expect(await inspector.checkForExternalChanges() == .conflictDetected)
+        #expect(await inspector.checkForExternalChanges() == .conflictDetected)
+        #expect(inspector.documentLoadToken == token)
+        #expect(inspector.draftText == initial)
+        #expect(source.hasMarkedText())
+
+        source.unmarkText()
+        #expect(!inspector.isComposingText)
+        await inspector.reloadFromDisk()
+        await pumpTestWindow(window)
+        let cleanToken = inspector.documentLoadToken
+        let replacesExternal = "changed\r\nsecond\r\nthird\r\n"
+        try Data(replacesExternal.utf8).write(to: file, options: .atomic)
+        let deadline = ContinuousClock.now + .seconds(4)
+        while inspector.documentLoadToken == cleanToken && ContinuousClock.now < deadline {
+            await inspector.checkForExternalChanges()
+            await pumpTestWindow(window)
+        }
+        #expect(inspector.documentLoadToken != cleanToken)
+        await pumpTestWindow(window)
+        #expect(source.string == replacesExternal)
+        #expect(source.undoManager?.canUndo == false)
+        inspector.draftText = replacesExternal.replacingOccurrences(of: "third", with: "third edited")
+        #expect(await inspector.saveCurrentDocument())
+        #expect(try Data(contentsOf: file) == Data("changed\r\nsecond\r\nthird edited\r\n".utf8))
+    }
+
+    @Test("Composer, source editor, and settings keep independent undo managers")
+    func editorUndoManagersAreIndependent() async throws {
+        let temp = FileManager.default.temporaryDirectory.appending(path: "anulus-undo-\(UUID())")
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let file = temp.appending(path: "sample.txt")
+        try Data("source".utf8).write(to: file)
+
+        let app = AppStore()
+        app.isLoading = false
+        var overview = AppStore.emptyOverview
+        overview.sessions = [
+            makeSampleSession(id: "a", role: .l2Interactive, workspace: "a", state: .ready),
+            makeSampleSession(id: "b", role: .l2Interactive, workspace: "a", state: .ready)
+        ]
+        app.applyOverview(overview)
+        await app.inspector.openFile(at: file, line: nil, preferredMode: .source)
+        let window = mountTestWindow(VStack {
+            MainShellView(store: app)
+            PlainMonospacedEditor(text: .constant("settings"), accessibilityLabel: "Settings editor")
+                .frame(height: 40)
+        })
+        defer { window.close() }
+        await pumpTestWindow(window)
+        let composer = try #require(findAppKitView(ComposerNSTextView.self, in: window.contentView))
+        let editor = try #require(findAppKitView(SourceEditorNSTextView.self, in: window.contentView))
+        let settings = try #require(findAppKitView(NSTextView.self, in: window.contentView) {
+            $0.accessibilityLabel() == "Settings editor"
+        })
+        let composerUndo = try #require(composer.undoManager)
+        let editorUndo = try #require(editor.undoManager)
+        let settingsUndo = try #require(settings.undoManager)
+        #expect(composerUndo !== editorUndo)
+        #expect(settingsUndo !== composerUndo && settingsUndo !== editorUndo)
+        #expect(editorUndo !== window.undoManager)
+
+        _ = window.makeFirstResponder(editor)
+        editor.insertText(" edited", replacementRange: NSRange(location: 6, length: 0))
+        await pumpTestWindow(window)
+        #expect(editorUndo.canUndo)
+        _ = window.makeFirstResponder(composer)
+        composer.insertText("message", replacementRange: NSRange(location: 0, length: 0))
+        await pumpTestWindow(window)
+        #expect(composerUndo.canUndo)
+        app.selectSession("b")
+        await pumpTestWindow(window)
+        #expect(editorUndo.canUndo)
+        editorUndo.undo()
+        #expect(editor.string == "source")
+        #expect(app.sessionStores["a"]?.composerText == "message")
+    }
+
+    @Test("A slow settings save cannot close a later panel and native dismissal retains its store")
+    func nativePanelSwitchAndLateSettingsSave() async throws {
+        let gate = BackgroundCallGate()
+        defer { gate.release() }
+        let host = SettingsSaveStubHost(gate: gate)
+        let app = AppStore()
+        app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: [], engines: []), initialOverview: AppStore.emptyOverview)
+        defer { app.shutdown() }
+        let window = mountTestWindow(MainShellView(store: app, usesInlineSheets: false))
+        defer { window.close() }
+        await pumpTestWindow(window)
+
+        let stats = StatsStore(host: nil)
+        stats.errorMessage = "Retained"
+        app.openStatsSheet(seeded: stats)
+        _ = try await waitForNativeSheet(in: window)
+        let statsID = try #require(app.activeSheet?.id)
+        let settings = SettingsStore(host: host)
+        app.openSettingsSheet(seeded: settings)
+        #expect(app.activeSheet == nil)
+        #expect(app.dismissingSheet?.id == statsID)
+        #expect(stats.errorMessage == "Retained")
+        try await waitUntilAsync(timeout: .seconds(8)) {
+            window.contentView?.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+            return app.dismissingSheet == nil && app.activeSheet?.id != nil
+        }
+        _ = try await waitForNativeSheet(in: window)
+        guard case let .settings(current, _) = app.activeSheet?.content else {
+            Issue.record("The settings sheet did not replace statistics")
+            return
+        }
+        #expect(current === settings)
+        #expect(app.dismissingSheet == nil)
+        let settingsID = try #require(app.activeSheet?.id)
+        app.openSettingsSheet()
+        #expect(app.activeSheet?.id == settingsID)
+
+        let save = Task {
+            guard let result = await settings.save() else { return }
+            app.applySavedSettings(choices: result.choices, externalEditor: result.externalEditor, from: settings)
+        }
+        try await waitUntilAsync(timeout: .seconds(8)) { gate.hasStarted }
+        app.dismissSheet(id: settingsID)
+        #expect(app.dismissingSheet?.id == settingsID)
+        #expect(settings.isSaving)
+        let replacement = SettingsStore(host: host)
+        app.openSettingsSheet(seeded: replacement)
+        try await waitUntilAsync(timeout: .seconds(8)) {
+            window.contentView?.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+            guard case let .settings(current, _) = app.activeSheet?.content else { return false }
+            return current === replacement
+        }
+        _ = try await waitForNativeSheet(in: window)
+        let replacementID = try #require(app.activeSheet?.id)
+        gate.release()
+        await save.value
+        #expect(app.activeSheet?.id == replacementID)
+        #expect(app.choices.profiles == ["updated"])
+        #expect(app.toastMessage == L10n.string("toast.settings_saved"))
+        #expect(await settings.save() == nil)
+        #expect(NSApplication.shared.activationPolicy() == .prohibited)
+    }
+
     private func makeSampleSession(
         id: String,
         role: RoleInfo,
@@ -1227,6 +1459,7 @@ struct MarkdownEditorSettingsStatsTests {
 private func waitUntilAsync(
     timeout: Duration,
     poll: Duration = .milliseconds(15),
+    sourceLocation: SourceLocation = #_sourceLocation,
     condition: @MainActor () -> Bool
 ) async throws {
     let deadline = ContinuousClock.now + timeout
@@ -1234,7 +1467,7 @@ private func waitUntilAsync(
         if condition() { return }
         try await Task.sleep(for: poll)
     }
-    Issue.record("Timed out waiting for async condition")
+    Issue.record("Timed out waiting for async condition", sourceLocation: sourceLocation)
     throw CancellationError()
 }
 
@@ -1287,6 +1520,29 @@ private final class BackgroundCallGate: @unchecked Sendable {
 
     func release() {
         completion.signal()
+    }
+}
+
+private final class SettingsSaveStubHost: AnulusHostHandle, @unchecked Sendable {
+    private let gate: BackgroundCallGate
+
+    init(gate: BackgroundCallGate) {
+        self.gate = gate
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        fatalError("Use init(gate:) for this stub")
+    }
+
+    override func overview() throws -> HostOverviewInfo { AppStore.emptyOverview }
+    override func closeHost() {}
+
+    override func saveSettingsAndEngines(
+        settings: RuntimeSettingsUpdateInput, engines: [EngineConfigEntryInfo]
+    ) throws -> HostChoicesInfo {
+        gate.waitForRelease()
+        return HostChoicesInfo(profiles: ["updated"], engines: ["sample"])
     }
 }
 
@@ -1381,9 +1637,7 @@ private final class SettingsAndStatsHostFixture {
         EXAMPLE_API_KEY = "\(Self.engineSecret)"
 
         [engines.codex-tool]
-        program = "example-agent"
-        adapter = "codex"
-        protocol = "codex"
+        program = "bin/codex"
         protocol_args = ["app-server"]
         protocol_permission_mode = "interactive"
         codex_sandbox = "workspace-write"

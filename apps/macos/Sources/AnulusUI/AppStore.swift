@@ -218,6 +218,9 @@ public final class AppStore {
     }
 
     private nonisolated static func openHost(options: LaunchOptions, pathEnv: String) throws -> OpenedHost {
+        guard FileManager.default.isReadableFile(atPath: options.configPath) else {
+            throw AnulusFfiError.Invalid(message: "could not read config_path")
+        }
         guard let mcpProgram = RuntimeLocator.resolveMcpProgram(pathEnv: pathEnv, homeDir: options.homeDir) else {
             throw AnulusFfiError.Operation(message: "mcp_program executable not found")
         }
@@ -403,11 +406,15 @@ public final class AppStore {
         seenBatches.formIntersection(activeBatchKeys)
         expandedBatches.formIntersection(activeBatchKeys)
         for session in next.sessions {
-            if let existing = sessionStores[session.sessionId] {
+            if let existing = sessionStores[session.sessionId],
+               !existing.exited || session.protocol.state == .exited || session.protocol.exit != nil {
                 existing.syncOverview(session)
             } else {
+                let previous = sessionStores[session.sessionId]
+                previous?.teardown()
                 let store = makeSessionStore(for: session)
                 sessionStores[session.sessionId] = store
+                if activeSessionId == session.sessionId { store.attachIfNeeded() }
             }
         }
         if activeSessionId == nil, let first = next.sessions.first {
@@ -817,7 +824,7 @@ public final class AppStore {
         if let activeSheet {
             dismissSheet(id: activeSheet.id)
         }
-        if dismissingSheet == nil {
+        if dismissingSheet == nil && queuedSheet == nil {
             activeSheet = next
         } else {
             queuedSheet?.teardown()
@@ -844,9 +851,13 @@ public final class AppStore {
         dismissingSheet.teardown()
         mountedSheetID = nil
         self.dismissingSheet = nil
-        if let next = queuedSheet {
-            queuedSheet = nil
-            activeSheet = next
+        if queuedSheet != nil {
+            // Let AppKit detach the previous sheet before presenting its replacement.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.activeSheet == nil, self.dismissingSheet == nil else { return }
+                self.activeSheet = self.queuedSheet
+                self.queuedSheet = nil
+            }
         }
     }
 

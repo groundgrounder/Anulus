@@ -573,6 +573,195 @@ struct SidebarAndControlsTests {
         await appStore.shutdown().value
         #expect(stubHost.saveTranscriptCallCount == 1)
     }
+    @Test("Native new-session sheet cancels without opening and submits the edited draft")
+    func nativeNewSessionSheetLifecycle() async throws {
+        let app = AppStore()
+        let host = StubTestHostHandle()
+        let workspace = WorkspaceOverviewInfo(id: "app", path: "/tmp", role: .l2Interactive, parent: nil)
+        var initial = AppStore.emptyOverview
+        initial.workspaces = [workspace]
+        let opened = makeSession(id: "opened", role: .l2Interactive, workspace: workspace.id)
+        host.setOverview(initial)
+        host.setOpenResult(opened)
+        app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: [], engines: ["sample"]), initialOverview: initial)
+        defer { app.shutdown() }
+
+        let window = mountTestWindow(MainShellView(store: app, usesInlineSheets: false))
+        defer { window.close() }
+        await pumpTestWindow(window)
+        app.presentNewSessionSheet(for: workspace)
+        var sheet = try await waitForNativeSheet(in: window)
+        let firstID = try #require(app.activeSheet?.id)
+        app.dismissSheet(id: firstID)
+        try await waitUntilCondition(timeout: .seconds(3)) {
+            window.attachedSheet == nil && app.dismissingSheet == nil && app.activeSheet == nil
+        }
+        await pumpTestWindow(window)
+        #expect(host.openRequests.isEmpty)
+
+        app.presentNewSessionSheet(for: workspace)
+        sheet = try await waitForNativeSheet(in: window)
+        #expect(sheet.sheetParent === window)
+        guard case var .newSession(draft) = app.activeSheet?.content else {
+            Issue.record("Missing draft for a presented sheet")
+            return
+        }
+        draft.profile = "review"
+        draft.engine = "sample"
+        draft.model = " sample-v2 "
+        draft.label = " Edited session "
+        draft.proxyMode = .forceDisable
+        app.submitNewSession(draft)
+        try await waitUntilCondition(timeout: .seconds(3)) {
+            window.attachedSheet == nil && app.dismissingSheet == nil && app.activeSessionId == opened.sessionId
+        }
+        await pumpTestWindow(window)
+        let request = try #require(host.openRequests.first)
+        #expect(host.openRequests.count == 1)
+        #expect(request.workspace == workspace.id)
+        #expect(request.role == workspace.role)
+        #expect(request.profile == "review")
+        #expect(request.stackOverride == [StackCandidateInput(engine: "sample", model: "sample-v2", modelFamily: nil)])
+        #expect(request.modelOverride == "sample-v2")
+        #expect(request.label == "Edited session")
+        #expect(request.proxyOverride == .forceDisable)
+        #expect(NSApplication.shared.activationPolicy() == .prohibited)
+    }
+
+    @Test("A resumed session replaces the exited store after an overlapping overview refresh")
+    func sameProcessHistoryResumeAndMergedRefresh() async throws {
+        let app = AppStore()
+        let host = StubTestHostHandle()
+        let old = makeSession(id: "history", role: .l2Interactive, workspace: "app", state: .exited)
+        let live = makeSession(id: old.sessionId, role: old.role, workspace: old.workspace)
+        var initial = AppStore.emptyOverview
+        initial.sessions = [old]
+        let gate = DispatchSemaphore(value: 0)
+        host.setOverview(initial)
+        host.blockNextOverview(on: gate)
+        host.setOpenResult(live)
+        app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: initial)
+        defer { app.shutdown() }
+        let exitedStore = try #require(app.activeSession)
+        try await waitUntilCondition(timeout: .seconds(3)) { exitedStore.pollTask == nil }
+
+        let refresh = Task { await app.refreshOverview() }
+        defer { gate.signal() }
+        try await waitUntilCondition(timeout: .seconds(3)) { host.overviewBlocked }
+        let entry = SessionHistoryEntryInfo(
+            format: 1, sessionId: old.sessionId, workspace: old.workspace, role: old.role,
+            engine: old.engine, adapter: .acp, externalSessionId: "external", label: nil,
+            title: "History", model: old.model, createdAtMs: 0, updatedAtMs: 0, status: .exited, hasTranscript: false
+        )
+        app.resumeHistoryEntry(entry)
+        try await waitUntilCondition(timeout: .seconds(3)) { host.historyResumed }
+        try await Task.sleep(for: .milliseconds(50))
+        gate.signal()
+        await refresh.value
+        try await waitUntilCondition(timeout: .seconds(3)) { app.activeSession?.isReady == true }
+        let resumed = try #require(app.activeSession)
+        #expect(resumed !== exitedStore)
+        #expect(resumed.sessionId == live.sessionId)
+        try await waitUntilCondition(timeout: .seconds(3)) { resumed.pollTask == nil }
+        let subscriptions = host.subscriptionCount
+        resumed.attachIfNeeded()
+        try await waitUntilCondition(timeout: .seconds(3)) { host.subscriptionCount > subscriptions && resumed.pollTask == nil }
+        #expect(host.overviewCallCount >= 2)
+    }
+
+    @Test("Cross-workspace handoff keeps its direct and batch children visible once")
+    func handoffProjectionPopoverCleanupAndExitEviction() throws {
+        let l2A = WorkspaceOverviewInfo(id: "a", path: "/tmp/a", role: .l2Interactive, parent: nil)
+        let l2B = WorkspaceOverviewInfo(id: "b", path: "/tmp/b", role: .l2Interactive, parent: nil)
+        let l3 = WorkspaceOverviewInfo(id: "b/dev", path: "/tmp/dev", role: .l3, parent: "b")
+        let parent = makeSession(id: "parent", role: .l2Interactive, workspace: l2A.id)
+        let handoff = makeSession(id: "handoff", role: .l2Handoff, workspace: l2B.id, parentId: parent.sessionId)
+        let child = makeSession(id: "child", role: .l3, workspace: l3.id, parentId: handoff.sessionId)
+        let verifier = makeSession(
+            id: "verify", role: .verify, workspace: l3.id, parentId: handoff.sessionId,
+            batchId: "batch", state: .awaitingApproval, permissionLocked: true, permissionMode: .interactive
+        )
+        let exited = makeSession(id: "exited", role: .l3, workspace: l3.id, state: .exited)
+        var overview = AppStore.emptyOverview
+        overview.workspaces = [l2A, l2B, l3]
+        overview.sessions = [parent, handoff, child, verifier, exited]
+        overview.batches = [BatchOverviewInfo(
+            batchId: "batch", parentSessionId: handoff.sessionId, workspace: l2B.id, taskId: "T",
+            completed: 0, total: 1
+        )]
+
+        let app = AppStore()
+        app.applyOverview(overview)
+        let nodes = app.sidebarSections.flatMap(\.workspaces).flatMap(\.sessions)
+        #expect(nodes.map(\.id) == ["parent", "handoff", "exited"])
+        let handoffNode = try #require(nodes.first { $0.id == handoff.sessionId })
+        #expect(handoffNode.directChildren.map(\.id) == ["child"])
+        let verifyNode = try #require(handoffNode.batches.first?.children.first)
+        #expect(verifyNode.id == verifier.sessionId)
+        #expect(verifyNode.isReadOnlyLocked)
+        #expect(verifyNode.tooltip.contains(verifier.protocol.permissionMode.localizedLabel))
+        #expect(!verifyNode.tooltip.contains(L10n.string("permission.read_only")))
+
+        app.openHistoryPopover(for: l2A.id)
+        app.leftSidebarVisible = false
+        #expect(app.historyWorkspaceId == nil)
+        let oldSelection = try #require(app.activeSession)
+        oldSelection.modelPopoverPresented = true
+        oldSelection.permissionPopoverPresented = true
+        app.selectSession(verifier.sessionId)
+        #expect(!oldSelection.anyPopoverPresented)
+        #expect(app.activeSession?.effectivePermissionLocked == true)
+        app.activeSession?.selectPermissionMode(.autoApprove)
+        #expect(app.activeSession?.permissionMode == .interactive)
+
+        app.selectSession(exited.sessionId)
+        overview.sessions.removeLast()
+        app.applyOverview(overview)
+        #expect(app.sessionStores[exited.sessionId] == nil)
+        #expect(app.activeSessionId == parent.sessionId)
+    }
+
+    @Test("Failed cancellation, approval, and transcript writes stay recoverable")
+    func sessionOperationFailuresRollBack() async throws {
+        let host = StubTestHostHandle()
+        let overview = makeSession(id: "session", role: .l2Interactive, workspace: "app", state: .running)
+        let session = SessionStore(overview: overview, host: host)
+        host.setOperationFailure("Timeout")
+        session.cancelActiveTurn()
+        #expect(session.sessionState == .cancelling)
+        try await waitUntilCondition(timeout: .seconds(3)) { session.sessionState == .running }
+        #expect(session.canCancelWithEscape)
+
+        session.applyEvent(.approvalRequested(request: ApprovalRequestInfo(
+            id: 1, turnId: 1, itemId: nil, title: "Approve", options: []
+        )))
+        func decisionSent() -> Bool? {
+            guard case let .assistant(turn) = session.timeline.last else { return nil }
+            return turn.approvals.first?.decisionSent
+        }
+        #expect(decisionSent() == false)
+        session.decideApproval(approvalId: 1, decision: .allowOnce)
+        #expect(decisionSent() == true)
+        try await waitUntilCondition(timeout: .seconds(3)) { decisionSent() == false }
+        host.setOperationFailure("protocol approval is no longer pending")
+        session.decideApproval(approvalId: 1, decision: .allowOnce)
+        try await waitUntilCondition(timeout: .seconds(3)) {
+            session.errorBanner?.message == L10n.string("error.approval_expired")
+        }
+        #expect(decisionSent() == true)
+
+        var toast: String?
+        session.onToast = { toast = $0 }
+        session.applyEvent(.textDelta(turnId: 1, itemId: 1, text: "Transcript retained"))
+        await session.persistTranscriptNow()
+        #expect(session.transcriptDirty)
+        #expect(toast == L10n.string("chat.transcript_save_error"))
+        host.setOperationFailure(nil)
+        await session.persistTranscriptNow()
+        #expect(!session.transcriptDirty)
+        #expect(host.saveTranscriptCallCount == 2)
+    }
+
 }
 
 @MainActor
@@ -617,16 +806,80 @@ private final class StubTestHostHandle: AnulusHostHandle, @unchecked Sendable {
         lock.withLock { submitHandler = handler }
     }
 
+    private var overviewValue = AppStore.emptyOverview
+    private var nextSession: SessionOverviewInfo?
+    private var requests: [SessionRequestInput] = []
+    private var resumeCalled = false
+    private var pendingOverviewGate: DispatchSemaphore?
+    private var blocked = false
+    private var overviewCalls = 0
+    private var subscriptions = 0
+    private var operationFailure: String?
+
+    var openRequests: [SessionRequestInput] { lock.withLock { requests } }
+    var historyResumed: Bool { lock.withLock { resumeCalled } }
+    var overviewBlocked: Bool { lock.withLock { blocked } }
+    var overviewCallCount: Int { lock.withLock { overviewCalls } }
+    var subscriptionCount: Int { lock.withLock { subscriptions } }
+
+    func setOverview(_ overview: HostOverviewInfo) {
+        lock.withLock { overviewValue = overview }
+    }
+
+    func setOpenResult(_ session: SessionOverviewInfo) {
+        lock.withLock { nextSession = session }
+    }
+
+    func blockNextOverview(on gate: DispatchSemaphore) {
+        lock.withLock { pendingOverviewGate = gate }
+    }
+
+    func setOperationFailure(_ message: String?) {
+        lock.withLock { operationFailure = message }
+    }
+
     override func overview() throws -> HostOverviewInfo {
-        HostOverviewInfo(
-            workspaces: [],
-            tasks: [],
-            sessions: [],
-            pendingDispatches: [],
-            batches: [],
-            locks: [],
-            diagnostics: [:]
-        )
+        let (snapshot, gate) = lock.withLock {
+            overviewCalls += 1
+            let gate = pendingOverviewGate
+            pendingOverviewGate = nil
+            if gate != nil { blocked = true }
+            return (overviewValue, gate)
+        }
+        _ = gate?.wait(timeout: .now() + 3)
+        return snapshot
+    }
+
+    override func openSession(request: SessionRequestInput) throws -> String {
+        try lock.withLock {
+            requests.append(request)
+            guard let nextSession else { throw AnulusFfiError.Closed }
+            overviewValue.sessions = [nextSession]
+            return nextSession.sessionId
+        }
+    }
+
+    override func resumeHistorySession(historySessionId: String, request: SessionRequestInput) throws -> String {
+        try lock.withLock {
+            resumeCalled = true
+            guard let nextSession, nextSession.sessionId == historySessionId else { throw AnulusFfiError.Closed }
+            overviewValue.sessions = [nextSession]
+            return nextSession.sessionId
+        }
+    }
+
+    override func cancelTurn(sessionId: String) throws {
+        try checkOperation()
+    }
+
+    override func decideApproval(sessionId: String, approvalId: UInt64, decision: ApprovalDecisionInput) throws {
+        try checkOperation()
+    }
+
+    private func checkOperation() throws {
+        if let failure = lock.withLock({ operationFailure }) {
+            throw AnulusFfiError.Operation(message: failure)
+        }
     }
 
     override func hasRunningWork() -> Bool { false }
@@ -636,6 +889,7 @@ private final class StubTestHostHandle: AnulusHostHandle, @unchecked Sendable {
     override func loadSessionTranscript(sessionId: String) throws -> String? { nil }
 
     override func subscribeSessionEvents(sessionId: String) throws -> SessionEventStream {
+        lock.withLock { subscriptions += 1 }
         throw AnulusFfiError.Operation(message: "stub")
     }
 
@@ -648,5 +902,6 @@ private final class StubTestHostHandle: AnulusHostHandle, @unchecked Sendable {
 
     override func saveSessionTranscript(sessionId: String, json: String) throws {
         lock.withLock { _saveTranscriptCallCount += 1 }
+        try checkOperation()
     }
 }

@@ -327,7 +327,7 @@ private final class OfflineHostFixture {
         try Data(toml.utf8).write(to: config)
     }
 
-    func open() async throws -> AnulusHostHandle {
+    func open() throws -> AnulusHostHandle {
         try AnulusHostHandle.open(
             configPath: config.path,
             homeDir: root.path,

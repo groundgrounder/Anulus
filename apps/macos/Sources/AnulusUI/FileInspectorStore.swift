@@ -114,6 +114,7 @@ public final class FileInspectorStore {
     private var isSaving = false
     private var documentOpenRequest = UUID()
     private var diskCheckRequest = UUID()
+    private var passiveCheck: Task<ExternalFileChangeResult, Never>?
     public var errorMessage: String?
     public var saveErrorMessage: String?
     public var externalConflictText: String?
@@ -436,6 +437,8 @@ public final class FileInspectorStore {
         let token = documentLoadToken
 
         if !forceOverwrite {
+            _ = await passiveCheck?.value
+            guard document?.url == doc.url, !isComposingText else { return false }
             let result = await checkForExternalChanges(forceRead: true)
             switch result {
             case .unchanged, .silentlyReloaded:
@@ -494,7 +497,12 @@ public final class FileInspectorStore {
     @discardableResult
     public func checkForExternalChanges() async -> ExternalFileChangeResult {
         guard !isSaving else { return .unchanged }
-        return await checkForExternalChanges(forceRead: false)
+        if let passiveCheck { return await passiveCheck.value }
+        let pass = Task { await checkForExternalChanges(forceRead: false) }
+        passiveCheck = pass
+        let result = await pass.value
+        passiveCheck = nil
+        return result
     }
 
     private func checkForExternalChanges(forceRead: Bool) async -> ExternalFileChangeResult {

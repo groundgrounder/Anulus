@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 @testable import AnulusUI
 
 /// Non-intrusive background window harness for macOS unit tests.
@@ -67,4 +68,51 @@ final class NonIntrusiveTestWindow: NSWindow {
     override func makeKey() {
         TestWindowSupport.present(self)
     }
+}
+
+
+@MainActor
+func mountTestWindow<Content: View>(_ content: Content) -> NonIntrusiveTestWindow {
+    let frame = NSRect(x: 0, y: 0, width: 1150, height: 720)
+    let window = NonIntrusiveTestWindow(
+        contentRect: frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
+    )
+    let hostingView = NSHostingView(rootView: content)
+    hostingView.frame = frame
+    window.contentView = hostingView
+    TestWindowSupport.present(window)
+    return window
+}
+
+@MainActor
+func pumpTestWindow(_ window: NSWindow) async {
+    window.contentView?.layoutSubtreeIfNeeded()
+    window.layoutIfNeeded()
+    try? await Task.sleep(for: .milliseconds(35))
+    window.contentView?.layoutSubtreeIfNeeded()
+    window.layoutIfNeeded()
+}
+
+@MainActor
+func findAppKitView<View: NSView>(
+    _ type: View.Type, in root: NSView?, matching predicate: (View) -> Bool = { _ in true }
+) -> View? {
+    guard let root else { return nil }
+    if let view = root as? View, predicate(view) { return view }
+    for child in root.subviews {
+        if let found = findAppKitView(type, in: child, matching: predicate) { return found }
+    }
+    return nil
+}
+
+@MainActor
+func waitForNativeSheet(in window: NSWindow) async throws -> NSWindow {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline {
+        await pumpTestWindow(window)
+        if let sheet = window.attachedSheet, sheet.contentView != nil {
+            return sheet
+        }
+    }
+    throw CocoaError(.userCancelled)
 }
