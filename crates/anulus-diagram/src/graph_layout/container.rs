@@ -392,7 +392,11 @@ fn compose_container_scene(
         };
         let style = style_for_node(graph, node);
         let (fill, stroke, title_color) = theme.flowchart_container_colors_at_depth(&style, depth);
-        let dash = style.stroke_dasharray.clone().unwrap_or_default();
+        let dash = style
+            .stroke_dasharray
+            .as_deref()
+            .and_then(normalize_dasharray)
+            .unwrap_or_default();
         let stroke_width = style.stroke_width.unwrap_or(theme::CONTAINER_STROKE_WIDTH);
         container_primitives.push(Primitive::GraphShape {
             rect,

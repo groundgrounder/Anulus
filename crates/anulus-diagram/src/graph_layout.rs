@@ -27,6 +27,7 @@ use render::{LayoutState, assemble_scene};
 use retain::retain_positions;
 #[cfg(test)]
 use retain::vertical_bands;
+pub(crate) use scene::{MAX_DASHARRAY_LEN, normalize_dasharray};
 use scene::{
     container_title_height, container_title_lines, count_edge_crossings, count_node_overlaps,
     push_dashed_outline, scene_content_bounds, translated_primitive, wrap_label,

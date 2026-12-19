@@ -937,7 +937,11 @@ pub(super) fn build_boxes(
             stroke,
             text_color,
             stroke_width: style.stroke_width.unwrap_or(theme::CARD_STROKE_WIDTH),
-            stroke_dasharray: style.stroke_dasharray.unwrap_or_default(),
+            stroke_dasharray: style
+                .stroke_dasharray
+                .as_deref()
+                .and_then(normalize_dasharray)
+                .unwrap_or_default(),
             label_lines,
             display_label: display.to_owned(),
             link_target: link.as_ref().map(|link| link.target.clone()),

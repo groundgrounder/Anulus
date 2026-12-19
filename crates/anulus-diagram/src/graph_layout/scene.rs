@@ -76,6 +76,42 @@ pub(super) fn container_title_height(lines: &[(String, crate::Measurement)]) -> 
     (lines.len().max(1) as f64 * 18.0 + 6.0).max(CONTAINER_TITLE_GAP)
 }
 
+pub(crate) const MAX_DASHARRAY_LEN: usize = 16;
+const MIN_DASH_PERIOD: f64 = 2.0;
+const MAX_DASH_SEGMENTS: usize = 2048;
+const DASH_EPS: f64 = 0.001;
+
+/// 规范化虚线样式：限制数组长度与最小有效周期，过滤退化全零或无间隔样式。
+pub(crate) fn normalize_dasharray(pattern: &[f64]) -> Option<Vec<f64>> {
+    if pattern.is_empty() || pattern.len() > MAX_DASHARRAY_LEN {
+        return None;
+    }
+    if pattern
+        .iter()
+        .any(|value| !value.is_finite() || *value < 0.0)
+    {
+        return None;
+    }
+    let mut normalized = pattern.to_vec();
+    if normalized.len() % 2 == 1 {
+        normalized.extend_from_within(..);
+    }
+    let period: f64 = normalized.iter().sum();
+    if !period.is_finite() || period < MIN_DASH_PERIOD {
+        return None;
+    }
+    let has_dash = normalized.iter().step_by(2).any(|&value| value > DASH_EPS);
+    let has_gap = normalized
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .any(|&value| value > DASH_EPS);
+    if !has_dash || !has_gap {
+        return None;
+    }
+    Some(normalized)
+}
+
 pub(super) fn push_dashed_outline(
     primitives: &mut Vec<Primitive>,
     shape: Shape,
@@ -84,20 +120,59 @@ pub(super) fn push_dashed_outline(
     width: f64,
     pattern: &[f64],
 ) {
-    if pattern.is_empty() || pattern.iter().sum::<f64>() <= 0.001 {
+    let Some(mut pattern) = normalize_dasharray(pattern) else {
         return;
-    }
-    let mut pattern = pattern.to_vec();
-    if pattern.len() % 2 == 1 {
-        pattern.extend_from_within(..);
-    }
+    };
     let points = crate::shape::outline(shape, rect);
     if points.len() < 2 {
         return;
     }
+    let total_perimeter: f64 = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .take(points.len())
+        .map(|(a, b)| (b.x - a.x).hypot(b.y - a.y))
+        .filter(|len| len.is_finite() && *len >= DASH_EPS)
+        .sum();
+    if !total_perimeter.is_finite() || total_perimeter < DASH_EPS {
+        return;
+    }
+    let period: f64 = pattern.iter().sum();
+    let visible_per_period = pattern
+        .iter()
+        .step_by(2)
+        .filter(|&&value| value > DASH_EPS)
+        .count()
+        .max(1);
+    let estimated_segments = (total_perimeter / period) * visible_per_period as f64;
+    if estimated_segments > (MAX_DASH_SEGMENTS as f64) * 0.9 {
+        let scale = (estimated_segments / ((MAX_DASH_SEGMENTS as f64) * 0.85)).max(1.0);
+        for value in &mut pattern {
+            *value *= scale;
+        }
+    }
+
+    let advance_non_zero = |pattern: &[f64], index: &mut usize, visible: &mut bool| -> Option<f64> {
+        for _ in 0..pattern.len() {
+            let value = pattern[*index];
+            if value > DASH_EPS {
+                return Some(value);
+            }
+            *index = (*index + 1) % pattern.len();
+            *visible = !*visible;
+        }
+        None
+    };
+
     let mut pattern_index = 0usize;
-    let mut remaining = pattern[0];
     let mut visible = true;
+    let Some(mut remaining) = advance_non_zero(&pattern, &mut pattern_index, &mut visible) else {
+        return;
+    };
+    let mut emitted = 0usize;
+    let mut iterations = 0usize;
+    let max_iterations = MAX_DASH_SEGMENTS * 8;
+
     for (a, b) in points
         .iter()
         .zip(points.iter().cycle().skip(1))
@@ -106,13 +181,17 @@ pub(super) fn push_dashed_outline(
         let dx = b.x - a.x;
         let dy = b.y - a.y;
         let length = dx.hypot(dy);
-        if length < 0.001 {
+        if !length.is_finite() || length < DASH_EPS {
             continue;
         }
         let mut offset = 0.0;
-        while offset < length - 0.001 {
+        while offset < length - DASH_EPS {
+            if emitted >= MAX_DASH_SEGMENTS || iterations >= max_iterations {
+                return;
+            }
+            iterations += 1;
             let step = remaining.min(length - offset);
-            if visible && step > 0.001 {
+            if visible && step > DASH_EPS {
                 let start = offset / length;
                 let end = (offset + step) / length;
                 primitives.push(Primitive::Line {
@@ -127,13 +206,18 @@ pub(super) fn push_dashed_outline(
                     width,
                     color,
                 });
+                emitted += 1;
             }
             offset += step;
             remaining -= step;
-            if remaining <= 0.001 {
+            if remaining <= DASH_EPS {
                 pattern_index = (pattern_index + 1) % pattern.len();
-                remaining = pattern[pattern_index];
                 visible = !visible;
+                let Some(next) = advance_non_zero(&pattern, &mut pattern_index, &mut visible)
+                else {
+                    return;
+                };
+                remaining = next;
             }
         }
     }

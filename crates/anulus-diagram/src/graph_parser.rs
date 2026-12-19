@@ -1285,13 +1285,19 @@ fn parse_px(value: &str) -> Option<f64> {
 }
 
 fn parse_dasharray(value: &str) -> Option<Vec<f64>> {
-    let values = value
+    let mut values = Vec::new();
+    for part in value
         .split(|ch: char| ch == ',' || ch.is_whitespace())
         .filter(|part| !part.is_empty())
-        .map(parse_px)
-        .collect::<Option<Vec<_>>>()?;
-    (!values.is_empty()
-        && values.iter().all(|value| *value >= 0.0)
-        && values.iter().any(|value| *value > 0.0))
-    .then_some(values)
+    {
+        if values.len() >= crate::graph_layout::MAX_DASHARRAY_LEN {
+            return None;
+        }
+        let parsed = parse_px(part)?;
+        if parsed < 0.0 {
+            return None;
+        }
+        values.push(parsed);
+    }
+    crate::graph_layout::normalize_dasharray(&values)
 }
