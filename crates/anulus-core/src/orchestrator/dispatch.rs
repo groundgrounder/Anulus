@@ -7,7 +7,10 @@ use crate::{
         validate_brief_version, validate_call_chain,
     },
     ledger::{HeaderKind, LightHeader, ScopedEvent, ensure_light_header},
-    routing::{UNKNOWN_FAMILY, select_verify_candidate},
+    routing::{
+        UNKNOWN_FAMILY, VERIFY_PROFILE, configured_chain, select_ordered_candidate,
+        select_verify_candidate,
+    },
 };
 
 impl State {
@@ -318,7 +321,7 @@ impl State {
             ));
         }
         let profile = request.profile.unwrap_or_else(|| match request.role {
-            Role::Verify => verify_profile(request.tier).into(),
+            Role::Verify => verify_profile(&self.config, request.tier).into(),
             _ => "general".into(),
         });
         let stack = match verify_parent {
@@ -327,15 +330,7 @@ impl State {
                 if let Some(model) = request.model_override.as_ref() {
                     // Do the heterogeneity check after applying the override.
                     if overrides.is_empty() {
-                        overrides = self
-                            .config
-                            .profiles
-                            .get(&profile)
-                            .or_else(|| {
-                                matches!(profile.as_str(), "verify_standard" | "verify_strict")
-                                    .then(|| self.config.profiles.get("verify_cross"))
-                                    .flatten()
-                            })
+                        overrides = configured_chain(&self.config.profiles, &profile, true)
                             .cloned()
                             .unwrap_or_default();
                     }
@@ -359,11 +354,12 @@ impl State {
                     Some(&overrides),
                 )
             }
-            None => select_l3_candidate(
+            None => select_ordered_candidate(
                 &self.config,
                 &profile,
                 request.stack_override.as_deref(),
                 request.model_override.as_deref(),
+                request.role == Role::Verify,
             ),
         }
         .map_err(HostError::operation)?;
@@ -859,11 +855,13 @@ pub(super) fn result_path(role: Role, paths: &TaskPaths) -> &Path {
     }
 }
 
-pub(super) fn verify_profile(tier: Tier) -> &'static str {
-    if tier == Tier::Strict {
+pub(super) fn verify_profile(config: &Config, tier: Tier) -> &'static str {
+    if tier == Tier::Strict && config.profiles.contains_key("verify_strict") {
         "verify_strict"
-    } else {
+    } else if tier == Tier::Standard && config.profiles.contains_key("verify_standard") {
         "verify_standard"
+    } else {
+        VERIFY_PROFILE
     }
 }
 

@@ -223,6 +223,92 @@ struct AnulusCoreSmokeTests {
     }
 
     @Test
+    func savesFullSettingsAndProfileCandidates() throws {
+        let fixture = try HostFixture()
+        let initial = try String(contentsOf: fixture.config, encoding: .utf8)
+            .replacingOccurrences(of: "[profiles]", with: """
+                [engines.old]
+                program = "example-agent"
+                protocol = "acp"
+
+                [profiles]
+                old = [{engine = "old"}]
+                """)
+        try ("evidence_root = 'artifacts'\n" + initial).write(to: fixture.config, atomically: true, encoding: .utf8)
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let settings = try host.runtimeSettings()
+        let update = RuntimeSettingsUpdateInput(
+            confirmBeforeDispatch: !settings.confirmBeforeDispatch,
+            strictDirect: settings.strictDirect,
+            proxyToml: settings.proxyToml,
+            externalEditor: ["example-editor"]
+        )
+        var workspaces = try host.configuredWorkspaces()
+        workspaces.level2.append(WorkspaceConfigEntryInfo(id: "new-area", path: "~/new-area"))
+        var engines = try host.configuredEngines().filter { $0.id != "old" }
+        var extraEngine = try #require(engines.first)
+        extraEngine.id = "extra"
+        engines.append(extraEngine)
+
+        let candidate = ProfileCandidateConfigInfo(
+            engine: "sample", model: "sample-pro", modelFamily: "sample-family", thoughtLevel: "high"
+        )
+        let routes = [
+            ProfileConfigEntryInfo(id: "code", candidates: [candidate]),
+            ProfileConfigEntryInfo(id: "general", candidates: [candidate]),
+        ]
+        let externalEdit = try String(contentsOf: fixture.config, encoding: .utf8)
+            .replacingOccurrences(of: "[profiles]", with: """
+                [profiles]
+                deep = [{engine = "sample"}]
+                """)
+        try externalEdit.write(to: fixture.config, atomically: true, encoding: .utf8)
+        let choices = try host.saveFullSettings(settings: update, workspaces: workspaces, engines: engines, profiles: routes)
+        #expect(choices.profiles == ["code", "deep", "general"])
+        #expect(choices.engines == ["extra", "sample"])
+        let savedProfiles = try host.configuredProfiles()
+        #expect(savedProfiles.filter { $0.id != "deep" } == routes)
+        #expect(try host.configuredWorkspaces() == workspaces)
+        #expect(try host.runtimeSettings().confirmBeforeDispatch == update.confirmBeforeDispatch)
+        #expect(try String(contentsOf: fixture.config, encoding: .utf8).contains(#"evidence_root = "artifacts""#))
+        let invalid = ProfileConfigEntryInfo(id: "bad/id", candidates: [])
+        let saved = try Data(contentsOf: fixture.config)
+        #expect(throws: AnulusFfiError.self) {
+            try host.saveFullSettings(settings: update, workspaces: workspaces, engines: engines, profiles: [invalid])
+        }
+        #expect(try Data(contentsOf: fixture.config) == saved)
+        #expect(try host.configuredProfiles() == savedProfiles)
+        #expect(try host.saveAllSettings(settings: update, workspaces: workspaces, engines: engines) == choices)
+        #expect(try host.configuredProfiles() == savedProfiles)
+
+        let session = try host.openSession(request: fixture.request)
+        try fixture.waitForState(.ready, host: host, session: session)
+        var moved = workspaces
+        let active = try #require(moved.level2.firstIndex { $0.id == HostFixture.workspace })
+        moved.level2[active].path = "~/moved"
+        let beforeMove = try Data(contentsOf: fixture.config)
+        #expect(throws: AnulusFfiError.self) {
+            try host.saveFullSettings(settings: update, workspaces: moved, engines: engines, profiles: savedProfiles)
+        }
+        #expect(try host.configuredWorkspaces() == workspaces)
+        #expect(try Data(contentsOf: fixture.config) == beforeMove)
+
+        let conflict = try String(contentsOf: fixture.config, encoding: .utf8)
+            .replacingOccurrences(of: #"thought_level = "high""#, with: #"thought_level = "low""#)
+        try conflict.write(to: fixture.config, atomically: true, encoding: .utf8)
+        var editedProfiles = savedProfiles
+        let code = try #require(editedProfiles.firstIndex { $0.id == "code" })
+        editedProfiles[code].candidates[0].thoughtLevel = "medium"
+        #expect(throws: AnulusFfiError.self) {
+            try host.saveFullSettings(settings: update, workspaces: workspaces, engines: engines, profiles: editedProfiles)
+        }
+        #expect(try host.configuredProfiles() == savedProfiles)
+        #expect(try String(contentsOf: fixture.config, encoding: .utf8) == conflict)
+    }
+
+    @Test
     func dispatchUsesLivePermissionAndReportsTheBriefVersion() throws {
         let fixture = try HostFixture()
         let host = try fixture.open()

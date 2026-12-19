@@ -6,6 +6,7 @@ use crate::{
     ledger::{
         ActiveJob, DerivedTaskState, Plan, PlanTask, TaskStatus, derive_task_state, discover_plans,
     },
+    routing::Profiles,
     stats::{StatsFilter, StatsReport, aggregate},
 };
 use std::collections::BTreeSet;
@@ -114,15 +115,8 @@ impl AnulusHost {
             })
     }
 
-    pub fn configured_profiles(&self) -> Vec<String> {
-        self.state
-            .lock()
-            .unwrap()
-            .config
-            .profiles
-            .keys()
-            .cloned()
-            .collect()
+    pub fn configured_profiles(&self) -> Profiles {
+        self.state.lock().unwrap().config.profiles.clone()
     }
 
     pub fn configured_engines(&self) -> BTreeMap<String, crate::config::EngineConfig> {
@@ -216,12 +210,39 @@ impl AnulusHost {
         engines: BTreeMap<String, EngineConfig>,
         path: &Path,
     ) -> Result<()> {
+        self.update_settings_tables(settings, workspaces, engines, None, path)
+    }
+
+    pub fn update_full_settings(
+        &self,
+        settings: RuntimeSettings,
+        workspaces: WorkspacesConfig,
+        engines: BTreeMap<String, EngineConfig>,
+        profiles: Profiles,
+        path: &Path,
+    ) -> Result<()> {
+        self.update_settings_tables(settings, workspaces, engines, Some(&profiles), path)
+    }
+
+    fn update_settings_tables(
+        &self,
+        settings: RuntimeSettings,
+        workspaces: WorkspacesConfig,
+        engines: BTreeMap<String, EngineConfig>,
+        profiles: Option<&Profiles>,
+        path: &Path,
+    ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let saved = state
             .config
-            .merge_all_settings(path, settings, engines, Some(&workspaces), |saved| {
-                state.validate_workspace_changes(saved)
-            })
+            .merge_all_settings(
+                path,
+                settings,
+                engines,
+                Some(&workspaces),
+                profiles,
+                |saved| state.validate_workspace_changes(saved),
+            )
             .map_err(|error| match error {
                 ConfigError::Workspace(message) => HostError::invalid(message),
                 error => HostError::operation(error),

@@ -68,6 +68,7 @@ pub struct SessionConfig {
     pub permission_mode: PermissionMode,
     pub mcp: Vec<McpServer>,
     pub model: Option<String>,
+    pub thought_level: Option<String>,
     pub codex_sandbox: Option<String>,
     pub codex_approval_policy: Option<String>,
     pub codex_extra_config: BTreeMap<String, serde_json::Value>,

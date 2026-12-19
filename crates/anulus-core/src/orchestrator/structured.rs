@@ -265,6 +265,7 @@ impl ProtocolLaunch {
                 permission_mode,
                 mcp: vec![mcp],
                 model: launch.stack.model.clone(),
+                thought_level: launch.stack.thought_level.clone(),
                 codex_sandbox,
                 codex_approval_policy,
                 codex_extra_config,
@@ -1631,6 +1632,7 @@ mod tests {
                 engine: "example".into(),
                 model: None,
                 model_family: "example".into(),
+                thought_level: Some("high".into()),
             };
             let launch = SessionLaunch {
                 id: "test",
@@ -1655,6 +1657,7 @@ mod tests {
                 false,
             )
             .unwrap();
+            assert_eq!(protocol.config.thought_level.as_deref(), Some("high"));
             assert_eq!(
                 protocol
                     .config
@@ -1685,6 +1688,7 @@ mod tests {
                 permission_mode: PermissionMode::Interactive,
                 mcp: Vec::new(),
                 model: None,
+                thought_level: None,
                 codex_sandbox: None,
                 codex_approval_policy: None,
                 codex_extra_config: BTreeMap::new(),

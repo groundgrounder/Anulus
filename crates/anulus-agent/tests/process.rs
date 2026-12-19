@@ -24,6 +24,7 @@ fn shell(script: &str, cwd: PathBuf) -> SessionConfig {
         permission_mode: PermissionMode::Interactive,
         mcp: vec![],
         model: None,
+        thought_level: None,
         codex_sandbox: None,
         codex_approval_policy: None,
         codex_extra_config: Default::default(),

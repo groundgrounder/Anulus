@@ -434,7 +434,7 @@ fn l3_completed_without_receipt_waits_for_reply_and_resumes() {
     assert_eq!(
         summary.lines().last().unwrap(),
         format!(
-            "Next step: Resolve the blocked job with anulus_reply(action=\"resume\" or \"abort\"). Reread {}.",
+            "Next step: Inspect the retained worktree and blocker package, then call anulus_reply(action=\"resume\" or \"abort\"). Reread {}.",
             json!(fixture.root().join("skills/level2-core/SKILL.md"))
         )
     );
@@ -731,7 +731,13 @@ fn abnormal_exit_reports_provider_error_and_tail_and_reclaims_the_session() {
 fn single_dispatch_is_nonblocking_and_accounts_after_final_usage() {
     let fixture = Fixture::new();
     let started = Instant::now();
-    let receipt = fixture.dispatch("SINGLE", json!({"auto_verify":true}));
+    let receipt = fixture.dispatch(
+        "SINGLE",
+        json!({
+            "auto_verify": true,
+            "stack_override": [{"engine":"codex","model":"requested-codex","thought_level":"high"}]
+        }),
+    );
     assert!(started.elapsed() < Duration::from_millis(500), "{receipt}");
     assert_eq!(receipt["model"], Value::Null);
     let session = id(&receipt, "session_id");
@@ -742,6 +748,7 @@ fn single_dispatch_is_nonblocking_and_accounts_after_final_usage() {
     assert_eq!(delivered["usage"]["cache_write_tokens"], 1);
     let verified = fixture.outcome("area", "SINGLE", "verify_passed");
     assert_eq!(verified["model"], "confirmed-acp");
+    assert_eq!(verified["profile"], "verify_strict");
     assert_eq!(verified["usage"]["input_tokens"], 10);
     wait(|| {
         fixture

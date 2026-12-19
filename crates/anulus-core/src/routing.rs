@@ -5,16 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const UNKNOWN_FAMILY: &str = "unknown";
-pub const BUILTIN_PROFILES: [&str; 8] = [
-    "cheap",
-    "general",
-    "code_strict",
-    "writing",
-    "hardcore",
-    "verify_cross",
-    "verify_standard",
-    "verify_strict",
-];
+pub const VERIFY_PROFILE: &str = "verify";
+pub const BUILTIN_PROFILES: [&str; 6] =
+    ["fast", "general", "code", "writing", "deep", VERIFY_PROFILE];
 
 pub type Profiles = BTreeMap<String, Vec<StackCandidate>>;
 
@@ -24,6 +17,8 @@ pub struct StackCandidate {
     pub engine: String,
     pub model: Option<String>,
     pub model_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<String>,
 }
 
 /// Rules are tried in declaration order. Put specific prefixes first.
@@ -45,6 +40,7 @@ pub struct SelectedStack {
     pub engine: String,
     pub model: Option<String>,
     pub model_family: String,
+    pub thought_level: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -53,7 +49,7 @@ pub enum RoutingError {
     MissingProfile(String),
     #[error("engine {0} is not configured")]
     UnknownEngine(String),
-    #[error("the route has an empty or invalid model or model family")]
+    #[error("the route has an empty or invalid model, model family, or thought level")]
     InvalidCandidate,
     #[error("profile {0} has no usable execution candidate")]
     NoExecutionCandidate(String),
@@ -121,7 +117,17 @@ pub fn select_l3_candidate(
     stack_override: Option<&[StackCandidate]>,
     model_override: Option<&str>,
 ) -> Result<SelectedStack, RoutingError> {
-    let candidates = chain(config, profile, stack_override, false)?;
+    select_ordered_candidate(config, profile, stack_override, model_override, false)
+}
+
+pub(crate) fn select_ordered_candidate(
+    config: &Config,
+    profile: &str,
+    stack_override: Option<&[StackCandidate]>,
+    model_override: Option<&str>,
+    verify: bool,
+) -> Result<SelectedStack, RoutingError> {
+    let candidates = chain(config, profile, stack_override, verify)?;
     let mut last_error = None;
     for candidate in candidates {
         match select(config, candidate, model_override) {
@@ -132,8 +138,8 @@ pub fn select_l3_candidate(
     Err(last_error.unwrap_or_else(|| RoutingError::NoExecutionCandidate(profile.into())))
 }
 
-/// A known L3 family requires a known, different family in the candidate.
-/// When the L3 family is unknown, use a different engine.
+/// Prefer a proven different family. Fall back to a different engine when
+/// either family is unknown.
 pub fn select_verify_candidate(
     config: &Config,
     verify_profile: &str,
@@ -151,22 +157,48 @@ pub fn select_verify_candidate(
     }
     let family_known =
         |family: &str| !family.is_empty() && !family.eq_ignore_ascii_case(UNKNOWN_FAMILY);
-    for candidate in candidates {
-        if let Ok(stack) = select(config, candidate, None) {
-            let different = if family_known(l3_family) {
-                family_known(&stack.model_family)
-                    && !stack.model_family.eq_ignore_ascii_case(l3_family)
-            } else {
-                !stack.engine.eq_ignore_ascii_case(l3_engine)
-            };
-            if different {
-                return Ok(stack);
-            }
-        }
+    let mut stacks = candidates
+        .iter()
+        .filter_map(|candidate| select(config, candidate, None).ok());
+    let known_l3 = family_known(l3_family);
+    if known_l3
+        && let Some(stack) = stacks.clone().find(|stack| {
+            family_known(&stack.model_family) && !stack.model_family.eq_ignore_ascii_case(l3_family)
+        })
+    {
+        return Ok(stack);
     }
-    Err(RoutingError::NoHeterogeneousCandidate(
-        verify_profile.into(),
-    ))
+    stacks
+        .find(|stack| {
+            (!known_l3 || !family_known(&stack.model_family))
+                && !stack.engine.eq_ignore_ascii_case(l3_engine)
+        })
+        .ok_or_else(|| RoutingError::NoHeterogeneousCandidate(verify_profile.into()))
+}
+
+pub(crate) fn configured_chain<'a>(
+    profiles: &'a Profiles,
+    profile: &str,
+    verify: bool,
+) -> Option<&'a Vec<StackCandidate>> {
+    let alternatives: &[&str] = match (verify, profile) {
+        (true, VERIFY_PROFILE) => &["verify_cross", "verify_standard"],
+        (true, "verify_cross") => &[VERIFY_PROFILE],
+        (true, "verify_standard" | "verify_strict") => &[VERIFY_PROFILE, "verify_cross"],
+        (false, "fast") => &["cheap", "general", "default"],
+        (false, "cheap") => &["fast", "general", "default"],
+        (false, "code") => &["code_strict", "general", "default"],
+        (false, "code_strict") => &["code", "general", "default"],
+        (false, "deep") => &["hardcore", "general", "default"],
+        (false, "hardcore") => &["deep", "general", "default"],
+        (false, "writing") => &["general", "default"],
+        (false, "general") => &["default"],
+        (false, "default") => &["general"],
+        _ => &[],
+    };
+    profiles
+        .get(profile)
+        .or_else(|| alternatives.iter().find_map(|alias| profiles.get(*alias)))
 }
 
 fn chain<'a>(
@@ -178,15 +210,7 @@ fn chain<'a>(
     if let Some(candidates) = stack_override.filter(|candidates| !candidates.is_empty()) {
         return Ok(candidates);
     }
-    let candidates = config.profiles.get(profile).or_else(|| {
-        let fallback = match (verify, profile) {
-            (true, "verify_standard" | "verify_strict") => "verify_cross",
-            (false, "cheap" | "code_strict" | "writing" | "hardcore") => "general",
-            _ => return None,
-        };
-        config.profiles.get(fallback)
-    });
-    candidates
+    configured_chain(&config.profiles, profile, verify)
         .map(Vec::as_slice)
         .ok_or_else(|| RoutingError::MissingProfile(profile.into()))
 }
@@ -203,6 +227,10 @@ fn select(
             .model_family
             .as_deref()
             .is_some_and(|family| !nonblank(family))
+        || candidate
+            .thought_level
+            .as_deref()
+            .is_some_and(|level| !nonblank(level))
     {
         return Err(RoutingError::InvalidCandidate);
     }
@@ -220,6 +248,7 @@ fn select(
             engine.default_family.as_deref(),
             &config.family_rules,
         ),
+        thought_level: candidate.thought_level.clone(),
     })
 }
 

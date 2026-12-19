@@ -642,6 +642,7 @@ impl Window {
             engine: entry.engine.clone(),
             model: None,
             model_family: None,
+            thought_level: None,
         });
         let meta = SessionLaunchMeta {
             profile,
@@ -912,6 +913,7 @@ impl Window {
                 engine: session.engine.clone(),
                 model: None,
                 model_family: None,
+                thought_level: None,
             });
             request
         };
@@ -1004,6 +1006,7 @@ impl Window {
             engine: session.engine.clone(),
             model: None,
             model_family: None,
+            thought_level: None,
         });
         let session_id = session.session_id.clone();
         let req_history = SessionRequest {
@@ -1256,6 +1259,7 @@ impl Window {
                         engine: engine.clone(),
                         model: None,
                         model_family: None,
+                        thought_level: None,
                     });
                 }
                 request.proxy_override = match proxy.selected() {

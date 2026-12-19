@@ -742,7 +742,7 @@ impl Config {
         settings: RuntimeSettings,
         engines: BTreeMap<String, EngineConfig>,
     ) -> Result<Self, ConfigError> {
-        self.merge_all_settings(path, settings, engines, None, |_| Ok(()))
+        self.merge_all_settings(path, settings, engines, None, None, |_| Ok(()))
     }
 
     pub(crate) fn merge_all_settings(
@@ -751,6 +751,7 @@ impl Config {
         settings: RuntimeSettings,
         engines: BTreeMap<String, EngineConfig>,
         workspaces: Option<&WorkspacesConfig>,
+        profiles: Option<&Profiles>,
         validate: impl FnOnce(&Self) -> Result<(), ConfigError>,
     ) -> Result<Self, ConfigError> {
         Self::save_validated_table(
@@ -787,22 +788,12 @@ impl Config {
                     )?
                     .clone(),
                 };
-                let mut merged = BTreeMap::new();
-                for id in self
-                    .engines
-                    .keys()
-                    .chain(engines.keys())
-                    .chain(disk.engines.keys())
-                    .collect::<std::collections::BTreeSet<_>>()
-                {
-                    if let Some(engine) = merge_setting(
-                        &format!("engines.{id}"),
-                        &self.engines.get(id),
-                        &engines.get(id),
-                        &disk.engines.get(id),
-                    )? {
-                        merged.insert(id.clone(), (*engine).clone());
-                    }
+                let engines =
+                    merge_named_entries("engines", &self.engines, &engines, &disk.engines)?;
+                if let Some(profiles) = profiles {
+                    let profiles =
+                        merge_named_entries("profiles", &self.profiles, profiles, &disk.profiles)?;
+                    document.insert("profiles".into(), toml::Value::try_from(&profiles)?);
                 }
                 let keys = toml::Value::try_from(&settings)?;
                 let toml::Value::Table(keys) = keys else {
@@ -810,7 +801,7 @@ impl Config {
                 };
                 document.remove("external_editor");
                 document.extend(keys);
-                document.insert("engines".into(), toml::Value::try_from(&merged)?);
+                document.insert("engines".into(), toml::Value::try_from(&engines)?);
                 Ok(())
             },
             validate,
@@ -1042,6 +1033,31 @@ impl Config {
     }
 }
 
+fn merge_named_entries<T: Clone + Eq>(
+    table: &str,
+    baseline: &BTreeMap<String, T>,
+    form: &BTreeMap<String, T>,
+    disk: &BTreeMap<String, T>,
+) -> Result<BTreeMap<String, T>, ConfigError> {
+    let mut merged = BTreeMap::new();
+    for id in baseline
+        .keys()
+        .chain(form.keys())
+        .chain(disk.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        if let Some(value) = merge_setting(
+            &format!("{table}.{id}"),
+            &baseline.get(id),
+            &form.get(id),
+            &disk.get(id),
+        )? {
+            merged.insert(id.clone(), (*value).clone());
+        }
+    }
+    Ok(merged)
+}
+
 fn merge_setting<'a, T: Eq>(
     name: &str,
     baseline: &T,
@@ -1074,6 +1090,7 @@ fn id_and_candidate_valid(
     engines.contains_key(&candidate.engine)
         && candidate.model.as_deref().is_none_or(nonblank)
         && candidate.model_family.as_deref().is_none_or(nonblank)
+        && candidate.thought_level.as_deref().is_none_or(nonblank)
 }
 
 #[cfg(test)]

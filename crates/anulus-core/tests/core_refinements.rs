@@ -111,15 +111,14 @@ program = "engine-unknown"
 protocol = "acp"
 "#;
     let source = anulus_core::config::EXAMPLE_TOML.replace(
-        "verify_cross = [{ engine = \"engine-a\" }, { engine = \"engine-b\" }]",
-        "verify_cross = [{ engine = \"engine-a\" }, { engine = \"engine-unknown\" }, { engine = \"engine-b\" }]",
+        "verify = [{ engine = \"engine-a\" }, { engine = \"engine-b\" }]",
+        "verify = [{ engine = \"engine-a\" }, { engine = \"engine-unknown\" }, { engine = \"engine-b\" }]",
     );
     let config = Config::parse(&format!("{source}{extra}"), root.path(), root.path()).unwrap();
-    let known =
-        select_verify_candidate(&config, "verify_cross", " engine-a ", "family-a", None).unwrap();
+    let known = select_verify_candidate(&config, "verify", " engine-a ", "family-a", None).unwrap();
     assert_eq!(known.engine, "engine-b");
     let unknown =
-        select_verify_candidate(&config, "verify_cross", " engine-a ", " unknown ", None).unwrap();
+        select_verify_candidate(&config, "verify", " engine-a ", " unknown ", None).unwrap();
     assert_eq!(unknown.engine, "engine-unknown");
 }
 

@@ -1188,6 +1188,12 @@ fn mcp_tools_list_retains_six_tools_and_describes_their_contracts() {
             assert!(!property["description"].as_str().unwrap().is_empty());
         }
     }
+    let stack = &tools[0]["inputSchema"]["properties"]["stack_override"]["items"];
+    assert_eq!(stack["required"], json!(["engine"]));
+    assert_eq!(
+        stack["properties"]["thought_level"]["type"],
+        json!(["string", "null"])
+    );
     let outcome_status_desc = tools[2]["inputSchema"]["properties"]["status"]["description"]
         .as_str()
         .unwrap();
@@ -2132,8 +2138,7 @@ fn a3_handoff_escalation_and_unreceipted_exit_cascade_cleanup() {
     wait(|| {
         fixture.target("anulus_status", json!({}))["locks"]
             .as_array()
-            .unwrap()
-            .is_empty()
+            .is_some_and(Vec::is_empty)
     });
     fixture.wait_exited(&child_session);
     assert_eq!(

@@ -65,6 +65,7 @@ fn smoke(adapter: Adapter, command_key: &str, args_key: &str) {
             },
             mcp: vec![],
             model: None,
+            thought_level: None,
             codex_sandbox: None,
             codex_approval_policy: None,
             codex_extra_config: Default::default(),

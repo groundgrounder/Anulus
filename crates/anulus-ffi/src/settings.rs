@@ -232,3 +232,39 @@ impl From<WorkspacesConfigInfo> for WorkspacesConfig {
         }
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ProfileCandidateConfigInfo {
+    pub engine: String,
+    pub model: Option<String>,
+    pub model_family: Option<String>,
+    pub thought_level: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ProfileConfigEntryInfo {
+    pub id: String,
+    pub candidates: Vec<ProfileCandidateConfigInfo>,
+}
+
+impl From<anulus_core::StackCandidate> for ProfileCandidateConfigInfo {
+    fn from(candidate: anulus_core::StackCandidate) -> Self {
+        Self {
+            engine: candidate.engine,
+            model: candidate.model,
+            model_family: candidate.model_family,
+            thought_level: candidate.thought_level,
+        }
+    }
+}
+
+impl From<ProfileCandidateConfigInfo> for anulus_core::StackCandidate {
+    fn from(candidate: ProfileCandidateConfigInfo) -> Self {
+        Self {
+            engine: candidate.engine,
+            model: candidate.model,
+            model_family: candidate.model_family,
+            thought_level: candidate.thought_level,
+        }
+    }
+}

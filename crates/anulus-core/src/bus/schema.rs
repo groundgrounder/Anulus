@@ -116,7 +116,8 @@ pub fn tools() -> Vec<Value> {
     };
     let stack = object(
         json!({
-            "engine":text(), "model":{"type":["string","null"]}, "model_family":{"type":["string","null"]}
+            "engine":text(), "model":{"type":["string","null"]}, "model_family":{"type":["string","null"]},
+            "thought_level":{"type":["string","null"]}
         }),
         &["engine"],
     );

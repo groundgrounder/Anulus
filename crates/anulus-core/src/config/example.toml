@@ -48,7 +48,7 @@ default_family = "family-b"
 
 [profiles]
 general = [{ engine = "engine-a", model = "family-a-2" }]
-verify_cross = [{ engine = "engine-a" }, { engine = "engine-b" }]
+verify = [{ engine = "engine-a" }, { engine = "engine-b" }]
 
 [[family_rules]]
 prefix = "family-a-"

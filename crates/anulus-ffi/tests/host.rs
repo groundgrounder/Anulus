@@ -689,3 +689,161 @@ fn ffi_overview_propagates_and_scrubs_task_plan_metadata() {
     assert!(!format!("{secret_task:?}").contains(ENGINE_VALUE));
     host.close_host();
 }
+
+#[test]
+fn full_settings_merges_profiles_and_rejects_invalid_changes_atomically() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("config.toml");
+    let source = fs::read_to_string(&path).unwrap().replace(
+        "[profiles]",
+        r#"[profiles]
+old = [{engine = "review"}]"#,
+    );
+    fs::write(&path, format!("evidence_root = 'artifacts'\n{source}")).unwrap();
+    let host = fixture.host();
+    let original = host.runtime_settings().unwrap();
+    let baseline_update = RuntimeSettingsUpdateInput {
+        confirm_before_dispatch: original.confirm_before_dispatch,
+        strict_direct: original.strict_direct,
+        proxy_toml: original.proxy_toml,
+        external_editor: original.external_editor,
+    };
+    let mut update = baseline_update.clone();
+    update.confirm_before_dispatch = !update.confirm_before_dispatch;
+    let mut workspaces = host.configured_workspaces().unwrap();
+    workspaces.level2.push(WorkspaceConfigEntryInfo {
+        id: "added".into(),
+        path: "added".into(),
+    });
+    let mut engines = host.configured_engines().unwrap();
+    engines.retain(|engine| engine.id != "review");
+    let mut added = engines[0].clone();
+    added.id = "replacement".into();
+    engines.push(added);
+    let candidate = ProfileCandidateConfigInfo {
+        engine: "replacement".into(),
+        model: Some("sample-pro".into()),
+        model_family: Some("sample".into()),
+        thought_level: Some("high".into()),
+    };
+    let profiles = vec![
+        ProfileConfigEntryInfo {
+            id: "general".into(),
+            candidates: vec![candidate.clone()],
+        },
+        ProfileConfigEntryInfo {
+            id: "deep".into(),
+            candidates: vec![candidate],
+        },
+    ];
+    let mut disk: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let disk_profiles = disk["profiles"].as_table_mut().unwrap();
+    disk_profiles.insert("external".into(), disk_profiles["general"].clone());
+    let external_rules = toml::Value::Array(vec![
+        toml::from_str::<toml::Value>("prefix = 'sample-'\nfamily = 'sample'").unwrap(),
+    ]);
+    disk.insert("family_rules".into(), external_rules.clone());
+    let paths =
+        toml::from_str::<toml::Value>("brief = 'briefs/{task_id}-{brief_version}.md'").unwrap();
+    disk.insert("paths".into(), paths.clone());
+    fs::write(&path, toml::to_string(&disk).unwrap()).unwrap();
+
+    let choices = host
+        .save_full_settings(
+            update.clone(),
+            workspaces.clone(),
+            engines.clone(),
+            profiles.clone(),
+        )
+        .unwrap();
+    assert_eq!(choices.engines, ["example", "replacement"]);
+    assert_eq!(choices.profiles, ["deep", "external", "general"]);
+    let saved_profiles = host.configured_profiles().unwrap();
+    assert_eq!(saved_profiles[0], profiles[1]);
+    assert_eq!(saved_profiles[2], profiles[0]);
+    assert_eq!(host.configured_workspaces().unwrap(), workspaces);
+    assert!(host.configured_engines().unwrap() == engines);
+    let settings = host.runtime_settings().unwrap();
+    assert_eq!(
+        settings.confirm_before_dispatch,
+        update.confirm_before_dispatch
+    );
+    let persisted: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(persisted["family_rules"], external_rules);
+    assert_eq!(persisted["paths"], paths);
+    assert_eq!(persisted["evidence_root"].as_str(), Some("artifacts"));
+    assert!(persisted["engines"].get("review").is_none());
+    assert!(persisted["profiles"].get("old").is_none());
+    let reopened = fixture.host();
+    assert_eq!(reopened.configured_profiles().unwrap(), saved_profiles);
+    reopened.close_host();
+
+    let before = fs::read(&path).unwrap();
+    for invalid in [
+        ProfileConfigEntryInfo {
+            id: "bad/id".into(),
+            ..profiles[0].clone()
+        },
+        ProfileConfigEntryInfo {
+            candidates: vec![],
+            ..profiles[0].clone()
+        },
+        ProfileConfigEntryInfo {
+            candidates: vec![ProfileCandidateConfigInfo {
+                engine: "review".into(),
+                ..profiles[0].candidates[0].clone()
+            }],
+            ..profiles[0].clone()
+        },
+    ] {
+        assert!(
+            host.save_full_settings(
+                baseline_update.clone(),
+                workspaces.clone(),
+                engines.clone(),
+                vec![invalid]
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(host.configured_profiles().unwrap(), saved_profiles);
+        assert_eq!(host.runtime_settings().unwrap(), settings);
+    }
+
+    // The unchanged external profile still points to the engine used by this session.
+    let mut session_request = Fixture::request();
+    session_request.profile = "external".into();
+    let session = host.open_session(session_request).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Ready);
+    let mut moved = workspaces.clone();
+    moved
+        .level2
+        .iter_mut()
+        .find(|entry| entry.id == WORKSPACE)
+        .unwrap()
+        .path = "moved".into();
+    let error = host
+        .save_full_settings(
+            update.clone(),
+            moved,
+            engines.clone(),
+            saved_profiles.clone(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("active session"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(host.configured_workspaces().unwrap(), workspaces);
+
+    let mut conflict: toml::Table = persisted;
+    conflict["profiles"]["general"][0]["thought_level"] = "low".into();
+    let external = toml::to_string(&conflict).unwrap();
+    fs::write(&path, &external).unwrap();
+    let mut form = saved_profiles.clone();
+    form[2].candidates[0].thought_level = Some("medium".into());
+    let error = host
+        .save_full_settings(update, workspaces, engines, form)
+        .unwrap_err();
+    assert!(error.to_string().contains("changed on disk"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), external);
+    assert_eq!(host.configured_profiles().unwrap(), saved_profiles);
+}

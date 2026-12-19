@@ -1,15 +1,16 @@
 use crate::{
     AnulusFfiError, EngineConfigEntryInfo, EventKindInfo, HostOverviewInfo, ObservabilityInfo,
-    PermissionModeInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo, RoleInfo,
-    RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo, SessionEventStream,
-    SessionHistoryEntryInfo, StatsFormat, StatsReportInfo, WorkspacesConfigInfo,
-    models::brief_version, scrub::scrub_json, settings::load_config, stats,
+    PermissionModeInfo, ProfileConfigEntryInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo,
+    RoleInfo, RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo,
+    SessionEventStream, SessionHistoryEntryInfo, StatsFormat, StatsReportInfo,
+    WorkspacesConfigInfo, models::brief_version, scrub::scrub_json, settings::load_config, stats,
 };
 use anulus_core::{
     AnulusHost, StackCandidate, StatsFilter, StatsReport,
     agent::{ApprovalDecision, ApprovalId, EngineSessionId},
     config::proxy::ProxyOverride,
     orchestrator::{HostError, HostOptions, RuntimeOutputFilter, SessionRequest},
+    routing::Profiles,
     stats::{export_csv, export_json, export_markdown},
 };
 use std::{
@@ -63,6 +64,7 @@ impl From<SessionRequestInput> for SessionRequest {
                     engine: candidate.engine,
                     model: candidate.model,
                     model_family: candidate.model_family,
+                    thought_level: None,
                 })
                 .collect(),
             model_override: value.model_override,
@@ -105,8 +107,16 @@ struct OpenHost {
 impl OpenHost {
     fn choices(&self) -> HostChoicesInfo {
         HostChoicesInfo {
-            profiles: self.host.configured_profiles(),
+            profiles: self.host.configured_profiles().into_keys().collect(),
             engines: self.host.configured_engines().into_keys().collect(),
+        }
+    }
+
+    fn settings_error(&self, error: HostError) -> AnulusFfiError {
+        if let HostError::Invalid(message) = error {
+            AnulusFfiError::invalid(self.filter.text(message))
+        } else {
+            settings_error(error)
         }
     }
 
@@ -495,6 +505,20 @@ impl AnulusHostHandle {
         })
     }
 
+    pub fn configured_profiles(&self) -> Result<Vec<ProfileConfigEntryInfo>, AnulusFfiError> {
+        self.with_open(|open| {
+            Ok(open
+                .host
+                .configured_profiles()
+                .into_iter()
+                .map(|(id, candidates)| ProfileConfigEntryInfo {
+                    id,
+                    candidates: candidates.into_iter().map(Into::into).collect(),
+                })
+                .collect())
+        })
+    }
+
     pub fn save_settings_and_engines(
         &self,
         settings: RuntimeSettingsUpdateInput,
@@ -529,13 +553,28 @@ impl AnulusHostHandle {
                     engine_entries(engines)?,
                     &open.config_path,
                 )
-                .map_err(|error| {
-                    if let HostError::Invalid(message) = error {
-                        AnulusFfiError::invalid(open.filter.text(message))
-                    } else {
-                        settings_error(error)
-                    }
-                })?;
+                .map_err(|error| open.settings_error(error))?;
+            Ok(open.choices())
+        })
+    }
+
+    pub fn save_full_settings(
+        &self,
+        settings: RuntimeSettingsUpdateInput,
+        workspaces: WorkspacesConfigInfo,
+        engines: Vec<EngineConfigEntryInfo>,
+        profiles: Vec<ProfileConfigEntryInfo>,
+    ) -> Result<HostChoicesInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .update_full_settings(
+                    settings.try_into()?,
+                    workspaces.into(),
+                    engine_entries(engines)?,
+                    profile_entries(profiles)?,
+                    &open.config_path,
+                )
+                .map_err(|error| open.settings_error(error))?;
             Ok(open.choices())
         })
     }
@@ -597,6 +636,17 @@ fn engine_entries(
         let (id, engine) = entry.into();
         if entries.insert(id, engine).is_some() {
             return Err(AnulusFfiError::invalid("duplicate engines.id"));
+        }
+    }
+    Ok(entries)
+}
+
+fn profile_entries(profiles: Vec<ProfileConfigEntryInfo>) -> Result<Profiles, AnulusFfiError> {
+    let mut entries = Profiles::new();
+    for profile in profiles {
+        let candidates = profile.candidates.into_iter().map(Into::into).collect();
+        if entries.insert(profile.id, candidates).is_some() {
+            return Err(AnulusFfiError::invalid("duplicate profiles.id"));
         }
     }
     Ok(entries)

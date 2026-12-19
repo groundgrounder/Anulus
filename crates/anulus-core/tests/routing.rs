@@ -12,6 +12,7 @@ fn candidate(engine: &str, model: Option<&str>, family: Option<&str>) -> StackCa
         engine: engine.into(),
         model: model.map(str::to_owned),
         model_family: family.map(str::to_owned),
+        thought_level: None,
     }
 }
 
@@ -95,7 +96,10 @@ fn locked_tracking_and_model_override_argv() {
         rpc_model.protocol_launch_spec(&cfg, false).unwrap().args,
         ["app-server", "--stdio"]
     );
-    assert_eq!(BUILTIN_PROFILES.len(), 8);
+    assert_eq!(
+        BUILTIN_PROFILES,
+        ["fast", "general", "code", "writing", "deep", "verify"]
+    );
     let custom_src = EXAMPLE_TOML.replace(
         "[profiles]",
         "[profiles]\nmy_profile = [{ engine = 'engine-b' }]",
@@ -111,6 +115,114 @@ fn locked_tracking_and_model_override_argv() {
         select_l3_candidate(&custom, "cheap", None, None).unwrap(),
         locked
     );
+}
+
+#[test]
+fn aliases_preserve_exact_matches_and_fall_back_in_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::parse(EXAMPLE_TOML, temp.path(), temp.path()).unwrap();
+    let primary = candidate("engine-a", None, Some("primary"));
+    let alternate = candidate("engine-b", None, Some("alternate"));
+    let execution_pairs = [
+        ("fast", "cheap"),
+        ("general", "default"),
+        ("code", "code_strict"),
+        ("deep", "hardcore"),
+    ];
+    for (canonical, old) in execution_pairs {
+        for (configured, requested) in [(canonical, old), (old, canonical)] {
+            cfg.profiles.clear();
+            cfg.profiles
+                .insert(configured.into(), vec![primary.clone()]);
+            let select = |cfg: &Config| {
+                select_l3_candidate(cfg, requested, None, None)
+                    .unwrap()
+                    .engine
+            };
+            assert_eq!(select(&cfg), "engine-a", "{requested} -> {configured}");
+            cfg.profiles
+                .insert(requested.into(), vec![alternate.clone()]);
+            assert_eq!(select(&cfg), "engine-b", "{requested} exact");
+        }
+    }
+    for general in ["general", "default"] {
+        cfg.profiles.clear();
+        cfg.profiles.insert(general.into(), vec![primary.clone()]);
+        for profile in [
+            "fast",
+            "cheap",
+            "code",
+            "code_strict",
+            "writing",
+            "deep",
+            "hardcore",
+        ] {
+            assert_eq!(
+                select_l3_candidate(&cfg, profile, None, None)
+                    .unwrap()
+                    .engine,
+                "engine-a"
+            );
+        }
+        assert!(matches!(
+            select_l3_candidate(&cfg, "unconfigured", None, None),
+            Err(RoutingError::MissingProfile(_))
+        ));
+    }
+
+    let verify = |cfg: &Config, profile: &str| {
+        select_verify_candidate(cfg, profile, "engine-c", "other", None)
+            .unwrap()
+            .engine
+    };
+    cfg.profiles.clear();
+    cfg.profiles.insert("verify".into(), vec![primary.clone()]);
+    for old in ["verify_cross", "verify_standard", "verify_strict"] {
+        assert_eq!(verify(&cfg, old), "engine-a", "{old} -> verify");
+    }
+    cfg.profiles
+        .insert("verify_standard".into(), vec![primary.clone()]);
+    cfg.profiles.insert("verify_cross".into(), vec![alternate]);
+    assert_eq!(verify(&cfg, "verify_cross"), "engine-b"); // exact
+    assert_eq!(verify(&cfg, "verify_strict"), "engine-a"); // prefer verify
+    cfg.profiles.remove("verify");
+    assert_eq!(verify(&cfg, "verify"), "engine-b");
+    assert_eq!(verify(&cfg, "verify_strict"), "engine-b");
+    cfg.profiles.remove("verify_cross");
+    assert_eq!(verify(&cfg, "verify"), "engine-a");
+}
+
+#[test]
+fn thought_level_round_trips_and_rejects_invalid_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let parse = |src: &str| Config::parse(src, temp.path(), temp.path());
+    let source = EXAMPLE_TOML.replace(
+        "model = \"family-a-2\"",
+        "model = \"family-a-2\", thought_level = \"high\"",
+    );
+    let cfg = parse(&source).unwrap();
+    let chosen = select_l3_candidate(&cfg, "general", None, None).unwrap();
+    assert_eq!(chosen.thought_level.as_deref(), Some("high"));
+    let encoded = toml::to_string(&cfg.profiles).unwrap();
+    assert_eq!(
+        toml::from_str::<anulus_core::routing::Profiles>(&encoded).unwrap(),
+        cfg.profiles
+    );
+    let encoded_candidate = serde_json::to_value(&cfg.profiles["verify"][0]).unwrap();
+    assert!(encoded_candidate.get("thought_level").is_none());
+    for (literal, value) in [("   ", "   "), (r"\u0000", "\0")] {
+        let invalid = source.replace(
+            "thought_level = \"high\"",
+            &format!("thought_level = \"{literal}\""),
+        );
+        assert!(parse(&invalid).is_err());
+        let mut candidate = cfg.profiles["general"][0].clone();
+        candidate.thought_level = Some(value.into());
+        assert!(matches!(
+            select_l3_candidate(&cfg, "general", Some(&[candidate]), None),
+            Err(RoutingError::InvalidCandidate)
+        ));
+    }
 }
 
 #[test]
@@ -173,6 +285,35 @@ fn unknown_family_uses_other_engine_or_returns_explicit_error() {
         select_verify_candidate(&cfg, "verify_cross", "engine-a", "UNKNOWN", Some(&same)),
         Err(RoutingError::NoHeterogeneousCandidate(_))
     ));
+}
+
+#[test]
+fn known_family_falls_back_to_first_other_engine_with_unknown_family() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = EXAMPLE_TOML.replace("default_family = \"family-b\"", "");
+    let mut cfg = Config::parse(&source, temp.path(), temp.path()).unwrap();
+    cfg.engines.get_mut("engine-a").unwrap().default_family = None;
+    cfg.engines
+        .insert("engine-c".into(), cfg.engines["engine-b"].clone());
+
+    let rejected = [
+        candidate("engine-a", None, None),
+        candidate("engine-b", None, Some("family-a")),
+    ];
+    assert!(matches!(
+        select_verify_candidate(&cfg, "verify", "engine-a", "family-a", Some(&rejected)),
+        Err(RoutingError::NoHeterogeneousCandidate(_))
+    ));
+    let candidates = [
+        rejected[0].clone(),
+        candidate("engine-b", None, None),
+        candidate("engine-c", None, None),
+    ];
+    let chosen =
+        select_verify_candidate(&cfg, "verify", " ENGINE-A ", "family-a", Some(&candidates))
+            .unwrap();
+    assert_eq!(chosen.engine, "engine-b");
+    assert_eq!(chosen.model_family, "unknown");
 }
 
 #[test]

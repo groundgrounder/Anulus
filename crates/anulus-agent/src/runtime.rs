@@ -425,6 +425,7 @@ impl Worker {
                 self.acp_controls.read(&result);
                 self.identity = Some(identity.clone());
                 self.configure_acp_model(&result)?;
+                self.configure_acp_thought_level()?;
                 self.controls = self.acp_controls.controls();
                 identity.model.session_confirmed =
                     self.controls.current_model_id.clone().map(ModelId);
@@ -438,8 +439,12 @@ impl Worker {
                     .session_confirmed
                     .as_ref()
                     .map(|id| id.0.clone());
-                self.controls.current_thought_level_id =
-                    result["reasoningEffort"].as_str().map(str::to_owned);
+                self.controls.current_thought_level_id = self
+                    .protocol
+                    .thought_level
+                    .clone()
+                    .or_else(|| result["reasoningEffort"].as_str().map(str::to_owned));
+                self.codex_override = self.protocol.thought_level.is_some();
             }
         }
         {
@@ -500,6 +505,30 @@ impl Worker {
             .acp_control_response(method, params, self.timeouts.opening, Control::Model)?
             .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
         self.acp_controls.read_legacy_response(&result);
+        Ok(())
+    }
+
+    fn configure_acp_thought_level(&mut self) -> RuntimeResult<()> {
+        let Some(level) = self.protocol.thought_level.as_deref() else {
+            return Ok(());
+        };
+        if self
+            .acp_controls
+            .controls()
+            .current_thought_level_id
+            .as_deref()
+            == Some(level)
+        {
+            return Ok(());
+        }
+        let control = Control::ThoughtLevel;
+        let Ok((method, params)) = self.acp_controls.request(control, self.session(), level) else {
+            return Ok(());
+        };
+        let result = self
+            .acp_control_response(method, params, self.timeouts.opening, control)?
+            .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
+        self.acp_controls.read(&result);
         Ok(())
     }
 

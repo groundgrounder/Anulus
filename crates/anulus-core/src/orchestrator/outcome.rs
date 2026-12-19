@@ -376,7 +376,7 @@ impl State {
         let profile = parent
             .verify_profile
             .as_deref()
-            .unwrap_or_else(|| verify_profile(parent.tier));
+            .unwrap_or_else(|| verify_profile(&self.config, parent.tier));
         let family = delivery
             .observed
             .model
@@ -786,9 +786,9 @@ fn outcome_hint(result: &JobResult) -> Option<&'static str> {
         OutcomeStatus::Rework => Some(
             "Increment brief_version, save a short incremental brief, and call anulus_dispatch(kind=\"rework\").",
         ),
-        OutcomeStatus::GapBlocked => {
-            Some("Resolve the blocked job with anulus_reply(action=\"resume\" or \"abort\").")
-        }
+        OutcomeStatus::GapBlocked => Some(
+            "Inspect the retained worktree and blocker package, then call anulus_reply(action=\"resume\" or \"abort\").",
+        ),
         _ => None,
     }
 }
@@ -818,6 +818,7 @@ mod tests {
         result.status = GapBlocked;
         let hint = outcome_hint(&result).unwrap();
         assert!(hint.contains("anulus_reply") && hint.contains("resume") && hint.contains("abort"));
+        assert!(hint.contains("retained worktree") && hint.contains("blocker package"));
         result.aborted = true;
         assert!(outcome_hint(&result).is_none());
     }

@@ -283,6 +283,7 @@ fn config(adapter: Adapter) -> SessionConfig {
         permission_mode: PermissionMode::Interactive,
         mcp: vec![],
         model: None,
+        thought_level: None,
         codex_sandbox: None,
         codex_approval_policy: None,
         codex_extra_config: BTreeMap::new(),
@@ -1517,6 +1518,78 @@ fn control_update(session: &SessionHandle) -> SessionControls {
     };
     assert_eq!(controls, session.controls());
     controls
+}
+
+#[test]
+fn acp_applies_startup_thought_level_only_if_advertised_and_different() {
+    let levels = json!([{"id":"effort-choice","category":"thought_level","currentValue":"low",
+        "options":[{"name":"Low","value":"low"},{"name":"High","value":"high"}]}]);
+    for (advertised, requested, current) in [
+        (levels.clone(), "high", Some("high")),
+        (levels.clone(), "low", Some("low")),
+        (levels, "missing", Some("low")),
+        (json!([]), "high", None),
+    ] {
+        let (mut engine, peer) = mock(ACP);
+        engine.opening = Some((
+            "session/new",
+            json!({"sessionId":"acp-engine","configOptions":advertised}),
+            vec![],
+        ));
+        let mut config = config(Adapter::Acp);
+        config.thought_level = Some(requested.into());
+        let session = runtime([engine]).start_background(config, None).unwrap();
+        peer.init(Adapter::Acp, "session/new");
+        if current == Some("high") {
+            let call = peer.call("session/set_config_option");
+            assert_eq!(
+                call["params"],
+                json!({
+                    "sessionId":"acp-engine","configId":"effort-choice","value":"high"
+                })
+            );
+            peer.frame(json!({"jsonrpc":"2.0","id":call["id"],"result":{}}));
+        }
+        ready(&session);
+        assert_eq!(
+            session.controls().current_thought_level_id.as_deref(),
+            current
+        );
+        assert!(peer.outbound.try_recv().is_err());
+    }
+}
+
+#[test]
+fn codex_uses_startup_thought_level_on_first_turn_after_model_discovery() {
+    let (mut engine, peer) = mock(Handshake::Codex);
+    engine.opening = Some((
+        "thread/start",
+        json!({"thread":{"id":"codex-engine"},"model":"first","reasoningEffort":"low"}),
+        vec![],
+    ));
+    let mut config = config(Adapter::Codex);
+    config.thought_level = Some("high".into());
+    let session = runtime([engine]).start(config).unwrap();
+    peer.init(Adapter::Codex, "thread/start");
+    ready(&session);
+    assert_eq!(
+        session.controls().current_thought_level_id.as_deref(),
+        Some("high")
+    );
+
+    let list = peer.call("model/list");
+    peer.frame(json!({"id":list["id"],"result":{"data":[
+        {"id":"first","model":"first","defaultReasoningEffort":"low",
+            "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}
+    ]}}));
+    let controls = control_update(&session);
+    assert_eq!(controls.current_thought_level_id.as_deref(), Some("high"));
+    let turn = started(&session, "first turn");
+    let prompt = peer.call("turn/start");
+    assert_eq!(prompt["params"]["effort"], "high");
+    peer.codex_ack(&prompt, "first-turn");
+    peer.codex_finish("first-turn", "completed");
+    finished(&session, turn, TurnStatus::Completed);
 }
 
 #[test]
