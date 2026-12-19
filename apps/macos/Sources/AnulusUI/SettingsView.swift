@@ -349,7 +349,7 @@ public struct SettingsView: View {
                         )
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12, design: .monospaced))
-                        .frame(width: 150)
+                        .frame(width: 184)
                         .accessibilityLabel(L10n.string("settings.workspace.id_placeholder"))
 
                         TextField(
@@ -399,7 +399,7 @@ public struct SettingsView: View {
                                     )
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12, design: .monospaced))
-                                    .frame(width: 150)
+                                    .frame(width: 184)
                                     .accessibilityLabel(L10n.string("settings.workspace.id_placeholder"))
 
                                     TextField(
@@ -478,7 +478,7 @@ public struct SettingsView: View {
                                     )
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12, design: .monospaced))
-                                    .frame(width: 146)
+                                    .frame(width: 184)
                                     .accessibilityLabel(L10n.string("settings.workspace.id_placeholder"))
 
                                     Picker(
@@ -498,7 +498,7 @@ public struct SettingsView: View {
                                         }
                                     }
                                     .labelsHidden()
-                                    .frame(width: 132)
+                                    .frame(width: 138)
                                     .accessibilityLabel(L10n.string("settings.workspace.level2_label"))
 
                                     TextField(
