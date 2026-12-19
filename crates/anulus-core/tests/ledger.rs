@@ -548,6 +548,84 @@ archive_notes:
 }
 
 #[test]
+fn plan_parse_repairs_bare_colons_preserving_line_numbers_and_rejects_broken_yaml() {
+    let source = concat!(
+        "meta:\r\n",
+        "  note: 历史记录: 兼容说明\r\n",
+        "tasks:\r\n",
+        "  - id: T-01\r\n",
+        "    title: 首项任务\r\n",
+        "    outcome: 说明文字（返回 {ok: true, state} 详情）\r\n",
+        "    notes: 参见 http://example.com/docs: 已确认 # 尾注\r\n",
+        "  - id: T-02\r\n",
+        "    title: 次项任务\r\n",
+        "    notes: |\r\n",
+        "      block: keep me unquoted: really\r\n",
+        "    outcome: 待补充:\r\n",
+        "  - id: T-03\r\n",
+        "    title: 含引号和反斜杠\r\n",
+        "    notes: 输出 \"ok: true\" 路径 a\\b\r\n",
+        "  - id: T-04\r\n",
+        "    title: 已加引号与流式对象保持原样\r\n",
+        "    notes: \"已引号: 不改\"\r\n",
+        "    extra: {ok: true, count: 2}\r\n",
+        "    url: http://example.com:8080/health\r\n",
+        "  - notes: |-\r\n",
+        "      dash-block: keep: untouched\r\n",
+        "    id: T-05\r\n",
+        "    outcome: 紧跟块标量后的裸冒号: 已修复\r\n",
+    );
+    let plan = Plan::parse(source).unwrap();
+    assert_eq!(
+        plan.meta.get("note").and_then(|v| v.as_str()),
+        Some("历史记录: 兼容说明")
+    );
+    assert_eq!(plan.tasks.len(), 5);
+    assert_eq!(plan.tasks[0].id, "T-01");
+    assert_eq!(plan.tasks[0].line, Some(4));
+    assert_eq!(
+        plan.tasks[0].notes.as_deref(),
+        Some("参见 http://example.com/docs: 已确认")
+    );
+    assert_eq!(plan.tasks[1].id, "T-02");
+    assert_eq!(plan.tasks[1].line, Some(8));
+    assert_eq!(
+        plan.tasks[1].notes.as_deref(),
+        Some("block: keep me unquoted: really")
+    );
+    assert_eq!(plan.tasks[2].id, "T-03");
+    assert_eq!(plan.tasks[2].line, Some(13));
+    assert_eq!(
+        plan.tasks[2].notes.as_deref(),
+        Some("输出 \"ok: true\" 路径 a\\b")
+    );
+    assert_eq!(plan.tasks[3].id, "T-04");
+    assert_eq!(plan.tasks[3].line, Some(16));
+    assert_eq!(plan.tasks[3].notes.as_deref(), Some("已引号: 不改"));
+    assert_eq!(plan.tasks[4].id, "T-05");
+    assert_eq!(plan.tasks[4].line, Some(23));
+    assert_eq!(
+        plan.tasks[4].notes.as_deref(),
+        Some("dash-block: keep: untouched")
+    );
+
+    // Ensure a bare colon with tab whitespace is also repaired.
+    let with_tab = "tasks:\n  - id: TAB-1\n    title: Tab\n    notes: prefix:\tsuffix\n";
+    let tab_plan = Plan::parse(with_tab).unwrap();
+    assert_eq!(tab_plan.tasks[0].line, Some(2));
+    assert_eq!(tab_plan.tasks[0].notes.as_deref(), Some("prefix:\tsuffix"));
+
+    // Truly malformed YAML (including alongside a repairable bare-colon line) must still fail.
+    for broken in [
+        "tasks: [\n",
+        "tasks:\n  - id: T-01\n    meta: {ok: true\n",
+        "tasks:\n  - id: T-01\n    outcome: 说明（{ok: true}）\nbroken: [\n",
+    ] {
+        assert!(Plan::parse(broken).is_err(), "expected error for:\n{broken}");
+    }
+}
+
+#[test]
 fn discover_plans_scans_two_levels_and_skips_symlinks_and_non_project_dirs() {
     use std::os::unix::fs::symlink;
 

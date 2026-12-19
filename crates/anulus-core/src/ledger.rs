@@ -337,7 +337,18 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> LedgerError + '_ {
 
 impl Plan {
     pub fn parse(source: &str) -> Result<Self, serde_saphyr::Error> {
-        let root: Option<YamlNode> = serde_saphyr::from_str(source)?;
+        let root: Option<YamlNode> = match serde_saphyr::from_str(source) {
+            Ok(parsed) => parsed,
+            Err(original_error) => {
+                if is_mapping_value_parse_error(&original_error)
+                    && let Some(repaired) = repair_bare_colon_scalars(source)
+                {
+                    serde_saphyr::from_str(&repaired).map_err(|_| original_error)?
+                } else {
+                    return Err(original_error);
+                }
+            }
+        };
         let Some(YamlNode::Map(entries)) = root else {
             return Ok(Self {
                 meta: BTreeMap::new(),
@@ -738,9 +749,15 @@ fn index_task_id_lines(source: &str) -> BTreeMap<String, VecDeque<u32>> {
             continue;
         };
         let mut content = trimmed;
+        let mut content_offset = indent;
         while let Some(after_dash) = content.strip_prefix('-') {
             if after_dash.is_empty() || after_dash.starts_with(char::is_whitespace) {
-                content = after_dash.trim_start();
+                let ws_len = after_dash
+                    .bytes()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .count();
+                content_offset += 1 + ws_len;
+                content = &after_dash[ws_len..];
             } else {
                 break;
             }
@@ -753,7 +770,7 @@ fn index_task_id_lines(source: &str) -> BTreeMap<String, VecDeque<u32>> {
             {
                 index.entry(id).or_default().push_back(line_no);
             } else if starts_block_scalar(rest) {
-                block_scalar_indent = Some(indent);
+                block_scalar_indent = Some(content_offset);
             }
         }
         if content.contains('{') {
@@ -763,9 +780,153 @@ fn index_task_id_lines(source: &str) -> BTreeMap<String, VecDeque<u32>> {
     index
 }
 
+fn is_mapping_value_parse_error(error: &serde_saphyr::Error) -> bool {
+    let msg = error.to_string().to_ascii_lowercase();
+    msg.contains("mapping values are not allowed")
+        || msg.contains("mapping value is not allowed")
+        || msg.contains("unexpected colon")
+        || msg.contains("scalar")
+}
+
+/// Conservatively double-quote unquoted plain `key: value` scalars containing bare `: ` / `:\t`
+/// or a trailing `:`, preserving line count, indentation, keys, comments, and line endings.
+/// Returns `None` if no line qualifies for repair.
+fn repair_bare_colon_scalars(source: &str) -> Option<String> {
+    let mut out = String::with_capacity(source.len() + 64);
+    let mut changed = false;
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for (line_idx, raw_segment) in source.split_inclusive('\n').enumerate() {
+        let (body, ending) = match raw_segment.strip_suffix("\r\n") {
+            Some(b) => (b, "\r\n"),
+            None => match raw_segment.strip_suffix('\n') {
+                Some(b) => (b, "\n"),
+                None => (raw_segment, ""),
+            },
+        };
+        let (bom, line) = if line_idx == 0 {
+            match body.strip_prefix('\u{feff}') {
+                Some(rest) => ("\u{feff}", rest),
+                None => ("", body),
+            }
+        } else {
+            ("", body)
+        };
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        let after_indent = &line[indent..];
+        let without_comment = strip_yaml_inline_comment(after_indent);
+        let content_end = without_comment.trim_end().len();
+        let trimmed = &without_comment[..content_end];
+
+        if trimmed.is_empty() {
+            out.push_str(raw_segment);
+            continue;
+        }
+        if let Some(parent_indent) = block_scalar_indent {
+            if indent > parent_indent {
+                out.push_str(raw_segment);
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+        if trimmed.starts_with('#') {
+            out.push_str(raw_segment);
+            continue;
+        }
+
+        // Advance past list item markers (`- `) to locate the mapping key on the line.
+        let mut content_offset = indent;
+        let mut cursor = trimmed;
+        while let Some(after_dash) = cursor.strip_prefix('-') {
+            if after_dash.is_empty() || after_dash.starts_with(char::is_whitespace) {
+                let ws_len = after_dash
+                    .bytes()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .count();
+                content_offset += 1 + ws_len;
+                cursor = &after_dash[ws_len..];
+            } else {
+                break;
+            }
+        }
+
+        let Some((_key, value_part)) = split_yaml_key_value(cursor) else {
+            out.push_str(raw_segment);
+            continue;
+        };
+        if starts_block_scalar(value_part) {
+            block_scalar_indent = Some(content_offset);
+            out.push_str(raw_segment);
+            continue;
+        }
+        if !should_quote_plain_scalar(value_part) {
+            out.push_str(raw_segment);
+            continue;
+        }
+
+        // Compute exact byte span of `value_part` within `line`.
+        let value_start = content_offset + (cursor.len() - value_part.len());
+        let value_end = indent + content_end;
+        if value_start >= value_end || &line[value_start..value_end] != value_part {
+            out.push_str(raw_segment);
+            continue;
+        }
+        let escaped = escape_yaml_double_quoted(value_part);
+        out.push_str(bom);
+        out.push_str(&line[..value_start]);
+        out.push('"');
+        out.push_str(&escaped);
+        out.push('"');
+        out.push_str(&line[value_end..]);
+        out.push_str(ending);
+        changed = true;
+    }
+
+    if changed { Some(out) } else { None }
+}
+
+fn should_quote_plain_scalar(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if value.starts_with(['[', '{', '|', '>', '&', '*', '!', '%', '@', '`', '?', '\'', '"']) {
+        return false;
+    }
+    if value == "-" || value.starts_with("- ") || value.starts_with("-\t") {
+        return false;
+    }
+    value.contains(": ") || value.contains(":\t") || value.ends_with(':')
+}
+
+fn escape_yaml_double_quoted(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 8);
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => escaped.push_str(&format!("\\x{:02x}", c as u32)),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 fn starts_block_scalar(rest: &str) -> bool {
     let r = rest.trim_start();
-    matches!(r, "|" | ">" | "|-" | ">-" | "|+" | ">+")
+    let Some(suffix) = r.strip_prefix('|').or_else(|| r.strip_prefix('>')) else {
+        return false;
+    };
+    let mut saw_chomp = false;
+    let mut saw_indent = false;
+    for b in suffix.bytes() {
+        match b {
+            b'+' | b'-' if !saw_chomp => saw_chomp = true,
+            b'1'..=b'9' if !saw_indent => saw_indent = true,
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn strip_yaml_inline_comment(input: &str) -> &str {
