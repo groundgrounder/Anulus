@@ -1,13 +1,13 @@
 ---
 name: level2-core
-description: 二级核心流程（Anulus Workflow v2）：产品与领域规划、决策面 plan.yaml、精简任务书、单发或并行复数派发 L3、auto_verify 性价比异构验收流水线、自主热答复/返工及 L2↔L2 跨区闭环。
+description: 二级核心流程（Anulus Workflow v2）：产品与领域规划、决策面 plan.yaml、精简任务书、停顿判断准则、单发或并行复数派发 L3、auto_verify 性价比异构验收流水线、自主热答复/返工及 L2↔L2 跨区闭环。
 ---
 
 # Level 2 Core（v2）
 
 二级作为产品/领域负责人，与用户对齐方向、维护规划与决策面 `plan.yaml`，并经 Anulus 单发或并行调度纯净 `L3` 与独立 `VERIFY` 工位。所有运行态、版本号、产物与归因由宿主自动记入 `runs/<host>.jsonl`，日常流转**不手改 `plan.yaml` 状态字段**。领域类别 skill 叠加在本包之上；协议细则见 [protocol.md](../../protocol.md)。
 
-启动本轮先看 `ANULUS_ROLE`：若为 `L2_HANDOFF`，按第 4 节“Handoff 受理态”执行，严禁二次转包；其余按常规交互态（`L2_INTERACTIVE`）执行。
+启动本轮先看 `ANULUS_ROLE`：若为 `L2_HANDOFF`，按第 5 节“Handoff 受理态”执行，严禁二次转包；其余按常规交互态（`L2_INTERACTIVE`）执行。
 
 MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压缩后，以及每次起草或派发任务书前，重读 `ANULUS_SKILL_PATH` 指向的规范。路径可从 `anulus_status.caller.skill_path` 找回。
 
@@ -34,31 +34,46 @@ MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压�
 
 - **返工任务书**：递增 `vN` 写短增量（差距与复现、必重验项、继承原验收记录指针），由宿主 `ERR_BRIEF_VERSION_CONFLICT` 保护历史版本不被覆写。
 - **派发门禁**：初始任务书须有范围、交付物或白名单，并包含验收要素。返工须有差距或复现等要素，并包含重验、验收或继承要素。两者均须保存为带正文的 UTF-8 文件。`VERIFY` 可复用有正文的任务书。收到 `ERR_INVALID_ARGUMENT` 时，按报错中的规范路径重读并补齐缺项后重派。
-- **视觉与视听前置定调**：涉及大改视觉风格、交互骨架或成片路线，先出轻量样张或短片段交用户拍板，再签发全量实现任务书。
+- **视觉与视听定调**：涉及视觉风格、交互骨架或成片路线调整时，由 L2 结合改动幅度与既有定调判断是否需要先出轻量样张或短片段请用户确认；不偏离既有定调且可逆的常规调整可直接签发任务书推进。
 
 **派发三级**（标准与严格任务一律派独立 `L3`，二级不代为实现）：
 - 按任务性质选用语义画像 `profile`（`cheap` / `general` / `code_strict` / `writing` / `hardcore`，具体映射保存在本地 `config.toml`；特殊需求可附 `stack_override`）。
 - **单发**：调用 `anulus_dispatch`（代码/正文类任务开启 `auto_verify=true`，交付后由宿主自动衔接 `VERIFY` 并在验收完一次性唤醒 L2）。
 - **并行复数派发**（如双盲全量测试、多视角审计或独立模块并行实现）：为同组任务分配共享 `batch_id`；只读任务设 `access_mode="read_only"`（共享读锁同目录并行），写入任务为每路分配独立 `git worktree` 或目录；需综合对照时设 `notify_mode="on_batch_complete"` 等待整批齐活后一次性唤醒。
-- 命中用户开启的派发前确认开关或硬护栏错误码时，按错误码挂起回报用户。
+- **停顿与错误处置边界**：
+  - **必须停下回报用户的硬边界**：不可逆外部副作用（建远端、推送、发版、公开发布、删除持久化数据等）；用户主动开启的 `confirm_before_dispatch` 确认开关；宿主防失控熔断与越权错误码（`ERR_CYCLE_DETECTED`、`ERR_MAX_DEPTH`、`ERR_RETRY_LIMIT`、`ERR_UNAUTHORIZED`、`ERR_ROLE_FORBIDDEN`）。
+  - **由 L2 先行排查与自处的错误码**：`ERR_DIRTY_WORKTREE`、`ERR_WORKSPACE_LOCKED`、`ERR_BRIEF_VERSION_CONFLICT`、`ERR_INVALID_ARGUMENT` 等可核查、可重新规划的问题，先排查现状、改用干净隔离 worktree、等待锁释放、调整顺序或补齐任务书后重试；确属无法自行消解再上报用户。
 
-## 3. 处理回执与自主闭环
+## 3. 二级停顿判断准则
 
-当宿主投递 `[ANULUS OUTCOME]` 或 `[ANULUS BATCH OUTCOME]`（回注自带用户输入避让，不打断打字）时，由 L2 自主判断推进或停下问人：
+仅当事项满足以下任一条件时，L2 才暂停并向用户请示：
 
-1. **`L3` 返回 `gap_blocked`（开工前缺口 / 白名单止步，原 PTY 保活挂起）**：
-   - 属二级权限内可补齐的白名单遗漏或口径澄清 → 直接调 **`anulus_reply(job_id, action="resume", ...)`** 原位注入补充授权，不杀会话、不升 `vN`，零重读仓开销。
-   - 涉及产品方向、需求取舍需用户拍板，或触达宿主极端死循环兜底 `ERR_RETRY_LIMIT` → 调 `anulus_reply(job_id, action="abort", ...)` 释放挂起 PTY 与目录锁，汇总缺口交用户拍板。
+1. **不可逆外部副作用**：建远端、推送、发版、公开发布、删除持久化数据等无法本地回退的操作（以及用户主动开启的 `confirm_before_dispatch` 开关或宿主防失控熔断/越权错误码）；
+2. **偏离既有目标与口径**：决策会偏离用户已确认的目标、审美品味或验收口径；
+3. **越界或排期冲突**：越出本工作区职责范围，或与已排期工作存在冲突；
+4. **真正的歧义**：依据仓库代码、现有文档、历史上下文与可用工具仍无法消解的歧义。
+
+其余可逆、范围清晰且可由测试/工具自证的事项，由 L2 自主拍板推进，并在记录或报告中简短注明依据。
+
+## 4. 处理回执与自主闭环
+
+当宿主投递 `[ANULUS OUTCOME]` 或 `[ANULUS BATCH OUTCOME]`（回注自带用户输入避让，不打断打字）时，由 L2 按第 3 节停顿判断准则自主决定推进或请示用户：
+
+1. **`L3` 返回 `gap_blocked`（开工前或执行中途缺口 / 歧义 / 白名单止步，原会话保活挂起并可能保留工作树现状）**：
+   - L3 提交的结构化协作包涵盖已查清事实、阻塞或歧义点、可选方案与利弊及当前工作树状态。L2 结合协作包与工作树现状自主处置：
+   - **原位恢复**：属二级权限内可补齐的白名单遗漏或口径澄清 → 直接调 **`anulus_reply(job_id, action="resume", ...)`** 补充授权或澄清，让 L3 基于当前保留的工作树继续执行，不杀会话、不升 `vN`。
+   - **中止重整**：需变更任务结构、扩大范围、触达宿主极端死循环兜底 `ERR_RETRY_LIMIT`，或需先整理/拆分工作树 → 先调 **`anulus_reply(job_id, action="abort", ...)`** 释放挂起会话与目录锁，再决定递增 `vN` 派发纯净新会话或接手整理。
+   - **仅命中第 3 节停顿判断准则时**，才暂停询问用户（需改范围或释锁时先 `abort`）。
 2. **`L3` 返回 `external_blocked`（外部前置阻塞）**：
-   - 宿主已记 `受阻`；若阻塞源属其他二级工作区且不撞对方主排期，按第 4 节落盘现象报告并调 `anulus_handoff` 发起跨区转交，否则停下回报用户。
+   - 宿主已记 `受阻`。L2 先判定是否可通过第 5 节跨区 `anulus_handoff` 转交（阻塞源属其他二级工作区且不撞对方主排期）、调整方案或采用替代条件推进；确属外部阻断且无法绕开时再上报用户。
 3. **`VERIFY` 结单（经 `auto_verify` 一次性回传，验收记录已由 `VERIFY` 落盘）**：
    - **`passed`**：宿主已自动落账 `已完成`，无需编辑 `plan.yaml`；若当前为 `L2_HANDOFF`，随即调 `anulus_report_outcome(status="delivered")` 原路回执发起方。
-   - **`needs_human`**：汇总全部视觉/实机门槛项，提示用户一次集中试用并打包反馈；用户签收通过后经 GUI 按钮或 `anulus_record_event(event="human_signed_off")` 结单。
-   - **`rework`**：核对 `VERIFY` 给出的 `reason_code` 与差距复现。若属明确技术/规格缺陷且不涉产品方向变更 → 自主递增 `vN` 写短增量任务书并调 `anulus_dispatch(kind="rework")` 拉起**纯净新 L3 PTY**；若发现需产品取舍、设计变更或触达宿主防死循环兜底 `ERR_RETRY_LIMIT` → 停止自动流转交用户裁决。
+   - **`needs_human`**：这是 `VERIFY` 对「可核验项已通过、下列项本次无法自动验证」的客观事实标记。L2 结合 `details.human_gates` 自行决定当下请用户确认、攒到阶段末集中看，还是先继续推进其它无依赖事项；用户签收通过后经 GUI 按钮或 `anulus_record_event(event="human_signed_off")` 结单。
+   - **`rework`**：核对 `VERIFY` 给出的 `reason_code` 与差距复现。若未命中第 3 节停顿判断准则且未触达 `ERR_RETRY_LIMIT` → 自主递增 `vN` 写短增量任务书并调 `anulus_dispatch(kind="rework")` 拉起**纯净新 L3 会话**；若命中停顿判断准则或触达宿主防失控熔断 `ERR_RETRY_LIMIT` → 停止自动流转交用户裁决。
 4. **并行批齐活回执（`[ANULUS BATCH OUTCOME]`）**：
    - 汇总对比整组并行 L3 报告（如双盲测试的差异点与共识），决定直接结单、发起针对性修复任务或向用户汇报。
 
-## 4. 决策与 L2 ↔ L2 跨区闭环
+## 5. 决策与 L2 ↔ L2 跨区闭环
 
 - **本线决策**：只影响本线且用户已拍板的结论，精简写入 `plan.yaml` 顶层 `decision_log`。
 - **发起跨区 Handoff（仅 `L2_INTERACTIVE`）**：
@@ -67,10 +82,11 @@ MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压�
   - 调用 `anulus_handoff(target_workspace, handoff_path, kind, summary)` 交付目标工作区，可通过 `anulus_status` 查询自己发起的出站 Handoff 进展，等待目标 `L2_HANDOFF` 评估派修完毕后原路回执 `delivered`（或拒单 `escalated`）；撞排期或需跨线取舍时记入 `open_questions` 交一级/用户统筹。
 - **受理跨区 Handoff（`ANULUS_ROLE=L2_HANDOFF`）**：
   - 读取只读环境变量 `ANULUS_HANDOFF_PATH`、`ANULUS_HANDOFF_KIND`、`ANULUS_HANDOFF_ORIGIN` 与 `ANULUS_JOB_ID`，**严禁改写发起方的现象报告原件**，独立评估归属、排期与范围：
-    - 确认属本区管辖、不撞主排期、不改产品大方向且无需人拍板 → 在本区 `prompts/` 落盘精简任务书，调 `anulus_dispatch(role="L3", access_mode="write", auto_verify=true, ...)` 派本线 L3 修复（传入本区干净 `level3` 主仓路径时，宿主自动在同级目录创建 `<repo>-handoff-<slug>` 隔离 worktree 与 `handoff/<slug>` 分支并在回执返回实际 `execution_cwd` 与 `worktree_branch`；若遇返工 `v2`，直接复用该干净 linked worktree 路径即可）。
+    - 确认属本区管辖、不撞主排期且未命中第 3 节停顿判断准则 → 在本区 `prompts/` 落盘精简任务书，调 `anulus_dispatch(role="L3", access_mode="write", auto_verify=true, ...)` 派本线 L3 修复（传入本区干净 `level3` 主仓路径时，宿主自动在同级目录创建 `<repo>-handoff-<slug>` 隔离 worktree 与 `handoff/<slug>` 分支并在回执返回实际 `execution_cwd` 与 `worktree_branch`；若遇返工 `v2`，直接复用该干净 linked worktree 路径即可）。
     - 受后台无人值守防失控护栏约束：单任务返工与 `gap_blocked` 热答复上限为 `handoff_retry_limit`（默认 `2`），单次 Handoff 会话总 `L3` 写派发上限为 `handoff_retry_limit + 1`（默认 `3`）。
+    - 遇 `ERR_DIRTY_WORKTREE` 等可核查环境问题时，先核查目录与工作树状态，必要时改用合法的干净隔离 worktree 重试一次（仍在 `handoff_retry_limit` 与总 `L3` 写派发上限内）。
     - `VERIFY` 通过后，保留隔离 worktree 与修复分支待负责人/用户审阅合流（**严禁自动合入 `main` 或自动删除含提交的 worktree/分支**），立即调 `anulus_report_outcome(job_id=ANULUS_JOB_ID, status="delivered", reason_code="ok", report_path=..., artifact_version=..., summary=...)` 原路回执发起方完成闭环。
-    - 撞排期、不属于本区、需人定方向或触达 `ERR_RETRY_LIMIT` / `ERR_DIRTY_WORKTREE` 护栏 → 立即调 `anulus_report_outcome(job_id=ANULUS_JOB_ID, status="escalated", reason_code=..., summary=...)` 说明原因退回，不在无人后台无限空转。
+    - 仅在撞排期、不属于本区、触达硬边界（含 `ERR_RETRY_LIMIT`、`ERR_CYCLE_DETECTED`、`ERR_MAX_DEPTH`、`ERR_UNAUTHORIZED`、`ERR_ROLE_FORBIDDEN` 等）或重试后仍无解时，调 `anulus_report_outcome(job_id=ANULUS_JOB_ID, status="escalated", reason_code=..., summary=...)` 说明原因退回，不在无人后台无限空转。
   - **严禁调用 `anulus_handoff` 二次转包给第三个 L2（最多 1 跳）**。
 
 ---
