@@ -48,22 +48,22 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 ## 4. 逻辑模型画像、追新透传与性价比异构验收链（`profile`）
 
-抽象调度常态使用语义 `profile`，**不再额外引入 `model_alias`（模型别名）**；本地 `config.toml` 直接将 `profile` 映射到各引擎候选链 `{ engine, model?, model_family? }`，工作流规范本身与具体模型解耦：
+本地 `config.toml` 的 `[profiles]` 将语义画像映射到有序候选链 `{ engine, model?, model_family?, thought_level? }`。留空 `model` 会跟随引擎默认模型，也可用 `model_override` 临时指定模型 ID。`model_family` 可显式指定，也可按前缀规则或引擎默认值推断。`thought_level` 可选，使用引擎的思考强度 ID。
 
-- **锁版本与随引擎追新并存**：候选项可写死具体 `model` ID 求稳，也可留空 `model` 跟随该 CLI 当前默认模型自动追新（结单时宿主自动抓取本次实际运行的真实模型 ID 记入账本）。
-- **新模型免录入透传**：`config.toml` 不作封闭模型白名单；未登记的新模型可通过新建会话或 L2 在 `anulus_dispatch` 中传 `model_override` 直接透传拉起，首单完成即自动入账统计。
-- **家族自动归类与未知兜底**：`model_family` 优先按本地极简前缀规则或引擎默认自动归类（无需每次出新小版本手工登记）；实在判不出家族时，`VERIFY` 自动优先挑选**不同引擎（跨 CLI）**的性价比候选项兜底异构盲审。
+| `profile` | 适用场景 |
+|---|---|
+| `fast` | 范围小、规则清晰、自动化检查齐全的任务 |
+| `general` | 常规开发、交互调试、多模态与实机核验 |
+| `code` | 代码实现、构建发布与性能工程 |
+| `writing` | 创作、长文编辑与文风打磨 |
+| `deep` | 架构设计、跨模块重构与疑难排查 |
+| `verify` | 隔离验收，优先选用已知不同家族的候选 |
 
-| `profile` | 适用场景 | 路由策略说明 |
-|---|---|---|
-| `cheap` | 成熟仓、自动化校验全、单文件小修或规则清晰批量改造 | 优先低成本快速执行栈，失败/缺配自动降级到主力栈 |
-| `general` | 日常全栈、UI/交互打磨、多模态与实机核验 | 默认综合主力栈 |
-| `code_strict` | 底层/纯代码实现、CI 与打包发版、压测与接力收口 | 审题与工程门禁严格的强代码栈 |
-| `writing` | 深度创作、长文与细腻文风精洗 | 偏重语言与叙事表达的模型栈 |
-| `hardcore` | 复杂全局重构、大型架构从零开荒、深度疑难攻关 | 最高推理深度栈 |
-| `verify_cross`（含可选分档 `verify_standard` / `verify_strict`） | `VERIFY` 默认画像 | 宿主读取对应 L3 实际执行的模型家族，沿本地 `config.toml` 配置的**性价比优先候选链**顺序扫描，**自动跳过同家族候选项，命中首个异构模型栈**（支持按标准/严格任务分档配链，也可由 `stack_override` 覆盖） |
+宿主先查找同名配置。执行画像兼容 `fast` ↔ `cheap`、`general` ↔ `default`、`code` ↔ `code_strict` 和 `deep` ↔ `hardcore`。内置执行画像及旧名缺配时尝试 `general`，再尝试 `default`。
 
-特殊场景（如双盲指定多路不同模型对照或用户点名试跑新模型）允许调用方先经 `anulus_status` 查看本机配置/探测到的可用清单，再在 `anulus_dispatch` 中传可选 `stack_override` / `model_override` 覆盖本地画像映射（未登记的新模型 ID 直接透传对应 CLI）。
+验收默认用 `verify`。严格任务配置了 `verify_strict` 时沿用该档，标准任务配置了 `verify_standard` 时沿用该档。`verify` 缺配时依次查找 `verify_cross` 和 `verify_standard`。`verify_cross` 缺配时查找 `verify`，`verify_standard` 和 `verify_strict` 缺配时依次查找 `verify` 和 `verify_cross`。
+
+L3 家族已知时，宿主先选择链中第一个已知且不同家族的候选，随后才尝试第一个家族未知且引擎不同的候选。L3 家族未知时选择第一个不同引擎的候选。调用方可用 `stack_override` 提供有序候选链。
 
 ## 5. 运行账本格式与多口径自动统计（`runs/<host>.jsonl`）
 
@@ -92,7 +92,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
   "engine": "engine-b",
   "model": "model-id-example",
   "model_family": "family-b",
-  "profile": "verify_cross",
+  "profile": "verify",
   "artifact_version": "a1b2c3d",
   "report_path": "reports/CORE-01-v1-verify.md",
   "reason_code": "ok",
@@ -152,17 +152,18 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
   "brief_path": "prompts/CORE-01-v1.md",
   "execution_cwd": "../repos/app-core-task-01",
   "access_mode": "write | read_only",
-  "profile": "code_strict",
+  "profile": "code",
   "stack_override": [],
   "model_override": null,
   "kind": "initial | rework | verify",
   "auto_verify": true,
-  "verify_profile": "verify_cross",
+  "verify_profile": "verify",
   "batch_id": null,
   "notify_mode": "each | on_batch_complete",
   "summary": "实现配置加载、结构化会话与运行账本"
 }
 ```
+- `stack_override` 可为候选指定 `thought_level`。ACP 会在引擎提供对应档位时应用该值，Codex 会将其作为 `turn/start` 的 `effort`。
 - `access_mode`：默认 `write`（`VERIFY` 强制 `read_only`）。**读写分离锁**：同一执行目录允许多个 `read_only` 作业共享读锁并行（如双盲全量测试、多模型盲审）；`write` 作业独占目标目录写锁，并发写任务须分配各自独立的 `git worktree` 或目录。
 - **全局写派发脏工作树门禁（`ERR_DIRTY_WORKTREE`）**：对任意角色发起的 `access_mode="write"` 派发，若目标 `execution_cwd` 位于 Git 工作树内且 `git status --porcelain=v1 --untracked-files=normal` 非空（存在未提交的跟踪修改、暂存修改或未忽略新文件），宿主一律拦截并返回 `ERR_DIRTY_WORKTREE`；`read_only`（含 `VERIFY`）与非 Git 目录不拦。
 - **`L2_HANDOFF` 双轨强制 `git worktree` 隔离与总写派发上限**：`level3` 支持单个独立 Git 仓库根目录，也支持包含多个独立 Git 子仓的容器根目录（容器内按 `execution_cwd` 所在子仓根执行隔离，严禁借父仓子目录或外部 linked worktree 逃逸出 `level3`）。`L2_HANDOFF` 发起 `access_mode="write"` 派发时绝不允许直接在主仓目录施工：

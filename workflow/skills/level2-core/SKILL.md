@@ -37,7 +37,8 @@ MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压�
 - **视觉与视听定调**：涉及视觉风格、交互骨架或成片路线调整时，由 L2 结合改动幅度与既有定调判断是否需要先出轻量样张或短片段请用户确认；不偏离既有定调且可逆的常规调整可直接签发任务书推进。
 
 **派发三级**（标准与严格任务一律派独立 `L3`，二级不代为实现）：
-- 按任务性质选用语义画像 `profile`（`cheap` / `general` / `code_strict` / `writing` / `hardcore`，具体映射保存在本地 `config.toml`；特殊需求可附 `stack_override`）。
+- 按任务性质选用执行画像 `fast`、`general`、`code`、`writing` 或 `deep`，由本地 `config.toml` 映射到候选链。需要指定工具、模型或思考强度时可传 `stack_override`。
+- 验收默认使用 `verify`。旧执行名称 `cheap`、`default`、`code_strict`、`hardcore` 和旧验收名称 `verify_cross`、`verify_standard`、`verify_strict` 继续兼容。分档与回退规则见[协议](../../protocol.md)。
 - **单发**：调用 `anulus_dispatch`（代码/正文类任务开启 `auto_verify=true`，交付后由宿主自动衔接 `VERIFY` 并在验收完一次性唤醒 L2）。
 - **并行复数派发**（如双盲全量测试、多视角审计或独立模块并行实现）：为同组任务分配共享 `batch_id`；只读任务设 `access_mode="read_only"`（共享读锁同目录并行），写入任务为每路分配独立 `git worktree` 或目录；需综合对照时设 `notify_mode="on_batch_complete"` 等待整批齐活后一次性唤醒。
 - **停顿与错误处置边界**：
