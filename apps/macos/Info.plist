@@ -10,6 +10,10 @@
 	<string>Anulus</string>
 	<key>CFBundleExecutable</key>
 	<string>Anulus</string>
+	<key>CFBundleIconName</key>
+	<string>Anulus</string>
+	<key>CFBundleIconFile</key>
+	<string>Anulus</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

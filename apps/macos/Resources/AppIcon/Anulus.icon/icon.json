@@ -1,0 +1,53 @@
+{
+  "fill": {
+    "solid": "extended-srgb:0.09020,0.10196,0.12941,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "3-beacon.svg",
+          "name": "3-beacon",
+          "glass": false,
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "image-name": "2-rings.svg",
+          "name": "2-rings",
+          "glass": false,
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "image-name": "1-background.svg",
+          "name": "1-background",
+          "glass": false,
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        }
+      ],
+      "name": "Concentric rings"
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}
