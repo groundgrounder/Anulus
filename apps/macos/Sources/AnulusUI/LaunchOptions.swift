@@ -14,6 +14,7 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case historyPopover = "history-popover"
     case editorConflict = "editor-conflict"
     case settings
+    case settingsWorkspaces = "settings-workspaces"
     case stats
 }
 

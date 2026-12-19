@@ -142,6 +142,8 @@ public struct SettingsView: View {
                     switch model.activeTab {
                     case .general:
                         generalTabView
+                    case .workspaces:
+                        workspacesTabView
                     case .tools:
                         toolsMasterDetailView
                     }
@@ -179,11 +181,12 @@ public struct SettingsView: View {
 
             Picker(L10n.string("sidebar.settings"), selection: $model.activeTab) {
                 Text(L10n.string("settings.tab.general")).tag(SettingsTab.general)
+                Text(L10n.string("settings.tab.workspaces")).tag(SettingsTab.workspaces)
                 Text(L10n.string("settings.tab.tools")).tag(SettingsTab.tools)
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 210)
+            .frame(width: 290)
             .accessibilityIdentifier("settings-tab-picker")
 
             Spacer(minLength: 12)
@@ -328,6 +331,253 @@ public struct SettingsView: View {
                 }
             }
             .padding(18)
+        }
+    }
+
+    // MARK: - Workspaces Tab
+
+    private var workspacesTabView: some View {
+        let level2Options = model.availableLevel2WorkspaceIds
+        return ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 14) {
+                sectionCard(title: L10n.string("sidebar.tier.l1")) {
+                    HStack(spacing: 8) {
+                        TextField(
+                            "",
+                            text: $model.level1Workspace.workspaceId,
+                            prompt: Text(L10n.string("settings.workspace.id_placeholder"))
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 150)
+                        .accessibilityLabel(L10n.string("settings.workspace.id_placeholder"))
+
+                        TextField(
+                            "",
+                            text: $model.level1Workspace.path,
+                            prompt: Text(L10n.string("settings.workspace.path_placeholder"))
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .accessibilityLabel(L10n.string("settings.workspace.path_placeholder"))
+
+                        Button(L10n.string("settings.workspace.browse")) {
+                            chooseWorkspaceDirectory(initialPath: model.level1Workspace.path) { path in
+                                model.setLevel1WorkspacePath(path)
+                            }
+                        }
+                        .controlSize(.regular)
+                    }
+                    .padding(14)
+                }
+
+                workspaceListCard(
+                    title: L10n.string("sidebar.tier.l2"),
+                    onAdd: { _ = model.addLevel2Workspace() }
+                ) {
+                    if model.level2Workspaces.isEmpty {
+                        Text(L10n.string("settings.workspace.empty"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                            .padding(14)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(model.level2Workspaces) { item in
+                                if item.id != model.level2Workspaces.first?.id {
+                                    cardRowDivider
+                                }
+                                HStack(spacing: 8) {
+                                    TextField(
+                                        "",
+                                        text: Binding(
+                                            get: { model.level2Workspaces.first(where: { $0.id == item.id })?.workspaceId ?? "" },
+                                            set: { newVal in
+                                                model.updateLevel2Workspace(id: item.id) { $0.workspaceId = newVal }
+                                            }
+                                        ),
+                                        prompt: Text(L10n.string("settings.workspace.id_placeholder"))
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .frame(width: 150)
+                                    .accessibilityLabel(L10n.string("settings.workspace.id_placeholder"))
+
+                                    TextField(
+                                        "",
+                                        text: Binding(
+                                            get: { model.level2Workspaces.first(where: { $0.id == item.id })?.path ?? "" },
+                                            set: { newVal in
+                                                model.updateLevel2Workspace(id: item.id) { $0.path = newVal }
+                                            }
+                                        ),
+                                        prompt: Text(L10n.string("settings.workspace.path_placeholder"))
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .accessibilityLabel(L10n.string("settings.workspace.path_placeholder"))
+
+                                    Button(L10n.string("settings.workspace.browse")) {
+                                        let currentPath = model.level2Workspaces.first(where: { $0.id == item.id })?.path ?? ""
+                                        chooseWorkspaceDirectory(initialPath: currentPath) { path in
+                                            model.setLevel2WorkspacePath(path, id: item.id)
+                                        }
+                                    }
+                                    .controlSize(.regular)
+
+                                    Button {
+                                        model.removeLevel2Workspace(id: item.id)
+                                    } label: {
+                                        Image(systemName: "minus.circle")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(L10n.string("settings.workspace.remove"))
+                                    .accessibilityLabel(L10n.string("settings.workspace.remove"))
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                            }
+                        }
+                    }
+                }
+
+                workspaceListCard(
+                    title: L10n.string("sidebar.tier.l3"),
+                    onAdd: { _ = model.addLevel3Workspace() }
+                ) {
+                    if model.level3Workspaces.isEmpty {
+                        Text(L10n.string("settings.workspace.empty"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                            .padding(14)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(model.level3Workspaces) { item in
+                                if item.id != model.level3Workspaces.first?.id {
+                                    cardRowDivider
+                                }
+                                let currentLevel2 = model.level3Workspaces.first(where: { $0.id == item.id })?.level2Id ?? ""
+                                let pickerOptions: [String] = {
+                                    let trimmed = currentLevel2.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !trimmed.isEmpty && !level2Options.contains(trimmed) {
+                                        return [trimmed] + level2Options
+                                    }
+                                    return level2Options
+                                }()
+                                HStack(spacing: 8) {
+                                    TextField(
+                                        "",
+                                        text: Binding(
+                                            get: { model.level3Workspaces.first(where: { $0.id == item.id })?.workspaceId ?? "" },
+                                            set: { newVal in
+                                                model.updateLevel3Workspace(id: item.id) { $0.workspaceId = newVal }
+                                            }
+                                        ),
+                                        prompt: Text(L10n.string("settings.workspace.id_placeholder"))
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .frame(width: 146)
+                                    .accessibilityLabel(L10n.string("settings.workspace.id_placeholder"))
+
+                                    Picker(
+                                        L10n.string("settings.workspace.level2_label"),
+                                        selection: Binding(
+                                            get: { model.level3Workspaces.first(where: { $0.id == item.id })?.level2Id ?? "" },
+                                            set: { newVal in
+                                                model.updateLevel3Workspace(id: item.id) { $0.level2Id = newVal }
+                                            }
+                                        )
+                                    ) {
+                                        if currentLevel2.isEmpty {
+                                            Text(L10n.string("settings.workspace.level2_none")).tag("")
+                                        }
+                                        ForEach(pickerOptions, id: \.self) { option in
+                                            Text(option).tag(option)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 132)
+                                    .accessibilityLabel(L10n.string("settings.workspace.level2_label"))
+
+                                    TextField(
+                                        "",
+                                        text: Binding(
+                                            get: { model.level3Workspaces.first(where: { $0.id == item.id })?.path ?? "" },
+                                            set: { newVal in
+                                                model.updateLevel3Workspace(id: item.id) { $0.path = newVal }
+                                            }
+                                        ),
+                                        prompt: Text(L10n.string("settings.workspace.path_placeholder"))
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .accessibilityLabel(L10n.string("settings.workspace.path_placeholder"))
+
+                                    Button(L10n.string("settings.workspace.browse")) {
+                                        let currentPath = model.level3Workspaces.first(where: { $0.id == item.id })?.path ?? ""
+                                        chooseWorkspaceDirectory(initialPath: currentPath) { path in
+                                            model.setLevel3WorkspacePath(path, id: item.id)
+                                        }
+                                    }
+                                    .controlSize(.regular)
+
+                                    Button {
+                                        model.removeLevel3Workspace(id: item.id)
+                                    } label: {
+                                        Image(systemName: "minus.circle")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(L10n.string("settings.workspace.remove"))
+                                    .accessibilityLabel(L10n.string("settings.workspace.remove"))
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                            }
+                        }
+                    }
+                }
+
+                Text(L10n.string("settings.workspace.path_hint"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 4)
+            }
+            .padding(18)
+        }
+    }
+
+    private func workspaceListCard<Content: View>(
+        title: String,
+        onAdd: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(L10n.string("settings.workspace.add"), action: onAdd)
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .padding(.horizontal, 4)
+
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(cardFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(cardBorder, lineWidth: hairline)
+                )
         }
     }
 
@@ -951,6 +1201,25 @@ public struct SettingsView: View {
             .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
             .frame(height: hairline)
             .padding(.leading, 14)
+    }
+
+    private func chooseWorkspaceDirectory(initialPath: String, onSelected: (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = L10n.string("settings.workspace.browse_title")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        let trimmed = initialPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let expanded = LaunchOptions.expandTilde(trimmed, homeDir: model.homeDir)
+            if FileManager.default.fileExists(atPath: expanded) {
+                panel.directoryURL = URL(fileURLWithPath: expanded, isDirectory: true)
+            }
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            onSelected(url.path)
+        }
     }
 
     private func chooseExecutableCommand() {

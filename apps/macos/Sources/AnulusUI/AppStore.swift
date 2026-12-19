@@ -909,7 +909,7 @@ public final class AppStore {
     public func openSettingsSheet(seeded: SettingsStore? = nil) {
         if case .settings = (queuedSheet ?? activeSheet)?.content { return }
         presentSheet(.settings(
-            seeded ?? SettingsStore(host: host, pathEnv: resolvedPathEnv),
+            seeded ?? SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir),
             autoLoad: seeded == nil
         ))
     }

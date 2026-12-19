@@ -3,9 +3,44 @@ import Foundation
 
 public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case general
+    case workspaces
     case tools
 
     public var id: String { rawValue }
+}
+
+public struct WorkspaceDraftItem: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var workspaceId: String
+    public var path: String
+
+    public init(id: UUID = UUID(), workspaceId: String = "", path: String = "") {
+        self.id = id
+        self.workspaceId = workspaceId
+        self.path = path
+    }
+
+    public static func fromExisting(_ entry: WorkspaceConfigEntryInfo) -> WorkspaceDraftItem {
+        WorkspaceDraftItem(workspaceId: entry.id, path: entry.path)
+    }
+}
+
+public struct ExecutionWorkspaceDraftItem: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var workspaceId: String
+    public var path: String
+    public var level2Id: String
+
+    public init(id: UUID = UUID(), workspaceId: String = "", path: String = "", level2Id: String = "") {
+        self.id = id
+        self.workspaceId = workspaceId
+        self.path = path
+        self.level2Id = level2Id
+    }
+
+    public static func fromExisting(_ entry: ExecutionWorkspaceConfigEntryInfo) -> ExecutionWorkspaceDraftItem {
+        ExecutionWorkspaceDraftItem(workspaceId: entry.id, path: entry.path, level2Id: entry.level2)
+    }
 }
 
 public struct EnvEntryDraft: Identifiable, Equatable, Sendable {
@@ -233,6 +268,10 @@ public enum SettingsLocalValidationError: Error, Equatable, Sendable {
     case emptyCommand
     case invalidArgumentsQuotes
     case invalidEnvKey
+    case invalidWorkspaceId
+    case duplicateWorkspaceId
+    case emptyWorkspacePath
+    case invalidWorkspaceLevel2
 
     public var localizedMessage: String {
         switch self {
@@ -248,6 +287,14 @@ public enum SettingsLocalValidationError: Error, Equatable, Sendable {
             return L10n.string("settings.error.engine_args")
         case .invalidEnvKey:
             return L10n.string("settings.error.engine_env")
+        case .invalidWorkspaceId:
+            return L10n.string("settings.error.workspace_id")
+        case .duplicateWorkspaceId:
+            return L10n.string("settings.error.workspace_duplicate")
+        case .emptyWorkspacePath:
+            return L10n.string("settings.error.workspace_path")
+        case .invalidWorkspaceLevel2:
+            return L10n.string("settings.error.workspace_level2")
         }
     }
 }
@@ -261,6 +308,49 @@ public enum SettingsValidation {
                 || (byte >= 0x41 && byte <= 0x5A)
                 || (byte >= 0x61 && byte <= 0x7A)
                 || byte == 0x2E || byte == 0x5F || byte == 0x2D
+        }
+    }
+
+    public nonisolated static func isValidWorkspaceId(_ value: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        return value.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { segment in
+            isValidEngineId(String(segment))
+        }
+    }
+
+    public nonisolated static func abbreviateHomePath(_ path: String, homeDir: String = NSHomeDirectory()) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let normalizedHome = URL(fileURLWithPath: homeDir, isDirectory: true).standardizedFileURL.path
+        let resolvedHome = URL(fileURLWithPath: homeDir, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        let candidates = resolvedHome == normalizedHome ? [normalizedHome] : [normalizedHome, resolvedHome]
+        for home in candidates where !home.isEmpty && home != "/" {
+            let cleanHome = home.hasSuffix("/") ? String(home.dropLast()) : home
+            if trimmed == cleanHome {
+                return "~"
+            }
+            let prefix = cleanHome + "/"
+            if trimmed.hasPrefix(prefix) {
+                return "~/" + trimmed.dropFirst(prefix.count)
+            }
+        }
+        return trimmed
+    }
+
+    public nonisolated static func uniqueWorkspaceId(base: String, existing: Set<String>) -> String {
+        let sanitized = isValidWorkspaceId(base) ? base : "workspace"
+        if !existing.contains(sanitized) {
+            return sanitized
+        }
+        var suffix = 2
+        while true {
+            let candidate = "\(sanitized)-\(suffix)"
+            if !existing.contains(candidate) {
+                return candidate
+            }
+            suffix += 1
         }
     }
 
@@ -358,6 +448,23 @@ public enum SettingsValidation {
         if lower.contains("changed on disk") || lower.contains("conflict") {
             return L10n.string("settings.error.disk_conflict")
         }
+        if lower.contains("has an active session")
+            || lower.contains("directory lock")
+            || (lower.contains("workspace") && lower.contains("cannot be changed")) {
+            return L10n.string("settings.error.workspace_active")
+        }
+        if lower.contains("duplicate workspace id") {
+            return L10n.string("settings.error.workspace_duplicate")
+        }
+        if lower.contains("unknown level2 workspace") || lower.contains("unknown governance workspace") {
+            return L10n.string("settings.error.workspace_level2")
+        }
+        if lower.contains("invalid workspace id") || lower.contains("missing level1 workspace") {
+            return L10n.string("settings.error.workspace_id")
+        }
+        if lower.contains("workspace") && lower.contains("invalid path") {
+            return L10n.string("settings.error.workspace_path")
+        }
         if lower.contains("config_path") || lower.contains("host_id") {
             return L10n.string("error.startup_config")
         }
@@ -398,6 +505,11 @@ public final class SettingsStore {
     public var externalEditorText: String = ""
     public var proxyToml: String = ""
 
+    // Workspaces state
+    public var level1Workspace = WorkspaceDraftItem(workspaceId: "root", path: "~/root")
+    public var level2Workspaces: [WorkspaceDraftItem] = []
+    public var level3Workspaces: [ExecutionWorkspaceDraftItem] = []
+
     // Tools Master-Detail state
     public var drafts: [EngineDraftItem] = []
     public var selectedDraftId: UUID?
@@ -407,6 +519,7 @@ public final class SettingsStore {
 
     private let host: (any AnulusHostHandleProtocol)?
     private let pathEnv: String?
+    public let homeDir: String
     private let discoverProvider: @Sendable (String?) -> [DiscoveredAgentInfo]
     private let probeProvider: @Sendable (String, String?) -> CommandProbeInfo
     @ObservationIgnored private(set) var probeTask: Task<Void, Never>?
@@ -418,11 +531,13 @@ public final class SettingsStore {
     public init(
         host: (any AnulusHostHandleProtocol)?,
         pathEnv: String? = nil,
+        homeDir: String = NSHomeDirectory(),
         discoverProvider: @escaping @Sendable (String?) -> [DiscoveredAgentInfo] = discoverProtocolAgentsFfi,
         probeProvider: @escaping @Sendable (String, String?) -> CommandProbeInfo = probeCommandExecutable
     ) {
         self.host = host
         self.pathEnv = pathEnv
+        self.homeDir = homeDir
         self.discoverProvider = discoverProvider
         self.probeProvider = probeProvider
     }
@@ -503,12 +618,13 @@ public final class SettingsStore {
         isLoading = true
         errorMessage = nil
 
-        let loaded: Result<(RuntimeSettingsInfo, [EngineConfigEntryInfo]), Error> =
+        let loaded: Result<(RuntimeSettingsInfo, WorkspacesConfigInfo, [EngineConfigEntryInfo]), Error> =
             await Task.detached(priority: .userInitiated) {
                 do {
                     let settings = try host.runtimeSettings()
+                    let workspaces = try host.configuredWorkspaces()
                     let engines = try host.configuredEngines()
-                    return .success((settings, engines))
+                    return .success((settings, workspaces, engines))
                 } catch {
                     return .failure(error)
                 }
@@ -517,19 +633,28 @@ public final class SettingsStore {
         guard !isTornDown, !Task.isCancelled else { return }
         isLoading = false
         switch loaded {
-        case let .success((settings, engines)):
-            applyLoaded(settings: settings, engines: engines)
+        case let .success((settings, workspaces, engines)):
+            applyLoaded(settings: settings, workspaces: workspaces, engines: engines)
             rescanDiscoveredAgents()
         case let .failure(error):
             errorMessage = SettingsValidation.localizeSaveError(error)
         }
     }
 
-    public func applyLoaded(settings: RuntimeSettingsInfo, engines: [EngineConfigEntryInfo]) {
+    public func applyLoaded(
+        settings: RuntimeSettingsInfo,
+        workspaces: WorkspacesConfigInfo? = nil,
+        engines: [EngineConfigEntryInfo]
+    ) {
         confirmBeforeDispatch = settings.confirmBeforeDispatch
         strictDirect = settings.strictDirect
         externalEditorText = settings.externalEditor.map { formatShellArguments(args: $0) } ?? ""
         proxyToml = settings.proxyToml
+        if let workspaces {
+            level1Workspace = WorkspaceDraftItem.fromExisting(workspaces.level1)
+            level2Workspaces = workspaces.level2.map(WorkspaceDraftItem.fromExisting)
+            level3Workspaces = workspaces.level3.map(ExecutionWorkspaceDraftItem.fromExisting)
+        }
         drafts = engines.map(EngineDraftItem.fromExisting)
         selectedDraftId = drafts.first?.id
         errorMessage = nil
@@ -540,6 +665,7 @@ public final class SettingsStore {
     public func seedOfflineShowcase(
         tab: SettingsTab = .tools,
         settings: RuntimeSettingsInfo,
+        workspaces: WorkspacesConfigInfo? = nil,
         engines: [EngineConfigEntryInfo],
         discovered: [DiscoveredAgentInfo],
         probeState: CommandProbeState
@@ -548,11 +674,154 @@ public final class SettingsStore {
         isLoading = false
         isSaving = false
         errorMessage = nil
-        applyLoaded(settings: settings, engines: engines)
+        applyLoaded(settings: settings, workspaces: workspaces, engines: engines)
         discoveredAgents = discovered
         isScanningDiscovered = false
         invalidateCommandProbe()
         commandProbeState = probeState
+    }
+
+    // MARK: - Workspaces Draft Mutations
+
+    public var availableLevel2WorkspaceIds: [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for item in level2Workspaces {
+            let trimmed = item.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    private func allExistingWorkspaceIds() -> Set<String> {
+        var ids: Set<String> = []
+        let l1 = level1Workspace.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !l1.isEmpty { ids.insert(l1) }
+        for item in level2Workspaces {
+            let trimmed = item.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { ids.insert(trimmed) }
+        }
+        for item in level3Workspaces {
+            let trimmed = item.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { ids.insert(trimmed) }
+        }
+        return ids
+    }
+
+    @discardableResult
+    public func addLevel2Workspace() -> UUID {
+        let nextId = SettingsValidation.uniqueWorkspaceId(base: "workspace", existing: allExistingWorkspaceIds())
+        let item = WorkspaceDraftItem(workspaceId: nextId, path: "")
+        level2Workspaces.append(item)
+        errorMessage = nil
+        return item.id
+    }
+
+    public func updateLevel2Workspace(id: UUID, _ mutate: (inout WorkspaceDraftItem) -> Void) {
+        guard let idx = level2Workspaces.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&level2Workspaces[idx])
+        errorMessage = nil
+    }
+
+    public func removeLevel2Workspace(id: UUID) {
+        level2Workspaces.removeAll { $0.id == id }
+        errorMessage = nil
+    }
+
+    @discardableResult
+    public func addLevel3Workspace() -> UUID {
+        let parent = availableLevel2WorkspaceIds.first ?? ""
+        let base = parent.isEmpty ? "repo" : "\(parent)/repo"
+        let nextId = SettingsValidation.uniqueWorkspaceId(base: base, existing: allExistingWorkspaceIds())
+        let item = ExecutionWorkspaceDraftItem(workspaceId: nextId, path: "", level2Id: parent)
+        level3Workspaces.append(item)
+        errorMessage = nil
+        return item.id
+    }
+
+    public func updateLevel3Workspace(id: UUID, _ mutate: (inout ExecutionWorkspaceDraftItem) -> Void) {
+        guard let idx = level3Workspaces.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&level3Workspaces[idx])
+        errorMessage = nil
+    }
+
+    public func removeLevel3Workspace(id: UUID) {
+        level3Workspaces.removeAll { $0.id == id }
+        errorMessage = nil
+    }
+
+    public func setLevel1WorkspacePath(_ rawPath: String) {
+        level1Workspace.path = SettingsValidation.abbreviateHomePath(rawPath, homeDir: homeDir)
+        errorMessage = nil
+    }
+
+    public func setLevel2WorkspacePath(_ rawPath: String, id: UUID) {
+        let abbreviated = SettingsValidation.abbreviateHomePath(rawPath, homeDir: homeDir)
+        updateLevel2Workspace(id: id) { $0.path = abbreviated }
+    }
+
+    public func setLevel3WorkspacePath(_ rawPath: String, id: UUID) {
+        let abbreviated = SettingsValidation.abbreviateHomePath(rawPath, homeDir: homeDir)
+        updateLevel3Workspace(id: id) { $0.path = abbreviated }
+    }
+
+    public func buildValidatedWorkspaces() throws -> WorkspacesConfigInfo {
+        var seenIds: Set<String> = []
+        let l1Id = level1Workspace.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let l1Path = level1Workspace.path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SettingsValidation.isValidWorkspaceId(l1Id) else {
+            throw SettingsLocalValidationError.invalidWorkspaceId
+        }
+        guard !l1Path.isEmpty, !l1Path.contains("\0") else {
+            throw SettingsLocalValidationError.emptyWorkspacePath
+        }
+        seenIds.insert(l1Id)
+
+        var l2Entries: [WorkspaceConfigEntryInfo] = []
+        var validLevel2Ids: Set<String> = []
+        for item in level2Workspaces {
+            let id = item.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let path = item.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard SettingsValidation.isValidWorkspaceId(id) else {
+                throw SettingsLocalValidationError.invalidWorkspaceId
+            }
+            guard seenIds.insert(id).inserted else {
+                throw SettingsLocalValidationError.duplicateWorkspaceId
+            }
+            guard !path.isEmpty, !path.contains("\0") else {
+                throw SettingsLocalValidationError.emptyWorkspacePath
+            }
+            validLevel2Ids.insert(id)
+            l2Entries.append(WorkspaceConfigEntryInfo(id: id, path: path))
+        }
+
+        var l3Entries: [ExecutionWorkspaceConfigEntryInfo] = []
+        for item in level3Workspaces {
+            let id = item.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let path = item.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            let level2 = item.level2Id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard SettingsValidation.isValidWorkspaceId(id) else {
+                throw SettingsLocalValidationError.invalidWorkspaceId
+            }
+            guard seenIds.insert(id).inserted else {
+                throw SettingsLocalValidationError.duplicateWorkspaceId
+            }
+            guard !path.isEmpty, !path.contains("\0") else {
+                throw SettingsLocalValidationError.emptyWorkspacePath
+            }
+            guard !level2.isEmpty, validLevel2Ids.contains(level2) else {
+                throw SettingsLocalValidationError.invalidWorkspaceLevel2
+            }
+            l3Entries.append(ExecutionWorkspaceConfigEntryInfo(id: id, path: path, level2: level2))
+        }
+
+        return WorkspacesConfigInfo(
+            level1: WorkspaceConfigEntryInfo(id: l1Id, path: l1Path),
+            level2: l2Entries,
+            level3: l3Entries
+        )
     }
 
     public func selectDraft(_ id: UUID) {
@@ -734,6 +1003,17 @@ public final class SettingsStore {
             }
         }
 
+        let workspacesToSave: WorkspacesConfigInfo
+        do {
+            workspacesToSave = try buildValidatedWorkspaces()
+        } catch let validationError as SettingsLocalValidationError {
+            errorMessage = validationError.localizedMessage
+            return nil
+        } catch {
+            errorMessage = SettingsValidation.localizeSaveError(error)
+            return nil
+        }
+
         let updateInput = RuntimeSettingsUpdateInput(
             confirmBeforeDispatch: confirmBeforeDispatch,
             strictDirect: strictDirect,
@@ -744,7 +1024,11 @@ public final class SettingsStore {
 
         let saveResult: Result<HostChoicesInfo, Error> = await Task.detached(priority: .userInitiated) {
             do {
-                return .success(try host.saveSettingsAndEngines(settings: updateInput, engines: enginesToSave))
+                return .success(try host.saveAllSettings(
+                    settings: updateInput,
+                    workspaces: workspacesToSave,
+                    engines: enginesToSave
+                ))
             } catch {
                 return .failure(error)
             }

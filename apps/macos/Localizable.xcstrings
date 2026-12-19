@@ -1127,6 +1127,36 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存设置。请检查输入内容与配置文件权限。" } }
       }
     },
+    "settings.error.workspace_active": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This workspace has an active session, job, or lock. Stop it before editing." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "该工作区仍有活跃会话、作业或目录锁，请先结束后再修改。" } }
+      }
+    },
+    "settings.error.workspace_duplicate": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace IDs must be unique across all tiers" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "各层级工作区标识不能重复，请修改后再保存。" } }
+      }
+    },
+    "settings.error.workspace_id": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace ID may only use letters, digits, dots, underscores, hyphens, or slashes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区标识仅支持字母、数字、点、下划线、连字符或斜杠" } }
+      }
+    },
+    "settings.error.workspace_level2": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Each Level 3 workspace must belong to an existing Level 2 workspace" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "三级工作区必须关联已存在的二级工作区" } }
+      }
+    },
+    "settings.error.workspace_path": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace path cannot be empty" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区路径不能为空" } }
+      }
+    },
     "settings.general.confirm_dispatch": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Confirm before dispatch" } },
@@ -1215,6 +1245,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Tools" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "工具" } }
+      }
+    },
+    "settings.tab.workspaces": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspaces" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区" } }
       }
     },
     "settings.tool.advanced": {
@@ -1407,6 +1443,66 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Scanning…" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在扫描…" } }
+      }
+    },
+    "settings.workspace.add": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Add Workspace" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "添加工作区" } }
+      }
+    },
+    "settings.workspace.browse": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose Folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择文件夹" } }
+      }
+    },
+    "settings.workspace.browse_title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose Workspace Folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择工作区文件夹" } }
+      }
+    },
+    "settings.workspace.empty": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No workspaces configured" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂未配置工作区" } }
+      }
+    },
+    "settings.workspace.id_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace ID" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区标识" } }
+      }
+    },
+    "settings.workspace.level2_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Parent" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "所属二级" } }
+      }
+    },
+    "settings.workspace.level2_none": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Select Level 2" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择二级工作区" } }
+      }
+    },
+    "settings.workspace.path_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Paths inside your home directory are shortened to ~/ automatically." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "主目录内的路径会自动缩写为 ~/ 形式。" } }
+      }
+    },
+    "settings.workspace.path_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "~/path/to/workspace" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "~/工作区路径" } }
+      }
+    },
+    "settings.workspace.remove": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Remove Workspace" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "移除工作区" } }
       }
     },
     "showcase.doc.markdown": {

@@ -46,7 +46,10 @@ public enum SnapshotRunner {
                 store.historyWorkspaceId = "workspace-app"
                 try await Task.sleep(for: .milliseconds(450))
             case .settings:
-                store.openSettingsSheet(seeded: makeShowcaseSettingsStore())
+                store.openSettingsSheet(seeded: makeShowcaseSettingsStore(tab: .tools))
+                try await Task.sleep(for: .milliseconds(550))
+            case .settingsWorkspaces:
+                store.openSettingsSheet(seeded: makeShowcaseSettingsStore(tab: .workspaces))
                 try await Task.sleep(for: .milliseconds(550))
             case .stats:
                 store.openStatsSheet(seeded: makeShowcaseStatsStore())
@@ -151,8 +154,10 @@ public enum SnapshotRunner {
             .appending(path: "anulus-snapshot-fixture-\(UUID().uuidString)", directoryHint: .isDirectory)
         let wsApp = baseDir.appending(path: "workspace-app", directoryHint: .isDirectory)
         let wsCheckout = baseDir.appending(path: "workspace-checkout", directoryHint: .isDirectory)
+        let wsVerifyWorktree = baseDir.appending(path: "checkout-core-01-verify", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: wsApp, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: wsCheckout, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: wsVerifyWorktree, withIntermediateDirectories: true)
 
         let specFile = wsApp.appending(path: "architecture-notes.md")
         let specContent = L10n.string("showcase.doc.markdown")
@@ -187,6 +192,10 @@ public enum SnapshotRunner {
             }
         }.joined(separator: "\n")
         try? busContent.write(to: busFile, atomically: true, encoding: .utf8)
+        let verifyBusFile = wsVerifyWorktree.appending(path: "bus_transport.rs")
+        try? busContent.write(to: verifyBusFile, atomically: true, encoding: .utf8)
+        try? "[package]\nname = \"anulus-core\"\nversion = \"0.3.0\"\n"
+            .write(to: wsVerifyWorktree.appending(path: "Cargo.toml"), atomically: true, encoding: .utf8)
 
         let models: [ModelOptionInfo] = [
             ModelOptionInfo(id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
@@ -254,8 +263,8 @@ public enum SnapshotRunner {
 
         let l2Overview = SessionOverviewInfo(
             sessionId: "sess-l2",
-            label: L10n.string("showcase.session.l2"),
-            title: nil,
+            label: nil,
+            title: L10n.string("showcase.session.l2"),
             briefVersion: nil,
             role: .l2Interactive,
             workspace: "workspace-app",
@@ -299,14 +308,50 @@ public enum SnapshotRunner {
             )
         )
 
-        let verifyOne = SessionOverviewInfo(
-            sessionId: "sess-verify-1",
-            label: L10n.string("showcase.session.verify_a"),
+        let l3Dispatched = SessionOverviewInfo(
+            sessionId: "sess-l3-task",
+            label: nil,
             title: nil,
-            briefVersion: nil,
-            role: .verify,
+            briefVersion: "v2",
+            role: .l3,
             workspace: "workspace-app/checkout",
             cwd: wsCheckout.path,
+            engine: "codex",
+            model: "gpt-5.4",
+            requestedModel: nil,
+            jobId: "job-l3-01",
+            taskId: "UI-02",
+            governanceWorkspace: "workspace-app",
+            parentSessionId: "sess-l2",
+            parentJobId: nil,
+            handoffOrigin: nil,
+            batchId: nil,
+            waitingReply: false,
+            protocol: ProtocolSessionOverviewInfo(
+                protocol: .codex,
+                state: .running,
+                pendingApprovals: [],
+                pendingInboxCount: 0,
+                queuedUserTurns: [],
+                permissionMode: .interactive,
+                permissionLocked: false,
+                canSwitchPermissionLive: true,
+                controls: emptyControls,
+                activeTurn: 1,
+                capabilities: nil,
+                engineSessionId: "ext-l3-01",
+                exit: nil
+            )
+        )
+
+        let verifyOne = SessionOverviewInfo(
+            sessionId: "sess-verify-1",
+            label: nil,
+            title: L10n.string("showcase.session.verify_a"),
+            briefVersion: "v3",
+            role: .verify,
+            workspace: "workspace-app/checkout",
+            cwd: wsVerifyWorktree.path,
             engine: "claude",
             model: "claude-sonnet-4",
             requestedModel: nil,
@@ -337,9 +382,9 @@ public enum SnapshotRunner {
 
         let verifyTwo = SessionOverviewInfo(
             sessionId: "sess-verify-2",
-            label: L10n.string("showcase.session.verify_b"),
-            title: nil,
-            briefVersion: nil,
+            label: nil,
+            title: L10n.string("showcase.session.verify_b"),
+            briefVersion: "v3",
             role: .verify,
             workspace: "workspace-app/checkout",
             cwd: wsCheckout.path,
@@ -433,7 +478,7 @@ public enum SnapshotRunner {
                     planLine: 4
                 ),
             ],
-            sessions: [l1Overview, l2Overview, verifyOne, verifyTwo, l3Manual],
+            sessions: [l1Overview, l2Overview, l3Dispatched, verifyOne, verifyTwo, l3Manual],
             pendingDispatches: [
                 PendingDispatchInfo(
                     jobId: "job-pending-01",
@@ -571,9 +616,8 @@ public enum SnapshotRunner {
         store.rightInspectorVisible = true
         switch scene {
         case .verify:
+            store.inspector.mode = .files
             store.selectSession("sess-verify-1")
-            store.inspector.browseWorkspace(path: wsCheckout.path, displayName: "workspace-app/checkout", switchToFiles: false)
-            await store.inspector.openFile(at: busFile, line: 12, preferredMode: .source)
         case .editorConflict:
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsCheckout.path, displayName: "workspace-app/checkout", switchToFiles: false)
@@ -590,7 +634,7 @@ public enum SnapshotRunner {
             )
             try? externalEdit.write(to: busFile, atomically: true, encoding: .utf8)
             _ = await store.inspector.checkForExternalChanges()
-        case .l2, .modelPopover, .historyPopover, .settings, .stats:
+        case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .stats:
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: false)
             await store.inspector.openFile(at: specFile, line: nil, preferredMode: .preview)
@@ -598,13 +642,32 @@ public enum SnapshotRunner {
         return baseDir
     }
 
-    private static func makeShowcaseSettingsStore() -> SettingsStore {
+    private static func makeShowcaseSettingsStore(tab: SettingsTab = .tools) -> SettingsStore {
         let store = SettingsStore(host: nil, pathEnv: nil)
         let settings = RuntimeSettingsInfo(
             confirmBeforeDispatch: true,
             strictDirect: false,
             proxyToml: "# [proxy]\n# http = \"http://127.0.0.1:7890\"\n",
             externalEditor: ["zed", "--wait"]
+        )
+        let workspaces = WorkspacesConfigInfo(
+            level1: WorkspaceConfigEntryInfo(id: "global", path: "~/workspaces/global"),
+            level2: [
+                WorkspaceConfigEntryInfo(id: "workspace-app", path: "~/workspaces/app"),
+                WorkspaceConfigEntryInfo(id: "workspace-docs", path: "~/workspaces/docs"),
+            ],
+            level3: [
+                ExecutionWorkspaceConfigEntryInfo(
+                    id: "workspace-app/checkout",
+                    path: "~/Projects/app-checkout",
+                    level2: "workspace-app"
+                ),
+                ExecutionWorkspaceConfigEntryInfo(
+                    id: "workspace-app/sdk",
+                    path: "~/Projects/app-sdk",
+                    level2: "workspace-app"
+                ),
+            ]
         )
         let engines: [EngineConfigEntryInfo] = [
             EngineConfigEntryInfo(
@@ -667,8 +730,9 @@ public enum SnapshotRunner {
             ),
         ]
         store.seedOfflineShowcase(
-            tab: .tools,
+            tab: tab,
             settings: settings,
+            workspaces: workspaces,
             engines: engines,
             discovered: discovered,
             probeState: .found("/opt/homebrew/bin/codex")
