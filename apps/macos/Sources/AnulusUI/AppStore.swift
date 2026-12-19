@@ -70,9 +70,7 @@ public final class AppStore {
     public var choices: HostChoicesInfo = HostChoicesInfo(profiles: [], engines: [])
     public var activeSessionId: String?
     public var expandedBatches: Set<String> = []
-    public var expandedTaskWorkspaces: Set<String> = []
-    public var showCompletedTaskWorkspaces: Set<String> = []
-    public var collapsedL3Groups: Set<String> = []
+    public var collapsedWorkspaces: Set<String> = []
     public var sessionStores: [String: SessionStore] = [:]
 
     public var inspector = FileInspectorStore()
@@ -129,6 +127,10 @@ public final class AppStore {
 
     public var sidebarSections: [SidebarTierSection] {
         SidebarProjection.buildSections(from: overview)
+    }
+
+    public var pendingSignOffTasks: [SidebarTaskNode] {
+        SidebarProjection.pendingSignOffTasks(from: overview)
     }
 
     public var preferredSwiftUIColorScheme: ColorScheme? {
@@ -330,9 +332,7 @@ public final class AppStore {
         launchMetaBySession.removeAll()
         seenBatches.removeAll()
         expandedBatches.removeAll()
-        expandedTaskWorkspaces.removeAll()
-        showCompletedTaskWorkspaces.removeAll()
-        collapsedL3Groups.removeAll()
+        collapsedWorkspaces.removeAll()
         historyWorkspaceId = nil
         historyEntries.removeAll()
         loadingHistory = false
@@ -617,27 +617,11 @@ public final class AppStore {
         await inspector.requestOpenFile(at: candidate, line: targetLine, preferredMode: .source)
     }
 
-    public func toggleTasksExpanded(_ workspaceId: String) {
-        if expandedTaskWorkspaces.contains(workspaceId) {
-            expandedTaskWorkspaces.remove(workspaceId)
+    public func toggleWorkspaceCollapsed(_ workspaceId: String) {
+        if collapsedWorkspaces.contains(workspaceId) {
+            collapsedWorkspaces.remove(workspaceId)
         } else {
-            expandedTaskWorkspaces.insert(workspaceId)
-        }
-    }
-
-    public func toggleCompletedTasks(_ workspaceId: String) {
-        if showCompletedTaskWorkspaces.contains(workspaceId) {
-            showCompletedTaskWorkspaces.remove(workspaceId)
-        } else {
-            showCompletedTaskWorkspaces.insert(workspaceId)
-        }
-    }
-
-    public func toggleL3GroupCollapsed(_ parentId: String) {
-        if collapsedL3Groups.contains(parentId) {
-            collapsedL3Groups.remove(parentId)
-        } else {
-            collapsedL3Groups.insert(parentId)
+            collapsedWorkspaces.insert(workspaceId)
         }
     }
 

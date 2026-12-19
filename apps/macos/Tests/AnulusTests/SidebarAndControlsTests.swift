@@ -143,7 +143,8 @@ struct SidebarAndControlsTests {
         #expect(parallelBatch.title == "并行执行 · TASK-03")
         #expect(parallelBatch.children.first?.visualState == .attention(reason: .waitingReply))
 
-        let taskNode = try #require(l2Ws.tasks.first)
+        let taskNode = try #require(SidebarProjection.pendingSignOffTasks(from: overview).first)
+        #expect(taskNode.taskId == "TASK-02")
         #expect(taskNode.canSignOff)
 
         // Manual L3 session still appears under L3 workspace without duplicating L2-dispatched children.
@@ -765,105 +766,79 @@ struct SidebarAndControlsTests {
         #expect(host.saveTranscriptCallCount == 2)
     }
 
-    @Test("Sidebar tasks default collapsed, group by subproject, highlight attention, and survive polling")
-    func sidebarTasksCollapsedGroupingAndPollingPersistence() throws {
-        L10n.configure(language: "zh-Hans")
-        defer { L10n.resetConfigurationForTesting() }
-
+    @Test("Sidebar unifies all three tiers flatly and preserves workspace session collapse across polling")
+    func sidebarUnifiedTiersAndSessionCollapsePersistence() throws {
         let overview = HostOverviewInfo(
             workspaces: [
                 WorkspaceOverviewInfo(id: "global", path: "/tmp/g", role: .l1, parent: nil),
                 WorkspaceOverviewInfo(id: "domain", path: "/tmp/d", role: .l2Interactive, parent: "global"),
-                WorkspaceOverviewInfo(id: "done-ws", path: "/tmp/done", role: .l2Interactive, parent: "global"),
-            ],
-            tasks: [
-                TaskOverviewInfo(
-                    workspace: "domain",
-                    taskId: "ROOT-1",
-                    title: "Root Pending",
-                    derived: DerivedTaskStateInfo(status: .pending, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
-                    project: nil,
-                    planPath: "plan.yaml",
-                    planLine: 2
-                ),
-                TaskOverviewInfo(
-                    workspace: "domain",
-                    taskId: "ALP-1",
-                    title: "Alpha Attention",
-                    derived: DerivedTaskStateInfo(status: .rework, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
-                    project: "alpha",
-                    planPath: "alpha/plan.yaml",
-                    planLine: 4
-                ),
-                TaskOverviewInfo(
-                    workspace: "domain",
-                    taskId: "BET-1",
-                    title: "Beta Done",
-                    derived: DerivedTaskStateInfo(status: .completed, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
-                    project: "beta",
-                    planPath: "beta/plan.yaml",
-                    planLine: 3
-                ),
-                TaskOverviewInfo(
-                    workspace: "done-ws",
-                    taskId: "DONE-1",
-                    title: "All Finished",
-                    derived: DerivedTaskStateInfo(status: .completed, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
-                    project: nil,
-                    planPath: "plan.yaml",
-                    planLine: 2
-                ),
-            ],
-            sessions: [],
-            pendingDispatches: [],
-            batches: [],
-            locks: [],
-            diagnostics: [:]
-        )
-
-        let store = AppStore()
-        store.applyOverview(overview)
-        #expect(store.expandedTaskWorkspaces.isEmpty)
-        #expect(store.showCompletedTaskWorkspaces.isEmpty)
-
-        let l2Workspaces = store.sidebarSections[1].workspaces
-        let domainNode = try #require(l2Workspaces.first { $0.id == "domain" })
-        #expect(domainNode.activeTasks.map(\.taskId) == ["ROOT-1", "ALP-1"])
-        #expect(domainNode.completedTasks.map(\.taskId) == ["BET-1"])
-        #expect(domainNode.hasTaskAttention)
-        #expect(domainNode.activeTaskGroups.map(\.project) == [nil, "alpha"])
-        #expect(domainNode.completedTaskGroups.map(\.project) == ["beta"])
-        let alphaTask = try #require(domainNode.activeTasks.first { $0.taskId == "ALP-1" })
-        #expect(alphaTask.tooltip.contains("plan.yaml"))
-        #expect(!alphaTask.tooltip.contains("右侧"))
-        #expect(!alphaTask.tooltip.contains("左侧"))
-
-        let doneNode = try #require(l2Workspaces.first { $0.id == "done-ws" })
-        #expect(doneNode.activeTasks.isEmpty)
-        #expect(doneNode.completedTasks.map(\.taskId) == ["DONE-1"])
-        #expect(!doneNode.hasTaskAttention)
-
-        // Repeated 350ms overview updates must preserve user task disclosure toggles.
-        store.toggleTasksExpanded("domain")
-        store.toggleCompletedTasks("domain")
-        store.applyOverview(overview)
-        #expect(store.expandedTaskWorkspaces.contains("domain"))
-        #expect(store.showCompletedTaskWorkspaces.contains("domain"))
-    }
-
-    @Test("Sidebar groups multiple L3 workspaces by parent, strips prefix, keeps single flat, and persists collapse")
-    func sidebarL3GroupingByParent() throws {
-        let overview = HostOverviewInfo(
-            workspaces: [
-                WorkspaceOverviewInfo(id: "global", path: "/tmp/g", role: .l1, parent: nil),
-                WorkspaceOverviewInfo(id: "domain", path: "/tmp/d", role: .l2Interactive, parent: "global"),
-                WorkspaceOverviewInfo(id: "solo", path: "/tmp/s", role: .l2Interactive, parent: "global"),
                 WorkspaceOverviewInfo(id: "domain/alpha", path: "/tmp/a", role: .l3, parent: "domain"),
-                WorkspaceOverviewInfo(id: "solo/one", path: "/tmp/o", role: .l3, parent: "solo"),
                 WorkspaceOverviewInfo(id: "domain/beta", path: "/tmp/b", role: .l3, parent: "domain"),
                 WorkspaceOverviewInfo(id: "standalone", path: "/tmp/x", role: .l3, parent: nil),
             ],
             tasks: [],
+            sessions: [
+                makeSession(id: "s-l2", role: .l2Interactive, workspace: "domain", state: .running),
+                makeSession(id: "s-l3", role: .l3, workspace: "domain/alpha", state: .ready),
+            ],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            diagnostics: [:]
+        )
+
+        let store = AppStore()
+        store.applyOverview(overview)
+        #expect(store.collapsedWorkspaces.isEmpty)
+        #expect(store.sidebarSections.count == 3)
+        #expect(store.sidebarSections[0].workspaces.map(\.displayName) == ["global"])
+        #expect(store.sidebarSections[1].workspaces.map(\.displayName) == ["domain"])
+        // L3 workspaces stay completely flat with full IDs (no parent grouping wrapper or prefix stripping).
+        #expect(store.sidebarSections[2].workspaces.map(\.id) == ["domain/alpha", "domain/beta", "standalone"])
+        #expect(store.sidebarSections[2].workspaces.map(\.displayName) == ["domain/alpha", "domain/beta", "standalone"])
+
+        // Collapsing a workspace persists across repeated 350ms overview polls.
+        store.toggleWorkspaceCollapsed("domain")
+        #expect(store.collapsedWorkspaces.contains("domain"))
+        for _ in 0..<5 {
+            store.applyOverview(overview)
+            #expect(store.collapsedWorkspaces.contains("domain"))
+        }
+        store.toggleWorkspaceCollapsed("domain")
+        store.applyOverview(overview)
+        #expect(!store.collapsedWorkspaces.contains("domain"))
+    }
+
+    @Test("Only needsHuman tasks surface in the top sign-off notification list and sign off cleanly")
+    func pendingSignOffProjectionAndSignOffAction() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let statuses: [(String, TaskStatusInfo)] = [
+            ("T-PEND", .pending),
+            ("T-RUN", .running),
+            ("T-VER", .pendingVerification),
+            ("T-REW", .rework),
+            ("T-BLK", .blocked),
+            ("T-DONE", .completed),
+            ("T-SIGN", .needsHuman),
+        ]
+        let tasks = statuses.enumerated().map { idx, pair in
+            TaskOverviewInfo(
+                workspace: "domain",
+                taskId: pair.0,
+                title: "Task \(pair.0)",
+                derived: DerivedTaskStateInfo(status: pair.1, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
+                project: idx == 6 ? "beta" : "alpha",
+                planPath: idx == 6 ? "beta/plan.yaml" : "alpha/plan.yaml",
+                planLine: UInt32(idx + 2)
+            )
+        }
+        let overview = HostOverviewInfo(
+            workspaces: [
+                WorkspaceOverviewInfo(id: "domain", path: "/tmp/d", role: .l2Interactive, parent: nil),
+            ],
+            tasks: tasks,
             sessions: [],
             pendingDispatches: [],
             batches: [],
@@ -873,32 +848,38 @@ struct SidebarAndControlsTests {
 
         let store = AppStore()
         store.applyOverview(overview)
-        let l3Section = store.sidebarSections[2]
-        #expect(l3Section.l3Entries.count == 3)
+        let pending = store.pendingSignOffTasks
+        #expect(pending.map(\.taskId) == ["T-SIGN"])
+        let node = try #require(pending.first)
+        #expect(node.project == "beta")
+        #expect(node.planPath == "beta/plan.yaml")
+        #expect(node.planLine == 8)
+        #expect(node.canSignOff)
+        #expect(node.tooltip.contains("plan.yaml"))
+        #expect(!node.tooltip.contains("右侧"))
+        #expect(!node.tooltip.contains("左侧"))
 
-        guard case let .group(domainGroup) = l3Section.l3Entries[0] else {
-            Issue.record("Expected grouped entry for domain")
-            return
+        store.signOffTask(workspace: node.workspace, taskId: node.taskId)
+        #expect(store.pendingSignOffTasks.isEmpty)
+        #expect(store.toastMessage == L10n.string("toast.human_signed_off"))
+
+        // Also confirm host-backed signOffTask dispatches recordHumanEvent(.humanSignedOff).
+        let stubHost = StubTestHostHandle()
+        stubHost.setOverview(overview)
+        let hostStore = AppStore()
+        hostStore.attachOpenedHost(
+            stubHost,
+            choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]),
+            initialOverview: overview
+        )
+        hostStore.signOffTask(workspace: "domain", taskId: "T-SIGN")
+        // Verify offline-less stub receives the exact humanSignedOff payload.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while stubHost.recordedHumanEvents.isEmpty && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(15))
         }
-        #expect(domainGroup.parent == "domain")
-        #expect(domainGroup.workspaces.map(\.id) == ["domain/alpha", "domain/beta"])
-        #expect(domainGroup.workspaces.map(\.displayName) == ["alpha", "beta"])
-
-        guard case let .workspace(soloWs) = l3Section.l3Entries[1] else {
-            Issue.record("Expected flat entry for solo/one")
-            return
-        }
-        #expect(soloWs.displayName == "solo/one")
-
-        guard case let .workspace(standaloneWs) = l3Section.l3Entries[2] else {
-            Issue.record("Expected flat entry for standalone")
-            return
-        }
-        #expect(standaloneWs.displayName == "standalone")
-
-        store.toggleL3GroupCollapsed("domain")
-        store.applyOverview(overview)
-        #expect(store.collapsedL3Groups.contains("domain"))
+        #expect(stubHost.recordedHumanEvents == ["domain::T-SIGN::humanSignedOff"])
+        await hostStore.shutdown().value
     }
 
     @Test("Clicking a sidebar task opens plan.yaml at target line, falls back cleanly, and guards unsaved edits")
@@ -932,7 +913,7 @@ struct SidebarAndControlsTests {
                     workspace: "domain",
                     taskId: "T-01",
                     title: "Jump Target",
-                    derived: DerivedTaskStateInfo(status: .pending, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
+                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
                     project: "alpha",
                     planPath: "alpha/plan.yaml",
                     planLine: 2
@@ -941,7 +922,7 @@ struct SidebarAndControlsTests {
                     workspace: "domain",
                     taskId: "ORPHAN-1",
                     title: "Ledger Orphan",
-                    derived: DerivedTaskStateInfo(status: .completed, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
+                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
                     project: nil,
                     planPath: nil,
                     planLine: nil
@@ -950,7 +931,7 @@ struct SidebarAndControlsTests {
                     workspace: "domain",
                     taskId: "ESCAPE-1",
                     title: "Outside Path",
-                    derived: DerivedTaskStateInfo(status: .pending, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
+                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
                     project: nil,
                     planPath: "../\(outsideURL.lastPathComponent)",
                     planLine: 1
@@ -964,7 +945,8 @@ struct SidebarAndControlsTests {
         )
         store.applyOverview(overview)
 
-        let tasks = try #require(store.sidebarSections[1].workspaces.first?.tasks)
+        let tasks = store.pendingSignOffTasks
+        #expect(tasks.count == 3)
         await store.openTaskInInspectorAsync(tasks[0])
         #expect(store.rightInspectorVisible)
         #expect(store.inspector.mode == .source)
@@ -1084,6 +1066,7 @@ private final class StubTestHostHandle: AnulusHostHandle, @unchecked Sendable {
     private let lock = NSLock()
     private var submitHandler: (@Sendable (String, String) throws -> Void)?
     private var _saveTranscriptCallCount: Int = 0
+    private var _recordedHumanEvents: [String] = []
 
     init() {
         super.init(noHandle: .init())
@@ -1095,6 +1078,10 @@ private final class StubTestHostHandle: AnulusHostHandle, @unchecked Sendable {
 
     var saveTranscriptCallCount: Int {
         lock.withLock { _saveTranscriptCallCount }
+    }
+
+    var recordedHumanEvents: [String] {
+        lock.withLock { _recordedHumanEvents }
     }
 
     func resetSaveCount() {
@@ -1202,5 +1189,17 @@ private final class StubTestHostHandle: AnulusHostHandle, @unchecked Sendable {
     override func saveSessionTranscript(sessionId: String, json: String) throws {
         lock.withLock { _saveTranscriptCallCount += 1 }
         try checkOperation()
+    }
+
+    override func recordHumanEvent(
+        workspace: String,
+        taskId: String,
+        kind: EventKindInfo,
+        reportPath: String?,
+        artifactVersion: String?,
+        summary: String
+    ) throws -> String {
+        lock.withLock { _recordedHumanEvents.append("\(workspace)::\(taskId)::\(kind)") }
+        return "evt-signoff"
     }
 }

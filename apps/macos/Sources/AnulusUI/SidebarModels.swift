@@ -111,41 +111,11 @@ public struct SidebarTaskNode: Identifiable, Equatable, Sendable {
     public let tooltip: String
 }
 
-public struct SidebarTaskGroup: Identifiable, Equatable, Sendable {
-    public var id: String { project ?? "__root__" }
-    public let project: String?
-    public let tasks: [SidebarTaskNode]
-}
-
 public struct SidebarWorkspaceNode: Identifiable, Equatable, Sendable {
     public var id: String { workspace.id }
     public let workspace: WorkspaceOverviewInfo
     public let displayName: String
     public let sessions: [SidebarSessionNode]
-    public let tasks: [SidebarTaskNode]
-    public let activeTasks: [SidebarTaskNode]
-    public let completedTasks: [SidebarTaskNode]
-    public let activeTaskGroups: [SidebarTaskGroup]
-    public let completedTaskGroups: [SidebarTaskGroup]
-    public let hasTaskAttention: Bool
-}
-
-public struct SidebarWorkspaceGroup: Identifiable, Equatable, Sendable {
-    public var id: String { parent }
-    public let parent: String
-    public let workspaces: [SidebarWorkspaceNode]
-}
-
-public enum SidebarL3Entry: Identifiable, Equatable, Sendable {
-    case workspace(SidebarWorkspaceNode)
-    case group(SidebarWorkspaceGroup)
-
-    public var id: String {
-        switch self {
-        case let .workspace(node): return "ws::\(node.id)"
-        case let .group(group): return "grp::\(group.id)"
-        }
-    }
 }
 
 public struct SidebarTierSection: Identifiable, Equatable, Sendable {
@@ -153,10 +123,10 @@ public struct SidebarTierSection: Identifiable, Equatable, Sendable {
     public let role: RoleInfo
     public let title: String
     public let workspaces: [SidebarWorkspaceNode]
-    public let l3Entries: [SidebarL3Entry]
 }
 
-/// Projects `HostOverviewInfo` into the calm three-tier sidebar tree with semantic batch grouping.
+/// Projects `HostOverviewInfo` into the minimalist unified three-tier sidebar tree
+/// and top-level pending sign-off notifications.
 public enum SidebarProjection {
     public static func buildSections(from overview: HostOverviewInfo) -> [SidebarTierSection] {
         let tiers: [(RoleInfo, String)] = [
@@ -165,66 +135,50 @@ public enum SidebarProjection {
             (.l3, L10n.string("sidebar.tier.l3")),
         ]
         return tiers.map { role, title in
-            let rawWorkspaces = overview.workspaces.filter { $0.role == role }
-            if role == .l3 {
-                var parentCounts: [String: Int] = [:]
-                for ws in rawWorkspaces {
-                    if let parent = ws.parent {
-                        parentCounts[parent, default: 0] += 1
-                    }
-                }
-                let built = rawWorkspaces.map { ws -> SidebarWorkspaceNode in
-                    let shouldStrip = ws.parent.flatMap { parentCounts[$0] }.map { $0 >= 2 } ?? false
-                    let displayName = shouldStrip
-                        ? stripParentPrefix(ws.id, parent: ws.parent)
-                        : ws.id
-                    return buildWorkspace(ws, displayName: displayName, overview: overview)
-                }
-                var entries: [SidebarL3Entry] = []
-                var emittedGroups: Set<String> = []
-                for node in built {
-                    if let parent = node.workspace.parent, (parentCounts[parent] ?? 0) >= 2 {
-                        if emittedGroups.insert(parent).inserted {
-                            let members = built.filter { $0.workspace.parent == parent }
-                            entries.append(.group(SidebarWorkspaceGroup(parent: parent, workspaces: members)))
-                        }
-                    } else {
-                        entries.append(.workspace(node))
-                    }
-                }
-                return SidebarTierSection(role: role, title: title, workspaces: built, l3Entries: entries)
-            }
-            let workspaces = rawWorkspaces.map { buildWorkspace($0, displayName: $0.id, overview: overview) }
-            return SidebarTierSection(role: role, title: title, workspaces: workspaces, l3Entries: [])
+            let workspaces = overview.workspaces
+                .filter { $0.role == role }
+                .map { buildWorkspace($0, overview: overview) }
+            return SidebarTierSection(role: role, title: title, workspaces: workspaces)
         }
     }
 
-    private static func stripParentPrefix(_ id: String, parent: String?) -> String {
-        guard let parent, !parent.isEmpty else { return id }
-        let prefix = parent.hasSuffix("/") ? parent : "\(parent)/"
-        guard id.hasPrefix(prefix) else { return id }
-        let trimmed = String(id.dropFirst(prefix.count))
-        return trimmed.isEmpty ? id : trimmed
-    }
-
-    private static func groupTasks(_ tasks: [SidebarTaskNode]) -> [SidebarTaskGroup] {
-        var order: [String?] = []
-        var grouped: [String?: [SidebarTaskNode]] = [:]
-        for task in tasks {
-            if grouped[task.project] == nil {
-                order.append(task.project)
-                grouped[task.project] = []
+    public static func pendingSignOffTasks(from overview: HostOverviewInfo) -> [SidebarTaskNode] {
+        var idCounts: [String: Int] = [:]
+        return overview.tasks
+            .filter { $0.derived.status == .needsHuman }
+            .map { task -> SidebarTaskNode in
+                let label = task.derived.awaitingApproval
+                    ? L10n.string("status.approval")
+                    : localizedTaskStatus(task.derived.status)
+                var tipParts = [task.taskId, task.title, label]
+                if let planPath = task.planPath, !planPath.isEmpty {
+                    tipParts.append(L10n.string("task.open_plan_hint"))
+                }
+                let tip = tipParts.joined(separator: " · ")
+                let baseId = "\(task.workspace)::\(task.project ?? "")::\(task.planPath ?? "")::\(task.planLine.map(String.init) ?? "")::\(task.taskId)"
+                let seq = idCounts[baseId, default: 0]
+                idCounts[baseId] = seq + 1
+                let nodeId = seq == 0 ? baseId : "\(baseId)#\(seq)"
+                return SidebarTaskNode(
+                    id: nodeId,
+                    workspace: task.workspace,
+                    taskId: task.taskId,
+                    title: task.title,
+                    status: task.derived.status,
+                    awaitingApproval: task.derived.awaitingApproval,
+                    canSignOff: true,
+                    needsAttention: true,
+                    project: task.project,
+                    planPath: task.planPath,
+                    planLine: task.planLine,
+                    statusLabel: label,
+                    tooltip: tip
+                )
             }
-            grouped[task.project]?.append(task)
-        }
-        return order.map { key in
-            SidebarTaskGroup(project: key, tasks: grouped[key] ?? [])
-        }
     }
 
     private static func buildWorkspace(
         _ workspace: WorkspaceOverviewInfo,
-        displayName: String,
         overview: HostOverviewInfo
     ) -> SidebarWorkspaceNode {
         var workspaceSessions = overview.sessions.filter { $0.workspace == workspace.id }
@@ -245,55 +199,10 @@ public enum SidebarProjection {
             buildSessionNode(session, overview: overview, isChild: false, includeChildren: parentIDs.contains(session.sessionId))
         }
 
-        var idCounts: [String: Int] = [:]
-        let tasks = overview.tasks
-            .filter { $0.workspace == workspace.id }
-            .map { task -> SidebarTaskNode in
-                let label = task.derived.awaitingApproval
-                    ? L10n.string("status.approval")
-                    : localizedTaskStatus(task.derived.status)
-                var tipParts = [task.taskId, task.title, label]
-                if let planPath = task.planPath, !planPath.isEmpty {
-                    tipParts.append(L10n.string("task.open_plan_hint"))
-                }
-                let tip = tipParts.joined(separator: " · ")
-                let needsAttention = task.derived.awaitingApproval
-                    || task.derived.status == .needsHuman
-                    || task.derived.status == .rework
-                    || task.derived.status == .blocked
-                let baseId = "\(task.workspace)::\(task.project ?? "")::\(task.planPath ?? "")::\(task.planLine.map(String.init) ?? "")::\(task.taskId)"
-                let seq = idCounts[baseId, default: 0]
-                idCounts[baseId] = seq + 1
-                let nodeId = seq == 0 ? baseId : "\(baseId)#\(seq)"
-                return SidebarTaskNode(
-                    id: nodeId,
-                    workspace: task.workspace,
-                    taskId: task.taskId,
-                    title: task.title,
-                    status: task.derived.status,
-                    awaitingApproval: task.derived.awaitingApproval,
-                    canSignOff: task.derived.status == .needsHuman,
-                    needsAttention: needsAttention,
-                    project: task.project,
-                    planPath: task.planPath,
-                    planLine: task.planLine,
-                    statusLabel: label,
-                    tooltip: tip
-                )
-            }
-        let activeTasks = tasks.filter { $0.status != .completed }
-        let completedTasks = tasks.filter { $0.status == .completed }
-
         return SidebarWorkspaceNode(
             workspace: workspace,
-            displayName: displayName,
-            sessions: sessionNodes,
-            tasks: tasks,
-            activeTasks: activeTasks,
-            completedTasks: completedTasks,
-            activeTaskGroups: groupTasks(activeTasks),
-            completedTaskGroups: groupTasks(completedTasks),
-            hasTaskAttention: activeTasks.contains(where: \.needsAttention)
+            displayName: workspace.id,
+            sessions: sessionNodes
         )
     }
 

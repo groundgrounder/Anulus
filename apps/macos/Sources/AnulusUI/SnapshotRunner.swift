@@ -402,7 +402,6 @@ public enum SnapshotRunner {
                 WorkspaceOverviewInfo(id: "global", path: baseDir.path, role: .l1, parent: nil),
                 WorkspaceOverviewInfo(id: "workspace-app", path: wsApp.path, role: .l2Interactive, parent: "global"),
                 WorkspaceOverviewInfo(id: "workspace-app/checkout", path: wsCheckout.path, role: .l3, parent: "workspace-app"),
-                WorkspaceOverviewInfo(id: "workspace-app/core", path: wsApp.path, role: .l3, parent: "workspace-app"),
             ],
             tasks: [
                 TaskOverviewInfo(

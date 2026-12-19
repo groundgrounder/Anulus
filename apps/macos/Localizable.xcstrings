@@ -1571,30 +1571,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "统计" } }
       }
     },
-    "sidebar.tasks.header": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Tasks" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "任务" } }
-      }
-    },
-    "sidebar.tasks.hide_completed": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Hide Completed" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "隐藏已完成" } }
-      }
-    },
-    "sidebar.tasks.root": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Workspace Root" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "根级" } }
-      }
-    },
-    "sidebar.tasks.show_completed": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Show Completed (%lld)" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "显示已完成（%lld）" } }
-      }
-    },
     "sidebar.tier.l1": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Level 1" } },
@@ -1617,6 +1593,18 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "%lld unread receipts" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "%lld 条未读回执" } }
+      }
+    },
+    "sidebar.workspace.collapse": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Collapse Sessions" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "收起会话" } }
+      }
+    },
+    "sidebar.workspace.expand": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Expand Sessions" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "展开会话" } }
       }
     },
     "stats.cost.actual": {
@@ -2114,13 +2102,19 @@
     "task.sign_off": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Sign Off" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "人工签收" } }
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "签收" } }
       }
     },
     "task.sign_off_summary": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "User confirmed task completion" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "用户确认任务已完成" } }
+      }
+    },
+    "task.view_plan": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "View Plan" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "查看计划" } }
       }
     },
     "toast.copied": {
