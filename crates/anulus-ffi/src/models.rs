@@ -284,6 +284,9 @@ pub struct TaskOverviewInfo {
     pub task_id: String,
     pub title: String,
     pub derived: DerivedTaskStateInfo,
+    pub project: Option<String>,
+    pub plan_path: Option<String>,
+    pub plan_line: Option<u32>,
 }
 
 impl TaskOverviewInfo {
@@ -293,6 +296,9 @@ impl TaskOverviewInfo {
             task_id: value.task_id,
             title: filter.text(value.title),
             derived: value.derived.into(),
+            project: value.project.map(|item| filter.text(item)),
+            plan_path: value.plan_path.map(|item| filter.text(item)),
+            plan_line: value.plan_line,
         }
     }
 }

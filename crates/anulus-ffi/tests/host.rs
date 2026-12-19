@@ -623,3 +623,50 @@ fn ffi_redacts_engine_identifiers_and_requested_models() {
         Some("engine-[redacted]")
     );
 }
+
+#[test]
+fn ffi_overview_propagates_and_scrubs_task_plan_metadata() {
+    let fixture = Fixture::new();
+    let ws = fixture.root.join(WORKSPACE);
+    let sub_name = format!("alpha-{ENGINE_VALUE}");
+    let sub = ws.join(&sub_name);
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(
+        sub.join("plan.yaml"),
+        "tasks:\n  - id: T-01\n    stage: Subproject Task\n",
+    )
+    .unwrap();
+    let plain = ws.join("beta");
+    fs::create_dir_all(&plain).unwrap();
+    fs::write(
+        plain.join("plan.yaml"),
+        "tasks:\n  - id: T-02\n    name: Plain Task\n",
+    )
+    .unwrap();
+
+    let host = fixture.host();
+    let overview = host.overview().unwrap();
+    let plain_task = overview
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "T-02")
+        .unwrap();
+    assert_eq!(plain_task.project.as_deref(), Some("beta"));
+    assert_eq!(plain_task.plan_path.as_deref(), Some("beta/plan.yaml"));
+    assert_eq!(plain_task.plan_line, Some(2));
+    assert_eq!(plain_task.title, "Plain Task");
+
+    let secret_task = overview
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "T-01")
+        .unwrap();
+    assert_eq!(secret_task.project.as_deref(), Some("alpha-[redacted]"));
+    assert_eq!(
+        secret_task.plan_path.as_deref(),
+        Some("alpha-[redacted]/plan.yaml")
+    );
+    assert_eq!(secret_task.plan_line, Some(2));
+    assert!(!format!("{secret_task:?}").contains(ENGINE_VALUE));
+    host.close_host();
+}
