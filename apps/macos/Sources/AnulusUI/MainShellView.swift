@@ -50,10 +50,8 @@ public struct MainShellView: View {
                         onExternalOpen: { store.openCurrentFileExternally() },
                         onCollapseInspector: { store.rightInspectorVisible = false },
                         onOpenLink: { dest in
-                            store.openWorkspaceLink(
-                                dest,
-                                relativeTo: store.inspector.document?.url.deletingLastPathComponent().path
-                            )
+                            let baseDir = store.inspector.document?.url.deletingLastPathComponent().path
+                            Task { await store.openWorkspaceLink(dest, relativeTo: baseDir) }
                         },
                         onCopiedCode: { store.showToast(L10n.string("toast.copied")) }
                     )

@@ -62,6 +62,12 @@ public struct PlainMonospacedEditor: NSViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, NSTextViewDelegate {
+        let editorUndoManager = UndoManager()
+
+        public func undoManager(for view: NSTextView) -> UndoManager? {
+            editorUndoManager
+        }
+
         var parent: PlainMonospacedEditor
         weak var textView: NSTextView?
 
@@ -840,6 +846,7 @@ public struct SettingsView: View {
                             text: envUnsetBinding,
                             accessibilityLabel: L10n.string("settings.tool.env_unset")
                         )
+                        .id(draft.id)
                         .frame(height: 62)
                         .background(
                             RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)

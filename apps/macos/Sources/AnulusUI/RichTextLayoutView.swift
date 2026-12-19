@@ -446,7 +446,7 @@ public struct RichTextParagraphView: NSViewRepresentable {
     }
 
     public func makeNSView(context: Context) -> RichParagraphTextView {
-        let storage = NSTextStorage()
+        let storage = context.coordinator.textStorage
         let layoutManager = NSLayoutManager()
         let container = NSTextContainer(size: NSSize(width: 480, height: CGFloat.greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
@@ -499,6 +499,7 @@ public struct RichTextParagraphView: NSViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, NSTextViewDelegate {
+        let textStorage = NSTextStorage()
         var parent: RichTextParagraphView
         private var lastRenderKey: RenderKey?
 

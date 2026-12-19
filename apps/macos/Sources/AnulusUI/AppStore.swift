@@ -447,10 +447,10 @@ public final class AppStore {
         inspector.requestBrowseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
     }
 
-    public func openWorkspaceLink(_ destination: String, relativeTo baseDirOverride: String? = nil) {
+    public func openWorkspaceLink(_ destination: String, relativeTo baseDirOverride: String? = nil) async {
         let baseDir = baseDirOverride ?? activeSessionOverview?.cwd ?? inspector.rootURL?.path
         rightInspectorVisible = true
-        if !inspector.openLink(
+        if await !inspector.openLink(
             destination: destination,
             baseDir: baseDir,
             homeDir: launchOptions.homeDir,
@@ -460,8 +460,11 @@ public final class AppStore {
         }
     }
 
-    public func saveInspectedFile() {
-        _ = inspector.saveCurrentDocument()
+    public func saveInspectedFile() async {
+        guard inspector.canSave else { return }
+        if await !inspector.saveCurrentDocument(), !rightInspectorVisible || inspector.mode == .preview {
+            showToast(inspector.saveErrorMessage ?? L10n.string("inspector.conflict.message"))
+        }
     }
 
     public func openCurrentFileExternally() {

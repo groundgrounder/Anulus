@@ -101,9 +101,6 @@ public struct CenterPaneView: View {
             ChatEscapeAnchor(router: escapeRouter, store: store)
                 .ignoresSafeArea(edges: .top)
         }
-        .background {
-            WindowUndoSessionResetter(sessionId: store.activeSessionId)
-        }
     }
 
     // MARK: - Soft-Edged Pure-Icon Topbar
@@ -256,7 +253,7 @@ public struct CenterPaneView: View {
                 session: session,
                 dark: dark,
                 increasedContrast: increasedContrast,
-                onOpenLink: { dest in store.openWorkspaceLink(dest) },
+                onOpenLink: { dest in Task { await store.openWorkspaceLink(dest) } },
                 onCopied: { store.showToast(L10n.string("toast.copied")) }
             )
             .id(session.sessionId)
@@ -904,37 +901,5 @@ private struct DockedComposerView: View {
         .help(label)
         .accessibilityLabel(label)
         .accessibilityIdentifier("composer-send-stop-button")
-    }
-}
-
-private final class PassiveUndoResetAnchorView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-/// Clears the hosting window's `UndoManager` whenever the active session changes so
-/// Cmd+Z in a newly selected session never replays edits from a prior session.
-private struct WindowUndoSessionResetter: NSViewRepresentable {
-    let sessionId: String?
-
-    @MainActor
-    final class Coordinator {
-        var lastSessionId: String?
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = PassiveUndoResetAnchorView(frame: .zero)
-        view.setAccessibilityElement(false)
-        context.coordinator.lastSessionId = sessionId
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        guard context.coordinator.lastSessionId != sessionId else { return }
-        context.coordinator.lastSessionId = sessionId
-        nsView.window?.undoManager?.removeAllActions()
     }
 }

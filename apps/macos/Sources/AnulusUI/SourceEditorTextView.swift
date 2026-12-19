@@ -13,6 +13,7 @@ public struct SourceEditorTextView: NSViewRepresentable {
     let scrollRequestCounter: Int
     let dark: Bool
     let increasedContrast: Bool
+    let onCompositionChanged: (UUID, Bool) -> Void
     let onSave: () -> Void
 
     public init(
@@ -23,6 +24,7 @@ public struct SourceEditorTextView: NSViewRepresentable {
         scrollRequestCounter: Int,
         dark: Bool,
         increasedContrast: Bool,
+        onCompositionChanged: @escaping (UUID, Bool) -> Void = { _, _ in },
         onSave: @escaping () -> Void
     ) {
         self._text = text
@@ -32,6 +34,7 @@ public struct SourceEditorTextView: NSViewRepresentable {
         self.scrollRequestCounter = scrollRequestCounter
         self.dark = dark
         self.increasedContrast = increasedContrast
+        self.onCompositionChanged = onCompositionChanged
         self.onSave = onSave
     }
 
@@ -88,6 +91,9 @@ public struct SourceEditorTextView: NSViewRepresentable {
         textView.darkTheme = dark
         textView.setAccessibilityLabel(L10n.string("inspector.editor.accessibility_label"))
         textView.setAccessibilityIdentifier("inspector-source-editor")
+        textView.onMarkedTextChanged = { [weak coordinator = context.coordinator] in
+            coordinator?.syncComposition()
+        }
         textView.onSaveShortcut = { [weak coordinator = context.coordinator] in
             coordinator?.triggerSave()
         }
@@ -154,8 +160,10 @@ public struct SourceEditorTextView: NSViewRepresentable {
         if loadChanged {
             coordinator.lastLoadToken = documentLoadToken
             coordinator.isProgrammaticUpdate = true
+            textView.unmarkText()
             textView.string = text
-            textView.undoManager?.removeAllActions()
+            coordinator.editorUndoManager.removeAllActions()
+            coordinator.wasComposing = false
             coordinator.isProgrammaticUpdate = false
             coordinator.applySyntaxHighlightingImmediate()
             coordinator.rulerView?.needsDisplay = true
@@ -181,8 +189,21 @@ public struct SourceEditorTextView: NSViewRepresentable {
         }
     }
 
+    public static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        guard let textView = coordinator.textView else { return }
+        textView.onMarkedTextChanged = nil
+        textView.delegate = nil
+        if coordinator.wasComposing {
+            let token = coordinator.lastLoadToken
+            let onCompositionChanged = coordinator.parent.onCompositionChanged
+            DispatchQueue.main.async { onCompositionChanged(token, false) }
+        }
+    }
+
     @MainActor
     public final class Coordinator: NSObject, NSTextViewDelegate {
+        let editorUndoManager = UndoManager()
+        var wasComposing = false
         var parent: SourceEditorTextView
         weak var textView: SourceEditorNSTextView?
         weak var scrollView: NSScrollView?
@@ -210,8 +231,22 @@ public struct SourceEditorTextView: NSViewRepresentable {
             highlightTask?.cancel()
         }
 
+        public func undoManager(for view: NSTextView) -> UndoManager? {
+            editorUndoManager
+        }
+
+        func syncComposition() {
+            guard !isProgrammaticUpdate, let textView else { return }
+            let marked = textView.hasMarkedText()
+            guard marked != wasComposing else { return }
+            wasComposing = marked
+            if !marked { parent.text = textView.string }
+            parent.onCompositionChanged(lastLoadToken, marked)
+        }
+
         public func textDidChange(_ notification: Notification) {
             guard !isProgrammaticUpdate, let textView else { return }
+            syncComposition()
             if !textView.hasMarkedText() {
                 parent.text = textView.string
             }
@@ -220,7 +255,8 @@ public struct SourceEditorTextView: NSViewRepresentable {
         }
 
         func triggerSave() {
-            if let textView, !textView.hasMarkedText(), parent.text != textView.string {
+            guard let textView, !textView.hasMarkedText() else { return }
+            if parent.text != textView.string {
                 parent.text = textView.string
             }
             parent.onSave()
@@ -309,6 +345,17 @@ public final class SourceEditorNSTextView: NSTextView {
     public var highlightedLine: Int?
     public var darkTheme: Bool = false
     public var onSaveShortcut: (() -> Void)?
+    var onMarkedTextChanged: (() -> Void)?
+
+    public override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        onMarkedTextChanged?()
+    }
+
+    public override func unmarkText() {
+        super.unmarkText()
+        onMarkedTextChanged?()
+    }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.type == .keyDown,
@@ -413,13 +460,27 @@ public final class LineNumberRulerView: NSView {
         let seamWidth: CGFloat = increasedContrast ? 1.0 : 0.5
         NSRect(x: bounds.maxX - seamWidth, y: dirtyRect.minY, width: seamWidth, height: dirtyRect.height).fill()
 
-        let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: textView.visibleRect, in: container)
-        let firstChar = layoutManager.characterIndexForGlyph(at: visibleGlyphRange.location)
         let nsText = textView.string as NSString
         let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         let normalColor = NSColor.tertiaryLabelColor
         let activeColor = NSColor.controlAccentColor
 
+        let originY = textView.textContainerOrigin.y
+        let visibleRect = textView.visibleRect
+        let visibleTop = visibleRect.minY
+        if nsText.length == 0 {
+            drawLineNumber(1, y: originY - visibleTop, height: 16, font: font, color: highlightedLine == 1 ? activeColor : normalColor)
+            return
+        }
+
+        let fullWidth = NSRect(
+            x: 0, y: max(0, visibleTop - originY),
+            width: max(bounds.width, visibleRect.maxX), height: visibleRect.height
+        )
+        let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: fullWidth, in: container)
+        guard visibleGlyphRange.location != NSNotFound else { return }
+        let firstChar = visibleGlyphRange.length == 0
+            ? nsText.length : layoutManager.characterIndexForGlyph(at: visibleGlyphRange.location)
         // Count lines preceding the first visible character.
         var lineNumber = 1
         var scanIdx = 0
@@ -429,14 +490,6 @@ public final class LineNumberRulerView: NSView {
             if next <= scanIdx { break }
             scanIdx = next
             lineNumber += 1
-        }
-
-        let originY = textView.textContainerOrigin.y
-        let visibleTop = textView.visibleRect.minY
-
-        if nsText.length == 0 {
-            drawLineNumber(1, y: originY - visibleTop, height: 16, font: font, color: highlightedLine == 1 ? activeColor : normalColor)
-            return
         }
 
         var charIndex = firstChar

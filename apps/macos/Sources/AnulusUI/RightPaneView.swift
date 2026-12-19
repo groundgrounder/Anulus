@@ -53,14 +53,14 @@ public struct RightPaneView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 if Task.isCancelled { break }
-                _ = inspector.checkForExternalChanges()
+                _ = await inspector.checkForExternalChanges()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            _ = inspector.checkForExternalChanges()
+            Task { await inspector.checkForExternalChanges() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            _ = inspector.checkForExternalChanges()
+            Task { await inspector.checkForExternalChanges() }
         }
         .alert(
             L10n.string("inspector.unsaved.title"),
@@ -69,18 +69,19 @@ public struct RightPaneView: View {
                 set: { presented in
                     if !presented { inspector.cancelPendingAction() }
                 }
-            )
-        ) {
+            ),
+            presenting: inspector.pendingUnsavedAction
+        ) { action in
             Button(L10n.string("action.save")) {
-                inspector.resolvePendingAction(saveFirst: true)
+                Task { await inspector.resolvePendingAction(action, saveFirst: true) }
             }
             Button(L10n.string("action.discard"), role: .destructive) {
-                inspector.resolvePendingAction(saveFirst: false)
+                Task { await inspector.resolvePendingAction(action, saveFirst: false) }
             }
             Button(L10n.string("action.cancel"), role: .cancel) {
                 inspector.cancelPendingAction()
             }
-        } message: {
+        } message: { _ in
             Text(L10n.string("inspector.unsaved.message"))
         }
     }
@@ -118,7 +119,7 @@ public struct RightPaneView: View {
                             label: isSource ? L10n.string("inspector.read_preview") : L10n.string("inspector.edit_source"),
                             accessibilityID: "inspector-mode-toggle"
                         ) {
-                            inspector.togglePreviewAndSource()
+                            Task { await inspector.togglePreviewAndSource() }
                         }
                         GlassCapsuleIconButton(
                             systemImage: "arrow.up.forward.square",
@@ -184,7 +185,7 @@ public struct RightPaneView: View {
                             dark: dark,
                             increasedContrast: increasedContrast
                         ) {
-                            inspector.requestOpenEntry(entry)
+                            Task { await inspector.requestOpenEntry(entry) }
                         }
                     }
                 }
@@ -222,10 +223,7 @@ public struct RightPaneView: View {
                             )
                         } else if !text.isEmpty {
                             ScrollView(.horizontal, showsIndicators: true) {
-                                Text(SyntaxHighlighterBridge.attributedCode(text, language: doc.language, dark: dark))
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                SourcePreviewText(source: text, language: doc.language, dark: dark)
                             }
                         }
                     }
@@ -274,7 +272,7 @@ public struct RightPaneView: View {
                         Spacer(minLength: 4)
 
                         Button(L10n.string("action.save")) {
-                            _ = inspector.saveCurrentDocument()
+                            Task { await inspector.saveCurrentDocument() }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
@@ -338,8 +336,16 @@ public struct RightPaneView: View {
                         scrollRequestCounter: inspector.scrollRequestCounter,
                         dark: dark,
                         increasedContrast: increasedContrast,
+                        onCompositionChanged: { token, composing in
+                            if inspector.documentLoadToken == token {
+                                inspector.isComposingText = composing
+                                if !composing && inspector.hasExternalConflict {
+                                    Task { await inspector.checkForExternalChanges() }
+                                }
+                            }
+                        },
                         onSave: {
-                            _ = inspector.saveCurrentDocument()
+                            Task { await inspector.saveCurrentDocument() }
                         }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -365,14 +371,14 @@ public struct RightPaneView: View {
 
             HStack(spacing: 8) {
                 Button(L10n.string("inspector.conflict.reload")) {
-                    inspector.reloadFromDisk()
+                    Task { await inspector.reloadFromDisk() }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .accessibilityIdentifier("inspector-conflict-reload")
 
                 Button(L10n.string("inspector.conflict.overwrite")) {
-                    _ = inspector.overwriteSave()
+                    Task { await inspector.overwriteSave() }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -409,6 +415,40 @@ public struct RightPaneView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ChromePalette.canvasBackground(dark: dark))
+    }
+}
+
+private struct SourcePreviewText: View {
+    private struct Input: Equatable, Sendable {
+        let source: String
+        let language: String?
+        let dark: Bool
+    }
+
+    let source: String
+    let language: String?
+    let dark: Bool
+    @State private var highlighted: (input: Input, text: AttributedString)?
+
+    var body: some View {
+        let input = Input(source: source, language: language, dark: dark)
+        Group {
+            if let highlighted, highlighted.input == input {
+                Text(highlighted.text)
+            } else {
+                Text(source)
+            }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: input) {
+            let text = await Task.detached(priority: .utility) {
+                SyntaxHighlighterBridge.attributedCode(input.source, language: input.language, dark: input.dark)
+            }.value
+            guard !Task.isCancelled else { return }
+            highlighted = (input, text)
+        }
     }
 }
 

@@ -709,6 +709,22 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "阅读预览" } }
       }
     },
+    "inspector.save_baseline_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t verify the file on disk. Your edits are still open. Check the file and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核对磁盘上的文件，编辑内容仍保留。请检查文件后重试。"
+          }
+        }
+      }
+    },
     "inspector.select_workspace": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Select a workspace to browse files" } },

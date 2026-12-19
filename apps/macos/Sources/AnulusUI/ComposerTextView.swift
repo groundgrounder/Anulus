@@ -145,6 +145,12 @@ public struct ChatComposerTextView: NSViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, NSTextViewDelegate {
+        let editorUndoManager = UndoManager()
+
+        public func undoManager(for view: NSTextView) -> UndoManager? {
+            editorUndoManager
+        }
+
         var parent: ChatComposerTextView
         weak var textView: ComposerNSTextView?
         var lastFocusRequest: Int

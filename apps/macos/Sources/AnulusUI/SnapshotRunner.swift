@@ -21,7 +21,7 @@ public enum SnapshotRunner {
 
         let fixtureDir: URL?
         if let scene = store.launchOptions.inspectScene {
-            fixtureDir = applyShowcaseScene(scene, to: store)
+            fixtureDir = await applyShowcaseScene(scene, to: store)
         } else {
             fixtureDir = nil
         }
@@ -146,7 +146,7 @@ public enum SnapshotRunner {
 
     /// Populates a clean, secret-free offline showcase scene for deterministic Retina visual verification.
     @discardableResult
-    public static func applyShowcaseScene(_ scene: SnapshotScenePreset, to store: AppStore) -> URL {
+    public static func applyShowcaseScene(_ scene: SnapshotScenePreset, to store: AppStore) async -> URL {
         let baseDir = FileManager.default.temporaryDirectory
             .appending(path: "anulus-snapshot-fixture-\(UUID().uuidString)", directoryHint: .isDirectory)
         let wsApp = baseDir.appending(path: "workspace-app", directoryHint: .isDirectory)
@@ -557,11 +557,11 @@ public enum SnapshotRunner {
         case .verify:
             store.selectSession("sess-verify-1")
             store.inspector.browseWorkspace(path: wsCheckout.path, displayName: "workspace-app/checkout", switchToFiles: false)
-            store.inspector.openFile(at: busFile, line: 12, preferredMode: .source)
+            await store.inspector.openFile(at: busFile, line: 12, preferredMode: .source)
         case .editorConflict:
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsCheckout.path, displayName: "workspace-app/checkout", switchToFiles: false)
-            store.inspector.openFile(at: busFile, line: 12, preferredMode: .source)
+            await store.inspector.openFile(at: busFile, line: 12, preferredMode: .source)
             // Create a realistic local edit followed by an external on-disk change so both dirty indicator and conflict banner display.
             let localEdit = busContent.replacingOccurrences(
                 of: "const RETRY_DELAY: Duration = Duration::from_millis(15);",
@@ -573,11 +573,11 @@ public enum SnapshotRunner {
                 with: "const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);"
             )
             try? externalEdit.write(to: busFile, atomically: true, encoding: .utf8)
-            _ = store.inspector.checkForExternalChanges()
+            _ = await store.inspector.checkForExternalChanges()
         case .l2, .modelPopover, .historyPopover, .settings, .stats:
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: false)
-            store.inspector.openFile(at: specFile, line: nil, preferredMode: .preview)
+            await store.inspector.openFile(at: specFile, line: nil, preferredMode: .preview)
         }
         return baseDir
     }

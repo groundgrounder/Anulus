@@ -401,13 +401,13 @@ struct MarkdownEditorSettingsStatsTests {
         let inspector = FileInspectorStore()
         var openedLinks: [String] = []
         var copiedCount = 0
-        let onOpenLink: (String) -> Void = { dest in
+        let onOpenLink: (String) async -> Void = { dest in
             openedLinks.append(dest)
-            _ = inspector.openLink(destination: dest, baseDir: tempDir.path, homeDir: tempDir.path)
+            _ = await inspector.openLink(destination: dest, baseDir: tempDir.path, homeDir: tempDir.path)
         }
         let onCopiedCode: () -> Void = { copiedCount += 1 }
         let localTarget = try #require(foundLocalLink)
-        onOpenLink(localTarget)
+        await onOpenLink(localTarget)
         onCopiedCode()
         #expect(openedLinks == [localTarget])
         #expect(inspector.document?.displayName == "notes.md")
@@ -582,7 +582,7 @@ struct MarkdownEditorSettingsStatsTests {
     // MARK: - 3. Right-Pane Lightweight Source Editor & Conflict Detection
 
     @Test("Right-pane preview stays blank after clearing an unsaved draft")
-    func rightPanePreviewsEmptyUnsavedDraft() throws {
+    func rightPanePreviewsEmptyUnsavedDraft() async throws {
         let folder = FileManager.default.temporaryDirectory
             .appending(path: "anulus-empty-preview-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -593,12 +593,12 @@ struct MarkdownEditorSettingsStatsTests {
             let file = folder.appending(path: fileName)
             try original.write(to: file, atomically: true, encoding: .utf8)
             let inspector = FileInspectorStore()
-            inspector.openFile(at: file, line: nil, preferredMode: .source)
+            await inspector.openFile(at: file, line: nil, preferredMode: .source)
             let pane = RightPaneView(inspector: inspector, onExternalOpen: {})
             #expect(pane.previewText == original)
 
             inspector.draftText = ""
-            inspector.togglePreviewAndSource()
+            await inspector.togglePreviewAndSource()
 
             #expect(inspector.mode == .preview)
             #expect(inspector.isDirty)
@@ -632,7 +632,7 @@ struct MarkdownEditorSettingsStatsTests {
         var savedCount = 0
         inspector.onSaved = { savedCount += 1 }
         inspector.browseWorkspace(path: tempDir.path, displayName: "editor-ws")
-        inspector.openFile(at: sourceFile, line: 2, preferredMode: .source)
+        await inspector.openFile(at: sourceFile, line: 2, preferredMode: .source)
 
         #expect(inspector.mode == .source)
         #expect(inspector.document?.highlightedLine == 2)
@@ -660,7 +660,7 @@ struct MarkdownEditorSettingsStatsTests {
             scrollRequestCounter: 0,
             dark: false,
             increasedContrast: false,
-            onSave: { _ = inspector.saveCurrentDocument() }
+            onSave: { Task { await inspector.saveCurrentDocument() } }
         )
         let hosting = NSHostingView(rootView: editorRoot)
         hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
@@ -701,6 +701,7 @@ struct MarkdownEditorSettingsStatsTests {
             )
         )
         #expect(editorView.performKeyEquivalent(with: cmdSEvent))
+        try await waitUntilAsync { savedCount == 1 }
         #expect(!inspector.isDirty)
         #expect(savedCount == 1)
         let diskSaved = try String(contentsOf: sourceFile, encoding: .utf8)
@@ -709,7 +710,7 @@ struct MarkdownEditorSettingsStatsTests {
         // 1. External modification while clean -> silent reload without conflict banner.
         let externalCleanText = "fn external_v1() {}\nfn two() {}\n"
         try externalCleanText.write(to: sourceFile, atomically: true, encoding: .utf8)
-        let cleanResult = inspector.checkForExternalChanges()
+        let cleanResult = await inspector.checkForExternalChanges()
         #expect(cleanResult == .silentlyReloaded)
         #expect(inspector.draftText == externalCleanText)
         #expect(inspector.document?.text == externalCleanText)
@@ -721,12 +722,12 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(inspector.isDirty)
         let externalDirtyA = "fn external_v2() {}\n"
         try externalDirtyA.write(to: sourceFile, atomically: true, encoding: .utf8)
-        let conflictResult = inspector.checkForExternalChanges()
+        let conflictResult = await inspector.checkForExternalChanges()
         #expect(conflictResult == .conflictDetected)
         #expect(inspector.hasExternalConflict)
         #expect(try String(contentsOf: sourceFile, encoding: .utf8) == externalDirtyA)
 
-        inspector.reloadFromDisk()
+        await inspector.reloadFromDisk()
         #expect(inspector.draftText == externalDirtyA)
         #expect(inspector.document?.text == externalDirtyA)
         #expect(!inspector.isDirty)
@@ -738,12 +739,12 @@ struct MarkdownEditorSettingsStatsTests {
         let externalDirtyB = "fn external_v3() {}\n"
         try externalDirtyB.write(to: sourceFile, atomically: true, encoding: .utf8)
 
-        let normalSaveSucceeded = inspector.saveCurrentDocument(forceOverwrite: false)
+        let normalSaveSucceeded = await inspector.saveCurrentDocument(forceOverwrite: false)
         #expect(!normalSaveSucceeded)
         #expect(inspector.hasExternalConflict)
         #expect(try String(contentsOf: sourceFile, encoding: .utf8) == externalDirtyB)
 
-        let overwriteSucceeded = inspector.overwriteSave()
+        let overwriteSucceeded = await inspector.overwriteSave()
         #expect(overwriteSucceeded)
         #expect(!inspector.hasExternalConflict)
         #expect(!inspector.isDirty)
@@ -761,15 +762,15 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(inspector.pendingUnsavedAction == nil)
 
         inspector.requestNavigateBack()
-        inspector.resolvePendingAction(saveFirst: false)
+        await inspector.resolvePendingAction(saveFirst: false)
         #expect(inspector.mode == .files)
         #expect(!inspector.isDirty)
 
         // 5. 2 MB size cap and non-UTF-8 read-only error fallback.
-        inspector.openFile(at: hugeFile, line: nil, preferredMode: .source)
+        await inspector.openFile(at: hugeFile, line: nil, preferredMode: .source)
         #expect(inspector.errorMessage == L10n.string("inspector.file_too_large"))
 
-        inspector.openFile(at: binaryFile, line: nil, preferredMode: .source)
+        await inspector.openFile(at: binaryFile, line: nil, preferredMode: .source)
         #expect(inspector.errorMessage == L10n.string("inspector.file_read_error"))
     }
 

@@ -266,7 +266,7 @@ struct SidebarAndControlsTests {
     }
 
     @Test("FileInspectorStore opens workspace paths with line highlight and enforces 2 MB limit")
-    func fileInspectorPathJumpAndLimit() throws {
+    func fileInspectorPathJumpAndLimit() async throws {
         L10n.configure(language: "zh-Hans")
         defer { L10n.resetConfigurationForTesting() }
 
@@ -287,21 +287,21 @@ struct SidebarAndControlsTests {
         #expect(inspector.mode == .files)
         #expect(inspector.entries.count == 3)
 
-        let jumped = inspector.openLink(destination: "main.rs:4", baseDir: temp.path, homeDir: temp.path)
+        let jumped = await inspector.openLink(destination: "main.rs:4", baseDir: temp.path, homeDir: temp.path)
         #expect(jumped)
         #expect(inspector.mode == .source)
         #expect(inspector.document?.displayName == "main.rs")
         #expect(inspector.document?.highlightedLine == 4)
 
-        inspector.togglePreviewAndSource()
+        await inspector.togglePreviewAndSource()
         #expect(inspector.mode == .preview)
-        inspector.togglePreviewAndSource()
+        await inspector.togglePreviewAndSource()
         #expect(inspector.mode == .source)
 
-        #expect(inspector.openLink(destination: "notes.md", baseDir: temp.path, homeDir: temp.path))
+        #expect(await inspector.openLink(destination: "notes.md", baseDir: temp.path, homeDir: temp.path))
         #expect(inspector.mode == .preview)
 
-        inspector.openFile(at: hugeFile, line: nil, preferredMode: .source)
+        await inspector.openFile(at: hugeFile, line: nil, preferredMode: .source)
         #expect(inspector.errorMessage == "仅支持 2 MB 以内的文本文件")
 
         inspector.navigateBack()

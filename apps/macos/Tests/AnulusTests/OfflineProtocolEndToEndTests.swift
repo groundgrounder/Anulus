@@ -138,7 +138,7 @@ struct OfflineProtocolEndToEndTests {
                 return false
             }
         }
-        appStore.openWorkspaceLink("src.rs:4")
+        await appStore.openWorkspaceLink("src.rs:4")
         #expect(appStore.inspector.mode == .source)
         #expect(appStore.inspector.document?.displayName == "src.rs")
         #expect(appStore.inspector.document?.highlightedLine == 4)
@@ -325,7 +325,7 @@ private final class OfflineHostFixture {
         try Data(toml.utf8).write(to: config)
     }
 
-    func open() throws -> AnulusHostHandle {
+    func open() async throws -> AnulusHostHandle {
         try AnulusHostHandle.open(
             configPath: config.path,
             homeDir: root.path,

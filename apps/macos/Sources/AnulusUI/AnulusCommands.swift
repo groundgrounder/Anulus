@@ -53,7 +53,7 @@ public struct AnulusCommands: Commands {
         }
         CommandGroup(replacing: .saveItem) {
             Button(L10n.string("menu.save_file")) {
-                store.saveInspectedFile()
+                Task { await store.saveInspectedFile() }
             }
             .keyboardShortcut("s", modifiers: .command)
             .disabled(!store.inspector.canSave)
