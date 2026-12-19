@@ -7,8 +7,9 @@
 - **通道 A · 结构化会话与交互**。宿主统一经 `anulus-agent` 通过无伪终端（zero-PTY）有界 stdio JSON-RPC 与引擎交互，支持 `protocol = "acp"`（ACP）与 `protocol = "codex"`（Codex `app-server`）两种协议（已知 `agy`/`omp` 自动推断 `acp`，`codex` 自动推断 `codex`，`generic` 须显式声明 `protocol`），收发结构化回合、流式正文/思考/工具事件、原生审批请求与退出结果，并在桌面端原生对话界面中呈现。
 - **通道 B · 内置 MCP / 本地 IPC**。Agent 通过 MCP 单发、并行派发、热答复和结单。结构化会话通过 ACP `mcpServers` 或 Codex `config.mcp_servers` 挂载 `anulus mcp`。宿主仅向该 MCP 进程环境传递专属身份与路径凭证，不将 `ANULUS_SESSION_TOKEN` 暴露给底层引擎主进程或持久化配置文件。
 - **状态双面分离**：
-  - **`plan.yaml`（规划与决策面）**：由人与 L2 维护，只存目标、排期、处置、`decision_log` 与 `open_questions`。
-  - **`runs/<host>.jsonl`（运行与审计账本）**：由 `anulus-core` 只追加写入，按主机名分片避免多机文件同步冲突；记录全部派发、并行批、热答复、交付、验收、人工签收与轻量完结事件。
+  - **`plan.yaml`（规划与决策面）**：由人与 L2 维护，只存目标、排期、处置、`decision_log` 与 `open_questions`。多项目二级工作区除根级 `plan.yaml` 外，亦自动扫描相对深度 1–2 层非隐藏普通子目录中的 `<subproject>/plan.yaml`（跳过目录符号链接与 `prompts`/`reports`/`handoffs`/`runs`/`evidence`/`codex`/`archive`/`node_modules`/`target`/`build`/`dist`/`vendor` 等非项目目录）；解析采用宽容模式并提取 1-based 行号供桌面端定位。
+  - **`runs/<host>.jsonl`（运行与审计账本）**：由 `anulus-core` 只追加写入，按主机名分片避免多机文件同步冲突；记录全部派发、并行批、热答复、交付、验收、人工签收与轻量完结事件。读取侧自动只读合并已发现子目录下既有的 `<subproject>/runs/*.jsonl`（跳过符号链接目录，按 `event_id` 去重），新事件仍统一追加至工作区根级配置模板（`runs/<host>.jsonl`）。
+  - **多项目子目录产物路径**：`anulus_dispatch` 在默认 `<configured_dir>/<file>.<ext>` 外，亦允许 1–3 段非隐藏普通相对子项目前缀（如 `alpha/prompts/TASK-01-v1.md`、`beta/codex/prompts/TASK-01-v1.md`），未显式传入 `report_path` 时自动派生至同子项目 `reports/`（`VERIFY` 亦继承 `parent.report_path` 的子项目前缀）；`anulus_handoff` 允许 `handoffs/*.md` 及 1–2 段非隐藏普通子项目前缀下的 `<subproject>/handoffs/*.md`。所有路径仍严禁 `..`、根级直写、非普通文件及任何符号链接重定向/逃逸。
 
 ## 2. 宿主注入环境变量
 

@@ -36,18 +36,24 @@ impl State {
             .map_err(HostError::operation)?
             .path
             .clone();
-        let handoffs_dir = resolve_under(&origin_root, Path::new("handoffs"))
-            .map_err(|_| HostError::invalid("handoff_path must reside under handoffs/"))?;
+        let canonical_origin = resolve_absolute(&origin_root).map_err(HostError::operation)?;
+        let handoffs_dir = canonical_origin.join("handoffs");
         let resolved_handoff =
-            resolve_under(&origin_root, &request.handoff_path).map_err(|_| {
-                HostError::invalid("handoff_path must stay inside the origin workspace")
-            })?;
-        if resolved_handoff.parent() != Some(handoffs_dir.as_path())
+            crate::paths::resolve_artifact(&canonical_origin, &request.handoff_path).map_err(
+                |_| HostError::invalid("handoff_path must stay inside the origin workspace"),
+            )?;
+        let Some(handoff_parent) = resolved_handoff.parent() else {
+            return Err(HostError::invalid(
+                "handoff_path must reside under handoffs/",
+            ));
+        };
+        if crate::paths::match_subproject_dir(&canonical_origin, handoff_parent, &handoffs_dir, 2)
+            .is_err()
             || resolved_handoff
                 .extension()
                 .and_then(std::ffi::OsStr::to_str)
                 != Some("md")
-            || !fs::metadata(&resolved_handoff).is_ok_and(|meta| meta.is_file())
+            || !fs::symlink_metadata(&resolved_handoff).is_ok_and(|meta| meta.is_file())
         {
             return Err(HostError::invalid(
                 "handoff_path must be an existing .md file under the origin workspace's handoffs/ directory",

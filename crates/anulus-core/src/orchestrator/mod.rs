@@ -1626,3 +1626,544 @@ PROXY_MODE = "automatic"
         assert_eq!(filter.text(ordinary.into()), ordinary);
     }
 }
+
+#[cfg(test)]
+mod multiproject_tests {
+    use super::*;
+    use crate::ledger::{LedgerDirectory, append_event, read_workspace_ledgers};
+    use std::os::unix::fs::symlink;
+
+    fn write_brief(path: &Path, task_id: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            format!(
+                "# Brief\n\n## Scope\nDeliverable whitelist for {task_id}.\n\n## Acceptance\n- A1: pass\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn sample_event(id: &str, task_id: &str, kind: EventKind, ts: &str) -> Event {
+        Event {
+            ts: ts.parse().unwrap(),
+            event_id: id.into(),
+            host: "host-a".into(),
+            task_id: task_id.into(),
+            job_id: None,
+            batch_id: None,
+            parent_job_id: None,
+            session_id: None,
+            engine_session_id: None,
+            role: Role::L2Interactive,
+            access_mode: None,
+            brief_version: None,
+            event: kind,
+            engine: None,
+            model: None,
+            model_family: None,
+            profile: None,
+            artifact_version: None,
+            report_path: None,
+            reason_code: None,
+            duration_sec: None,
+            exit_code: None,
+            signal: None,
+            usage: None,
+            summary: None,
+        }
+    }
+
+    fn make_host(root: &Path) -> (AnulusHost, PathBuf, PathBuf) {
+        let domain = root.join("domain");
+        let origin = root.join("origin");
+        let global = root.join("global");
+        let repo_a = root.join("repo-alpha");
+        let skills = root.join("skills");
+        for dir in [&domain, &origin, &global, &repo_a, &skills] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mock = root.join("mock_engine.py");
+        fs::write(
+            &mock,
+            "import sys\nsys.exit(0)\n",
+        )
+        .unwrap();
+        let config_src = format!(
+            r#"
+[level1]
+id = "global"
+path = {global:?}
+
+[[level2]]
+id = "domain"
+path = {domain:?}
+
+[[level2]]
+id = "origin"
+path = {origin:?}
+
+[[level3]]
+id = "domain/repo-alpha"
+path = {repo_a:?}
+level2 = "domain"
+
+[engines.example]
+program = "python3"
+adapter = "generic"
+home_mode = "isolated"
+protocol = "acp"
+protocol_args = ["-u", {mock:?}]
+default_family = "family-a"
+enforce_landlock = false
+
+[engines.verifier]
+program = "python3"
+adapter = "generic"
+home_mode = "isolated"
+protocol = "acp"
+protocol_args = ["-u", {mock:?}]
+default_family = "family-b"
+enforce_landlock = false
+
+[profiles]
+general = [{{ engine = "example" }}]
+verify_standard = [{{ engine = "verifier" }}]
+"#
+        );
+        let config = Config::parse(&config_src, root, root).unwrap();
+        let host = AnulusHost::new(
+            config,
+            HostOptions::new("host-a", PathBuf::from("/usr/bin/false"), skills),
+        )
+        .unwrap();
+        (host, domain, origin)
+    }
+
+    #[test]
+    fn overview_status_and_ledgers_support_multiproject_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (host, domain, _origin) = make_host(&root);
+
+        fs::write(
+            domain.join("plan.yaml"),
+            "tasks:\n  - id: ROOT-1\n    title: Root Task\n",
+        )
+        .unwrap();
+        fs::create_dir_all(domain.join("alpha/runs")).unwrap();
+        fs::write(
+            domain.join("alpha/plan.yaml"),
+            "workflow:\n  p1_tasks:\n    - id: ALP-1\n      stage: Alpha Stage\n",
+        )
+        .unwrap();
+        fs::create_dir_all(domain.join("group/beta")).unwrap();
+        fs::write(
+            domain.join("group/beta/plan.yaml"),
+            "tasks:\n  - id: BET-1\n    name: Beta Name\n",
+        )
+        .unwrap();
+        fs::create_dir_all(domain.join("broken")).unwrap();
+        fs::write(domain.join("broken/plan.yaml"), "tasks: [\n").unwrap();
+
+        // Legacy subproject runs/ merged read-only and deduplicated against root runs/.
+        let root_runs = domain.join("runs/host-a.jsonl");
+        let dup_event = sample_event("evt-dup", "ALP-1", EventKind::LightDone, "2026-05-01T00:00:00Z");
+        let legacy_only =
+            sample_event("evt-leg", "LEG-9", EventKind::HumanSignedOff, "2026-05-01T01:00:00Z");
+        append_event(&root_runs, &dup_event).unwrap();
+        append_event(&domain.join("alpha/runs/legacy.jsonl"), &dup_event).unwrap();
+        append_event(&domain.join("alpha/runs/legacy.jsonl"), &legacy_only).unwrap();
+
+        // Symlinked subproject runs/ must be ignored.
+        let outside_runs = root.join("outside-runs");
+        fs::create_dir_all(&outside_runs).unwrap();
+        append_event(
+            &outside_runs.join("ext.jsonl"),
+            &sample_event("evt-ext", "EXT-1", EventKind::LightDone, "2026-05-01T02:00:00Z"),
+        )
+        .unwrap();
+        symlink(&outside_runs, domain.join("group/beta/runs")).unwrap();
+
+        let overview = host.overview_status().unwrap();
+        assert_eq!(
+            overview
+                .diagnostics
+                .get("domain/broken:plan")
+                .map(String::is_empty),
+            Some(false)
+        );
+        assert!(overview.diagnostics.get("domain/alpha:plan").is_none());
+
+        let root_task = overview
+            .tasks
+            .iter()
+            .find(|task| task.task_id == "ROOT-1")
+            .unwrap();
+        assert_eq!(root_task.project, None);
+        assert_eq!(root_task.plan_path.as_deref(), Some("plan.yaml"));
+        assert_eq!(root_task.plan_line, Some(2));
+
+        let alpha_task = overview
+            .tasks
+            .iter()
+            .find(|task| task.task_id == "ALP-1")
+            .unwrap();
+        assert_eq!(alpha_task.project.as_deref(), Some("alpha"));
+        assert_eq!(alpha_task.plan_path.as_deref(), Some("alpha/plan.yaml"));
+        assert_eq!(alpha_task.plan_line, Some(3));
+        assert_eq!(alpha_task.title, "Alpha Stage");
+        assert_eq!(alpha_task.derived.status, crate::ledger::TaskStatus::Completed);
+
+        let beta_task = overview
+            .tasks
+            .iter()
+            .find(|task| task.task_id == "BET-1")
+            .unwrap();
+        assert_eq!(beta_task.project.as_deref(), Some("group/beta"));
+        assert_eq!(
+            beta_task.plan_path.as_deref(),
+            Some("group/beta/plan.yaml")
+        );
+        assert_eq!(beta_task.plan_line, Some(2));
+        assert_eq!(beta_task.title, "Beta Name");
+
+        // Orphan ledger event from alpha/runs/legacy.jsonl is visible with None plan metadata.
+        let orphan = overview
+            .tasks
+            .iter()
+            .find(|task| task.task_id == "LEG-9")
+            .unwrap();
+        assert_eq!(orphan.project, None);
+        assert_eq!(orphan.plan_path, None);
+        assert_eq!(orphan.plan_line, None);
+        // Symlinked beta/runs must never be merged.
+        assert!(!overview.tasks.iter().any(|task| task.task_id == "EXT-1"));
+
+        // Status response includes root + valid subprojects and isolates broken plan.
+        let state = host.state.lock().unwrap();
+        let identity = Identity {
+            session_id: "sess-l2".into(),
+            role: Role::L2Interactive,
+            workspace: "domain".into(),
+        };
+        let events = state.read_events(Some("domain")).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|row| row.event.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["evt-dup", "evt-leg"]
+        );
+        let (projects, diagnostics) = state.plan_status(
+            Some("domain"),
+            &Status {
+                workspace: Some("domain".into()),
+                job_id: None,
+                batch_id: None,
+                task_id: None,
+                events_limit: Some(10),
+                stats: false,
+                group_by: None,
+                host: None,
+            },
+            &events,
+            &[],
+        );
+        let _ = identity;
+        assert_eq!(projects.len(), 3);
+        assert_eq!(projects[0]["plan_path"], json!("plan.yaml"));
+        assert!(projects[0].get("project").is_none());
+        assert_eq!(projects[1]["project"], json!("alpha"));
+        assert_eq!(projects[1]["plan_path"], json!("alpha/plan.yaml"));
+        assert_eq!(projects[2]["project"], json!("group/beta"));
+        assert_eq!(projects[2]["plan_path"], json!("group/beta/plan.yaml"));
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["project"], json!("broken"));
+        drop(state);
+
+        // New writes still target root runs/<host>.jsonl.
+        host.record_human_event(
+            "domain",
+            "ROOT-1",
+            EventKind::HumanSignedOff,
+            None,
+            None,
+            "done",
+        )
+        .unwrap();
+        let root_only = read_workspace_ledgers(&[LedgerDirectory {
+            workspace: "domain",
+            directory: &domain.join("runs"),
+        }])
+        .unwrap();
+        assert!(root_only.iter().any(|row| row.event.task_id == "ROOT-1"));
+        let alpha_only = read_workspace_ledgers(&[LedgerDirectory {
+            workspace: "domain",
+            directory: &domain.join("alpha/runs"),
+        }])
+        .unwrap();
+        assert!(!alpha_only.iter().any(|row| row.event.task_id == "ROOT-1"));
+    }
+
+    #[test]
+    fn subproject_dispatch_and_handoff_allow_valid_prefixes_and_block_escapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (host, domain, origin) = make_host(&root);
+        let repo_a = root.join("repo-alpha");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let alpha_brief = domain.join("alpha/prompts/ALP-01-v1.md");
+        write_brief(&alpha_brief, "ALP-01");
+        let nested_brief = domain.join("beta/codex/prompts/BET-01-v1.md");
+        write_brief(&nested_brief, "BET-01");
+        let deep_brief = domain.join("a/b/c/d/prompts/DEEP-01-v1.md");
+        write_brief(&deep_brief, "DEEP-01");
+        let hidden_brief = domain.join(".hidden/prompts/HID-01-v1.md");
+        write_brief(&hidden_brief, "HID-01");
+        let wrong_dir_brief = domain.join("alpha/other/OTH-01-v1.md");
+        write_brief(&wrong_dir_brief, "OTH-01");
+        let wrong_ext_brief = domain.join("alpha/prompts/EXT-01-v1.txt");
+        write_brief(&wrong_ext_brief, "EXT-01");
+        let root_brief = domain.join("ROOT-01-v1.md");
+        write_brief(&root_brief, "ROOT-01");
+
+        // Symlinked directory and file escapes.
+        fs::create_dir_all(domain.join("sym_parent")).unwrap();
+        symlink(&outside, domain.join("sym_parent/prompts")).unwrap();
+        symlink(&outside, domain.join("sym_proj")).unwrap();
+        fs::create_dir_all(domain.join("alpha/prompts")).unwrap();
+        let ext_file = outside.join("esc.md");
+        write_brief(&ext_file, "ESC-01");
+        symlink(&ext_file, domain.join("alpha/prompts/ESC-01-v1.md")).unwrap();
+
+        let mut state = host.state.lock().unwrap();
+        let l2_domain = Identity {
+            session_id: "sess-domain".into(),
+            role: Role::L2Interactive,
+            workspace: "domain".into(),
+        };
+        state.registry.register(
+            Credentials::issue(&l2_domain.session_id, l2_domain.role, &l2_domain.workspace)
+                .unwrap(),
+        );
+        state.sessions.insert(
+            l2_domain.session_id.clone(),
+            Session {
+                role: Role::L2Interactive,
+                workspace: "domain".into(),
+                cwd: domain.clone(),
+                engine: "example".into(),
+                requested_model: None,
+                job_id: None,
+                chain: vec!["domain".into()],
+                label: None,
+            },
+        );
+
+        let req = |task_id: &str, brief_path: &str, role: Role, report_path: Option<&str>| Dispatch {
+            role,
+            task_id: task_id.into(),
+            brief_version: "v1".into(),
+            tier: Tier::Standard,
+            brief_path: Some(PathBuf::from(brief_path)),
+            report_path: report_path.map(PathBuf::from),
+            execution_cwd: repo_a.clone(),
+            target_workspace: Some("domain/repo-alpha".into()),
+            access_mode: Some(AccessMode::ReadOnly),
+            profile: Some("general".into()),
+            stack_override: None,
+            model_override: None,
+            proxy_override: ProxyOverride::FollowRules,
+            kind: None,
+            parent_job_id: None,
+            auto_verify: Some(false),
+            verify_profile: None,
+            batch_id: None,
+            notify_mode: NotifyMode::Each,
+            summary: None,
+        };
+
+        // Valid 1-segment subproject auto-derives report and verify_report.
+        let (job, _) = state
+            .prepare_dispatch(
+                &l2_domain,
+                req("ALP-01", "alpha/prompts/ALP-01-v1.md", Role::L3, None),
+            )
+            .unwrap();
+        assert_eq!(job.paths.report, domain.join("alpha/reports/ALP-01-v1.md"));
+        assert_eq!(
+            job.paths.verify_report,
+            domain.join("alpha/reports/ALP-01-v1-verify.md")
+        );
+
+        // Valid 2-segment subproject (`beta/codex/prompts/...`).
+        let (nested_job, _) = state
+            .prepare_dispatch(
+                &l2_domain,
+                req("BET-01", "beta/codex/prompts/BET-01-v1.md", Role::L3, None),
+            )
+            .unwrap();
+        assert_eq!(
+            nested_job.paths.report,
+            domain.join("beta/codex/reports/BET-01-v1.md")
+        );
+        assert_eq!(
+            nested_job.paths.verify_report,
+            domain.join("beta/codex/reports/BET-01-v1-verify.md")
+        );
+
+        // VERIFY inherits parent.report_path subproject prefix.
+        let mut dispatched =
+            sample_event("evt-disp", "ALP-01", EventKind::Dispatched, "2026-05-01T00:00:00Z");
+        dispatched.role = Role::L3;
+        dispatched.job_id = Some("job-alp-l3".into());
+        dispatched.brief_version = Some(BriefVersion::FIRST);
+        dispatched.report_path = Some(PathBuf::from("alpha/reports/ALP-01-v1.md"));
+        let mut delivered =
+            sample_event("evt-del", "ALP-01", EventKind::Delivered, "2026-05-01T00:01:00Z");
+        delivered.role = Role::L3;
+        delivered.job_id = Some("job-alp-l3".into());
+        delivered.brief_version = Some(BriefVersion::FIRST);
+        delivered.report_path = Some(PathBuf::from("alpha/reports/ALP-01-v1.md"));
+        delivered.engine = Some("example".into());
+        delivered.model_family = Some("family-a".into());
+        append_event(&domain.join("runs/host-a.jsonl"), &dispatched).unwrap();
+        append_event(&domain.join("runs/host-a.jsonl"), &delivered).unwrap();
+        let (verify_job, _) = state
+            .prepare_dispatch(
+                &l2_domain,
+                Dispatch {
+                    parent_job_id: Some("job-alp-l3".into()),
+                    profile: Some("verify_standard".into()),
+                    ..req("ALP-01", "alpha/prompts/ALP-01-v1.md", Role::Verify, None)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            verify_job.paths.verify_report,
+            domain.join("alpha/reports/ALP-01-v1-verify.md")
+        );
+
+        // Symlinked reports dir escapes must fail during derivation.
+        fs::create_dir_all(domain.join("bad_rep/prompts")).unwrap();
+        write_brief(&domain.join("bad_rep/prompts/BR-01-v1.md"), "BR-01");
+        symlink(&outside, domain.join("bad_rep/reports")).unwrap();
+        assert!(
+            state
+                .prepare_dispatch(
+                    &l2_domain,
+                    req("BR-01", "bad_rep/prompts/BR-01-v1.md", Role::L3, None),
+                )
+                .is_err()
+        );
+
+        // Adversarial dispatch cases.
+        for bad_brief in [
+            "alpha/../alpha/prompts/ALP-01-v1.md",
+            "ROOT-01-v1.md",
+            "runs/ALP-01-v1.md",
+            "plan.yaml",
+            "a/b/c/d/prompts/DEEP-01-v1.md",
+            ".hidden/prompts/HID-01-v1.md",
+            "alpha/other/OTH-01-v1.md",
+            "alpha/prompts/EXT-01-v1.txt",
+            "sym_parent/prompts/esc.md",
+            "sym_proj/esc.md",
+            "alpha/prompts/ESC-01-v1.md",
+        ] {
+            assert!(
+                state
+                    .prepare_dispatch(&l2_domain, req("BAD-01", bad_brief, Role::L3, None))
+                    .is_err(),
+                "expected dispatch rejection for {bad_brief}"
+            );
+        }
+
+        // Handoff validation: allow root, 1-segment, and 2-segment subprojects.
+        state.config.confirm_before_dispatch = true;
+        let l2_origin = Identity {
+            session_id: "sess-origin".into(),
+            role: Role::L2Interactive,
+            workspace: "origin".into(),
+        };
+        state.sessions.insert(
+            l2_origin.session_id.clone(),
+            Session {
+                role: Role::L2Interactive,
+                workspace: "origin".into(),
+                cwd: origin.clone(),
+                engine: "example".into(),
+                requested_model: None,
+                job_id: None,
+                chain: vec!["origin".into()],
+                label: None,
+            },
+        );
+        for ok_handoff in [
+            "handoffs/root.md",
+            "alpha/handoffs/sub.md",
+            "group/alpha/handoffs/deep.md",
+        ] {
+            let file = origin.join(ok_handoff);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "# Handoff\n\nObserved issue.\n").unwrap();
+            assert!(
+                state
+                    .handoff(
+                        &l2_origin,
+                        protocol::Handoff {
+                            target_workspace: "domain".into(),
+                            handoff_path: PathBuf::from(ok_handoff),
+                            kind: protocol::HandoffKind::BugReport,
+                            summary: None,
+                        },
+                    )
+                    .is_ok(),
+                "expected handoff allowed for {ok_handoff}"
+            );
+        }
+        // Adversarial handoff paths.
+        fs::create_dir_all(origin.join("a/b/c/handoffs")).unwrap();
+        fs::write(origin.join("a/b/c/handoffs/too-deep.md"), "# deep\n").unwrap();
+        fs::create_dir_all(origin.join(".hidden/handoffs")).unwrap();
+        fs::write(origin.join(".hidden/handoffs/hid.md"), "# hid\n").unwrap();
+        fs::write(origin.join("alpha/handoffs/not-md.txt"), "txt\n").unwrap();
+        fs::write(origin.join("root.md"), "# root\n").unwrap();
+        fs::create_dir_all(origin.join("sym_ho")).unwrap();
+        symlink(origin.join("alpha/handoffs"), origin.join("sym_ho/handoffs")).unwrap();
+        symlink(
+            origin.join("alpha/handoffs/sub.md"),
+            origin.join("alpha/handoffs/sym.md"),
+        )
+        .unwrap();
+        for bad_handoff in [
+            "alpha/../handoffs/root.md",
+            "root.md",
+            "a/b/c/handoffs/too-deep.md",
+            ".hidden/handoffs/hid.md",
+            "alpha/handoffs/not-md.txt",
+            "alpha/other/sub.md",
+            "sym_ho/handoffs/sub.md",
+            "alpha/handoffs/sym.md",
+        ] {
+            assert!(
+                state
+                    .handoff(
+                        &l2_origin,
+                        protocol::Handoff {
+                            target_workspace: "domain".into(),
+                            handoff_path: PathBuf::from(bad_handoff),
+                            kind: protocol::HandoffKind::BugReport,
+                            summary: None,
+                        },
+                    )
+                    .is_err(),
+                "expected handoff rejection for {bad_handoff}"
+            );
+        }
+        drop(state);
+    }
+}

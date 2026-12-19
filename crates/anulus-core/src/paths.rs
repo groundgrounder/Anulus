@@ -61,6 +61,47 @@ pub(crate) fn resolve_artifact(root: &Path, path: &Path) -> io::Result<PathBuf> 
     Ok(resolved)
 }
 
+/// Checks whether `candidate_dir` equals `configured_dir` or has a relative
+/// subproject prefix of `1..=max_prefix_depth` non-hidden normal components
+/// immediately before `configured_dir`.
+pub(crate) fn match_subproject_dir(
+    root: &Path,
+    candidate_dir: &Path,
+    configured_dir: &Path,
+    max_prefix_depth: usize,
+) -> Result<Option<PathBuf>, ()> {
+    let rel_candidate = candidate_dir.strip_prefix(root).map_err(|_| ())?;
+    let rel_configured = configured_dir.strip_prefix(root).map_err(|_| ())?;
+    if rel_candidate == rel_configured {
+        return Ok(None);
+    }
+    let cand_parts: Vec<_> = rel_candidate.components().collect();
+    let conf_parts: Vec<_> = rel_configured.components().collect();
+    if conf_parts.is_empty() || cand_parts.len() <= conf_parts.len() {
+        return Err(());
+    }
+    let split = cand_parts.len() - conf_parts.len();
+    if cand_parts[split..] != conf_parts[..] {
+        return Err(());
+    }
+    let prefix_parts = &cand_parts[..split];
+    if prefix_parts.is_empty() || prefix_parts.len() > max_prefix_depth {
+        return Err(());
+    }
+    let mut prefix = PathBuf::new();
+    for part in prefix_parts {
+        let Component::Normal(name) = part else {
+            return Err(());
+        };
+        let text = name.to_str().ok_or(())?;
+        if text.is_empty() || text.starts_with('.') {
+            return Err(());
+        }
+        prefix.push(name);
+    }
+    Ok(Some(prefix))
+}
+
 fn walk(path: &Path, mut current: PathBuf, root: Option<&Path>) -> io::Result<PathBuf> {
     for part in path.components() {
         match part {

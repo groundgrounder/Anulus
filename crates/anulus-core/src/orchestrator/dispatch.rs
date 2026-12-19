@@ -11,7 +11,7 @@ use crate::{
 };
 
 impl State {
-    fn prepare_dispatch(&self, identity: &Identity, request: Dispatch) -> Result<(Job, PathBuf)> {
+    pub(super) fn prepare_dispatch(&self, identity: &Identity, request: Dispatch) -> Result<(Job, PathBuf)> {
         if !self.registry.contains(&identity.session_id) {
             return Err(denied("the dispatching session has ended"));
         }
@@ -67,7 +67,7 @@ impl State {
         } else {
             None
         };
-        let mut paths = self
+        let default_paths = self
             .config
             .resolve_task_paths(
                 &workspace,
@@ -83,42 +83,100 @@ impl State {
                 }
                 _ => HostError::operation(error),
             })?;
+        let canonical_root = resolve_absolute(&root).map_err(HostError::operation)?;
+        let mut paths = default_paths.clone();
         if let Some(path) = &request.brief_path {
             paths.brief = self
-                .artifact_path(&workspace, path, &paths.brief)
+                .artifact_path(&workspace, path, &default_paths.brief)
                 .map_err(|_| {
                     self.invalid_brief(
                     identity.role,
                     "brief must name a regular file using the configured directory and extension",
                 )
                 })?;
+            if request.report_path.is_none()
+                && let (Some(brief_parent), Some(default_brief_parent)) =
+                    (paths.brief.parent(), default_paths.brief.parent())
+                && let Ok(Some(subproject)) = crate::paths::match_subproject_dir(
+                    &canonical_root,
+                    brief_parent,
+                    default_brief_parent,
+                    MAX_ARTIFACT_SUBPROJECT_DEPTH,
+                )
+            {
+                let derived_report = apply_subproject(&canonical_root, &subproject, &default_paths.report)?;
+                let derived_verify =
+                    apply_subproject(&canonical_root, &subproject, &default_paths.verify_report)?;
+                paths.report =
+                    self.artifact_path(&workspace, &derived_report, &default_paths.report)?;
+                paths.verify_report =
+                    self.artifact_path(&workspace, &derived_verify, &default_paths.verify_report)?;
+            }
         }
         if let Some(path) = &request.report_path {
             if request.role == Role::Verify {
-                paths.verify_report = self.artifact_path(&workspace, path, &paths.verify_report)?;
+                paths.verify_report =
+                    self.artifact_path(&workspace, path, &default_paths.verify_report)?;
             } else {
-                paths.report = self.artifact_path(&workspace, path, &paths.report)?;
+                paths.report = self.artifact_path(&workspace, path, &default_paths.report)?;
                 let stem = paths
                     .report
                     .file_stem()
                     .and_then(std::ffi::OsStr::to_str)
                     .ok_or_else(|| HostError::invalid("invalid report filename"))?;
                 let mut filename = OsString::from(format!("{stem}-verify"));
-                if let Some(extension) = paths.verify_report.extension() {
+                if let Some(extension) = default_paths.verify_report.extension() {
                     filename.push(".");
                     filename.push(extension);
                 }
+                let verify_base = match (paths.report.parent(), default_paths.report.parent()) {
+                    (Some(report_parent), Some(default_report_parent)) => {
+                        match crate::paths::match_subproject_dir(
+                            &canonical_root,
+                            report_parent,
+                            default_report_parent,
+                            MAX_ARTIFACT_SUBPROJECT_DEPTH,
+                        ) {
+                            Ok(Some(prefix)) => apply_subproject(
+                                &canonical_root,
+                                &prefix,
+                                &default_paths.verify_report,
+                            )?,
+                            _ => default_paths.verify_report.clone(),
+                        }
+                    }
+                    _ => default_paths.verify_report.clone(),
+                };
                 paths.verify_report = self.artifact_path(
                     &workspace,
-                    &paths.verify_report.with_file_name(filename),
-                    &paths.verify_report,
+                    &verify_base.with_file_name(filename),
+                    &default_paths.verify_report,
                 )?;
             }
         }
         if let Some(parent) = verify_parent
             && let Some(report) = &parent.report_path
         {
-            paths.report = self.artifact_path(&workspace, report, &paths.report)?;
+            paths.report = self.artifact_path(&workspace, report, &default_paths.report)?;
+            if request.report_path.is_none()
+                && let (Some(report_parent), Some(default_report_parent)) =
+                    (paths.report.parent(), default_paths.report.parent())
+                && let Ok(subproject) = crate::paths::match_subproject_dir(
+                    &canonical_root,
+                    report_parent,
+                    default_report_parent,
+                    MAX_ARTIFACT_SUBPROJECT_DEPTH,
+                )
+            {
+                let derived_verify = match subproject {
+                    Some(prefix) => {
+                        apply_subproject(&canonical_root, &prefix, &default_paths.verify_report)?
+                    }
+                    None => default_paths.verify_report.clone(),
+                };
+                paths.verify_report =
+                    self.artifact_path(&workspace, &derived_verify, &default_paths.verify_report)?;
+            }
         }
         let report = result_path(request.role, &paths);
         if paths.report == paths.verify_report
@@ -560,8 +618,22 @@ impl State {
             .project(workspace)
             .map_err(HostError::operation)?
             .path;
-        let path = crate::paths::resolve_artifact(root, path).map_err(HostError::operation)?;
-        if path.parent() != template.parent()
+        let canonical_root = resolve_absolute(root).map_err(HostError::operation)?;
+        let path = crate::paths::resolve_artifact(&canonical_root, path)
+            .map_err(HostError::operation)?;
+        let (Some(candidate_parent), Some(template_parent)) = (path.parent(), template.parent())
+        else {
+            return Err(HostError::invalid(
+                "artifact must use the configured directory and file extension",
+            ));
+        };
+        if crate::paths::match_subproject_dir(
+            &canonical_root,
+            candidate_parent,
+            template_parent,
+            MAX_ARTIFACT_SUBPROJECT_DEPTH,
+        )
+        .is_err()
             || path.extension().and_then(std::ffi::OsStr::to_str)
                 != template.extension().and_then(std::ffi::OsStr::to_str)
         {
@@ -571,6 +643,15 @@ impl State {
         }
         Ok(path)
     }
+}
+
+const MAX_ARTIFACT_SUBPROJECT_DEPTH: usize = 3;
+
+fn apply_subproject(root: &Path, subproject: &Path, default_path: &Path) -> Result<PathBuf> {
+    let relative = default_path
+        .strip_prefix(root)
+        .map_err(HostError::operation)?;
+    Ok(root.join(subproject).join(relative))
 }
 
 pub(super) fn dispatch(
