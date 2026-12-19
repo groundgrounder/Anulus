@@ -142,32 +142,44 @@ pub(super) fn plan_handoff_write(
     cwd: &Path,
     project_root: &Path,
 ) -> Result<WorktreePlan> {
-    if linked_worktree(cwd, project_root) {
-        if worktree_toplevel(path_env, cwd)?.is_none() {
-            return Err(dirty(format!(
-                "linked worktree at {} is not a valid git working tree",
-                cwd.display()
-            )));
-        }
-        ensure_clean_git_tree(path_env, cwd)?;
-        let branch = current_branch(path_env, cwd)?;
-        return Ok(WorktreePlan::ReuseLinked { branch });
-    }
-
+    let cwd_canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let project_canonical = project_root
         .canonicalize()
         .unwrap_or_else(|_| project_root.to_path_buf());
-    let Some(toplevel) = worktree_toplevel(path_env, &project_canonical)? else {
+    if linked_worktree(&cwd_canonical, &project_canonical) {
+        if worktree_toplevel(path_env, &cwd_canonical)?.is_none() {
+            return Err(dirty(format!(
+                "linked worktree at {} is not a valid git working tree",
+                cwd_canonical.display()
+            )));
+        }
+        ensure_clean_git_tree(path_env, &cwd_canonical)?;
+        let branch = current_branch(path_env, &cwd_canonical)?;
+        return Ok(WorktreePlan::ReuseLinked { branch });
+    }
+
+    let Some(toplevel) = worktree_toplevel(path_env, &cwd_canonical)? else {
         return Err(dirty(format!(
             "L2_HANDOFF write dispatch requires a clean git repository at {}",
-            project_canonical.display()
+            cwd_canonical.display()
         )));
     };
-    if toplevel != project_canonical {
+    if !toplevel.starts_with(&project_canonical) {
         return Err(dirty(format!(
             "registered level3 workspace {} is not a standalone git repository root",
             project_canonical.display()
         )));
+    }
+    if fs::symlink_metadata(project_canonical.join(".git")).is_err()
+        && let Some(common_root) = common_worktree_root(path_env, &toplevel)
+    {
+        let common_canonical = common_root.canonicalize().unwrap_or(common_root);
+        if !common_canonical.starts_with(&project_canonical) {
+            return Err(dirty(format!(
+                "registered level3 workspace {} is not a standalone git repository root",
+                project_canonical.display()
+            )));
+        }
     }
     ensure_clean_git_tree(path_env, &toplevel)?;
     if !has_valid_head(path_env, &toplevel)? {
@@ -176,7 +188,7 @@ pub(super) fn plan_handoff_write(
             toplevel.display()
         )));
     }
-    let subdir = cwd
+    let subdir = cwd_canonical
         .strip_prefix(&toplevel)
         .map(Path::to_path_buf)
         .map_err(|_| {
@@ -299,47 +311,108 @@ pub(super) fn rollback_isolated_worktree(path_env: Option<&OsStr>, created: &Wor
 }
 
 pub(super) fn linked_worktree(cwd: &Path, project: &Path) -> bool {
-    let marker = project.join(".git");
-    let common = if marker.is_dir() {
-        marker
-    } else {
-        let Ok(pointer) = fs::read_to_string(&marker) else {
+    let project_canonical = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let marker = project_canonical.join(".git");
+    if fs::symlink_metadata(&marker).is_ok() {
+        let common = if marker.is_dir() {
+            marker
+        } else {
+            let Ok(pointer) = fs::read_to_string(&marker) else {
+                return false;
+            };
+            let Some(gitdir) = pointer.trim().strip_prefix("gitdir: ") else {
+                return false;
+            };
+            let admin = project_canonical.join(gitdir);
+            let Ok(common) = fs::read_to_string(admin.join("commondir")) else {
+                return false;
+            };
+            admin.join(common.trim())
+        };
+        let Ok(git) = common.join("worktrees").canonicalize() else {
             return false;
         };
-        let Some(gitdir) = pointer.trim().strip_prefix("gitdir: ") else {
-            return false;
-        };
-        let admin = project.join(gitdir);
-        let Ok(common) = fs::read_to_string(admin.join("commondir")) else {
-            return false;
-        };
-        admin.join(common.trim())
-    };
-    let Ok(git) = common.join("worktrees").canonicalize() else {
+        return cwd.ancestors().any(|root| is_linked_checkout_of(root, &git));
+    }
+
+    // Container-type level3 directory: accept a linked worktree belonging to a
+    // standalone repository rooted strictly beneath `project`.
+    let cwd_canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let Some(root) = cwd_canonical
+        .ancestors()
+        .find(|ancestor| fs::symlink_metadata(ancestor.join(".git")).is_ok())
+    else {
         return false;
     };
-    cwd.ancestors().any(|root| {
-        let marker = root.join(".git");
-        let Ok(pointer) = fs::read_to_string(&marker) else {
-            return false;
-        };
-        let Some(path) = pointer.trim().strip_prefix("gitdir: ") else {
-            return false;
-        };
-        let Ok(admin) = root.join(path).canonicalize() else {
-            return false;
-        };
-        if admin.parent() != Some(git.as_path()) {
-            return false;
-        }
-        fs::read_to_string(admin.join("gitdir")).is_ok_and(|backlink| {
-            let backlink = Path::new(backlink.trim());
-            backlink == marker
-                || admin
-                    .join(backlink)
-                    .canonicalize()
-                    .is_ok_and(|path| marker.canonicalize().is_ok_and(|expected| path == expected))
-        })
+    let root_marker = root.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&root_marker) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(pointer) = fs::read_to_string(&root_marker) else {
+        return false;
+    };
+    let Some(gitdir) = pointer.trim().strip_prefix("gitdir: ") else {
+        return false;
+    };
+    let Ok(admin) = root.join(gitdir).canonicalize() else {
+        return false;
+    };
+    let Ok(common_rel) = fs::read_to_string(admin.join("commondir")) else {
+        return false;
+    };
+    let Ok(common_dir) = admin.join(common_rel.trim()).canonicalize() else {
+        return false;
+    };
+    if common_dir.file_name() != Some(OsStr::new(".git")) {
+        return false;
+    }
+    let Some(common_root) = common_dir.parent() else {
+        return false;
+    };
+    let common_root_canonical = common_root
+        .canonicalize()
+        .unwrap_or_else(|_| common_root.to_path_buf());
+    if !common_root_canonical.starts_with(&project_canonical)
+        || common_root_canonical == project_canonical
+    {
+        return false;
+    }
+    let root_canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if root_canonical == common_root_canonical {
+        return false;
+    }
+    let Ok(worktrees) = common_dir.join("worktrees").canonicalize() else {
+        return false;
+    };
+    is_linked_checkout_of(root, &worktrees)
+}
+
+fn is_linked_checkout_of(root: &Path, worktrees_dir: &Path) -> bool {
+    let marker = root.join(".git");
+    let Ok(pointer) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    let Some(path) = pointer.trim().strip_prefix("gitdir: ") else {
+        return false;
+    };
+    let Ok(admin) = root.join(path).canonicalize() else {
+        return false;
+    };
+    if admin.parent() != Some(worktrees_dir) {
+        return false;
+    }
+    fs::read_to_string(admin.join("gitdir")).is_ok_and(|backlink| {
+        let backlink = Path::new(backlink.trim());
+        backlink == marker
+            || admin
+                .join(backlink)
+                .canonicalize()
+                .is_ok_and(|path| marker.canonicalize().is_ok_and(|expected| path == expected))
     })
 }
 

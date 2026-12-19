@@ -165,9 +165,9 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 ```
 - `access_mode`：默认 `write`（`VERIFY` 强制 `read_only`）。**读写分离锁**：同一执行目录允许多个 `read_only` 作业共享读锁并行（如双盲全量测试、多模型盲审）；`write` 作业独占目标目录写锁，并发写任务须分配各自独立的 `git worktree` 或目录。
 - **全局写派发脏工作树门禁（`ERR_DIRTY_WORKTREE`）**：对任意角色发起的 `access_mode="write"` 派发，若目标 `execution_cwd` 位于 Git 工作树内且 `git status --porcelain=v1 --untracked-files=normal` 非空（存在未提交的跟踪修改、暂存修改或未忽略新文件），宿主一律拦截并返回 `ERR_DIRTY_WORKTREE`；`read_only`（含 `VERIFY`）与非 Git 目录不拦。
-- **`L2_HANDOFF` 双轨强制 `git worktree` 隔离与总写派发上限**：`L2_HANDOFF` 发起 `access_mode="write"` 派发时绝不允许直接在已注册 `level3` 主仓目录施工：
-  1. **轨道 1（自动隔离）**：传入已注册 `level3` 主仓路径（非 linked worktree）时，宿主校验其为干净 Git 仓且存在有效 `HEAD`（脏、非 Git 或无 `HEAD` 返回 `ERR_DIRTY_WORKTREE`），在启动作业时自动于同级目录创建 `<repo>-handoff-<slug>` 与独立分支 `handoff/<slug>`，映射子目录偏移并返回实际 `execution_cwd` 与 `worktree_branch`；若在拉起引擎进程前失败则回滚清理该空 worktree 与分支；
-  2. **轨道 2（兼容预建）**：传入该主仓既有合法 linked worktree（含返工 `v2` 复用）时，校验干净后直接放行；
+- **`L2_HANDOFF` 双轨强制 `git worktree` 隔离与总写派发上限**：`level3` 支持单个独立 Git 仓库根目录，也支持包含多个独立 Git 子仓的容器根目录（容器内按 `execution_cwd` 所在子仓根执行隔离，严禁借父仓子目录或外部 linked worktree 逃逸出 `level3`）。`L2_HANDOFF` 发起 `access_mode="write"` 派发时绝不允许直接在主仓目录施工：
+  1. **轨道 1（自动隔离）**：传入已注册 `level3` 单仓根或容器内子仓路径（非 linked worktree）时，宿主校验所在子仓根为干净 Git 仓且存在有效 `HEAD`（脏、非 Git、无 `HEAD` 或指向外部父仓子目录均返回 `ERR_DIRTY_WORKTREE`），在启动作业时自动于该子仓同级目录创建 `<repo>-handoff-<slug>` 与独立分支 `handoff/<slug>`，映射子目录偏移并返回实际 `execution_cwd` 与 `worktree_branch`；若在拉起引擎进程前失败则回滚清理该空 worktree 与分支；
+  2. **轨道 2（兼容预建）**：传入该单仓或容器内任一子仓的既有合法 linked worktree（含返工 `v2` 复用）时，校验干净后直接放行；
   3. **结单保留原则**：无论 `delivered`、`escalated` 或 `failed`，宿主严禁自动合入 `main`、严禁自动删除已产生提交的 worktree 或分支；
   4. **单次 Handoff 总写派发上限**：除单任务返工与 `gap_blocked` 热答复受 `handoff_retry_limit`（默认 `2`）约束外，单次 `L2_HANDOFF` 会话内允许发起的 `L3` 写派发总数上限为 `handoff_retry_limit + 1`（默认最多 `3` 次），防止切换 `task_id` 绕过上限无限空转；触顶返回 `ERR_RETRY_LIMIT`。
 - `batch_id` 与 `notify_mode`：L2 并行启动复数 L3 时可传入相同 `batch_id` 分组（并在侧栏汇总展示进度）。`notify_mode="each"`（默认）谁先结单先回注；`notify_mode="on_batch_complete"` 时，宿主在整批所有作业均结单后一次性打包汇总唤醒 L2。

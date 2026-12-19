@@ -2166,4 +2166,303 @@ verify_standard = [{{ engine = "verifier" }}]
         }
         drop(state);
     }
+
+    fn init_git_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        fs::write(dir.join("README.md"), "# repo\n").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/file.txt"), "hello\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+    }
+
+    #[test]
+    fn container_level3_handoff_isolates_child_repos_and_blocks_escapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let container = root.join("repos");
+        let repo_a = container.join("repo-a");
+        let repo_b = container.join("repo-b");
+        let plain_dir = container.join("plain-dir");
+        let outside_repo = root.join("outside-repo");
+        let outside_sub = outside_repo.join("sub");
+        let domain = root.join("domain");
+        let global = root.join("global");
+        let skills = root.join("skills");
+
+        init_git_repo(&repo_a);
+        init_git_repo(&repo_b);
+        // Dirty repo-b must not interfere with isolating clean repo-a.
+        fs::write(repo_b.join("dirty.txt"), "uncommitted\n").unwrap();
+        fs::create_dir_all(&plain_dir).unwrap();
+        init_git_repo(&outside_repo);
+        fs::create_dir_all(&outside_sub).unwrap();
+        fs::create_dir_all(&domain).unwrap();
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&skills).unwrap();
+
+        // Embedded linked worktree inside container pointing to outside-repo must be rejected.
+        let escaped_wt = container.join("escaped-wt");
+        let add_escaped = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&outside_repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "ext-branch",
+                escaped_wt.to_str().unwrap(),
+                "HEAD",
+            ])
+            .output()
+            .unwrap();
+        assert!(add_escaped.status.success());
+
+        // Linked worktree of outside_repo outside container (testing external parent sub-dir rejection).
+        let outside_wt = root.join("outside-wt");
+        let add_outside_wt = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&outside_repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "ext-wt-branch",
+                outside_wt.to_str().unwrap(),
+                "HEAD",
+            ])
+            .output()
+            .unwrap();
+        assert!(add_outside_wt.status.success());
+
+        // 1. Container level3: plan_handoff_write isolates repo-a and repo-a/sub cleanly.
+        assert!(!git::linked_worktree(&repo_a, &container));
+        assert_eq!(
+            git::plan_handoff_write(None, &repo_a, &container).unwrap(),
+            git::WorktreePlan::CreateIsolated {
+                repo_root: repo_a.clone(),
+                subdir: PathBuf::new(),
+            }
+        );
+        assert_eq!(
+            git::plan_handoff_write(None, &repo_a.join("sub"), &container).unwrap(),
+            git::WorktreePlan::CreateIsolated {
+                repo_root: repo_a.clone(),
+                subdir: PathBuf::from("sub"),
+            }
+        );
+
+        let created = git::create_isolated_worktree(None, &repo_a, Path::new(""), "HO-01").unwrap();
+        assert!(created.worktree_dir.starts_with(&container));
+        let wt_name = created.worktree_dir.file_name().unwrap().to_str().unwrap();
+        assert!(wt_name.starts_with("repo-a-handoff-ho-01-"));
+        assert!(created.branch.starts_with("handoff/ho-01-"));
+
+        // 2. Existing linked worktree of repo-a inside container is recognized and reused.
+        assert!(git::linked_worktree(&created.worktree_dir, &container));
+        assert_eq!(
+            git::plan_handoff_write(None, &created.worktree_dir, &container).unwrap(),
+            git::WorktreePlan::ReuseLinked {
+                branch: Some(created.branch.clone()),
+            }
+        );
+
+        // Linked worktree of repo-a living outside the container is also recognized as belonging to repo-a.
+        let external_sibling_wt = root.join("repo-a-external-wt");
+        let add_repo_a_wt = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_a)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "handoff/ext-reuse",
+                external_sibling_wt.to_str().unwrap(),
+                "HEAD",
+            ])
+            .output()
+            .unwrap();
+        assert!(add_repo_a_wt.status.success());
+        assert!(git::linked_worktree(&external_sibling_wt, &container));
+        assert_eq!(
+            git::plan_handoff_write(None, &external_sibling_wt, &container).unwrap(),
+            git::WorktreePlan::ReuseLinked {
+                branch: Some("handoff/ext-reuse".to_owned()),
+            }
+        );
+
+        // 3. Non-git directory inside container is rejected with ERR_DIRTY_WORKTREE.
+        let plain_err = git::plan_handoff_write(None, &plain_dir, &container).unwrap_err();
+        assert_eq!(plain_err.response()["error_code"], "ERR_DIRTY_WORKTREE");
+
+        // 4. Embedded linked worktree pointing to outside-repo is NOT trusted and is rejected.
+        assert!(!git::linked_worktree(&escaped_wt, &container));
+        let escaped_err = git::plan_handoff_write(None, &escaped_wt, &container).unwrap_err();
+        assert_eq!(escaped_err.response()["error_code"], "ERR_DIRTY_WORKTREE");
+        assert!(
+            escaped_err
+                .to_string()
+                .contains("is not a standalone git repository root")
+        );
+
+        // 5. level3 pointing to a subdirectory of an external parent repo is still strictly rejected.
+        for candidate in [&outside_sub, &outside_wt.join("sub")] {
+            assert!(!git::linked_worktree(candidate, &outside_sub));
+            let err = git::plan_handoff_write(None, candidate, &outside_sub).unwrap_err();
+            assert_eq!(err.response()["error_code"], "ERR_DIRTY_WORKTREE");
+            assert!(
+                err.to_string()
+                    .contains("is not a standalone git repository root")
+            );
+        }
+
+        // 6. Full dispatch prepare path for L2_HANDOFF against container level3 succeeds on both tracks.
+        let mock = root.join("mock_engine.py");
+        fs::write(&mock, "import sys\nsys.exit(0)\n").unwrap();
+        let config_src = format!(
+            r#"
+[level1]
+id = "global"
+path = {global:?}
+
+[[level2]]
+id = "domain"
+path = {domain:?}
+
+[[level3]]
+id = "repos"
+path = {container:?}
+level2 = "domain"
+
+[engines.example]
+program = "python3"
+adapter = "generic"
+home_mode = "isolated"
+protocol = "acp"
+protocol_args = ["-u", {mock:?}]
+default_family = "family-a"
+enforce_landlock = false
+
+[profiles]
+general = [{{ engine = "example" }}]
+"#
+        );
+        let config = Config::parse(&config_src, &root, &root).unwrap();
+        let host = AnulusHost::new(
+            config,
+            HostOptions::new("host-a", PathBuf::from("/usr/bin/false"), skills),
+        )
+        .unwrap();
+        let brief_a = domain.join("prompts/HO-A-v1.md");
+        write_brief(&brief_a, "HO-A");
+        let brief_b = domain.join("prompts/HO-B-v1.md");
+        write_brief(&brief_b, "HO-B");
+
+        let mut state = host.state.lock().unwrap();
+        let handoff_id = Identity {
+            session_id: "sess-ho".into(),
+            role: Role::L2Handoff,
+            workspace: "domain".into(),
+        };
+        state.registry.register(
+            Credentials::issue(&handoff_id.session_id, handoff_id.role, &handoff_id.workspace)
+                .unwrap(),
+        );
+        state.sessions.insert(
+            handoff_id.session_id.clone(),
+            Session {
+                role: Role::L2Handoff,
+                workspace: "domain".into(),
+                cwd: domain.clone(),
+                engine: "example".into(),
+                requested_model: None,
+                job_id: Some("job-ho".into()),
+                chain: vec!["origin".into(), "domain".into()],
+                label: None,
+            },
+        );
+        let make_dispatch = |task_id: &str, brief: &str, cwd: PathBuf| Dispatch {
+            role: Role::L3,
+            task_id: task_id.into(),
+            brief_version: "v1".into(),
+            tier: Tier::Standard,
+            brief_path: Some(PathBuf::from(brief)),
+            report_path: None,
+            execution_cwd: cwd,
+            target_workspace: Some("repos".into()),
+            access_mode: Some(AccessMode::Write),
+            profile: Some("general".into()),
+            stack_override: None,
+            model_override: None,
+            proxy_override: ProxyOverride::FollowRules,
+            kind: None,
+            parent_job_id: None,
+            auto_verify: Some(false),
+            verify_profile: None,
+            batch_id: None,
+            notify_mode: NotifyMode::Each,
+            summary: None,
+        };
+
+        let (job_a, root_a) = state
+            .prepare_dispatch(
+                &handoff_id,
+                make_dispatch("HO-A", "prompts/HO-A-v1.md", repo_a.clone()),
+            )
+            .unwrap();
+        assert_eq!(job_a.cwd, repo_a);
+        assert_eq!(root_a, container);
+
+        let (job_b, root_b) = state
+            .prepare_dispatch(
+                &handoff_id,
+                make_dispatch("HO-B", "prompts/HO-B-v1.md", created.worktree_dir.clone()),
+            )
+            .unwrap();
+        assert_eq!(job_b.cwd, created.worktree_dir);
+        assert_eq!(root_b, container);
+        assert_eq!(
+            git::plan_handoff_write(None, &job_a.cwd, &root_a).unwrap(),
+            git::WorktreePlan::CreateIsolated {
+                repo_root: repo_a.clone(),
+                subdir: PathBuf::new(),
+            }
+        );
+        assert_eq!(
+            git::plan_handoff_write(None, &job_b.cwd, &root_b).unwrap(),
+            git::WorktreePlan::ReuseLinked {
+                branch: Some(created.branch.clone()),
+            }
+        );
+        drop(state);
+
+        git::rollback_isolated_worktree(None, &created);
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_a)
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                external_sibling_wt.to_str().unwrap(),
+            ])
+            .output();
+    }
 }
