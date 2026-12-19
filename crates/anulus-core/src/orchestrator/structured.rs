@@ -1631,6 +1631,10 @@ mod tests {
     }
 
     fn dormant_session() -> ProtocolSession {
+        dormant_session_with_runtime(Arc::new(AgentRuntime::new()))
+    }
+
+    fn dormant_session_with_runtime(runtime: Arc<AgentRuntime>) -> ProtocolSession {
         let launch = ProtocolLaunch {
             kind: ProtocolKind::Acp,
             config: SessionConfig {
@@ -1658,7 +1662,77 @@ mod tests {
             secret_token: None,
             path_env: None,
         };
-        ProtocolSession::spawn(Arc::new(AgentRuntime::new()), launch, None, Arc::default()).unwrap()
+        ProtocolSession::spawn(runtime, launch, None, Arc::default()).unwrap()
+    }
+
+    #[test]
+    fn failed_submit_counts_as_a_failed_unreported_turn() {
+        use anulus_agent::{Timeouts, Transport, TransportEvent};
+
+        #[derive(Default)]
+        struct RejectPrompt(Option<Vec<u8>>);
+
+        impl Transport for RejectPrompt {
+            fn send(&mut self, frame: Vec<u8>) -> anulus_agent::RuntimeResult<()> {
+                let request: Value = serde_json::from_slice(&frame).unwrap();
+                let result = match request["method"].as_str() {
+                    Some("initialize") => json!({"protocolVersion":1}),
+                    Some("session/new") => json!({"sessionId":"fixture"}),
+                    Some("session/prompt") => {
+                        return Err(RuntimeError::new(ErrorCode::QueueFull, "write"));
+                    }
+                    other => panic!("unexpected method {other:?}"),
+                };
+                self.0 = Some(
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                    )
+                    .into_bytes(),
+                );
+                Ok(())
+            }
+
+            fn receive(
+                &mut self,
+                wait: Duration,
+            ) -> anulus_agent::RuntimeResult<Option<TransportEvent>> {
+                if self.0.is_none() {
+                    thread::sleep(wait);
+                }
+                Ok(self.0.take().map(TransportEvent::Bytes))
+            }
+
+            fn shutdown(&mut self, _: &Timeouts) -> anulus_agent::RuntimeResult<ExitOutcome> {
+                Ok(ExitOutcome {
+                    group_reaped: true,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let mut session =
+            dormant_session_with_runtime(Arc::new(AgentRuntime::with_transport_factory(
+                |_: &SessionConfig| Ok(Box::new(RejectPrompt::default()) as Box<dyn Transport>),
+            )));
+        let (_, events) = session.subscribe();
+        session
+            .enqueue("dispatch turn".into(), TurnOrigin::Dispatch)
+            .unwrap();
+        session.activate();
+        loop {
+            let event = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            if matches!(event, HostSessionEvent::Agent(AgentEvent::Error(error)) if error.code == ErrorCode::QueueFull)
+            {
+                break;
+            }
+        }
+        assert!(matches!(
+            session.unreported_turn(),
+            Some((TurnStatus::Failed, _))
+        ));
+        session.close(true);
+        session.join();
     }
 
     #[test]
