@@ -94,6 +94,7 @@ pub struct SystemFonts {
     selections: HashMap<(char, u16, bool), ID>,
     cache: HashMap<(String, u64, u16, bool), Measurement>,
     used: BTreeMap<(String, u16), FontInfo>,
+    fallback_id: ID,
     ui: String,
     cjk: String,
     monospace: String,
@@ -133,6 +134,11 @@ impl SystemFonts {
                 })
                 .map(|s| s.to_string())
         };
+        let first_id = db
+            .faces()
+            .next()
+            .map(|face| face.id)
+            .ok_or("No readable system font is available")?;
         let ui = find(&[
             ".AppleSystemUIFont",
             "System Font",
@@ -147,10 +153,17 @@ impl SystemFonts {
             "Arial",
         ])
         .or_else(|| {
-            db.faces()
-                .find_map(|f| f.families.first().map(|(n, _)| n.clone()))
+            db.faces().find_map(|f| {
+                f.families
+                    .first()
+                    .map(|(n, _)| n.clone())
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| {
+                        (!f.post_script_name.is_empty()).then(|| f.post_script_name.clone())
+                    })
+            })
         })
-        .ok_or("No readable system font is available")?;
+        .unwrap_or_else(|| "sans-serif".into());
         let cjk = find(&[
             "PingFang SC",
             "Noto Sans CJK SC",
@@ -175,18 +188,57 @@ impl SystemFonts {
         let reference =
             (ui == ".AppleSystemUIFont" || ui == "System Font" || ui.starts_with("SF Pro"))
                 && cjk == "PingFang SC";
-        Ok(Self {
+        let mut fonts = Self {
             db,
             faces: HashMap::new(),
             files: HashMap::new(),
             selections: HashMap::new(),
             cache: HashMap::new(),
             used: BTreeMap::new(),
+            fallback_id: first_id,
             ui,
             cjk,
             monospace,
             reference,
-        })
+        };
+        fonts.init_fallback_face()?;
+        Ok(fonts)
+    }
+
+    fn init_fallback_face(&mut self) -> Result<(), String> {
+        let mut preferred = Vec::new();
+        for family in [self.ui.clone(), self.cjk.clone(), self.monospace.clone()] {
+            if let Some(id) = self.db.query(&Query {
+                families: &[Family::Name(&family)],
+                weight: Weight(400),
+                ..Query::default()
+            }) && !preferred.contains(&id)
+            {
+                preferred.push(id);
+            }
+        }
+        for (idx, id) in preferred.into_iter().enumerate() {
+            if self.load(id) {
+                self.fallback_id = id;
+                if idx > 0
+                    && let Some(loaded) = self.faces.get(&id)
+                {
+                    self.ui = loaded.family.clone();
+                }
+                return Ok(());
+            }
+        }
+        let all_ids: Vec<ID> = self.db.faces().map(|face| face.id).collect();
+        for id in all_ids {
+            if self.load(id) {
+                self.fallback_id = id;
+                if let Some(loaded) = self.faces.get(&id) {
+                    self.ui = loaded.family.clone();
+                }
+                return Ok(());
+            }
+        }
+        Err("No readable font face could be loaded".into())
     }
 
     fn load(&mut self, id: ID) -> bool {
@@ -197,7 +249,18 @@ impl SystemFonts {
             return false;
         };
         let index = info.index;
-        let family = info.families[0].0.clone();
+        let family = info
+            .families
+            .first()
+            .map(|(name, _)| name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                if info.post_script_name.is_empty() {
+                    self.ui.clone()
+                } else {
+                    info.post_script_name.clone()
+                }
+            });
         let postscript = info.post_script_name.clone();
         let data: FontData = match &info.source {
             Source::Binary(data) | Source::SharedFile(_, data) => data.clone(),
@@ -214,7 +277,9 @@ impl SystemFonts {
                 }
             }
         };
-        if rustybuzz::Face::from_slice(data.as_ref().as_ref(), index).is_none() {
+        if !rustybuzz::Face::from_slice(data.as_ref().as_ref(), index)
+            .is_some_and(|face| face.units_per_em() > 0)
+        {
             return false;
         }
         self.faces.insert(
@@ -231,11 +296,10 @@ impl SystemFonts {
 
     fn supports(&mut self, id: ID, ch: char) -> bool {
         self.load(id)
-            && rustybuzz::Face::from_slice(
-                self.faces[&id].data.as_ref().as_ref(),
-                self.faces[&id].index,
-            )
-            .is_some_and(|f| f.glyph_index(ch).is_some())
+            && self.faces.get(&id).is_some_and(|loaded| {
+                rustybuzz::Face::from_slice(loaded.data.as_ref().as_ref(), loaded.index)
+                    .is_some_and(|f| f.glyph_index(ch).is_some())
+            })
     }
 
     fn select(&mut self, ch: char, weight: u16, monospace: bool) -> ID {
@@ -261,7 +325,7 @@ impl SystemFonts {
             weight: Weight(weight),
             ..Query::default()
         }));
-        let primary_id = candidates.first().copied().expect("系统字体族已验证");
+        let primary_id = candidates.first().copied().unwrap_or(self.fallback_id);
         let mut selected = candidates.iter().copied().find(|id| self.supports(*id, ch));
         if selected.is_none() {
             // 明确选择彩色 emoji 字体，避免 LastResort 的全字符占位抢先命中。
@@ -285,14 +349,79 @@ impl SystemFonts {
                 .collect();
             selected = candidates.into_iter().find(|id| self.supports(*id, ch));
         }
-        let id = selected.unwrap_or(primary_id);
-        self.load(id);
+        let mut id = selected.unwrap_or(primary_id);
+        if !self.load(id) {
+            id = self.fallback_id;
+            let _ = self.load(id);
+        }
         self.selections.insert((ch, weight, monospace), id);
         id
     }
 }
 
 impl SystemFonts {
+    fn shape_with_face(
+        &mut self,
+        id: ID,
+        text: &str,
+        size: f64,
+        weight: u16,
+    ) -> Option<(f64, f64, f64, MeasuredRun)> {
+        let loaded = self.faces.get(&id)?;
+        let mut face = rustybuzz::Face::from_slice(loaded.data.as_ref().as_ref(), loaded.index)?;
+        let upem = f64::from(face.units_per_em());
+        if !upem.is_finite() || upem <= 0.0 {
+            return None;
+        }
+        let family = loaded.family.clone();
+        let postscript = loaded.postscript.clone();
+        face.set_variations(&[
+            rustybuzz::Variation {
+                tag: rustybuzz::ttf_parser::Tag::from_bytes(b"wght"),
+                value: weight as f32,
+            },
+            rustybuzz::Variation {
+                tag: rustybuzz::ttf_parser::Tag::from_bytes(b"opsz"),
+                value: size as f32,
+            },
+        ]);
+        let scale = size / upem;
+        let ascent = (f64::from(face.ascender()) * scale).max(0.0);
+        let descent = (-f64::from(face.descender()) * scale).max(0.0);
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        let glyphs = rustybuzz::shape(&face, &[], buffer);
+        let width = (glyphs
+            .glyph_positions()
+            .iter()
+            .map(|p| f64::from(p.x_advance))
+            .sum::<f64>()
+            * scale)
+            .max(0.0);
+        if !width.is_finite() || !ascent.is_finite() || !descent.is_finite() {
+            return None;
+        }
+        self.used.insert(
+            (postscript.clone(), weight),
+            FontInfo {
+                family: family.clone(),
+                postscript_name: postscript,
+                weight,
+            },
+        );
+        Some((
+            width,
+            ascent,
+            descent,
+            MeasuredRun {
+                text: text.to_owned(),
+                width,
+                font_family: family,
+            },
+        ))
+    }
+
     fn measure_style(
         &mut self,
         text: &str,
@@ -306,7 +435,10 @@ impl SystemFonts {
         }
         let mut groups: Vec<(ID, String)> = Vec::new();
         for grapheme in text.graphemes(true) {
-            let id = self.select(grapheme.chars().next().unwrap(), weight, monospace);
+            let Some(ch) = grapheme.chars().next() else {
+                continue;
+            };
+            let id = self.select(ch, weight, monospace);
             if let Some((last_id, value)) = groups.last_mut().filter(|(last, _)| *last == id) {
                 let _ = last_id;
                 value.push_str(grapheme);
@@ -316,46 +448,26 @@ impl SystemFonts {
         }
         let mut result = Measurement::default();
         for (id, text) in groups {
-            let loaded = &self.faces[&id];
-            let mut face = rustybuzz::Face::from_slice(loaded.data.as_ref().as_ref(), loaded.index)
-                .expect("已验证的字体");
-            face.set_variations(&[
-                rustybuzz::Variation {
-                    tag: rustybuzz::ttf_parser::Tag::from_bytes(b"wght"),
-                    value: weight as f32,
-                },
-                rustybuzz::Variation {
-                    tag: rustybuzz::ttf_parser::Tag::from_bytes(b"opsz"),
-                    value: size as f32,
-                },
-            ]);
-            let scale = size / f64::from(face.units_per_em());
-            result.ascent = result.ascent.max(f64::from(face.ascender()) * scale);
-            result.descent = result.descent.max(-f64::from(face.descender()) * scale);
-            let mut buffer = rustybuzz::UnicodeBuffer::new();
-            buffer.push_str(&text);
-            buffer.guess_segment_properties();
-            let glyphs = rustybuzz::shape(&face, &[], buffer);
-            let width = glyphs
-                .glyph_positions()
-                .iter()
-                .map(|p| f64::from(p.x_advance))
-                .sum::<f64>()
-                * scale;
-            result.width += width;
-            self.used.insert(
-                (loaded.postscript.clone(), weight),
-                FontInfo {
-                    family: loaded.family.clone(),
-                    postscript_name: loaded.postscript.clone(),
-                    weight,
-                },
-            );
-            result.runs.push(MeasuredRun {
-                text,
-                width,
-                font_family: loaded.family.clone(),
+            let shaped = self.shape_with_face(id, &text, size, weight).or_else(|| {
+                (id != self.fallback_id)
+                    .then(|| self.shape_with_face(self.fallback_id, &text, size, weight))
+                    .flatten()
             });
+            if let Some((width, ascent, descent, run)) = shaped {
+                result.width += width;
+                result.ascent = result.ascent.max(ascent);
+                result.descent = result.descent.max(descent);
+                result.runs.push(run);
+            } else {
+                let approx = DeterministicMetrics.measure(&text, size, weight);
+                result.width += approx.width;
+                result.ascent = result.ascent.max(approx.ascent);
+                result.descent = result.descent.max(approx.descent);
+                for mut run in approx.runs {
+                    run.font_family = self.ui.clone();
+                    result.runs.push(run);
+                }
+            }
         }
         self.cache.insert(key, result.clone());
         result

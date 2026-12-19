@@ -468,7 +468,8 @@ fn retain_horizontal_bands(
                 .iter()
                 .map(|i| anchor(*i).rect.x + anchor(*i).rect.width)
                 .fold(0.0, f64::max);
-            let mut x = ((left + right - total) / 2.0).clamp(outer, options.width - outer - total);
+            let mut x = ((left + right - total) / 2.0)
+                .clamp(outer, (options.width - outer - total).max(outer));
             let mut bottom = y;
             for i in row {
                 boxes[i].rect.x = x;
