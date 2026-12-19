@@ -40,7 +40,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 |---|---|---|---|---|---|---|
 | `L1` | **拒绝** | **拒绝** | **拒绝** | **拒绝** | **拒绝** | 允许（全局只读，含活跃作业与锁占用） |
 | `L2_INTERACTIVE` | 允许（本线单发/并行复数 `L3`、`VERIFY`） | 允许（本线挂起 L3） | 允许（本线轻量/签收） | 允许（他区 `L2_HANDOFF`） | 不适用 | 允许（含己方出站 Handoff） |
-| `L2_HANDOFF` | 允许（本线，强制双轨 worktree + 返工与总写派发轮次护栏） | 允许（开工前缺口，受轮次护栏约束） | 拒绝 | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 |
+| `L2_HANDOFF` | 允许（本线，强制双轨 worktree + 返工与总写派发轮次护栏） | 允许（开工前或执行中途缺口，受轮次护栏约束） | 拒绝 | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 |
 | `L3` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） |
 | `VERIFY` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） |
 
@@ -120,7 +120,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 - `dispatched` / `replied` / `verify_started`（未结单）→ `执行中`（若存在原生待决审批请求则叠加「待确认」状态灯）
 - `delivered`（尚未启动或完成验收）→ `待验收`
 - `verify_rework` → `返工`
-- `needs_human` → `待人工签收`
+- `needs_human` → `待人工签收`（客观标记无法自动验证项，不强制中断 L2 推进）
 - `gap_blocked` / `external_blocked` / `aborted` / `failed` → `受阻`
 - `verify_passed` / `human_signed_off` / `light_done` / `manual_override` → `已完成`
 
@@ -193,7 +193,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 ### 6.2 `anulus_reply`（热答复与中止）
 
-仅用于处理**开工前 `gap_blocked` 且保活挂起中**的 L3 会话（零业务写入前提下复用热上下文，不升 `brief_version`、不重开会话）。是否直接答复或转而问人由 L2 自主判断，不设死板小轮次阻拦（仅受高阈值极端死循环兜底约束）。
+用于处理**开工前或执行中途 `gap_blocked` 且保活挂起中**的 L3 会话（保留当前工作树现状并复用热上下文，不升 `brief_version`、不重开会话）。L3 在协作包中向 L2 提交已查清事实、阻塞或歧义点、可选方案与利弊及当前工作树状态；是否原位恢复、中止重整或按停顿判断准则暂停询问用户，由 L2 自主决定，不设死板小轮次阻拦（仅受高阈值极端死循环兜底约束）。
 
 **输入参数**：
 ```json
@@ -204,8 +204,8 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
   "whitelist_additions": ["tests/config_schema.rs"]
 }
 ```
-- `action="resume"`（默认）：宿主写入 `runs/<host>.jsonl`（`event="replied"`），将 `[ANULUS CLARIFICATION] ...` 以 `TurnOrigin::Reply` 排入原会话恢复执行。
-- `action="abort"`：当缺口涉及产品方向需人工拍板时调用，宿主立即发出取消和关闭信号、清空待发队列、撤销会话令牌、释放目录锁并写入 `event="aborted"`。
+- `action="resume"`（默认）：宿主写入 `runs/<host>.jsonl`（`event="replied"`），将 `[ANULUS CLARIFICATION] ...` 以 `TurnOrigin::Reply` 排入原会话恢复执行；L3 基于当前保留的工作树继续执行，不得重复回滚已验证的局部进度。
+- `action="abort"`：当缺口需要变更任务结构或扩大范围、触达 `ERR_RETRY_LIMIT`，或命中停顿判断准则需暂停询问用户时调用，宿主立即发出取消和关闭信号、清空待发队列、撤销会话令牌、释放目录锁并写入 `event="aborted"`。
 - **不适用于技术返工**：`VERIFY` 判定的 `rework` 必须递增 `brief_version` 并调 `anulus_dispatch(kind="rework")` 启动纯净新会话。
 
 ### 6.3 `anulus_report_outcome`
@@ -231,9 +231,9 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 ```
 
 **各角色合法 `status` 与 `report_path` 规则**：
-- `L3`：`delivered`｜`gap_blocked`（保活挂起等待 `anulus_reply`）｜`external_blocked`｜`failed`（`delivered` 须命中预留报告路径并带 `artifact_version`）
-- `VERIFY`：`passed`｜`rework`（必填 `reason_code`：`tech_bug` / `spec_gap` / `env_issue`）｜`needs_human`（`reason_code="human_gate"`）｜`failed`（`passed`/`rework` 须命中预留验收报告路径并带 `artifact_version`）
-- `L2_HANDOFF`：`delivered`（`reason_code="ok"`）｜`escalated`（`reason_code != "ok"`）｜`failed`（`reason_code != "ok"`）；`report_path` 均可选，若提供须位于目标工作区内（带 `artifact_version` 时幂等补齐 1 行轻抬头）。宿主在 `L2_HANDOFF` 结单或未回执退出时，写目标区账本、回收凭证、**连带中止并释锁该 `L2_HANDOFF` 尚未结束的子 `L3`/`VERIFY` 会话**，并向发起方 `L2_INTERACTIVE` 投递单行 `[ANULUS OUTCOME]`。
+- `L3`：`delivered`｜`gap_blocked`（开工前或执行中途保留当前工作树现状，保活挂起向 L2 发送协作包并等待 `anulus_reply`；不越过 L2 自行找用户）｜`external_blocked`｜`failed`（`delivered` 须命中预留报告路径并带 `artifact_version`）
+- `VERIFY`：`passed`｜`rework`（必填 `reason_code`：`tech_bug` / `spec_gap` / `env_issue`）｜`needs_human`（`reason_code="human_gate"`，客观标记「自动化/可核验项已全部通过、下列项目本次无法自动验证」，不强制中断，由 L2 决定确认时机）｜`failed`（`passed`/`rework` 须命中预留验收报告路径并带 `artifact_version`）
+- `L2_HANDOFF`：`delivered`（`reason_code="ok"`）｜`escalated`（`reason_code != "ok"`）｜`failed`（`reason_code != "ok"`）；`report_path` 均可选，若提供须位于目标工作区内（带 `artifact_version` 时幂等补齐 1 行轻抬头）。遇 `ERR_DIRTY_WORKTREE` 等可核查环境问题时，可先核查并改用合法干净 worktree 重试一次（仍在派发上限内），仅在撞排期、超范围、触达硬边界或重试无解时回执 `escalated`。宿主在 `L2_HANDOFF` 结单或未回执退出时，写目标区账本、回收凭证、**连带中止并释锁该 `L2_HANDOFF` 尚未结束的子 `L3`/`VERIFY` 会话**，并向发起方 `L2_INTERACTIVE` 投递单行 `[ANULUS OUTCOME]`。
 
 **批汇总与兜底**：
 - 属于 `notify_mode="on_batch_complete"` 的单个成员结单时，宿主写入账本并更新侧栏进度，待整批所有作业结单后再一次性打包 `[ANULUS BATCH OUTCOME]` 唤醒原 L2（若某成员出现 `gap_blocked` 需即刻答复，则立即单条通知 L2 不阻塞整批）。
@@ -300,15 +300,15 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 | 错误码 | 触发条件 | 要求调用方动作 |
 |---|---|---|
-| `ERR_UNAUTHORIZED` | 缺失、无效或已撤销的 `ANULUS_SESSION_TOKEN` 或会话身份四元组不匹配 | 拒绝执行并记录鉴权失败事件，不得重试伪造 |
-| `ERR_ROLE_FORBIDDEN` | 越权调用（如 L1/L3/VERIFY 派发、`L2_HANDOFF` 二次 handoff） | 立即停止越权调用 |
-| `ERR_CYCLE_DETECTED` | 目标工作区已在服务端 `call_chain` 中 | 停止并升级回报用户 |
-| `ERR_MAX_DEPTH` | 调用链超最大深度（`L2 → L2 → L3/VERIFY` 上限 3 层） | 停止并升级回报用户 |
-| `ERR_WORKSPACE_LOCKED` | 目标目录存在互斥锁冲突（`write` 与任何活跃读/写锁互斥；`read_only` 与活跃写锁互斥） | 等待结束、改为 `read_only`（如适用）或改走隔离 worktree |
-| `ERR_DIRTY_WORKTREE` | 写派发目标 Git 工作树存在未提交改动（`git status --porcelain=v1 --untracked-files=normal` 非空），或 `L2_HANDOFF` 写派发指向非 Git / 无有效 `HEAD` 目录 | 清理或提交工作树后重试，或改用干净 linked worktree / `read_only` |
-| `ERR_BRIEF_VERSION_CONFLICT` | `brief_version` 覆盖已有历史版本或跳号 | 按 `anulus_status` 返回的下一合法版本重试 |
-| `ERR_RETRY_LIMIT` | 触达极端死循环工程兜底上限（前台 `L2_INTERACTIVE` 高阈值），或无人后台 `L2_HANDOFF` 返工/热答复上限（`handoff_retry_limit`）或总 `L3` 写派发上限（`handoff_retry_limit + 1`）已满 | 停止自动流转，打包历史差距交用户拍板或向发起方返回 `escalated` |
-| `ERR_HUMAN_GATE_REQUIRED` | 命中用户开启的派发前确认开关或不可逆人工门禁 | 挂起等待用户在 GUI 确认 |
+| `ERR_UNAUTHORIZED` | 缺失、无效或已撤销的 `ANULUS_SESSION_TOKEN` 或会话身份四元组不匹配 | 硬边界：拒绝执行并记录鉴权失败事件，不得重试伪造，停下回报用户 |
+| `ERR_ROLE_FORBIDDEN` | 越权调用（如 L1/L3/VERIFY 派发、`L2_HANDOFF` 二次 handoff） | 硬边界：立即停止越权调用，停下回报用户 |
+| `ERR_CYCLE_DETECTED` | 目标工作区已在服务端 `call_chain` 中 | 宿主防失控熔断：停止当前调用链并停下回报用户 |
+| `ERR_MAX_DEPTH` | 调用链超最大深度（`L2 → L2 → L3/VERIFY` 上限 3 层） | 宿主防失控熔断：停止继续扩展调用链并停下回报用户 |
+| `ERR_WORKSPACE_LOCKED` | 目标目录存在互斥锁冲突（`write` 与任何活跃读/写锁互斥；`read_only` 与活跃写锁互斥） | L2 可自处：等待结束、调整执行顺序、改为 `read_only`（如适用）或改走隔离 worktree 后重试；确无解再上报用户 |
+| `ERR_DIRTY_WORKTREE` | 写派发目标 Git 工作树存在未提交改动（`git status --porcelain=v1 --untracked-files=normal` 非空），或 `L2_HANDOFF` 写派发指向非 Git / 无有效 `HEAD` 目录 | L2 可自处：先排查目录状态，清理/提交或改用合法干净 linked worktree / `read_only` 后重试（`L2_HANDOFF` 在派发上限内可核查重试一次）；确无解再上报用户或回执 `escalated` |
+| `ERR_BRIEF_VERSION_CONFLICT` | `brief_version` 覆盖已有历史版本或跳号 | L2 可自处：按 `anulus_status` 返回的下一合法版本补齐或更新任务书后重试 |
+| `ERR_RETRY_LIMIT` | 触达极端死循环工程兜底上限（前台 `L2_INTERACTIVE` 高阈值），或无人后台 `L2_HANDOFF` 返工/热答复上限（`handoff_retry_limit`）或总 `L3` 写派发上限（`handoff_retry_limit + 1`）已满 | 宿主防失控熔断：停止自动流转，打包历史差距交用户拍板（`L2_HANDOFF` 向发起方返回 `escalated`） |
+| `ERR_HUMAN_GATE_REQUIRED` | 用户主动开启派发前确认开关（`confirm_before_dispatch`），或在 `anulus_report_outcome` 中 `needs_human` 的 `reason_code` 非 `human_gate` | 开关命中时等待用户在 GUI 确认（属硬边界）；若因回执枚举校验触发，补齐 `reason_code="human_gate"` 后重报 |
 
 ## 8. 首条指令、回执与热答复
 
@@ -327,7 +327,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 [ANULUS BATCH OUTCOME] batch=batch_01jf... task=TEST-01 total=2 passed=2 failed=0 reports=[reports/TEST-01-a.md,reports/TEST-01-b.md] | 摘要：2 路双盲测试全部完成，请对比裁决
 ```
 
-单作业回执的 `rework` 与 `gap_blocked` 在摘要后另附父会话规范路径和下一步操作。前者提示升版并以 `kind="rework"` 派发，后者提示调用 `anulus_reply`。回执头和并行批汇总格式保持兼容。
+单作业回执的 `rework` 与 `gap_blocked` 在摘要后另附父会话规范路径和下一步操作：前者提示升版并以 `kind="rework"` 派发，后者提示调用 `anulus_reply(action="resume" 或 "abort")`（当前宿主提示文案尚未额外写出保留工作树与协作包要点，实际执行语义以本协议及 `level2-core` / `level3-core` 为准）。回执头和并行批汇总格式保持兼容。
 
 ## 9. 结构化审批、权限与观测
 

@@ -4,6 +4,6 @@
 
 - 在代码/正文类 L3 交付后由宿主自动衔接拉起，读取任务书与 L3 交付报告，按风险与分级独立复验全部 A 项（返工按条件继承一致通过项，严格级与发布门全量回归）。
 - 验收记录直接写入 `ANULUS_VERIFY_REPORT_PATH`，重型验收证据写入 `ANULUS_EVIDENCE_DIR`。
-- 调用 `anulus_report_outcome` 返回 `passed`、`rework`（必填 `reason_code`）或 `needs_human`（打包人工/实机门槛供用户一次签收），由宿主在验收完毕后一次性唤醒 L2。
+- 调用 `anulus_report_outcome` 返回 `passed`、`rework`（必填 `reason_code`）或 `needs_human`（`reason_code="human_gate"`，仅作「自动化/可核验项已全部通过、下列项目本次无法自动验证」的客观事实标记，不替 L2 决定是否立刻打断用户），由宿主在验收完毕后一次性唤醒 L2。
 
 使用 [`verify-core`](../skills/verify-core/SKILL.md) 与 [protocol.md](../protocol.md)。

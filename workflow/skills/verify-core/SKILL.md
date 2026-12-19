@@ -21,13 +21,15 @@ description: 独立验收工位核心流程（Anulus Workflow v2）：归入三�
 
 ## 3. 验收记录与结构化结单
 
-将纯文本验收记录写入 `ANULUS_VERIFY_REPORT_PATH`（免手写样板头、免建 `index.md`，宿主自动补 1 行轻抬头）：逐项写独立结论与证据链接；不通过项给出复现步骤与预期/实际差异；存在人工/视觉/真机门槛时单列并打包便于用户一次集中签收。
+将纯文本验收记录写入 `ANULUS_VERIFY_REPORT_PATH`（免手写样板头、免建 `index.md`，宿主自动补 1 行轻抬头）：逐项写独立结论与证据链接；不通过项给出复现步骤与预期/实际差异；存在本次无法自动验证的项目（如真机手感、视觉细节等）时单列客观事实清单，供 L2 决定确认时机。
 
 调用 `anulus_report_outcome` 提交唯一结论（附 `report_path`、`artifact_version` 与摘要）：
 
 | 判定结果 | `status` | `reason_code` | 说明 |
 |---|---|---|---|
 | 全部 A 项通过且无人工门槛 | `passed` | `ok` | 直接完结并唤醒 L2 |
-| 可自动化/可核验项全通过，余下人工门槛 | `needs_human` | `human_gate` | `details.human_gates` 列出待签收项 |
+| 自动化/可核验项全通过，余下本次无法自动验证项 | `needs_human` | `human_gate` | 客观事实标记：`details.human_gates` 列出无法自动验证项；VERIFY 不替 L2 决定是否立刻打断用户 |
 | 存在未通过 A 项或越界改动 | `rework` | `tech_bug` \| `spec_gap` \| `env_issue` | `details.failed_checks` 列差距；按主因准确归因，唤醒 L2 自主重派或裁决 |
 | 验收环境不可恢复故障 | `failed` | `env_issue` | 说明环境阻断 |
+
+> **`needs_human` 语义**：仅表示「自动化/可核验项已全部通过，下列项目本次无法自动验证（如真机手感、视觉细节等）」。VERIFY 只客观上报事实，不强制停下等用户签收；是否当下请用户确认、阶段末集中看，或先推进其他无依赖事项，一律由 L2 决定。
