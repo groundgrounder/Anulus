@@ -919,6 +919,7 @@ struct Job {
     handoff: Option<handoff::HandoffMeta>,
     created_worktree: Option<git::WorktreeCreation>,
     worktree_branch: Option<String>,
+    read_only_snapshot: Option<Arc<git::GitReadOnlySnapshot>>,
 }
 
 #[derive(Clone)]

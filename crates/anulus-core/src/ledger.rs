@@ -3,6 +3,7 @@
 mod headers;
 mod state;
 
+pub(crate) use headers::validate_report_artifact;
 pub use headers::{HeaderKind, LightHeader, ensure_light_header};
 pub use state::{ActiveJob, DerivedTaskState, TaskStatus, derive_task_state};
 

@@ -26,26 +26,32 @@ pub(super) fn open(protocol: &Protocol, resume: Option<&EngineSessionId>) -> (&'
         mcp.insert(server.name.clone(), Value::Object(fields));
     }
     config.insert("mcp_servers".into(), Value::Object(mcp));
-    let (sandbox, approval) = match protocol.mode {
-        PermissionMode::ReadOnly => {
-            config.remove("sandbox_workspace_write");
-            ("read-only", "never")
-        }
-        PermissionMode::Interactive | PermissionMode::AutoApprove => (
-            protocol
-                .codex_sandbox
-                .as_deref()
-                .unwrap_or("workspace-write"),
-            protocol
-                .codex_approval_policy
-                .as_deref()
-                .unwrap_or("on-request"),
-        ),
+    let pure_read_only =
+        protocol.access_scope == AccessScope::ReadOnly && protocol.writable_roots.is_empty();
+    let sandbox = if pure_read_only {
+        "read-only"
+    } else {
+        protocol
+            .codex_sandbox
+            .as_deref()
+            .unwrap_or("workspace-write")
     };
+    if sandbox == "workspace-write" && !protocol.writable_roots.is_empty() {
+        let mut workspace = config
+            .remove("sandbox_workspace_write")
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        workspace.insert("writable_roots".into(), json!(protocol.writable_roots));
+        config.insert("sandbox_workspace_write".into(), Value::Object(workspace));
+    } else if pure_read_only
+        || (sandbox != "workspace-write" && !protocol.writable_roots.is_empty())
+    {
+        config.remove("sandbox_workspace_write");
+    }
     let mut params = json!({
         "cwd":protocol.cwd,
         "sandbox":sandbox,
-        "approvalPolicy":approval,
+        "approvalPolicy":protocol.codex_approval_policy,
         "config":config,
     });
     if let Some(model) = &protocol.model {
@@ -131,28 +137,66 @@ fn usage(value: &Value, scope: UsageScope) -> Option<TurnUsage> {
 }
 
 fn tool(value: &Value) -> Option<Update> {
+    Some(Update::Tool {
+        item: string(&value["id"])?,
+        tool: tool_fields(value)?,
+    })
+}
+
+pub(crate) fn tool_fields(value: &Value) -> Option<ToolFields> {
     let kind = value["type"].as_str()?;
     let title = match kind {
         "commandExecution" => string(&value["command"]),
-        "fileChange" => None,
-        "mcpToolCall" => string(&value["tool"]),
+        "fileChange" => file_change_title(value),
+        "mcpToolCall" | "dynamicToolCall" => string(&value["tool"]),
+        "webSearch" => string(&value["query"]),
         _ => return None,
     };
-    Some(Update::Tool {
-        item: string(&value["id"])?,
-        tool: ToolFields {
-            kind: Some(kind.into()),
-            title,
-            status: string(&value["status"]),
-            content: Vec::new(),
-            structured: value["result"]
-                .get("structuredContent")
-                .filter(|value| !value.is_null())
-                .map(|value| StructuredContent(value.to_string()))
+    let content = [&value["result"]["content"], &value["contentItems"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|block| {
+            matches!(block["type"].as_str(), Some("text" | "inputText"))
+                .then(|| block["text"].as_str())
+                .flatten()
+        });
+    let diffs = changes(value).filter_map(|change| change["diff"].as_str());
+    Some(ToolFields {
+        kind: Some(kind.into()),
+        title,
+        status: string(&value["status"]),
+        content: bounded_tool_text(
+            value["aggregatedOutput"]
+                .as_str()
                 .into_iter()
-                .collect(),
-        },
+                .chain(content)
+                .chain(diffs),
+        ),
+        structured: value["result"]
+            .get("structuredContent")
+            .filter(|value| !value.is_null())
+            .map(|value| StructuredContent(value.to_string()))
+            .into_iter()
+            .collect(),
     })
+}
+
+fn changes(value: &Value) -> impl Iterator<Item = &Value> {
+    value["changes"].as_array().into_iter().flatten()
+}
+
+fn file_change_title(value: &Value) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let paths: Vec<_> = changes(value)
+        .filter_map(|change| change["path"].as_str())
+        .filter(|path| !path.trim().is_empty() && seen.insert(*path))
+        .collect();
+    match paths.as_slice() {
+        [] => string(&value["path"]).or_else(|| string(&value["filePath"])),
+        [first, second, _, _, ..] => Some(format!("{first}, {second} (+{})", paths.len() - 2)),
+        _ => Some(paths.join(", ")),
+    }
 }
 
 pub(super) fn approval(method: &str, params: &Value) -> Option<Approval> {
@@ -184,6 +228,11 @@ pub(super) fn approval(method: &str, params: &Value) -> Option<Approval> {
         route: ApprovalRoute::Codex,
         title: string(&params["reason"]).or_else(|| string(&params["command"])),
         item: string(&params["itemId"]),
+        tool_kind: (method == "item/fileChange/requestApproval").then(|| "edit".into()),
+        paths: changes(params)
+            .flat_map(|change| path_fields(change, &["path"]))
+            .chain(path_fields(params, &["grantRoot", "path", "filePath"]))
+            .collect(),
         choices,
     })
 }

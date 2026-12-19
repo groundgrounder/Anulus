@@ -1,21 +1,25 @@
 mod acp;
-mod codex;
+pub(crate) mod codex;
 pub(crate) mod controls;
 
 use crate::*;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Protocol {
     pub adapter: Adapter,
     pub mode: PermissionMode,
+    access_scope: AccessScope,
+    writable_roots: Vec<PathBuf>,
     cwd: String,
     mcp: Vec<Mcp>,
+    approval_roots: Vec<PathBuf>,
     pub model: Option<String>,
     pub thought_level: Option<String>,
     codex_sandbox: Option<String>,
-    codex_approval_policy: Option<String>,
+    codex_approval_policy: String,
     codex_extra_config: BTreeMap<String, Value>,
 }
 
@@ -61,6 +65,8 @@ pub(crate) struct Approval {
     pub route: ApprovalRoute,
     pub title: Option<String>,
     pub item: Option<String>,
+    pub tool_kind: Option<String>,
+    pub paths: Vec<PathBuf>,
     pub choices: Vec<Choice>,
 }
 
@@ -119,14 +125,6 @@ impl Choice {
 
 impl Protocol {
     pub fn new(config: &SessionConfig) -> RuntimeResult<Self> {
-        if config.adapter == Adapter::Acp && config.permission_mode == PermissionMode::ReadOnly {
-            // ACP does not declare a portable sandbox or promise to ask approval
-            // before mutations. Denying requests alone cannot enforce read-only.
-            return Err(RuntimeError::new(
-                ErrorCode::UnsupportedCapability,
-                "acp_read_only",
-            ));
-        }
         let mut names = std::collections::BTreeSet::new();
         let mut mcp = Vec::with_capacity(config.mcp.len());
         for server in &config.mcp {
@@ -159,14 +157,44 @@ impl Protocol {
         Ok(Self {
             adapter: config.adapter,
             mode: config.permission_mode,
+            access_scope: config.access_scope,
+            writable_roots: config.writable_roots.clone(),
             cwd: utf8(config.cwd.as_os_str())?,
+            approval_roots: config
+                .writable_roots
+                .iter()
+                .filter(|root| !root.as_os_str().is_empty())
+                .filter_map(|root| canonical_target(&config.cwd.join(root)))
+                .collect(),
             mcp,
             model: config.model.clone(),
             thought_level: config.thought_level.clone(),
             codex_sandbox: config.codex_sandbox.clone(),
-            codex_approval_policy: config.codex_approval_policy.clone(),
+            codex_approval_policy: config.effective_codex_approval_policy().into(),
             codex_extra_config: config.codex_extra_config.clone(),
         })
+    }
+
+    pub fn permits_approval(&self, approval: &Approval) -> bool {
+        if self.access_scope == AccessScope::Write
+            || !approval.tool_kind.as_deref().is_some_and(|kind| {
+                ["edit", "delete", "move"]
+                    .iter()
+                    .any(|write| kind.trim().eq_ignore_ascii_case(write))
+            })
+        {
+            return true;
+        }
+        let cwd = Path::new(&self.cwd);
+        !approval.paths.is_empty()
+            && approval.paths.iter().all(|path| {
+                !path.as_os_str().is_empty()
+                    && canonical_target(&cwd.join(path)).is_some_and(|path| {
+                        self.approval_roots
+                            .iter()
+                            .any(|root| path.starts_with(root))
+                    })
+            })
     }
 
     pub fn initialize(&self) -> Value {
@@ -311,6 +339,73 @@ fn string(value: &Value) -> Option<String> {
 
 fn model_id(value: &Value) -> Option<ModelId> {
     string(value).map(ModelId)
+}
+
+fn path_fields(value: &Value, keys: &[&str]) -> Vec<PathBuf> {
+    fn collect(value: &Value, keys: &[&str], paths: &mut Vec<PathBuf>) {
+        match value {
+            Value::Null => {}
+            Value::String(path) if !path.trim().is_empty() => paths.push(path.into()),
+            Value::Array(values) => {
+                for value in values {
+                    collect(value, keys, paths);
+                }
+            }
+            Value::Object(map) if keys.iter().any(|key| map.contains_key(*key)) => {
+                for key in keys {
+                    if let Some(value) = map.get(*key) {
+                        collect(value, keys, paths);
+                    }
+                }
+            }
+            _ => paths.push(PathBuf::new()),
+        }
+    }
+    let mut paths = Vec::new();
+    for key in keys {
+        collect(&value[*key], keys, &mut paths);
+    }
+    paths
+}
+
+fn canonical_target(path: &Path) -> Option<PathBuf> {
+    use std::io::ErrorKind;
+    let mut ancestor = path;
+    let mut tail = Vec::new();
+    loop {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                let mut resolved = ancestor.canonicalize().ok()?;
+                if !tail.is_empty() && !resolved.is_dir() {
+                    return None;
+                }
+                for part in tail.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Some(resolved);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                // A parent component has no file name, so a missing tail cannot
+                // hide traversal through a directory that does not exist.
+                tail.push(ancestor.file_name()?);
+                ancestor = ancestor.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn bounded_tool_text<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut remaining = 1024 * 1024;
+    texts
+        .filter(|text| !text.is_empty())
+        .take(256)
+        .map_while(|text| {
+            let end = text.floor_char_boundary(text.len().min(remaining));
+            remaining -= end;
+            (end != 0).then(|| text[..end].to_owned())
+        })
+        .collect()
 }
 
 fn usage_scope(value: &Value, default: UsageScope) -> UsageScope {

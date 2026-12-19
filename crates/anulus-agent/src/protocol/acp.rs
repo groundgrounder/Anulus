@@ -169,6 +169,28 @@ pub(super) fn approval(method: &str, params: &Value) -> Option<Approval> {
                 route: ApprovalRoute::AcpPermission,
                 title: string(&tool["title"]),
                 item: string(&tool["toolCallId"]),
+                tool_kind: string(&tool["kind"]),
+                paths: tool["locations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|location| path_fields(location, &["path"]))
+                    .chain(path_fields(
+                        &tool["rawInput"],
+                        &[
+                            "path",
+                            "file_path",
+                            "filePath",
+                            "target_file",
+                            "TargetFile",
+                            "AbsolutePath",
+                            "destination",
+                            "source",
+                            "files",
+                            "paths",
+                        ],
+                    ))
+                    .collect(),
                 choices,
             })
         }
@@ -210,28 +232,23 @@ fn form(params: &Value) -> Option<Approval> {
         route: ApprovalRoute::AcpForm,
         title: string(&params["message"]),
         item: None,
+        tool_kind: None,
+        paths: Vec::new(),
         choices,
     })
 }
 
 fn tool_text(update: &Value) -> Vec<String> {
-    let mut remaining = 1024 * 1024;
-    update["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| {
-            let content = &block["content"];
-            (content["type"] == "text")
-                .then(|| content["text"].as_str())
-                .flatten()
-        })
-        .filter(|text| !text.is_empty())
-        .take(256)
-        .map_while(|text| {
-            let end = text.floor_char_boundary(text.len().min(remaining));
-            remaining -= end;
-            (end != 0).then(|| text[..end].to_owned())
-        })
-        .collect()
+    bounded_tool_text(
+        update["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| {
+                let content = &block["content"];
+                (content["type"] == "text")
+                    .then(|| content["text"].as_str())
+                    .flatten()
+            }),
+    )
 }

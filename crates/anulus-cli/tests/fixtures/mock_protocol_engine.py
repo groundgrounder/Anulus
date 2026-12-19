@@ -301,6 +301,18 @@ def turn_desktop(text):
     elif text == "DEMO_PATH":
         say("请打开 src.rs:4 或 01-preview.md:9 查看源码。")
         log_desktop_turn({"text": text, "kind": "path"})
+    elif text == "DEMO_CODEX_TOOLS" and not ACP:
+        for tool_item in [
+            {"id": "command", "type": "commandExecution", "command": "cargo test",
+             "status": "completed", "aggregatedOutput": "3 tests passed"},
+            {"id": "change", "type": "fileChange", "status": "completed",
+             "changes": [{"path": "src/lib.rs", "diff": "+ pub mod report;"}]},
+            {"id": "dynamic", "type": "dynamicToolCall", "tool": "read_report",
+             "status": "completed", "contentItems": [{"type": "text", "text": "Report loaded"}]},
+            {"id": "search", "type": "webSearch", "query": "Rust documentation"},
+        ]:
+            event("item/completed", {"threadId": session, "turnId": item, "item": tool_item})
+        say("The sample checks are complete.")
     elif text == "DEMO_RICH":
         think("分析工作区文档与架构关系，准备核对源码与图表。")
         tool_update("tool-1", "read_file 01-preview.md", "in_progress")
@@ -387,6 +399,8 @@ def turn(text):
         return
     elif text.startswith("[ANULUS START]"):
         say("STARTED")
+        if MODE == "scope":
+            return
         if role == "L2_HANDOFF":
             recipe = json.loads(Path(env["ANULUS_HANDOFF_PATH"]).read_text(encoding="utf-8"))
             if "dispatch" in recipe:
@@ -480,6 +494,24 @@ def turn(text):
     finish()
 
 
+def scope_outcome():
+    global release
+    verify = env["ANULUS_ROLE"] == "VERIFY"
+    report_path = Path(env["ANULUS_VERIFY_REPORT_PATH" if verify else "ANULUS_REPORT_PATH"])
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text("# Protocol report\n", encoding="utf-8")
+    result = tool("anulus_report_outcome", {
+        "job_id": env["ANULUS_JOB_ID"],
+        "status": "passed" if verify else "delivered",
+        "reason_code": "ok",
+        "report_path": str(report_path),
+        "artifact_version": "fixture",
+        "summary": "Checked worktree",
+    })
+    say("SCOPE " + json.dumps(result))
+    release = Path(env["ANULUS_EVIDENCE_DIR"]) / "finish-turn"
+
+
 def handle(frame):
     global mount, env, session, active, serial, item, turn_model, desktop_model, desktop_thought
     method = frame.get("method")
@@ -521,13 +553,19 @@ def handle(frame):
             assert params["config"]["projects"][os.getcwd()]["trust_level"] == "trusted"
             env = mount["env"]
             session = params.get("threadId", "engine-" + env["ANULUS_SESSION_ID"])
-            if MODE != "interactive" and MODE != "desktop":
+            if MODE not in {"interactive", "desktop", "scope"}:
                 assert params.get("model") in {None, "requested-codex"}
                 assert params["sandbox"] == "workspace-write"
             if "--expect-read-only" in ARGS:
                 assert params["sandbox"] == "read-only"
-                assert params["approvalPolicy"] == "never"
                 assert "sandbox_workspace_write" not in params["config"]
+            if "--expect-reserved-writes" in ARGS:
+                assert params["sandbox"] == "workspace-write"
+                assert params["approvalPolicy"] == "on-request"
+                report = env["ANULUS_VERIFY_REPORT_PATH"] or env["ANULUS_REPORT_PATH"]
+                assert params["config"]["sandbox_workspace_write"]["writable_roots"] == [
+                    str(Path(report).parent), env["ANULUS_EVIDENCE_DIR"]
+                ]
             expected_approval = opt("--expect-approval")
             if expected_approval is not None:
                 assert params["approvalPolicy"] == expected_approval
@@ -591,9 +629,17 @@ def handle(frame):
 
 buffer = b""
 while True:
+    if MODE == "scope" and active is not None and release is None and env["ANULUS_JOB_ID"]:
+        request = Path(env["ANULUS_EVIDENCE_DIR"]) / "request-outcome"
+        if request.exists():
+            request.unlink()
+            scope_outcome()
     if release is not None and release.exists():
         task = Path(env["ANULUS_BRIEF_PATH"]).name.split("-")[0]
-        if task == "ABORT":
+        if MODE == "scope":
+            release.unlink()
+            finish()
+        elif task == "ABORT":
             report("gap_blocked", "spec_gap")
             release = None
         elif task == "CHECK":

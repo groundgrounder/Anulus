@@ -89,10 +89,9 @@ impl Replay {
     }
 
     fn codex_tool(&mut self, item: &Value) {
-        let kind = item["type"].as_str().unwrap();
-        let title = ["command", "tool", "query"]
-            .into_iter()
-            .find_map(|key| item[key].as_str());
+        let Some(tool) = crate::protocol::codex::tool_fields(item) else {
+            return;
+        };
         let id = item["id"].as_str().filter(|id| !id.is_empty());
         let id = id.map_or_else(|| format!("tool-{}", self.entries.len()), str::to_owned);
         let mut bytes = self.bytes;
@@ -104,22 +103,16 @@ impl Replay {
             kind: ReplayedEntryKind::Tool,
             id,
             text: None,
-            tool_kind: bounded_field(Some(kind), &mut bytes),
-            title: bounded_field(title, &mut bytes),
-            status: bounded_field(item["status"].as_str(), &mut bytes),
+            tool_kind: bounded_field(tool.kind.as_deref(), &mut bytes),
+            title: bounded_field(tool.title.as_deref(), &mut bytes),
+            status: bounded_field(tool.status.as_deref(), &mut bytes),
             content: vec![],
         };
-        for text in item["aggregatedOutput"].as_str().into_iter().chain(
-            [&item["result"]["content"], &item["contentItems"]]
-                .into_iter()
-                .filter_map(Value::as_array)
-                .flatten()
-                .filter_map(text_content),
-        ) {
+        for text in tool.content {
             if self.tool_blocks == MAX_ITEMS || bytes == MAX_TEXT {
                 break;
             }
-            if let Some(text) = bounded_field(Some(text), &mut bytes) {
+            if let Some(text) = bounded_field(Some(&text), &mut bytes) {
                 entry.content.push(text);
                 self.tool_blocks += 1;
             }

@@ -1099,7 +1099,7 @@ fn caller(fixture: &Fixture) -> Identity {
 }
 
 #[test]
-fn dispatch_inherits_current_mode_only_for_writable_children() {
+fn dispatch_inherits_current_mode_for_both_access_modes() {
     let fixture = Fixture::new();
     let host = &fixture.host;
     let (first, first_session) = fixture.dispatch("one");
@@ -1148,12 +1148,26 @@ fn dispatch_inherits_current_mode_only_for_writable_children() {
     host.confirm_dispatch(readonly["job_id"].as_str().unwrap(), true)
         .unwrap();
     let view = host.session_protocol(session).unwrap();
-    assert_eq!(view.permission_mode, PermissionMode::Interactive);
-    assert!(view.permission_locked);
-    assert!(
-        host.set_session_permission_mode(session, ProtocolPermissionMode::AutoApprove)
-            .is_err()
-    );
+    assert_eq!(view.permission_mode, PermissionMode::AutoApprove);
+    assert_eq!(view.access_mode, AccessMode::ReadOnly);
+    assert!(!view.permission_locked);
+    assert!(view.can_switch_permission_live);
+    wait(|| {
+        host.session_protocol(session)
+            .is_some_and(|view| view.capabilities.is_some())
+    });
+    for mode in [
+        ProtocolPermissionMode::Interactive,
+        ProtocolPermissionMode::AutoApprove,
+    ] {
+        host.set_session_permission_mode(session, mode).unwrap();
+        let view = host.session_protocol(session).unwrap();
+        assert_eq!(view.permission_mode, mode.into());
+        assert_eq!(view.access_mode, AccessMode::ReadOnly);
+    }
+    let view = host.session_protocol(&first_session).unwrap();
+    assert_eq!(view.access_mode, AccessMode::Write);
+    assert!(!view.permission_locked);
 }
 
 #[test]

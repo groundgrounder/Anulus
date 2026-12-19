@@ -286,6 +286,21 @@ protocol_env = { EXAMPLE = "value" }
         Some(ProtocolPermissionMode::AutoApprove)
     );
     assert_eq!(engine.protocol_env["EXAMPLE"], "value");
+    for protocol in ["acp", "codex"] {
+        let legacy: anulus_core::config::EngineConfig = toml::from_str(&format!(
+            "program = 'sample'\nprotocol = '{protocol}'\nprotocol_permission_mode = 'read_only'"
+        ))
+        .unwrap();
+        assert_eq!(
+            legacy.protocol_permission_mode,
+            Some(ProtocolPermissionMode::Interactive)
+        );
+        assert!(
+            toml::to_string(&legacy)
+                .unwrap()
+                .contains("protocol_permission_mode = \"interactive\"")
+        );
+    }
     for (extra, error) in [
         ("protocol = 'pty'", "unknown variant"),
         ("protocol = 'rpc'", "unknown variant"),
@@ -302,10 +317,6 @@ protocol_env = { EXAMPLE = "value" }
         (
             "protocol = 'codex'\ncodex_approval_policy = 'always'",
             "codex_approval_policy",
-        ),
-        (
-            "protocol = 'acp'\nprotocol_permission_mode = 'read_only'",
-            "protocol_permission_mode",
         ),
         (
             "protocol = 'codex'\nprotocol_env = {'ANULUS_TOKEN' = 'wrong'}",

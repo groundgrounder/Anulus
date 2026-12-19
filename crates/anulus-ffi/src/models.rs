@@ -115,6 +115,7 @@ pub struct ProtocolSessionOverviewInfo {
     pub pending_inbox_count: u64,
     pub queued_user_turns: Vec<QueuedUserTurnInfo>,
     pub permission_mode: PermissionModeInfo,
+    pub access_mode: AccessModeInfo,
     pub permission_locked: bool,
     pub can_switch_permission_live: bool,
     pub controls: SessionControlsInfo,
@@ -137,6 +138,7 @@ impl ProtocolSessionOverviewInfo {
                 .map(|item| QueuedUserTurnInfo::from_core(item, filter))
                 .collect(),
             permission_mode: permission_mode(value.permission_mode),
+            access_mode: value.access_mode.into(),
             permission_locked: value.permission_locked,
             can_switch_permission_live: value.can_switch_permission_live,
             controls: SessionControlsInfo::from_core(value.controls, filter),
@@ -603,7 +605,6 @@ pub(crate) fn brief_version(value: BriefVersion) -> u64 {
 
 pub(crate) fn permission_mode(value: PermissionMode) -> PermissionModeInfo {
     match value {
-        PermissionMode::ReadOnly => PermissionModeInfo::ReadOnly,
         PermissionMode::Interactive => PermissionModeInfo::Interactive,
         PermissionMode::AutoApprove => PermissionModeInfo::AutoApprove,
     }

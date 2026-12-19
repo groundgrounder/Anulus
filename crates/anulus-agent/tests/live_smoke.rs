@@ -59,10 +59,12 @@ fn smoke(adapter: Adapter, command_key: &str, args_key: &str) {
             proxy: ProxyPolicy::Follow,
             home_mode: HomeMode::Native,
             permission_mode: if adapter == Adapter::Codex {
-                PermissionMode::ReadOnly
+                PermissionMode::AutoApprove
             } else {
                 PermissionMode::Interactive
             },
+            access_scope: AccessScope::ReadOnly,
+            writable_roots: Vec::new(),
             mcp: vec![],
             model: None,
             thought_level: None,

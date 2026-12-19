@@ -635,12 +635,6 @@ impl Worker {
     }
 
     fn set_permission_mode(&mut self, mode: PermissionMode) -> RuntimeResult<()> {
-        if self.protocol.mode == PermissionMode::ReadOnly || mode == PermissionMode::ReadOnly {
-            return Err(RuntimeError::new(
-                ErrorCode::UnsupportedCapability,
-                "set_permission_mode",
-            ));
-        }
         let auto_resolve = self.protocol.mode == PermissionMode::Interactive
             && mode == PermissionMode::AutoApprove;
         self.protocol.mode = mode;
@@ -1258,7 +1252,7 @@ impl Worker {
         if !can_allow
             || active.cancelling.is_some()
             || active.approvals.len() >= MAX_APPROVALS
-            || self.protocol.mode == PermissionMode::ReadOnly
+            || !self.protocol.permits_approval(&approval)
         {
             active.heard = true;
             active.answered.push(id.clone());

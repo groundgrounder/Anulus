@@ -108,6 +108,7 @@ impl State {
             }),
             created_worktree: None,
             worktree_branch: None,
+            read_only_snapshot: None,
         };
 
         if !self.config.confirm_before_dispatch {

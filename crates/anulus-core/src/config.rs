@@ -257,9 +257,9 @@ pub enum ProtocolKind {
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolPermissionMode {
     #[default]
+    #[serde(alias = "read_only")]
     Interactive,
     AutoApprove,
-    ReadOnly,
 }
 
 impl From<ProtocolPermissionMode> for anulus_agent::PermissionMode {
@@ -267,7 +267,6 @@ impl From<ProtocolPermissionMode> for anulus_agent::PermissionMode {
         match mode {
             ProtocolPermissionMode::Interactive => Self::Interactive,
             ProtocolPermissionMode::AutoApprove => Self::AutoApprove,
-            ProtocolPermissionMode::ReadOnly => Self::ReadOnly,
         }
     }
 }
@@ -367,13 +366,6 @@ impl EngineConfig {
                 || !matches!(policy, "untrusted" | "on-failure" | "on-request" | "never"))
         {
             return Err(fail("codex_approval_policy"));
-        }
-        if protocol == ProtocolKind::Acp
-            && self.protocol_permission_mode == Some(ProtocolPermissionMode::ReadOnly)
-        {
-            return Err(fail(
-                "ACP protocol_permission_mode read_only; use protocol_read_only_args",
-            ));
         }
         Ok(())
     }

@@ -15,12 +15,20 @@ pub enum HomeMode {
     Native,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessScope {
+    #[default]
+    Write,
+    ReadOnly,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
+    #[default]
     Interactive,
     AutoApprove,
-    ReadOnly,
 }
 
 #[derive(Clone)]
@@ -66,12 +74,31 @@ pub struct SessionConfig {
     pub proxy: ProxyPolicy,
     pub home_mode: HomeMode,
     pub permission_mode: PermissionMode,
+    pub access_scope: AccessScope,
+    pub writable_roots: Vec<PathBuf>,
     pub mcp: Vec<McpServer>,
     pub model: Option<String>,
     pub thought_level: Option<String>,
     pub codex_sandbox: Option<String>,
     pub codex_approval_policy: Option<String>,
     pub codex_extra_config: BTreeMap<String, serde_json::Value>,
+}
+
+impl SessionConfig {
+    pub fn effective_codex_approval_policy(&self) -> &str {
+        let policy = self
+            .codex_approval_policy
+            .as_deref()
+            .unwrap_or("on-request");
+        if self.access_scope == AccessScope::ReadOnly && self.writable_roots.is_empty() {
+            return match self.permission_mode {
+                PermissionMode::AutoApprove => "never",
+                PermissionMode::Interactive if policy == "never" => "on-request",
+                PermissionMode::Interactive => policy,
+            };
+        }
+        policy
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

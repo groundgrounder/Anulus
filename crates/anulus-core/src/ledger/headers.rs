@@ -26,12 +26,20 @@ pub struct LightHeader<'a> {
     pub kind: HeaderKind<'a>,
 }
 
+fn valid_field(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control) && !value.contains('·')
+}
+
+pub(crate) fn validate_report_artifact(artifact_version: &str) -> io::Result<()> {
+    if !valid_field(artifact_version) {
+        return Err(invalid("invalid report header fields"));
+    }
+    Ok(())
+}
+
 /// Prepend the header and a blank line. Returns whether the file changed.
 /// The original bytes, including any opening heading and newline style, are retained.
 pub fn ensure_light_header(path: &Path, header: LightHeader<'_>) -> io::Result<bool> {
-    let valid_field = |value: &str| {
-        !value.trim().is_empty() && !value.chars().any(char::is_control) && !value.contains('·')
-    };
     let line = match header.kind {
         HeaderKind::Brief { tier } if valid_field(tier) => {
             format!(
@@ -42,7 +50,8 @@ pub fn ensure_light_header(path: &Path, header: LightHeader<'_>) -> io::Result<b
         HeaderKind::Report {
             artifact_version,
             status,
-        } if valid_field(artifact_version) && valid_field(status) => {
+        } if valid_field(status) => {
+            validate_report_artifact(artifact_version)?;
             format!(
                 "> {} · {} · {artifact_version} · {} · {status}\n\n",
                 header.task_id, header.brief_version, header.date

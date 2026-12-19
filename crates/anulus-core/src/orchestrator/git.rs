@@ -3,8 +3,10 @@
 use super::{HostError, Result};
 use crate::{ErrorCode, GuardrailError, bus::random_hex};
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -25,11 +27,38 @@ pub(super) enum WorktreePlan {
     CreateIsolated { repo_root: PathBuf, subdir: PathBuf },
 }
 
+pub(super) struct GitReadOnlySnapshot {
+    repo_root: PathBuf,
+    head: Option<String>,
+    entries: BTreeMap<PathBuf, GitStatusEntry>,
+}
+
+#[derive(Eq, PartialEq)]
+enum GitWorktreeFile {
+    Blob { id: String, executable: bool },
+    Symlink(PathBuf),
+}
+
+#[derive(Eq, PartialEq)]
+struct GitStatusEntry {
+    code: [u8; 2],
+    original: Option<PathBuf>,
+    index: Vec<Vec<u8>>,
+    worktree: Option<GitWorktreeFile>,
+}
+
 fn dirty(message: impl Into<String>) -> HostError {
     GuardrailError::new(ErrorCode::ErrDirtyWorktree, message).into()
 }
 
 fn run_git(path_env: Option<&OsStr>, cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
+    git_command(path_env, cwd)
+        .args(args)
+        .output()
+        .map_err(|error| HostError::operation(format!("failed to invoke git: {error}")))
+}
+
+fn git_command(path_env: Option<&OsStr>, cwd: &Path) -> Command {
     let mut command = Command::new("git");
     if let Some(path) = path_env {
         command.env("PATH", path);
@@ -37,10 +66,10 @@ fn run_git(path_env: Option<&OsStr>, cwd: &Path, args: &[&str]) -> Result<std::p
     command
         .arg("-C")
         .arg(cwd)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|error| HostError::operation(format!("failed to invoke git: {error}")))
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
 }
 
 fn git_stdout(output: &std::process::Output) -> String {
@@ -57,6 +86,10 @@ pub(super) fn worktree_toplevel(path_env: Option<&OsStr>, cwd: &Path) -> Result<
     if !inside.status.success() || git_stdout(&inside) != "true" {
         return Ok(None);
     }
+    git_toplevel(path_env, cwd).map(Some)
+}
+
+fn git_toplevel(path_env: Option<&OsStr>, cwd: &Path) -> Result<PathBuf> {
     let top = run_git(path_env, cwd, &["rev-parse", "--show-toplevel"])?;
     if !top.status.success() {
         return Err(HostError::operation(format!(
@@ -64,9 +97,215 @@ pub(super) fn worktree_toplevel(path_env: Option<&OsStr>, cwd: &Path) -> Result<
             git_stderr(&top)
         )));
     }
-    let path = PathBuf::from(git_stdout(&top));
+    let path = path_from_bytes(top.stdout.strip_suffix(b"\n").unwrap_or(&top.stdout));
     let canonical = path.canonicalize().unwrap_or(path);
-    Ok(Some(canonical))
+    Ok(canonical)
+}
+
+pub(super) fn capture_read_only_snapshot(
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+    report: &Path,
+    evidence: &Path,
+) -> Result<Option<GitReadOnlySnapshot>> {
+    let inside = run_git(path_env, cwd, &["rev-parse", "--is-inside-work-tree"])?;
+    if !inside.status.success() && !git_stderr(&inside).contains("not a git repository") {
+        return Err(dirty(format!(
+            "cannot inspect Git worktree: {}",
+            git_stderr(&inside)
+        )));
+    }
+    if !inside.status.success() || git_stdout(&inside) != "true" {
+        return Ok(None);
+    }
+    let repo_root = git_toplevel(path_env, cwd)?;
+    let output = run_git(
+        path_env,
+        &repo_root,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+    )?;
+    let head = if output.status.success() {
+        Some(git_stdout(&output))
+    } else if output.status.code() == Some(1) && output.stderr.is_empty() {
+        None // A Git worktree may start on an unborn branch.
+    } else {
+        return Err(dirty(format!(
+            "cannot read Git HEAD: {}",
+            git_stderr(&output)
+        )));
+    };
+    let entries = read_only_status(path_env, &repo_root, report, evidence)?;
+    Ok(Some(GitReadOnlySnapshot {
+        repo_root,
+        head,
+        entries,
+    }))
+}
+
+pub(super) fn verify_read_only_snapshot(
+    path_env: Option<&OsStr>,
+    before: &GitReadOnlySnapshot,
+    report: &Path,
+    evidence: &Path,
+) -> Result<()> {
+    let after = capture_read_only_snapshot(path_env, &before.repo_root, report, evidence)
+        .map_err(|error| dirty(format!("cannot verify read-only Git snapshot: {error}")))?
+        .ok_or_else(|| dirty("read-only Git worktree is missing"))?;
+    if before.repo_root != after.repo_root {
+        return Err(dirty("read-only Git worktree root changed"));
+    }
+    let mut changes = Vec::new();
+    if before.head != after.head {
+        changes.push(format!(
+            "HEAD changed from {} to {}",
+            before.head.as_deref().unwrap_or("(unborn)"),
+            after.head.as_deref().unwrap_or("(unborn)")
+        ));
+    }
+    for path in before.entries.keys().chain(
+        after
+            .entries
+            .keys()
+            .filter(|path| !before.entries.contains_key(*path)),
+    ) {
+        if before.entries.get(path) != after.entries.get(path) {
+            changes.push(format!("changed path {:?}", path));
+            if changes.len() == 16 {
+                changes.push("additional paths may have changed".into());
+                break;
+            }
+        }
+    }
+    if !changes.is_empty() {
+        return Err(dirty(format!(
+            "read-only Git worktree changed: {}",
+            changes.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn read_only_status(
+    path_env: Option<&OsStr>,
+    root: &Path,
+    report: &Path,
+    evidence: &Path,
+) -> Result<BTreeMap<PathBuf, GitStatusEntry>> {
+    let status = |untracked| {
+        run_git(
+            path_env,
+            root,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignore-submodules=none",
+                untracked,
+            ],
+        )
+        .and_then(checked_stdout)
+    };
+    let mut output = status("--untracked-files=normal")?;
+    // Git can group an untracked directory with both the report and unrelated files.
+    if output
+        .split(|byte| *byte == 0)
+        .any(|row| row.starts_with(b"?? ") && row.ends_with(b"/"))
+    {
+        output = status("--untracked-files=all")?;
+    }
+    let mut rows = output
+        .split(|byte| *byte == 0)
+        .filter(|row| !row.is_empty());
+    let excluded = |path: &Path| {
+        let full = root.join(path);
+        full == report || full.starts_with(evidence)
+    };
+    let mut entries = BTreeMap::new();
+    while let Some(row) = rows.next() {
+        let [x, y, b' ', path @ ..] = row else {
+            return Err(dirty("invalid Git porcelain status entry"));
+        };
+        let path = path_from_bytes(path);
+        let original = if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            Some(path_from_bytes(
+                rows.next()
+                    .ok_or_else(|| dirty("missing Git rename source"))?,
+            ))
+        } else {
+            None
+        };
+        if excluded(&path) && original.as_deref().is_none_or(excluded) {
+            continue;
+        }
+        let entry = GitStatusEntry {
+            code: [*x, *y],
+            original,
+            index: Vec::new(),
+            worktree: worktree_file(path_env, root, &path)?,
+        };
+        entries.insert(path, entry);
+    }
+    if entries
+        .values()
+        .any(|entry| !matches!(entry.code[0], b' ' | b'?'))
+    {
+        let index = checked_stdout(run_git(path_env, root, &["ls-files", "--stage", "-z"])?)?;
+        for row in index.split(|byte| *byte == 0) {
+            let mut fields = row.splitn(2, |byte| *byte == b'\t');
+            if let (Some(info), Some(path)) = (fields.next(), fields.next())
+                && let Some(entry) = entries.get_mut(Path::new(OsStr::from_bytes(path)))
+            {
+                entry.index.push(info.to_vec());
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+fn checked_stdout(output: std::process::Output) -> Result<Vec<u8>> {
+    if !output.status.success() {
+        return Err(dirty(format!(
+            "cannot read Git worktree state: {}",
+            git_stderr(&output)
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn worktree_file(
+    path_env: Option<&OsStr>,
+    root: &Path,
+    path: &Path,
+) -> Result<Option<GitWorktreeFile>> {
+    let full = root.join(path);
+    let metadata = match fs::symlink_metadata(&full) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(dirty(format!("cannot inspect {path:?}: {error}"))),
+    };
+    if metadata.is_symlink() {
+        return fs::read_link(full)
+            .map(|target| Some(GitWorktreeFile::Symlink(target)))
+            .map_err(|error| dirty(format!("cannot inspect {path:?}: {error}")));
+    }
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    // A file that was already dirty can change while retaining the same XY status.
+    let output = git_command(path_env, root)
+        .args(["hash-object", "--no-filters", "--"])
+        .arg(path)
+        .output()
+        .map_err(|error| dirty(format!("cannot check {path:?}: {error}")))?;
+    let id = checked_stdout(output)?;
+    Ok(Some(GitWorktreeFile::Blob {
+        id: String::from_utf8_lossy(&id).trim().into(),
+        executable: metadata.permissions().mode() & 0o100 != 0,
+    }))
 }
 
 pub(super) fn common_worktree_root(path_env: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
@@ -334,7 +573,9 @@ pub(super) fn linked_worktree(cwd: &Path, project: &Path) -> bool {
         let Ok(git) = common.join("worktrees").canonicalize() else {
             return false;
         };
-        return cwd.ancestors().any(|root| is_linked_checkout_of(root, &git));
+        return cwd
+            .ancestors()
+            .any(|root| is_linked_checkout_of(root, &git));
     }
 
     // Container-type level3 directory: accept a linked worktree belonging to a
@@ -442,6 +683,54 @@ fn sanitize_slug(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_snapshot_checks_dirty_contents_and_both_rename_paths() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let report = root.join("reports/task.md");
+        let evidence = root.join("reports/evidence");
+        assert!(
+            capture_read_only_snapshot(None, &root, &report, &evidence)
+                .unwrap()
+                .is_none()
+        );
+        let git = |args: &[&str]| checked_stdout(run_git(None, &root, args).unwrap()).unwrap();
+        git(&["init"]);
+        fs::write(root.join("source file\nname"), "file to move").unwrap();
+        fs::write(root.join("dirty"), "original").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Base",
+        ]);
+        fs::write(root.join("dirty"), "first dirty content").unwrap();
+        let before = capture_read_only_snapshot(None, &root, &report, &evidence)
+            .unwrap()
+            .unwrap();
+        let verify = || verify_read_only_snapshot(None, &before, &report, &evidence);
+
+        fs::create_dir_all(&evidence).unwrap();
+        fs::write(&report, "report").unwrap();
+        fs::write(evidence.join("log"), "evidence").unwrap();
+        verify().unwrap();
+        fs::write(root.join("reports/extra.md"), "outside report reservation").unwrap();
+        assert!(verify().unwrap_err().to_string().contains("extra.md"));
+        fs::remove_file(root.join("reports/extra.md")).unwrap();
+
+        fs::write(root.join("dirty"), "different dirty content").unwrap();
+        assert!(verify().unwrap_err().to_string().contains("dirty"));
+        fs::write(root.join("dirty"), "first dirty content").unwrap();
+        verify().unwrap();
+
+        git(&["mv", "source file\nname", "reports/evidence/moved"]);
+        assert!(verify().unwrap_err().to_string().contains("moved"));
+    }
 
     #[test]
     fn linked_checkout_uses_common_directory_and_relative_reverse_link() {

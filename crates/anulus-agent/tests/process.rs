@@ -22,6 +22,8 @@ fn shell(script: &str, cwd: PathBuf) -> SessionConfig {
         proxy: ProxyPolicy::ForceDirect,
         home_mode: HomeMode::Native,
         permission_mode: PermissionMode::Interactive,
+        access_scope: AccessScope::Write,
+        writable_roots: Vec::new(),
         mcp: vec![],
         model: None,
         thought_level: None,

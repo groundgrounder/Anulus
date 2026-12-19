@@ -38,8 +38,7 @@ mapped_enum!(
     PermissionModeInfo,
     ProtocolPermissionMode,
     Interactive,
-    AutoApprove,
-    ReadOnly
+    AutoApprove
 );
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]

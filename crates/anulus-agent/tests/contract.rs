@@ -281,6 +281,8 @@ fn config(adapter: Adapter) -> SessionConfig {
         proxy: ProxyPolicy::Follow,
         home_mode: HomeMode::Native,
         permission_mode: PermissionMode::Interactive,
+        access_scope: AccessScope::Write,
+        writable_roots: Vec::new(),
         mcp: vec![],
         model: None,
         thought_level: None,
@@ -923,7 +925,8 @@ fn mcp_parameters_and_read_only_structured_results_use_both_wire_shapes() {
             auto_approve: false,
         }];
         if adapter == Adapter::Codex {
-            cfg.permission_mode = PermissionMode::ReadOnly;
+            cfg.access_scope = AccessScope::ReadOnly;
+            cfg.permission_mode = PermissionMode::AutoApprove;
         }
         let session = runtime([engine]).start(cfg).unwrap();
         let opening = peer.init(
@@ -2002,58 +2005,10 @@ fn permissions_switch_live_and_resolve_an_existing_prompt() {
         }
     );
     assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], "second");
-    assert_eq!(
-        session
-            .set_permission_mode(PermissionMode::ReadOnly)
-            .unwrap_err(),
-        RuntimeError::new(ErrorCode::UnsupportedCapability, "set_permission_mode")
-    );
     assert_eq!(session.permission_mode(), PermissionMode::Interactive);
     peer.frame(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}));
     finished(&session, turn, TurnStatus::Completed);
     peer.close_acp(&session);
-}
-
-#[test]
-fn read_only_permission_cannot_be_changed() {
-    let (engine, peer) = mock(Handshake::Codex);
-    let mut options = config(Adapter::Codex);
-    options.permission_mode = PermissionMode::ReadOnly;
-    let session = runtime([engine]).start(options).unwrap();
-    assert_eq!(
-        peer.init(Adapter::Codex, "thread/start")["params"]["sandbox"],
-        "read-only"
-    );
-    ready(&session);
-    for mode in [
-        PermissionMode::Interactive,
-        PermissionMode::AutoApprove,
-        PermissionMode::ReadOnly,
-    ] {
-        assert_eq!(
-            session.set_permission_mode(mode).unwrap_err(),
-            RuntimeError::new(ErrorCode::UnsupportedCapability, "set_permission_mode")
-        );
-    }
-    assert_eq!(session.permission_mode(), PermissionMode::ReadOnly);
-
-    let mut acp_read_only = config(Adapter::Acp);
-    acp_read_only.permission_mode = PermissionMode::ReadOnly;
-    let acp_runtime = runtime([]);
-    assert_eq!(
-        acp_runtime.start(acp_read_only.clone()).err(),
-        Some(RuntimeError::new(
-            ErrorCode::UnsupportedCapability,
-            "acp_read_only"
-        ))
-    );
-    assert_eq!(
-        acp_runtime.start_background(acp_read_only, None).err(),
-        Some(RuntimeError::new(
-            ErrorCode::UnsupportedCapability,
-            "acp_read_only"
-        ))
-    );
 }
 
 #[test]
@@ -2072,7 +2027,8 @@ fn codex_read_only_overrides_policy_and_restores_distinct_messages() {
         vec![],
     ));
     let mut config = config(Adapter::Codex);
-    config.permission_mode = PermissionMode::ReadOnly;
+    config.access_scope = AccessScope::ReadOnly;
+    config.permission_mode = PermissionMode::AutoApprove;
     config.codex_sandbox = Some("danger-full-access".into());
     config.codex_approval_policy = Some("on-request".into());
     config.codex_extra_config.insert(
@@ -2103,6 +2059,206 @@ fn codex_read_only_overrides_policy_and_restores_distinct_messages() {
             (ReplayedEntryKind::AgentMessage, Some("Next answer")),
         ]
     );
+}
+
+#[test]
+fn codex_read_only_jobs_send_reserved_roots_and_honor_an_explicit_sandbox() {
+    for sandbox in [None, Some("read-only")] {
+        let (engine, peer) = mock(Handshake::Codex);
+        let mut cfg = config(Adapter::Codex);
+        cfg.access_scope = AccessScope::ReadOnly;
+        cfg.permission_mode = PermissionMode::AutoApprove;
+        cfg.writable_roots = vec![cfg.cwd.join("reports"), cfg.cwd.join("evidence")];
+        cfg.codex_sandbox = sandbox.map(str::to_owned);
+        let roots = json!(cfg.writable_roots);
+        let session = runtime([engine]).start(cfg).unwrap();
+        let open = peer.init(Adapter::Codex, "thread/start");
+        let params = &open["params"];
+        assert_eq!(params["sandbox"], sandbox.unwrap_or("workspace-write"));
+        assert_eq!(params["approvalPolicy"], "on-request");
+        assert_eq!(
+            params["config"]["sandbox_workspace_write"]["writable_roots"],
+            if sandbox.is_none() {
+                roots
+            } else {
+                Value::Null
+            }
+        );
+        ready(&session);
+        session.close().unwrap();
+    }
+}
+
+#[test]
+fn read_only_file_approvals_check_all_targets_under_both_policies() {
+    use std::{fs, path::PathBuf};
+
+    struct TestDir(PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let temp =
+        TestDir(std::env::temp_dir().join(format!("anulus-path-approval-{}", std::process::id())));
+    let checkout = temp.0.join("checkout");
+    let reports = temp.0.join("reports");
+    fs::create_dir_all(&checkout).unwrap();
+    fs::create_dir(&reports).unwrap();
+    fs::write(reports.join("existing.md"), "# Report").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&checkout, reports.join("outside")).unwrap();
+
+    for adapter in [Adapter::Acp, Adapter::Codex] {
+        let (mock, peer) = mock(if adapter == Adapter::Acp {
+            ACP
+        } else {
+            Handshake::Codex
+        });
+        let mut cfg = config(adapter);
+        cfg.cwd = checkout.clone();
+        cfg.access_scope = AccessScope::ReadOnly;
+        cfg.writable_roots = vec![reports.clone()];
+        let session = runtime([mock]).start(cfg).unwrap();
+        let acp = adapter == Adapter::Acp;
+        peer.init(adapter, if acp { "session/new" } else { "thread/start" });
+        ready(&session);
+        let turn = started(&session, "check approvals");
+        let prompt = peer.call(if acp { "session/prompt" } else { "turn/start" });
+        if !acp {
+            peer.codex_ack(&prompt, "check");
+        }
+        let mut cases = vec![
+            (
+                " EdIt ",
+                json!({"locations":[{"path":"src.rs"}]}),
+                json!({"changes":[{"path":"src.rs"}]}),
+                false,
+            ),
+            ("edit", json!({}), json!({}), false),
+            (
+                "edit",
+                json!({"rawInput":{"AbsolutePath":"../reports/../checkout/src.rs"}}),
+                json!({"filePath":"../reports/../checkout/src.rs"}),
+                false,
+            ),
+            (
+                "move",
+                json!({"rawInput":{"source":"src.rs","destination":"../reports/new.md"}}),
+                json!({"changes":[{"path":"../reports/new.md"},{"path":"src.rs"}]}),
+                false,
+            ),
+            (
+                "delete",
+                json!({"rawInput":{"paths":["../reports/existing.md","src.rs"]}}),
+                json!({"path":"src.rs","grantRoot":reports}),
+                false,
+            ),
+            (
+                "edit",
+                json!({"rawInput":{"files":[{"TargetFile":"../reports/nested/new.md"}]}}),
+                json!({"path":"../reports/nested/new.md"}),
+                true,
+            ),
+            (
+                "edit",
+                json!({"locations":[{"path":"../reports/existing.md"}]}),
+                json!({"changes":[{"path":"../reports/existing.md"}]}),
+                true,
+            ),
+            ("read", json!({}), json!({}), true),
+            ("search", json!({}), json!({}), true),
+            ("fetch", json!({}), json!({}), true),
+            ("think", json!({}), json!({}), true),
+            ("execute", json!({}), json!({}), true),
+            ("", json!({}), json!({}), true),
+        ];
+        #[cfg(unix)]
+        cases.push((
+            "edit",
+            json!({"rawInput":{"file_path":"../reports/outside/new.md"}}),
+            json!({"filePath":"../reports/outside/new.md"}),
+            false,
+        ));
+        for (round, mode) in [PermissionMode::AutoApprove, PermissionMode::Interactive]
+            .into_iter()
+            .enumerate()
+        {
+            session.set_permission_mode(mode).unwrap();
+            for (index, (kind, tool, codex_params, allowed)) in cases.iter().enumerate() {
+                let id = 100 + 100 * round + index;
+                if acp {
+                    let mut tool = tool.clone();
+                    tool["toolCallId"] = json!("file-or-command");
+                    if !kind.is_empty() {
+                        tool["kind"] = json!(kind);
+                    }
+                    peer.frame(json!({
+                        "jsonrpc":"2.0","method":"session/request_permission","id":id,"params":{
+                            "sessionId":"acp-engine","toolCall":tool,"options":[
+                                {"optionId":"allow","kind":"allow_once"},
+                                {"optionId":"deny","kind":"reject_once"}
+                            ]
+                        }
+                    }));
+                } else {
+                    let method = if matches!(
+                        kind.trim().to_ascii_lowercase().as_str(),
+                        "edit" | "move" | "delete"
+                    ) {
+                        "item/fileChange/requestApproval"
+                    } else {
+                        "item/commandExecution/requestApproval"
+                    };
+                    let mut params = codex_params.clone();
+                    params["threadId"] = json!("codex-engine");
+                    params["turnId"] = json!("check");
+                    params["itemId"] = json!("file-or-command");
+                    peer.frame(json!({"method":method,"id":id,"params":params}));
+                }
+                if *allowed {
+                    let AgentEvent::ApprovalRequested(request) = next(&session) else {
+                        panic!("missing approval for {kind} in {mode:?}");
+                    };
+                    if mode == PermissionMode::Interactive {
+                        assert_eq!(request.turn, turn);
+                        assert!(peer.outbound.try_recv().is_err());
+                        session
+                            .decide(request.id, ApprovalDecision::AllowOnce)
+                            .unwrap();
+                    }
+                    assert_eq!(
+                        next(&session),
+                        AgentEvent::ApprovalResolved {
+                            id: request.id,
+                            disposition: ApprovalDisposition::Allowed,
+                        }
+                    );
+                }
+                let response = peer.outbound.recv_timeout(WAIT).unwrap();
+                assert_eq!(response["id"], id);
+                if acp {
+                    assert_eq!(
+                        response["result"]["outcome"]["optionId"],
+                        if *allowed { "allow" } else { "deny" }
+                    );
+                } else {
+                    assert_eq!(
+                        response["result"]["decision"],
+                        if *allowed { "accept" } else { "decline" }
+                    );
+                }
+                assert!(session.events().try_recv().is_err());
+            }
+        }
+        if acp {
+            peer.acp_finish(&prompt, "end_turn", None);
+        } else {
+            peer.codex_finish("check", "completed");
+        }
+        finished(&session, turn, TurnStatus::Completed);
+        session.close().unwrap();
+    }
 }
 
 #[test]
@@ -2483,19 +2639,25 @@ fn acp_tool_text_accepts_large_frames_and_bounds_bytes_and_blocks() {
 }
 
 #[test]
-fn codex_resume_replays_all_supported_tool_kinds() {
+fn codex_live_and_replayed_tools_share_titles_and_bounded_content() {
+    let mut items = vec![
+        json!({"type":"commandExecution","id":"cmd","command":"sample command","status":"completed","aggregatedOutput":"stdout"}),
+        json!({"type":"mcpToolCall","id":"mcp","tool":"lookup","result":{"content":[{"type":"text","text":"result"}]}}),
+        json!({"type":"dynamicToolCall","id":"dynamic","tool":"convert","contentItems":[{"type":"inputText","text":"converted"}]}),
+        json!({"type":"webSearch","id":"web","query":"sample query"}),
+        json!({"type":"fileChange","id":"one","changes":[{"path":"a.md","diff":"+ text"},{"path":"a.md"}]}),
+        json!({"type":"fileChange","id":"two","changes":[{"path":"a.md"},{"path":"b.md"}]}),
+        json!({"type":"fileChange","id":"three","changes":[{"path":"a.md"},{"path":"b.md"},{"path":"c.md"}]}),
+        json!({"type":"fileChange","id":"more","changes":[{"path":"a.md"},{"path":"b.md"},{"path":"c.md"},{"path":"d.md"},{"path":"b.md"}]}),
+        json!({"type":"fileChange","id":"fallback","filePath":"fallback.rs"}),
+        json!({"type":"commandExecution","id":"bytes","command":"long","aggregatedOutput":"界".repeat(400_000)}),
+    ];
+    let blocks = vec![json!({"type":"text","text":"chunk"}); 270];
+    items.push(json!({"type":"dynamicToolCall","id":"blocks","tool":"many","contentItems":blocks}));
     let (mut engine, peer) = mock(Handshake::Codex);
     engine.opening = Some((
         "thread/resume",
-        json!({"thread":{"id":"codex-engine","turns":[{
-            "id":"turn-1","items":[
-                {"type":"commandExecution","id":"cmd","command":"sample command","status":"completed","aggregatedOutput":"stdout"},
-                {"type":"fileChange","id":"file","status":"completed"},
-                {"type":"mcpToolCall","id":"mcp","tool":"lookup","result":{"content":[{"type":"text","text":"result"}]}},
-                {"type":"dynamicToolCall","id":"dynamic","tool":"convert","contentItems":[{"type":"inputText","text":"converted"}]},
-                {"type":"webSearch","id":"web","query":"sample query"}
-            ]
-        }]}}),
+        json!({"thread":{"id":"codex-engine","turns":[{"id":"earlier","items":items}]}}),
         vec![],
     ));
     let session = runtime([engine])
@@ -2507,21 +2669,46 @@ fn codex_resume_replays_all_supported_tool_kinds() {
     peer.init(Adapter::Codex, "thread/resume");
     ready(&session);
     let entries = session.replayed_entries();
-    assert_eq!(
-        entries
-            .iter()
-            .map(|entry| entry.tool_kind.as_deref().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "commandExecution",
-            "fileChange",
-            "mcpToolCall",
-            "dynamicToolCall",
-            "webSearch"
-        ]
-    );
-    assert_eq!(entries[0].content, ["stdout"]);
-    assert_eq!(entries[2].content, ["result"]);
-    assert_eq!(entries[3].content, ["converted"]);
-    assert_eq!(entries[4].title.as_deref(), Some("sample query"));
+    let turn = started(&session, "show tools");
+    let prompt = peer.call("turn/start");
+    peer.codex_ack(&prompt, "current");
+    let titles = [
+        "sample command",
+        "lookup",
+        "convert",
+        "sample query",
+        "a.md",
+        "a.md, b.md",
+        "a.md, b.md, c.md",
+        "a.md, b.md (+2)",
+        "fallback.rs",
+        "long",
+        "many",
+    ];
+    assert_eq!(entries.len(), items.len());
+    for (index, (item, replay)) in items.into_iter().zip(entries).enumerate() {
+        peer.frame(json!({
+            "method":"item/completed","params":{"threadId":"codex-engine","turnId":"current","item":item}
+        }));
+        let AgentEvent::ToolUpdated(live) = next(&session) else {
+            panic!("missing live tool {index}");
+        };
+        assert_eq!(live.kind, replay.tool_kind);
+        assert_eq!(live.status, replay.status);
+        assert_eq!(live.title.as_deref(), Some(titles[index]));
+        assert_eq!(live.title, replay.title);
+        assert_eq!(live.content, replay.content);
+        match index {
+            0 => assert_eq!(live.content, ["stdout"]),
+            1 => assert_eq!(live.content, ["result"]),
+            2 => assert_eq!(live.content, ["converted"]),
+            4 => assert_eq!(live.content, ["+ text"]),
+            9 => assert_eq!(live.content[0].len(), 1024 * 1024 - 1),
+            10 => assert_eq!(live.content.len(), 256),
+            _ => assert!(live.content.is_empty()),
+        }
+    }
+    peer.codex_finish("current", "completed");
+    finished(&session, turn, TurnStatus::Completed);
+    session.close().unwrap();
 }

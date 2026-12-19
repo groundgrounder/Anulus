@@ -25,6 +25,7 @@ impl State {
         if job.phase != Phase::Running || self.pending_outcomes.contains_key(&job.id) {
             return Err(HostError::invalid("job is not currently running"));
         }
+        self.verify_job_snapshot(&job)?;
         let report = if job.role == Role::L2Handoff {
             match request.report_path {
                 Some(path) => {
@@ -33,13 +34,6 @@ impl State {
                         return Err(HostError::invalid(
                             "outcome report must be an existing file in the target workspace",
                         ));
-                    }
-                    if let Some(artifact) = request
-                        .artifact_version
-                        .as_deref()
-                        .filter(|value| !value.trim().is_empty())
-                    {
-                        add_report_header(&path, &job, artifact, request.status)?;
                     }
                     Some(path)
                 }
@@ -64,12 +58,8 @@ impl State {
                 None if required => Some(self.artifact_path(&job.workspace, reserved, reserved)?),
                 None => None,
             };
-            if let Some(path) = &report {
-                let artifact = request
-                    .artifact_version
-                    .as_deref()
-                    .ok_or_else(|| HostError::invalid("a report requires artifact_version"))?;
-                add_report_header(path, &job, artifact, request.status)?;
+            if report.is_some() && request.artifact_version.is_none() {
+                return Err(HostError::invalid("a report requires artifact_version"));
             }
             report
         };
@@ -91,6 +81,16 @@ impl State {
                 OutcomeStatus::Delivered | OutcomeStatus::Passed
             ),
         };
+        if let (Some(report), Some(artifact)) = (&result.report, &result.artifact)
+            && (job.role != Role::L2Handoff || !artifact.trim().is_empty())
+        {
+            if job.read_only_snapshot.is_some() {
+                crate::ledger::validate_report_artifact(artifact).map_err(HostError::operation)?;
+                fs::read_to_string(report).map_err(HostError::operation)?;
+            } else {
+                add_report_header(report, &job, artifact, status)?;
+            }
+        }
         // A protocol tool call can arrive before the engine reports the calling turn's final usage.
         // Acknowledge it so the turn can end, then commit its final observation on the supervisor.
         if status != OutcomeStatus::GapBlocked
@@ -101,7 +101,8 @@ impl State {
         {
             self.pending_outcomes.insert(job.id.clone(), result);
         } else {
-            self.complete_outcome(&job, result)?;
+            let status = self.complete_outcome(&job, result)?;
+            return Ok(json!({"ok":true,"job_id":job.id,"status":status}));
         }
         Ok(json!({"ok":true,"job_id":job.id,"status":status}))
     }
@@ -117,7 +118,50 @@ impl State {
         }
     }
 
-    fn complete_outcome(&mut self, job: &Job, mut result: JobResult) -> Result<()> {
+    fn verify_job_snapshot(&self, job: &Job) -> Result<()> {
+        if let Some(snapshot) = &job.read_only_snapshot {
+            git::verify_read_only_snapshot(
+                self.options.path_env.as_deref(),
+                snapshot,
+                result_path(job.role, &job.paths),
+                &job.paths.evidence,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn complete_outcome(&mut self, job: &Job, mut result: JobResult) -> Result<OutcomeStatus> {
+        if let Err(error) = self.verify_job_snapshot(job) {
+            let violation = self.output_filter.text(error.to_string());
+            result.status = OutcomeStatus::Failed;
+            result.reason = ReasonCode::ScopeConflict;
+            result.passed = false;
+            result.summary.push_str(" | ");
+            result.summary.push_str(&violation);
+            if !result.details.is_object() {
+                result.details = json!({});
+            }
+            result.details["scope_violation"] = json!(violation);
+        }
+        if job.read_only_snapshot.is_some()
+            && let (Some(report), Some(artifact)) = (&result.report, &result.artifact)
+        {
+            let header = self
+                .artifact_path(&job.workspace, report, result_path(job.role, &job.paths))
+                .and_then(|path| {
+                    if &path != report {
+                        return Err(HostError::invalid("reserved report path changed"));
+                    }
+                    add_report_header(&path, job, artifact, result.status)
+                });
+            if let Err(error) = header {
+                if result.reason != ReasonCode::ScopeConflict {
+                    return Err(error);
+                }
+                result.report = None;
+                result.details["report_error"] = json!(self.output_filter.text(error.to_string()));
+            }
+        }
         result.observed = self.observed(job);
         let mut event = self.job_event(
             job,
@@ -133,13 +177,14 @@ impl State {
         event.reason_code = Some(result.reason);
         event.summary = Some(result.summary.clone());
         self.append(&job.workspace, &event)?;
-        if result.status == OutcomeStatus::GapBlocked {
+        let status = result.status;
+        if status == OutcomeStatus::GapBlocked {
             if let Some(live) = self.jobs.get_mut(&job.id) {
                 live.phase = Phase::GapBlocked;
                 live.result = Some(result.clone());
             }
             self.notify_outcome(job, &result);
-        } else if result.status == OutcomeStatus::Delivered && job.auto_verify {
+        } else if status == OutcomeStatus::Delivered && job.auto_verify {
             self.retire(job);
             match self.auto_verify(job, &result) {
                 Ok(()) => {
@@ -158,7 +203,7 @@ impl State {
         } else {
             self.finish(&job.id, result);
         }
-        Ok(())
+        Ok(status)
     }
 
     pub(super) fn submit_user_turn(&mut self, session_id: &str, text: String) -> Result<()> {
@@ -420,6 +465,7 @@ impl State {
             handoff: None,
             created_worktree: None,
             worktree_branch: parent.worktree_branch.clone(),
+            read_only_snapshot: None,
         };
         self.start_job(&mut job)?;
         self.jobs.insert(job.id.clone(), job);

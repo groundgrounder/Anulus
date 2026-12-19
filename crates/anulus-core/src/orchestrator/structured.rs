@@ -8,10 +8,10 @@ use crate::{
     session_history::HistoryStore,
 };
 use anulus_agent::{
-    Adapter, AgentEvent, AgentRuntime, ApprovalDecision, ApprovalId, Capabilities, EngineSessionId,
-    ErrorCode, ExitOutcome, ItemId, McpServer, PermissionMode, ReplayedEntry, RuntimeError,
-    SessionConfig, SessionControls, SessionHandle, SessionState, TurnId, TurnInput, TurnStatus,
-    TurnUsage, UsageScope,
+    AccessScope, Adapter, AgentEvent, AgentRuntime, ApprovalDecision, ApprovalId, Capabilities,
+    EngineSessionId, ErrorCode, ExitOutcome, ItemId, McpServer, PermissionMode, ReplayedEntry,
+    RuntimeError, SessionConfig, SessionControls, SessionHandle, SessionState, TurnId, TurnInput,
+    TurnStatus, TurnUsage, UsageScope,
 };
 use serde::Serialize;
 use std::{
@@ -66,6 +66,7 @@ pub struct ProtocolSessionOverview {
     pub pending_inbox_count: usize,
     pub queued_user_turns: Vec<QueuedUserTurn>,
     pub permission_mode: PermissionMode,
+    pub access_mode: AccessMode,
     pub permission_locked: bool,
     pub can_switch_permission_live: bool,
     pub controls: SessionControls,
@@ -88,9 +89,7 @@ pub(super) struct ProtocolLaunch {
     pub initial_prompt: Option<String>,
     pub home_mode: HomeMode,
     pub isolate_omp: bool,
-    pub permission_locked: bool,
     pub read_only_launcher: Option<PathBuf>,
-    pub writable: Vec<PathBuf>,
     pub secret_token: Option<String>,
     error_filter: RuntimeOutputFilter,
     path_env: Option<OsString>,
@@ -187,41 +186,24 @@ impl ProtocolLaunch {
         let error_filter = RuntimeOutputFilter {
             secrets: RwLock::new(error_secrets),
         };
-        if !read_only
-            && adapter == Adapter::Acp
-            && launch.permission_mode == Some(ProtocolPermissionMode::ReadOnly)
-        {
-            return Err(HostError::invalid(
-                "ACP does not support a read-only session override; use protocol_read_only_args for read-only jobs",
-            ));
-        }
-        let permission_mode = if read_only && adapter == Adapter::Codex {
-            PermissionMode::ReadOnly
-        } else if read_only {
-            match engine.protocol_permission_mode.unwrap_or_default() {
-                ProtocolPermissionMode::AutoApprove => PermissionMode::Interactive,
-                mode => mode.into(),
-            }
+        let permission_mode = launch
+            .permission_mode
+            .or(engine.protocol_permission_mode)
+            .unwrap_or_default()
+            .into();
+        let access_scope = if read_only {
+            AccessScope::ReadOnly
         } else {
-            launch
-                .permission_mode
-                .or(engine.protocol_permission_mode)
-                .unwrap_or_default()
-                .into()
+            AccessScope::Write
         };
         let mut codex_approval_policy = engine.codex_approval_policy.clone();
-        let mut codex_sandbox = engine.codex_sandbox.clone();
-        if adapter == Adapter::Codex {
-            if permission_mode == PermissionMode::ReadOnly {
-                codex_approval_policy = Some("never".into());
-                codex_sandbox = Some("read-only".into());
-            } else if launch.permission_mode == Some(ProtocolPermissionMode::Interactive)
-                && codex_approval_policy.as_deref() == Some("never")
-            {
-                codex_approval_policy = None;
-            }
+        if adapter == Adapter::Codex
+            && launch.permission_mode == Some(ProtocolPermissionMode::Interactive)
+            && codex_approval_policy.as_deref() == Some("never")
+        {
+            codex_approval_policy = None;
         }
-        let writable: Vec<PathBuf> = launch
+        let writable_roots = launch
             .job
             .filter(|job| job.role != Role::L2Handoff)
             .map(|job| {
@@ -240,17 +222,6 @@ impl ProtocolLaunch {
             let mut projects = serde_json::Map::new();
             projects.insert(path_value(launch.cwd)?, json!({"trust_level":"trusted"}));
             codex_extra_config.insert("projects".into(), Value::Object(projects));
-            let workspace_write = codex_sandbox
-                .as_deref()
-                .map_or(permission_mode != PermissionMode::ReadOnly, |sandbox| {
-                    sandbox == "workspace-write"
-                });
-            if workspace_write && !writable.is_empty() {
-                codex_extra_config.insert(
-                    "sandbox_workspace_write".into(),
-                    json!({"writable_roots":writable}),
-                );
-            }
         }
         Ok(Self {
             kind,
@@ -263,10 +234,12 @@ impl ProtocolLaunch {
                 proxy: anulus_agent::ProxyPolicy::Follow,
                 home_mode: anulus_agent::HomeMode::Native,
                 permission_mode,
+                access_scope,
+                writable_roots,
                 mcp: vec![mcp],
                 model: launch.stack.model.clone(),
                 thought_level: launch.stack.thought_level.clone(),
-                codex_sandbox,
+                codex_sandbox: engine.codex_sandbox.clone(),
                 codex_approval_policy,
                 codex_extra_config,
             },
@@ -275,7 +248,6 @@ impl ProtocolLaunch {
             home_mode: state.config.effective_home_mode(engine_id),
             isolate_omp: adapter == Adapter::Acp
                 && state.config.effective_adapter(engine_id) == crate::EngineAdapter::Omp,
-            permission_locked: read_only || permission_mode == PermissionMode::ReadOnly,
             #[cfg(target_os = "linux")]
             read_only_launcher: (read_only
                 && adapter == Adapter::Acp
@@ -283,7 +255,6 @@ impl ProtocolLaunch {
             .then(|| state.options.mcp_program.clone()),
             #[cfg(not(target_os = "linux"))]
             read_only_launcher: None,
-            writable,
             secret_token,
             error_filter,
             path_env: state.options.path_env.clone(),
@@ -369,7 +340,8 @@ impl ProtocolLaunch {
         }
         if let Some(launcher) = &self.read_only_launcher {
             let writable = self
-                .writable
+                .config
+                .writable_roots
                 .iter()
                 .map(PathBuf::as_path)
                 .collect::<Vec<_>>();
@@ -416,7 +388,7 @@ struct SessionView {
     inbox: VecDeque<QueuedTurn>,
     next_queued_id: u64,
     permission_mode: PermissionMode,
-    permission_locked: bool,
+    access_mode: AccessMode,
     can_switch_permission_live: bool,
     controls: SessionControls,
     replay: Vec<ReplayedEntry>,
@@ -452,7 +424,7 @@ impl Default for SessionView {
             inbox: VecDeque::new(),
             next_queued_id: 1,
             permission_mode: PermissionMode::Interactive,
-            permission_locked: false,
+            access_mode: AccessMode::Write,
             can_switch_permission_live: true,
             controls: SessionControls::default(),
             replay: Vec::new(),
@@ -752,10 +724,12 @@ impl ProtocolSession {
         output_filter: Arc<RuntimeOutputFilter>,
     ) -> Result<Self> {
         let permission_mode = launch.config.permission_mode;
-        let permission_locked =
-            launch.permission_locked || permission_mode == PermissionMode::ReadOnly;
-        let can_switch_permission_live =
-            !permission_locked && launch.config.codex_approval_policy.as_deref() != Some("never");
+        let access_mode = match launch.config.access_scope {
+            AccessScope::ReadOnly => AccessMode::ReadOnly,
+            AccessScope::Write => AccessMode::Write,
+        };
+        let can_switch_permission_live = launch.config.adapter != Adapter::Codex
+            || launch.config.effective_codex_approval_policy() != "never";
         let inbox = launch
             .initial_prompt
             .take()
@@ -772,7 +746,7 @@ impl ProtocolSession {
             output_filter,
             inbox,
             permission_mode,
-            permission_locked,
+            access_mode,
             can_switch_permission_live,
             ..SessionView::default()
         }));
@@ -861,20 +835,14 @@ impl ProtocolSession {
     ) -> Result<Receiver<anulus_agent::RuntimeResult<()>>> {
         {
             let view = self.view.lock().unwrap();
-            if let SessionChange::PermissionMode(mode) = &change {
-                if view.permission_locked
-                    || view.permission_mode == PermissionMode::ReadOnly
-                    || *mode == PermissionMode::ReadOnly
-                {
-                    return Err(HostError::invalid(
-                        "read-only session permission cannot be changed",
-                    ));
-                }
-                if !view.can_switch_permission_live && *mode == PermissionMode::Interactive {
-                    return Err(HostError::invalid(
-                        "engine approval policy is set to never; start a new session with interactive permission",
-                    ));
-                }
+            if matches!(
+                change,
+                SessionChange::PermissionMode(PermissionMode::Interactive)
+            ) && !view.can_switch_permission_live
+            {
+                return Err(HostError::invalid(
+                    "engine approval policy is set to never; start a new session with interactive permission",
+                ));
             }
             if view.closing || view.exit.is_some() || view.capabilities.is_none() {
                 return Err(HostError::invalid("protocol session is not ready"));
@@ -1000,7 +968,8 @@ impl ProtocolSession {
             pending_inbox_count: view.inbox.len(),
             queued_user_turns: view.queued_user_turns(),
             permission_mode: view.permission_mode,
-            permission_locked: view.permission_locked,
+            access_mode: view.access_mode,
+            permission_locked: false,
             can_switch_permission_live: view.can_switch_permission_live,
             controls: view.controls.clone(),
             active_turn: view.active_turn.map(|id| id.0),
@@ -1686,6 +1655,8 @@ mod tests {
                 proxy: anulus_agent::ProxyPolicy::Follow,
                 home_mode: anulus_agent::HomeMode::Native,
                 permission_mode: PermissionMode::Interactive,
+                access_scope: AccessScope::Write,
+                writable_roots: Vec::new(),
                 mcp: Vec::new(),
                 model: None,
                 thought_level: None,
@@ -1697,9 +1668,7 @@ mod tests {
             initial_prompt: None,
             home_mode: HomeMode::Isolated,
             isolate_omp: false,
-            permission_locked: false,
             read_only_launcher: None,
-            writable: Vec::new(),
             secret_token: None,
             error_filter: RuntimeOutputFilter::default(),
             path_env: None,

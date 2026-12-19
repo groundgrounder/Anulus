@@ -1,5 +1,6 @@
 use anulus_core::{
-    AnulusHost, Config, HistorySessionStatus, HostSessionEvent, ProtocolPermissionMode, Role,
+    AccessMode, AnulusHost, Config, HistorySessionStatus, HostSessionEvent, ProtocolPermissionMode,
+    Role,
     agent::{
         AgentEvent, ApprovalDecision, ApprovalDisposition, EngineSessionId, PermissionMode,
         SessionState, TurnStatus,
@@ -804,20 +805,14 @@ fn parallel_reads_block_writes_and_emit_one_batch_summary() {
     for (job, session) in &jobs {
         wait(|| fixture.has_text(session, "STARTED").then_some(()));
         let mode = fixture.host().session_protocol(session).unwrap();
-        assert!(mode.permission_locked);
-        assert!(!mode.can_switch_permission_live);
+        assert!(!mode.permission_locked);
+        assert!(mode.can_switch_permission_live);
+        assert_eq!(mode.access_mode, AccessMode::ReadOnly);
         assert_eq!(mode.permission_mode, PermissionMode::Interactive);
-        for target in [
-            ProtocolPermissionMode::Interactive,
-            ProtocolPermissionMode::AutoApprove,
-        ] {
-            assert!(
-                fixture
-                    .host()
-                    .set_session_permission_mode(session, target)
-                    .is_err()
-            );
-        }
+        fixture
+            .host()
+            .set_session_permission_mode(session, ProtocolPermissionMode::AutoApprove)
+            .unwrap();
         assert!(fixture.host().has_running_work());
         fs::write(
             fixture
@@ -1136,6 +1131,177 @@ fn default_read_only_acp_dispatch_passes_arguments_and_reports() {
     assert!(!fixture.root().join("checkout/write-must-fail").exists());
 }
 
+fn scope_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    let mut engines = fixture.host().configured_engines();
+    for name in ["acp", "codex"] {
+        engines.get_mut(name).unwrap().protocol_args[3] = "scope".into();
+    }
+    fixture.host().update_engines(engines, None).unwrap();
+    let cwd = fixture.root().join("checkout");
+    fs::write(cwd.join(".gitignore"), "target/\n.build/\n").unwrap();
+    git(&cwd, &["add", ".gitignore"]);
+    git(
+        &cwd,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Ignore builds",
+        ],
+    );
+    fixture
+}
+
+fn scope_start(fixture: &Fixture, verify: bool) -> (String, String) {
+    let host = fixture.host();
+    host.set_session_permission_mode(&fixture.parent, ProtocolPermissionMode::AutoApprove)
+        .unwrap();
+    let l3 = fixture.dispatch(
+        "CONTROL",
+        if verify {
+            json!({"auto_verify":true})
+        } else {
+            json!({"access_mode":"read_only","auto_verify":false})
+        },
+    );
+    let session = id(&l3, "session_id");
+    wait(|| fixture.has_text(&session, "STARTED").then_some(()));
+    if !verify {
+        return (id(&l3, "job_id"), session);
+    }
+    assert_eq!(scope_request(fixture, &session)["ok"], true);
+    scope_finish(fixture);
+    let verify = wait(|| {
+        host.overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|row| row.role == Role::Verify)
+    });
+    wait(|| {
+        fixture
+            .has_text(&verify.session_id, "STARTED")
+            .then_some(())
+    });
+    assert_eq!(verify.protocol.access_mode, AccessMode::ReadOnly);
+    assert_eq!(verify.protocol.permission_mode, PermissionMode::AutoApprove);
+    assert!(!verify.protocol.permission_locked);
+    (verify.job_id.unwrap(), verify.session_id)
+}
+
+fn scope_request(fixture: &Fixture, session: &str) -> Value {
+    fs::write(
+        fixture.root().join("evidence/CONTROL-v1/request-outcome"),
+        "",
+    )
+    .unwrap();
+    wait(|| {
+        fixture.text(session).iter().find_map(|text| {
+            text.strip_prefix("SCOPE ")
+                .and_then(|json| serde_json::from_str(json).ok())
+        })
+    })
+}
+
+fn scope_finish(fixture: &Fixture) {
+    fs::write(fixture.root().join("evidence/CONTROL-v1/finish-turn"), "").unwrap();
+}
+
+#[test]
+fn read_only_outcomes_allow_reserved_files_and_ignored_builds() {
+    for verify in [false, true] {
+        let fixture = scope_fixture();
+        let (_, session) = scope_start(&fixture, verify);
+        for dir in ["target", ".build"] {
+            let build = fixture.root().join("checkout").join(dir);
+            fs::create_dir(&build).unwrap();
+            fs::write(build.join("build-output"), "sample").unwrap();
+        }
+        let outcome = scope_request(&fixture, &session);
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        scope_finish(&fixture);
+        if verify {
+            fixture.outcome("area", "CONTROL", "verify_passed");
+        } else {
+            fixture.outcome("area", "CONTROL", "delivered");
+        }
+    }
+}
+
+#[test]
+fn read_only_outcomes_reject_tracked_untracked_and_head_changes_at_intake() {
+    for (verify, change) in [
+        (false, "tracked"),
+        (true, "added"),
+        (false, "deleted"),
+        (true, "head"),
+    ] {
+        let fixture = scope_fixture();
+        let (_, session) = scope_start(&fixture, verify);
+        let cwd = fixture.root().join("checkout");
+        match change {
+            "tracked" => fs::write(cwd.join("result.txt"), "changed").unwrap(),
+            "added" => fs::write(cwd.join("new-untracked"), "added").unwrap(),
+            "deleted" => fs::remove_file(cwd.join("result.txt")).unwrap(),
+            "head" => {
+                git(&cwd, &["reset", "--hard", "HEAD^"]);
+            }
+            _ => unreachable!(),
+        }
+        let outcome = scope_request(&fixture, &session);
+        assert_eq!(outcome["error_code"], "ERR_DIRTY_WORKTREE", "{outcome}");
+        assert!(
+            !fixture
+                .ledger("area")
+                .iter()
+                .any(|entry| entry["event"] == "verify_passed")
+        );
+    }
+}
+
+#[test]
+fn a_verify_change_between_intake_and_settlement_forces_scope_conflict() {
+    let fixture = scope_fixture();
+    let (job, session) = scope_start(&fixture, true);
+    let outcome = scope_request(&fixture, &session);
+    assert_eq!(outcome["status"], "passed", "{outcome}");
+    assert!(
+        !fixture
+            .ledger("area")
+            .iter()
+            .any(|entry| entry["event"] == "verify_passed")
+    );
+    fs::write(fixture.root().join("checkout/result.txt"), "late change").unwrap();
+    scope_finish(&fixture);
+    let event = fixture.outcome("area", "CONTROL", "failed");
+    assert_eq!(event["job_id"], job);
+    assert_eq!(event["reason_code"], "scope_conflict");
+    assert!(event["summary"].as_str().unwrap().contains("result.txt"));
+    let receipt = fixture.receipt("CONTROL", "failed", "scope_conflict");
+    assert!(
+        receipt.contains("scope_violation") && receipt.contains("result.txt"),
+        "{receipt}"
+    );
+    assert!(
+        !fixture
+            .ledger("area")
+            .iter()
+            .any(|entry| entry["event"] == "verify_passed")
+    );
+    let report = fs::read_to_string(
+        fixture
+            .root()
+            .join("area")
+            .join(event["report_path"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert!(report.lines().next().unwrap().ends_with(" · failed"));
+}
+
 #[test]
 fn user_turns_can_be_withdrawn_during_opening_and_running() {
     let fixture = Fixture::new();
@@ -1270,29 +1436,21 @@ fn permission_overrides_and_live_controls_follow_engine_and_governance() {
         .unwrap();
     assert!(!host.has_running_work());
 
-    let mut request = SessionRequest::new(Role::L3, "area/checkout", "general");
-    request.permission_mode = Some(ProtocolPermissionMode::ReadOnly);
-    assert!(
-        host.open_session(request)
-            .unwrap_err()
-            .to_string()
-            .contains("ACP")
-    );
     let mut request = SessionRequest::new(Role::Verify, "area/checkout", "general");
     request.permission_mode = Some(ProtocolPermissionMode::AutoApprove);
     let verify = host.open_session(request).unwrap();
     fixture.state(&verify, SessionState::Ready);
     let permissions = host.session_protocol(&verify).unwrap();
-    assert!(permissions.permission_locked);
-    assert!(!permissions.can_switch_permission_live);
-    assert_eq!(permissions.permission_mode, PermissionMode::Interactive);
-    for target in [
-        ProtocolPermissionMode::Interactive,
-        ProtocolPermissionMode::AutoApprove,
-        ProtocolPermissionMode::ReadOnly,
-    ] {
-        assert!(host.set_session_permission_mode(&verify, target).is_err());
-    }
+    assert_eq!(permissions.access_mode, AccessMode::ReadOnly);
+    assert!(!permissions.permission_locked);
+    assert!(permissions.can_switch_permission_live);
+    assert_eq!(permissions.permission_mode, PermissionMode::AutoApprove);
+    host.set_session_permission_mode(&verify, ProtocolPermissionMode::Interactive)
+        .unwrap();
+    assert_eq!(
+        host.session_protocol(&verify).unwrap().access_mode,
+        AccessMode::ReadOnly
+    );
     let (_, verify_stream) = host.subscribe_session_events(&verify).unwrap();
     host.submit_turn(&verify, "approval".into()).unwrap();
     let verify_request = loop {
@@ -1332,28 +1490,16 @@ fn permission_overrides_and_live_controls_follow_engine_and_governance() {
     let auto_verify = host.open_session(request).unwrap();
     fixture.state(&auto_verify, SessionState::Ready);
     let auto_permissions = host.session_protocol(&auto_verify).unwrap();
-    assert!(auto_permissions.permission_locked);
-    assert!(!auto_permissions.can_switch_permission_live);
+    assert!(!auto_permissions.permission_locked);
+    assert!(auto_permissions.can_switch_permission_live);
+    assert_eq!(auto_permissions.access_mode, AccessMode::ReadOnly);
     assert_eq!(
         auto_permissions.permission_mode,
         PermissionMode::Interactive
     );
-    assert!(
-        host.set_session_permission_mode(&auto_verify, ProtocolPermissionMode::AutoApprove)
-            .is_err()
-    );
-    let (_, approvals) = host.subscribe_session_events(&auto_verify).unwrap();
-    host.submit_turn(&auto_verify, "approval".into()).unwrap();
-    let approval = loop {
-        if let HostSessionEvent::Agent(AgentEvent::ApprovalRequested(approval)) =
-            approvals.recv_timeout(Duration::from_secs(3)).unwrap()
-        {
-            break approval;
-        }
-    };
-    fixture.state(&auto_verify, SessionState::AwaitingApproval);
-    host.decide_approval(&auto_verify, approval.id, ApprovalDecision::AllowOnce)
+    host.set_session_permission_mode(&auto_verify, ProtocolPermissionMode::AutoApprove)
         .unwrap();
+    host.submit_turn(&auto_verify, "approval".into()).unwrap();
     wait(|| {
         fixture
             .text(&auto_verify)
@@ -1367,31 +1513,27 @@ fn permission_overrides_and_live_controls_follow_engine_and_governance() {
     engines.get_mut("acp").unwrap().protocol_permission_mode = None;
 
     let saved_codex_args = engines["codex"].protocol_args.clone();
-    {
-        let codex = engines.get_mut("codex").unwrap();
-        codex.protocol_args[3] = "interactive".into();
-        *codex.protocol_args.last_mut().unwrap() = "never".into();
-        codex.protocol_args.extend(["--expect-read-only".into()]);
-        codex.codex_sandbox = Some("workspace-write".into());
-        codex.codex_approval_policy = Some("on-request".into());
-    }
-    host.update_engines(engines.clone(), None).unwrap();
-    let mut request = SessionRequest::new(Role::Verify, "area/checkout", "build");
-    request.permission_mode = Some(ProtocolPermissionMode::Interactive);
-    let codex_verify = host.open_session(request).unwrap();
-    fixture.state(&codex_verify, SessionState::Ready);
-    let codex_verify_perms = host.session_protocol(&codex_verify).unwrap();
-    assert!(codex_verify_perms.permission_locked);
-    assert!(!codex_verify_perms.can_switch_permission_live);
-    assert_eq!(codex_verify_perms.permission_mode, PermissionMode::ReadOnly);
-    for target in [
-        ProtocolPermissionMode::Interactive,
-        ProtocolPermissionMode::AutoApprove,
+    for (mode, policy) in [
+        (ProtocolPermissionMode::AutoApprove, "never"),
+        (ProtocolPermissionMode::Interactive, "on-request"),
     ] {
-        assert!(
-            host.set_session_permission_mode(&codex_verify, target)
-                .is_err()
-        );
+        let codex = engines.get_mut("codex").unwrap();
+        codex.protocol_args.clone_from(&saved_codex_args);
+        codex.protocol_args[3] = "interactive".into();
+        *codex.protocol_args.last_mut().unwrap() = policy.into();
+        codex.protocol_args.push("--expect-read-only".into());
+        codex.codex_sandbox = Some("workspace-write".into());
+        codex.codex_approval_policy = Some("never".into());
+        host.update_engines(engines.clone(), None).unwrap();
+        let mut request = SessionRequest::new(Role::Verify, "area/checkout", "build");
+        request.permission_mode = Some(mode);
+        let verify = host.open_session(request).unwrap();
+        fixture.state(&verify, SessionState::Ready);
+        let permissions = host.session_protocol(&verify).unwrap();
+        assert!(!permissions.permission_locked);
+        assert_eq!(permissions.access_mode, AccessMode::ReadOnly);
+        assert_eq!(permissions.permission_mode, mode.into());
+        assert_eq!(permissions.can_switch_permission_live, policy != "never");
     }
 
     let codex = engines.get_mut("codex").unwrap();

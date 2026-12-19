@@ -23,7 +23,6 @@ impl State {
         match protocol.permission_mode {
             PermissionMode::AutoApprove => Some(ProtocolPermissionMode::AutoApprove),
             PermissionMode::Interactive => Some(ProtocolPermissionMode::Interactive),
-            PermissionMode::ReadOnly => None,
         }
     }
 
@@ -124,7 +123,8 @@ impl State {
                     MAX_ARTIFACT_SUBPROJECT_DEPTH,
                 )
             {
-                let derived_report = apply_subproject(&canonical_root, &subproject, &default_paths.report)?;
+                let derived_report =
+                    apply_subproject(&canonical_root, &subproject, &default_paths.report)?;
                 let derived_verify =
                     apply_subproject(&canonical_root, &subproject, &default_paths.verify_report)?;
                 paths.report =
@@ -394,6 +394,7 @@ impl State {
             handoff: None,
             worktree_branch: None,
             created_worktree: None,
+            read_only_snapshot: None,
         };
         Ok((job, target_root))
     }
@@ -503,6 +504,14 @@ impl State {
                 },
             )
             .map_err(HostError::operation)?;
+            if job.access == AccessMode::ReadOnly || job.role == Role::Verify {
+                let path_env = self.options.path_env.as_deref();
+                let report = result_path(job.role, &job.paths);
+                let evidence = &job.paths.evidence;
+                job.read_only_snapshot =
+                    git::capture_read_only_snapshot(path_env, &job.cwd, report, evidence)?
+                        .map(Arc::new);
+            }
             self.spawn(SessionLaunch {
                 id: &job.session_id,
                 role: job.role,
@@ -514,11 +523,7 @@ impl State {
                 job: Some(job),
                 label: None,
                 external_id: None,
-                permission_mode: if job.role == Role::L3 && job.access == AccessMode::Write {
-                    self.inherited_permission_mode(&job.caller_session)
-                } else {
-                    None
-                },
+                permission_mode: self.inherited_permission_mode(&job.caller_session),
                 reuse_history: false,
             })?;
             let kind = if job.role == Role::Verify {
@@ -659,8 +664,8 @@ impl State {
             .map_err(HostError::operation)?
             .path;
         let canonical_root = resolve_absolute(root).map_err(HostError::operation)?;
-        let path = crate::paths::resolve_artifact(&canonical_root, path)
-            .map_err(HostError::operation)?;
+        let path =
+            crate::paths::resolve_artifact(&canonical_root, path).map_err(HostError::operation)?;
         let (Some(candidate_parent), Some(template_parent)) = (path.parent(), template.parent())
         else {
             return Err(HostError::invalid(

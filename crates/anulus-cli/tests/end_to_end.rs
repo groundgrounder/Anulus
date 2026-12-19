@@ -446,7 +446,7 @@ fn automatic_codex_verification_remains_read_only_after_parent_auto_approval() {
     review.protocol = Some(anulus_core::ProtocolKind::Codex);
     let args = &mut review.protocol_args;
     args[2] = "codex".into();
-    args.push("--expect-read-only".into());
+    args.push("--expect-reserved-writes".into());
     host.update_engines(engines, None).unwrap();
     host.set_session_permission_mode(
         &fixture.l2,
@@ -468,10 +468,14 @@ fn automatic_codex_verification_remains_read_only_after_parent_auto_approval() {
     let verify = verify.unwrap();
     assert_eq!(verify.brief_version.as_deref(), Some("v1"));
     assert_eq!(verify.protocol.protocol, anulus_core::ProtocolKind::Codex);
-    assert!(verify.protocol.permission_locked);
+    assert!(!verify.protocol.permission_locked);
+    assert_eq!(
+        verify.protocol.access_mode,
+        anulus_core::AccessMode::ReadOnly
+    );
     assert_eq!(
         verify.protocol.permission_mode,
-        anulus_core::agent::PermissionMode::ReadOnly
+        anulus_core::agent::PermissionMode::AutoApprove
     );
     fixture.wait_for(&verify.session_id, "[ANULUS START]");
 }
@@ -517,10 +521,14 @@ fn a7_single_dispatch_auto_verifies_and_wakes_l2_once() {
         .find(|row| row.session_id == verify_session)
         .unwrap();
     assert_eq!(verify_view.brief_version.as_deref(), Some("v1"));
-    assert!(verify_view.protocol.permission_locked);
+    assert!(!verify_view.protocol.permission_locked);
+    assert_eq!(
+        verify_view.protocol.access_mode,
+        anulus_core::AccessMode::ReadOnly
+    );
     assert_eq!(
         verify_view.protocol.permission_mode,
-        anulus_core::agent::PermissionMode::Interactive
+        anulus_core::agent::PermissionMode::AutoApprove
     );
     assert_eq!(verify["engine"], "engine-b");
     assert_eq!(verify["parent_job_id"], job);
