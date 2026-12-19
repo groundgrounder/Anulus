@@ -161,3 +161,19 @@ fn resolves_file_urls_and_character_indexed_syntax() {
     assert_eq!(tokens[1].kind, SyntaxTokenKind::Number);
     assert_eq!((tokens[1].start, tokens[1].end), (8, 10));
 }
+
+#[test]
+fn local_markdown_anchors_resolve_to_the_underlying_file() {
+    assert_eq!(
+        resolve_link_target(
+            "guide.md#intro".into(),
+            Some("/sample".into()),
+            "/sample".into()
+        ),
+        Some(ResolvedLinkTargetInfo::LocalPath {
+            path: "/sample/guide.md".into(),
+            line: None,
+            col: None,
+        })
+    );
+}

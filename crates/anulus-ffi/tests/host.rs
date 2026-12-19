@@ -499,3 +499,89 @@ fn closing_an_idle_subscription_wakes_a_waiting_client() {
         assert!(close.elapsed() < Duration::from_secs(1));
     });
 }
+
+#[test]
+fn slow_model_control_allows_parallel_host_calls_and_interruptible_close() {
+    for close_host in [false, true] {
+        let fixture = Fixture::new();
+        let path = fixture.root.join("config.toml");
+        let marker = fixture.root.join("model-control-received");
+        let config = fs::read_to_string(&path).unwrap().replace(
+            &format!("{:?}]", fixture.root.join("credentials")),
+            &format!(
+                "{:?}, \"--hold-control\", {marker:?}]",
+                fixture.root.join("credentials")
+            ),
+        );
+        fs::write(&path, config).unwrap();
+        let host = fixture.host();
+        let session = host.open_session(Fixture::request()).unwrap();
+        wait_state(&host, &session, SessionStateInfo::Ready);
+        let controls = host.session_controls(session.clone()).unwrap().unwrap();
+        let other = controls
+            .models
+            .iter()
+            .find(|model| Some(&model.id) != controls.current_model_id.as_ref())
+            .unwrap()
+            .id
+            .clone();
+        let model_host = host.clone();
+        let model_session = session.clone();
+        let control = thread::spawn(move || model_host.set_session_model(model_session, other));
+        eventually(|| marker.exists());
+
+        let start = Instant::now();
+        assert!(
+            host.overview()
+                .unwrap()
+                .sessions
+                .iter()
+                .any(|item| item.session_id == session)
+        );
+        assert!(!host.has_running_work());
+        assert!(host.cancel_turn(session.clone()).is_err());
+        if close_host {
+            host.close_host();
+            assert!(host.overview().is_err());
+        } else {
+            host.kill_session(session.clone()).unwrap();
+            wait_state(&host, &session, SessionStateInfo::Exited);
+        }
+        assert!(control.join().unwrap().is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+}
+
+#[test]
+fn reports_proxy_error_and_external_settings_conflict() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let settings = host.runtime_settings().unwrap();
+    let engines = host.configured_engines().unwrap();
+    let mut changes = RuntimeSettingsUpdateInput {
+        confirm_before_dispatch: settings.confirm_before_dispatch,
+        strict_direct: settings.strict_direct,
+        proxy_toml: "[profiles.bad]\npre_command = ''".into(),
+        external_editor: settings.external_editor.clone(),
+    };
+    let error = host
+        .save_settings_and_engines(changes.clone(), engines.clone())
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("invalid proxy_toml"));
+    changes.proxy_toml = settings.proxy_toml;
+    changes.external_editor = Some(vec!["fixture-form-editor".into()]);
+    let path = fixture.root.join("config.toml");
+    let source = format!(
+        "external_editor = ['fixture-disk-editor']\n{}",
+        fs::read_to_string(&path).unwrap()
+    );
+    fs::write(&path, &source).unwrap();
+    let error = host
+        .save_settings_and_engines(changes, engines)
+        .unwrap_err();
+    assert!(
+        format!("{error:?}")
+            .contains("configuration file changed on disk; reload settings before saving")
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}

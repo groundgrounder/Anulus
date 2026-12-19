@@ -15,7 +15,7 @@ use anulus_core::{
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -101,7 +101,6 @@ struct OpenHost {
     config_path: PathBuf,
     profiles: Vec<String>,
     filter: Arc<RuntimeOutputFilter>,
-    streams: Vec<Weak<SessionEventStream>>,
 }
 
 impl OpenHost {
@@ -136,7 +135,8 @@ impl OpenHost {
 
 #[derive(uniffi::Object)]
 pub struct AnulusHostHandle {
-    inner: Mutex<Option<OpenHost>>,
+    inner: RwLock<Option<OpenHost>>,
+    streams: Mutex<Vec<Weak<SessionEventStream>>>,
 }
 
 #[uniffi::export]
@@ -170,27 +170,35 @@ impl AnulusHostHandle {
         })?;
         let filter = host.runtime_output_filter();
         Ok(Arc::new(Self {
-            inner: Mutex::new(Some(OpenHost {
+            inner: RwLock::new(Some(OpenHost {
                 host,
                 config_path,
                 profiles,
                 filter,
-                streams: Vec::new(),
             })),
+            streams: Mutex::new(Vec::new()),
         }))
     }
 
     pub fn close_host(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(open) = inner.as_ref() {
+                open.host.request_session_shutdown();
+            }
+        }
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(open) = inner.take() {
-            for stream in open
+            for stream in self
                 .streams
-                .into_iter()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
                 .filter_map(|stream| stream.upgrade())
             {
                 stream.close_stream();
             }
-            drop(open.host);
+            drop(open);
         }
     }
 
@@ -390,8 +398,8 @@ impl AnulusHostHandle {
         &self,
         session_id: String,
     ) -> Result<Arc<SessionEventStream>, AnulusFfiError> {
-        let mut inner = self.inner.lock().unwrap();
-        let open = inner.as_mut().ok_or(AnulusFfiError::Closed)?;
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let open = inner.as_ref().ok_or(AnulusFfiError::Closed)?;
         let (initial, receiver) = open
             .host
             .subscribe_session_events(&session_id)
@@ -401,8 +409,9 @@ impl AnulusHostHandle {
             receiver,
             open.filter.clone(),
         ));
-        open.streams.retain(|stream| stream.strong_count() != 0);
-        open.streams.push(Arc::downgrade(&stream));
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        streams.retain(|stream| stream.strong_count() != 0);
+        streams.push(Arc::downgrade(&stream));
         Ok(stream)
     }
 
@@ -530,7 +539,7 @@ impl AnulusHostHandle {
         &self,
         run: impl FnOnce(&OpenHost) -> Result<T, AnulusFfiError>,
     ) -> Result<T, AnulusFfiError> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         run(guard.as_ref().ok_or(AnulusFfiError::Closed)?)
     }
 
@@ -566,7 +575,17 @@ fn convert_error(error: HostError, filter: &RuntimeOutputFilter) -> AnulusFfiErr
 
 fn settings_error(error: HostError) -> AnulusFfiError {
     let detail = error.to_string();
-    if ["profile", "references", "unknown engine"]
+    if ["conflict", "modified externally"]
+        .iter()
+        .any(|part| detail.contains(part))
+    {
+        AnulusFfiError::invalid("configuration file changed on disk; reload settings before saving")
+    } else if ["proxy", "pre_command", "bypass"]
+        .iter()
+        .any(|part| detail.contains(part))
+    {
+        AnulusFfiError::invalid("invalid proxy_toml")
+    } else if ["profile", "references", "unknown engine"]
         .iter()
         .any(|part| detail.contains(part))
     {

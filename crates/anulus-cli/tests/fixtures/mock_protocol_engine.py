@@ -468,7 +468,7 @@ def turn(text):
         report("delivered", path=env["ANULUS_REPORT_PATH"])
     elif text.startswith("[ANULUS"):
         say(text)
-        if role == "L2_HANDOFF":
+        if role == "L2_HANDOFF" and "status=gap_blocked" not in text:
             report("delivered")
     else:
         say("ECHO " + text)
@@ -519,6 +519,10 @@ def handle(frame):
             if MODE != "interactive" and MODE != "desktop":
                 assert params.get("model") in {None, "requested-codex"}
                 assert params["sandbox"] == "workspace-write"
+            if "--expect-read-only" in ARGS:
+                assert params["sandbox"] == "read-only"
+                assert params["approvalPolicy"] == "never"
+                assert "sandbox_workspace_write" not in params["config"]
             expected_approval = opt("--expect-approval")
             if expected_approval is not None:
                 assert params["approvalPolicy"] == expected_approval
@@ -527,6 +531,9 @@ def handle(frame):
             dump_credentials()
             reply(frame, {"thread": {"id": session}, "model": confirmed_model("confirmed-codex")})
     elif method == "session/set_config_option" and ACP and MODE == "desktop":
+        if control_marker := opt("--hold-control"):
+            Path(control_marker).write_text("received", encoding="utf-8")
+            return
         if params.get("configId") == "model":
             desktop_model = params["value"]
         elif params.get("configId") == "thought_level":

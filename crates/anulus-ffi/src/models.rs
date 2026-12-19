@@ -142,7 +142,7 @@ impl ProtocolSessionOverviewInfo {
             controls: SessionControlsInfo::from_core(value.controls, filter),
             active_turn: value.active_turn,
             capabilities: value.capabilities.map(|item| item.into()),
-            engine_session_id: value.engine_session_id,
+            engine_session_id: value.engine_session_id.map(|item| filter.text(item)),
             exit: value.exit.map(|item| item.into()),
         }
     }
@@ -264,7 +264,7 @@ impl SessionOverviewInfo {
             cwd: value.cwd.to_string_lossy().into_owned(),
             engine: value.engine,
             model: value.model.map(|item| filter.text(item)),
-            requested_model: value.requested_model,
+            requested_model: value.requested_model.map(|item| filter.text(item)),
             job_id: value.job_id,
             task_id: value.task_id,
             governance_workspace: value.governance_workspace,
@@ -383,7 +383,7 @@ impl SessionHistoryEntryInfo {
             role: value.role.into(),
             engine: value.engine,
             adapter: value.adapter.into(),
-            external_session_id: value.external_session_id,
+            external_session_id: value.external_session_id.map(|item| filter.text(item)),
             label: value.label.map(|item| filter.text(item)),
             title: filter.text(value.title),
             model: value.model.map(|item| filter.text(item)),

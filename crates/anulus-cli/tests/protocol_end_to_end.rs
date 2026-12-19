@@ -1329,28 +1329,24 @@ fn permission_overrides_and_live_controls_follow_engine_and_governance() {
     assert!(!auto_permissions.can_switch_permission_live);
     assert_eq!(
         auto_permissions.permission_mode,
-        PermissionMode::AutoApprove
+        PermissionMode::Interactive
     );
     assert!(
-        host.set_session_permission_mode(&auto_verify, ProtocolPermissionMode::Interactive)
+        host.set_session_permission_mode(&auto_verify, ProtocolPermissionMode::AutoApprove)
             .is_err()
     );
+    let (_, approvals) = host.subscribe_session_events(&auto_verify).unwrap();
     host.submit_turn(&auto_verify, "approval".into()).unwrap();
-    wait(|| {
-        fixture
-            .events(&auto_verify)
-            .iter()
-            .any(|event| {
-                matches!(
-                    event,
-                    HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
-                        disposition: ApprovalDisposition::Allowed,
-                        ..
-                    })
-                )
-            })
-            .then_some(())
-    });
+    let approval = loop {
+        if let HostSessionEvent::Agent(AgentEvent::ApprovalRequested(approval)) =
+            approvals.recv_timeout(Duration::from_secs(3)).unwrap()
+        {
+            break approval;
+        }
+    };
+    fixture.state(&auto_verify, SessionState::AwaitingApproval);
+    host.decide_approval(&auto_verify, approval.id, ApprovalDecision::AllowOnce)
+        .unwrap();
     wait(|| {
         fixture
             .text(&auto_verify)
@@ -1368,6 +1364,9 @@ fn permission_overrides_and_live_controls_follow_engine_and_governance() {
         let codex = engines.get_mut("codex").unwrap();
         codex.protocol_args[3] = "interactive".into();
         *codex.protocol_args.last_mut().unwrap() = "never".into();
+        codex.protocol_args.extend(["--expect-read-only".into()]);
+        codex.codex_sandbox = Some("workspace-write".into());
+        codex.codex_approval_policy = Some("on-request".into());
     }
     host.update_engines(engines.clone(), None).unwrap();
     let mut request = SessionRequest::new(Role::Verify, "area/checkout", "build");
@@ -1468,4 +1467,148 @@ fn persistent_history_resumes_the_same_directory_across_host_restarts() {
             HistorySessionStatus::Running
         );
     }
+}
+
+#[test]
+fn relative_ledger_paths_support_verify_and_rework_after_moving_workspaces() {
+    let source = Fixture::new();
+    let target = Fixture::new();
+    assert_ne!(source.root(), target.root());
+    let receipt = source.dispatch("SINGLE", json!({"auto_verify":false}));
+    let job = id(&receipt, "job_id");
+    let delivery = source.outcome("area", "SINGLE", "delivered");
+    assert_eq!(delivery["report_path"], "reports/SINGLE-v1.md");
+    assert_eq!(
+        source.outcome("area", "SINGLE", "dispatched")["report_path"],
+        delivery["report_path"]
+    );
+    fs::create_dir_all(target.root().join("area/runs")).unwrap();
+    fs::copy(
+        source.root().join("area/runs/offline.jsonl"),
+        target.root().join("area/runs/host-a.jsonl"),
+    )
+    .unwrap();
+    fs::copy(
+        source.root().join("area/reports/SINGLE-v1.md"),
+        target.root().join("area/reports/SINGLE-v1.md"),
+    )
+    .unwrap();
+    fs::write(
+        target.root().join("checkout/result.txt"),
+        "different fixture commit\n",
+    )
+    .unwrap();
+    git(&target.root().join("checkout"), &["add", "result.txt"]);
+    git(
+        &target.root().join("checkout"),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Different fixture base",
+        ],
+    );
+    let verify = target.response(
+        "anulus_dispatch",
+        json!({
+            "role":"VERIFY","task_id":"SINGLE","brief_version":"v1","tier":"strict",
+            "execution_cwd":target.root().join("checkout"),"parent_job_id":job
+        }),
+    );
+    assert_eq!(verify["ok"], true, "{verify}");
+    let verification = target.outcome("area", "SINGLE", "verify_passed");
+    assert_eq!(verification["report_path"], "reports/SINGLE-v1-verify.md");
+    fs::write(
+        target.root().join("area/prompts/SINGLE-v2.md"),
+        "Reproduction: run the old tests.\nR1: rerun the full suite.\n",
+    )
+    .unwrap();
+    let rework = target.dispatch(
+        "SINGLE",
+        json!({"kind":"rework","brief_version":"v2","auto_verify":false}),
+    );
+    assert_eq!(rework["ok"], true, "{rework}");
+    let new_report = wait(|| {
+        target
+            .ledger("area")
+            .into_iter()
+            .find(|row| row["job_id"] == rework["job_id"] && row["event"] == "delivered")
+    });
+    assert_eq!(new_report["report_path"], "reports/SINGLE-v2.md");
+}
+
+#[test]
+fn handoff_aborts_gap_blocked_child_and_releases_its_checkout_lock() {
+    let fixture = Fixture::new();
+    fs::copy(
+        fixture.root().join("area/prompts/GAP-v1.md"),
+        fixture.root().join("target/prompts/GAP-v1.md"),
+    )
+    .unwrap();
+    fs::write(
+        fixture.root().join("area/handoffs/issue.md"),
+        json!({
+            "dispatch":fixture.dispatch_args("GAP", fixture.root().join("target-repo"), "build")
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let handoff = fixture.response(
+        "anulus_handoff",
+        json!({
+            "target_workspace":"target","handoff_path":"handoffs/issue.md","kind":"bug_report"
+        }),
+    );
+    let task = id(&handoff, "task_id");
+    fixture.outcome("target", "GAP", "gap_blocked");
+    fixture.outcome("target", &task, "failed");
+    fixture.outcome("target", "GAP", "aborted");
+    wait(|| {
+        fixture
+            .host()
+            .overview_status()
+            .unwrap()
+            .locks
+            .is_empty()
+            .then_some(())
+    });
+}
+
+#[test]
+fn failed_async_handoff_child_removes_created_worktree_and_branch() {
+    let fixture = Fixture::new();
+    let repo = fixture.root().join("target-repo");
+    fs::write(
+        fixture.root().join("area/handoffs/issue.md"),
+        json!({
+            "dispatch":fixture.dispatch_args("CHILD", repo.clone(), "fail"),
+            "error":"Fixture handoff finished"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let handoff = fixture.response(
+        "anulus_handoff",
+        json!({
+            "target_workspace":"target","handoff_path":"handoffs/issue.md","kind":"bug_report"
+        }),
+    );
+    let session = id(&handoff, "session_id");
+    let child = wait(|| {
+        fixture.text(&session).into_iter().find_map(|text| {
+            text.strip_prefix("CHILD ")
+                .map(|value| serde_json::from_str::<Value>(value).unwrap())
+        })
+    });
+    let branch = id(&child, "worktree_branch");
+    let checkout = PathBuf::from(id(&child, "execution_cwd"));
+    fixture.state(&id(&child, "session_id"), SessionState::Exited);
+    wait(|| {
+        (!checkout.exists() && git(&repo, &["branch", "--list", &branch]).is_empty()).then_some(())
+    });
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), fixture.initial_head);
+    assert!(fixture.host().overview_status().unwrap().locks.is_empty());
 }
