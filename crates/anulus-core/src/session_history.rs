@@ -1,6 +1,10 @@
 //! Private, local storage for protocol session metadata and transcripts.
 
-use crate::{ProtocolKind, Role, orchestrator::HostError, paths::identifier};
+use crate::{
+    ProtocolKind, Role,
+    orchestrator::{HostError, RuntimeOutputFilter},
+    paths::identifier,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -212,6 +216,14 @@ impl HistoryStore {
         .map(drop)
     }
 
+    pub(crate) fn discard_start(&self, id: &str) -> Result<()> {
+        let mut records = self.records.lock().unwrap();
+        records.remove(id);
+        let directory = self.directory(id)?;
+        fs::remove_file(directory.join("meta.json")).map_err(operation)?;
+        fs::remove_dir(directory).map_err(operation)
+    }
+
     pub(crate) fn exit(&self, id: &str, clean: bool) -> Result<()> {
         self.update(id, |entry, _| {
             entry.status = if clean {
@@ -235,14 +247,21 @@ impl HistoryStore {
         })
     }
 
-    pub(crate) fn save_transcript(&self, id: &str, json: &str) -> Result<()> {
+    pub(crate) fn save_transcript(
+        &self,
+        id: &str,
+        json: &str,
+        filter: &RuntimeOutputFilter,
+    ) -> Result<()> {
         let version = self.next_version.fetch_add(1, Ordering::Relaxed) + 1;
         if json.len() > MAX_TRANSCRIPT {
             return Err(HostError::invalid("transcript exceeds 4 MiB"));
         }
-        serde_json::from_str::<serde::de::IgnoredAny>(json)
-            .map_err(|error| HostError::invalid(format!("invalid transcript JSON: {error}")))?;
-        self.write_transcript(id, json, version)
+        let filtered = filter.scrub_json(json)?;
+        if filtered.len() > MAX_TRANSCRIPT {
+            return Err(HostError::invalid("transcript exceeds 4 MiB"));
+        }
+        self.write_transcript(id, &filtered, version)
     }
 
     fn write_transcript(&self, id: &str, json: &str, version: u64) -> Result<()> {
@@ -445,17 +464,19 @@ mod tests {
         );
 
         let exact = format!("\"{}\"", "a".repeat(MAX_TRANSCRIPT - 2));
-        store.save_transcript("one", &exact).unwrap();
+        store
+            .save_transcript("one", &exact, &RuntimeOutputFilter::default())
+            .unwrap();
         assert!(
             store
-                .save_transcript("one", &format!("{exact} "))
+                .save_transcript("one", &format!("{exact} "), &RuntimeOutputFilter::default())
                 .unwrap_err()
                 .to_string()
                 .contains("4 MiB")
         );
         assert!(
             store
-                .save_transcript("one", "[}")
+                .save_transcript("one", "[}", &RuntimeOutputFilter::default())
                 .unwrap_err()
                 .to_string()
                 .contains("invalid transcript JSON")
@@ -501,7 +522,9 @@ mod tests {
                 barrier.wait();
                 store.write_transcript("one", "[1]", older).unwrap();
             });
-            store.save_transcript("one", "[2]").unwrap();
+            store
+                .save_transcript("one", "[2]", &RuntimeOutputFilter::default())
+                .unwrap();
             barrier.wait();
         });
         assert_eq!(
@@ -523,7 +546,9 @@ mod tests {
             store.start(entry(id, workspace, kind), false).unwrap();
             store.ready(id, "shared".into(), None).unwrap();
         }
-        store.save_transcript("with-transcript", "[]").unwrap();
+        store
+            .save_transcript("with-transcript", "[]", &RuntimeOutputFilter::default())
+            .unwrap();
         store
             .start(entry("unusable", "first", ProtocolKind::Acp), false)
             .unwrap();

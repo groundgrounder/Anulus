@@ -112,11 +112,12 @@ pub(crate) fn read_only_arguments(
     directory: &Path,
     writable: &[&Path],
 ) -> io::Result<Vec<std::ffi::OsString>> {
+    let cwd = cwd.canonicalize()?;
     let mut args = vec!["__exec-read-only".into()];
     for path in std::iter::once(directory).chain(writable.iter().copied()) {
         fs::create_dir_all(path)?;
         let path = path.canonicalize()?;
-        if cwd.starts_with(&path) || path.starts_with(cwd) {
+        if cwd.starts_with(&path) || path.starts_with(&cwd) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "read-only job needs report, evidence and runtime paths outside its checkout",
@@ -126,4 +127,25 @@ pub(crate) fn read_only_arguments(
     }
     args.push("--".into());
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_checkout_rejects_writable_paths_through_a_checkout_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("checkout");
+        let alias = root.path().join("alias");
+        fs::create_dir(&checkout).unwrap();
+        std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+        let error = read_only_arguments(
+            &alias,
+            &root.path().join("runtime"),
+            &[&checkout.join("nested")],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
 }

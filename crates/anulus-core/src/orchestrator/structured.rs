@@ -183,7 +183,10 @@ impl ProtocolLaunch {
         let permission_mode = if read_only && adapter == Adapter::Codex {
             PermissionMode::ReadOnly
         } else if read_only {
-            engine.protocol_permission_mode.unwrap_or_default().into()
+            match engine.protocol_permission_mode.unwrap_or_default() {
+                ProtocolPermissionMode::AutoApprove => PermissionMode::Interactive,
+                mode => mode.into(),
+            }
         } else {
             launch
                 .permission_mode
@@ -222,8 +225,7 @@ impl ProtocolLaunch {
             let mut projects = serde_json::Map::new();
             projects.insert(path_value(launch.cwd)?, json!({"trust_level":"trusted"}));
             codex_extra_config.insert("projects".into(), Value::Object(projects));
-            let workspace_write = engine
-                .codex_sandbox
+            let workspace_write = codex_sandbox
                 .as_deref()
                 .map_or(permission_mode != PermissionMode::ReadOnly, |sandbox| {
                     sandbox == "workspace-write"
@@ -404,6 +406,7 @@ struct SessionView {
     active: bool,
     active_turn: Option<TurnId>,
     closing: bool,
+    interrupt_control: Option<Box<dyn Fn() + Send>>,
     outcome_pending: bool,
     exit: Option<SessionExit>,
     secret_token: Option<String>,
@@ -438,6 +441,7 @@ impl Default for SessionView {
             active: false,
             active_turn: None,
             closing: false,
+            interrupt_control: None,
             outcome_pending: false,
             exit: None,
             secret_token: None,
@@ -478,6 +482,22 @@ impl SessionView {
                     scrub(detail);
                 }
             }
+            HostSessionEvent::Agent(AgentEvent::Ready { identity, .. }) => {
+                scrub(&mut identity.engine_session_id.0);
+                for model in [
+                    &mut identity.model.session_confirmed,
+                    &mut identity.model.turn_confirmed,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    scrub(&mut model.0);
+                }
+            }
+            HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                resolved_model: Some(model),
+                ..
+            }) => scrub(&mut model.0),
             HostSessionEvent::Agent(AgentEvent::ToolUpdated(update)) => {
                 if let Some(title) = &mut update.title {
                     scrub(title);
@@ -609,11 +629,16 @@ impl SessionView {
         if self.closing || self.exit.is_some() {
             return Err(HostError::invalid("protocol session is closing"));
         }
-        if text.trim().is_empty()
-            || text.len() > MAX_PROMPT_BYTES
-            || self.inbox.len() >= INBOX_LIMIT
-        {
-            return Err(HostError::invalid("invalid protocol input or full inbox"));
+        if text.trim().is_empty() {
+            return Err(HostError::invalid("invalid protocol input: empty message"));
+        }
+        if text.len() > MAX_PROMPT_BYTES {
+            return Err(HostError::invalid(
+                "invalid protocol input: message exceeds 128 KiB limit",
+            ));
+        }
+        if self.inbox.len() >= INBOX_LIMIT {
+            return Err(HostError::invalid("full inbox"));
         }
         Ok(())
     }
@@ -861,6 +886,9 @@ impl ProtocolSession {
         if !view.closing && view.exit.is_none() {
             view.closing = true;
             view.state = SessionState::Closing;
+            if let Some(interrupt) = &view.interrupt_control {
+                interrupt();
+            }
             view.clear_inbox();
             let _ = self.control.send(Control::Close { cancel });
         }
@@ -874,6 +902,11 @@ impl ProtocolSession {
 
     pub fn is_busy(&self) -> bool {
         self.view.lock().unwrap().active
+    }
+
+    pub fn is_idle(&self) -> bool {
+        let view = self.view.lock().unwrap();
+        view.state == SessionState::Ready && !view.active && view.inbox.is_empty() && !view.closing
     }
 
     pub fn unreported_turn(&self) -> Option<(TurnStatus, SessionFeedback)> {
@@ -912,6 +945,10 @@ impl ProtocolSession {
 
     pub fn awaiting_approval(&self) -> bool {
         !self.view.lock().unwrap().approvals.is_empty()
+    }
+
+    pub fn was_ready(&self) -> bool {
+        self.view.lock().unwrap().capabilities.is_some()
     }
 
     pub fn exit(&self) -> Option<SessionExit> {
@@ -989,7 +1026,11 @@ fn record_history(
             ..
         })
     ) {
-        view.lock().unwrap().observed.model.clone()
+        let view = view.lock().unwrap();
+        view.observed
+            .model
+            .clone()
+            .map(|model| view.output_filter.text(model))
     } else {
         None
     };
@@ -1052,7 +1093,8 @@ fn drain_handle_events(
             event => event,
         };
         let event = HostSessionEvent::Agent(event);
-        record_history(view, history, &event);
+        let history_event = view.lock().unwrap().redact(event.clone());
+        record_history(view, history, &history_event);
         let mut view = view.lock().unwrap();
         if let HostSessionEvent::Agent(event) = &event {
             match event {
@@ -1069,7 +1111,23 @@ fn drain_handle_events(
                         .map(|model| model.0.clone());
                     view.session_confirmed_model = view.observed.model.clone();
                     view.controls = handle.controls();
-                    view.replay = handle.replayed_entries();
+                    let mut replay = handle.replayed_entries();
+                    for entry in &mut replay {
+                        view.output_filter.scrub(&mut entry.id);
+                        for text in [
+                            &mut entry.text,
+                            &mut entry.tool_kind,
+                            &mut entry.title,
+                            &mut entry.status,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .chain(&mut entry.content)
+                        {
+                            view.output_filter.scrub(text);
+                        }
+                    }
+                    view.replay = replay;
                 }
                 AgentEvent::ControlsUpdated(controls) => {
                     if handle
@@ -1155,6 +1213,17 @@ fn run_session(
             let result = match control {
                 Control::Start => continue,
                 Control::Change(change, reply) => {
+                    {
+                        let mut view = view.lock().unwrap();
+                        if view.closing {
+                            let _ = reply.send(Err(RuntimeError::new(
+                                ErrorCode::TransportClosed,
+                                "control",
+                            )));
+                            continue;
+                        }
+                        view.interrupt_control = Some(Box::new(handle.close_request()));
+                    }
                     let result = match change {
                         SessionChange::Model(model) => handle.set_model(model),
                         SessionChange::ThoughtLevel(level) => handle.set_thought_level(level),
@@ -1164,6 +1233,7 @@ fn run_session(
                         drain_handle_events(&handle, view, history, &mut active, &mut usage);
                     {
                         let mut view = view.lock().unwrap();
+                        view.interrupt_control = None;
                         view.permission_mode = handle.permission_mode();
                         view.controls = handle.controls();
                     }
@@ -1236,6 +1306,10 @@ fn run_session(
                             view.queue_updated();
                         }
                     } else {
+                        view.completed_turns = view.completed_turns.saturating_add(1);
+                        view.last_turn_status = Some(TurnStatus::Failed);
+                        view.last_turn_text.clear();
+                        view.last_turn_error = None;
                         view.publish(HostSessionEvent::Agent(AgentEvent::Error(error)));
                     }
                 }
@@ -1315,16 +1389,22 @@ impl UsageAccumulator {
             cache_read_tokens: self.aggregate(|usage| usage.cache_read, u64::saturating_add),
             cache_write_tokens: self.aggregate(|usage| usage.cache_write, u64::saturating_add),
             reasoning_tokens: self.aggregate(|usage| usage.reasoning, u64::saturating_add),
-            cost_usd: self.aggregate(
-                |usage| {
-                    usage
-                        .cost
-                        .as_ref()
-                        .filter(|cost| cost.currency.eq_ignore_ascii_case("usd"))
-                        .map(|cost| cost.amount)
-                },
-                |a, b| a + b,
-            ),
+            cost_usd: self
+                .aggregate(
+                    |usage| {
+                        usage
+                            .cost
+                            .as_ref()
+                            .filter(|cost| {
+                                cost.currency.eq_ignore_ascii_case("usd")
+                                    && cost.amount.is_finite()
+                                    && cost.amount >= 0.0
+                            })
+                            .map(|cost| cost.amount)
+                    },
+                    |a, b| a + b,
+                )
+                .filter(|cost| cost.is_finite()),
             cost_estimated: false,
         };
         (usage != Usage::default()).then_some(usage)
@@ -1372,6 +1452,26 @@ mod tests {
             cost: None,
             scope,
         }
+    }
+
+    #[test]
+    fn invalid_reported_costs_do_not_poison_usage() {
+        let mut costs = UsageAccumulator::default();
+        for (index, amount) in [0.25, -1.0, f64::NAN, f64::INFINITY]
+            .into_iter()
+            .enumerate()
+        {
+            let mut report = usage(UsageScope::Turn, 1);
+            report.cost = Some(ReportedCost {
+                amount,
+                currency: "USD".into(),
+                scope: UsageScope::Turn,
+            });
+            costs.update(Some(TurnId(index as u64)), report);
+        }
+        let total = costs.total().unwrap();
+        assert_eq!(total.input_tokens, Some(4));
+        assert_eq!(total.cost_usd, Some(0.25));
     }
 
     #[test]

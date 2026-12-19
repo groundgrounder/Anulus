@@ -11,7 +11,10 @@ use crate::{
 };
 
 impl State {
-    pub(super) fn dispatch(&mut self, identity: &Identity, request: Dispatch) -> Result<Value> {
+    fn prepare_dispatch(&self, identity: &Identity, request: Dispatch) -> Result<(Job, PathBuf)> {
+        if !self.registry.contains(&identity.session_id) {
+            return Err(denied("the dispatching session has ended"));
+        }
         let workspace = self.governance(identity)?.to_owned();
         let expected_kind = if request.role == Role::Verify {
             DispatchKind::Verify
@@ -72,11 +75,12 @@ impl State {
                 version.unwrap_or(BriefVersion::FIRST),
             )
             .map_err(|error| match &error {
-                ConfigError::Path { context, .. } if context == &self.config.paths.brief => self
-                    .invalid_brief(
+                ConfigError::Path { context, source } if context == &self.config.paths.brief => {
+                    self.invalid_brief(
                         identity.role,
-                        "brief must resolve to a regular workspace file",
-                    ),
+                        &format!("brief must resolve to a regular workspace file ({source})"),
+                    )
+                }
                 _ => HostError::operation(error),
             })?;
         if let Some(path) = &request.brief_path {
@@ -99,9 +103,14 @@ impl State {
                     .file_stem()
                     .and_then(std::ffi::OsStr::to_str)
                     .ok_or_else(|| HostError::invalid("invalid report filename"))?;
+                let mut filename = OsString::from(format!("{stem}-verify"));
+                if let Some(extension) = paths.verify_report.extension() {
+                    filename.push(".");
+                    filename.push(extension);
+                }
                 paths.verify_report = self.artifact_path(
                     &workspace,
-                    &paths.report.with_file_name(format!("{stem}-verify.md")),
+                    &paths.verify_report.with_file_name(filename),
                     &paths.verify_report,
                 )?;
             }
@@ -112,7 +121,10 @@ impl State {
             paths.report = self.artifact_path(&workspace, report, &paths.report)?;
         }
         let report = result_path(request.role, &paths);
-        if paths.report == paths.verify_report || report == paths.brief {
+        if paths.report == paths.verify_report
+            || paths.report == paths.brief
+            || paths.verify_report == paths.brief
+        {
             return Err(HostError::invalid(
                 "the task brief and reports require distinct paths",
             ));
@@ -135,6 +147,7 @@ impl State {
             job.workspace == workspace
                 && job.role != Role::L2Handoff
                 && result_path(job.role, &job.paths) == report
+                && (job.started.is_some() || job.phase == Phase::AwaitingApproval)
                 && job.task != request.task_id
         }) {
             return Err(HostError::invalid(
@@ -191,31 +204,6 @@ impl State {
                 .into());
             }
         }
-        let (worktree_plan, worktree_branch) = if identity.role == Role::L2Handoff
-            && access == AccessMode::Write
-        {
-            let plan = git::plan_handoff_write(
-                self.options.path_env.as_deref(),
-                &execution,
-                &target_root,
-            )?;
-            let branch = match &plan {
-                git::WorktreePlan::ReuseLinked { branch } => branch.clone(),
-                git::WorktreePlan::Direct { branch } => branch.clone(),
-                git::WorktreePlan::CreateIsolated { .. } => None,
-            };
-            (Some(plan), branch)
-        } else if access == AccessMode::Write {
-            let branch = git::ensure_clean_if_git(self.options.path_env.as_deref(), &execution)?;
-            (
-                Some(git::WorktreePlan::Direct {
-                    branch: branch.clone(),
-                }),
-                branch,
-            )
-        } else {
-            (Some(git::WorktreePlan::Direct { branch: None }), None)
-        };
         let batch_key = request
             .batch_id
             .as_ref()
@@ -281,7 +269,7 @@ impl State {
             ),
         }
         .map_err(HostError::operation)?;
-        let mut job = Job {
+        let job = Job {
             id: new_id("job")?,
             session_id: new_id("sess")?,
             caller_session: identity.session_id.clone(),
@@ -310,20 +298,30 @@ impl State {
             result: None,
             gap_replies: 0,
             handoff: None,
-            worktree_plan,
-            worktree_branch,
+            worktree_branch: None,
+            created_worktree: None,
         };
-        if !self.config.confirm_before_dispatch {
+        Ok((job, target_root))
+    }
+
+    fn register_dispatch(
+        &mut self,
+        mut job: Job,
+        mode: NotifyMode,
+        pending: bool,
+    ) -> Result<Value> {
+        if !pending {
             self.start_job(&mut job)?;
         }
-        if let Some(key) = batch_key {
+        if let Some(batch) = &job.batch {
+            let key = (job.caller_session.clone(), batch.clone());
             self.batches
                 .entry(key)
                 .or_insert_with(|| Batch {
                     task: job.task.clone(),
-                    workspace,
-                    version,
-                    mode: request.notify_mode,
+                    workspace: job.workspace.clone(),
+                    version: job.version,
+                    mode,
                     members: Vec::new(),
                     sealed: false,
                     notified: false,
@@ -336,17 +334,16 @@ impl State {
         Ok(response)
     }
 
-    pub(super) fn confirm(&mut self, job_id: &str, allow: bool) -> Result<Value> {
-        let mut job = self
-            .jobs
+    fn pending_job(&self, job_id: &str) -> Result<&Job> {
+        self.jobs
             .get(job_id)
             .filter(|job| job.phase == Phase::AwaitingApproval)
-            .cloned()
-            .ok_or_else(|| HostError::invalid("job is not awaiting dispatch approval"))?;
+            .ok_or_else(|| HostError::invalid("job is not awaiting dispatch approval"))
+    }
+
+    fn confirm(&mut self, mut job: Job, allow: bool) -> Result<Value> {
+        let job_id = job.id.clone();
         if allow {
-            if !self.registry.contains(&job.caller_session) {
-                return Err(HostError::invalid("the dispatching session has ended"));
-            }
             let receipt = if job.role == Role::L2Handoff {
                 self.start_handoff_job(&mut job)?;
                 self.handoff_receipt(&job)
@@ -372,7 +369,7 @@ impl State {
         self.append(&job.workspace, &event)?;
         let mut result = JobResult::internal(ReasonCode::HumanGate, reason_text);
         result.aborted = true;
-        self.finish(job_id, result);
+        self.finish(&job_id, result);
         Ok(json!({"ok":true,"job_id":job_id,"status":"rejected"}))
     }
 
@@ -384,30 +381,16 @@ impl State {
     }
 
     pub(super) fn start_job(&mut self, job: &mut Job) -> Result<()> {
-        let original_cwd = job.cwd.clone();
-        let original_branch = job.worktree_branch.clone();
-        let mut created_worktree = None;
-        match job.worktree_plan.clone() {
-            Some(git::WorktreePlan::CreateIsolated { repo_root, subdir }) => {
-                let created = git::create_isolated_worktree(
-                    self.options.path_env.as_deref(),
-                    &repo_root,
-                    &subdir,
-                    &job.task,
-                )?;
-                job.cwd = created.execution_cwd.clone();
-                job.worktree_branch = Some(created.branch.clone());
-                created_worktree = Some(created);
-            }
-            Some(git::WorktreePlan::ReuseLinked { .. }) => {
-                git::ensure_clean_git_tree(self.options.path_env.as_deref(), &job.cwd)?;
-            }
-            Some(git::WorktreePlan::Direct { .. }) if job.access == AccessMode::Write => {
-                git::ensure_clean_if_git(self.options.path_env.as_deref(), &job.cwd)?;
-            }
-            _ => {}
-        }
         let result = (|| {
+            if job.role != Role::L2Handoff {
+                for artifact in [
+                    &job.paths.brief,
+                    &job.paths.report,
+                    &job.paths.verify_report,
+                ] {
+                    self.artifact_path(&job.workspace, artifact, artifact)?;
+                }
+            }
             job.access = self
                 .locks
                 .acquire(&job.cwd, &job.id, job.role, job.access)?;
@@ -448,7 +431,8 @@ impl State {
             let mut event = self.job_event(job, kind, None)?;
             event.summary.clone_from(&job.summary);
             // Reserve the path in the ledger so a later host restart can enforce version history.
-            event.report_path = Some(result_path(job.role, &job.paths).to_owned());
+            event.report_path =
+                Some(self.ledger_report_path(&job.workspace, result_path(job.role, &job.paths))?);
             self.append(&job.workspace, &event)?;
             job.started = Some(Instant::now());
             job.phase = Phase::Running;
@@ -457,11 +441,6 @@ impl State {
         if result.is_err() {
             self.discard_launch(&job.session_id);
             self.locks.release(&job.id);
-            if let Some(created) = created_worktree {
-                git::rollback_isolated_worktree(self.options.path_env.as_deref(), &created);
-                job.cwd = original_cwd;
-                job.worktree_branch = original_branch;
-            }
         } else {
             self.activate_protocol(&job.session_id);
         }
@@ -576,7 +555,12 @@ impl State {
         path: &Path,
         template: &Path,
     ) -> Result<PathBuf> {
-        let path = self.child_path(workspace, path)?;
+        let root = &self
+            .config
+            .project(workspace)
+            .map_err(HostError::operation)?
+            .path;
+        let path = crate::paths::resolve_artifact(root, path).map_err(HostError::operation)?;
         if path.parent() != template.parent()
             || path.extension().and_then(std::ffi::OsStr::to_str)
                 != template.extension().and_then(std::ffi::OsStr::to_str)
@@ -587,6 +571,148 @@ impl State {
         }
         Ok(path)
     }
+}
+
+pub(super) fn dispatch(
+    state: &Mutex<State>,
+    identity: &Identity,
+    request: Dispatch,
+) -> Result<Value> {
+    let deadline = Instant::now() + crate::bus::DISPATCH_TIMEOUT - Duration::from_secs(5);
+    let mode = request.notify_mode;
+    let (job, root, pending, path_env) = {
+        let mut state = state.lock().unwrap();
+        let (job, root) = state.prepare_dispatch(identity, request.clone())?;
+        if job.access == AccessMode::ReadOnly {
+            let pending = state.config.confirm_before_dispatch;
+            return state.register_dispatch(job, mode, pending);
+        }
+        (
+            job,
+            root,
+            state.config.confirm_before_dispatch,
+            state.options.path_env.clone(),
+        )
+    };
+    let prepared = prepare_checkout(&job, &root, identity.role, path_env.as_deref(), !pending)?;
+    let result = (|| {
+        let mut state = state.lock().unwrap();
+        let (mut current, current_root) = state.prepare_dispatch(identity, request)?;
+        if Instant::now() >= deadline
+            || pending != state.config.confirm_before_dispatch
+            || current.cwd != job.cwd
+            || current.target != job.target
+            || current.access != job.access
+            || current_root != root
+        {
+            return Err(HostError::invalid(
+                "dispatch changed during checkout preparation; retry",
+            ));
+        }
+        prepared.apply(&mut current);
+        state.register_dispatch(current, mode, pending)
+    })();
+    if result.is_err() {
+        prepared.rollback(path_env.as_deref());
+    }
+    result
+}
+
+pub(super) fn confirm_dispatch(state: &Mutex<State>, job_id: &str, allow: bool) -> Result<Value> {
+    let (job, caller, root, path_env) = {
+        let mut state = state.lock().unwrap();
+        let job = state.pending_job(job_id)?.clone();
+        if !allow {
+            return state.confirm(job, false);
+        }
+        let caller = state
+            .sessions
+            .get(&job.caller_session)
+            .filter(|_| state.registry.contains(&job.caller_session))
+            .ok_or_else(|| HostError::invalid("the dispatching session has ended"))?
+            .role;
+        if job.role == Role::L2Handoff || job.access == AccessMode::ReadOnly {
+            return state.confirm(job, true);
+        }
+        let root = state
+            .target_workspace(&job.workspace, Some(&job.target), &job.cwd)?
+            .workspace
+            .path
+            .clone();
+        (job, caller, root, state.options.path_env.clone())
+    };
+    let prepared = prepare_checkout(&job, &root, caller, path_env.as_deref(), true)?;
+    let result = (|| {
+        let mut state = state.lock().unwrap();
+        let mut current = state.pending_job(job_id)?.clone();
+        if !state.registry.contains(&current.caller_session)
+            || current.cwd.canonicalize().map_err(HostError::operation)? != job.cwd
+            || state
+                .target_workspace(&current.workspace, Some(&current.target), &current.cwd)?
+                .workspace
+                .path
+                != root
+        {
+            return Err(HostError::invalid(
+                "dispatch changed during checkout preparation; retry",
+            ));
+        }
+        prepared.apply(&mut current);
+        state.confirm(current, true)
+    })();
+    if result.is_err() {
+        prepared.rollback(path_env.as_deref());
+    }
+    result
+}
+
+struct PreparedCheckout {
+    branch: Option<String>,
+    created: Option<git::WorktreeCreation>,
+}
+
+impl PreparedCheckout {
+    fn apply(&self, job: &mut Job) {
+        job.worktree_branch.clone_from(&self.branch);
+        if let Some(created) = &self.created {
+            job.cwd.clone_from(&created.execution_cwd);
+            job.worktree_branch = Some(created.branch.clone());
+            job.created_worktree = Some(created.clone());
+        }
+    }
+
+    fn rollback(&self, path_env: Option<&std::ffi::OsStr>) {
+        if let Some(created) = &self.created {
+            git::rollback_isolated_worktree(path_env, created);
+        }
+    }
+}
+
+fn prepare_checkout(
+    job: &Job,
+    root: &Path,
+    caller: Role,
+    path_env: Option<&std::ffi::OsStr>,
+    start: bool,
+) -> Result<PreparedCheckout> {
+    let mut prepared = PreparedCheckout {
+        branch: None,
+        created: None,
+    };
+    if caller == Role::L2Handoff {
+        match git::plan_handoff_write(path_env, &job.cwd, root)? {
+            git::WorktreePlan::ReuseLinked { branch } => prepared.branch = branch,
+            git::WorktreePlan::CreateIsolated { repo_root, subdir } if start => {
+                prepared.created = Some(git::create_isolated_worktree(
+                    path_env, &repo_root, &subdir, &job.task,
+                )?);
+            }
+            git::WorktreePlan::CreateIsolated { .. } => {}
+        }
+    } else {
+        prepared.branch = git::ensure_clean_if_git(path_env, &job.cwd)?;
+    }
+    Ok(prepared)
 }
 
 pub(super) fn result_path(role: Role, paths: &TaskPaths) -> &Path {

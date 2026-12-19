@@ -144,7 +144,7 @@ fn protocol_proxy_assembly_executes_wrapper_shell_and_preserves_untrusted_argv()
     let root = tempfile::tempdir().unwrap();
     let profile: ProxyProfile = toml::from_str(
         r#"
-pre_command = "export PRE_RAN=pre"
+pre_command = "echo preflight-output; export PRE_RAN=pre"
 wrapper = ["sh", "-c", "export WRAPPER_RAN=wrapper; exec \"$@\"", "example-wrapper"]
 [env]
 HTTPS_PROXY = "http://127.0.0.1:8181"
@@ -161,7 +161,7 @@ NO_PROXY = "example.invalid,localhost"
     let mut args = vec![
         OsString::from("-c"),
         OsString::from(
-            r#"printf '%s\n' "$PRE_RAN" "$WRAPPER_RAN" "$HTTPS_PROXY" "$NO_PROXY" "$no_proxy" "$@""#,
+            r#"printf '%s\n' "$PRE_RAN" "$WRAPPER_RAN" "$HTTPS_PROXY" "$https_proxy" "${all_proxy-unset}" "$NO_PROXY" "$no_proxy" "$@""#,
         ),
         OsString::from("example"),
     ];
@@ -181,7 +181,10 @@ NO_PROXY = "example.invalid,localhost"
         BTreeMap::new(),
     );
     let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args).current_dir(root.path());
+    cmd.args(&spec.args)
+        .current_dir(root.path())
+        .env("https_proxy", "http://inherited.invalid")
+        .env("all_proxy", "http://inherited.invalid");
     for (key, value) in &spec.env {
         match value {
             Some(v) => {
@@ -198,10 +201,23 @@ NO_PROXY = "example.invalid,localhost"
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim(),
+        "preflight-output"
+    );
     let output = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<_> = output.lines().collect();
-    assert_eq!(&lines[..3], &["pre", "wrapper", "http://127.0.0.1:8181"]);
-    assert_eq!(lines[3], lines[4]);
+    assert_eq!(
+        &lines[..5],
+        &[
+            "pre",
+            "wrapper",
+            "http://127.0.0.1:8181",
+            "http://127.0.0.1:8181",
+            "unset"
+        ]
+    );
+    assert_eq!(lines[5], lines[6]);
     for host in [
         "127.0.0.1",
         "localhost",
@@ -209,9 +225,9 @@ NO_PROXY = "example.invalid,localhost"
         "example.invalid",
         "inherited.invalid",
     ] {
-        assert!(lines[3].split(',').any(|address| address == host));
+        assert!(lines[5].split(',').any(|address| address == host));
     }
-    assert_eq!(&lines[5..], &tricky);
+    assert_eq!(&lines[7..], &tricky);
     assert!(!root.path().join("unintended").exists());
 }
 

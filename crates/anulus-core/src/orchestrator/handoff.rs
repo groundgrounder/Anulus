@@ -100,7 +100,7 @@ impl State {
                 path: resolved_handoff,
                 kind: request.kind,
             }),
-            worktree_plan: None,
+            created_worktree: None,
             worktree_branch: None,
         };
 

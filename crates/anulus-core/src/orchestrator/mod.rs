@@ -164,48 +164,65 @@ impl RuntimeOutputFilter {
             .flat_map(|engine| &engine.protocol_env);
         let proxies = config.proxy.profiles.values().flat_map(|proxy| &proxy.env);
         let mut secrets = self.secrets.write().unwrap();
-        for (name, value) in proxies {
-            if !name.eq_ignore_ascii_case("NO_PROXY") {
-                remember_proxy_url(&mut secrets, value);
-            }
-        }
-        for (name, value) in configured {
-            if name == "ANULUS_SESSION_TOKEN" {
-                remember_secret(&mut secrets, value);
-                continue;
-            }
-            if name.eq_ignore_ascii_case("NO_PROXY") || !specific_secret(value) {
-                continue;
-            }
-            let parts = url_authority(value).and_then(url_credentials);
-            let name = name.to_ascii_uppercase();
-            if parts.is_some() || SENSITIVE_ENV_WORDS.iter().any(|word| name.contains(word)) {
-                remember_secret(&mut secrets, value);
-                remember_url_credentials(&mut secrets, parts);
-            }
+        for (name, value) in configured.chain(proxies) {
+            remember_env_value(&mut secrets, name, value);
         }
     }
 
     fn remember_environment(&self, environment: impl IntoIterator<Item = (OsString, OsString)>) {
         let mut secrets = self.secrets.write().unwrap();
         for (name, value) in environment {
-            let Some(value) = value.to_str().filter(|value| !value.is_empty()) else {
-                continue;
-            };
-            let name = name.as_encoded_bytes();
-            if name == b"ANULUS_SESSION_TOKEN" {
-                remember_secret(&mut secrets, value);
-            } else if [
-                b"HTTP_PROXY".as_slice(),
-                b"HTTPS_PROXY",
-                b"FTP_PROXY",
-                b"ALL_PROXY",
-            ]
-            .iter()
-            .any(|key| name.eq_ignore_ascii_case(key))
-            {
-                remember_proxy_url(&mut secrets, value);
+            if let (Some(name), Some(value)) = (name.to_str(), value.to_str()) {
+                remember_env_value(&mut secrets, name, value);
             }
+        }
+    }
+
+    fn scrub(&self, text: &mut String) {
+        *text = self.text(std::mem::take(text));
+    }
+
+    fn scrub_value(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => self.scrub(text),
+            Value::Array(items) => {
+                for item in items {
+                    self.scrub_value(item);
+                }
+            }
+            Value::Object(fields) => {
+                for (key, mut value) in std::mem::take(fields) {
+                    self.scrub_value(&mut value);
+                    fields.insert(self.text(key), value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn scrub_json(&self, text: &str) -> Result<String> {
+        let mut value: Value = serde_json::from_str(text)
+            .map_err(|error| HostError::invalid(format!("invalid transcript JSON: {error}")))?;
+        let original = value.clone();
+        self.scrub_value(&mut value);
+        Ok(if value == original {
+            text.into()
+        } else {
+            value.to_string()
+        })
+    }
+
+    fn scrub_history(&self, entry: &mut SessionHistoryEntry) {
+        self.scrub(&mut entry.title);
+        for field in [
+            &mut entry.external_session_id,
+            &mut entry.label,
+            &mut entry.model,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.scrub(field);
         }
     }
 
@@ -287,6 +304,9 @@ fn remember_secret(secrets: &mut BTreeSet<String>, value: &str) {
         return;
     }
     secrets.insert(value.into());
+    if let Ok(escaped) = serde_json::to_string(value) {
+        secrets.insert(escaped[1..escaped.len() - 1].into());
+    }
     let separator = |ch: char| ch.is_whitespace() || ch.is_control();
     if value.chars().any(separator) {
         // Remote error details fold whitespace and control characters before redaction.
@@ -311,7 +331,7 @@ fn specific_secret(value: &str) -> bool {
 }
 
 fn url_authority(value: &str) -> Option<&str> {
-    let (scheme, location) = value.split_once("://")?;
+    let (scheme, location) = value.trim().split_once("://")?;
     if !scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
         || !scheme
             .bytes()
@@ -330,22 +350,53 @@ fn url_credentials(authority: &str) -> Option<&str> {
     (!credentials.is_empty() && !host.is_empty()).then_some(credentials)
 }
 
-fn remember_proxy_url(secrets: &mut BTreeSet<String>, value: &str) {
-    if let Some(authority) = url_authority(value) {
-        remember_secret(secrets, value);
-        remember_url_credentials(secrets, url_credentials(authority));
+fn remember_env_value(secrets: &mut BTreeSet<String>, name: &str, value: &str) {
+    if name.eq_ignore_ascii_case("NO_PROXY") {
+        return;
     }
-}
-
-fn remember_url_credentials(secrets: &mut BTreeSet<String>, credentials: Option<&str>) {
+    let credentials = url_authority(value).and_then(url_credentials);
+    let name = name.to_ascii_uppercase();
+    let proxy_address = matches!(
+        name.as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "FTP_PROXY" | "ALL_PROXY"
+    );
+    if credentials.is_some()
+        || name == "ANULUS_SESSION_TOKEN"
+        || (proxy_address && url_authority(value).is_some())
+        || (!proxy_address
+            && name != "PROXY_MODE"
+            && specific_secret(value)
+            && SENSITIVE_ENV_WORDS.iter().any(|word| name.contains(word)))
+    {
+        remember_secret(secrets, value);
+        remember_secret(secrets, value.trim());
+    }
     for part in credentials
         .into_iter()
         .flat_map(|value| value.splitn(2, ':'))
     {
-        if part.chars().take(4).count() == 4 {
+        if part.chars().count() >= 4 {
             remember_secret(secrets, part);
         }
+        if let Some(decoded) = percent_decode(part).filter(|part| part.chars().count() >= 4) {
+            remember_secret(secrets, &decoded);
+        }
     }
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let mut bytes = value.bytes();
+    let mut decoded = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            decoded.push((high * 16 + low) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 pub struct AnulusHost {
@@ -412,6 +463,7 @@ impl AnulusHost {
             history: history.clone(),
             discarded_protocols: Vec::new(),
             pending_outcomes: BTreeMap::new(),
+            waiting_handoff_turns: BTreeMap::new(),
             sessions: BTreeMap::new(),
             exited: BTreeMap::new(),
             exited_order: VecDeque::new(),
@@ -420,11 +472,12 @@ impl AnulusHost {
             batches: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
             ledger_cache: Mutex::new(status::LedgerCache::default()),
+            checkout_rollbacks: Vec::new(),
         }));
         let weak = Arc::downgrade(&state);
         let bus = Bus::start(registry, move |identity, tool, args| {
             weak.upgrade().map_or_else(unauthorized, |state| {
-                state.lock().unwrap().call(&identity, tool, args)
+                State::call(&state, &identity, tool, args)
             })
         })
         .map_err(HostError::operation)?;
@@ -436,7 +489,17 @@ impl AnulusHost {
             .name("anulus-supervisor".into())
             .spawn(move || {
                 while !stop_signal.load(Ordering::Acquire) {
-                    managed.lock().unwrap().tick();
+                    let (rollbacks, path_env) = {
+                        let mut state = managed.lock().unwrap();
+                        state.tick();
+                        (
+                            std::mem::take(&mut state.checkout_rollbacks),
+                            state.options.path_env.clone(),
+                        )
+                    };
+                    for created in rollbacks {
+                        git::rollback_isolated_worktree(path_env.as_deref(), &created);
+                    }
                     thread::park_timeout(TICK);
                 }
             })
@@ -479,22 +542,31 @@ impl AnulusHost {
         &self,
         workspace: Option<&str>,
     ) -> Result<Vec<SessionHistoryEntry>> {
-        Ok(self
+        let filter = self.runtime_output_filter();
+        let mut entries = self
             .history
             .as_ref()
-            .map_or_else(Vec::new, |history| history.list(workspace)))
+            .map_or_else(Vec::new, |history| history.list(workspace));
+        for entry in &mut entries {
+            filter.scrub_history(entry);
+        }
+        Ok(entries)
     }
 
     pub fn save_session_transcript(&self, session_id: &str, json: &str) -> Result<()> {
-        self.history
-            .as_ref()
-            .map_or(Ok(()), |history| history.save_transcript(session_id, json))
+        self.history.as_ref().map_or(Ok(()), |history| {
+            history.save_transcript(session_id, json, &self.runtime_output_filter())
+        })
     }
 
     pub fn load_session_transcript(&self, session_id: &str) -> Result<Option<String>> {
-        self.history
-            .as_ref()
-            .map_or(Ok(None), |history| history.load_transcript(session_id))
+        let Some(history) = &self.history else {
+            return Ok(None);
+        };
+        history
+            .load_transcript(session_id)?
+            .map(|json| self.runtime_output_filter().scrub_json(&json))
+            .transpose()
     }
 
     pub fn update_session_title(
@@ -502,10 +574,14 @@ impl AnulusHost {
         session_id: &str,
         title: &str,
     ) -> Result<SessionHistoryEntry> {
-        self.history
+        let filter = self.runtime_output_filter();
+        let mut entry = self
+            .history
             .as_ref()
             .ok_or_else(|| HostError::invalid("session history is disabled"))?
-            .update_title(session_id, title)
+            .update_title(session_id, &filter.text(title.into()))?;
+        filter.scrub_history(&mut entry);
+        Ok(entry)
     }
 
     pub fn resume_history_session(
@@ -709,7 +785,7 @@ impl AnulusHost {
     }
 
     pub fn confirm_dispatch(&self, job_id: &str, allow: bool) -> Result<Value> {
-        self.state.lock().unwrap().confirm(job_id, allow)
+        dispatch::confirm_dispatch(&self.state, job_id, allow)
     }
 
     pub fn session_protocol(&self, id: &str) -> Option<ProtocolSessionOverview> {
@@ -718,6 +794,13 @@ impl AnulusHost {
 
     pub fn session_observability(&self, id: &str) -> Option<Observability> {
         self.state.lock().unwrap().live_observability(id)
+    }
+
+    /// Interrupt session work before a caller joins the host's workers.
+    pub fn request_session_shutdown(&self) {
+        for session in self.state.lock().unwrap().protocols.values() {
+            session.close(true);
+        }
     }
 
     pub fn kill_session(&self, id: &str) -> Result<()> {
@@ -825,7 +908,7 @@ struct Job {
     result: Option<JobResult>,
     gap_replies: u32,
     handoff: Option<handoff::HandoffMeta>,
-    worktree_plan: Option<git::WorktreePlan>,
+    created_worktree: Option<git::WorktreeCreation>,
     worktree_branch: Option<String>,
 }
 
@@ -869,6 +952,7 @@ struct State {
     history: Option<Arc<HistoryStore>>,
     discarded_protocols: Vec<ProtocolSession>,
     pending_outcomes: BTreeMap<String, JobResult>,
+    waiting_handoff_turns: BTreeMap<String, structured::SessionFeedback>,
     sessions: BTreeMap<String, Session>,
     exited: BTreeMap<String, ExitedSession>,
     exited_order: VecDeque<String>,
@@ -877,25 +961,39 @@ struct State {
     batches: BTreeMap<(String, String), Batch>,
     diagnostics: BTreeMap<String, String>,
     ledger_cache: Mutex<status::LedgerCache>,
+    checkout_rollbacks: Vec<git::WorktreeCreation>,
 }
 
 impl State {
-    fn call(&mut self, identity: &Identity, tool: Tool, args: Value) -> Value {
-        if !self.registry.contains(&identity.session_id) {
+    fn call(state: &Mutex<Self>, identity: &Identity, tool: Tool, mut args: Value) -> Value {
+        let mut guard = state.lock().unwrap();
+        if !guard.registry.contains(&identity.session_id) {
             return unauthorized();
         }
+        let filter = guard.output_filter.clone();
+        filter.scrub_value(&mut args);
         use Tool::*;
-        let result = check_permission(identity.role, tool)
+        let response = check_permission(identity.role, tool)
             .map_err(HostError::from)
             .and_then(|()| match tool {
-                AnulusDispatch => self.dispatch(identity, decode::<Dispatch>(args)?),
-                AnulusReply => self.reply(identity, decode::<Reply>(args)?),
-                AnulusReportOutcome => self.outcome(identity, decode::<Outcome>(args)?),
-                AnulusRecordEvent => self.record(identity, decode::<Record>(args)?),
-                AnulusStatus => self.status(identity, decode::<Status>(args)?),
-                AnulusHandoff => self.handoff(identity, decode::<Handoff>(args)?),
+                AnulusDispatch => {
+                    drop(guard);
+                    dispatch::dispatch(state, identity, decode::<Dispatch>(args)?)
+                }
+                AnulusReply => guard.reply(identity, decode::<Reply>(args)?),
+                AnulusReportOutcome => guard.outcome(identity, decode::<Outcome>(args)?),
+                AnulusRecordEvent => guard.record(identity, decode::<Record>(args)?),
+                AnulusStatus => guard.status(identity, decode::<Status>(args)?),
+                AnulusHandoff => guard.handoff(identity, decode::<Handoff>(args)?),
             });
-        result.unwrap_or_else(|error| error.response())
+        match response {
+            Ok(response) if tool == AnulusStatus => response,
+            response => {
+                let mut response = response.unwrap_or_else(|error| error.response());
+                filter.scrub_value(&mut response);
+                response
+            }
+        }
     }
 
     fn skill_path(&self, role: Role) -> PathBuf {
@@ -1031,7 +1129,7 @@ impl State {
                     engine: stack.engine.clone(),
                     adapter: protocol_kind,
                     external_session_id: None,
-                    label: label.map(str::to_owned),
+                    label: label.map(|label| self.output_filter.text(label.into())),
                     title: String::new(),
                     model: None,
                     created_at_ms: 0,
@@ -1119,6 +1217,27 @@ impl State {
         for (id, exit) in exited {
             self.finish_exit(&id, exit);
         }
+        let waiting = std::mem::take(&mut self.waiting_handoff_turns);
+        for (id, feedback) in waiting {
+            let job = &self.jobs[&id];
+            let waiting = job.phase == Phase::Running
+                && !self.pending_outcomes.contains_key(&id)
+                && self.jobs.values().any(|child| {
+                    child.caller_session == job.session_id && child.phase != Phase::Complete
+                });
+            if waiting {
+                let ready = self
+                    .protocols
+                    .get(&job.session_id)
+                    .is_some_and(ProtocolSession::is_idle);
+                if ready {
+                    self.handle_unreported_turn(&id, anulus_agent::TurnStatus::Completed, feedback);
+                } else {
+                    self.waiting_handoff_turns.insert(id, feedback);
+                }
+            }
+        }
+        self.notify_batches();
     }
 
     fn finish_exit(&mut self, id: &str, exit: SessionExit) {
@@ -1147,6 +1266,13 @@ impl State {
         if let Some(protocol) = self.protocols.remove(id)
             && let Some(session) = self.sessions.remove(id)
         {
+            if let Some(job) = session.job_id.as_ref().and_then(|id| self.jobs.get_mut(id))
+                && let Some(checkout) = job.created_worktree.take()
+                && !protocol.was_ready()
+            {
+                self.checkout_rollbacks.push(checkout);
+            }
+            self.cancel_pending_dispatches(id);
             let overview = self.structured_overview(id, &session, &protocol);
             self.record_exited(id.into(), (overview, protocol.join()));
         }
@@ -1185,13 +1311,13 @@ impl State {
         if let Some(protocol) = self.protocols.remove(id) {
             protocol.close(true);
             self.discarded_protocols.push(protocol);
+            if let Some(history) = &self.history
+                && let Err(error) = history.discard_start(id)
+            {
+                self.diagnostics.insert(id.into(), error.to_string());
+            }
         }
         self.sessions.remove(id);
-        if let Some(history) = &self.history
-            && let Err(error) = history.exit(id, false)
-        {
-            self.diagnostics.insert(id.into(), error.to_string());
-        }
     }
 
     fn kill_live_session(&mut self, id: &str) -> Result<()> {
@@ -1250,12 +1376,53 @@ impl State {
         Ok(path)
     }
 
+    fn ledger_report_path(&self, workspace: &str, report: &Path) -> Result<PathBuf> {
+        let root = &self
+            .config
+            .project(workspace)
+            .map_err(HostError::operation)?
+            .path;
+        report
+            .strip_prefix(root)
+            .map(Path::to_path_buf)
+            .map_err(HostError::operation)
+    }
+
     fn append(&self, workspace: &str, event: &Event) -> Result<()> {
         let path = self
             .config
             .resolve_ledger_path(workspace, &self.options.host)
             .map_err(HostError::operation)?;
-        crate::ledger::append_event(&path, event).map_err(HostError::operation)?;
+        let mut event = event.clone();
+        for text in [
+            &mut event.job_id,
+            &mut event.batch_id,
+            &mut event.parent_job_id,
+            &mut event.session_id,
+            &mut event.engine_session_id,
+            &mut event.engine,
+            &mut event.model,
+            &mut event.model_family,
+            &mut event.profile,
+            &mut event.artifact_version,
+            &mut event.summary,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.output_filter.scrub(text);
+        }
+        for text in [&mut event.event_id, &mut event.task_id, &mut event.host] {
+            self.output_filter.scrub(text);
+        }
+        if let Some(report) = &event.report_path {
+            event.report_path = Some(
+                self.output_filter
+                    .text(report.to_string_lossy().into())
+                    .into(),
+            );
+        }
+        crate::ledger::append_event(&path, &event).map_err(HostError::operation)?;
         self.ledger_cache.lock().unwrap().invalidate(&path);
         Ok(())
     }
@@ -1434,6 +1601,7 @@ PROXY_MODE = "automatic"
         filter.remember_environment(
             [
                 ("ANULUS_SESSION_TOKEN", "xYz"),
+                ("UPSTREAM_API_KEY", "fixture-inherited-key"),
                 ("https_proxy", "http://proxy.invalid"),
                 ("all_proxy", "127.0.0.1:8080"),
                 ("no_proxy", "service.invalid"),
@@ -1443,6 +1611,7 @@ PROXY_MODE = "automatic"
 
         for secret in [
             "xYz",
+            "fixture-inherited-key",
             "fixture-engine-key",
             "git+ssh://fixture-service-user:fixture-service-password@service.invalid",
             "fixture-service-user",

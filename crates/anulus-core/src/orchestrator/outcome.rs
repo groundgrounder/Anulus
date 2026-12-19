@@ -53,7 +53,7 @@ impl State {
             let reserved = result_path(job.role, &job.paths);
             let report = match request.report_path {
                 Some(path) => {
-                    let path = self.child_path(&job.workspace, &path)?;
+                    let path = self.artifact_path(&job.workspace, &path, reserved)?;
                     if path != reserved {
                         return Err(HostError::invalid(
                             "outcome report must match the reserved report path",
@@ -61,7 +61,7 @@ impl State {
                     }
                     Some(path)
                 }
-                None if required => Some(reserved.to_owned()),
+                None if required => Some(self.artifact_path(&job.workspace, reserved, reserved)?),
                 None => None,
             };
             if let Some(path) = &report {
@@ -124,7 +124,11 @@ impl State {
             outcome_event(job.role, result.status),
             Some(result.observed.clone()),
         )?;
-        event.report_path.clone_from(&result.report);
+        event.report_path = result
+            .report
+            .as_deref()
+            .map(|report| self.ledger_report_path(&job.workspace, report))
+            .transpose()?;
         event.artifact_version.clone_from(&result.artifact);
         event.reason_code = Some(result.reason);
         event.summary = Some(result.summary.clone());
@@ -188,12 +192,18 @@ impl State {
         feedback: SessionFeedback,
     ) {
         let job = &self.jobs[id];
+        self.waiting_handoff_turns.remove(id);
         if job.role == Role::L2Handoff
             && status == TurnStatus::Completed
             && self.jobs.values().any(|child| {
-                child.caller_session == job.session_id && child.phase != Phase::Complete
+                child.caller_session == job.session_id
+                    && matches!(
+                        child.phase,
+                        Phase::AwaitingApproval | Phase::Running | Phase::Verifying
+                    )
             })
         {
+            self.waiting_handoff_turns.insert(id.into(), feedback);
             return;
         }
         let (state, reason) = match status {
@@ -396,7 +406,7 @@ impl State {
             result: None,
             gap_replies: 0,
             handoff: None,
-            worktree_plan: None,
+            created_worktree: None,
             worktree_branch: parent.worktree_branch.clone(),
         };
         self.start_job(&mut job)?;
@@ -414,6 +424,7 @@ impl State {
 
     pub(super) fn finish(&mut self, id: &str, mut result: JobResult) {
         let job = self.jobs[id].clone();
+        self.waiting_handoff_turns.remove(id);
         self.retire(&job);
         if job.role == Role::L2Handoff {
             self.abort_handoff_children(&job.session_id);
@@ -445,57 +456,82 @@ impl State {
         stored.phase = Phase::Complete;
         stored.result = Some(result.clone());
 
-        let mut batch_message = None;
-        let mut batch_only = false;
-        if let Some(batch_id) = &job.batch
-            && let Some(batch) = self
-                .batches
-                .get_mut(&(job.caller_session.clone(), batch_id.clone()))
-        {
-            let listed = batch
-                .members
-                .iter()
-                .any(|member| member == id || job.parent.as_ref() == Some(member));
-            if listed && batch.mode == NotifyMode::OnBatchComplete {
-                batch_only = true;
-                if !batch.notified
+        let batch_only = job
+            .batch
+            .as_ref()
+            .and_then(|batch| {
+                self.batches
+                    .get(&(job.caller_session.clone(), batch.clone()))
+            })
+            .is_some_and(|batch| {
+                batch.mode == NotifyMode::OnBatchComplete
+                    && batch
+                        .members
+                        .iter()
+                        .any(|member| member == id || job.parent.as_ref() == Some(member))
+            });
+        if !batch_only || result.missing_outcome {
+            self.notify_outcome(&job, &result);
+        }
+        self.notify_batches();
+    }
+
+    pub(super) fn notify_batches(&mut self) {
+        let keys = self
+            .batches
+            .iter()
+            .filter(|((caller, _), batch)| {
+                self.registry.contains(caller)
+                    && batch.mode == NotifyMode::OnBatchComplete
+                    && !batch.notified
                     && batch
                         .members
                         .iter()
                         .all(|member| self.jobs[member].phase == Phase::Complete)
-                {
-                    batch.sealed = true;
-                    batch.notified = true;
-                    let results: Vec<_> = batch
-                        .members
-                        .iter()
-                        .filter_map(|member| self.jobs[member].result.as_ref())
-                        .collect();
-                    let reports = results
-                        .iter()
-                        .flat_map(|result| {
-                            [&result.l3_report, &result.verify_report, &result.report]
-                                .into_iter()
-                                .flatten()
-                        })
-                        .collect::<std::collections::BTreeSet<_>>();
-                    let passed = results.iter().filter(|result| result.passed).count();
-                    batch_message = Some(format!(
-                        "[ANULUS BATCH OUTCOME] batch={batch_id} task={} total={} passed={} failed={} reports={}",
-                        batch.task,
-                        results.len(),
-                        passed,
-                        results.len() - passed,
-                        json!(reports)
-                    ));
-                }
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in keys {
+            let batch = self.batches.get_mut(&key).unwrap();
+            batch.sealed = true;
+            let results = batch
+                .members
+                .iter()
+                .filter_map(|member| self.jobs[member].result.as_ref())
+                .collect::<Vec<_>>();
+            let reports = results
+                .iter()
+                .flat_map(|result| {
+                    [&result.l3_report, &result.verify_report, &result.report]
+                        .into_iter()
+                        .flatten()
+                })
+                .collect::<BTreeSet<_>>();
+            let passed = results.iter().filter(|result| result.passed).count();
+            let message = format!(
+                "[ANULUS BATCH OUTCOME] batch={} task={} total={} passed={} failed={} reports={}",
+                key.1,
+                batch.task,
+                results.len(),
+                passed,
+                results.len() - passed,
+                json!(reports)
+            );
+            if self.notify(&key.0, message) {
+                self.batches.get_mut(&key).unwrap().notified = true;
             }
         }
-        if !batch_only || result.missing_outcome {
-            self.notify_outcome(&job, &result);
-        }
-        if let Some(message) = batch_message {
-            self.notify(&job.caller_session, message);
+    }
+
+    pub(super) fn cancel_pending_dispatches(&mut self, caller: &str) {
+        let pending = self
+            .jobs
+            .values()
+            .filter(|job| job.caller_session == caller && job.phase == Phase::AwaitingApproval)
+            .cloned()
+            .collect::<Vec<_>>();
+        for job in pending {
+            self.abort_child(&job, "dispatching session exited before approval");
         }
     }
 
@@ -510,26 +546,34 @@ impl State {
             .collect();
         for child_id in child_ids {
             let child = self.jobs[&child_id].clone();
-            self.registry.revoke(&child.session_id);
-            self.locks.release(&child.id);
-            let observed = self.observed(&child);
-            self.pending_outcomes.remove(&child.id);
-            let _ = self.kill_live_session(&child.session_id);
-            let summary = "aborted because parent L2_HANDOFF session ended";
-            let mut aborted = JobResult::internal(ReasonCode::EnvIssue, summary);
-            aborted.aborted = true;
-            aborted.observed = observed.clone();
-            if let Some(stored) = self.jobs.get_mut(&child_id) {
-                stored.phase = Phase::Complete;
-                stored.result = Some(aborted);
+            if child.phase == Phase::Verifying {
+                self.jobs.get_mut(&child_id).unwrap().phase = Phase::Complete;
+            } else {
+                self.abort_child(&child, "aborted because parent L2_HANDOFF session ended");
             }
-            if let Ok(mut event) = self.job_event(&child, EventKind::Aborted, Some(observed)) {
-                event.reason_code = Some(ReasonCode::EnvIssue);
-                event.summary = Some(summary.into());
-                if child.started.is_none() {
-                    event.brief_version = None;
-                }
-                let _ = self.append(&child.workspace, &event);
+        }
+    }
+
+    fn abort_child(&mut self, child: &Job, summary: &str) {
+        self.registry.revoke(&child.session_id);
+        self.locks.release(&child.id);
+        let observed = self.observed(child);
+        self.pending_outcomes.remove(&child.id);
+        let _ = self.kill_live_session(&child.session_id);
+        let mut aborted = JobResult::internal(ReasonCode::EnvIssue, summary);
+        aborted.aborted = true;
+        aborted.observed = observed.clone();
+        let stored = self.jobs.get_mut(&child.id).unwrap();
+        stored.phase = Phase::Complete;
+        stored.result = Some(aborted);
+        if let Ok(mut event) = self.job_event(child, EventKind::Aborted, Some(observed)) {
+            event.reason_code = Some(ReasonCode::EnvIssue);
+            event.summary = Some(summary.into());
+            if child.started.is_none() {
+                event.brief_version = None;
+            }
+            if let Err(error) = self.append(&child.workspace, &event) {
+                self.diagnostics.insert(child.id.clone(), error.to_string());
             }
         }
     }
@@ -541,12 +585,16 @@ impl State {
         }
     }
 
-    fn notify(&mut self, session_id: &str, envelope: String) {
-        if self.protocols.contains_key(session_id)
-            && let Err(error) = self.enqueue_message(session_id, envelope, TurnOrigin::Receipt)
-        {
-            self.diagnostics
-                .insert(session_id.into(), error.to_string());
+    fn notify(&mut self, session_id: &str, envelope: String) -> bool {
+        match self.enqueue_message(session_id, envelope, TurnOrigin::Receipt) {
+            Ok(()) => true,
+            Err(error) => {
+                if self.protocols.contains_key(session_id) {
+                    self.diagnostics
+                        .insert(session_id.into(), error.to_string());
+                }
+                false
+            }
         }
     }
 
@@ -594,7 +642,10 @@ impl State {
         event.report_path = request
             .report_path
             .as_deref()
-            .map(|path| self.child_path(workspace, path))
+            .map(|path| {
+                self.child_path(workspace, path)
+                    .and_then(|path| self.ledger_report_path(workspace, &path))
+            })
             .transpose()?;
         event.artifact_version = request.artifact_version;
         event.summary = request.summary;

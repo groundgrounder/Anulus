@@ -19,8 +19,6 @@ pub(super) struct WorktreeCreation {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum WorktreePlan {
-    /// Non-handoff or read-only dispatch: execute directly at the validated path.
-    Direct { branch: Option<String> },
     /// Handoff targeting an already-linked worktree of the registered level3 repository.
     ReuseLinked { branch: Option<String> },
     /// Handoff targeting the main registered level3 repository: create a sibling worktree on start.
@@ -254,7 +252,7 @@ pub(super) fn create_isolated_worktree(
             worktree_dir.join(subdir)
         };
         let execution_cwd = match mapped.canonicalize() {
-            Ok(path) if path.is_dir() => path,
+            Ok(path) if path.is_dir() && path.starts_with(&worktree_dir) => path,
             _ => {
                 let rollback = WorktreeCreation {
                     repo_root: repo_root.to_path_buf(),
@@ -301,8 +299,23 @@ pub(super) fn rollback_isolated_worktree(path_env: Option<&OsStr>, created: &Wor
 }
 
 pub(super) fn linked_worktree(cwd: &Path, project: &Path) -> bool {
-    // Git stores backlink files beneath the registered project's worktrees directory.
-    let Ok(git) = project.join(".git/worktrees").canonicalize() else {
+    let marker = project.join(".git");
+    let common = if marker.is_dir() {
+        marker
+    } else {
+        let Ok(pointer) = fs::read_to_string(&marker) else {
+            return false;
+        };
+        let Some(gitdir) = pointer.trim().strip_prefix("gitdir: ") else {
+            return false;
+        };
+        let admin = project.join(gitdir);
+        let Ok(common) = fs::read_to_string(admin.join("commondir")) else {
+            return false;
+        };
+        admin.join(common.trim())
+    };
+    let Ok(git) = common.join("worktrees").canonicalize() else {
         return false;
     };
     cwd.ancestors().any(|root| {
@@ -322,8 +335,10 @@ pub(super) fn linked_worktree(cwd: &Path, project: &Path) -> bool {
         fs::read_to_string(admin.join("gitdir")).is_ok_and(|backlink| {
             let backlink = Path::new(backlink.trim());
             backlink == marker
-                || (backlink.is_absolute()
-                    && backlink.canonicalize().ok() == marker.canonicalize().ok())
+                || admin
+                    .join(backlink)
+                    .canonicalize()
+                    .is_ok_and(|path| marker.canonicalize().is_ok_and(|expected| path == expected))
         })
     })
 }
@@ -348,5 +363,45 @@ fn sanitize_slug(raw: &str) -> String {
         "task".to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_checkout_uses_common_directory_and_relative_reverse_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let worktrees = main.join(".git/worktrees");
+        for path in [
+            worktrees.join("one"),
+            worktrees.join("two"),
+            first.clone(),
+            second.clone(),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        for (checkout, admin) in [(&first, "one"), (&second, "two")] {
+            fs::write(
+                checkout.join(".git"),
+                format!("gitdir: ../main/.git/worktrees/{admin}"),
+            )
+            .unwrap();
+            fs::write(worktrees.join(admin).join("commondir"), "../..\n").unwrap();
+            let name = checkout.file_name().unwrap().to_str().unwrap();
+            fs::write(
+                worktrees.join(admin).join("gitdir"),
+                format!("../../../../{name}/.git\n"),
+            )
+            .unwrap();
+        }
+        assert!(linked_worktree(&second, &first));
+        assert!(linked_worktree(&second, &main));
+        fs::write(worktrees.join("two/gitdir"), "../../../../first/.git\n").unwrap();
+        assert!(!linked_worktree(&second, &first));
     }
 }

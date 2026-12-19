@@ -8,7 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Dispatch {
     pub role: Role,
@@ -96,6 +96,7 @@ pub(super) struct Status {
     pub batch_id: Option<String>,
     pub task_id: Option<String>,
     pub host: Option<String>,
+    pub events_limit: Option<usize>,
     pub stats: bool,
     pub group_by: Option<String>,
 }

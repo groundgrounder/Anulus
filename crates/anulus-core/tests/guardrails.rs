@@ -634,3 +634,30 @@ fn launch_chain_and_retry_boundaries_are_enforced() {
     }
     assert!(check_retry_limit(Role::L3, 0, 20, 2).is_err());
 }
+
+#[test]
+fn brief_rejects_heading_skeleton_and_rework_keywords_inside_other_words() {
+    use DispatchKind::{Initial, Rework};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("brief.md");
+    for (kind, body) in [
+        (Initial, "# Scope\n## A1\n### Deliverables"),
+        (Initial, "Scope\n=====\nA1\n---"),
+        (
+            Initial,
+            "Scope describes the checkout. Only sha1 is mentioned.",
+        ),
+        (
+            Rework,
+            "The prefix contains a directory listing. R1: Run tests.",
+        ),
+        (Rework, "Gap: the build fails. The dir1 path is affected."),
+        (Rework, "An issue42 is mentioned. R1: Run tests."),
+    ] {
+        fs::write(&path, body).unwrap();
+        assert!(
+            validate_brief_document(&path, Role::L3, kind).is_err(),
+            "{body}"
+        );
+    }
+}

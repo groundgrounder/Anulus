@@ -13,7 +13,9 @@ pub use proxy::{
 use crate::{
     engines::EngineAdapter,
     guardrails::BriefVersion,
-    paths::{expand_home, identifier, resolve_absolute, resolve_under, workspace_id},
+    paths::{
+        expand_home, identifier, resolve_absolute, resolve_artifact, resolve_under, workspace_id,
+    },
     routing::{FamilyRule, Profiles},
 };
 use serde::{Deserialize, Serialize};
@@ -566,7 +568,7 @@ impl Config {
         home: &Path,
         settings: &RuntimeSettings,
     ) -> Result<(), ConfigError> {
-        Self::save_table(path, home, |document| {
+        Self::save_table(path, home, |document, _| {
             let keys = toml::Value::try_from(settings).map_err(ConfigError::Serialize)?;
             let toml::Value::Table(keys) = keys else {
                 return Err(ConfigError::Invalid("settings must be a table".into()));
@@ -575,6 +577,7 @@ impl Config {
             document.extend(keys);
             Ok(())
         })
+        .map(|_| ())
     }
 
     pub(crate) fn validate_engine_update(
@@ -589,11 +592,12 @@ impl Config {
         home: &Path,
         engines: &BTreeMap<String, EngineConfig>,
     ) -> Result<(), ConfigError> {
-        Self::save_table(path, home, |document| {
+        Self::save_table(path, home, |document, _| {
             let table = toml::Value::try_from(engines)?;
             document.insert("engines".to_owned(), table);
             Ok(())
         })
+        .map(|_| ())
     }
 
     pub(crate) fn validate_settings_and_engines(
@@ -612,7 +616,7 @@ impl Config {
         settings: &RuntimeSettings,
         engines: &BTreeMap<String, EngineConfig>,
     ) -> Result<(), ConfigError> {
-        Self::save_table(path, home, |document| {
+        Self::save_table(path, home, |document, _| {
             let keys = toml::Value::try_from(settings).map_err(ConfigError::Serialize)?;
             let toml::Value::Table(keys) = keys else {
                 return Err(ConfigError::Invalid("settings must be a table".into()));
@@ -623,13 +627,73 @@ impl Config {
             document.insert("engines".to_owned(), engines_table);
             Ok(())
         })
+        .map(|_| ())
+    }
+
+    pub(crate) fn merge_settings_and_engines(
+        &self,
+        path: &Path,
+        settings: RuntimeSettings,
+        engines: BTreeMap<String, EngineConfig>,
+    ) -> Result<Self, ConfigError> {
+        Self::save_table(path, self.home_dir(), |document, disk| {
+            let baseline = self.runtime_settings();
+            let disk_settings = disk.runtime_settings();
+            let settings = RuntimeSettings {
+                confirm_before_dispatch: *merge_setting(
+                    "confirm_before_dispatch",
+                    &baseline.confirm_before_dispatch,
+                    &settings.confirm_before_dispatch,
+                    &disk_settings.confirm_before_dispatch,
+                )?,
+                proxy: merge_setting(
+                    "proxy",
+                    &baseline.proxy,
+                    &settings.proxy,
+                    &disk_settings.proxy,
+                )?
+                .clone(),
+                external_editor: merge_setting(
+                    "external_editor",
+                    &baseline.external_editor,
+                    &settings.external_editor,
+                    &disk_settings.external_editor,
+                )?
+                .clone(),
+            };
+            let mut merged = BTreeMap::new();
+            for id in self
+                .engines
+                .keys()
+                .chain(engines.keys())
+                .chain(disk.engines.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                if let Some(engine) = merge_setting(
+                    &format!("engines.{id}"),
+                    &self.engines.get(id),
+                    &engines.get(id),
+                    &disk.engines.get(id),
+                )? {
+                    merged.insert(id.clone(), (*engine).clone());
+                }
+            }
+            let keys = toml::Value::try_from(&settings)?;
+            let toml::Value::Table(keys) = keys else {
+                return Err(ConfigError::Invalid("settings must be a table".into()));
+            };
+            document.remove("external_editor");
+            document.extend(keys);
+            document.insert("engines".into(), toml::Value::try_from(&merged)?);
+            Ok(())
+        })
     }
 
     fn save_table(
         path: &Path,
         home: &Path,
-        update: impl FnOnce(&mut toml::Table) -> Result<(), ConfigError>,
-    ) -> Result<(), ConfigError> {
+        update: impl FnOnce(&mut toml::Table, &Self) -> Result<(), ConfigError>,
+    ) -> Result<Self, ConfigError> {
         let location = std::path::absolute(path).map_err(path_error("configuration file"))?;
         let base = location
             .parent()
@@ -642,9 +706,10 @@ impl Config {
             .ok_or_else(|| ConfigError::Invalid("configuration target needs a parent".into()))?;
         let original = fs::read_to_string(&path).map_err(path_error("read configuration"))?;
         let mut document: toml::Table = toml::from_str(&original)?;
-        update(&mut document)?;
+        let disk = Self::parse(&original, base, home)?;
+        update(&mut document, &disk)?;
         let source = toml::to_string_pretty(&document)?;
-        Self::parse(&source, base, home)?;
+        let saved = Self::parse(&source, base, home)?;
         let mut staged = tempfile::NamedTempFile::new_in(destination)
             .map_err(path_error("stage configuration"))?;
         staged
@@ -654,10 +719,20 @@ impl Config {
             .as_file()
             .sync_all()
             .map_err(path_error("sync configuration"))?;
+        if location
+            .canonicalize()
+            .map_err(path_error("configuration file"))?
+            != path
+            || fs::read_to_string(&path).map_err(path_error("read configuration"))? != original
+        {
+            return Err(ConfigError::Invalid(
+                "configuration file modified externally".into(),
+            ));
+        }
         staged
             .persist(&path)
             .map_err(|error| path_error("replace configuration")(error.error))?;
-        Ok(())
+        Ok(saved)
     }
 
     /// Resolve the three text artifacts and the evidence directory for a task.
@@ -684,14 +759,20 @@ impl Config {
                 .map_err(path_error("evidence root"))?,
         };
         let paths = TaskPaths {
-            brief: self.resolve_template(&project.path, &self.paths.brief, &values)?,
-            report: self.resolve_template(&project.path, &self.paths.report, &values)?,
+            brief: self.resolve_template(&project.path, &self.paths.brief, &values, true)?,
+            report: self.resolve_template(&project.path, &self.paths.report, &values, true)?,
             verify_report: self.resolve_template(
                 &project.path,
                 &self.paths.verify_report,
                 &values,
+                true,
             )?,
-            evidence: self.resolve_template(evidence_root, &self.evidence_dir_template, &values)?,
+            evidence: self.resolve_template(
+                evidence_root,
+                &self.evidence_dir_template,
+                &values,
+                false,
+            )?,
         };
         if paths.brief == paths.report
             || paths.brief == paths.verify_report
@@ -713,6 +794,7 @@ impl Config {
             &project.path,
             &self.paths.ledger,
             &[("workspace", workspace), ("host", host)],
+            false,
         )
     }
 
@@ -729,6 +811,7 @@ impl Config {
         root: &Path,
         template: &str,
         values: &[(&str, &str)],
+        artifact: bool,
     ) -> Result<PathBuf, ConfigError> {
         let invalid = || ConfigError::Invalid(format!("invalid path template: {template}"));
         let mut result = String::new();
@@ -751,12 +834,34 @@ impl Config {
         }
         result.push_str(remaining);
         let path = expand_home(&result, &self.home_dir).map_err(path_error(template))?;
-        let path = resolve_under(root, &path).map_err(path_error(template))?;
+        let path = if artifact {
+            resolve_artifact(root, &path)
+        } else {
+            resolve_under(root, &path)
+        }
+        .map_err(path_error(template))?;
         if path == root {
             return Err(invalid());
         }
         Ok(path)
     }
+}
+
+fn merge_setting<'a, T: Eq>(
+    name: &str,
+    baseline: &T,
+    form: &'a T,
+    disk: &'a T,
+) -> Result<&'a T, ConfigError> {
+    if form == baseline {
+        return Ok(disk);
+    }
+    if disk == baseline || form == disk {
+        return Ok(form);
+    }
+    Err(ConfigError::Invalid(format!(
+        "configuration conflict: {name} was modified externally"
+    )))
 }
 
 pub fn is_valid_engine_id(value: &str) -> bool {

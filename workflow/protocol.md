@@ -291,6 +291,8 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃结构化会话 + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
 
+`events_limit` 是可选非负整数，默认 200。宿主按时间顺序返回最新事件，`events_total` 给出筛选后的总数，`events_truncated` 指示是否省略了较旧事件。传 0 可仅查状态或统计汇总。总线帧预算不足时进一步裁剪事件与统计明细，`stats_runs_truncated` 指示 `stats.runs` 已缩短，汇总口径仍基于完整筛选结果。其他区块因体积被省略时返回 `response_truncated`。无法读取的规划单独列入 `diagnostics`。
+
 ## 7. 硬护栏错误码
 
 被宿主拦截时统一返回 `{"ok": false, "error_code": "...", "message": "..."}`：

@@ -291,13 +291,23 @@ fn validate_brief_body(text: &str, role: Role, kind: DispatchKind) -> Result<(),
         .filter(|line| !line.is_empty())
         .skip_while(|line| is_brief_header(line));
     let first = lines.next().ok_or("empty brief body")?;
-    let heading = first.trim_start_matches('#');
-    if first.len() > heading.len()
-        && first.len() - heading.len() <= 6
-        && (heading.is_empty() || heading.starts_with(char::is_whitespace))
-        && lines.clone().next().is_none()
-    {
-        return Err("empty brief body (heading only)".into());
+    let lines = std::iter::once(first).chain(lines).collect::<Vec<_>>();
+    let mut body = lines.iter().copied().peekable();
+    let only_headings = std::iter::from_fn(|| {
+        let line = body.next()?;
+        let text = line.trim_start_matches('#');
+        let hashes = line.len() - text.len();
+        if (1..=6).contains(&hashes) && (text.is_empty() || text.starts_with(char::is_whitespace)) {
+            return Some(true);
+        }
+        let setext = body.next_if(|next| {
+            next.bytes().all(|byte| byte == b'=') || next.bytes().all(|byte| byte == b'-')
+        });
+        Some(setext.is_some())
+    })
+    .all(|heading| heading);
+    if only_headings {
+        return Err("empty brief body (headings only)".into());
     }
     if role != Role::L3 {
         return Ok(());
@@ -327,8 +337,27 @@ fn validate_brief_body(text: &str, role: Role, kind: DispatchKind) -> Result<(),
             (
                 "missing rework gap/repro",
                 &[
-                    "差距", "阻断", "缺陷", "复现", "修复", "返工", "gap", "rework", "repro",
-                    "fix", "defect", "issue",
+                    "差距",
+                    "阻断",
+                    "缺陷",
+                    "复现",
+                    "修复",
+                    "返工",
+                    "gap",
+                    "rework",
+                    "repro",
+                    "fix",
+                    "fixes",
+                    "fixed",
+                    "fixing",
+                    "defect",
+                    "issue",
+                    "issues",
+                    "gaps",
+                    "reproduce",
+                    "reproduced",
+                    "reproduction",
+                    "reproducing",
                 ],
             ),
             (
@@ -348,14 +377,24 @@ fn validate_brief_body(text: &str, role: Role, kind: DispatchKind) -> Result<(),
         ],
         DispatchKind::Verify => &[],
     };
-    let body = std::iter::once(first)
-        .chain(lines)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .to_ascii_lowercase();
+    let body = lines.join("\n").to_ascii_lowercase();
     let missing: Vec<_> = required
         .iter()
-        .filter(|(_, keywords)| !keywords.iter().any(|word| body.contains(word)))
+        .filter(|(_, keywords)| {
+            !keywords.iter().any(|word| {
+                if word.is_ascii() && word.len() <= 5 {
+                    body.match_indices(word).any(|(start, text)| {
+                        (start == 0 || !body.as_bytes()[start - 1].is_ascii_alphanumeric())
+                            && body
+                                .as_bytes()
+                                .get(start + text.len())
+                                .is_none_or(|next| !next.is_ascii_alphanumeric())
+                    })
+                } else {
+                    body.contains(word)
+                }
+            })
+        })
         .map(|(message, _)| *message)
         .collect();
     if missing.is_empty() {

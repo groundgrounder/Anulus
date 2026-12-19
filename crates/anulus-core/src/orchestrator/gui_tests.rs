@@ -3,7 +3,7 @@ use crate::{RuntimeSettings, ledger::TaskStatus};
 use anulus_agent::{AgentEvent, SessionState, TurnStatus};
 use std::sync::mpsc::RecvTimeoutError;
 
-const MOCK_ACP: &str = r#"import json, sys, time
+const MOCK_ACP: &str = r#"import json, os, sys, time
 session = "engine-gui-mock"
 env = {}
 pending = None
@@ -26,9 +26,19 @@ for raw in sys.stdin:
         }}), flush=True)
     elif method in ("session/new", "session/load"):
         env = {item["name"]: item["value"] for item in params["mcpServers"][0]["env"]}
+        credential = os.environ.get("FIXTURE_API_KEY")
+        if credential:
+            session = "engine-" + credential
+        if method == "session/load" and credential:
+            print(json.dumps({"jsonrpc": "2.0", "method":"session/update", "params":{
+                "sessionId":params["sessionId"], "update":{
+                    "sessionUpdate":"agent_message_chunk",
+                    "content":{"type":"text","text":"Prior output " + credential}
+                }
+            }}), flush=True)
         print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
             "sessionId": params.get("sessionId", session),
-            "models": {"currentModelId": "confirmed-mock"},
+            "models": {"currentModelId": credential or "confirmed-mock"},
         }}), flush=True)
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
@@ -49,7 +59,7 @@ for raw in sys.stdin:
                 "sessionId": session,
                 "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "RX " + text}},
             }}), flush=True)
-        if text.startswith("[ANULUS START]") and env.get("ANULUS_JOB_ID"):
+        if text == "hold" or (text.startswith("[ANULUS START]") and env.get("ANULUS_JOB_ID")):
             pending = frame
         else:
             finish(frame, "end_turn")
@@ -118,8 +128,15 @@ level2 = "area"
 program = "python3"
 protocol = "acp"
 protocol_args = ["-u", {script:?}]
+[engines.review]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {script:?}]
+default_family = "review"
+
 [profiles]
 general = [{{engine = "mock"}}]
+verify_strict = [{{engine = "review", model_family = "review"}}]
 "#,
         );
         let start = root.path().join("config.toml");
@@ -127,7 +144,8 @@ general = [{{engine = "mock"}}]
         let config = Config::load(&start, root.path()).unwrap();
         let host = AnulusHost::new(
             config,
-            HostOptions::new("sample", "/bin/false".into(), root.path().into()),
+            HostOptions::new("sample", "/bin/false".into(), root.path().into())
+                .with_data_dir(root.path().join("history")),
         )
         .unwrap();
         let parent = host
@@ -146,7 +164,8 @@ general = [{{engine = "mock"}}]
             role: Role::L2Interactive,
             workspace: "area".into(),
         };
-        let result = self.host.state.lock().unwrap().call(
+        let result = State::call(
+            &self.host.state,
             &identity,
             Tool::AnulusDispatch,
             json!({
@@ -530,7 +549,8 @@ general = [{{engine = "mock"}}]
         role: Role::L2Interactive,
         workspace: "origin".into(),
     };
-    let pending = host.state.lock().unwrap().call(
+    let pending = State::call(
+        &host.state,
         &identity,
         Tool::AnulusHandoff,
         json!({
@@ -567,7 +587,8 @@ general = [{{engine = "mock"}}]
             .any(|s| s.role == Role::L2Handoff)
     );
 
-    let pending2 = host.state.lock().unwrap().call(
+    let pending2 = State::call(
+        &host.state,
         &identity,
         Tool::AnulusHandoff,
         json!({
@@ -591,4 +612,450 @@ general = [{{engine = "mock"}}]
     assert_eq!(row.workspace, "target");
     assert_eq!(row.handoff_origin.as_deref(), Some("origin"));
     assert_eq!(row.parent_session_id.as_deref(), Some(origin.as_str()));
+}
+
+#[test]
+fn dispatch_retries_after_ledger_write_failure_and_withdraws_on_caller_exit() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let (job, session) = fixture.dispatch("one");
+    let ledger_dir = fixture.root.path().join("area/runs");
+    fs::write(&ledger_dir, "not a directory").unwrap();
+    assert!(host.confirm_dispatch(&job, true).is_err());
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("history/sessions")
+            .join(&session)
+            .exists()
+    );
+    assert!(host.overview_status().unwrap().locks.is_empty());
+    fs::remove_file(ledger_dir).unwrap();
+    assert_eq!(
+        host.confirm_dispatch(&job, true).unwrap()["session_id"],
+        session
+    );
+    assert!(host.session_protocol(&session).is_some());
+    let (pending, _) = fixture.dispatch("two");
+    host.kill_session(&fixture.parent).unwrap();
+    wait(|| host.state.lock().unwrap().jobs[&pending].phase == Phase::Complete);
+    let state = host.state.lock().unwrap();
+    let cancelled = &state.jobs[&pending];
+    assert!(cancelled.started.is_none());
+    assert!(cancelled.result.as_ref().unwrap().aborted);
+    assert!(state.read_events(Some("area")).unwrap().iter().any(|row| {
+        row.event.job_id.as_deref() == Some(&pending)
+            && row.event.event == EventKind::Aborted
+            && row.event.brief_version.is_none()
+    }));
+    assert_eq!(state.locks.snapshot().len(), 1);
+}
+
+#[test]
+fn batch_notification_retries_after_the_callers_queue_frees_a_slot() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    host.submit_turn(&fixture.parent, "hold".into()).unwrap();
+    wait(|| {
+        host.session_protocol(&fixture.parent)
+            .unwrap()
+            .active_turn
+            .is_some()
+    });
+    let mut count = 0;
+    while host
+        .submit_turn(&fixture.parent, format!("queued {count}"))
+        .is_ok()
+    {
+        count += 1;
+    }
+    assert!(count > 0);
+    let identity = Identity {
+        session_id: fixture.parent.clone(),
+        role: Role::L2Interactive,
+        workspace: "area".into(),
+    };
+    let receipt = State::call(
+        &host.state,
+        &identity,
+        Tool::AnulusDispatch,
+        json!({
+            "role":"L3","task_id":"TASK","brief_version":"v1","tier":"strict",
+            "execution_cwd":fixture.root.path().join("code/one"),
+            "batch_id":"retry","notify_mode":"on_batch_complete",
+        }),
+    );
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    let job = receipt["job_id"].as_str().unwrap();
+    host.confirm_dispatch(job, false).unwrap();
+    let key = (fixture.parent.clone(), String::from("retry"));
+    {
+        let state = host.state.lock().unwrap();
+        assert!(state.batches[&key].sealed);
+        assert!(!state.batches[&key].notified);
+    }
+    let queued = host
+        .session_protocol(&fixture.parent)
+        .unwrap()
+        .queued_user_turns;
+    for turn in queued {
+        host.cancel_queued_turn(&fixture.parent, turn.id).unwrap();
+    }
+    wait(|| host.state.lock().unwrap().batches[&key].notified);
+    let (_, stream) = host.subscribe_session_events(&fixture.parent).unwrap();
+    host.cancel_turn(&fixture.parent).unwrap();
+    let mut observed = 0;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Ok(event) = stream.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if matches!(event, HostSessionEvent::TurnSubmitted {
+            text, origin: TurnOrigin::Receipt, ..
+        } if text.starts_with("[ANULUS BATCH OUTCOME] batch=retry "))
+        {
+            observed += 1;
+        }
+    }
+    assert_eq!(observed, 1);
+}
+
+#[test]
+fn status_returns_latest_events_and_preserves_queries_when_one_plan_is_invalid() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let l1 = host
+        .open_session(SessionRequest::new(Role::L1, "root", "general"))
+        .unwrap();
+    let credentials = Credentials::issue(&l1, Role::L1, "root").unwrap();
+    host.state
+        .lock()
+        .unwrap()
+        .registry
+        .register(credentials.clone());
+    fs::write(fixture.root.path().join("root/plan.yaml"), "tasks: [").unwrap();
+    let runs = fixture.root.path().join("area/runs");
+    fs::create_dir(&runs).unwrap();
+    let lines = (0..2000)
+        .map(|index| {
+            json!({
+                "ts":"2026-12-19T00:00:00Z", "event_id":format!("fixture-{index:04}"),
+                "host":"host-a", "task_id":"TASK", "role":"L3",
+                "event":"delivered", "summary":"x".repeat(1100)
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(runs.join("host-a.jsonl"), lines + "\n").unwrap();
+
+    let status = |args| {
+        crate::bus::invoke(
+            &host.bus_address(),
+            credentials.clone(),
+            Tool::AnulusStatus,
+            args,
+        )
+        .unwrap()
+    };
+    let response = status(json!({}));
+    assert_eq!(response["events_total"], 2000);
+    assert_eq!(response["events_truncated"], true);
+    let events = response["events"].as_array().unwrap();
+    assert_eq!(events.len(), 200);
+    assert_eq!(events[0]["event_id"], "fixture-1800");
+    assert_eq!(events[199]["event_id"], "fixture-1999");
+    assert_eq!(response["diagnostics"][0]["workspace"], "root");
+    assert_eq!(response["projects"][0]["workspace"], "area");
+    assert_eq!(response["caller"]["role"], "L1");
+    for key in ["locks", "jobs", "sessions"] {
+        assert!(response[key].is_array());
+    }
+    let response = status(json!({"events_limit":2000,"stats":true}));
+    let bytes = serde_json::to_vec(&response).unwrap().len();
+    let run_rows = response["stats"]["runs"].as_array().unwrap().len();
+    println!("status fixture: events_total=2000 frame_bytes={bytes} retained_runs={run_rows}");
+    assert!(bytes <= 900 * 1024);
+    assert_eq!(response["stats"]["overall"]["total_runs"], 2000);
+    assert_eq!(response["stats_runs_truncated"], true);
+    assert_eq!(response["events_truncated"], true);
+    assert!(response["events"].as_array().unwrap().is_empty());
+    assert!(!response["stats"]["runs"].as_array().unwrap().is_empty());
+    assert!(
+        status(json!({"events_limit":0}))["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn settings_merge_respects_disk_edits_and_refreshes_credential_filter() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let path = fixture.root.path().join("config.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    let from_disk = original.replace(
+        "[engines.mock]",
+        "[engines.mock.protocol_env]\nFIXTURE_API_KEY = \"fixture-disk-secret\"\n\n[engines.mock]",
+    );
+    fs::write(&path, from_disk).unwrap();
+    let mut settings = host.runtime_settings();
+    settings.external_editor = Some(vec!["fixture-editor".into()]);
+    host.update_settings_and_engines(settings, host.configured_engines(), Some(&path))
+        .unwrap();
+    assert_eq!(
+        host.configured_engines()["mock"].protocol_env["FIXTURE_API_KEY"],
+        "fixture-disk-secret"
+    );
+    let filter = host.runtime_output_filter();
+    assert_eq!(filter.text("fixture-disk-secret".into()), "[redacted]");
+    let mut settings = host.runtime_settings();
+    settings
+        .proxy
+        .profiles
+        .entry("fixture".into())
+        .or_default()
+        .env
+        .insert(
+            "HTTPS_PROXY".into(),
+            " https://proxy-user:proxy%40fixture@fixture.invalid ".into(),
+        );
+    host.update_runtime_settings(settings, Some(&path)).unwrap();
+    assert_eq!(
+        filter.text("proxy%40fixture proxy@fixture".into()),
+        "[redacted] [redacted]"
+    );
+    let mut engines = host.configured_engines();
+    engines.get_mut("mock").unwrap().program = "fixture-form-engine".into();
+    let edited = fs::read_to_string(&path)
+        .unwrap()
+        .replace("program = \"python3\"", "program = \"fixture-disk-engine\"");
+    fs::write(&path, &edited).unwrap();
+    let error = host
+        .update_settings_and_engines(host.runtime_settings(), engines, Some(&path))
+        .unwrap_err();
+    assert!(error.to_string().contains("conflict"));
+    assert_eq!(fs::read_to_string(path).unwrap(), edited);
+    assert_eq!(host.configured_engines()["mock"].program, "python3");
+}
+
+#[test]
+fn history_outcomes_and_replays_filter_runtime_credentials() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let secret = "fixture-history-key";
+    let quoted = "fixture\"escaped\\line\nsecret";
+    let mut engines = host.configured_engines();
+    let env = &mut engines.get_mut("mock").unwrap().protocol_env;
+    env.insert("FIXTURE_API_KEY".into(), secret.into());
+    env.insert("FIXTURE_TOKEN".into(), quoted.into());
+    host.update_settings_and_engines(host.runtime_settings(), engines, None)
+        .unwrap();
+    let mut request = SessionRequest::new(Role::L2Interactive, "area", "general");
+    request.label = Some(format!("Label {secret}"));
+    let replay = host
+        .resume_session(
+            request,
+            anulus_agent::EngineSessionId("fixture-resume".into()),
+        )
+        .unwrap();
+    wait(|| !host.session_replayed_entries(&replay).is_empty());
+    assert_eq!(
+        host.session_replayed_entries(&replay)[0].text.as_deref(),
+        Some("Prior output [redacted]")
+    );
+    let meta = |session: &str| {
+        fs::read_to_string(
+            fixture
+                .root
+                .path()
+                .join("history/sessions")
+                .join(session)
+                .join("meta.json"),
+        )
+        .unwrap()
+    };
+    let contents = meta(&replay);
+    assert!(!contents.contains(secret));
+    assert!(contents.contains("Label [redacted]"));
+    host.save_session_transcript(&replay, &json!([{"text": secret}]).to_string())
+        .unwrap();
+    let stored = fs::read_to_string(
+        fixture
+            .root
+            .path()
+            .join("history/sessions")
+            .join(&replay)
+            .join("transcript.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap()[0]["text"],
+        "[redacted]"
+    );
+    let title = host
+        .update_session_title(&replay, &format!("Title {secret}"))
+        .unwrap();
+    assert_eq!(title.title, "Title [redacted]");
+    assert!(!meta(&replay).contains(secret));
+
+    let (job, session) = fixture.dispatch("one");
+    host.confirm_dispatch(&job, true).unwrap();
+    wait(|| host.session_protocol(&session).unwrap().state == SessionState::Running);
+    let contents = meta(&session);
+    assert!(!contents.contains(secret));
+    assert!(contents.contains("engine-[redacted]"));
+    let l3 = Identity {
+        session_id: session,
+        role: Role::L3,
+        workspace: "area/code".into(),
+    };
+    let escaped = serde_json::to_string(quoted).unwrap();
+    let result = State::call(
+        &host.state,
+        &l3,
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job, "status":"gap_blocked", "reason_code":"spec_gap",
+            "summary":format!("need {secret} and {escaped}"),
+            "details":{"missing_items":[secret, quoted]}
+        }),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let ledger = fs::read_to_string(fixture.root.path().join("area/runs/sample.jsonl")).unwrap();
+    assert!(!ledger.contains(secret));
+    assert!(!ledger.contains(escaped.trim_matches('"')));
+    assert!(ledger.contains("need [redacted]"));
+    let parent = Identity {
+        session_id: fixture.parent.clone(),
+        role: Role::L2Interactive,
+        workspace: "area".into(),
+    };
+    let status = State::call(
+        &host.state,
+        &parent,
+        Tool::AnulusStatus,
+        json!({"job_id":job}),
+    );
+    assert!(status.to_string().contains("need [redacted]"));
+    assert!(!status.to_string().contains(secret));
+    assert!(!status.to_string().contains("fixture\\\"escaped"));
+}
+
+#[test]
+fn completed_handoff_keeps_delivery_of_child_that_was_verifying() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let (handoff_id, _) = fixture.dispatch("two");
+    let (l3_id, l3_session) = fixture.dispatch("one");
+    host.confirm_dispatch(&l3_id, true).unwrap();
+    wait(|| host.session_protocol(&l3_session).unwrap().state == SessionState::Running);
+    let mut state = host.state.lock().unwrap();
+    let parent = state.jobs.get_mut(&handoff_id).unwrap();
+    parent.role = Role::L2Handoff;
+    let handoff_session = parent.session_id.clone();
+    let child = state.jobs.get_mut(&l3_id).unwrap();
+    child.caller_session = handoff_session;
+    child.phase = Phase::Verifying;
+    let mut delivery = JobResult::internal(ReasonCode::Ok, "delivery survives");
+    delivery.status = OutcomeStatus::Delivered;
+    child.result = Some(delivery);
+    state.finish(
+        &handoff_id,
+        JobResult::internal(ReasonCode::EnvIssue, "handoff ended"),
+    );
+    let child = &state.jobs[&l3_id];
+    assert_eq!(child.phase, Phase::Complete);
+    let result = child.result.as_ref().unwrap();
+    assert_eq!(result.status, OutcomeStatus::Delivered);
+    assert_eq!(result.summary, "delivery survives");
+    assert!(!state.read_events(Some("area")).unwrap().iter().any(|row| {
+        row.event.job_id.as_deref() == Some(&l3_id) && row.event.event == EventKind::Aborted
+    }));
+}
+
+#[test]
+fn long_protocol_input_has_a_distinct_validation_error() {
+    let fixture = Fixture::new();
+    let submit = |text: String| {
+        fixture
+            .host
+            .submit_turn(&fixture.parent, text)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(submit(" ".into()).contains("invalid protocol input: empty message"));
+    assert!(
+        submit("x".repeat(128 * 1024 + 1))
+            .contains("invalid protocol input: message exceeds 128 KiB limit")
+    );
+}
+
+#[test]
+fn git_probe_runs_without_holding_the_global_state_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let bin = fixture.root.path().join("mock-bin");
+    fs::create_dir(&bin).unwrap();
+    let entered = bin.join("entered");
+    let proceed = bin.join("proceed");
+    let shim = bin.join("git");
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\n: > {entered:?}\nwhile [ ! -f {proceed:?} ]; do sleep 0.01; done\nexit 1\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let original = std::env::var_os("PATH").unwrap_or_default();
+    host.state.lock().unwrap().options.path_env = Some(
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original))).unwrap(),
+    );
+    thread::scope(|scope| {
+        let dispatch = scope.spawn(|| fixture.dispatch("one"));
+        wait(|| entered.exists());
+        let available = host.state.try_lock().is_ok();
+        fs::write(proceed, "").unwrap();
+        assert!(available, "git ran under the global state lock");
+        let (job, _) = dispatch.join().unwrap();
+        assert!(
+            host.overview_status()
+                .unwrap()
+                .pending_dispatches
+                .iter()
+                .any(|pending| pending.job_id == job)
+        );
+    });
+}
+
+#[test]
+fn custom_report_uses_verification_template_directory_and_extension() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("config.toml");
+    let source = fs::read_to_string(&path).unwrap()
+        + "\n[paths]\nverify_report = 'checks/{task_id}-{brief_version}.txt'\n";
+    let config = Config::parse(&source, fixture.root.path(), fixture.root.path()).unwrap();
+    fixture.host.state.lock().unwrap().config = config;
+    let (job, _) = fixture.dispatch("one");
+    let state = fixture.host.state.lock().unwrap();
+    assert!(
+        state.jobs[&job]
+            .paths
+            .verify_report
+            .ends_with("checks/TASK-one-verify.txt")
+    );
+}
+
+#[test]
+fn confirmation_rejects_a_report_replaced_with_a_symlink() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let (job, session) = fixture.dispatch("one");
+    let report = fixture.root.path().join("area/reports/TASK-one.md");
+    symlink("../plan.yaml", &report).unwrap();
+    let error = fixture.host.confirm_dispatch(&job, true).unwrap_err();
+    assert!(error.to_string().contains("symbolic link"));
+    assert!(fixture.host.session_protocol(&session).is_none());
+    assert!(fixture.host.overview_status().unwrap().locks.is_empty());
 }

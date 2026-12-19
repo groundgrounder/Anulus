@@ -117,6 +117,7 @@ impl AnulusHost {
                 .map_err(HostError::operation)?;
         }
         state.config.engines = engines;
+        state.output_filter.remember_config(&state.config);
         Ok(())
     }
 
@@ -140,6 +141,7 @@ impl AnulusHost {
                 .map_err(HostError::operation)?;
         }
         state.config.apply_runtime_settings(settings);
+        state.output_filter.remember_config(&state.config);
         Ok(())
     }
 
@@ -151,16 +153,23 @@ impl AnulusHost {
         path: Option<&Path>,
     ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        state
-            .config
-            .validate_settings_and_engines(&settings, &engines)
-            .map_err(HostError::operation)?;
         if let Some(path) = path {
-            Config::save_settings_and_engines(path, state.config.home_dir(), &settings, &engines)
+            let saved = state
+                .config
+                .merge_settings_and_engines(path, settings, engines)
                 .map_err(HostError::operation)?;
+            let settings = saved.runtime_settings();
+            state.config.engines = saved.engines;
+            state.config.apply_runtime_settings(settings);
+        } else {
+            state
+                .config
+                .validate_settings_and_engines(&settings, &engines)
+                .map_err(HostError::operation)?;
+            state.config.engines = engines;
+            state.config.apply_runtime_settings(settings);
         }
-        state.config.engines = engines;
-        state.config.apply_runtime_settings(settings);
+        state.output_filter.remember_config(&state.config);
         Ok(())
     }
 

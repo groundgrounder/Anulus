@@ -21,7 +21,7 @@ const PROXY_KEYS: [&str; 8] = [
 ];
 const BYPASS_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyConfig {
     pub strict_direct: bool,
@@ -42,7 +42,7 @@ impl std::fmt::Debug for ProxyConfig {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyProfile {
     pub env: BTreeMap<String, String>,
@@ -50,7 +50,7 @@ pub struct ProxyProfile {
     pub wrapper: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyRule {
     pub engines: Vec<String>,
@@ -258,6 +258,14 @@ pub fn apply_proxy_to_protocol(
                 bypass.extend(inherited.into_iter().cloned());
                 bypass.extend(profile.env.get(key).map(OsString::from));
             }
+            for key in PROXY_KEYS {
+                let value = profile
+                    .env
+                    .get(key)
+                    .or_else(|| profile.env.get(&key.to_ascii_uppercase()))
+                    .or_else(|| profile.env.get(&key.to_ascii_lowercase()));
+                env.insert(key.into(), value.map(OsString::from));
+            }
             env.extend(
                 profile
                     .env
@@ -301,7 +309,7 @@ pub fn apply_proxy_to_protocol(
 }
 
 fn proxy_script(pre_command: &str) -> OsString {
-    format!("anulus_launch() {{\n{pre_command}\n}}\nanulus_launch && exec \"$@\"").into()
+    format!("anulus_launch() {{\n{pre_command}\n}}\nanulus_launch >&2 && exec \"$@\"").into()
 }
 
 /// Resolve programs relative to the launch directory only when the

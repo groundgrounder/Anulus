@@ -24,8 +24,9 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
-const LIMIT: u64 = 1024 * 1024;
+pub(crate) const LIMIT: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_millis(5);
 const MAX_CONNECTIONS: usize = 32;
@@ -155,7 +156,11 @@ pub fn invoke(
             arguments,
         },
     )?;
-    read_frame(&stream)
+    let timeout = match tool {
+        Tool::AnulusDispatch | Tool::AnulusHandoff => DISPATCH_TIMEOUT,
+        _ => TIMEOUT,
+    };
+    read_frame(&stream, timeout)
 }
 
 fn connect(path: &Path) -> io::Result<UnixStream> {
@@ -346,7 +351,7 @@ fn serve(
     registry: &Registry,
     handler: &impl Fn(Identity, Tool, Value) -> Value,
 ) -> io::Result<()> {
-    let mut request: Request = read_frame(stream)?;
+    let mut request: Request = read_frame(stream, TIMEOUT)?;
     let response = match registry.authenticate(&mut request) {
         Some(identity) => handler(identity, request.tool, request.arguments),
         None => unauthorized(),
@@ -380,10 +385,13 @@ fn frame_io(
     }
 }
 
-fn read_frame<T: serde::de::DeserializeOwned>(mut stream: &UnixStream) -> io::Result<T> {
+fn read_frame<T: serde::de::DeserializeOwned>(
+    mut stream: &UnixStream,
+    timeout: Duration,
+) -> io::Result<T> {
     let mut line = Vec::new();
     let mut buffer = [0; 8192];
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         let count = frame_io(deadline, |remaining| {
             stream.set_read_timeout(Some(remaining))?;

@@ -193,6 +193,8 @@ pub fn tools() -> Vec<Value> {
             object(
                 json!({
                     "workspace":text(), "job_id":text(), "batch_id":text(), "task_id":text(), "host":text(),
+                    "events_limit":describe(json!({"type":"integer","minimum":0}),
+                        "Number of latest events to return in time order (default 200). Use 0 to omit events."),
                     "stats":boolean(), "group_by":choices(&["model_family","model","engine","profile","workspace"])
                 }),
                 &[],

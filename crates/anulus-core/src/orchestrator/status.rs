@@ -281,10 +281,10 @@ impl State {
                 })
             });
         }
-        let projects = if leaf {
-            Vec::new()
+        let (projects, diagnostics) = if leaf {
+            (Vec::new(), Vec::new())
         } else {
-            self.plan_status(scope, &request, &events, &active)?
+            self.plan_status(scope, &request, &events, &active)
         };
         let sessions: Vec<_> = self
             .sessions
@@ -343,10 +343,14 @@ impl State {
             )
             .max()
             .map_or(Some(BriefVersion::FIRST), BriefVersion::next);
+        let events_total = filtered_events.len();
+        let events_start = events_total.saturating_sub(request.events_limit.unwrap_or(200));
         let mut response = json!({
             "ok":true, "workspace":scope,"sessions":sessions,"jobs":snapshots,"batches":batches,
             "locks":locks,"projects":projects,"next_brief_version":next_brief_version,
-            "events":filtered_events,
+            "events":filtered_events[events_start..],
+            "events_total":events_total, "events_truncated":events_start > 0,
+            "diagnostics":diagnostics,
             "caller":{
                 "session_id":identity.session_id,"role":identity.role,"workspace":own,
                 "skill_path":self.skill_path(identity.role),"job_id":own_job
@@ -382,6 +386,8 @@ impl State {
             }
             response["stats"] = report;
         }
+        self.output_filter.scrub_value(&mut response);
+        fit_status_frame(&mut response)?;
         Ok(response)
     }
 
@@ -391,8 +397,9 @@ impl State {
         request: &Status,
         events: &[ScopedEvent],
         active: &[ActiveJob<'_>],
-    ) -> Result<Vec<Value>> {
+    ) -> (Vec<Value>, Vec<Value>) {
         let mut projects = Vec::new();
+        let mut diagnostics = Vec::new();
         for project in std::iter::once(&self.config.level1)
             .chain(&self.config.level2)
             .filter(|project| scope.is_none_or(|id| id == project.id))
@@ -401,7 +408,15 @@ impl State {
             if !path.exists() {
                 continue;
             }
-            let plan = Plan::load(&path).map_err(HostError::operation)?;
+            let plan = match Plan::load(&path) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    diagnostics.push(json!({
+                        "workspace": project.id, "path": path, "message": error.to_string()
+                    }));
+                    continue;
+                }
+            };
             let tasks: Vec<_> = plan.tasks.iter().filter(|task| request.task_id.as_ref().is_none_or(|id| *id == task.id))
                 .map(|task| json!({
                     "id":task.id, "title":task.title, "phase":task.phase,"disposition":task.disposition(),
@@ -413,6 +428,78 @@ impl State {
                 "issues":plan.issues, "decision_log":plan.decision_log, "tasks":tasks,
             }));
         }
-        Ok(projects)
+        (projects, diagnostics)
     }
+}
+
+const STATUS_BUDGET: usize = crate::bus::LIMIT as usize - 124 * 1024;
+
+fn fit_status_frame(response: &mut Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(response)
+        .map_err(HostError::operation)?
+        .len();
+    if bytes <= STATUS_BUDGET {
+        return Ok(());
+    }
+    if trim_rows(&mut response["events"], &mut bytes)? {
+        response["events_truncated"] = json!(true);
+    }
+    if let Some(runs) = response.pointer_mut("/stats/runs")
+        && trim_rows(runs, &mut bytes)?
+    {
+        response["stats_runs_truncated"] = json!(true);
+    }
+    if serde_json::to_vec(response)
+        .map_err(HostError::operation)?
+        .len()
+        <= STATUS_BUDGET
+    {
+        return Ok(());
+    }
+    response["response_truncated"] = json!(true);
+    for field in [
+        "group",
+        "stats",
+        "projects",
+        "diagnostics",
+        "available_stacks",
+        "available_engines",
+        "batches",
+    ] {
+        if let Some(value) = response.get_mut(field) {
+            *value = if value.is_array() {
+                json!([])
+            } else {
+                Value::Null
+            };
+        }
+        if serde_json::to_vec(response)
+            .map_err(HostError::operation)?
+            .len()
+            <= STATUS_BUDGET
+        {
+            return Ok(());
+        }
+    }
+    Err(HostError::operation(
+        "status response metadata exceeds the frame budget",
+    ))
+}
+
+fn trim_rows(value: &mut Value, bytes: &mut usize) -> Result<bool> {
+    let Some(rows) = value.as_array_mut() else {
+        return Ok(false);
+    };
+    let mut remove = 0;
+    // Leave room for truncation markers added after measuring the frame.
+    for row in rows.iter() {
+        if *bytes <= STATUS_BUDGET - 128 {
+            break;
+        }
+        remove += 1;
+        let comma = usize::from(remove < rows.len());
+        *bytes -= serde_json::to_vec(row).map_err(HostError::operation)?.len() + comma;
+    }
+    rows.drain(..remove);
+    Ok(remove != 0)
 }

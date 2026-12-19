@@ -472,3 +472,46 @@ fn engine_updates_preserve_other_config_values_and_reject_broken_references() {
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(host.configured_engines(), engines);
 }
+
+#[test]
+fn task_artifacts_reject_terminal_links_and_workspace_root_templates() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = |report: &str| {
+        format!(
+            "[level1]\nid='root'\npath='.'\n[engines.mock]\nprogram='mock'\nprotocol='acp'\n[paths]\nreport='{report}'"
+        )
+    };
+    let root = temp.path();
+    for dir in ["prompts", "reports"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("plan.yaml"), "tasks: []").unwrap();
+    let resolve = |source: String| {
+        Config::parse(&source, root, root)
+            .unwrap()
+            .resolve_task_paths("root", "TEST", BriefVersion::FIRST)
+    };
+    let valid = source("reports/{task_id}-{brief_version}.md");
+    let paths = resolve(valid.clone()).unwrap();
+    for artifact in [&paths.brief, &paths.report, &paths.verify_report] {
+        symlink("../plan.yaml", artifact).unwrap();
+        assert!(
+            resolve(valid.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic link")
+        );
+        fs::remove_file(artifact).unwrap();
+    }
+    let root_level = source("{task_id}-{brief_version}.md");
+    assert!(
+        Config::parse(&root_level, root, root)
+            .unwrap_err()
+            .to_string()
+            .contains("subdirectory")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("plan.yaml")).unwrap(),
+        "tasks: []"
+    );
+}

@@ -30,6 +30,37 @@ pub(crate) fn resolve_under(root: &Path, path: &Path) -> io::Result<PathBuf> {
     walk(relative, root.clone(), Some(&root))
 }
 
+/// Task artifacts must stay in their configured subdirectory and name a file directly.
+pub(crate) fn resolve_artifact(root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let absolute = root.join(path);
+    let parent = absolute
+        .parent()
+        .filter(|parent| *parent != root && absolute.file_name().is_some())
+        .ok_or_else(|| invalid("task artifact needs a workspace subdirectory"))?;
+    let resolved_parent = resolve_under(root, parent)?;
+    if resolved_parent != parent {
+        return Err(invalid(
+            "task artifact directory must resolve to its configured location",
+        ));
+    }
+    match fs::symlink_metadata(&absolute) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(invalid("task artifact must not be a symbolic link"));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(invalid("task artifact must be a regular file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let resolved = resolve_under(root, &absolute)?;
+    if resolved.parent() != Some(resolved_parent.as_path()) {
+        return Err(invalid("task artifact escapes its configured directory"));
+    }
+    Ok(resolved)
+}
+
 fn walk(path: &Path, mut current: PathBuf, root: Option<&Path>) -> io::Result<PathBuf> {
     for part in path.components() {
         match part {
