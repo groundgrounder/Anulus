@@ -2455,7 +2455,7 @@ fn xvfb_chat_composer_controls_thought_hide_busy_guard_narrow_merge_and_permissi
         assert!(!composer.combined_btn.is_visible());
         assert!(composer.perm_label_visible());
 
-        // 5. Permission modes: Interactive <-> AutoApprove, locked read-only, and !can_switch_permission_live.
+        // 5. Switch approval policies, then check locked and non-live-switchable states.
         composer.set_permission_state(PermissionMode::Interactive, false, true);
         assert_eq!(composer.perm_label_text(), "询问");
         assert!(composer.perm_btn.is_sensitive());
@@ -2483,16 +2483,19 @@ fn xvfb_chat_composer_controls_thought_hide_busy_guard_narrow_merge_and_permissi
             ]
         );
 
-        // Locked read-only (e.g. Role::Verify on ACP where protocol mode is Interactive but permission_locked = true).
-        composer.set_permission_state(PermissionMode::Interactive, true, false);
-        assert_eq!(composer.perm_label_text(), "只读");
-        assert!(!composer.perm_btn.is_sensitive());
-        assert!(
-            composer
-                .perm_btn
-                .tooltip_text()
-                .is_some_and(|t| t.contains("只读"))
-        );
+        // A locked approval policy keeps its label and disables the permission button.
+        for (mode, label) in [
+            (PermissionMode::Interactive, "询问"),
+            (PermissionMode::AutoApprove, "自动放行"),
+        ] {
+            composer.set_permission_state(mode, true, false);
+            assert_eq!(composer.perm_label_text(), label);
+            assert!(!composer.perm_btn.is_sensitive());
+            assert_eq!(
+                composer.perm_btn.tooltip_text().as_deref(),
+                Some(text(Key::ChatPermissionLockedTooltip))
+            );
+        }
 
         // Non-live-switchable (!can_switch_permission_live, e.g. Codex approval_policy = "never").
         composer.set_permission_state(PermissionMode::AutoApprove, false, false);
