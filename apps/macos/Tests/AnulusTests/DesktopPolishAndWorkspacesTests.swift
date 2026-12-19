@@ -948,9 +948,9 @@ struct DesktopPolishAndWorkspacesTests {
         #expect(EngineDraftItem.fromExisting(nilPermEngine).permissionMode == .interactive)
 
         // 2. $HOME abbreviation helper.
-        #expect(SettingsValidation.abbreviateHomePath("/sample/home/Projects/app", homeDir: "/sample/home") == "~/Projects/app")
-        #expect(SettingsValidation.abbreviateHomePath("/sample/home", homeDir: "/sample/home") == "~")
-        #expect(SettingsValidation.abbreviateHomePath("/opt/other/app", homeDir: "/sample/home") == "/opt/other/app")
+        #expect(SettingsValidation.abbreviateHomePath("/sample-home/Projects/app", homeDir: "/sample-home") == "~/Projects/app")
+        #expect(SettingsValidation.abbreviateHomePath("/sample-home", homeDir: "/sample-home") == "~")
+        #expect(SettingsValidation.abbreviateHomePath("/opt/other/app", homeDir: "/sample-home") == "/opt/other/app")
 
         // 3. Real AnulusHostHandle end-to-end workspaces load (preserving ~/), trim validation, saveAllSettings,
         // overview refresh, and active-workspace protection error localization without secret leaks.
