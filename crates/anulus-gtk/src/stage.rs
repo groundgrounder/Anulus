@@ -1,12 +1,12 @@
 use crate::{
-    chat::{ChatSessionCallbacks, ChatSessionView},
+    chat::{ChatSessionCallbacks, ChatSessionInit, ChatSessionView},
     i18n::{Key, text},
     worker::Worker,
 };
 use anulus_core::SessionOverview;
 use gtk4::prelude::*;
 use libadwaita as adw;
-use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 pub struct SessionStage {
     pub widget: gtk4::Box,
@@ -85,17 +85,16 @@ impl SessionStage {
     pub fn open_session_view(
         &self,
         worker: &Worker,
-        id: &str,
-        cwd: PathBuf,
-        home: PathBuf,
+        init: ChatSessionInit,
         callbacks: ChatSessionCallbacks,
     ) {
-        if self.sessions.borrow().contains_key(id) {
+        if self.sessions.borrow().contains_key(&init.session_id) {
             return;
         }
-        let view = ChatSessionView::new(worker, id.to_owned(), cwd, home, callbacks);
-        self.stack.add_named(&view.widget, Some(id));
-        self.sessions.borrow_mut().insert(id.to_owned(), view);
+        let id = init.session_id.clone();
+        let view = ChatSessionView::new_with_init(worker, init, callbacks);
+        self.stack.add_named(&view.widget, Some(&id));
+        self.sessions.borrow_mut().insert(id, view);
     }
 
     pub fn replace_session_view(&self, id: &str) {

@@ -1,8 +1,8 @@
 use anulus_core::{
     TurnOrigin,
     agent::{
-        ApprovalDisposition, ReplayedEntry, ReplayedEntryKind, ReportedCost, TurnStatus, TurnUsage,
-        UsageScope,
+        ApprovalDisposition, ReplayedEntry, ReplayedEntryKind, ReportedCost, SubagentInfo,
+        TurnStatus, TurnUsage, UsageScope,
     },
 };
 use serde_json::{Map, Value, json};
@@ -15,6 +15,7 @@ pub struct TranscriptTool {
     pub kind: Option<String>,
     pub status: Option<String>,
     pub output: Option<String>,
+    pub subagent: Option<SubagentInfo>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,14 +25,60 @@ pub struct TranscriptApproval {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum TranscriptBlock {
+    Thought { text: String },
+    Tool(TranscriptTool),
+    Approval(TranscriptApproval),
+    Text { item_id: Option<u64>, text: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TranscriptAssistant {
     pub text: String,
     pub thoughts: Vec<String>,
     pub tools: Vec<TranscriptTool>,
     pub approvals: Vec<TranscriptApproval>,
+    pub blocks: Vec<TranscriptBlock>,
     pub status: TurnStatus,
     pub model: Option<String>,
     pub usage: Option<TurnUsage>,
+}
+
+impl TranscriptAssistant {
+    pub fn effective_blocks(&self) -> Vec<TranscriptBlock> {
+        if !self.blocks.is_empty() {
+            return self.blocks.clone();
+        }
+        let mut out = Vec::new();
+        for thought in &self.thoughts {
+            if !thought.trim().is_empty() {
+                out.push(TranscriptBlock::Thought {
+                    text: thought.clone(),
+                });
+            }
+        }
+        for tool in &self.tools {
+            out.push(TranscriptBlock::Tool(tool.clone()));
+        }
+        for appr in &self.approvals {
+            out.push(TranscriptBlock::Approval(appr.clone()));
+        }
+        if !self.text.is_empty() {
+            out.push(TranscriptBlock::Text {
+                item_id: None,
+                text: self.text.clone(),
+            });
+        }
+        out
+    }
+
+    pub fn has_content(&self) -> bool {
+        !self.blocks.is_empty()
+            || !self.text.trim().is_empty()
+            || !self.thoughts.is_empty()
+            || !self.tools.is_empty()
+            || !self.approvals.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,8 +88,19 @@ pub enum TranscriptEntry {
     Assistant(Box<TranscriptAssistant>),
 }
 
+pub fn transcript_is_truncated(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw).is_ok_and(|value| {
+        value.get("version").and_then(Value::as_u64) == Some(TRANSCRIPT_VERSION)
+            && value.get("entries").and_then(Value::as_array).is_some()
+            && value.get("truncated").and_then(Value::as_bool) == Some(true)
+    })
+}
+
 pub fn serialize_transcript(entries: &[TranscriptEntry]) -> String {
-    let encoded: Vec<Value> = entries.iter().map(encode_entry).collect();
+    let mut encoded = Vec::with_capacity(entries.len());
+    for (turn_idx, entry) in entries.iter().enumerate() {
+        encode_entry(entry, turn_idx, &mut encoded);
+    }
     json!({
         "version": TRANSCRIPT_VERSION,
         "entries": encoded,
@@ -57,11 +115,63 @@ pub fn deserialize_transcript(raw: &str) -> Vec<TranscriptEntry> {
     if value.get("version").and_then(Value::as_u64) != Some(TRANSCRIPT_VERSION) {
         return Vec::new();
     }
-    value
-        .get("entries")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(decode_entry).collect())
-        .unwrap_or_default()
+    let Some(items) = value.get("entries").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut current_turn_key: Option<String> = None;
+
+    for raw_entry in items {
+        let Some(kind) = raw_entry.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        match kind {
+            "user" => {
+                current_turn_key = None;
+                if let Some(text) = raw_entry.get("text").and_then(Value::as_str) {
+                    out.push(TranscriptEntry::User {
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            "governance" => {
+                current_turn_key = None;
+                if let (Some(origin), Some(text)) = (
+                    raw_entry.get("origin").and_then(Value::as_str),
+                    raw_entry.get("text").and_then(Value::as_str),
+                ) {
+                    out.push(TranscriptEntry::Governance {
+                        origin: decode_origin(origin),
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            "assistant" => {
+                let meta = raw_entry
+                    .get("turnBlock")
+                    .or_else(|| raw_entry.get("macosBlock"))
+                    .and_then(decode_block_meta);
+                let parsed = decode_assistant_entry(raw_entry, meta.as_ref());
+                if let Some(meta) = meta {
+                    let extends = current_turn_key.as_deref() == Some(meta.turn.as_str())
+                        && matches!(out.last(), Some(TranscriptEntry::Assistant(_)));
+                    if extends
+                        && let Some(TranscriptEntry::Assistant(prev)) = out.last_mut()
+                    {
+                        merge_assistant_segment(prev, parsed);
+                    } else {
+                        out.push(TranscriptEntry::Assistant(Box::new(parsed)));
+                    }
+                    current_turn_key = Some(meta.turn);
+                } else {
+                    current_turn_key = None;
+                    out.push(TranscriptEntry::Assistant(Box::new(parsed)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 pub fn from_replayed_entries(replayed: &[ReplayedEntry]) -> Vec<TranscriptEntry> {
@@ -70,14 +180,11 @@ pub fn from_replayed_entries(replayed: &[ReplayedEntry]) -> Vec<TranscriptEntry>
 
     let flush_current = |entries: &mut Vec<TranscriptEntry>,
                          slot: &mut Option<TranscriptAssistant>| {
-        if let Some(assistant) = slot.take() {
-            let has_content = !assistant.text.trim().is_empty()
-                || !assistant.thoughts.is_empty()
-                || !assistant.tools.is_empty()
-                || !assistant.approvals.is_empty();
-            if has_content {
-                entries.push(TranscriptEntry::Assistant(Box::new(assistant)));
-            }
+        if let Some(mut assistant) = slot.take()
+            && assistant.has_content()
+        {
+            sync_flat_fields_from_blocks(&mut assistant);
+            entries.push(TranscriptEntry::Assistant(Box::new(assistant)));
         }
     };
 
@@ -96,14 +203,27 @@ pub fn from_replayed_entries(replayed: &[ReplayedEntry]) -> Vec<TranscriptEntry>
                     continue;
                 };
                 let slot = current.get_or_insert_with(empty_assistant);
-                slot.text.push_str(text);
+                if let Some(TranscriptBlock::Text {
+                    text: existing,
+                    item_id: None,
+                }) = slot.blocks.last_mut()
+                {
+                    existing.push_str(text);
+                } else {
+                    slot.blocks.push(TranscriptBlock::Text {
+                        item_id: None,
+                        text: text.to_owned(),
+                    });
+                }
             }
             ReplayedEntryKind::AgentThought => {
                 let Some(text) = item.text.as_deref().filter(|t| !t.trim().is_empty()) else {
                     continue;
                 };
                 let slot = current.get_or_insert_with(empty_assistant);
-                slot.thoughts.push(text.to_owned());
+                slot.blocks.push(TranscriptBlock::Thought {
+                    text: text.to_owned(),
+                });
             }
             ReplayedEntryKind::Tool => {
                 let slot = current.get_or_insert_with(empty_assistant);
@@ -112,12 +232,13 @@ pub fn from_replayed_entries(replayed: &[ReplayedEntry]) -> Vec<TranscriptEntry>
                 } else {
                     Some(item.content.join("\n"))
                 };
-                slot.tools.push(TranscriptTool {
+                slot.blocks.push(TranscriptBlock::Tool(TranscriptTool {
                     title: item.title.clone(),
                     kind: item.tool_kind.clone(),
                     status: item.status.clone(),
                     output,
-                });
+                    subagent: item.subagent.clone(),
+                }));
             }
         }
     }
@@ -131,161 +252,380 @@ fn empty_assistant() -> TranscriptAssistant {
         thoughts: Vec::new(),
         tools: Vec::new(),
         approvals: Vec::new(),
+        blocks: Vec::new(),
         status: TurnStatus::Completed,
         model: None,
         usage: None,
     }
 }
 
-fn encode_entry(entry: &TranscriptEntry) -> Value {
+pub fn sync_flat_fields_from_blocks(assistant: &mut TranscriptAssistant) {
+    if assistant.blocks.is_empty() {
+        return;
+    }
+    let mut text_parts = Vec::new();
+    let mut thoughts = Vec::new();
+    let mut tools = Vec::new();
+    let mut approvals = Vec::new();
+    for block in &assistant.blocks {
+        match block {
+            TranscriptBlock::Thought { text } => {
+                if !text.trim().is_empty() {
+                    thoughts.push(text.clone());
+                }
+            }
+            TranscriptBlock::Tool(tool) => tools.push(tool.clone()),
+            TranscriptBlock::Approval(appr) => approvals.push(appr.clone()),
+            TranscriptBlock::Text { text, .. } => {
+                if !text.is_empty() {
+                    text_parts.push(text.as_str());
+                }
+            }
+        }
+    }
+    assistant.text = text_parts.join("\n\n");
+    assistant.thoughts = thoughts;
+    assistant.tools = tools;
+    assistant.approvals = approvals;
+}
+
+struct BlockMeta {
+    turn: String,
+    text_item: Option<u64>,
+    subagent: Option<SubagentInfo>,
+}
+
+fn decode_block_meta(value: &Value) -> Option<BlockMeta> {
+    let obj = value.as_object()?;
+    let turn = obj.get("turn")?.as_str()?.trim();
+    if turn.is_empty() {
+        return None;
+    }
+    let text_item = obj.get("textItem").and_then(Value::as_u64);
+    let subagent = obj.get("subagent").and_then(decode_subagent);
+    Some(BlockMeta {
+        turn: turn.to_owned(),
+        text_item,
+        subagent,
+    })
+}
+
+fn encode_subagent(info: &SubagentInfo) -> Value {
+    let mut obj = Map::new();
+    obj.insert("action".into(), Value::String(info.action.clone()));
+    if let Some(role) = &info.role {
+        obj.insert("role".into(), Value::String(role.clone()));
+    }
+    if let Some(agent_type) = &info.agent_type {
+        obj.insert("agentType".into(), Value::String(agent_type.clone()));
+    }
+    if let Some(agent_id) = &info.agent_id {
+        obj.insert("agentId".into(), Value::String(agent_id.clone()));
+    }
+    if let Some(prompt) = &info.prompt {
+        obj.insert("prompt".into(), Value::String(prompt.clone()));
+    }
+    if let Some(agent_status) = &info.agent_status {
+        obj.insert("agentStatus".into(), Value::String(agent_status.clone()));
+    }
+    Value::Object(obj)
+}
+
+fn decode_subagent(value: &Value) -> Option<SubagentInfo> {
+    let obj = value.as_object()?;
+    let action = obj.get("action").and_then(Value::as_str)?.to_owned();
+    let str_opt = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| obj.get(*key).and_then(Value::as_str))
+            .map(str::to_owned)
+    };
+    Some(SubagentInfo {
+        action,
+        role: str_opt(&["role"]),
+        agent_type: str_opt(&["agentType", "agent_type"]),
+        agent_id: str_opt(&["agentId", "agent_id"]),
+        prompt: str_opt(&["prompt"]),
+        agent_status: str_opt(&["agentStatus", "agent_status"]),
+    })
+}
+
+fn encode_tool(tool: &TranscriptTool) -> Value {
+    let mut obj = Map::new();
+    obj.insert(
+        "title".into(),
+        tool.title
+            .as_ref()
+            .map_or(Value::Null, |v| Value::String(v.clone())),
+    );
+    obj.insert(
+        "kind".into(),
+        tool.kind
+            .as_ref()
+            .map_or(Value::Null, |v| Value::String(v.clone())),
+    );
+    obj.insert(
+        "status".into(),
+        tool.status
+            .as_ref()
+            .map_or(Value::Null, |v| Value::String(v.clone())),
+    );
+    obj.insert(
+        "output".into(),
+        tool.output
+            .as_ref()
+            .map_or(Value::Null, |v| Value::String(v.clone())),
+    );
+    if let Some(subagent) = &tool.subagent {
+        obj.insert("subagent".into(), encode_subagent(subagent));
+    }
+    Value::Object(obj)
+}
+
+fn decode_tool(item: &Value, fallback_subagent: Option<&SubagentInfo>) -> TranscriptTool {
+    let subagent = item
+        .get("subagent")
+        .and_then(decode_subagent)
+        .or_else(|| fallback_subagent.cloned());
+    TranscriptTool {
+        title: item.get("title").and_then(Value::as_str).map(str::to_owned),
+        kind: item.get("kind").and_then(Value::as_str).map(str::to_owned),
+        status: item
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        output: item
+            .get("output")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        subagent,
+    }
+}
+
+fn encode_entry(entry: &TranscriptEntry, turn_idx: usize, out: &mut Vec<Value>) {
     match entry {
-        TranscriptEntry::User { text } => json!({
+        TranscriptEntry::User { text } => out.push(json!({
             "kind": "user",
             "text": text,
-        }),
-        TranscriptEntry::Governance { origin, text } => json!({
+        })),
+        TranscriptEntry::Governance { origin, text } => out.push(json!({
             "kind": "governance",
             "origin": encode_origin(*origin),
             "text": text,
-        }),
+        })),
         TranscriptEntry::Assistant(item) => {
-            let mut obj = Map::new();
-            obj.insert("kind".into(), Value::String("assistant".into()));
-            obj.insert("text".into(), Value::String(item.text.clone()));
-            obj.insert(
-                "thoughts".into(),
-                Value::Array(
-                    item.thoughts
-                        .iter()
-                        .map(|t| Value::String(t.clone()))
-                        .collect(),
-                ),
-            );
-            obj.insert(
-                "tools".into(),
-                Value::Array(
-                    item.tools
-                        .iter()
-                        .map(|tool| {
-                            json!({
-                                "title": tool.title,
-                                "kind": tool.kind,
-                                "status": tool.status,
-                                "output": tool.output,
-                            })
-                        })
-                        .collect(),
-                ),
-            );
-            obj.insert(
-                "approvals".into(),
-                Value::Array(
-                    item.approvals
-                        .iter()
-                        .map(|appr| {
-                            json!({
-                                "title": appr.title,
-                                "disposition": encode_disposition(appr.disposition),
-                            })
-                        })
-                        .collect(),
-                ),
-            );
-            obj.insert(
-                "status".into(),
-                Value::String(encode_status(item.status).into()),
-            );
-            if let Some(model) = &item.model {
-                obj.insert("model".into(), Value::String(model.clone()));
+            if item.blocks.is_empty() {
+                out.push(encode_flat_assistant(item, None));
+                return;
             }
-            if let Some(usage) = &item.usage {
-                obj.insert("usage".into(), encode_usage(usage));
+            let turn_key = format!("turn-{turn_idx}");
+            let count = item.blocks.len();
+            for (idx, block) in item.blocks.iter().enumerate() {
+                let is_last = idx + 1 == count;
+                let mut meta = Map::new();
+                meta.insert("turn".into(), Value::String(turn_key.clone()));
+                let mut segment = empty_assistant();
+                segment.status = item.status;
+                if is_last {
+                    segment.model = item.model.clone();
+                    segment.usage = item.usage.clone();
+                }
+                match block {
+                    TranscriptBlock::Thought { text } => {
+                        segment.thoughts.push(text.clone());
+                    }
+                    TranscriptBlock::Tool(tool) => {
+                        if let Some(subagent) = &tool.subagent {
+                            meta.insert("subagent".into(), encode_subagent(subagent));
+                        }
+                        segment.tools.push(tool.clone());
+                    }
+                    TranscriptBlock::Approval(appr) => {
+                        segment.approvals.push(appr.clone());
+                    }
+                    TranscriptBlock::Text { item_id, text } => {
+                        if let Some(id) = item_id {
+                            meta.insert("textItem".into(), json!(id));
+                        }
+                        segment.text = text.clone();
+                    }
+                }
+                out.push(encode_flat_assistant(&segment, Some(Value::Object(meta))));
             }
-            Value::Object(obj)
         }
     }
 }
 
-fn decode_entry(value: &Value) -> Option<TranscriptEntry> {
-    match value.get("kind")?.as_str()? {
-        "user" => Some(TranscriptEntry::User {
-            text: value.get("text")?.as_str()?.to_owned(),
-        }),
-        "governance" => Some(TranscriptEntry::Governance {
-            origin: decode_origin(value.get("origin")?.as_str()?),
-            text: value.get("text")?.as_str()?.to_owned(),
-        }),
-        "assistant" => {
-            let text = value
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let thoughts = value
-                .get("thoughts")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
+fn encode_flat_assistant(item: &TranscriptAssistant, turn_block: Option<Value>) -> Value {
+    let mut obj = Map::new();
+    obj.insert("kind".into(), Value::String("assistant".into()));
+    obj.insert("text".into(), Value::String(item.text.clone()));
+    obj.insert(
+        "thoughts".into(),
+        Value::Array(
+            item.thoughts
+                .iter()
+                .map(|t| Value::String(t.clone()))
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "tools".into(),
+        Value::Array(item.tools.iter().map(encode_tool).collect()),
+    );
+    obj.insert(
+        "approvals".into(),
+        Value::Array(
+            item.approvals
+                .iter()
+                .map(|appr| {
+                    json!({
+                        "title": appr.title,
+                        "disposition": encode_disposition(appr.disposition),
+                    })
                 })
-                .unwrap_or_default();
-            let tools = value
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .map(|item| TranscriptTool {
-                            title: item.get("title").and_then(Value::as_str).map(str::to_owned),
-                            kind: item.get("kind").and_then(Value::as_str).map(str::to_owned),
-                            status: item
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            output: item
-                                .get("output")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                        })
-                        .collect()
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "status".into(),
+        Value::String(encode_status(item.status).into()),
+    );
+    if let Some(model) = &item.model {
+        obj.insert("model".into(), Value::String(model.clone()));
+    }
+    if let Some(usage) = &item.usage {
+        obj.insert("usage".into(), encode_usage(usage));
+    }
+    if let Some(meta) = turn_block {
+        obj.insert("turnBlock".into(), meta);
+    }
+    Value::Object(obj)
+}
+
+fn decode_assistant_entry(value: &Value, meta: Option<&BlockMeta>) -> TranscriptAssistant {
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let thoughts = value
+        .get("thoughts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let meta_subagent = meta.and_then(|m| m.subagent.as_ref());
+    let tools = value
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|item| decode_tool(item, meta_subagent))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let approvals = value
+        .get("approvals")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    Some(TranscriptApproval {
+                        title: item.get("title")?.as_str()?.to_owned(),
+                        disposition: decode_disposition(item.get("disposition")?.as_str()?),
+                    })
                 })
-                .unwrap_or_default();
-            let approvals = value
-                .get("approvals")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            Some(TranscriptApproval {
-                                title: item.get("title")?.as_str()?.to_owned(),
-                                disposition: decode_disposition(item.get("disposition")?.as_str()?),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let status = value
-                .get("status")
-                .and_then(Value::as_str)
-                .map_or(TurnStatus::Completed, decode_status);
-            let model = value
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let usage = value.get("usage").and_then(decode_usage);
-            Some(TranscriptEntry::Assistant(Box::new(TranscriptAssistant {
-                text,
-                thoughts,
-                tools,
-                approvals,
-                status,
-                model,
-                usage,
-            })))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .map_or(TurnStatus::Completed, decode_status);
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let usage = value.get("usage").and_then(decode_usage);
+
+    let mut blocks = Vec::new();
+    if let Some(raw_blocks) = value.get("blocks").and_then(Value::as_array) {
+        for raw_block in raw_blocks {
+            if let Some(block) = decode_explicit_block(raw_block) {
+                blocks.push(block);
+            }
         }
+    } else if let Some(meta) = meta {
+        for thought in &thoughts {
+            blocks.push(TranscriptBlock::Thought {
+                text: thought.clone(),
+            });
+        }
+        for tool in &tools {
+            blocks.push(TranscriptBlock::Tool(tool.clone()));
+        }
+        for appr in &approvals {
+            blocks.push(TranscriptBlock::Approval(appr.clone()));
+        }
+        if !text.is_empty() {
+            blocks.push(TranscriptBlock::Text {
+                item_id: meta.text_item,
+                text: text.clone(),
+            });
+        }
+    }
+
+    let mut assistant = TranscriptAssistant {
+        text,
+        thoughts,
+        tools,
+        approvals,
+        blocks,
+        status,
+        model,
+        usage,
+    };
+    if !assistant.blocks.is_empty() {
+        sync_flat_fields_from_blocks(&mut assistant);
+    }
+    assistant
+}
+
+fn decode_explicit_block(value: &Value) -> Option<TranscriptBlock> {
+    match value.get("kind")?.as_str()? {
+        "thought" => Some(TranscriptBlock::Thought {
+            text: value.get("text")?.as_str()?.to_owned(),
+        }),
+        "tool" => Some(TranscriptBlock::Tool(decode_tool(value, None))),
+        "approval" => Some(TranscriptBlock::Approval(TranscriptApproval {
+            title: value.get("title")?.as_str()?.to_owned(),
+            disposition: decode_disposition(value.get("disposition")?.as_str()?),
+        })),
+        "text" => Some(TranscriptBlock::Text {
+            item_id: value
+                .get("itemId")
+                .or_else(|| value.get("item_id"))
+                .and_then(Value::as_u64),
+            text: value.get("text")?.as_str()?.to_owned(),
+        }),
         _ => None,
     }
+}
+
+fn merge_assistant_segment(target: &mut TranscriptAssistant, next: TranscriptAssistant) {
+    target.blocks.extend(next.blocks);
+    target.status = next.status;
+    if next.model.is_some() {
+        target.model = next.model;
+    }
+    if next.usage.is_some() {
+        target.usage = next.usage;
+    }
+    sync_flat_fields_from_blocks(target);
 }
 
 fn encode_origin(origin: TurnOrigin) -> &'static str {

@@ -139,6 +139,25 @@ button.stop-action:hover {
   opacity: 0.74;
 }
 
+button.workspace-collapse-btn {
+  min-width: 20px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  opacity: 0.62;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+button.workspace-collapse-btn:hover,
+button.workspace-collapse-btn:focus-visible {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.07);
+}
+
+.workspace-collapse-spacer {
+  min-width: 20px;
+}
+
 button.workspace-add-btn,
 button.workspace-history-btn {
   min-width: 28px;
@@ -204,8 +223,12 @@ button.history-pop-item:hover {
 }
 
 .session-row {
-  margin-left: 10px;
+  margin-left: 20px;
   margin-top: 1px;
+}
+
+.session-row.exited-session .session-name {
+  opacity: 0.64;
 }
 
 .session-row.selected-session {
@@ -219,25 +242,23 @@ button.history-pop-item:hover {
 
 .session-row.selected-session .session-name {
   font-weight: 600;
-}
-
-/* Nested child sessions (L3 / VERIFY / Handoff) with indent guide */
-.child-sessions-group {
-  margin-left: 20px;
-  padding-left: 8px;
-  margin-top: 2px;
-  margin-bottom: 2px;
-  border-left: 1px solid alpha(currentColor, 0.11);
-}
-
-.child-sessions-group .session-row.child-session {
-  margin-left: 0;
+  opacity: 1.0;
 }
 
 .batch-row {
+  margin-left: 16px;
   margin-top: 2px;
   padding: 2px 4px;
-  font-size: 0.90em;
+  font-size: 0.92em;
+}
+
+.batch-title {
+  font-weight: 500;
+}
+
+.batch-progress {
+  font-size: 0.82em;
+  opacity: 0.62;
 }
 
 .batch-children {
@@ -247,21 +268,24 @@ button.history-pop-item:hover {
   border-left: 1px solid alpha(currentColor, 0.10);
 }
 
+.batch-children .session-row {
+  margin-left: 0;
+}
+
+.lock-icon {
+  opacity: 0.58;
+}
+
 /* Micro-pill session status badges */
 .status-pill {
-  padding: 2px 7px;
+  padding: 1px 6px;
   border-radius: 999px;
   background-color: alpha(currentColor, 0.07);
 }
 
 .status-pill-text {
-  font-size: 0.78em;
+  font-size: 0.76em;
   font-weight: 600;
-}
-
-.status-pill.running {
-  background-color: alpha(@success_color, 0.14);
-  color: @success_color;
 }
 
 .status-pill.attention {
@@ -270,20 +294,20 @@ button.history-pop-item:hover {
   color: @warning_color;
 }
 
-.status-pill.inactive {
-  background-color: alpha(currentColor, 0.07);
-  color: alpha(currentColor, 0.62);
-}
-
 .lamp {
-  min-width: 6px;
-  min-height: 6px;
+  min-width: 7px;
+  min-height: 7px;
   border-radius: 999px;
   background-color: alpha(currentColor, 0.45);
 }
 
 .lamp.running {
-  background-color: @success_color;
+  background-color: @accent_color;
+}
+
+.lamp.ready {
+  background-color: transparent;
+  border: 1.5px solid alpha(currentColor, 0.48);
 }
 
 .lamp.attention {
@@ -291,7 +315,7 @@ button.history-pop-item:hover {
 }
 
 .lamp.inactive {
-  background-color: alpha(currentColor, 0.42);
+  background-color: alpha(@window_fg_color, 0.30);
 }
 
 .inbox-badge {
@@ -301,59 +325,6 @@ button.history-pop-item:hover {
   border-radius: 999px;
   background-color: alpha(@accent_bg_color, 0.18);
   color: @accent_color;
-}
-
-/* Ledger task rows under workspace */
-.task-group {
-  margin-left: 10px;
-  margin-top: 3px;
-}
-
-.task-group.has-sessions {
-  margin-top: 7px;
-  padding-top: 6px;
-  border-top: 1px solid alpha(currentColor, 0.07);
-}
-
-.task-row {
-  padding: 4px 8px;
-  border-radius: 7px;
-}
-
-.task-name {
-  font-size: 0.89em;
-  opacity: 0.82;
-}
-
-.task-pill {
-  font-size: 0.76em;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background-color: alpha(currentColor, 0.07);
-  color: alpha(currentColor, 0.66);
-}
-
-.task-pill.running {
-  background-color: alpha(@success_color, 0.13);
-  color: @success_color;
-}
-
-.task-pill.attention {
-  background-color: alpha(@warning_color, 0.18);
-  color: @warning_color;
-}
-
-.task-pill.completed {
-  background-color: alpha(@accent_bg_color, 0.12);
-  color: @accent_color;
-}
-
-.task-sign-btn {
-  min-width: 24px;
-  min-height: 24px;
-  padding: 2px;
-  border-radius: 6px;
 }
 
 /* Sidebar footer */
@@ -374,7 +345,11 @@ button.footer-btn:hover {
   background-color: alpha(currentColor, 0.06);
 }
 
-/* Warning / dispatch / conflict rounded info cards */
+/* Warning / dispatch / receipt / sign-off / conflict rounded info cards */
+.governance-notices {
+  margin-bottom: 6px;
+}
+
 .notice,
 .conflict-card {
   border-radius: 10px;
@@ -382,14 +357,27 @@ button.footer-btn:hover {
   border: 1px solid alpha(@warning_color, 0.35);
 }
 
+.notice.notice-receipt {
+  background-color: alpha(@accent_bg_color, 0.10);
+  border-color: alpha(@accent_bg_color, 0.30);
+}
+
+.notice-accent-icon {
+  color: @accent_color;
+}
+
 .notice {
-  padding: 10px 12px;
-  margin-bottom: 6px;
+  padding: 9px 11px;
 }
 
 .notice-title {
   font-weight: 600;
-  font-size: 0.92em;
+  font-size: 0.91em;
+}
+
+.notice-subtitle {
+  font-size: 0.81em;
+  opacity: 0.72;
 }
 
 .conflict-card {
@@ -811,11 +799,188 @@ button.chat-gov-toggle:hover {
   line-height: 1.42;
 }
 
-/* Collapsible trace group, thought rows, and tool rows */
+/* Collapsible trace group, thought rows, tool rows, subagent cards, plan bar */
+.chat-truncated-strip {
+  padding: 5px 10px;
+  border-radius: 8px;
+  background-color: alpha(currentColor, 0.045);
+  border: 1px solid alpha(currentColor, 0.09);
+}
+
+.chat-truncated-icon {
+  opacity: 0.62;
+}
+
+.chat-truncated-text {
+  font-size: 0.84em;
+  opacity: 0.72;
+}
+
 .chat-trace-group {
   border-left: 2px solid alpha(currentColor, 0.14);
   padding-left: 10px;
   margin: 2px 0 4px;
+}
+
+.chat-trace-group.single-step {
+  border-left: none;
+  padding-left: 0;
+  margin: 0;
+}
+
+.chat-tool-status {
+  font-size: 0.78em;
+  font-weight: 500;
+  margin-left: 6px;
+}
+
+.chat-tool-status.neutral {
+  opacity: 0.62;
+}
+
+.chat-tool-status.running {
+  color: @accent_color;
+}
+
+.chat-tool-status.error {
+  color: @destructive_color;
+}
+
+.chat-subagent-card {
+  background-color: alpha(currentColor, 0.038);
+  border: 1px solid alpha(currentColor, 0.12);
+  border-radius: 10px;
+  padding: 6px 9px;
+}
+
+button.chat-subagent-toggle {
+  min-height: 26px;
+  padding: 2px 4px;
+  border-radius: 7px;
+}
+
+button.chat-subagent-toggle:hover {
+  background-color: alpha(currentColor, 0.05);
+}
+
+.chat-subagent-icon {
+  color: @accent_color;
+  opacity: 0.85;
+}
+
+.chat-subagent-title {
+  font-size: 0.88em;
+  font-weight: 600;
+}
+
+.chat-subagent-tag {
+  font-family: monospace;
+  font-size: 0.76em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.07);
+  opacity: 0.78;
+}
+
+.chat-subagent-body {
+  padding-top: 6px;
+  border-top: 1px solid alpha(currentColor, 0.08);
+}
+
+.chat-subagent-section {
+  font-size: 0.80em;
+  font-weight: 600;
+  opacity: 0.72;
+}
+
+.chat-subagent-text {
+  font-size: 0.86em;
+  line-height: 1.38;
+  padding: 8px 10px;
+}
+
+.chat-plan-bar {
+  margin: 0 16px 6px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  background-color: alpha(currentColor, 0.036);
+  border: 1px solid alpha(currentColor, 0.11);
+}
+
+button.chat-plan-toggle {
+  min-height: 26px;
+  padding: 2px 4px;
+  border-radius: 7px;
+}
+
+button.chat-plan-toggle:hover {
+  background-color: alpha(currentColor, 0.05);
+}
+
+.chat-plan-icon {
+  color: @accent_color;
+  opacity: 0.84;
+}
+
+.chat-plan-title {
+  font-size: 0.84em;
+  font-weight: 600;
+}
+
+.chat-plan-count {
+  font-size: 0.80em;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: alpha(@accent_bg_color, 0.14);
+  color: @accent_color;
+}
+
+.chat-plan-current {
+  font-size: 0.84em;
+  opacity: 0.74;
+}
+
+.chat-plan-body {
+  padding: 4px 4px 2px;
+  border-top: 1px solid alpha(currentColor, 0.08);
+}
+
+.chat-plan-explanation {
+  font-size: 0.82em;
+  opacity: 0.72;
+  padding: 2px 4px;
+}
+
+.chat-plan-step {
+  padding: 2px 4px;
+}
+
+.chat-plan-step-icon.plan-pending,
+.chat-plan-step-icon.plan-skipped {
+  opacity: 0.56;
+}
+
+.chat-plan-step-icon.plan-in-progress {
+  color: @warning_color;
+}
+
+.chat-plan-step-icon.plan-completed {
+  color: @success_color;
+}
+
+.chat-plan-step-icon.plan-failed {
+  color: @destructive_color;
+}
+
+.chat-plan-step-text {
+  font-size: 0.85em;
+  line-height: 1.36;
+  opacity: 0.84;
+}
+
+.chat-plan-step-text.completed {
+  opacity: 0.64;
 }
 
 button.chat-trace-toggle,

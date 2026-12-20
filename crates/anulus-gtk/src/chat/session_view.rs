@@ -1,24 +1,28 @@
 use super::{
     cards::{
         ApprovalDecisionCallback, AssistantTurnCard, GovernanceCard, OpenLocationCallback,
-        UserBubble,
+        PlanChecklistBar, UserBubble,
     },
     composer::{ChatComposer, ComposerCallbacks, SubmittedDraft, is_unmodified_escape},
-    errors::{LocalizedError, localize_host_error, localize_runtime_error},
+    errors::{
+        LocalizedError, localize_host_error_with_filter, localize_runtime_error_with_filter,
+    },
     transcript::{self, TranscriptAssistant, TranscriptEntry},
 };
 use crate::{
     i18n::{Key, text},
+    prefs::UiPrefsStore,
     window::clear,
-    worker::{Outcome, Worker},
+    worker::{Outcome, Worker, sanitize_credentials_in_error},
 };
 use anulus_core::{
     HostSessionEvent, ProtocolPermissionMode, QueuedUserTurn, SessionOverview, TurnOrigin,
     agent::{
         AgentEvent, ApprovalDecision, ApprovalId, Capabilities, EngineSessionId, ExitOutcome,
-        PermissionMode, ReplayedEntry, RuntimeError, SessionControls, SessionState, TurnId,
-        TurnStatus, TurnUsage,
+        PermissionMode, PlanEntry, ReplayedEntry, RuntimeError, SessionControls, SessionState,
+        SubagentInfo, ToolUpdate, TurnId, TurnStatus, TurnUsage,
     },
+    orchestrator::RuntimeOutputFilter,
 };
 use gtk4::{gdk, glib, pango, prelude::*};
 use libadwaita as adw;
@@ -44,6 +48,18 @@ pub struct RetryTarget {
 }
 
 #[derive(Clone)]
+pub struct ChatSessionInit {
+    pub session_id: String,
+    pub engine: String,
+    pub cwd: PathBuf,
+    pub home: PathBuf,
+    pub job_id: Option<String>,
+    pub requested_model: Option<String>,
+    pub is_resumed: bool,
+    pub ui_prefs: Rc<UiPrefsStore>,
+}
+
+#[derive(Clone)]
 pub struct ChatSessionCallbacks {
     pub on_open: OpenLocationCallback,
     pub on_resume: ResumeSessionCallback,
@@ -60,6 +76,55 @@ impl ChatSessionCallbacks {
             on_retry: Rc::new(|_| {}),
             on_toast: Rc::new(|_| {}),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TimelineBottomTracking {
+    stick_to_bottom: bool,
+    last_value: f64,
+    last_upper: f64,
+}
+
+impl Default for TimelineBottomTracking {
+    fn default() -> Self {
+        Self {
+            stick_to_bottom: true,
+            last_value: 0.0,
+            last_upper: 0.0,
+        }
+    }
+}
+
+impl TimelineBottomTracking {
+    pub fn is_sticky(&self) -> bool {
+        self.stick_to_bottom
+    }
+
+    pub fn is_at_bottom(val: f64, page: f64, upper: f64) -> bool {
+        upper <= page + 4.0 || val + page >= upper - 32.0
+    }
+
+    pub fn on_programmatic_scroll(&mut self, val: f64, upper: f64) {
+        self.last_value = val;
+        self.last_upper = upper;
+    }
+
+    pub fn on_force_bottom(&mut self) {
+        self.stick_to_bottom = true;
+    }
+
+    pub fn on_value_changed(&mut self, val: f64, page: f64, upper: f64) {
+        if Self::is_at_bottom(val, page, upper) {
+            self.stick_to_bottom = true;
+        } else if val < self.last_value - 1.0 {
+            // Only disengage sticky-bottom when the viewport actually scrolled upward away from bottom.
+            // Content growth (upper increases while val is unchanged) and collapsing cards (upper shrinks
+            // while val+page stays at upper) will not falsely disengage sticky-bottom.
+            self.stick_to_bottom = false;
+        }
+        self.last_value = val;
+        self.last_upper = upper;
     }
 }
 
@@ -85,17 +150,25 @@ enum LiveStreamState {
 pub struct ChatSessionView {
     pub widget: gtk4::Box,
     session_id: String,
+    engine: RefCell<String>,
     cwd: PathBuf,
     home: PathBuf,
     worker: Worker,
+    ui_prefs: Rc<UiPrefsStore>,
+    is_dispatched_job: Cell<bool>,
+    is_resumed: Cell<bool>,
+    explicit_requested_model: RefCell<Option<String>>,
     error_banner: gtk4::Box,
     error_label: gtk4::Label,
     retry_banner_btn: gtk4::Button,
+    error_banner_retryable: Cell<bool>,
     waiting_strip: gtk4::Box,
     scroll: gtk4::ScrolledWindow,
     messages_box: gtk4::Box,
+    truncated_strip: gtk4::Box,
     welcome_box: gtk4::Box,
     welcome_label: gtk4::Label,
+    plan_bar: Rc<PlanChecklistBar>,
     queued_panel: gtk4::Box,
     queued_list: gtk4::Box,
     system_queued_bar: gtk4::Box,
@@ -109,6 +182,9 @@ pub struct ChatSessionView {
     restored_cards: RefCell<Vec<Rc<AssistantTurnCard>>>,
     turn_usage: RefCell<BTreeMap<TurnId, TurnUsage>>,
     timeline: RefCell<Vec<TimelineItem>>,
+    applied_submitted_turns: RefCell<BTreeSet<TurnId>>,
+    completed_turns: RefCell<BTreeSet<TurnId>>,
+    latest_plan_turn: Cell<Option<TurnId>>,
     active_turn: Cell<Option<TurnId>>,
     pending_approvals: RefCell<BTreeSet<ApprovalId>>,
     user_bubbles: RefCell<Vec<UserBubble>>,
@@ -129,15 +205,17 @@ pub struct ChatSessionView {
     had_retryable_error: Cell<bool>,
     restored_history: Cell<bool>,
     acp_replay_checked: Cell<bool>,
+    user_selected_controls: Cell<bool>,
+    applied_engine_prefs: Cell<bool>,
+    restoring_prefs_in_flight: Cell<bool>,
+    pending_pref_restore: Cell<bool>,
     transcript_dirty: Cell<bool>,
     transcript_version: Cell<u64>,
     dark: Cell<bool>,
     content_width: Cell<f64>,
-    sticky_bottom: Cell<bool>,
+    bottom_tracking: RefCell<TimelineBottomTracking>,
     suppressing_scroll: Cell<bool>,
     scroll_pending: Cell<bool>,
-    last_scroll_value: Cell<f64>,
-    last_scroll_upper: Cell<f64>,
     poll_source: RefCell<Option<glib::SourceId>>,
     resize_source: RefCell<Option<glib::SourceId>>,
     scroll_confirm_source: RefCell<Option<glib::SourceId>>,
@@ -149,11 +227,33 @@ pub struct ChatSessionView {
 }
 
 impl ChatSessionView {
+    #[cfg(test)]
     pub fn new(
         worker: &Worker,
         session_id: String,
         cwd: PathBuf,
         home: PathBuf,
+        callbacks: ChatSessionCallbacks,
+    ) -> Rc<Self> {
+        Self::new_with_init(
+            worker,
+            ChatSessionInit {
+                session_id,
+                engine: String::new(),
+                cwd,
+                home,
+                job_id: None,
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: Rc::new(UiPrefsStore::in_memory()),
+            },
+            callbacks,
+        )
+    }
+
+    pub fn new_with_init(
+        worker: &Worker,
+        init: ChatSessionInit,
         callbacks: ChatSessionCallbacks,
     ) -> Rc<Self> {
         let dark = adw::StyleManager::default().is_dark();
@@ -163,7 +263,7 @@ impl ChatSessionView {
         widget.set_hexpand(true);
         widget.set_vexpand(true);
 
-        // Dismissible inline error banner with humanized copy and conditional Retry button.
+        // Dismissible inline error banner with humanized copy, compact detail summary, and conditional Retry button.
         let error_banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         error_banner.add_css_class("chat-error-banner");
         let error_icon = gtk4::Image::from_icon_name("dialog-error-symbolic");
@@ -216,6 +316,24 @@ impl ChatSessionView {
         messages_box.set_hexpand(true);
         messages_box.set_vexpand(true);
 
+        let truncated_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        truncated_strip.add_css_class("chat-truncated-strip");
+        truncated_strip.set_hexpand(true);
+        let truncated_icon = gtk4::Image::from_icon_name("document-open-recent-symbolic");
+        truncated_icon.set_pixel_size(14);
+        truncated_icon.add_css_class("chat-truncated-icon");
+        truncated_icon.set_valign(gtk4::Align::Center);
+        let truncated_label = gtk4::Label::new(Some(text(Key::ChatTranscriptTruncatedNotice)));
+        truncated_label.add_css_class("chat-truncated-text");
+        truncated_label.set_xalign(0.0);
+        truncated_label.set_hexpand(true);
+        truncated_label.set_wrap(true);
+        truncated_label.set_wrap_mode(pango::WrapMode::WordChar);
+        truncated_strip.append(&truncated_icon);
+        truncated_strip.append(&truncated_label);
+        truncated_strip.set_visible(false);
+        messages_box.append(&truncated_strip);
+
         let welcome_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         welcome_box.add_css_class("chat-welcome");
         welcome_box.set_vexpand(true);
@@ -249,6 +367,16 @@ impl ChatSessionView {
             .build();
         scroll.add_css_class("chat-scroll");
         widget.append(&scroll);
+
+        // Collapsible real-time plan checklist bar directly above queued turns / composer.
+        let plan_bar = PlanChecklistBar::new();
+        let plan_clamp = adw::Clamp::builder()
+            .maximum_size(820)
+            .tightening_threshold(600)
+            .hexpand(true)
+            .child(&plan_bar.widget)
+            .build();
+        widget.append(&plan_clamp);
 
         // Clamped queued user turns strip directly above the composer card.
         let queued_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -401,20 +529,35 @@ impl ChatSessionView {
         composer.set_output_filter(worker.output_filter());
         widget.append(&composer.widget);
 
+        let requested_model = init
+            .requested_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+
         let view = Rc::new(Self {
             widget,
-            session_id,
-            cwd,
-            home,
+            session_id: init.session_id,
+            engine: RefCell::new(init.engine),
+            cwd: init.cwd,
+            home: init.home,
             worker: worker.clone(),
+            ui_prefs: init.ui_prefs,
+            is_dispatched_job: Cell::new(init.job_id.is_some()),
+            is_resumed: Cell::new(init.is_resumed),
+            explicit_requested_model: RefCell::new(requested_model),
             error_banner,
             error_label,
             retry_banner_btn,
+            error_banner_retryable: Cell::new(false),
             waiting_strip,
             scroll,
             messages_box,
+            truncated_strip,
             welcome_box,
             welcome_label,
+            plan_bar,
             queued_panel,
             queued_list,
             system_queued_bar,
@@ -428,6 +571,9 @@ impl ChatSessionView {
             restored_cards: RefCell::new(Vec::new()),
             turn_usage: RefCell::new(BTreeMap::new()),
             timeline: RefCell::new(Vec::new()),
+            applied_submitted_turns: RefCell::new(BTreeSet::new()),
+            completed_turns: RefCell::new(BTreeSet::new()),
+            latest_plan_turn: Cell::new(None),
             active_turn: Cell::new(None),
             pending_approvals: RefCell::new(BTreeSet::new()),
             user_bubbles: RefCell::new(Vec::new()),
@@ -448,15 +594,17 @@ impl ChatSessionView {
             had_retryable_error: Cell::new(false),
             restored_history: Cell::new(false),
             acp_replay_checked: Cell::new(false),
+            user_selected_controls: Cell::new(false),
+            applied_engine_prefs: Cell::new(false),
+            restoring_prefs_in_flight: Cell::new(false),
+            pending_pref_restore: Cell::new(false),
             transcript_dirty: Cell::new(false),
             transcript_version: Cell::new(0),
             dark: Cell::new(dark),
             content_width: Cell::new(640.0),
-            sticky_bottom: Cell::new(true),
+            bottom_tracking: RefCell::new(TimelineBottomTracking::default()),
             suppressing_scroll: Cell::new(false),
             scroll_pending: Cell::new(false),
-            last_scroll_value: Cell::new(0.0),
-            last_scroll_upper: Cell::new(0.0),
             poll_source: RefCell::new(None),
             resize_source: RefCell::new(None),
             scroll_confirm_source: RefCell::new(None),
@@ -496,9 +644,6 @@ impl ChatSessionView {
             }
         ));
 
-        // Scoped Bubble-phase Esc controller on this ChatSessionView subtree only:
-        // handles Esc when focus is on messages, approvals, copy button, or send/stop button,
-        // and never intercepts right-pane editor, header bar, popovers, or dialogs.
         let view_keys = gtk4::EventControllerKey::new();
         view_keys.set_propagation_phase(gtk4::PropagationPhase::Bubble);
         view_keys.connect_key_pressed(glib::clone!(
@@ -562,20 +707,14 @@ impl ChatSessionView {
                 let page = adj.page_size();
                 let upper = adj.upper();
                 if this.suppressing_scroll.get() {
-                    this.last_scroll_value.set(val);
-                    this.last_scroll_upper.set(upper);
+                    this.bottom_tracking
+                        .borrow_mut()
+                        .on_programmatic_scroll(val, upper);
                     return;
                 }
-                let prev_val = this.last_scroll_value.get();
-                let prev_upper = this.last_scroll_upper.get();
-                let at_bottom = upper <= page + 1.0 || val + page >= upper - 32.0;
-                if at_bottom {
-                    this.sticky_bottom.set(true);
-                } else if val < prev_val - 0.5 || (upper - prev_upper).abs() < 1.0 {
-                    this.sticky_bottom.set(false);
-                }
-                this.last_scroll_value.set(val);
-                this.last_scroll_upper.set(upper);
+                this.bottom_tracking
+                    .borrow_mut()
+                    .on_value_changed(val, page, upper);
             }
         ));
         vadj.connect_upper_notify(glib::clone!(
@@ -644,14 +783,86 @@ impl ChatSessionView {
                         if let Some(raw) = transcript_json {
                             this.restore_from_transcript_json(&raw);
                         }
-                        for event in history {
-                            this.apply_event(event);
-                        }
+                        this.apply_initial_events(history);
                         this.start_polling(receiver);
                     }
                 }
             ),
         );
+    }
+
+    pub fn apply_initial_events(self: &Rc<Self>, events: Vec<HostSessionEvent>) {
+        let mut duplicate_approvals = BTreeSet::new();
+        if self.restored_history.get() && !self.is_resumed.get() {
+            let stored: Vec<((TurnOrigin, String), bool)> = {
+                let timeline = self.timeline.borrow();
+                let mut rows = Vec::new();
+                for (index, item) in timeline.iter().enumerate() {
+                    let submission = match item {
+                        TimelineItem::User(text) => (TurnOrigin::User, text.clone()),
+                        TimelineItem::Governance(origin, text) => (*origin, text.clone()),
+                        TimelineItem::RestoredAssistant(_) | TimelineItem::LiveAssistant(_) => {
+                            continue;
+                        }
+                    };
+                    let has_reply = matches!(
+                        timeline.get(index + 1),
+                        Some(TimelineItem::RestoredAssistant(_))
+                    );
+                    rows.push((submission, has_reply));
+                }
+                rows
+            };
+            let backlog: Vec<(TurnId, (TurnOrigin, String))> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HostSessionEvent::TurnSubmitted { turn, text, origin } => {
+                        Some((*turn, (*origin, text.clone())))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut overlap = stored.len().min(backlog.len());
+            while overlap > 0 {
+                let stored_tail = &stored[stored.len() - overlap..];
+                let backlog_head = &backlog[..overlap];
+                if stored_tail
+                    .iter()
+                    .zip(backlog_head.iter())
+                    .all(|((s_sub, _), (_, b_sub))| s_sub == b_sub)
+                {
+                    break;
+                }
+                overlap -= 1;
+            }
+            for ((_, has_reply), (turn_id, _)) in stored[stored.len() - overlap..]
+                .iter()
+                .zip(backlog[..overlap].iter())
+            {
+                self.applied_submitted_turns.borrow_mut().insert(*turn_id);
+                if *has_reply {
+                    self.completed_turns.borrow_mut().insert(*turn_id);
+                }
+            }
+        }
+
+        for event in events {
+            match &event {
+                HostSessionEvent::Agent(AgentEvent::ApprovalRequested(request))
+                    if self.completed_turns.borrow().contains(&request.turn) =>
+                {
+                    duplicate_approvals.insert(request.id);
+                    continue;
+                }
+                HostSessionEvent::Agent(AgentEvent::ApprovalResolved { id, .. })
+                    if duplicate_approvals.contains(id) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            self.apply_event(event);
+        }
     }
 
     fn start_polling(self: &Rc<Self>, receiver: Receiver<HostSessionEvent>) {
@@ -679,6 +890,9 @@ impl ChatSessionView {
     }
 
     pub fn restore_from_transcript_json(self: &Rc<Self>, raw: &str) -> bool {
+        if transcript::transcript_is_truncated(raw) {
+            self.truncated_strip.set_visible(true);
+        }
         let entries = transcript::deserialize_transcript(raw);
         if entries.is_empty() {
             return false;
@@ -693,7 +907,16 @@ impl ChatSessionView {
         if self.restored_history.get() {
             return false;
         }
-        let entries = transcript::from_replayed_entries(replayed);
+        let mut scrubbed = replayed.to_vec();
+        if let Some(filter) = self.worker.output_filter() {
+            crate::worker::scrub_replayed_entries(&mut scrubbed, &filter);
+        }
+        for entry in &mut scrubbed {
+            if let Some(sub) = entry.subagent.as_mut() {
+                sanitize_subagent_in_place(sub, None);
+            }
+        }
+        let entries = transcript::from_replayed_entries(&scrubbed);
         if entries.is_empty() {
             return false;
         }
@@ -794,7 +1017,7 @@ impl ChatSessionView {
         );
     }
 
-    fn refresh_controls_from_host(self: &Rc<Self>) {
+    fn refresh_controls_from_host(self: &Rc<Self>, trigger_restore: bool) {
         let id = self.session_id.clone();
         self.worker.call(
             move |state| state.session_controls(&id),
@@ -803,14 +1026,16 @@ impl ChatSessionView {
                 self,
                 move |controls| {
                     if let Some(controls) = controls {
-                        this.apply_controls(controls);
+                        this.apply_controls(controls, trigger_restore);
+                    } else if trigger_restore {
+                        this.maybe_restore_preferred_controls();
                     }
                 }
             ),
         );
     }
 
-    fn apply_controls(&self, mut controls: SessionControls) {
+    fn apply_controls(self: &Rc<Self>, mut controls: SessionControls, trigger_restore: bool) {
         let filter = self.worker.output_filter();
         if let Some(filter) = filter.as_deref() {
             crate::worker::scrub_controls(&mut controls, filter);
@@ -821,6 +1046,186 @@ impl ChatSessionView {
         }
         let fallback = self.fallback_model.borrow().clone();
         self.composer.set_controls(&controls, fallback.as_deref());
+        if trigger_restore {
+            self.maybe_restore_preferred_controls();
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        !self.exited.get()
+            && !matches!(
+                self.session_state.get(),
+                SessionState::Starting
+                    | SessionState::Handshaking
+                    | SessionState::Opening
+                    | SessionState::Closing
+                    | SessionState::Exited
+            )
+    }
+
+    fn is_busy(&self) -> bool {
+        !self.exited.get()
+            && matches!(
+                self.session_state.get(),
+                SessionState::Running | SessionState::AwaitingApproval | SessionState::Cancelling
+            )
+    }
+
+    pub fn maybe_restore_preferred_controls(self: &Rc<Self>) {
+        if self.exited.get()
+            || self.is_dispatched_job.get()
+            || self.user_selected_controls.get()
+            || self.applied_engine_prefs.get()
+            || self.restoring_prefs_in_flight.get()
+        {
+            return;
+        }
+        let engine = self.engine.borrow().trim().to_owned();
+        if engine.is_empty() {
+            return;
+        }
+        let controls = self.controls.borrow().clone();
+        if controls.models.is_empty() && controls.thought_levels.is_empty() {
+            return;
+        }
+        let Some(pref) = self.ui_prefs.engine_controls(&engine) else {
+            self.applied_engine_prefs.set(true);
+            self.pending_pref_restore.set(false);
+            return;
+        };
+
+        let explicit_model = self.explicit_requested_model.borrow().clone();
+        let allow_engine_model = explicit_model.is_none();
+        let saved_model = if allow_engine_model {
+            pref.model_id.as_deref()
+        } else {
+            None
+        };
+        let saved_thought = pref.thought_level_id.as_deref();
+
+        let target_model = saved_model
+            .filter(|id| {
+                controls.models.iter().any(|opt| opt.id == *id)
+                    && controls.current_model_id.as_deref() != Some(*id)
+            })
+            .map(str::to_owned);
+        let target_thought = saved_thought
+            .filter(|id| {
+                controls.thought_levels.iter().any(|opt| opt.id == *id)
+                    && controls.current_thought_level_id.as_deref() != Some(*id)
+            })
+            .map(str::to_owned);
+
+        let waiting_for_catalog = (saved_model.is_some() && controls.models.is_empty())
+            || (saved_thought.is_some() && controls.thought_levels.is_empty());
+
+        if target_model.is_none() && target_thought.is_none() {
+            if waiting_for_catalog {
+                self.pending_pref_restore.set(true);
+            } else {
+                self.applied_engine_prefs.set(true);
+                self.pending_pref_restore.set(false);
+            }
+            return;
+        }
+
+        if !self.is_ready() || self.is_busy() {
+            self.pending_pref_restore.set(true);
+            return;
+        }
+
+        self.pending_pref_restore.set(false);
+        self.restoring_prefs_in_flight.set(true);
+
+        let sid = self.session_id.clone();
+        if let Some(model_id) = target_model {
+            let target_model_clone = model_id.clone();
+            self.worker.call::<Outcome<Option<SessionControls>>>(
+                move |state| {
+                    let host = state.host()?;
+                    host.set_session_model(&sid, target_model_clone)
+                        .map_err(|error| state.error(error))?;
+                    Ok(state.session_controls(&sid))
+                },
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |result| {
+                        this.restoring_prefs_in_flight.set(false);
+                        match result {
+                            Ok(fetched) => {
+                                if let Some(next_controls) = fetched {
+                                    this.apply_controls(next_controls, false);
+                                } else {
+                                    this.controls.borrow_mut().current_model_id =
+                                        Some(model_id.clone());
+                                    let controls = this.controls.borrow().clone();
+                                    let fallback = this.fallback_model.borrow().clone();
+                                    this.composer.set_controls(&controls, fallback.as_deref());
+                                }
+                                // Re-run so saved thought_level applies against updated model catalog.
+                                this.maybe_restore_preferred_controls();
+                            }
+                            Err(error) => {
+                                if is_transient_restore_error(&error) {
+                                    this.pending_pref_restore.set(true);
+                                } else {
+                                    this.applied_engine_prefs.set(true);
+                                }
+                            }
+                        }
+                    }
+                ),
+            );
+        } else if let Some(level_id) = target_thought {
+            let level_clone = level_id.clone();
+            self.worker.call::<Outcome<Option<SessionControls>>>(
+                move |state| {
+                    let host = state.host()?;
+                    host.set_session_thought_level(&sid, level_clone)
+                        .map_err(|error| state.error(error))?;
+                    Ok(state.session_controls(&sid))
+                },
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |result| {
+                        this.restoring_prefs_in_flight.set(false);
+                        match result {
+                            Ok(fetched) => {
+                                if let Some(next_controls) = fetched {
+                                    this.apply_controls(next_controls, false);
+                                } else {
+                                    this.controls.borrow_mut().current_thought_level_id =
+                                        Some(level_id.clone());
+                                    let controls = this.controls.borrow().clone();
+                                    let fallback = this.fallback_model.borrow().clone();
+                                    this.composer.set_controls(&controls, fallback.as_deref());
+                                }
+                                this.applied_engine_prefs.set(true);
+                                this.pending_pref_restore.set(false);
+                            }
+                            Err(error) => {
+                                if is_transient_restore_error(&error) {
+                                    this.pending_pref_restore.set(true);
+                                } else {
+                                    this.applied_engine_prefs.set(true);
+                                }
+                            }
+                        }
+                    }
+                ),
+            );
+        } else {
+            self.restoring_prefs_in_flight.set(false);
+        }
+    }
+
+    fn begin_plan_turn(&self, turn: TurnId) {
+        if self.latest_plan_turn.get().is_none_or(|last| turn > last) {
+            self.latest_plan_turn.set(Some(turn));
+            self.plan_bar.clear();
+        }
     }
 
     pub fn apply_event(self: &Rc<Self>, event: HostSessionEvent) {
@@ -830,6 +1235,10 @@ impl ChatSessionView {
                 text: content,
                 origin,
             } => {
+                if !self.applied_submitted_turns.borrow_mut().insert(turn) {
+                    return;
+                }
+                self.begin_plan_turn(turn);
                 self.welcome_box.set_visible(false);
                 if origin == TurnOrigin::User {
                     let bubble = UserBubble::new(
@@ -842,7 +1251,7 @@ impl ChatSessionView {
                     self.messages_box.append(&bubble.widget);
                     self.user_bubbles.borrow_mut().push(bubble);
                     self.timeline.borrow_mut().push(TimelineItem::User(content));
-                    self.sticky_bottom.set(true);
+                    self.bottom_tracking.borrow_mut().on_force_bottom();
                 } else {
                     let card = GovernanceCard::new(
                         origin,
@@ -908,13 +1317,18 @@ impl ChatSessionView {
                 self.welcome_label.set_text(text(Key::ChatWelcomeHint));
                 self.refresh_exited_bar();
                 self.refresh_queued_visibility();
-                self.refresh_controls_from_host();
+                self.refresh_controls_from_host(true);
                 self.maybe_load_acp_replay();
+                self.maybe_restore_preferred_controls();
             }
             AgentEvent::ControlsUpdated(controls) => {
-                self.apply_controls(controls);
+                self.apply_controls(controls, true);
             }
             AgentEvent::TurnStarted { turn } => {
+                if self.completed_turns.borrow().contains(&turn) {
+                    return;
+                }
+                self.begin_plan_turn(turn);
                 self.welcome_box.set_visible(false);
                 self.ensure_turn_card(turn);
                 self.active_turn.set(Some(turn));
@@ -923,29 +1337,65 @@ impl ChatSessionView {
                 self.composer.set_busy(true);
                 self.scroll_to_bottom_if_sticky();
             }
-            AgentEvent::TextDelta { turn, text, .. } => {
+            AgentEvent::TextDelta { turn, item, text } => {
+                if self.completed_turns.borrow().contains(&turn) {
+                    return;
+                }
                 self.welcome_box.set_visible(false);
                 let card = self.ensure_turn_card(turn);
-                card.append_text(&text);
+                card.append_text_item(item, &text);
                 self.mark_transcript_dirty();
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ThoughtDelta { turn, item, text } => {
+                if self.completed_turns.borrow().contains(&turn) {
+                    return;
+                }
                 self.welcome_box.set_visible(false);
                 let card = self.ensure_turn_card(turn);
                 card.append_thought(item, &text);
                 self.mark_transcript_dirty();
                 self.scroll_to_bottom_if_sticky();
             }
-            AgentEvent::ToolUpdated(update) => {
+            AgentEvent::ToolUpdated(mut update) => {
+                if self.completed_turns.borrow().contains(&update.turn) {
+                    return;
+                }
+                let filter = self.worker.output_filter();
+                scrub_tool_update(&mut update, filter.as_deref());
                 self.welcome_box.set_visible(false);
                 let card = self.ensure_turn_card(update.turn);
                 card.upsert_tool(&update);
                 self.mark_transcript_dirty();
                 self.scroll_to_bottom_if_sticky();
             }
-            AgentEvent::PlanUpdated { .. } => {}
+            AgentEvent::PlanUpdated {
+                turn,
+                explanation,
+                entries,
+            } => {
+                if self.exited.get()
+                    || self.latest_plan_turn.get().is_some_and(|last| turn < last)
+                {
+                    return;
+                }
+                self.begin_plan_turn(turn);
+                let filter = self.worker.output_filter();
+                let safe_explanation = explanation.map(|raw| redact_text(&raw, filter.as_deref()));
+                let safe_entries: Vec<PlanEntry> = entries
+                    .into_iter()
+                    .map(|entry| PlanEntry {
+                        content: redact_text(&entry.content, filter.as_deref()),
+                        status: entry.status,
+                    })
+                    .collect();
+                self.plan_bar
+                    .update(safe_explanation.as_deref(), &safe_entries);
+            }
             AgentEvent::ApprovalRequested(request) => {
+                if self.completed_turns.borrow().contains(&request.turn) {
+                    return;
+                }
                 self.welcome_box.set_visible(false);
                 self.pending_approvals.borrow_mut().insert(request.id);
                 self.session_state.set(SessionState::AwaitingApproval);
@@ -986,6 +1436,9 @@ impl ChatSessionView {
                 usage,
                 resolved_model,
             } => {
+                if !self.completed_turns.borrow_mut().insert(turn) {
+                    return;
+                }
                 let recorded = self.turn_usage.borrow_mut().remove(&turn);
                 let effective_usage = usage.or(recorded);
                 let card = self.ensure_turn_card(turn);
@@ -1009,6 +1462,9 @@ impl ChatSessionView {
                     self.session_state.set(SessionState::Ready);
                 }
                 self.composer.set_busy(false);
+                if self.pending_pref_restore.get() {
+                    self.maybe_restore_preferred_controls();
+                }
                 self.mark_transcript_dirty();
                 self.persist_transcript();
                 self.scroll_to_bottom_if_sticky();
@@ -1165,6 +1621,7 @@ impl ChatSessionView {
             self.mark_transcript_dirty();
         }
         self.pending_approvals.borrow_mut().clear();
+        self.plan_bar.clear();
         self.exited.set(true);
         self.session_state.set(SessionState::Exited);
         self.abnormal_exit
@@ -1217,13 +1674,17 @@ impl ChatSessionView {
             return;
         }
         self.exited_bar.set_visible(true);
-        let show_retry = self.abnormal_exit.get() || self.had_retryable_error.get();
-        let can_resume = self.can_resume_external();
+        let dispatched = self.is_dispatched_job.get();
+        let show_retry = !dispatched && (self.abnormal_exit.get() || self.had_retryable_error.get());
+        let can_resume = !dispatched && self.can_resume_external();
         self.retry_exited_btn.set_visible(show_retry);
         self.resume_btn.set_visible(!show_retry && can_resume);
     }
 
     fn trigger_retry(&self) {
+        if self.is_dispatched_job.get() {
+            return;
+        }
         let target = RetryTarget {
             session_id: self.session_id.clone(),
             external_id: self.engine_session_id.borrow().clone(),
@@ -1233,6 +1694,19 @@ impl ChatSessionView {
     }
 
     pub fn sync_overview(self: &Rc<Self>, session: &SessionOverview) {
+        if !session.engine.trim().is_empty() && *self.engine.borrow() != session.engine {
+            *self.engine.borrow_mut() = session.engine.clone();
+        }
+        let dispatched = session.job_id.is_some();
+        if self.is_dispatched_job.replace(dispatched) != dispatched {
+            if dispatched {
+                self.retry_banner_btn.set_visible(false);
+            } else if self.error_banner.is_visible() {
+                self.retry_banner_btn
+                    .set_visible(self.error_banner_retryable.get());
+            }
+            self.refresh_exited_bar();
+        }
         let overview_exited = session.protocol.exit.is_some()
             || matches!(
                 session.protocol.state,
@@ -1352,23 +1826,48 @@ impl ChatSessionView {
         } else {
             self.refresh_exited_bar();
         }
+        self.maybe_restore_preferred_controls();
     }
 
-    fn select_model(self: &Rc<Self>, model_id: String) {
+    pub fn select_model(self: &Rc<Self>, model_id: String) {
+        self.user_selected_controls.set(true);
+        self.pending_pref_restore.set(false);
         let id = self.session_id.clone();
-        self.worker.call::<Outcome<()>>(
+        let chosen = model_id.clone();
+        self.worker.call::<Outcome<Option<SessionControls>>>(
             move |state| {
-                state
-                    .host()?
-                    .set_session_model(&id, model_id)
-                    .map_err(|error| state.error(error))
+                let host = state.host()?;
+                host.set_session_model(&id, chosen)
+                    .map_err(|error| state.error(error))?;
+                Ok(state.session_controls(&id))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |result| match result {
-                    Ok(()) => {
-                        this.refresh_controls_from_host();
+                    Ok(fetched) => {
+                        if let Some(controls) = fetched {
+                            this.apply_controls(controls, false);
+                        } else {
+                            this.controls.borrow_mut().current_model_id = Some(model_id.clone());
+                            let controls = this.controls.borrow().clone();
+                            let fallback = this.fallback_model.borrow().clone();
+                            this.composer.set_controls(&controls, fallback.as_deref());
+                        }
+                        if !this.is_dispatched_job.get() {
+                            let engine = this.engine.borrow().clone();
+                            let controls = this.controls.borrow();
+                            let saved_model = controls
+                                .current_model_id
+                                .as_deref()
+                                .unwrap_or(model_id.as_str());
+                            this.ui_prefs.save_engine_model(
+                                &engine,
+                                saved_model,
+                                controls.current_thought_level_id.as_deref(),
+                                controls.thought_levels.is_empty(),
+                            );
+                        }
                         (this.callbacks.on_toast)(text(Key::ChatSwitchedModelToast).to_owned());
                     }
                     Err(error) => this.show_host_error(&error),
@@ -1377,21 +1876,45 @@ impl ChatSessionView {
         );
     }
 
-    fn select_thought_level(self: &Rc<Self>, level_id: String) {
+    pub fn select_thought_level(self: &Rc<Self>, level_id: String) {
+        self.user_selected_controls.set(true);
+        self.pending_pref_restore.set(false);
         let id = self.session_id.clone();
-        self.worker.call::<Outcome<()>>(
+        let chosen = level_id.clone();
+        self.worker.call::<Outcome<Option<SessionControls>>>(
             move |state| {
-                state
-                    .host()?
-                    .set_session_thought_level(&id, level_id)
-                    .map_err(|error| state.error(error))
+                let host = state.host()?;
+                host.set_session_thought_level(&id, chosen)
+                    .map_err(|error| state.error(error))?;
+                Ok(state.session_controls(&id))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |result| match result {
-                    Ok(()) => {
-                        this.refresh_controls_from_host();
+                    Ok(fetched) => {
+                        if let Some(controls) = fetched {
+                            this.apply_controls(controls, false);
+                        } else {
+                            this.controls.borrow_mut().current_thought_level_id =
+                                Some(level_id.clone());
+                            let controls = this.controls.borrow().clone();
+                            let fallback = this.fallback_model.borrow().clone();
+                            this.composer.set_controls(&controls, fallback.as_deref());
+                        }
+                        if !this.is_dispatched_job.get() {
+                            let engine = this.engine.borrow().clone();
+                            let controls = this.controls.borrow();
+                            let saved_level = controls
+                                .current_thought_level_id
+                                .as_deref()
+                                .unwrap_or(level_id.as_str());
+                            this.ui_prefs.save_engine_thought(
+                                &engine,
+                                saved_level,
+                                controls.current_model_id.as_deref(),
+                            );
+                        }
                         (this.callbacks.on_toast)(text(Key::ChatSwitchedThoughtToast).to_owned());
                     }
                     Err(error) => this.show_host_error(&error),
@@ -1432,7 +1955,7 @@ impl ChatSessionView {
     }
 
     fn submit_turn(self: &Rc<Self>, draft: SubmittedDraft) {
-        self.sticky_bottom.set(true);
+        self.bottom_tracking.borrow_mut().on_force_bottom();
         let id = self.session_id.clone();
         let SubmittedDraft {
             payload,
@@ -1529,18 +2052,22 @@ impl ChatSessionView {
     }
 
     pub fn show_runtime_error(&self, error: &RuntimeError) {
-        self.show_localized_error(localize_runtime_error(error));
+        let filter = self.worker.output_filter();
+        self.show_localized_error(localize_runtime_error_with_filter(error, filter.as_deref()));
     }
 
     pub fn show_host_error(&self, raw: &str) {
-        self.show_localized_error(localize_host_error(raw));
+        let filter = self.worker.output_filter();
+        self.show_localized_error(localize_host_error_with_filter(raw, filter.as_deref()));
     }
 
     fn show_localized_error(&self, localized: LocalizedError) {
-        self.error_label.set_text(localized.message);
+        self.error_label.set_text(&localized.display_text());
         self.error_label
             .set_tooltip_text(Some(&localized.technical_detail));
-        self.retry_banner_btn.set_visible(localized.retryable);
+        self.error_banner_retryable.set(localized.retryable);
+        self.retry_banner_btn
+            .set_visible(localized.retryable && !self.is_dispatched_job.get());
         if localized.retryable {
             self.had_retryable_error.set(true);
             self.refresh_exited_bar();
@@ -1569,11 +2096,7 @@ impl ChatSessionView {
                 TimelineItem::LiveAssistant(turn) => {
                     if let Some(card) = turns.get(turn) {
                         let snap = card.snapshot();
-                        let non_empty = !snap.text.trim().is_empty()
-                            || !snap.thoughts.is_empty()
-                            || !snap.tools.is_empty()
-                            || !snap.approvals.is_empty();
-                        if non_empty {
+                        if snap.has_content() {
                             entries.push(TranscriptEntry::Assistant(Box::new(snap)));
                         }
                     }
@@ -1590,9 +2113,10 @@ impl ChatSessionView {
     }
 
     fn show_transcript_save_error(&self, detail: &str) {
-        let safe_detail = crate::worker::sanitize_credentials_in_error(detail.to_owned());
+        let safe_detail = sanitize_credentials_in_error(detail.to_owned());
         self.error_label.set_text(text(Key::ChatTranscriptSaveError));
         self.error_label.set_tooltip_text(Some(&safe_detail));
+        self.error_banner_retryable.set(false);
         self.retry_banner_btn.set_visible(false);
         self.error_banner.set_visible(true);
     }
@@ -1634,7 +2158,12 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |result| match result {
-                    Ok(Some(_truncated)) => this.mark_transcript_saved(save_version),
+                    Ok(Some(truncated)) => {
+                        this.mark_transcript_saved(save_version);
+                        if truncated {
+                            this.truncated_strip.set_visible(true);
+                        }
+                    }
                     Ok(None) => {}
                     Err(error) => this.handle_transcript_save_error(&error),
                 }
@@ -1651,9 +2180,12 @@ impl ChatSessionView {
         self.worker.call::<Outcome<Option<bool>>>(
             move |state| state.save_session_transcript_bounded(&id, &json),
             move |result| match result {
-                Ok(Some(_truncated)) => {
+                Ok(Some(truncated)) => {
                     if let Some(this) = weak.upgrade() {
                         this.mark_transcript_saved(save_version);
+                        if truncated {
+                            this.truncated_strip.set_visible(true);
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -1669,7 +2201,7 @@ impl ChatSessionView {
     }
 
     fn force_scroll_to_bottom(self: &Rc<Self>) {
-        self.sticky_bottom.set(true);
+        self.bottom_tracking.borrow_mut().on_force_bottom();
         self.scroll_to_bottom_if_sticky();
         if let Some(old) = self.scroll_confirm_source.borrow_mut().take() {
             old.remove();
@@ -1689,7 +2221,7 @@ impl ChatSessionView {
     }
 
     fn scroll_to_bottom_if_sticky(self: &Rc<Self>) {
-        if !self.sticky_bottom.get() || self.scroll_pending.replace(true) {
+        if !self.bottom_tracking.borrow().is_sticky() || self.scroll_pending.replace(true) {
             return;
         }
         glib::idle_add_local_once(glib::clone!(
@@ -1697,15 +2229,16 @@ impl ChatSessionView {
             self,
             move || {
                 this.scroll_pending.set(false);
-                if !this.sticky_bottom.get() {
+                if !this.bottom_tracking.borrow().is_sticky() {
                     return;
                 }
                 let adj = this.scroll.vadjustment();
                 let target = (adj.upper() - adj.page_size()).max(adj.lower());
                 this.suppressing_scroll.set(true);
                 adj.set_value(target);
-                this.last_scroll_value.set(adj.value());
-                this.last_scroll_upper.set(adj.upper());
+                this.bottom_tracking
+                    .borrow_mut()
+                    .on_programmatic_scroll(adj.value(), adj.upper());
                 this.suppressing_scroll.set(false);
             }
         ));
@@ -1771,6 +2304,16 @@ impl ChatSessionView {
     #[cfg(test)]
     pub fn composer(&self) -> &Rc<ChatComposer> {
         &self.composer
+    }
+
+    #[cfg(test)]
+    pub fn plan_bar(&self) -> &Rc<PlanChecklistBar> {
+        &self.plan_bar
+    }
+
+    #[cfg(test)]
+    pub fn truncated_strip_visible(&self) -> bool {
+        self.truncated_strip.is_visible()
     }
 
     #[cfg(test)]
@@ -1851,7 +2394,7 @@ impl ChatSessionView {
 
     #[cfg(test)]
     pub fn sticky_bottom_enabled(&self) -> bool {
-        self.sticky_bottom.get()
+        self.bottom_tracking.borrow().is_sticky()
     }
 
     #[cfg(test)]
@@ -1898,6 +2441,52 @@ impl ChatSessionView {
     pub fn test_session_state(&self) -> SessionState {
         self.session_state.get()
     }
+}
+
+fn redact_text(value: &str, filter: Option<&RuntimeOutputFilter>) -> String {
+    let filtered = match filter {
+        Some(filter) => filter.text(value.to_owned()),
+        None => value.to_owned(),
+    };
+    sanitize_credentials_in_error(filtered)
+}
+
+fn redact_opt(value: &mut Option<String>, filter: Option<&RuntimeOutputFilter>) {
+    if let Some(text) = value.as_mut() {
+        *text = redact_text(text, filter);
+    }
+}
+
+fn sanitize_subagent_in_place(subagent: &mut SubagentInfo, filter: Option<&RuntimeOutputFilter>) {
+    subagent.action = redact_text(&subagent.action, filter);
+    redact_opt(&mut subagent.role, filter);
+    redact_opt(&mut subagent.agent_type, filter);
+    redact_opt(&mut subagent.agent_id, filter);
+    redact_opt(&mut subagent.prompt, filter);
+    redact_opt(&mut subagent.agent_status, filter);
+}
+
+fn scrub_tool_update(update: &mut ToolUpdate, filter: Option<&RuntimeOutputFilter>) {
+    redact_opt(&mut update.kind, filter);
+    redact_opt(&mut update.title, filter);
+    redact_opt(&mut update.status, filter);
+    for item in &mut update.content {
+        *item = redact_text(item, filter);
+    }
+    for item in &mut update.structured_content {
+        item.0 = redact_text(&item.0, filter);
+    }
+    if let Some(subagent) = update.subagent.as_mut() {
+        sanitize_subagent_in_place(subagent, filter);
+    }
+}
+
+fn is_transient_restore_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("not ready")
+        || lower.contains("turnbusy")
+        || lower.contains("turn_busy")
+        || lower.contains("turn is active")
 }
 
 fn has_visible_popover_descendant(widget: &gtk4::Widget) -> bool {

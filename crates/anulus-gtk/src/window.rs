@@ -1,16 +1,19 @@
 use crate::{
     Options,
-    chat::{ChatSessionCallbacks, RetryTarget},
+    chat::{ChatSessionCallbacks, ChatSessionInit, RetryTarget},
     editor::Editor,
     i18n::{self, Key, text},
+    location::Location,
+    prefs::UiPrefsStore,
     sidebar,
     stage::SessionStage,
     views,
     worker::{Choices, Outcome, Worker, sanitize_credentials_in_error},
 };
 use anulus_core::{
-    EventKind, HostOverview, ProtocolPermissionMode, Role, SessionHistoryEntry, WorkspaceOverview,
-    agent::{EngineSessionId, PermissionMode},
+    EventKind, HistorySessionStatus, HostOverview, ProtocolPermissionMode, Role,
+    SessionHistoryEntry, TaskOverview, UndeliveredReceipt, WorkspaceOverview,
+    agent::{EngineSessionId, PermissionMode, SessionState},
     config::ProxyOverride,
     orchestrator::SessionRequest,
     routing::StackCandidate,
@@ -38,6 +41,8 @@ pub struct Window {
     pub tree: gtk4::Box,
     pub active: RefCell<Option<String>>,
     pub expanded: RefCell<BTreeSet<(String, String)>>,
+    pub collapsed_workspaces: RefCell<BTreeSet<String>>,
+    pub ui_prefs: Rc<UiPrefsStore>,
     right: adw::OverlaySplitView,
     stage: SessionStage,
     editor: Rc<Editor>,
@@ -50,6 +55,8 @@ pub struct Window {
     overview: RefCell<Option<HostOverview>>,
     choices: RefCell<Option<Choices>>,
     launch_meta: RefCell<BTreeMap<String, SessionLaunchMeta>>,
+    restarting_sessions: RefCell<BTreeSet<String>>,
+    resumed_sessions: RefCell<BTreeSet<String>>,
     active_history_popover: RefCell<Option<gtk4::Popover>>,
     active_history_workspace: RefCell<Option<String>>,
     history_request_gen: Cell<u64>,
@@ -193,12 +200,16 @@ impl Window {
         middle_pane.set_content(Some(&stage.widget));
         right.set_content(Some(&middle_pane));
 
+        let ui_prefs = Rc::new(UiPrefsStore::open_for_home(&options.home));
+
         let window = Rc::new(Self {
             widget,
             worker,
             tree,
             active: RefCell::new(None),
             expanded: RefCell::new(BTreeSet::new()),
+            collapsed_workspaces: RefCell::new(BTreeSet::new()),
+            ui_prefs,
             right,
             stage,
             editor,
@@ -211,6 +222,8 @@ impl Window {
             overview: RefCell::new(None),
             choices: RefCell::new(None),
             launch_meta: RefCell::new(BTreeMap::new()),
+            restarting_sessions: RefCell::new(BTreeSet::new()),
+            resumed_sessions: RefCell::new(BTreeSet::new()),
             active_history_popover: RefCell::new(None),
             active_history_workspace: RefCell::new(None),
             history_request_gen: Cell::new(0),
@@ -347,6 +360,122 @@ impl Window {
     #[cfg(test)]
     pub fn test_overview(&self) -> Option<HostOverview> {
         self.overview.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub fn test_activate_history_entry(self: &Rc<Self>, entry: SessionHistoryEntry) {
+        self.activate_history_entry(entry);
+    }
+
+    #[cfg(test)]
+    pub fn test_build_new_session_dialog(
+        self: &Rc<Self>,
+        workspace: WorkspaceOverview,
+    ) -> Option<adw::Dialog> {
+        self.build_new_session_dialog(workspace)
+    }
+
+    pub fn toggle_workspace_collapsed(self: &Rc<Self>, workspace_id: &str) {
+        let mut collapsed = self.collapsed_workspaces.borrow_mut();
+        if !collapsed.remove(workspace_id) {
+            collapsed.insert(workspace_id.to_owned());
+        }
+        drop(collapsed);
+        self.render_tree();
+    }
+
+    pub fn dismiss_receipt(self: &Rc<Self>, receipt_id: String) {
+        self.worker.call::<Outcome<()>>(
+            move |state| {
+                state
+                    .host()?
+                    .dismiss_undelivered_receipt(&receipt_id)
+                    .map_err(|error| state.error(error))
+            },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| match result {
+                    Ok(()) => this.refresh(),
+                    Err(error) => alert(&this.widget, Key::GenericError, Some(&error)),
+                }
+            ),
+        );
+    }
+
+    pub fn open_receipt_report(self: &Rc<Self>, receipt: &UndeliveredReceipt) {
+        let Some(report_path) = receipt
+            .report_path
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+        else {
+            return;
+        };
+        let resolved = if report_path.is_absolute() {
+            report_path.clone()
+        } else {
+            self.overview
+                .borrow()
+                .as_ref()
+                .and_then(|overview| {
+                    overview
+                        .workspaces
+                        .iter()
+                        .find(|ws| ws.id == receipt.workspace)
+                        .map(|ws| ws.path.join(report_path))
+                })
+                .unwrap_or_else(|| receipt.execution_cwd.join(report_path))
+        };
+        self.right.set_show_sidebar(true);
+        self.editor.open(Location {
+            path: resolved,
+            line: None,
+            col: None,
+        });
+    }
+
+    pub fn open_task_plan(self: &Rc<Self>, task: &TaskOverview) {
+        let workspace = self.overview.borrow().as_ref().and_then(|overview| {
+            overview
+                .workspaces
+                .iter()
+                .find(|ws| ws.id == task.workspace)
+                .cloned()
+        });
+        let Some(workspace) = workspace else {
+            return;
+        };
+        let Some(plan_path) = task
+            .plan_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            self.browse_workspace(&workspace);
+            return;
+        };
+        let root_norm = crate::editor::normalize_path(&workspace.path);
+        let candidate = crate::editor::normalize_path(&workspace.path.join(plan_path));
+        if !candidate.starts_with(&root_norm) || !candidate.is_file() {
+            self.browse_workspace(&workspace);
+            return;
+        }
+        let line = task.plan_line.map(|line| line as usize);
+        self.editor.set_root(
+            workspace.path.clone(),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    this.right.set_show_sidebar(true);
+                    this.editor.open(Location {
+                        path: candidate,
+                        line,
+                        col: None,
+                    });
+                }
+            ),
+        );
     }
 
     fn session_by_id(&self, id: &str) -> Option<anulus_core::SessionOverview> {
@@ -836,13 +965,21 @@ impl Window {
 
     fn activate_history_entry(self: &Rc<Self>, entry: SessionHistoryEntry) {
         let live = self.overview.borrow().as_ref().is_some_and(|overview| {
-            overview
-                .sessions
-                .iter()
-                .any(|s| s.session_id == entry.session_id && s.protocol.exit.is_none())
+            overview.sessions.iter().any(|s| {
+                s.session_id == entry.session_id
+                    && ((s.protocol.exit.is_none() && s.protocol.state != SessionState::Exited)
+                        || entry.status == HistorySessionStatus::Running)
+            })
         });
         if live {
             self.select(&entry.session_id);
+            return;
+        }
+        if !self
+            .restarting_sessions
+            .borrow_mut()
+            .insert(entry.session_id.clone())
+        {
             return;
         }
         let external_id = entry
@@ -852,12 +989,18 @@ impl Window {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if external_id.is_none() {
+            self.restarting_sessions
+                .borrow_mut()
+                .remove(&entry.session_id);
             alert(&self.widget, Key::ChatHistoryResumeNoExternalError, None);
             return;
         }
         let (engine_exists, profile) = {
             let choices = self.choices.borrow();
             let Some(choices) = choices.as_ref() else {
+                self.restarting_sessions
+                    .borrow_mut()
+                    .remove(&entry.session_id);
                 return;
             };
             let exists = choices.engines.iter().any(|e| e == &entry.engine);
@@ -865,6 +1008,9 @@ impl Window {
             (exists, profile)
         };
         if !engine_exists {
+            self.restarting_sessions
+                .borrow_mut()
+                .remove(&entry.session_id);
             alert(
                 &self.widget,
                 Key::ChatHistoryResumeMissingEngineError,
@@ -887,6 +1033,7 @@ impl Window {
             known_external_id: external_id.map(EngineSessionId),
         };
         let history_id = entry.session_id.clone();
+        let tracking_id = history_id.clone();
         self.worker.call::<Outcome<String>>(
             move |state| {
                 state
@@ -897,14 +1044,18 @@ impl Window {
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |result| match result {
-                    Ok(id) => {
-                        this.launch_meta.borrow_mut().insert(id.clone(), meta);
-                        this.stage.replace_session_view(&id);
-                        *this.selecting.borrow_mut() = Some(id);
-                        this.refresh();
+                move |result| {
+                    this.restarting_sessions.borrow_mut().remove(&tracking_id);
+                    match result {
+                        Ok(id) => {
+                            this.launch_meta.borrow_mut().insert(id.clone(), meta);
+                            this.resumed_sessions.borrow_mut().insert(id.clone());
+                            this.stage.replace_session_view(&id);
+                            *this.selecting.borrow_mut() = Some(id);
+                            this.refresh();
+                        }
+                        Err(error) => alert(&this.widget, Key::StartError, Some(&error)),
                     }
-                    Err(error) => alert(&this.widget, Key::StartError, Some(&error)),
                 }
             ),
         );
@@ -977,23 +1128,36 @@ impl Window {
             .iter()
             .map(|session| {
                 (
-                    &session.session_id,
-                    &session.label,
-                    session.role,
-                    &session.handoff_origin,
-                    sidebar::session_state(session),
-                    session.protocol.pending_inbox_count,
+                    (
+                        &session.session_id,
+                        &session.label,
+                        &session.title,
+                        &session.brief_version,
+                        session.role,
+                        &session.workspace,
+                        &session.engine,
+                    ),
+                    (
+                        &session.handoff_origin,
+                        &session.batch_id,
+                        &session.parent_session_id,
+                        session.protocol.access_mode,
+                        sidebar::session_state(session),
+                        session.protocol.pending_inbox_count,
+                    ),
                 )
             })
             .collect::<Vec<_>>();
         let mark = format!(
-            "{:?}{:?}{:?}{:?}{:?}{:?}",
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
             overview.workspaces,
             overview.tasks,
             overview.batches,
             overview.pending_dispatches,
+            overview.undelivered_receipts,
             status,
-            self.active.borrow()
+            self.active.borrow(),
+            self.collapsed_workspaces.borrow()
         );
         if *self.tree_state.borrow() != mark {
             if self.history_request_in_flight.get() || self.has_live_history_popover_for(overview) {
@@ -1100,11 +1264,19 @@ impl Window {
                 this.show_toast(&message);
             }
         ));
+        let is_resumed = self.resumed_sessions.borrow().contains(&session.session_id);
         self.stage.open_session_view(
             &self.worker,
-            &session.session_id,
-            session.cwd.clone(),
-            self.home.clone(),
+            ChatSessionInit {
+                session_id: session.session_id.clone(),
+                engine: session.engine.clone(),
+                cwd: session.cwd.clone(),
+                home: self.home.clone(),
+                job_id: session.job_id.clone(),
+                requested_model: session.requested_model.clone(),
+                is_resumed,
+                ui_prefs: self.ui_prefs.clone(),
+            },
             ChatSessionCallbacks {
                 on_open,
                 on_resume,
@@ -1181,6 +1353,7 @@ impl Window {
                     move |result| match result {
                         Ok(id) => {
                             this.launch_meta.borrow_mut().insert(id.clone(), next_meta);
+                            this.resumed_sessions.borrow_mut().insert(id.clone());
                             this.stage.replace_session_view(&id);
                             *this.selecting.borrow_mut() = Some(id);
                             this.refresh();
@@ -1275,6 +1448,7 @@ impl Window {
                 move |result| match result {
                     Ok(id) => {
                         this.launch_meta.borrow_mut().insert(id.clone(), meta);
+                        this.resumed_sessions.borrow_mut().insert(id.clone());
                         this.stage.replace_session_view(&id);
                         *this.selecting.borrow_mut() = Some(id);
                         this.refresh();
@@ -1384,10 +1558,17 @@ impl Window {
     }
 
     pub fn new_session(self: &Rc<Self>, workspace: WorkspaceOverview) {
+        if let Some(dialog) = self.build_new_session_dialog(workspace) {
+            dialog.present(Some(&self.widget));
+        }
+    }
+
+    fn build_new_session_dialog(
+        self: &Rc<Self>,
+        workspace: WorkspaceOverview,
+    ) -> Option<adw::Dialog> {
         let choices = self.choices.borrow();
-        let Some(choices) = choices.as_ref() else {
-            return;
-        };
+        let choices = choices.as_ref()?;
         let profiles = choices.profiles.clone();
         let engines = choices.engines.clone();
 
@@ -1406,6 +1587,7 @@ impl Window {
         let cancel = gtk4::Button::with_label(text(Key::CancelBtn));
         let create = gtk4::Button::with_label(text(Key::CreateBtn));
         create.add_css_class("suggested-action");
+        create.set_sensitive(!engines.is_empty());
         header.pack_start(&cancel);
         header.pack_end(&create);
         toolbar.add_top_bar(&header);
@@ -1417,15 +1599,13 @@ impl Window {
             .title(text(Key::SessionNameLabel))
             .build();
         content.add(&session_name);
-        let profile_labels = profiles.iter().map(String::as_str).collect::<Vec<_>>();
-        let profile = combo(&content, Key::ProfileLabel, &profile_labels);
-        if let Some(index) = profiles.iter().position(|value| value == "general") {
-            profile.set_selected(index as u32);
-        }
-        let engine_labels = std::iter::once(text(Key::RouteLabel))
-            .chain(engines.iter().map(String::as_str))
-            .collect::<Vec<_>>();
+        let engine_labels = engines.iter().map(String::as_str).collect::<Vec<_>>();
         let engine = combo(&content, Key::EngineLabel, &engine_labels);
+        if let Some(last_engine) = self.ui_prefs.last_manual_engine()
+            && let Some(index) = engines.iter().position(|value| value == &last_engine)
+        {
+            engine.set_selected(index as u32);
+        }
         let model = adw::EntryRow::builder()
             .title(text(Key::ModelLabel))
             .build();
@@ -1475,14 +1655,18 @@ impl Window {
             #[strong]
             model,
             move || {
+                let Some(chosen_engine) = engines
+                    .get(engine.selected() as usize)
+                    .or_else(|| engines.first())
+                    .cloned()
+                else {
+                    return;
+                };
                 if submitted.replace(true) {
                     return;
                 }
-                let chosen_profile = profiles
-                    .get(profile.selected() as usize)
-                    .map(String::as_str)
-                    .unwrap_or("general")
-                    .to_owned();
+                this.ui_prefs.set_last_manual_engine(&chosen_engine);
+                let chosen_profile = default_profile(&profiles);
                 let mut request = SessionRequest::new(
                     workspace.role,
                     workspace.id.clone(),
@@ -1496,18 +1680,12 @@ impl Window {
                 if !input.trim().is_empty() {
                     request.model_override = Some(input.trim().to_owned());
                 }
-                if let Some(engine) = engine
-                    .selected()
-                    .checked_sub(1)
-                    .and_then(|index| engines.get(index as usize))
-                {
-                    request.stack_override.push(StackCandidate {
-                        engine: engine.clone(),
-                        model: None,
-                        model_family: None,
-                        thought_level: None,
-                    });
-                }
+                request.stack_override.push(StackCandidate {
+                    engine: chosen_engine,
+                    model: None,
+                    model_family: None,
+                    thought_level: None,
+                });
                 request.proxy_override = match proxy.selected() {
                     1 => ProxyOverride::ForceEnable(None),
                     2 => ProxyOverride::ForceDisable,
@@ -1526,11 +1704,11 @@ impl Window {
                 dialog.close();
                 this.worker.call::<Outcome<String>>(
                     move |state| {
-                    state
-                        .host()?
-                        .open_session(request)
-                        .map_err(|error| state.error(error))
-                },
+                        state
+                            .host()?
+                            .open_session(request)
+                            .map_err(|error| state.error(error))
+                    },
                     glib::clone!(
                         #[weak]
                         this,
@@ -1556,7 +1734,7 @@ impl Window {
             move |_| submit()
         });
         model.connect_entry_activated(move |_| submit());
-        dialog.present(Some(&self.widget));
+        Some(dialog)
     }
 }
 

@@ -5,6 +5,7 @@ mod editor;
 mod i18n;
 mod location;
 mod markdown;
+mod prefs;
 mod settings;
 mod sidebar;
 mod stage;
