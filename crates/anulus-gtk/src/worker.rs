@@ -12,11 +12,16 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, ThreadId},
+    time::Duration,
 };
+
+const WRONG_THREAD_IDLE_LIMIT: u8 = 2;
+const RETRY_BACKOFF_INITIAL_MS: u64 = 1;
+const RETRY_BACKOFF_MAX_MS: u64 = 16;
 
 type Job = Box<dyn FnOnce(&mut Backend) + Send>;
 type PendingCallback = Box<dyn FnOnce(Box<dyn Any + Send>)>;
@@ -24,12 +29,15 @@ type PendingCallback = Box<dyn FnOnce(Box<dyn Any + Send>)>;
 struct CompletedItem {
     id: u64,
     owner: ThreadId,
+    context: glib::MainContext,
     result: Box<dyn Any + Send>,
 }
 
 struct CompletedQueueState {
     queue: VecDeque<CompletedItem>,
     scheduled: Vec<(ThreadId, glib::MainContext)>,
+    #[cfg(test)]
+    retry_schedules: usize,
 }
 
 type CompletedQueue = Arc<Mutex<CompletedQueueState>>;
@@ -38,9 +46,30 @@ pub type Outcome<T> = Result<T, String>;
 
 static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
+struct OwnerCallbackState {
+    alive: Arc<AtomicBool>,
+    pending: RefCell<HashMap<u64, PendingCallback>>,
+}
+
+impl OwnerCallbackState {
+    fn new() -> Self {
+        Self {
+            alive: Arc::new(AtomicBool::new(true)),
+            pending: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl Drop for OwnerCallbackState {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        let pending = std::mem::take(&mut *self.pending.borrow_mut());
+        drop(pending);
+    }
+}
+
 thread_local! {
-    static PENDING_CALLBACKS: RefCell<HashMap<u64, PendingCallback>> =
-        RefCell::new(HashMap::new());
+    static OWNER_CALLBACKS: OwnerCallbackState = OwnerCallbackState::new();
 }
 
 #[derive(Clone)]
@@ -997,39 +1026,253 @@ pub fn resolve_data_dir(env: &LaunchEnv, is_test_build: bool) -> Outcome<Option<
     }
 }
 
-fn drain_completed(
-    completed: &CompletedQueue,
-    context: &glib::MainContext,
-    expected_owner: ThreadId,
-) {
-    let current_thread = thread::current().id();
-    if current_thread != expected_owner {
-        let mut guard = completed.lock().unwrap();
-        guard
-            .scheduled
-            .retain(|(tid, ctx)| !(*tid == expected_owner && ctx == context));
-        return;
+fn purge_dead_owner(guard: &mut CompletedQueueState, owner: ThreadId) -> Vec<CompletedItem> {
+    guard.scheduled.retain(|(tid, _)| *tid != owner);
+    let mut dropped = Vec::new();
+    let mut idx = 0;
+    while idx < guard.queue.len() {
+        if guard.queue[idx].owner == owner {
+            if let Some(item) = guard.queue.remove(idx) {
+                dropped.push(item);
+            }
+        } else {
+            idx += 1;
+        }
     }
-    loop {
-        let next = {
-            let mut guard = completed.lock().unwrap();
-            guard
-                .scheduled
-                .retain(|(tid, ctx)| !(*tid == current_thread && ctx == context));
-            guard
+    dropped
+}
+
+enum DrainMode<'a> {
+    Idle(&'a mut u8),
+    Retry { delay_ms: u64 },
+}
+
+enum SourceOutcome {
+    Continue,
+    Break,
+    ScheduleRetry(u64),
+}
+
+struct DrainPanicGuard<'a> {
+    completed: &'a CompletedQueue,
+    context: &'a glib::MainContext,
+    owner: ThreadId,
+    owner_alive: &'a Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl Drop for DrainPanicGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let reschedule = {
+            let mut guard = self.completed.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.owner_alive.load(Ordering::Acquire) {
+                let dropped = purge_dead_owner(&mut guard, self.owner);
+                drop(guard);
+                drop(dropped);
+                return;
+            }
+            let has_more = guard
                 .queue
                 .iter()
-                .position(|item| item.owner == current_thread)
-                .and_then(|pos| guard.queue.remove(pos))
+                .any(|item| item.owner == self.owner && item.context == *self.context);
+            if !has_more {
+                guard
+                    .scheduled
+                    .retain(|(tid, ctx)| !(*tid == self.owner && ctx == self.context));
+            }
+            has_more
+        };
+        if reschedule {
+            attach_idle_drain(
+                self.completed.clone(),
+                self.context.clone(),
+                self.owner,
+                self.owner_alive.clone(),
+            );
+        }
+    }
+}
+
+fn drain_owner_queue(
+    completed: &CompletedQueue,
+    context: &glib::MainContext,
+    owner: ThreadId,
+    owner_alive: &Arc<AtomicBool>,
+) {
+    let mut panic_guard = DrainPanicGuard {
+        completed,
+        context,
+        owner,
+        owner_alive,
+        finished: false,
+    };
+    loop {
+        let next = {
+            let mut guard = completed.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard
+                .queue
+                .iter()
+                .position(|item| item.owner == owner && item.context == *context)
+            {
+                guard.queue.remove(pos)
+            } else {
+                guard
+                    .scheduled
+                    .retain(|(tid, ctx)| !(*tid == owner && ctx == context));
+                None
+            }
         };
         let Some(item) = next else {
+            panic_guard.finished = true;
             break;
         };
-        let callback = PENDING_CALLBACKS.with(|pending| pending.borrow_mut().remove(&item.id));
+        let callback = OWNER_CALLBACKS
+            .try_with(|state| state.pending.borrow_mut().remove(&item.id))
+            .ok()
+            .flatten();
         if let Some(callback) = callback {
             callback(item.result);
         }
     }
+}
+
+fn handle_drain_tick(
+    completed: &CompletedQueue,
+    context: &glib::MainContext,
+    expected_owner: ThreadId,
+    owner_alive: &Arc<AtomicBool>,
+    mode: DrainMode<'_>,
+) -> SourceOutcome {
+    if !owner_alive.load(Ordering::Acquire) {
+        let dropped = {
+            let mut guard = completed.lock().unwrap_or_else(|e| e.into_inner());
+            purge_dead_owner(&mut guard, expected_owner)
+        };
+        drop(dropped);
+        return SourceOutcome::Break;
+    }
+
+    let current_thread = thread::current().id();
+    if current_thread != expected_owner {
+        let mut guard = completed.lock().unwrap_or_else(|e| e.into_inner());
+        if !owner_alive.load(Ordering::Acquire) {
+            let dropped = purge_dead_owner(&mut guard, expected_owner);
+            drop(guard);
+            drop(dropped);
+            return SourceOutcome::Break;
+        }
+        let has_pending = guard
+            .queue
+            .iter()
+            .any(|item| item.owner == expected_owner && item.context == *context);
+        if !has_pending {
+            guard
+                .scheduled
+                .retain(|(tid, ctx)| !(*tid == expected_owner && ctx == context));
+            return SourceOutcome::Break;
+        }
+        return match mode {
+            DrainMode::Idle(wrong_thread_hits) => {
+                if *wrong_thread_hits < WRONG_THREAD_IDLE_LIMIT {
+                    *wrong_thread_hits += 1;
+                    SourceOutcome::Continue
+                } else {
+                    #[cfg(test)]
+                    {
+                        guard.retry_schedules += 1;
+                    }
+                    SourceOutcome::ScheduleRetry(RETRY_BACKOFF_INITIAL_MS)
+                }
+            }
+            DrainMode::Retry { delay_ms } => {
+                #[cfg(test)]
+                {
+                    guard.retry_schedules += 1;
+                }
+                let next_delay = delay_ms
+                    .saturating_mul(2)
+                    .clamp(RETRY_BACKOFF_INITIAL_MS, RETRY_BACKOFF_MAX_MS);
+                SourceOutcome::ScheduleRetry(next_delay)
+            }
+        };
+    }
+
+    drain_owner_queue(completed, context, expected_owner, owner_alive);
+    SourceOutcome::Break
+}
+
+fn attach_idle_drain(
+    completed: CompletedQueue,
+    context: glib::MainContext,
+    expected_owner: ThreadId,
+    owner_alive: Arc<AtomicBool>,
+) {
+    let attach_ctx = context.clone();
+    let mut wrong_thread_hits: u8 = 0;
+    let source = glib::idle_source_new(None, glib::Priority::DEFAULT, move || {
+        match handle_drain_tick(
+            &completed,
+            &context,
+            expected_owner,
+            &owner_alive,
+            DrainMode::Idle(&mut wrong_thread_hits),
+        ) {
+            SourceOutcome::Continue => glib::ControlFlow::Continue,
+            SourceOutcome::Break => glib::ControlFlow::Break,
+            SourceOutcome::ScheduleRetry(delay_ms) => {
+                attach_retry_drain(
+                    completed.clone(),
+                    context.clone(),
+                    expected_owner,
+                    owner_alive.clone(),
+                    delay_ms,
+                );
+                glib::ControlFlow::Break
+            }
+        }
+    });
+    source.attach(Some(&attach_ctx));
+}
+
+fn attach_retry_drain(
+    completed: CompletedQueue,
+    context: glib::MainContext,
+    expected_owner: ThreadId,
+    owner_alive: Arc<AtomicBool>,
+    delay_ms: u64,
+) {
+    let attach_ctx = context.clone();
+    let source = glib::timeout_source_new(
+        Duration::from_millis(delay_ms),
+        None,
+        glib::Priority::DEFAULT,
+        move || {
+            match handle_drain_tick(
+                &completed,
+                &context,
+                expected_owner,
+                &owner_alive,
+                DrainMode::Retry { delay_ms },
+            ) {
+                SourceOutcome::Continue => glib::ControlFlow::Continue,
+                SourceOutcome::Break => glib::ControlFlow::Break,
+                SourceOutcome::ScheduleRetry(next_delay_ms) => {
+                    attach_retry_drain(
+                        completed.clone(),
+                        context.clone(),
+                        expected_owner,
+                        owner_alive.clone(),
+                        next_delay_ms,
+                    );
+                    glib::ControlFlow::Break
+                }
+            }
+        },
+    );
+    source.attach(Some(&attach_ctx));
 }
 
 impl Worker {
@@ -1038,6 +1281,8 @@ impl Worker {
         let completed: CompletedQueue = Arc::new(Mutex::new(CompletedQueueState {
             queue: VecDeque::new(),
             scheduled: Vec::new(),
+            #[cfg(test)]
+            retry_schedules: 0,
         }));
         let output_filter: SharedOutputFilter = Arc::new(Mutex::new(None));
         let worker_filter = output_filter.clone();
@@ -1087,8 +1332,8 @@ impl Worker {
         let owner = thread::current().id();
         let context = glib::MainContext::ref_thread_default();
         let completed = self.completed.clone();
-        PENDING_CALLBACKS.with(|pending| {
-            pending.borrow_mut().insert(
+        let Ok(owner_alive) = OWNER_CALLBACKS.try_with(|state| {
+            state.pending.borrow_mut().insert(
                 id,
                 Box::new(move |value| {
                     let result = *value
@@ -1097,32 +1342,50 @@ impl Worker {
                     done(result);
                 }),
             );
-        });
+            state.alive.clone()
+        }) else {
+            return;
+        };
         self.post(move |state| {
             let result: Box<dyn Any + Send> = Box::new(job(state));
-            let should_schedule = {
-                let mut guard = completed.lock().unwrap();
-                guard.queue.push_back(CompletedItem { id, owner, result });
-                if guard
-                    .scheduled
-                    .iter()
-                    .any(|(tid, ctx)| *tid == owner && ctx == &context)
-                {
-                    false
+            let (should_schedule, dropped_items) = {
+                let mut guard = completed.lock().unwrap_or_else(|e| e.into_inner());
+                if !owner_alive.load(Ordering::Acquire) {
+                    let dropped = purge_dead_owner(&mut guard, owner);
+                    (false, dropped)
                 } else {
-                    guard.scheduled.push((owner, context.clone()));
-                    true
+                    guard.queue.push_back(CompletedItem {
+                        id,
+                        owner,
+                        context: context.clone(),
+                        result,
+                    });
+                    if guard
+                        .scheduled
+                        .iter()
+                        .any(|(tid, ctx)| *tid == owner && ctx == &context)
+                    {
+                        (false, Vec::new())
+                    } else {
+                        guard.scheduled.push((owner, context.clone()));
+                        (true, Vec::new())
+                    }
                 }
             };
+            drop(dropped_items);
             if should_schedule {
-                let queue = completed.clone();
-                let target_ctx = context.clone();
-                let source = glib::idle_source_new(None, glib::Priority::DEFAULT, move || {
-                    drain_completed(&queue, &target_ctx, owner);
-                    glib::ControlFlow::Break
-                });
-                source.attach(Some(&context));
+                attach_idle_drain(completed, context, owner, owner_alive);
             }
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_completed_state(&self) -> (usize, usize, usize) {
+        let guard = self.completed.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.queue.len(),
+            guard.scheduled.len(),
+            guard.retry_schedules,
+        )
     }
 }
