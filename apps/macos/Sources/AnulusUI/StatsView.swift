@@ -135,8 +135,9 @@ public struct StatsView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 250)
-            .padding(.leading, 8)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.leading, 4)
 
             Spacer(minLength: 8)
 
@@ -329,7 +330,9 @@ public struct StatsView: View {
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
                 .lineLimit(2)
+                .minimumScaleFactor(0.85)
                 .frame(height: 28, alignment: .topLeading)
+                .help(detail)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

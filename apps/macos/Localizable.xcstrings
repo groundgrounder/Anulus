@@ -2263,7 +2263,7 @@
     },
     "stats.kpi.quality_counts": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Passed %@ · Rework %@ · Tech rework %@" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Passed %@ · Rework %@ · Tech\u00a0rework\u00a0%@" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "通过 %@ · 返工 %@ · 技术返工 %@" } }
       }
     },
@@ -2275,7 +2275,7 @@
     },
     "stats.kpi.run_counts": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Delivered %@ · Failed %@ · Env issues %@" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Delivered %@ · Failed %@ · Env issues\u00a0%@" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "交付 %@ · 失败 %@ · 环境异常 %@" } }
       }
     },
@@ -2335,19 +2335,19 @@
     },
     "stats.range.15d": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Last 15 Days" } },
+        "en": { "stringUnit": { "state": "translated", "value": "15 Days" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "近 15 天" } }
       }
     },
     "stats.range.30d": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Last 30 Days" } },
+        "en": { "stringUnit": { "state": "translated", "value": "30 Days" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "近 30 天" } }
       }
     },
     "stats.range.7d": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Last 7 Days" } },
+        "en": { "stringUnit": { "state": "translated", "value": "7 Days" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "近 7 天" } }
       }
     },
