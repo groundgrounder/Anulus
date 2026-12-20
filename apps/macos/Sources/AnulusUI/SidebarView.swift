@@ -18,14 +18,35 @@ public struct SidebarView: View {
     public var body: some View {
         let pendingDispatches = store.overview.pendingDispatches
         let pendingSignOffs = store.pendingSignOffTasks
+        let receipts = store.overview.undeliveredReceipts
 
         VStack(spacing: 0) {
             topBar
 
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 12) {
-                    if !pendingDispatches.isEmpty || !pendingSignOffs.isEmpty {
+                    if !pendingDispatches.isEmpty || !pendingSignOffs.isEmpty || !receipts.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
+                            ForEach(receipts, id: \.receiptId) { receipt in
+                                SidebarNotice(
+                                    title: "\(L10n.string("receipt.undelivered")) · \(receipt.taskId)",
+                                    subtitle: receipt.workspace,
+                                    tooltip: receipt.summary,
+                                    dark: dark,
+                                    increasedContrast: increasedContrast
+                                ) {
+                                    if receipt.reportPath != nil {
+                                        Button(L10n.string("receipt.view_report")) {
+                                            Task { await store.openReceiptReport(receipt) }
+                                        }
+                                        .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast))
+                                    }
+                                    Button(L10n.string("receipt.dismiss")) {
+                                        store.dismissReceipt(receipt.receiptId)
+                                    }
+                                    .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast))
+                                }
+                            }
                             ForEach(pendingDispatches, id: \.jobId) { pending in
                                 PendingDispatchStrip(
                                     pending: pending,
@@ -241,20 +262,43 @@ private struct PendingSignOffStrip: View {
 
     var body: some View {
         let location = task.project.map { "\(task.workspace) · \($0)" } ?? task.workspace
-        let subtitle = "\(L10n.string("status.needs_human")) · \(location)"
+        SidebarNotice(
+            title: task.title,
+            subtitle: "\(L10n.string("status.needs_human")) · \(location)",
+            tooltip: task.tooltip,
+            dark: dark,
+            increasedContrast: increasedContrast
+        ) {
+            Button(L10n.string("task.sign_off"), action: onSignOff)
+                .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast))
+            Button(L10n.string("task.view_plan"), action: onOpenPlan)
+                .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast))
+                .help(L10n.string("task.open_plan_hint"))
+        }
+    }
+}
 
+private struct SidebarNotice<Actions: View>: View {
+    let title: String
+    let subtitle: String
+    let tooltip: String
+    let dark: Bool
+    let increasedContrast: Bool
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(ChromePalette.amber(dark: dark))
                     .frame(width: 6.5, height: 6.5)
-                Text(task.title)
+                Text(title)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .help(task.tooltip)
+            .help(tooltip)
 
             Text(subtitle)
                 .font(.system(size: 11))
@@ -263,13 +307,7 @@ private struct PendingSignOffStrip: View {
                 .truncationMode(.middle)
                 .padding(.leading, 12.5)
 
-            HStack(spacing: 6) {
-                Button(L10n.string("task.sign_off"), action: onSignOff)
-                    .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast))
-                Button(L10n.string("task.view_plan"), action: onOpenPlan)
-                    .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast))
-                    .help(L10n.string("task.open_plan_hint"))
-            }
+            HStack(spacing: 6, content: actions)
             .padding(.leading, 12.5)
         }
         .padding(.horizontal, 10)

@@ -192,6 +192,7 @@ struct DesktopPolishAndWorkspacesTests {
                 ),
             ],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
 
@@ -253,6 +254,7 @@ struct DesktopPolishAndWorkspacesTests {
             pendingDispatches: [],
             batches: [],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
 
@@ -1201,6 +1203,7 @@ struct DesktopPolishAndWorkspacesTests {
             pendingDispatches: [],
             batches: [],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
         app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: overview)

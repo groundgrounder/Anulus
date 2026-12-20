@@ -113,6 +113,7 @@ struct MarkdownEditorSettingsStatsTests {
                 ),
             ],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
 

@@ -1073,6 +1073,24 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新加载会放弃未保存的文件编辑、中止运行中的任务并清空排队消息。" } }
       }
     },
+    "receipt.dismiss": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Mark Handled" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已处理" } }
+      }
+    },
+    "receipt.undelivered": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Undelivered Receipt" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未送达回执" } }
+      }
+    },
+    "receipt.view_report": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "View Report" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "查看报告" } }
+      }
+    },
     "role.handoff": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Handoff" } },

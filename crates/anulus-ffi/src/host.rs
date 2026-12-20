@@ -240,6 +240,10 @@ impl AnulusHostHandle {
             .unwrap_or_default()
     }
 
+    pub fn dismiss_undelivered_receipt(&self, receipt_id: String) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| host.dismiss_undelivered_receipt(&receipt_id))
+    }
+
     pub fn has_running_work(&self) -> bool {
         self.with_host(|host| Ok(host.has_running_work()))
             .unwrap_or_default()

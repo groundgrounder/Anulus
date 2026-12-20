@@ -63,6 +63,7 @@ public final class AppStore {
         pendingDispatches: [],
         batches: [],
         locks: [],
+        undeliveredReceipts: [],
         diagnostics: [:]
     )
     public var overview = AppStore.emptyOverview
@@ -626,6 +627,32 @@ public final class AppStore {
                 self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
+    }
+
+    public func dismissReceipt(_ receiptId: String) {
+        guard let host else {
+            overview.undeliveredReceipts.removeAll { $0.receiptId == receiptId }
+            return
+        }
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try host.dismissUndeliveredReceipt(receiptId: receiptId) }
+            }.value
+            guard let self, self.host === host else { return }
+            switch result {
+            case .success:
+                await self.refreshOverview()
+            case let .failure(error):
+                self.reportError(ErrorLocalizer.localizeHostError(error))
+            }
+        }
+    }
+
+    public func openReceiptReport(_ receipt: UndeliveredReceiptInfo) async {
+        guard let path = receipt.reportPath, path.hasPrefix("/") else { return }
+        let url = URL(fileURLWithPath: path)
+        rightInspectorVisible = true
+        await inspector.requestOpenFile(at: url, line: nil, preferredMode: nil)
     }
 
     public func browseWorkspace(_ workspace: WorkspaceOverviewInfo) {

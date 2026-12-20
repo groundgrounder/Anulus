@@ -2,7 +2,7 @@ use crate::{PermissionModeInfo, ProtocolKindInfo, settings::mapped_enum};
 use anulus_core::{
     AccessMode, BatchOverview, BriefVersion, HistorySessionStatus, HostOverview, PendingDispatch,
     ProtocolSessionOverview, QueuedUserTurn, Role, SessionExit, SessionHistoryEntry,
-    SessionOverview, TaskOverview, TurnOrigin, WorkspaceOverview,
+    SessionOverview, TaskOverview, TurnOrigin, UndeliveredReceipt, WorkspaceOverview,
     agent::{
         ApprovalDisposition, ApprovalOptionKind, Capabilities, ModelOption, PermissionMode,
         ReplayedEntry, ReplayedEntryKind, SessionControls, SessionState,
@@ -174,6 +174,56 @@ impl From<BatchOverview> for BatchOverviewInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct UndeliveredReceiptInfo {
+    pub receipt_id: String,
+    pub workspace: String,
+    pub caller_session_id: String,
+    pub job_id: String,
+    pub batch_id: Option<String>,
+    pub role: RoleInfo,
+    pub task_id: String,
+    pub brief_version: Option<String>,
+    pub status: String,
+    pub reason_code: String,
+    pub engine: String,
+    pub model: Option<String>,
+    pub report_path: Option<String>,
+    pub artifact_version: Option<String>,
+    pub execution_cwd: String,
+    pub summary: String,
+    pub envelope: String,
+    pub created_at: String,
+}
+
+impl UndeliveredReceiptInfo {
+    fn from_core(receipt: UndeliveredReceipt, filter: &RuntimeOutputFilter) -> Self {
+        let scrub = |value| filter.text(value);
+        Self {
+            receipt_id: scrub(receipt.receipt_id),
+            workspace: scrub(receipt.workspace),
+            caller_session_id: scrub(receipt.caller_session_id),
+            job_id: scrub(receipt.job_id),
+            batch_id: receipt.batch_id.map(scrub),
+            role: receipt.role.into(),
+            task_id: scrub(receipt.task_id),
+            brief_version: receipt.brief_version.map(|version| version.to_string()),
+            status: scrub(receipt.status),
+            reason_code: receipt.reason_code.as_str().into(),
+            engine: scrub(receipt.engine),
+            model: receipt.model.map(scrub),
+            report_path: receipt
+                .report_path
+                .map(|path| scrub(path.to_string_lossy().into_owned())),
+            artifact_version: receipt.artifact_version.map(scrub),
+            execution_cwd: scrub(receipt.execution_cwd.to_string_lossy().into_owned()),
+            summary: scrub(receipt.summary),
+            envelope: scrub(receipt.envelope),
+            created_at: receipt.created_at.to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct HostOverviewInfo {
     pub workspaces: Vec<WorkspaceOverviewInfo>,
     pub tasks: Vec<TaskOverviewInfo>,
@@ -181,6 +231,7 @@ pub struct HostOverviewInfo {
     pub pending_dispatches: Vec<PendingDispatchInfo>,
     pub batches: Vec<BatchOverviewInfo>,
     pub locks: Vec<WorkspaceLockInfo>,
+    pub undelivered_receipts: Vec<UndeliveredReceiptInfo>,
     pub diagnostics: HashMap<String, String>,
 }
 
@@ -205,6 +256,11 @@ impl HostOverviewInfo {
                 .collect(),
             batches: value.batches.into_iter().map(Into::into).collect(),
             locks: value.locks.into_iter().map(Into::into).collect(),
+            undelivered_receipts: value
+                .undelivered_receipts
+                .into_iter()
+                .map(|receipt| UndeliveredReceiptInfo::from_core(receipt, filter))
+                .collect(),
             diagnostics: value
                 .diagnostics
                 .into_iter()

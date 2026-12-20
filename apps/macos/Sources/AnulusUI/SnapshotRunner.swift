@@ -528,6 +528,7 @@ public enum SnapshotRunner {
                 ),
             ],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
 

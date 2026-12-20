@@ -116,6 +116,7 @@ struct SidebarAndControlsTests {
                 BatchOverviewInfo(batchId: "b-par", parentSessionId: "s-l2", workspace: "app", taskId: "TASK-03", completed: 0, total: 2),
             ],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
 
@@ -367,6 +368,7 @@ struct SidebarAndControlsTests {
                 pendingDispatches: [],
                 batches: batches,
                 locks: [],
+                undeliveredReceipts: [],
                 diagnostics: [:]
             )
         }
@@ -421,6 +423,7 @@ struct SidebarAndControlsTests {
             pendingDispatches: [],
             batches: [],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
         appStore.applyOverview(overview)
@@ -565,6 +568,7 @@ struct SidebarAndControlsTests {
             pendingDispatches: [],
             batches: [],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
         appStore.attachOpenedHost(
@@ -855,6 +859,7 @@ struct SidebarAndControlsTests {
             pendingDispatches: [],
             batches: [],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
 
@@ -914,6 +919,7 @@ struct SidebarAndControlsTests {
             pendingDispatches: [],
             batches: [],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
 
@@ -1012,6 +1018,7 @@ struct SidebarAndControlsTests {
             pendingDispatches: [],
             batches: [],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
         store.applyOverview(overview)
@@ -1077,6 +1084,7 @@ struct SidebarAndControlsTests {
             pendingDispatches: [],
             batches: [],
             locks: [],
+            undeliveredReceipts: [],
             diagnostics: [:]
         )
         host.setOverview(overview)
