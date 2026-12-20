@@ -2,11 +2,11 @@ use crate::{
     AnulusFfiError, EngineConfigEntryInfo, EventKindInfo, HostOverviewInfo, ObservabilityInfo,
     PermissionModeInfo, ProfileConfigEntryInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo,
     RoleInfo, RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo,
-    SessionEventStream, SessionHistoryEntryInfo, StatsFormat, StatsReportInfo,
+    SessionEventStream, SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo,
     WorkspacesConfigInfo, models::brief_version, scrub::scrub_json, settings::load_config, stats,
 };
 use anulus_core::{
-    AnulusHost, StackCandidate, StatsFilter, StatsReport,
+    AnulusHost, StackCandidate, StatsReport,
     agent::{ApprovalDecision, ApprovalId, EngineSessionId},
     config::proxy::ProxyOverride,
     orchestrator::{HostError, HostOptions, RuntimeOutputFilter, SessionRequest},
@@ -125,18 +125,10 @@ impl OpenHost {
         convert_error(error, &self.filter)
     }
 
-    fn stats(
-        &self,
-        workspace: Option<String>,
-        host_filter: Option<String>,
-    ) -> Result<StatsReport, AnulusFfiError> {
+    fn stats(&self, filter: &StatsFilterInput) -> Result<StatsReport, AnulusFfiError> {
         let mut report = self
             .host
-            .stats_report(&StatsFilter {
-                workspace: workspace.as_deref(),
-                host: host_filter.as_deref(),
-                ..StatsFilter::default()
-            })
+            .stats_report(&filter.as_filter()?)
             .map_err(|error| self.error(error))?;
         stats::scrub(&mut report, &self.filter);
         Ok(report)
@@ -601,7 +593,11 @@ impl AnulusHostHandle {
         workspace: Option<String>,
         host_filter: Option<String>,
     ) -> Result<StatsReportInfo, AnulusFfiError> {
-        self.with_open(|open| open.stats(workspace, host_filter).map(Into::into))
+        self.stats_report_filtered(StatsFilterInput {
+            workspace,
+            host_filter,
+            ..StatsFilterInput::default()
+        })
     }
 
     pub fn export_stats(
@@ -610,8 +606,30 @@ impl AnulusHostHandle {
         workspace: Option<String>,
         host_filter: Option<String>,
     ) -> Result<String, AnulusFfiError> {
+        self.export_stats_filtered(
+            format,
+            StatsFilterInput {
+                workspace,
+                host_filter,
+                ..StatsFilterInput::default()
+            },
+        )
+    }
+
+    pub fn stats_report_filtered(
+        &self,
+        filter: StatsFilterInput,
+    ) -> Result<StatsReportInfo, AnulusFfiError> {
+        self.with_open(|open| open.stats(&filter).map(Into::into))
+    }
+
+    pub fn export_stats_filtered(
+        &self,
+        format: StatsFormat,
+        filter: StatsFilterInput,
+    ) -> Result<String, AnulusFfiError> {
         self.with_open(|open| {
-            let report = open.stats(workspace, host_filter)?;
+            let report = open.stats(&filter)?;
             let error = || AnulusFfiError::operation("could not export statistics");
             match format {
                 StatsFormat::Json => export_json(&report).map_err(|_| error()),

@@ -1,6 +1,7 @@
-use crate::{LedgerUsageInfo, settings::mapped_enum};
+use crate::{AnulusFfiError, LedgerUsageInfo, settings::mapped_enum};
 use anulus_core::{
-    EventKind, ReasonCode,
+    EventKind, ReasonCode, StatsFilter,
+    ledger::Timestamp,
     orchestrator::RuntimeOutputFilter,
     stats::{
         AttributedQuality, CostTotals, FamilyStats, GroupStats, Metrics, ModelStats, Run,
@@ -8,6 +9,43 @@ use anulus_core::{
     },
 };
 use std::collections::HashMap;
+
+#[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
+pub struct StatsFilterInput {
+    pub workspace: Option<String>,
+    pub host_filter: Option<String>,
+    pub start_rfc3339: Option<String>,
+    pub end_rfc3339: Option<String>,
+}
+
+impl StatsFilterInput {
+    pub(crate) fn as_filter(&self) -> Result<StatsFilter<'_>, AnulusFfiError> {
+        fn timestamp(
+            value: Option<&str>,
+            error: &str,
+        ) -> Result<Option<Timestamp>, AnulusFfiError> {
+            value
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| {
+                    Timestamp::parse_from_rfc3339(value).map_err(|_| AnulusFfiError::invalid(error))
+                })
+                .transpose()
+        }
+        let start = timestamp(self.start_rfc3339.as_deref(), "invalid statistics start")?;
+        let end = timestamp(self.end_rfc3339.as_deref(), "invalid statistics end")?;
+        if matches!((start, end), (Some(start), Some(end)) if start >= end) {
+            return Err(AnulusFfiError::invalid(
+                "statistics start must be earlier than end",
+            ));
+        }
+        Ok(StatsFilter {
+            workspace: self.workspace.as_deref(),
+            host: self.host_filter.as_deref(),
+            start,
+            end,
+        })
+    }
+}
 
 mapped_enum!(
     EventKindInfo,
@@ -163,6 +201,7 @@ pub struct StatsMetricsInfo {
     pub median_duration_sec: Option<f64>,
     pub p90_duration_sec: Option<u64>,
     pub tokens: StatsTokenTotalsInfo,
+    pub cache_hit_rate: Option<f64>,
     pub cost: StatsCostTotalsInfo,
 }
 
@@ -186,6 +225,7 @@ impl From<Metrics> for StatsMetricsInfo {
             median_duration_sec: value.median_duration_sec,
             p90_duration_sec: value.p90_duration_sec,
             tokens: value.tokens.into(),
+            cache_hit_rate: value.cache_hit_rate,
             cost: value.cost.into(),
         }
     }
@@ -237,6 +277,7 @@ pub struct StatsRunInfo {
     pub host: String,
     pub task_id: String,
     pub job_id: Option<String>,
+    pub brief_version: Option<String>,
     pub event_id: String,
     pub ts: String,
     pub latest_event: EventKindInfo,
@@ -257,6 +298,7 @@ impl From<Run> for StatsRunInfo {
             host: value.host,
             task_id: value.task_id,
             job_id: value.job_id,
+            brief_version: value.brief_version.map(Into::into),
             event_id: value.event_id,
             ts: value.ts.to_rfc3339(),
             latest_event: value.latest_event.into(),
@@ -307,6 +349,10 @@ pub(crate) fn scrub(report: &mut StatsReport, filter: &RuntimeOutputFilter) {
         optional(&mut record.model, filter);
     }
     for run in &mut report.runs {
+        // A redacted version no longer satisfies the ledger's canonical version type.
+        run.brief_version = run
+            .brief_version
+            .and_then(|version| filter.text(version.into()).parse().ok());
         for field in [
             &mut run.workspace,
             &mut run.host,

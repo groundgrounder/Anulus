@@ -294,6 +294,69 @@ struct AnulusCoreSmokeTests {
     }
 
     @Test
+    func filtersStatisticsAndScrubsBriefVersionThroughSwiftBinding() throws {
+        let fixture = try HostFixture()
+        let hiddenVersion = "v123456789"
+        let config = try String(contentsOf: fixture.config, encoding: .utf8)
+            .replacingOccurrences(of: "sample-v2", with: hiddenVersion)
+        try config.write(to: fixture.config, atomically: true, encoding: .utf8)
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let runs = fixture.root.appending(path: "\(HostFixture.workspace)/runs")
+        try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true)
+        let rows = ["v1", "v2", hiddenVersion, "v4"].enumerated().map { index, version in
+            #"{"ts":"2026-01-01T00:00:0\#(index)Z","event_id":"sample-\#(index)","host":"swift-test","task_id":"TASK-\#(index)","role":"L3","event":"delivered","brief_version":"\#(version)","usage":{"input_tokens":150,"cache_read_tokens":850,"cost_estimated":false}}"#
+        }
+        try (rows.joined(separator: "\n") + "\n").write(
+            to: runs.appending(path: "imported-example.jsonl"), atomically: true, encoding: .utf8
+        )
+        let filter = StatsFilterInput(
+            workspace: HostFixture.workspace, hostFilter: "swift-test",
+            startRfc3339: "2026-01-01T01:00:01+01:00", endRfc3339: "2026-01-01T00:00:03Z"
+        )
+        let report = try host.statsReportFiltered(filter: filter)
+        #expect(report.runs.map(\.taskId) == ["TASK-1", "TASK-2"])
+        #expect(report.runs.map(\.briefVersion) == ["v2", nil])
+        #expect(report.overall.cacheHitRate == 0.85)
+        let exported = try host.exportStatsFiltered(format: .json, filter: filter)
+        #expect(exported.contains("TASK-1") && exported.contains("TASK-2"))
+        #expect(!exported.contains("TASK-0") && !exported.contains("TASK-3") && !exported.contains(hiddenVersion))
+
+        var unbounded = filter
+        unbounded.startRfc3339 = " \t"
+        unbounded.endRfc3339 = ""
+        #expect(try host.statsReportFiltered(filter: unbounded) == host.statsReport(
+            workspace: HostFixture.workspace, hostFilter: "swift-test"
+        ))
+        #expect(try host.exportStatsFiltered(format: .csv, filter: unbounded) == host.exportStats(
+            format: .csv, workspace: HostFixture.workspace, hostFilter: "swift-test"
+        ))
+
+        for (start, end) in [
+            (HostFixture.engineValue, filter.endRfc3339),
+            (filter.startRfc3339, HostFixture.engineValue),
+            (filter.endRfc3339, filter.endRfc3339),
+            ("2026-01-01T00:00:04Z", filter.endRfc3339),
+        ] {
+            var invalid = filter
+            invalid.startRfc3339 = start
+            invalid.endRfc3339 = end
+            for invoke: () throws -> Void in [
+                { _ = try host.statsReportFiltered(filter: invalid) },
+                { _ = try host.exportStatsFiltered(format: .json, filter: invalid) },
+            ] {
+                do {
+                    try invoke()
+                    Issue.record("Invalid statistics bounds were accepted")
+                } catch let AnulusFfiError.Invalid(message) {
+                    #expect(!message.contains(HostFixture.engineValue))
+                }
+            }
+        }
+    }
+
+    @Test
     func savesFullSettingsAndProfileCandidates() throws {
         let fixture = try HostFixture()
         let initial = try String(contentsOf: fixture.config, encoding: .utf8)

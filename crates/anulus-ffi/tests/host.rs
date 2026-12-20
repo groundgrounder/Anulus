@@ -410,6 +410,98 @@ fn lifecycle_controls_approvals_queue_and_history_survive_reopen() {
 }
 
 #[test]
+fn filtered_stats_validate_bounds_and_scrub_brief_versions() {
+    let fixture = Fixture::new();
+    let hidden_version = "v123456789";
+    let config = fixture.root.join("config.toml");
+    let configured = fs::read_to_string(&config)
+        .unwrap()
+        .replace("sample-v2", hidden_version);
+    fs::write(config, configured).unwrap();
+    let host = fixture.host();
+
+    let directory = fixture.root.join(WORKSPACE).join("runs");
+    fs::create_dir_all(&directory).unwrap();
+    let mut lines = String::new();
+    for (index, version) in ["v1", "v2", hidden_version, "v4"].into_iter().enumerate() {
+        let run = serde_json::json!({
+            "ts": format!("2026-01-01T00:00:0{index}Z"), "event_id": format!("run-{index}"),
+            "host": "contract", "task_id": format!("TASK-{index}"), "role": "L3",
+            "event": "delivered", "brief_version": version,
+            "usage": {"input_tokens": 150, "cache_read_tokens": 850, "cost_estimated": false},
+        });
+        lines.push_str(&run.to_string());
+        lines.push('\n');
+    }
+    fs::write(directory.join("imported-example.jsonl"), lines).unwrap();
+    let identity = StatsFilterInput {
+        workspace: Some(WORKSPACE.into()),
+        host_filter: Some("contract".into()),
+        ..StatsFilterInput::default()
+    };
+    let filter = StatsFilterInput {
+        start_rfc3339: Some("2026-01-01T01:00:01+01:00".into()),
+        end_rfc3339: Some("2026-01-01T00:00:03Z".into()),
+        ..identity.clone()
+    };
+    let report = host.stats_report_filtered(filter.clone()).unwrap();
+    assert_eq!(report.overall.total_runs, 2);
+    assert_eq!(report.overall.cache_hit_rate, Some(0.85));
+    assert_eq!(report.runs[0].task_id, "TASK-1");
+    assert_eq!(report.runs[0].brief_version.as_deref(), Some("v2"));
+    assert_eq!(report.runs[1].task_id, "TASK-2");
+    assert_eq!(report.runs[1].brief_version, None);
+    let json = host
+        .export_stats_filtered(StatsFormat::Json, filter.clone())
+        .unwrap();
+    assert!(json.contains("TASK-1") && json.contains("TASK-2"));
+    assert!(!json.contains("TASK-0") && !json.contains("TASK-3") && !json.contains(hidden_version));
+    assert_eq!(
+        host.stats_report_filtered(StatsFilterInput {
+            start_rfc3339: Some(" \t".into()),
+            end_rfc3339: Some("".into()),
+            ..identity.clone()
+        })
+        .unwrap(),
+        host.stats_report(identity.workspace.clone(), identity.host_filter.clone())
+            .unwrap()
+    );
+    for format in [StatsFormat::Json, StatsFormat::Csv, StatsFormat::Markdown] {
+        assert_eq!(
+            host.export_stats_filtered(format, identity.clone())
+                .unwrap(),
+            host.export_stats(
+                format,
+                identity.workspace.clone(),
+                identity.host_filter.clone()
+            )
+            .unwrap()
+        );
+    }
+    let boundary = filter.end_rfc3339.as_deref().unwrap();
+    for (start, end) in [
+        (ENGINE_VALUE, boundary),
+        (boundary, ENGINE_VALUE),
+        (boundary, boundary),
+        ("2026-01-01T00:00:04Z", boundary),
+    ] {
+        let invalid = StatsFilterInput {
+            start_rfc3339: Some(start.into()),
+            end_rfc3339: Some(end.into()),
+            ..identity.clone()
+        };
+        for error in [
+            host.stats_report_filtered(invalid.clone()).unwrap_err(),
+            host.export_stats_filtered(StatsFormat::Json, invalid)
+                .unwrap_err(),
+        ] {
+            assert!(matches!(&error, AnulusFfiError::Invalid { .. }));
+            assert!(!error.to_string().contains(ENGINE_VALUE));
+        }
+    }
+}
+
+#[test]
 fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
     let fixture = Fixture::new();
     let host = fixture.host();
