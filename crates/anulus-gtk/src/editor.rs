@@ -65,6 +65,7 @@ pub struct Editor {
     root: RefCell<Option<PathBuf>>,
     view_mode: Cell<ViewMode>,
     revision: Cell<u64>,
+    edit_version: Cell<u64>,
     preview_gen: Cell<u64>,
     tree_revision: Cell<u64>,
     watching: Cell<bool>,
@@ -207,6 +208,7 @@ impl Editor {
             root: RefCell::new(None),
             view_mode: Cell::new(ViewMode::Source),
             revision: Cell::new(0),
+            edit_version: Cell::new(0),
             preview_gen: Cell::new(0),
             tree_revision: Cell::new(0),
             watching: Cell::new(false),
@@ -311,6 +313,8 @@ impl Editor {
                 if this.applying.get() {
                     return;
                 }
+                this.edit_version
+                    .set(this.edit_version.get().wrapping_add(1));
                 this.save.set_sensitive(true);
                 this.save.set_tooltip_text(Some(text(Key::SaveBtn)));
                 this.update_header();
@@ -366,6 +370,10 @@ impl Editor {
                 }
             ),
         );
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.document.borrow().is_some() && self.buffer.is_modified()
     }
 
     pub fn initialize_root(self: &Rc<Self>, root: PathBuf) {
@@ -645,12 +653,14 @@ impl Editor {
 
     fn load(self: &Rc<Self>, location: Location, forced_mode: Option<ViewMode>) {
         let revision = self.bump();
+        let start_edit_version = self.edit_version.get();
+        let start_doc_path = self.document.borrow().as_ref().map(|doc| doc.path.clone());
         self.worker.call(
             {
                 let path = location.path.clone();
-                move |_| -> Outcome<Document> {
-                    let path = path.canonicalize().map_err(problem)?;
-                    let original = read_text(&path).map_err(problem)?;
+                move |state| -> Outcome<Document> {
+                    let path = path.canonicalize().map_err(|error| state.error(error))?;
+                    let original = read_text(&path).map_err(|error| state.error(error))?;
                     Ok(Document { path, original })
                 }
             },
@@ -659,6 +669,29 @@ impl Editor {
                 self,
                 move |result| {
                     if this.revision.get() != revision {
+                        return;
+                    }
+                    let current_doc_path =
+                        this.document.borrow().as_ref().map(|doc| doc.path.clone());
+                    let edited_during_load = this.edit_version.get() != start_edit_version
+                        && current_doc_path == start_doc_path
+                        && this.is_dirty();
+                    if edited_during_load {
+                        match result {
+                            Ok(document) => {
+                                let mode = forced_mode.unwrap_or_else(|| {
+                                    initial_view_mode(&document.path, location.line)
+                                });
+                                this.confirm_discard(move |this| {
+                                    if this.revision.get() != revision {
+                                        return;
+                                    }
+                                    this.render(document, mode);
+                                    this.locate(location.line, location.col);
+                                });
+                            }
+                            Err(error) => this.error(Key::FileError, &error),
+                        }
                         return;
                     }
                     match result {
@@ -946,15 +979,22 @@ impl Editor {
     }
 
     fn save(self: &Rc<Self>) {
+        self.save_with_callback(|_| {});
+    }
+
+    pub fn save_with_callback(self: &Rc<Self>, done: impl FnOnce(bool) + 'static) {
         let Some(document) = self.document.borrow().clone() else {
+            done(true);
             return;
         };
         if !self.buffer.is_modified() {
+            done(true);
             return;
         }
         let saved = self.value();
         let revision = self.bump();
         self.save.set_sensitive(false);
+        let done = RefCell::new(Some(done));
         self.worker.call(
             {
                 let saved = saved.clone();
@@ -964,24 +1004,39 @@ impl Editor {
                 #[weak(rename_to = this)]
                 self,
                 move |result| {
+                    let finish = |ok: bool| {
+                        if let Some(done) = done.borrow_mut().take() {
+                            done(ok);
+                        }
+                    };
                     if this.revision.get() != revision {
+                        finish(false);
                         return;
                     }
-                    match result {
+                    let ok = match result {
                         Ok(None) => {
                             if let Some(document) = this.document.borrow_mut().as_mut() {
                                 document.original.clone_from(&saved);
                             }
                             this.conflict.borrow_mut().take();
                             this.banner.set_visible(false);
-                            this.buffer.set_modified(this.value() != saved);
+                            let still_dirty = this.value() != saved;
+                            this.buffer.set_modified(still_dirty);
                             this.save.set_tooltip_text(Some(text(Key::SavedMessage)));
                             this.update_header();
+                            !still_dirty
                         }
-                        Ok(Some(actual)) => this.file_changed(actual),
-                        Err(error) => this.error(Key::SaveError, &error.to_string()),
-                    }
+                        Ok(Some(actual)) => {
+                            this.file_changed(actual);
+                            false
+                        }
+                        Err(error) => {
+                            this.error(Key::SaveError, &error.to_string());
+                            false
+                        }
+                    };
                     this.save.set_sensitive(this.buffer.is_modified());
+                    finish(ok);
                 }
             ),
         );

@@ -376,7 +376,60 @@ impl Window {
                             #[weak]
                             app,
                             move |active| {
-                                if active {
+                                let dirty = this.editor.is_dirty();
+                                if dirty {
+                                    let body = if active {
+                                        Key::CloseRunningUnsavedMessage
+                                    } else {
+                                        Key::CloseUnsavedMessage
+                                    };
+                                    let dialog = adw::AlertDialog::new(
+                                        Some(text(Key::CloseTitle)),
+                                        Some(text(body)),
+                                    );
+                                    dialog.add_response("cancel", text(Key::CancelBtn));
+                                    dialog.add_response("discard", text(Key::CloseDiscardQuitBtn));
+                                    dialog.add_response("save", text(Key::CloseSaveQuitBtn));
+                                    dialog.set_response_appearance(
+                                        "discard",
+                                        adw::ResponseAppearance::Destructive,
+                                    );
+                                    dialog.set_response_appearance(
+                                        "save",
+                                        adw::ResponseAppearance::Suggested,
+                                    );
+                                    dialog.set_default_response(Some("cancel"));
+                                    dialog.set_close_response("cancel");
+                                    dialog.connect_response(
+                                        None,
+                                        glib::clone!(
+                                            #[weak]
+                                            this,
+                                            #[weak]
+                                            app,
+                                            move |_, response| match response {
+                                                "discard" => this.shutdown(&app),
+                                                "save" => {
+                                                    this.editor.save_with_callback(glib::clone!(
+                                                        #[weak]
+                                                        this,
+                                                        #[weak]
+                                                        app,
+                                                        move |saved| {
+                                                            if saved {
+                                                                this.shutdown(&app);
+                                                            } else {
+                                                                this.closing.set(false);
+                                                            }
+                                                        }
+                                                    ));
+                                                }
+                                                _ => this.closing.set(false),
+                                            }
+                                        ),
+                                    );
+                                    dialog.present(Some(&this.widget));
+                                } else if active {
                                     let dialog = question(
                                         &this.widget,
                                         Key::CloseTitle,

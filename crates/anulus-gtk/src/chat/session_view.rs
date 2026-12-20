@@ -1382,6 +1382,7 @@ impl ChatSessionView {
     fn submit_turn(self: &Rc<Self>, payload: String) {
         self.sticky_bottom.set(true);
         let id = self.session_id.clone();
+        let draft = payload.clone();
         self.worker.call::<Outcome<()>>(
             move |state| {
                 state
@@ -1394,11 +1395,18 @@ impl ChatSessionView {
                 self,
                 move |result| {
                     if let Err(error) = result {
-                        this.show_host_error(&error);
+                        this.handle_submit_rejected(&draft, &error);
                     }
                 }
             ),
         );
+    }
+
+    pub fn handle_submit_rejected(&self, draft: &str, error: &str) {
+        self.show_host_error(error);
+        if !self.composer.restore_draft_if_empty(draft) {
+            (self.callbacks.on_toast)(text(Key::ChatDraftPreservedToast).to_owned());
+        }
     }
 
     fn cancel_turn(self: &Rc<Self>) {

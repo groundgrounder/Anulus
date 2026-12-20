@@ -451,6 +451,15 @@ impl ChatComposer {
         self.focus();
     }
 
+    pub fn restore_draft_if_empty(&self, draft: &str) -> bool {
+        if self.text().trim().is_empty() {
+            self.set_text_and_focus_end(draft);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn submit_current(&self) -> bool {
         if !self.enabled.get() {
             return false;

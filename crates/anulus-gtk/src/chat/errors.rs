@@ -9,18 +9,22 @@ pub struct LocalizedError {
 }
 
 pub fn localize_runtime_error(error: &RuntimeError) -> LocalizedError {
-    let (key, retryable) = match error.code {
-        ErrorCode::SpawnFailed => (Key::ChatErrSpawnFailed, true),
-        ErrorCode::TransportClosed => (Key::ChatErrTransportClosed, true),
-        ErrorCode::Timeout => (Key::ChatErrTimeout, true),
-        ErrorCode::ResumeUnavailable => (Key::ChatErrResumeUnavailable, true),
-        ErrorCode::TurnBusy => (Key::ChatErrTurnBusy, false),
-        ErrorCode::UnsupportedCapability => (Key::ChatErrUnsupportedCapability, false),
-        ErrorCode::ProtocolError | ErrorCode::InvalidFrame => (Key::ChatErrProtocol, true),
-        ErrorCode::InvalidConfig => (Key::ChatErrInvalidConfig, true),
-        ErrorCode::InvalidInput => (Key::ChatErrInvalidInput, false),
-        ErrorCode::QueueFull => (Key::ChatErrQueueFull, false),
-        ErrorCode::ApprovalExpired => (Key::ChatErrApprovalExpired, false),
+    let (key, retryable) = if error.stage == "codex_network" {
+        (Key::ChatErrNetwork, true)
+    } else {
+        match error.code {
+            ErrorCode::SpawnFailed => (Key::ChatErrSpawnFailed, true),
+            ErrorCode::TransportClosed => (Key::ChatErrTransportClosed, true),
+            ErrorCode::Timeout => (Key::ChatErrTimeout, true),
+            ErrorCode::ResumeUnavailable => (Key::ChatErrResumeUnavailable, true),
+            ErrorCode::TurnBusy => (Key::ChatErrTurnBusy, false),
+            ErrorCode::UnsupportedCapability => (Key::ChatErrUnsupportedCapability, false),
+            ErrorCode::ProtocolError | ErrorCode::InvalidFrame => (Key::ChatErrProtocol, true),
+            ErrorCode::InvalidConfig => (Key::ChatErrInvalidConfig, true),
+            ErrorCode::InvalidInput => (Key::ChatErrInvalidInput, false),
+            ErrorCode::QueueFull => (Key::ChatErrQueueFull, false),
+            ErrorCode::ApprovalExpired => (Key::ChatErrApprovalExpired, false),
+        }
     };
     LocalizedError {
         message: text(key),
@@ -31,7 +35,47 @@ pub fn localize_runtime_error(error: &RuntimeError) -> LocalizedError {
 
 pub fn localize_host_error(raw: &str) -> LocalizedError {
     let lower = raw.to_ascii_lowercase();
-    let (key, retryable) = if lower.contains("spawnfailed")
+    let compact = lower.replace('_', "");
+    let (key, retryable) = if compact.contains("errworkspacelocked") {
+        (Key::ChatErrWorkspaceLocked, false)
+    } else if compact.contains("errdirtyworktree") {
+        (Key::ChatErrDirtyWorktree, false)
+    } else if compact.contains("errroleforbidden") {
+        (Key::ChatErrRoleForbidden, false)
+    } else if compact.contains("errhumangaterequired") {
+        (Key::ChatErrHumanGateRequired, false)
+    } else if compact.contains("errunauthorized") {
+        (Key::ChatErrUnauthorized, false)
+    } else if compact.contains("errretrylimit") {
+        (Key::ChatErrRetryLimit, false)
+    } else if compact.contains("errcycledetected") {
+        (Key::ChatErrCycleDetected, false)
+    } else if compact.contains("errmaxdepth") {
+        (Key::ChatErrMaxDepth, false)
+    } else if compact.contains("errbriefversionconflict") {
+        (Key::ChatErrBriefVersionConflict, false)
+    } else if lower.contains("missing engine")
+        || lower.contains("unknown engine")
+        || lower.contains("is not configured")
+        || lower.contains("no longer configured")
+    {
+        (Key::ChatHistoryResumeMissingEngineError, false)
+    } else if lower.contains("exceeds 128 kib") || lower.contains("exceeds 128") {
+        (Key::ChatErrMessageTooLong, false)
+    } else if lower.contains("queuefull") || lower.contains("full inbox") {
+        (Key::ChatErrQueueFull, false)
+    } else if lower.contains("invalidinput") || lower.contains("invalid protocol input") {
+        (Key::ChatErrInvalidInput, false)
+    } else if lower.contains("codex_network")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("network is unreachable")
+        || lower.contains("failed to lookup address")
+        || lower.contains("proxy connect")
+        || lower.contains("tls handshake")
+    {
+        (Key::ChatErrNetwork, true)
+    } else if lower.contains("spawnfailed")
         || lower.contains("executable not found")
         || lower.contains("no such file or directory")
     {
@@ -39,6 +83,7 @@ pub fn localize_host_error(raw: &str) -> LocalizedError {
     } else if lower.contains("transportclosed")
         || lower.contains("no longer active")
         || lower.contains("is closing")
+        || lower.contains("host is closed")
     {
         (Key::ChatErrTransportClosed, true)
     } else if lower.contains("timeout") {
@@ -56,10 +101,6 @@ pub fn localize_host_error(raw: &str) -> LocalizedError {
         (Key::ChatErrProtocol, true)
     } else if lower.contains("invalidconfig") || lower.contains("not ready") {
         (Key::ChatErrInvalidConfig, true)
-    } else if lower.contains("queuefull") || lower.contains("full inbox") {
-        (Key::ChatErrQueueFull, false)
-    } else if lower.contains("invalidinput") || lower.contains("invalid protocol input") {
-        (Key::ChatErrInvalidInput, false)
     } else if lower.contains("approvalexpired") || lower.contains("approval is no longer pending") {
         (Key::ChatErrApprovalExpired, false)
     } else {
