@@ -138,7 +138,10 @@ public final class ChromeFocusGuard {
             return true
         }
         let className = NSStringFromClass(type(of: view))
-        if className.contains("Button") || className.contains("Segmented") || className.contains("PopUp") {
+        if className.contains("Button")
+            || className.contains("Segmented")
+            || className.contains("PopUp")
+            || className.contains("HostingView") {
             return true
         }
         return false
@@ -163,6 +166,7 @@ public final class ChromeFocusGuard {
             || className.contains("NSTitlebar")
             || className.contains("ToolbarItem")
             || className.contains("ToolbarButton")
+            || className.contains("ToolbarPlatter")
             || className.contains("TitlebarAccessory")
     }
 }

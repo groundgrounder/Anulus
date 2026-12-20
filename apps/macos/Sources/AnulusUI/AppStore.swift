@@ -53,6 +53,9 @@ public final class AppStore {
     public var rightInspectorVisible: Bool = true
     public var leftSidebarWidth: CGFloat = ChromeMetrics.defaultLeftWidth
     public var rightInspectorWidth: CGFloat = ChromeMetrics.defaultRightWidth
+    var inspectIncreasedContrastOverride: Bool = false
+    var inspectReduceTransparencyOverride: Bool = false
+    var inspectForceInactiveToolbar: Bool = false
 
     public var isLoading: Bool = true
     public var configLoadError: String?
@@ -100,6 +103,8 @@ public final class AppStore {
     public let controlPreferences: EngineControlPreferences
     private let userDefaults: UserDefaults
     private static let lastManualEngineKey = "anulus.lastManualEngine"
+    private static let leftSidebarWidthKey = "anulus.layout.leftSidebarWidth"
+    private static let rightInspectorWidthKey = "anulus.layout.rightInspectorWidth"
     @ObservationIgnored var loginEnvironment: @Sendable () async -> LoginShellEnvironment.Snapshot = {
         await LoginShellEnvironment.resolvedSnapshot(refresh: true)
     }
@@ -121,8 +126,35 @@ public final class AppStore {
         self.colorSchemePreference = launchOptions.colorScheme
         self.userDefaults = userDefaults
         self.controlPreferences = EngineControlPreferences(userDefaults: userDefaults)
+        if launchOptions.inspectScene == nil {
+            if let savedLeft = userDefaults.object(forKey: Self.leftSidebarWidthKey) as? Double,
+               savedLeft.isFinite {
+                self.leftSidebarWidth = SplitShellWidthPolicy.clampLeft(CGFloat(savedLeft))
+            }
+            if let savedRight = userDefaults.object(forKey: Self.rightInspectorWidthKey) as? Double,
+               savedRight.isFinite {
+                self.rightInspectorWidth = SplitShellWidthPolicy.clampRight(CGFloat(savedRight))
+            }
+        }
         if let lang = launchOptions.language, !lang.isEmpty {
             L10n.configure(language: lang)
+        }
+    }
+
+    public func persistSidebarWidths(left: CGFloat? = nil, right: CGFloat? = nil) {
+        if let left, left.isFinite {
+            let clamped = SplitShellWidthPolicy.clampLeft(left)
+            leftSidebarWidth = clamped
+            if launchOptions.inspectScene == nil {
+                userDefaults.set(Double(clamped), forKey: Self.leftSidebarWidthKey)
+            }
+        }
+        if let right, right.isFinite {
+            let clamped = SplitShellWidthPolicy.clampRight(right)
+            rightInspectorWidth = clamped
+            if launchOptions.inspectScene == nil {
+                userDefaults.set(Double(clamped), forKey: Self.rightInspectorWidthKey)
+            }
         }
     }
 

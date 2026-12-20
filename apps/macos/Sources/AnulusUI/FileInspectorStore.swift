@@ -162,6 +162,13 @@ public final class FileInspectorStore {
         return L10n.string("inspector.files.title")
     }
 
+    /// Toolbar title shown beside inspector file controls only when a concrete file is open.
+    /// Returns `nil` in `.files` directory browsing mode so the workspace title is never duplicated.
+    public var toolbarDocumentTitle: String? {
+        guard mode != .files else { return nil }
+        return document?.displayName
+    }
+
     public var relativeDirectoryPath: String {
         guard let rootURL else { return "" }
         let base = rootDisplayName.isEmpty ? rootURL.lastPathComponent : rootDisplayName

@@ -213,10 +213,12 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
         window.delegate = self
         window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
+        window.titlebarAppearsTransparent = false
+        window.titlebarSeparatorStyle = .none
+        window.toolbarStyle = .unified
         window.styleMask.insert(.fullSizeContentView)
         window.isMovableByWindowBackground = false
-        window.minSize = NSSize(width: 960, height: 620)
+        window.minSize = NSSize(width: ChromeMetrics.minWindowWidth, height: ChromeMetrics.minWindowHeight)
         window.collectionBehavior.insert(.fullScreenPrimary)
         if let requestedSize = store?.launchOptions.windowSize {
             window.setContentSize(requestedSize)

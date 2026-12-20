@@ -20,7 +20,7 @@ struct AnulusEntryApp: App {
             }
         }
         .defaultSize(width: 1360, height: 840)
-        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             AnulusCommands(
                 store: store,
