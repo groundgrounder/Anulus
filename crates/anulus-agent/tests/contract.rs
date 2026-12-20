@@ -1441,6 +1441,37 @@ fn codex_usage_keeps_last_and_total_as_separate_snapshots_per_turn() {
 }
 
 #[test]
+fn codex_usage_excludes_cached_tokens_from_input() {
+    let (session, peer) = codex();
+    for (index, input, cached, expected) in [
+        (0, 1000, Some(850), 150),
+        (1, 1000, Some(0), 1000),
+        (2, 1000, None, 1000),
+        (3, 100, Some(850), 0),
+    ] {
+        let turn = started(&session, "count");
+        let prompt = peer.call("turn/start");
+        let external = format!("engine-turn-{index}");
+        peer.codex_ack(&prompt, &external);
+        let mut usage = json!({"inputTokens":input});
+        if let Some(cached) = cached {
+            usage["cachedInputTokens"] = json!(cached);
+        }
+        peer.frame(json!({
+            "method":"thread/tokenUsage/updated",
+            "params":{"threadId":"codex-engine","turnId":external,"tokenUsage":{"last":usage}}
+        }));
+        assert!(
+            matches!(next(&session), AgentEvent::UsageUpdated { turn: Some(actual), usage }
+            if actual == turn && usage.input == Some(expected) && usage.cache_read == cached)
+        );
+        peer.codex_finish(&external, "completed");
+        let usage = finished(&session, turn, TurnStatus::Completed).unwrap();
+        assert_eq!((usage.input, usage.cache_read), (Some(expected), cached));
+    }
+}
+
+#[test]
 fn independent_sessions_can_interleave_without_cross_delivery() {
     let (engine_a, peer_a) = mock(ACP);
     let (engine_b, peer_b) = mock(Handshake::Codex);

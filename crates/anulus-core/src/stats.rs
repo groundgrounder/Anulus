@@ -4,7 +4,10 @@ mod export;
 
 pub use export::{export_csv, export_json, export_markdown};
 
-use crate::ledger::{EventKind, ReasonCode, ScopedEvent, Timestamp, Usage, event_order};
+use crate::{
+    guardrails::BriefVersion,
+    ledger::{EventKind, ReasonCode, ScopedEvent, Timestamp, Usage, event_order},
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +83,8 @@ pub struct Metrics {
     pub median_duration_sec: Option<f64>,
     pub p90_duration_sec: Option<u64>,
     pub tokens: TokenTotals,
+    /// Cache reads divided by all input tokens from runs that reported cache reads.
+    pub cache_hit_rate: Option<f64>,
     pub cost: CostTotals,
 }
 
@@ -111,6 +116,7 @@ pub struct Run {
     pub host: String,
     pub task_id: String,
     pub job_id: Option<String>,
+    pub brief_version: Option<BriefVersion>,
     pub event_id: String,
     pub ts: Timestamp,
     pub latest_event: EventKind,
@@ -294,6 +300,7 @@ fn collect_runs(events: &[ScopedEvent], filter: StatsFilter<'_>) -> Vec<Run> {
             host: String::new(),
             task_id: event.task_id.clone(),
             job_id: event.job_id.clone(),
+            brief_version: None,
             event_id: String::new(),
             ts: event.ts,
             latest_event: event.event,
@@ -310,6 +317,7 @@ fn collect_runs(events: &[ScopedEvent], filter: StatsFilter<'_>) -> Vec<Run> {
         run.event_id.clone_from(&event.event_id);
         run.ts = event.ts;
         run.latest_event = event.event;
+        run.brief_version = event.brief_version.or(run.brief_version);
         if event.engine.is_some() {
             run.engine.clone_from(&event.engine);
         }
@@ -414,6 +422,7 @@ fn summarize(runs: Vec<&Run>) -> Result<Metrics, StatsError> {
     };
     let mut tech_reworks = 0;
     let mut durations = Vec::new();
+    let mut reported_input = 0;
     for run in runs {
         match run.latest_event {
             EventKind::Delivered | EventKind::HandoffDelivered => metrics.deliveries += 1,
@@ -434,11 +443,16 @@ fn summarize(runs: Vec<&Run>) -> Result<Metrics, StatsError> {
         }
         durations.extend(run.duration_sec);
         if let Some(usage) = &run.usage {
-            metrics.tokens.input += u128::from(usage.input_tokens.unwrap_or(0));
+            let input = u128::from(usage.input_tokens.unwrap_or(0));
+            let cache_write = u128::from(usage.cache_write_tokens.unwrap_or(0));
+            metrics.tokens.input += input;
             metrics.tokens.output += u128::from(usage.output_tokens.unwrap_or(0));
-            metrics.tokens.cache_read += u128::from(usage.cache_read_tokens.unwrap_or(0));
-            metrics.tokens.cache_write += u128::from(usage.cache_write_tokens.unwrap_or(0));
+            metrics.tokens.cache_write += cache_write;
             metrics.tokens.reasoning += u128::from(usage.reasoning_tokens.unwrap_or(0));
+            if let Some(cache_read) = usage.cache_read_tokens.map(u128::from) {
+                metrics.tokens.cache_read += cache_read;
+                reported_input += input + cache_read + cache_write;
+            }
             if let Some(cost) = usage.cost_usd {
                 if !cost.is_finite() || cost < 0.0 {
                     return Err(StatsError::InvalidCost(run.event_id.clone()));
@@ -461,6 +475,9 @@ fn summarize(runs: Vec<&Run>) -> Result<Metrics, StatsError> {
                 }
             }
         }
+    }
+    if reported_input > 0 {
+        metrics.cache_hit_rate = Some(metrics.tokens.cache_read as f64 / reported_input as f64);
     }
     let verifications = metrics.verify_passed + metrics.verify_rework;
     if verifications > 0 {

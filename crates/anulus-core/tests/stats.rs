@@ -23,11 +23,17 @@ fn fixture(root: &Path) -> Vec<ScopedEvent> {
     started.job_id = Some("job-1".into());
     started.engine = Some("engine-a".into());
     started.profile = Some("general".into());
+    started.brief_version = Some("v1".parse().unwrap());
     started.usage = Some(Usage {
         input_tokens: Some(8),
         cost_usd: Some(0.125),
         ..Usage::default()
     });
+    append_event(&app.join("host-a.jsonl"), &started).unwrap();
+    started.event_id = "e-00-reply".into();
+    started.event = Replied;
+    started.ts = timestamp("2026-05-12T09:59:59Z");
+    started.brief_version = Some("v2".parse().unwrap());
     append_event(&app.join("host-a.jsonl"), &started).unwrap();
     for (index, kind, reason, model) in [
         (1, Delivered, Reason::Ok, "family-a-1"),
@@ -175,6 +181,8 @@ fn calculates_quality_latency_tokens_cost_and_all_groupings() {
     assert_eq!(overall.verify_rework, 2);
     assert_eq!(overall.rework_rate, Some(2.0 / 3.0));
     assert_eq!(overall.tech_bug_rework_rate, Some(1.0 / 3.0));
+    assert_eq!(overall.cache_hit_rate, Some(21.0 / 231.0));
+    assert_eq!(report.runs[0].brief_version, Some("v2".parse().unwrap()));
     assert_eq!(overall.reason_codes[&ReasonCode::Ok], 3);
     assert_eq!(overall.reason_codes[&ReasonCode::TechBug], 1);
     assert_eq!(overall.reason_codes[&ReasonCode::SpecGap], 1);
@@ -246,6 +254,7 @@ fn filters_whole_runs_and_has_defined_empty_results() {
     .unwrap();
     assert_eq!(no_rows.overall.total_runs, 0);
     assert_eq!(no_rows.overall.rework_rate, None);
+    assert_eq!(no_rows.overall.cache_hit_rate, None);
     assert_eq!(no_rows.overall.median_duration_sec, None);
     assert!(no_rows.by_model_family.is_empty());
     assert!(matches!(
@@ -281,11 +290,24 @@ fn exports_are_deterministic_and_csv_preserves_original_fields() {
         "family-a-2"
     );
     assert_eq!(exported["runs"][1]["summary"], SUMMARY);
+    assert_eq!(exported["runs"][0]["brief_version"], "v2");
+    assert!(
+        (exported["overall"]["cache_hit_rate"].as_f64().unwrap() - 21.0 / 231.0).abs()
+            < f64::EPSILON
+    );
     assert!(csv.contains("\"Check, said \"\"ready\"\"\n第二行\"\r\n"));
     assert!(csv.ends_with("\r\n"));
     let mut reader = csv::Reader::from_reader(csv.as_bytes());
     let headers = reader.headers().unwrap().clone();
+    let cache_hit_rate = headers
+        .iter()
+        .position(|column| column == "cache_hit_rate")
+        .unwrap();
     let records = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(
+        records[0][cache_hit_rate].parse::<f64>().unwrap(),
+        21.0 / 231.0
+    );
     assert!(records.iter().all(|record| record.len() == headers.len()));
     let summary = headers
         .iter()
@@ -303,12 +325,101 @@ fn exports_are_deterministic_and_csv_preserves_original_fields() {
     assert!(markdown.contains("### family-a 家族模型明细"));
     assert!(markdown.contains("| family-a-2 | 试跑中 |"));
     assert!(markdown.contains("## 按引擎"));
+    assert!(markdown.contains("| cache_hit_rate |"));
     if let Some(directory) = std::env::var_os("ANULUS_TEST_EXPORT_DIR") {
         let directory = Path::new(&directory);
         fs::write(directory.join("stats.json"), json).unwrap();
         fs::write(directory.join("stats.csv"), csv).unwrap();
         fs::write(directory.join("stats.md"), markdown).unwrap();
     }
+}
+
+#[test]
+fn imported_shard_is_read_in_place_and_cache_rate_uses_only_reported_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("runs");
+    let realtime = directory.join("host-a.jsonl");
+    let imported = directory.join("imported-history.jsonl");
+    let mut row = event("cached", "2026-05-12T10:00:00Z", EventKind::Delivered);
+    row.host = "host-a".into();
+    row.usage = Some(Usage {
+        input_tokens: Some(15),
+        cache_read_tokens: Some(80),
+        cache_write_tokens: Some(5),
+        ..Usage::default()
+    });
+    append_event(&realtime, &row).unwrap();
+    append_event(&imported, &row).unwrap();
+    row.event_id = "zero-cache".into();
+    row.ts = timestamp("2026-05-12T10:00:01Z");
+    row.usage = Some(Usage {
+        input_tokens: Some(100),
+        cache_read_tokens: Some(0),
+        ..Usage::default()
+    });
+    append_event(&realtime, &row).unwrap();
+    row.event_id = "imported".into();
+    row.host = "archive".into();
+    row.ts = timestamp("2026-05-12T10:00:02Z");
+    row.usage = Some(Usage {
+        input_tokens: Some(10_000),
+        ..Usage::default()
+    });
+    append_event(&imported, &row).unwrap();
+    let original = fs::read(&imported).unwrap();
+    let mut permissions = fs::metadata(&imported).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&imported, permissions).unwrap();
+
+    let rows = read_workspace_ledgers(&[LedgerDirectory {
+        workspace: "app",
+        directory: &directory,
+    }])
+    .unwrap();
+    let filter = StatsFilter {
+        start: Some(timestamp("2026-05-12T10:00:00Z")),
+        end: Some(timestamp("2026-05-12T10:00:03Z")),
+        ..StatsFilter::default()
+    };
+    let metrics = |filter| aggregate(&rows, filter, 3).unwrap().overall;
+    let all = metrics(filter);
+    assert_eq!(all.total_runs, 3);
+    assert_eq!(all.tokens.input, 10_115);
+    assert_eq!(all.cache_hit_rate, Some(0.4));
+    let zero = metrics(StatsFilter {
+        host: Some("host-a"),
+        start: Some(timestamp("2026-05-12T10:00:01Z")),
+        end: Some(timestamp("2026-05-12T10:00:02Z")),
+        ..filter
+    });
+    assert_eq!(zero.total_runs, 1);
+    assert_eq!(zero.cache_hit_rate, Some(0.0));
+    let archive = metrics(StatsFilter {
+        host: Some("archive"),
+        ..filter
+    });
+    assert_eq!(archive.total_runs, 1);
+    assert_eq!(archive.cache_hit_rate, None);
+    assert_eq!(fs::read(&imported).unwrap(), original);
+
+    row.usage = Some(Usage {
+        cache_read_tokens: Some(0),
+        ..Usage::default()
+    });
+    assert_eq!(
+        aggregate(
+            &[ScopedEvent {
+                workspace: "app".into(),
+                event: row
+            }],
+            filter,
+            3
+        )
+        .unwrap()
+        .overall
+        .cache_hit_rate,
+        None
+    );
 }
 
 #[test]

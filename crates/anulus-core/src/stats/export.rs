@@ -1,7 +1,7 @@
 use super::{Metrics, StatsReport};
 use std::fmt::Write as _;
 
-const METRIC_COLUMNS: [&str; 20] = [
+const METRIC_COLUMNS: [&str; 21] = [
     "total_runs",
     "deliveries",
     "verify_passed",
@@ -22,6 +22,7 @@ const METRIC_COLUMNS: [&str; 20] = [
     "estimated_usd",
     "actual_cost_samples",
     "estimated_cost_samples",
+    "cache_hit_rate",
 ];
 const DETAILS_COLUMNS: [&str; 10] = [
     "workspace",
@@ -286,5 +287,6 @@ fn metric_values(metrics: &Metrics) -> [String; METRIC_COLUMNS.len()] {
         metrics.cost.estimated_usd.to_string(),
         metrics.cost.actual_samples.to_string(),
         metrics.cost.estimated_samples.to_string(),
+        float(metrics.cache_hit_rate),
     ]
 }

@@ -144,10 +144,13 @@ fn bounded_text(value: Option<&str>, limit: usize) -> Option<String> {
 }
 
 fn usage(value: &Value, scope: UsageScope) -> Option<TurnUsage> {
+    let cache_read = value["cachedInputTokens"].as_u64();
     let usage = TurnUsage {
-        input: value["inputTokens"].as_u64(),
+        input: value["inputTokens"]
+            .as_u64()
+            .map(|input| input.saturating_sub(cache_read.unwrap_or(0))),
         output: value["outputTokens"].as_u64(),
-        cache_read: value["cachedInputTokens"].as_u64(),
+        cache_read,
         cache_write: value["cacheWriteInputTokens"].as_u64(),
         reasoning: value["reasoningOutputTokens"].as_u64(),
         total: value["totalTokens"].as_u64(),
