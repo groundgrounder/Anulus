@@ -441,7 +441,7 @@ impl RichTextView {
                     para_links.push(LinkSpan {
                         start: detected.start_char,
                         end: detected.end_char,
-                        destination: detected.raw,
+                        destination: location::encode_plain_path_for_markdown(&detected.raw),
                     });
                 }
             }
@@ -790,7 +790,7 @@ pub fn resolve_link_target(destination: &str, base_dir: Option<&Path>) -> Option
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| base.to_path_buf());
-    let location = location::location(trimmed, base, &home)?;
+    let location = location::markdown_location(trimmed, base, &home)?;
     Some(LinkTarget::LocalPath {
         path: location.path,
         line: location.line,

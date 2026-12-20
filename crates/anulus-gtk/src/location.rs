@@ -67,38 +67,39 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "dockerfile",
 ];
 
-pub fn location(value: &str, cwd: &Path, home: &Path) -> Option<Location> {
-    if value.chars().any(char::is_control) {
-        return None;
-    }
-    let (value, anchor) = value
-        .split_once('#')
-        .map_or((value, None), |(file, fragment)| {
-            let line = fragment
-                .strip_prefix('L')
-                .and_then(|line| line.parse::<usize>().ok())
-                .filter(|line| *line > 0);
-            (file, line)
-        });
-    let path = if let Some(uri) = value.strip_prefix("file://") {
-        let uri = if uri.starts_with('/') {
-            uri
-        } else {
-            uri.strip_prefix("localhost")?
-                .strip_prefix('/')
-                .map(|_| &uri["localhost".len()..])?
-        };
-        glib::uri_unescape_string(uri, None::<&str>)?.to_string()
-    } else {
-        if value.contains("://") {
-            return None;
-        }
-        if value.contains("%23") {
-            value.replace("%23", "#")
-        } else {
-            value.to_owned()
-        }
+fn split_line_anchor(value: &str) -> (&str, Option<usize>) {
+    let Some((file, fragment)) = value.rsplit_once('#') else {
+        return (value, None);
     };
+    let Some(digits) = fragment
+        .strip_prefix('L')
+        .or_else(|| fragment.strip_prefix('l'))
+    else {
+        return (value, None);
+    };
+    let Some(line) = digits.parse::<usize>().ok().filter(|line| *line > 0) else {
+        return (value, None);
+    };
+    (file, Some(line))
+}
+
+fn unescape_file_uri(uri: &str) -> Option<String> {
+    let uri = if uri.starts_with('/') {
+        uri
+    } else {
+        uri.strip_prefix("localhost")?
+            .strip_prefix('/')
+            .map(|_| &uri["localhost".len()..])?
+    };
+    glib::uri_unescape_string(uri, None::<&str>).map(|value| value.to_string())
+}
+
+fn resolve_path_location(
+    path: String,
+    anchor: Option<usize>,
+    cwd: &Path,
+    home: &Path,
+) -> Option<Location> {
     let split_number = |value: &str| {
         value.rsplit_once(':').and_then(|(body, digits)| {
             digits
@@ -129,6 +130,74 @@ pub fn location(value: &str, cwd: &Path, home: &Path) -> Option<Location> {
         cwd.join(path)
     };
     Some(Location { path, line, col })
+}
+
+/// Plain-text workspace path resolution (chat plain text, tool outputs, governance cards).
+/// Preserves literal `#` in real filenames such as `notes#draft.md`, only parsing trailing
+/// `#L<line>` / `#l<line>` line anchors.
+pub fn location(value: &str, cwd: &Path, home: &Path) -> Option<Location> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let (value, anchor) = split_line_anchor(value);
+    let path = if let Some(uri) = value.strip_prefix("file://") {
+        unescape_file_uri(uri)?
+    } else {
+        if value.contains("://") {
+            return None;
+        }
+        value.to_owned()
+    };
+    resolve_path_location(path, anchor, cwd, home)
+}
+
+/// Markdown local-link URI resolution: parses `#L<line>` line numbers, strips ordinary `#heading`
+/// fragments (e.g. `guide.md#intro` -> `guide.md`), and decodes `%23` into `#` (e.g.
+/// `notes%231.md#intro` -> `notes#1.md`).
+pub fn markdown_location(value: &str, cwd: &Path, home: &Path) -> Option<Location> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let (value, anchor) = value
+        .split_once('#')
+        .map_or((value, None), |(file, fragment)| {
+            let line = fragment
+                .strip_prefix('L')
+                .and_then(|line| line.parse::<usize>().ok())
+                .filter(|line| *line > 0);
+            (file, line)
+        });
+    let path = if let Some(uri) = value.strip_prefix("file://") {
+        unescape_file_uri(uri)?
+    } else {
+        if value.contains("://") {
+            return None;
+        }
+        if value.contains("%23") {
+            value.replace("%23", "#")
+        } else {
+            value.to_owned()
+        }
+    };
+    resolve_path_location(path, anchor, cwd, home)
+}
+
+/// Encode literal `#` characters in a plain-text auto-detected path before placing it in a
+/// Markdown link destination so `markdown_location` recovers the exact filename.
+pub fn encode_plain_path_for_markdown(raw: &str) -> String {
+    if raw.starts_with("file://") {
+        return raw.to_owned();
+    }
+    let (base, line) = split_line_anchor(raw);
+    let encoded = if base.contains('#') {
+        base.replace('#', "%23")
+    } else {
+        base.to_owned()
+    };
+    match line {
+        Some(line) => format!("{encoded}#L{line}"),
+        None => encoded,
+    }
 }
 
 pub fn quoted_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
@@ -294,13 +363,8 @@ fn looks_like_workspace_path(token: &str, base_dir: Option<&Path>) -> bool {
     if token.contains("://") || token.starts_with("mailto:") || token.contains('@') {
         return false;
     }
-    let (without_anchor, has_anchor) =
-        token.split_once("#L").map_or((token, false), |(p, line)| {
-            (
-                p,
-                !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()),
-            )
-        });
+    let (without_anchor, anchor_line) = split_line_anchor(token);
+    let has_anchor = anchor_line.is_some();
     let (raw_path, has_line) = strip_line_col_suffix(without_anchor);
     if raw_path.is_empty() || raw_path.ends_with('/') {
         return false;
