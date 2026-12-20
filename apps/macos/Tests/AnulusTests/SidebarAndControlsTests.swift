@@ -674,6 +674,43 @@ struct SidebarAndControlsTests {
         #expect(host.overviewCallCount >= 2)
     }
 
+    @Test("A manual launch with no model uses the selected tool's saved model")
+    func manualLaunchUsesSavedModel() async throws {
+        let suite = "anulus.manual-launch.test.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = AppStore(userDefaults: defaults)
+        defer { app.shutdown() }
+        let host = StubTestHostHandle()
+        let workspace = WorkspaceOverviewInfo(id: "app", path: "/tmp/app", role: .l2Interactive, parent: nil)
+        let opened = makeSession(id: "new", role: .l2Interactive, workspace: workspace.id)
+        var initial = AppStore.emptyOverview
+        initial.workspaces = [workspace]
+        host.setOverview(initial)
+        host.setOpenResult(opened)
+        app.attachOpenedHost(
+            host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: initial
+        )
+        app.controlPreferences.saveModel("saved-model", for: "sample")
+        app.presentNewSessionSheet(for: workspace)
+        guard case var .newSession(draft) = app.activeSheet?.content else { throw CancellationError() }
+        draft.engine = "sample"
+        app.submitNewSession(draft)
+        try await waitUntilCondition(timeout: .seconds(3)) { app.activeSessionId == opened.sessionId }
+        let request = try #require(host.openRequests.first)
+        #expect(request.modelOverride == "saved-model")
+        #expect(request.stackOverride.first?.model == "saved-model")
+        host.launchProfiles = [.init(id: "general", candidates: [
+            .init(engine: "unavailable", model: nil, modelFamily: nil, thoughtLevel: nil),
+            .init(engine: "sample", model: nil, modelFamily: nil, thoughtLevel: nil),
+        ])]
+        app.presentNewSessionSheet(for: workspace)
+        app.submitNewSession()
+        try await waitUntilCondition(timeout: .seconds(3)) { host.openRequests.count == 2 }
+        let routed = try #require(host.openRequests.last)
+        #expect(routed.stackOverride.isEmpty && routed.modelOverride == "saved-model")
+    }
+
     @Test("Cross-workspace handoff keeps its direct and batch children visible once")
     func handoffProjectionPopoverCleanupAndExitEviction() throws {
         let l2A = WorkspaceOverviewInfo(id: "a", path: "/tmp/a", role: .l2Interactive, parent: nil)
@@ -1104,6 +1141,13 @@ private final class StubTestHostHandle: BaseStubHostHandle, @unchecked Sendable 
     private var operationFailure: String?
 
     var openRequests: [SessionRequestInput] { lock.withLock { requests } }
+    private var profiles: [ProfileConfigEntryInfo] = []
+    var launchProfiles: [ProfileConfigEntryInfo] {
+        get { lock.withLock { profiles } }
+        set { lock.withLock { profiles = newValue } }
+    }
+
+    override func configuredProfiles() throws -> [ProfileConfigEntryInfo] { launchProfiles }
     var historyResumed: Bool { lock.withLock { resumeCalled } }
     var overviewBlocked: Bool { lock.withLock { blocked } }
     var overviewCallCount: Int { lock.withLock { overviewCalls } }

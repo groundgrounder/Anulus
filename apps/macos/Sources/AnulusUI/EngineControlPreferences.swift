@@ -11,9 +11,16 @@ public struct PersistedEngineControls: Codable, Equatable, Sendable {
     }
 }
 
-/// Persists manual model and thought-level choices per engine ID in an injectable `UserDefaults`.
+/// Persists manual model and thought-level choices in an injectable `UserDefaults`.
 public final class EngineControlPreferences: @unchecked Sendable {
     public static let defaultsKey = "anulus.engineControlPreferences.v1"
+    private static let sessionDefaultsKey = "anulus.sessionControlPreferences.v1"
+    private static let sessionLimit = 200
+
+    private struct SessionPreference: Codable {
+        let sessionId: String
+        let controls: PersistedEngineControls
+    }
 
     private let defaults: UserDefaults
     private let lock = NSLock()
@@ -27,6 +34,27 @@ public final class EngineControlPreferences: @unchecked Sendable {
         guard !key.isEmpty else { return nil }
         return lock.withLock {
             loadAllUnlocked()[key]
+        }
+    }
+
+    public func sessionPreference(for sessionId: String) -> PersistedEngineControls? {
+        lock.withLock {
+            loadSessionsUnlocked().first { $0.sessionId == sessionId }?.controls
+        }
+    }
+
+    public func saveSessionPreference(_ controls: PersistedEngineControls, for sessionId: String) {
+        guard !sessionId.isEmpty else { return }
+        lock.withLock {
+            var entries = loadSessionsUnlocked()
+            entries.removeAll { $0.sessionId == sessionId }
+            entries.insert(SessionPreference(sessionId: sessionId, controls: controls), at: 0)
+            if entries.count > Self.sessionLimit {
+                entries.removeLast(entries.count - Self.sessionLimit)
+            }
+            if let data = try? JSONEncoder().encode(entries) {
+                defaults.set(data, forKey: Self.sessionDefaultsKey)
+            }
         }
     }
 
@@ -79,6 +107,12 @@ public final class EngineControlPreferences: @unchecked Sendable {
             return [:]
         }
         return decoded
+    }
+
+    private func loadSessionsUnlocked() -> [SessionPreference] {
+        guard let data = defaults.data(forKey: Self.sessionDefaultsKey),
+              let entries = try? JSONDecoder().decode([SessionPreference].self, from: data) else { return [] }
+        return entries
     }
 
     private func persistAllUnlocked(_ all: [String: PersistedEngineControls]) {

@@ -99,6 +99,7 @@ public final class AppStore {
     private var isReloading = false
     public let controlPreferences: EngineControlPreferences
     private var resumedSessionIds: Set<String> = []
+    private var restartingSessionIds: Set<String> = []
     private var launchMetaBySession: [String: SessionRequestInput] = [:]
     private var seenBatches: Set<String> = []
     private var hasAppliedOverview = false
@@ -359,6 +360,7 @@ public final class AppStore {
         choices = HostChoicesInfo(profiles: [], engines: [])
         launchMetaBySession.removeAll()
         resumedSessionIds.removeAll()
+        restartingSessionIds.removeAll()
         seenBatches.removeAll()
         hasAppliedOverview = false
         expandedBatches.removeAll()
@@ -445,6 +447,9 @@ public final class AppStore {
         seenBatches.formIntersection(activeBatchKeys)
         expandedBatches.formIntersection(activeBatchKeys)
         for session in next.sessions {
+            if restartingSessionIds.contains(session.sessionId), sessionStores[session.sessionId] != nil {
+                continue
+            }
             if let existing = sessionStores[session.sessionId],
                !existing.exited || session.protocol.state == .exited || session.protocol.exit != nil {
                 if previousSessionsByID[session.sessionId] != session || existing.overview != session {
@@ -728,50 +733,28 @@ public final class AppStore {
                 return
             }
         }
-        guard let host else { return }
-        let defaultProfile = choices.profiles.contains("general")
-            ? "general"
-            : (choices.profiles.first ?? "general")
-        let request = SessionRequestInput(
+        let request = historyResumeRequest(entry, previous: launchMetaBySession[entry.sessionId])
+        restartSession(entry.sessionId, request: request, history: entry, mayResume: true)
+    }
+
+    private func historyResumeRequest(
+        _ entry: SessionHistoryEntryInfo, previous: SessionRequestInput?
+    ) -> SessionRequestInput {
+        let model = controlPreferences.sessionPreference(for: entry.sessionId)?.modelId ?? entry.model
+        return SessionRequestInput(
             role: entry.role,
             workspace: entry.workspace,
-            profile: defaultProfile,
-            stackOverride: [StackCandidateInput(engine: entry.engine, model: entry.model, modelFamily: nil)],
-            modelOverride: entry.model,
-            proxyOverride: .followRules,
+            profile: previous?.profile ?? defaultProfile,
+            stackOverride: [StackCandidateInput(engine: entry.engine, model: model, modelFamily: nil)],
+            modelOverride: model,
+            proxyOverride: previous?.proxyOverride ?? .followRules,
             label: entry.label ?? (entry.title.isEmpty ? nil : entry.title),
-            permissionMode: nil
+            permissionMode: previous?.permissionMode
         )
-        Task { [weak self] in
-            let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
-                do {
-                    return .success(try host.resumeHistorySession(
-                        historySessionId: entry.sessionId,
-                        request: request
-                    ))
-                } catch {
-                    return .failure(error)
-                }
-            }.value
-            guard let self, self.host === host else { return }
-            switch result {
-            case let .success(sessionId):
-                let previous = self.sessionStores[sessionId]
-                let write = previous?.teardown()
-                await write?.value
-                guard self.host === host else { return }
-                if self.sessionStores[sessionId] === previous {
-                    self.sessionStores.removeValue(forKey: sessionId)
-                }
-                self.resumedSessionIds.insert(sessionId)
-                await self.refreshOverview()
-                guard self.host === host else { return }
-                self.launchMetaBySession[sessionId] = request
-                self.selectSession(sessionId)
-            case let .failure(error):
-                self.reportError(ErrorLocalizer.localizeHostError(error))
-            }
-        }
+    }
+
+    private var defaultProfile: String {
+        choices.profiles.contains("general") ? "general" : (choices.profiles.first ?? "general")
     }
 
     public func presentNewSessionSheet(for workspace: WorkspaceOverviewInfo? = nil) {
@@ -782,9 +765,6 @@ public final class AppStore {
             ?? overview.workspaces.first(where: { $0.role == .l2Interactive })
             ?? overview.workspaces.first
         guard let target else { return }
-        let defaultProfile = choices.profiles.contains("general")
-            ? "general"
-            : (choices.profiles.first ?? "general")
         presentSheet(.newSession(NewSessionDraft(
             workspace: target,
             profile: defaultProfile,
@@ -807,11 +787,14 @@ public final class AppStore {
 
         let trimmedModel = draft.model.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedLabel = draft.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = trimmedModel.isEmpty
+            ? controlPreferences.preference(for: draft.engine)?.modelId
+            : trimmedModel
         let stackOverride: [StackCandidateInput] = draft.engine.isEmpty
             ? []
             : [StackCandidateInput(
                 engine: draft.engine,
-                model: trimmedModel.isEmpty ? nil : trimmedModel,
+                model: model,
                 modelFamily: nil
             )]
         let proxyOverride: ProxyOverrideInput = {
@@ -826,25 +809,37 @@ public final class AppStore {
             workspace: draft.workspace.id,
             profile: draft.profile,
             stackOverride: stackOverride,
-            modelOverride: trimmedModel.isEmpty ? nil : trimmedModel,
+            modelOverride: model,
             proxyOverride: proxyOverride,
             label: trimmedLabel.isEmpty ? nil : trimmedLabel,
             permissionMode: nil
         )
+        let configuredEngines = Set(choices.engines)
+        let preferences = controlPreferences
         Task { [weak self] in
-            let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
-                do {
-                    return .success(try host.openSession(request: request))
-                } catch {
-                    return .failure(error)
+            let result = await Task.detached(priority: .userInitiated) {
+                Result {
+                    var resolved = request
+                    if resolved.stackOverride.isEmpty, resolved.modelOverride == nil,
+                       let profiles = try? host.configuredProfiles(),
+                       let profile = profiles.first(where: { $0.id == resolved.profile }),
+                       let candidate = profile.candidates.first(where: {
+                           configuredEngines.contains($0.engine)
+                               && ($0.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true)
+                               && ($0.modelFamily?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true)
+                               && ($0.thoughtLevel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true)
+                       }) {
+                        resolved.modelOverride = preferences.preference(for: candidate.engine)?.modelId
+                    }
+                    return (try host.openSession(request: resolved), resolved)
                 }
             }.value
             guard let self, self.host === host else { return }
             switch result {
-            case let .success(sessionId):
+            case let .success((sessionId, resolved)):
                 await self.refreshOverview()
                 guard self.host === host else { return }
-                self.launchMetaBySession[sessionId] = request
+                self.launchMetaBySession[sessionId] = resolved
                 self.selectSession(sessionId)
             case let .failure(error):
                 self.reportError(ErrorLocalizer.localizeHostError(error))
@@ -853,44 +848,112 @@ public final class AppStore {
     }
 
     private func retrySession(sessionId: String, externalId: String?, canResume: Bool) {
-        guard let host, let current = overview.sessions.first(where: { $0.sessionId == sessionId }) else {
-            return
-        }
-        let request = launchMetaBySession[sessionId] ?? SessionRequestInput(
+        guard let current = overview.sessions.first(where: { $0.sessionId == sessionId }) else { return }
+        var request = launchMetaBySession[sessionId] ?? SessionRequestInput(
             role: current.role,
             workspace: current.workspace,
-            profile: choices.profiles.contains("general") ? "general" : (choices.profiles.first ?? "general"),
+            profile: defaultProfile,
             stackOverride: [StackCandidateInput(engine: current.engine, model: current.model, modelFamily: nil)],
             modelOverride: current.model ?? current.requestedModel,
             proxyOverride: .followRules,
             label: current.label,
             permissionMode: current.protocol.permissionMode
         )
+        request.permissionMode = current.protocol.permissionMode
+        restartSession(sessionId, request: request, mayResume: canResume && externalId?.isEmpty == false)
+    }
+
+    private func restartSession(
+        _ sessionId: String, request: SessionRequestInput, history: SessionHistoryEntryInfo? = nil, mayResume: Bool
+    ) {
+        guard let host, restartingSessionIds.insert(sessionId).inserted else { return }
+        let generation = startGeneration
         Task { [weak self] in
-            let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
-                do {
-                    if canResume, let externalId, !externalId.isEmpty {
-                        return .success(try host.resumeSession(request: request, externalSessionId: externalId))
-                    }
-                    return .success(try host.openSession(request: request))
-                } catch {
-                    return .failure(error)
+            guard let self else { return }
+            defer {
+                if self.startGeneration == generation { self.restartingSessionIds.remove(sessionId) }
+            }
+            do {
+                let saved: SessionHistoryEntryInfo?
+                if let history {
+                    saved = history
+                } else if mayResume {
+                    saved = try await Task.detached(priority: .userInitiated) {
+                        try host.listSessionHistory(workspace: request.workspace).first { $0.sessionId == sessionId }
+                    }.value
+                } else {
+                    saved = nil
                 }
-            }.value
-            guard let self, self.host === host else { return }
-            switch result {
-            case let .success(nextId):
-                if canResume, let externalId, !externalId.isEmpty {
+                guard self.host === host, self.startGeneration == generation else { return }
+                let recoverable = saved?.externalSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                let nextId: String
+                let nextRequest: SessionRequestInput
+                if let saved, recoverable {
+                    let resumeRequest = historyResumeRequest(saved, previous: request)
+                    try await Self.closeForResume(host: host, sessionId: sessionId)
+                    guard self.host === host, self.startGeneration == generation else { return }
+                    await self.sessionStores[sessionId]?.teardown()?.value
+                    guard self.host === host, self.startGeneration == generation else { return }
+                    nextId = try await Self.resumeAfterExit(host: host, sessionId: sessionId, request: resumeRequest)
+                    guard self.host === host, self.startGeneration == generation else { return }
+                    self.sessionStores.removeValue(forKey: sessionId)
                     self.resumedSessionIds.insert(nextId)
+                    nextRequest = resumeRequest
+                } else {
+                    nextRequest = request
+                    nextId = try await Task.detached(priority: .userInitiated) {
+                        try host.openSession(request: request)
+                    }.value
                 }
+                guard self.host === host, self.startGeneration == generation else { return }
                 await self.refreshOverview()
-                guard self.host === host else { return }
-                self.launchMetaBySession[nextId] = request
+                guard self.host === host, self.startGeneration == generation else { return }
+                self.launchMetaBySession[nextId] = nextRequest
                 self.selectSession(nextId)
-            case let .failure(error):
+            } catch {
+                guard self.host === host, self.startGeneration == generation else { return }
+                self.restartingSessionIds.remove(sessionId)
+                await self.refreshOverview()
+                guard self.host === host, self.startGeneration == generation else { return }
                 self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
+    }
+
+    private nonisolated static func resumeAfterExit(
+        host: any AnulusHostHandleProtocol, sessionId: String, request: SessionRequestInput
+    ) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            let deadline = ContinuousClock.now + .seconds(8)
+            while true {
+                do {
+                    return try host.resumeHistorySession(historySessionId: sessionId, request: request)
+                } catch AnulusFfiError.Invalid(let message)
+                    where message == "history session is already running" && ContinuousClock.now < deadline {
+                    // The worker can report exit before the host reaps and moves it to history.
+                    try await Task.sleep(for: .milliseconds(40))
+                }
+            }
+        }.value
+    }
+
+    private nonisolated static func closeForResume(host: any AnulusHostHandleProtocol, sessionId: String) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            guard let session = try host.sessionProtocol(sessionId: sessionId), session.state != .exited,
+                  session.exit == nil else { return }
+            do {
+                try host.killSession(sessionId: sessionId)
+            } catch AnulusFfiError.Invalid(let message) where message == "unknown live session" {
+                return
+            }
+            let deadline = ContinuousClock.now + .seconds(8)
+            while ContinuousClock.now < deadline {
+                let current = try host.sessionProtocol(sessionId: sessionId)
+                if current == nil || current?.state == .exited || current?.exit != nil { return }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            throw AnulusFfiError.Operation(message: "Timeout")
+        }.value
     }
 
     private func resumeExternalSession(sessionId: String, externalId: String) {
