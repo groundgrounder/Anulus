@@ -232,7 +232,7 @@ impl State {
             }
         };
         let mut context = format!(
-            "[Anulus host context]\nRole: {}\nWorkspace: {}\nRole skill: {}\n{reminders}",
+            "\n\n[Anulus host context]\nRole: {}\nWorkspace: {}\nRole skill: {}\n{reminders}",
             caller.role,
             caller.workspace,
             self.skill_path(caller.role).display(),
@@ -258,5 +258,63 @@ impl State {
             }
         }
         Ok(Some(self.output_filter.text(context)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_context_starts_with_blank_line_separator() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let global = root.join("global");
+        let domain = root.join("domain");
+        let skills = root.join("skills");
+        for dir in [&global, &domain, &skills] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let config_src = format!(
+            r#"
+[level1]
+id = "global"
+path = {global:?}
+
+[[level2]]
+id = "domain"
+path = {domain:?}
+
+[engines.example]
+program = "python3"
+adapter = "generic"
+home_mode = "isolated"
+protocol = "acp"
+enforce_landlock = false
+
+[profiles]
+general = [{{ engine = "example" }}]
+"#
+        );
+        let config = Config::parse(&config_src, &root, &root).unwrap();
+        let host = AnulusHost::new(
+            config,
+            HostOptions::new("host-a", PathBuf::from("/usr/bin/false"), skills),
+        )
+        .unwrap();
+        let mut state = host.state.lock().unwrap();
+        state.receipt_callers.insert(
+            "sess_test".into(),
+            ReceiptCaller {
+                role: Role::L2Interactive,
+                workspace: "domain".into(),
+                introduced: false,
+            },
+        );
+        let context = state.opening_context("sess_test").unwrap().unwrap();
+        assert!(
+            context.starts_with("\n\n[Anulus host context]"),
+            "unexpected opening context prefix: {context:?}"
+        );
     }
 }
