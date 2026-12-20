@@ -9,7 +9,14 @@ import SwiftUI
 /// so automated captures never steal focus, switch Spaces, or trigger Screen Recording prompts.
 @MainActor
 public enum SnapshotRunner {
-    public static func run(store: AppStore, window: NSWindow, outputPath: String) async throws {
+    public static func run(
+        store: AppStore,
+        windowController: MainWindowController,
+        outputPath: String
+    ) async throws {
+        guard let window = windowController.window else {
+            throw CocoaError(.fileWriteUnknown)
+        }
         // Wait for initial host startup when running against a live host; offline showcase scenes seed immediately.
         if store.launchOptions.inspectScene == nil {
             let deadline = ContinuousClock.now + .seconds(10)
@@ -70,14 +77,16 @@ public enum SnapshotRunner {
         if let explicitSize = store.launchOptions.windowSize {
             window.setContentSize(explicitSize)
         } else if store.launchOptions.inspectScene == .shellNarrow {
+            store.leftSidebarWidth = ChromeMetrics.leftMinWidth
             window.setContentSize(NSSize(width: ChromeMetrics.minWindowWidth, height: ChromeMetrics.minWindowHeight))
         } else {
             window.setContentSize(NSSize(width: 1360, height: 840))
         }
-        window.makeFirstResponder(nil)
-        InspectionWindowPolicy.present(window)
+        windowController.updateMinimumFrameSize()
+        windowController.present()
         try await Task.sleep(for: .milliseconds(950))
         window.makeFirstResponder(nil)
+        windowController.splitController.syncToolbarNow()
 
         // If a popover, sheet, or scrolled scene was requested, apply it after layout settles.
         if let scene = store.launchOptions.inspectScene {
@@ -92,7 +101,7 @@ public enum SnapshotRunner {
             case .shellScrolled:
                 scrollAllPanesForPocketBlur(in: window)
                 try await Task.sleep(for: .milliseconds(350))
-            case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .stats, .shellIncreasedContrast, .shellNarrow, .shellInactive, .fileTreeMarkdown:
+            case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .stats, .shellIncreasedContrast, .shellNarrow, .shellInactive, .shellDiagnostics, .fileTreeMarkdown:
                 break
             }
         }
@@ -732,7 +741,12 @@ public enum SnapshotRunner {
             ],
             locks: [],
             undeliveredReceipts: [],
-            diagnostics: [:]
+            diagnostics: scene == .shellDiagnostics
+                ? [
+                    "config.watch": "Fallback polling active",
+                    "mcp.transport": "Retrying local helper socket",
+                ]
+                : [:]
         )
 
         store.isLoading = false
@@ -930,7 +944,7 @@ public enum SnapshotRunner {
             store.inspector.expandDirectoryForShowcase(subDocsArch)
             store.inspector.expandDirectoryForShowcase(subModules)
             store.inspector.expandDirectoryForShowcase(subModulesUI)
-        case .shellScrolled, .shellInactive:
+        case .shellScrolled, .shellInactive, .shellDiagnostics:
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: false)
             await store.inspector.openFile(at: specFile, line: nil, preferredMode: .preview)

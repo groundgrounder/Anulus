@@ -1179,11 +1179,6 @@ public final class AppStore {
     }
 
     /// Opens (or focuses) the native non-modal independent Settings window.
-    /// Keeps the `openSettingsSheet` name available so sidebar callers remain binary/source compatible.
-    public func openSettingsSheet(seeded: SettingsStore? = nil) {
-        openSettingsWindow(seeded: seeded)
-    }
-
     public func openSettingsWindow(seeded: SettingsStore? = nil) {
         if let seeded {
             settingsPrepareTask?.cancel()

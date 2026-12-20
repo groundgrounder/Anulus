@@ -20,45 +20,6 @@ public struct SessionScrollTriggerKey: Equatable, Hashable, Sendable {
     }
 }
 
-/// Pure layout model verifying mirror-symmetric topbar toggle placement across all pane states.
-public struct TopBarSymmetryState: Equatable, Sendable {
-    public let showsLeftExpandInCenter: Bool
-    public let showsRightExpandInCenter: Bool
-    public let showsRightCollapseInInspector: Bool
-    public let showsReturnParentInCenter: Bool
-    public let showsCenterStopSessionButton: Bool
-
-    public init(
-        showsLeftExpandInCenter: Bool,
-        showsRightExpandInCenter: Bool,
-        showsRightCollapseInInspector: Bool,
-        showsReturnParentInCenter: Bool,
-        showsCenterStopSessionButton: Bool
-    ) {
-        self.showsLeftExpandInCenter = showsLeftExpandInCenter
-        self.showsRightExpandInCenter = showsRightExpandInCenter
-        self.showsRightCollapseInInspector = showsRightCollapseInInspector
-        self.showsReturnParentInCenter = showsReturnParentInCenter
-        self.showsCenterStopSessionButton = showsCenterStopSessionButton
-    }
-}
-
-public enum TopBarSymmetryLayout {
-    public nonisolated static func resolve(
-        leftSidebarVisible: Bool,
-        rightInspectorVisible: Bool,
-        isChildSession: Bool
-    ) -> TopBarSymmetryState {
-        TopBarSymmetryState(
-            showsLeftExpandInCenter: !leftSidebarVisible,
-            showsRightExpandInCenter: !rightInspectorVisible,
-            showsRightCollapseInInspector: rightInspectorVisible,
-            showsReturnParentInCenter: isChildSession,
-            showsCenterStopSessionButton: false
-        )
-    }
-}
-
 /// Center pane: borderless hairline conversation timeline scrolling beneath the native AppKit
 /// toolbar (`NSScrollPocket`) and docked hairline frameless composer.
 public struct CenterPaneView: View {

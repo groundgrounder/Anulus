@@ -7,20 +7,10 @@ struct AnulusEntryApp: App {
     @State private var store = AppStore()
 
     var body: some Scene {
-        let _ = bindDelegate()
-        Window(L10n.string("app.title"), id: "main") {
-            MainShellView(store: store) { window in
-                delegate.registerMainWindow(window)
-            }
-            .task {
-                if store.launchOptions.inspectScene == nil {
-                    await store.start()
-                }
-                delegate.triggerSnapshotIfRequested()
-            }
+        let _ = delegate.bindStore(store)
+        Settings {
+            EmptyView()
         }
-        .defaultSize(width: 1360, height: 840)
-        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             AnulusCommands(
                 store: store,
@@ -28,9 +18,5 @@ struct AnulusEntryApp: App {
                 onShowAbout: { delegate.showAboutPanel() }
             )
         }
-    }
-
-    private func bindDelegate() {
-        delegate.bindStore(store)
     }
 }

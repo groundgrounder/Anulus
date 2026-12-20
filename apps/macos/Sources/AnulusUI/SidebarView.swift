@@ -1,8 +1,8 @@
 import AnulusCore
 import SwiftUI
 
-/// Left pane: minimalist unified three-tier workspace tree, on-demand pending dispatch
-/// and sign-off strips, semantic multi-agent batch disclosure, history popover, and footer.
+/// Left pane: minimalist unified three-tier workspace tree, on-demand diagnostics,
+/// pending dispatch and sign-off strips, semantic multi-agent batch disclosure, and history popover.
 public struct SidebarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var systemContrast
@@ -21,91 +21,97 @@ public struct SidebarView: View {
     private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
 
     public var body: some View {
+        let diagnostics = store.overview.diagnostics
         let pendingDispatches = store.overview.pendingDispatches
         let pendingSignOffs = store.pendingSignOffTasks
         let receipts = store.overview.undeliveredReceipts
 
-        VStack(spacing: 0) {
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 12) {
-                    if !pendingDispatches.isEmpty || !pendingSignOffs.isEmpty || !receipts.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(receipts, id: \.receiptId) { receipt in
-                                SidebarNotice(
-                                    title: "\(L10n.string("receipt.undelivered")) · \(receipt.taskId)",
-                                    subtitle: receipt.workspace,
-                                    tooltip: receipt.summary,
-                                    dark: dark,
-                                    increasedContrast: increasedContrast,
-                                    reduceTransparency: reduceTransparency
-                                ) {
-                                    if receipt.reportPath != nil {
-                                        Button(L10n.string("receipt.view_report")) {
-                                            Task { await store.openReceiptReport(receipt) }
-                                        }
-                                        .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 12) {
+                if !diagnostics.isEmpty || !pendingDispatches.isEmpty || !pendingSignOffs.isEmpty || !receipts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !diagnostics.isEmpty {
+                            SidebarDiagnosticsStrip(
+                                count: diagnostics.count,
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency,
+                                onOpen: { store.openDiagnosticsSheet() }
+                            )
+                        }
+                        ForEach(receipts, id: \.receiptId) { receipt in
+                            SidebarNotice(
+                                title: "\(L10n.string("receipt.undelivered")) · \(receipt.taskId)",
+                                subtitle: receipt.workspace,
+                                tooltip: receipt.summary,
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ) {
+                                if receipt.reportPath != nil {
+                                    Button(L10n.string("receipt.view_report")) {
+                                        Task { await store.openReceiptReport(receipt) }
                                     }
-                                    Button(L10n.string("receipt.dismiss")) {
-                                        store.dismissReceipt(receipt.receiptId)
-                                    }
-                                    .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+                                    .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                                 }
-                            }
-                            ForEach(pendingDispatches, id: \.jobId) { pending in
-                                PendingDispatchStrip(
-                                    pending: pending,
-                                    dark: dark,
-                                    increasedContrast: increasedContrast,
-                                    reduceTransparency: reduceTransparency,
-                                    onAllow: { store.confirmDispatch(jobId: pending.jobId, allow: true) },
-                                    onDeny: { store.confirmDispatch(jobId: pending.jobId, allow: false) }
-                                )
-                            }
-
-                            ForEach(pendingSignOffs) { task in
-                                PendingSignOffStrip(
-                                    task: task,
-                                    dark: dark,
-                                    increasedContrast: increasedContrast,
-                                    reduceTransparency: reduceTransparency,
-                                    onSignOff: { store.signOffTask(workspace: task.workspace, taskId: task.taskId) },
-                                    onOpenPlan: { store.openTaskInInspector(task) }
-                                )
+                                Button(L10n.string("receipt.dismiss")) {
+                                    store.dismissReceipt(receipt.receiptId)
+                                }
+                                .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                             }
                         }
-                    }
+                        ForEach(pendingDispatches, id: \.jobId) { pending in
+                            PendingDispatchStrip(
+                                pending: pending,
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency,
+                                onAllow: { store.confirmDispatch(jobId: pending.jobId, allow: true) },
+                                onDeny: { store.confirmDispatch(jobId: pending.jobId, allow: false) }
+                            )
+                        }
 
-                    ForEach(store.sidebarSections) { section in
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(section.title)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                                .padding(.leading, 18)
-                                .padding(.trailing, 8)
-                                .padding(.top, 4)
-                                .padding(.bottom, 3)
-
-                            ForEach(section.workspaces) { wsNode in
-                                WorkspaceSectionView(
-                                    node: wsNode,
-                                    store: store,
-                                    dark: dark,
-                                    increasedContrast: increasedContrast,
-                                    reduceTransparency: reduceTransparency
-                                )
-                            }
+                        ForEach(pendingSignOffs) { task in
+                            PendingSignOffStrip(
+                                task: task,
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency,
+                                onSignOff: { store.signOffTask(workspace: task.workspace, taskId: task.taskId) },
+                                onOpenPlan: { store.openTaskInInspector(task) }
+                            )
                         }
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.top, 6)
-                .padding(.bottom, 12)
-            }
-            .scrollIndicators(.automatic)
-            .scrollEdgeEffectStyle(.soft, for: .vertical)
 
-            footerBar
+                ForEach(store.sidebarSections) { section in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(section.title)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, 18)
+                            .padding(.trailing, 8)
+                            .padding(.top, 4)
+                            .padding(.bottom, 3)
+
+                        ForEach(section.workspaces) { wsNode in
+                            WorkspaceSectionView(
+                                node: wsNode,
+                                store: store,
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            )
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
+            .padding(.bottom, 12)
         }
+        .scrollIndicators(.automatic)
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             if prefersOpaqueSurface {
@@ -118,51 +124,66 @@ public struct SidebarView: View {
             }
         }
     }
+}
 
-    private var footerBar: some View {
-        HStack(spacing: 4) {
-            SidebarFooterButton(
-                title: L10n.string("sidebar.stats"),
-                dark: dark,
-                increasedContrast: increasedContrast,
-                reduceTransparency: reduceTransparency,
-                accessibilityID: "sidebar-stats-button"
-            ) {
-                store.openStatsSheet()
-            }
+private struct SidebarDiagnosticsStrip: View {
+    let count: Int
+    let dark: Bool
+    let increasedContrast: Bool
+    let reduceTransparency: Bool
+    let onOpen: () -> Void
+    @State private var hovered = false
 
-            SidebarFooterButton(
-                title: L10n.string("sidebar.settings"),
-                dark: dark,
-                increasedContrast: increasedContrast,
-                reduceTransparency: reduceTransparency,
-                accessibilityID: "sidebar-settings-button"
-            ) {
-                store.openSettingsSheet()
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(ChromePalette.amber(dark: dark))
+                Text(L10n.string("diagnostics.title"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule()
+                            .fill(ChromePalette.badgeFill(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+                    )
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
             }
-
-            if !store.overview.diagnostics.isEmpty {
-                Button {
-                    store.openDiagnosticsSheet()
-                } label: {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(ChromePalette.amber(dark: dark))
-                        .frame(width: 28, height: 28)
-                        .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help(L10n.string("diagnostics.title"))
-                .accessibilityLabel(L10n.string("diagnostics.title"))
-            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(hovered
+                          ? ChromePalette.rowSelected(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
+                          : ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency),
+                        lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 2)
+        .onHover { hovered = $0 }
+        .help(L10n.string("diagnostics.title"))
+        .accessibilityLabel(L10n.string("diagnostics.title"))
+        .accessibilityIdentifier("sidebar-diagnostics-strip")
     }
 }
 
@@ -707,36 +728,6 @@ private struct SidebarBatchDisclosureView: View {
                 .padding(.vertical, 1)
             }
         }
-    }
-}
-
-private struct SidebarFooterButton: View {
-    let title: String
-    let dark: Bool
-    let increasedContrast: Bool
-    let reduceTransparency: Bool
-    let accessibilityID: String
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(hovered ? .primary : .secondary)
-                .frame(maxWidth: .infinity)
-                .frame(height: ChromeMetrics.sidebarRowHeight)
-                .background(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                        .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency) : .clear)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help(title)
-        .accessibilityLabel(title)
-        .accessibilityIdentifier(accessibilityID)
     }
 }
 

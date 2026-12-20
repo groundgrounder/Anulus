@@ -20,6 +20,7 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case shellIncreasedContrast = "shell-increased-contrast"
     case shellNarrow = "shell-narrow"
     case shellInactive = "shell-inactive"
+    case shellDiagnostics = "shell-diagnostics"
     case fileTreeMarkdown = "filetree-markdown"
 }
 

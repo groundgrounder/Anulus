@@ -2,52 +2,6 @@ import AnulusCore
 import AppKit
 import SwiftUI
 
-/// Tracks interactive divider drags explicitly from divider `mouseDown` through mouse-up.
-/// Never infers a drag from `NSApp.currentEvent?.type == .leftMouseUp` alone so stale mouse-up
-/// events from menus or open panels cannot corrupt split widths.
-@MainActor
-public final class TrackingSplitView: NSSplitView {
-    public private(set) var isInteractiveDragInFlight = false
-    var onInteractiveDragBegan: (() -> Void)?
-    var onInteractiveDragEnded: (() -> Void)?
-
-    public override func mouseDown(with event: NSEvent) {
-        let localPoint = convert(event.locationInWindow, from: nil)
-        guard isPointNearDivider(localPoint) else {
-            super.mouseDown(with: event)
-            return
-        }
-        isInteractiveDragInFlight = true
-        onInteractiveDragBegan?()
-        defer {
-            isInteractiveDragInFlight = false
-            onInteractiveDragEnded?()
-        }
-        super.mouseDown(with: event)
-    }
-
-    func isPointNearDivider(_ point: NSPoint, tolerance: CGFloat = 10) -> Bool {
-        let visibleViews = arrangedSubviews.filter { !$0.isHidden && $0.frame.width > 0.5 && $0.frame.height > 0.5 }
-        guard visibleViews.count >= 2 else { return false }
-        for index in 0..<(visibleViews.count - 1) {
-            let leading = visibleViews[index]
-            let trailing = visibleViews[index + 1]
-            if isVertical {
-                let seam = (leading.frame.maxX + trailing.frame.minX) * 0.5
-                if abs(point.x - seam) <= tolerance {
-                    return true
-                }
-            } else {
-                let seam = (leading.frame.maxY + trailing.frame.minY) * 0.5
-                if abs(point.y - seam) <= tolerance {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-}
-
 /// Shared key-window activity state driving uniform inactive dimming inside custom `NSToolbarItem` views.
 @Observable
 @MainActor
@@ -124,16 +78,18 @@ final class ToolbarActionButton: NSButton {
 }
 
 /// Width-budgeted AppKit container hosting a borderless SwiftUI toolbar title view without
-/// overflowing divider seams during narrow resizes.
+/// publishing SwiftUI sizing constraints or overflowing divider seams during narrow resizes.
 @MainActor
 final class ToolbarTitleContainerView<Content: View>: NSView {
     let hostingView: NSHostingView<Content>
+    let leadingInset: CGFloat
     private var preferredWidthConstraint: NSLayoutConstraint?
     private var maxWidthConstraint: NSLayoutConstraint?
+    private var preferredContentWidth: CGFloat = 140
 
     var maxAllowedWidth: CGFloat = 280 {
         didSet {
-            let clamped = max(44, maxAllowedWidth.rounded(.down))
+            let clamped = max(44 + leadingInset, maxAllowedWidth.rounded(.down))
             if abs(clamped - (maxWidthConstraint?.constant ?? -1)) >= 1 {
                 maxWidthConstraint?.constant = clamped
                 refreshPreferredWidth()
@@ -141,26 +97,31 @@ final class ToolbarTitleContainerView<Content: View>: NSView {
         }
     }
 
-    init(rootView: Content, initialMaxWidth: CGFloat) {
+    init(rootView: Content, initialMaxWidth: CGFloat, leadingInset: CGFloat = 0) {
         self.hostingView = NSHostingView(rootView: rootView)
-        let safeInitial = max(44, initialMaxWidth)
+        self.hostingView.sizingOptions = []
+        self.leadingInset = max(0, leadingInset)
+        let safeInitial = max(44 + self.leadingInset, initialMaxWidth)
         self.maxAllowedWidth = safeInitial
         super.init(frame: NSRect(x: 0, y: 0, width: safeInitial, height: 32))
         translatesAutoresizingMaskIntoConstraints = false
         hostingView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(hostingView)
+
         let maxConstraint = widthAnchor.constraint(lessThanOrEqualToConstant: safeInitial)
         maxConstraint.priority = .required
         self.maxWidthConstraint = maxConstraint
+
         let prefConstraint = widthAnchor.constraint(equalToConstant: safeInitial)
         prefConstraint.priority = .defaultHigh
         self.preferredWidthConstraint = prefConstraint
+
         NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hostingView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: self.leadingInset),
             hostingView.trailingAnchor.constraint(equalTo: trailingAnchor),
             hostingView.topAnchor.constraint(equalTo: topAnchor),
             hostingView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 44 + self.leadingInset),
             heightAnchor.constraint(equalToConstant: 32),
             maxConstraint,
             prefConstraint,
@@ -174,11 +135,10 @@ final class ToolbarTitleContainerView<Content: View>: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private var preferredContentWidth: CGFloat = 140
-
     func updateWidth(preferred: CGFloat, maxAllowed: CGFloat) {
-        preferredContentWidth = max(44, preferred.rounded(.up))
-        let clampedMax = max(44, maxAllowed.rounded(.down))
+        let floorWidth = 44 + leadingInset
+        preferredContentWidth = max(floorWidth, (preferred + leadingInset).rounded(.up))
+        let clampedMax = max(floorWidth, maxAllowed.rounded(.down))
         maxAllowedWidth = clampedMax
         if abs(clampedMax - (maxWidthConstraint?.constant ?? -1)) >= 1 {
             maxWidthConstraint?.constant = clampedMax
@@ -187,9 +147,10 @@ final class ToolbarTitleContainerView<Content: View>: NSView {
     }
 
     func refreshPreferredWidth() {
-        let measured = max(preferredContentWidth, hostingView.fittingSize.width.rounded(.up))
-        let upper = max(44, maxAllowedWidth.rounded(.down))
-        let target = min(max(44, measured), upper)
+        let floorWidth = 44 + leadingInset
+        let measured = max(preferredContentWidth, hostingView.fittingSize.width.rounded(.up) + leadingInset)
+        let upper = max(floorWidth, maxAllowedWidth.rounded(.down))
+        let target = min(max(floorWidth, measured), upper)
         if abs(target - (preferredWidthConstraint?.constant ?? -1)) >= 1 {
             preferredWidthConstraint?.constant = target
             invalidateIntrinsicContentSize()
@@ -198,14 +159,15 @@ final class ToolbarTitleContainerView<Content: View>: NSView {
     }
 
     override var intrinsicContentSize: NSSize {
-        let measured = max(preferredContentWidth, hostingView.fittingSize.width.rounded(.up))
-        let upper = max(44, maxAllowedWidth.rounded(.down))
-        let width = min(max(44, measured), upper)
+        let floorWidth = 44 + leadingInset
+        let measured = max(preferredContentWidth, hostingView.fittingSize.width.rounded(.up) + leadingInset)
+        let upper = max(floorWidth, maxAllowedWidth.rounded(.down))
+        let width = min(max(floorWidth, measured), upper)
         return NSSize(width: width, height: 32)
     }
 }
 
-private struct CenterToolbarTitleView: View {
+struct CenterToolbarTitleView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var systemContrast
     @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
@@ -336,7 +298,7 @@ private struct CenterToolbarTitleView: View {
     }
 }
 
-private struct InspectorToolbarFileTitleView: View {
+struct InspectorToolbarFileTitleView: View {
     @Environment(\.colorSchemeContrast) private var systemContrast
     @Environment(\.controlActiveState) private var controlActiveState
     @Bindable var store: AppStore
@@ -387,9 +349,10 @@ private struct InspectorToolbarFileTitleView: View {
 
 /// Single AppKit `NSToolbarDelegate` owning `window.toolbar` with permanent tracking separators.
 @MainActor
-public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
+public final class MainToolbarController: NSObject, NSToolbarDelegate {
     public enum ItemID {
         public static let sidebarToggle = NSToolbarItem.Identifier("anulus.toolbar.sidebarToggle")
+        public static let stats = NSToolbarItem.Identifier("anulus.toolbar.stats")
         public static let centerTitle = NSToolbarItem.Identifier("anulus.toolbar.centerTitle")
         public static let returnParent = NSToolbarItem.Identifier("anulus.toolbar.returnParent")
         public static let inspectorBack = NSToolbarItem.Identifier("anulus.toolbar.inspectorBack")
@@ -403,35 +366,37 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
     public let activityState = ToolbarWindowActivityState()
 
     private let store: AppStore
-    private weak var splitController: NativeSplitShellController?
+    private weak var splitController: MainSplitViewController?
     private weak var attachedWindow: NSWindow?
 
-    private var sidebarToggleItem: NSToolbarItem?
-    private var sidebarToggleButton: ToolbarActionButton?
-    private var centerTitleItem: NSToolbarItem?
-    private var centerTitleContainer: ToolbarTitleContainerView<CenterToolbarTitleView>?
-    private var returnParentItem: NSToolbarItem?
-    private var returnParentButton: ToolbarActionButton?
-    private var inspectorBackItem: NSToolbarItem?
-    private var inspectorBackButton: ToolbarActionButton?
-    private var inspectorModeToggleItem: NSToolbarItem?
-    private var inspectorModeToggleButton: ToolbarActionButton?
-    private var inspectorFileTitleItem: NSToolbarItem?
-    private var inspectorFileTitleContainer: ToolbarTitleContainerView<InspectorToolbarFileTitleView>?
-    private var inspectorExternalOpenItem: NSToolbarItem?
-    private var inspectorExternalOpenButton: ToolbarActionButton?
-    private var inspectorToggleItem: NSToolbarItem?
-    private var inspectorToggleButton: ToolbarActionButton?
+    private(set) var sidebarToggleItem: NSToolbarItem?
+    private(set) var sidebarToggleButton: ToolbarActionButton?
+    private(set) var statsItem: NSToolbarItem?
+    private(set) var statsButton: ToolbarActionButton?
+    private(set) var centerTitleItem: NSToolbarItem?
+    private(set) var centerTitleContainer: ToolbarTitleContainerView<CenterToolbarTitleView>?
+    private(set) var returnParentItem: NSToolbarItem?
+    private(set) var returnParentButton: ToolbarActionButton?
+    private(set) var inspectorBackItem: NSToolbarItem?
+    private(set) var inspectorBackButton: ToolbarActionButton?
+    private(set) var inspectorModeToggleItem: NSToolbarItem?
+    private(set) var inspectorModeToggleButton: ToolbarActionButton?
+    private(set) var inspectorFileTitleItem: NSToolbarItem?
+    private(set) var inspectorFileTitleContainer: ToolbarTitleContainerView<InspectorToolbarFileTitleView>?
+    private(set) var inspectorExternalOpenItem: NSToolbarItem?
+    private(set) var inspectorExternalOpenButton: ToolbarActionButton?
+    private(set) var inspectorToggleItem: NSToolbarItem?
+    private(set) var inspectorToggleButton: ToolbarActionButton?
 
     public private(set) var sidebarTrackingSeparatorItem: NSTrackingSeparatorToolbarItem?
     public private(set) var inspectorTrackingSeparatorItem: NSTrackingSeparatorToolbarItem?
 
     private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
 
-    init(store: AppStore, splitController: NativeSplitShellController) {
+    init(store: AppStore, splitController: MainSplitViewController) {
         self.store = store
         self.splitController = splitController
-        self.toolbar = NSToolbar(identifier: "AnulusMainToolbar")
+        self.toolbar = NSToolbar(identifier: "AnulusMainToolbar.\(UUID().uuidString)")
         super.init()
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
@@ -443,6 +408,19 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
         for observer in windowObservers {
             NotificationCenter.default.removeObserver(observer)
         }
+    }
+
+    func observeContent() {
+        _ = store.activeSessionId
+        _ = store.activeSessionOverview
+        _ = store.inspector.mode
+        _ = store.inspector.document?.url
+        _ = store.inspector.isDirty
+        _ = store.inspector.showsBackButton
+        _ = store.inspectIncreasedContrastOverride
+        _ = store.inspectReduceTransparencyOverride
+        _ = store.inspectForceInactiveToolbar
+        _ = store.colorSchemePreference
     }
 
     public func attach(to window: NSWindow) {
@@ -511,6 +489,7 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
     public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
             ItemID.sidebarToggle,
+            ItemID.stats,
             .sidebarTrackingSeparator,
             ItemID.centerTitle,
             .flexibleSpace,
@@ -573,15 +552,32 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
             sidebarToggleItem = item
             return item
 
+        case ItemID.stats:
+            let label = L10n.string("sidebar.stats")
+            let button = ToolbarActionButton(
+                symbolName: "chart.bar",
+                label: label,
+                accessibilityID: "toolbar-stats-button",
+                target: self,
+                action: #selector(handleOpenStats(_:))
+            )
+            let item = makeActionItem(identifier: itemIdentifier, button: button, label: label)
+            statsButton = button
+            statsItem = item
+            return item
+
         case ItemID.centerTitle:
             let container = ToolbarTitleContainerView(
                 rootView: CenterToolbarTitleView(store: store, activity: activityState),
-                initialMaxWidth: 320
+                initialMaxWidth: 320,
+                leadingInset: ChromeMetrics.centerToolbarTitleLeadingInset
             )
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.isBordered = false
+            item.isNavigational = false
             item.view = container
             item.label = L10n.string("app.title")
+            item.paletteLabel = item.label
             centerTitleContainer = container
             centerTitleItem = item
             return item
@@ -638,8 +634,10 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
             )
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.isBordered = false
+            item.isNavigational = false
             item.view = container
             item.label = L10n.string("inspector.files.title")
+            item.paletteLabel = item.label
             inspectorFileTitleContainer = container
             inspectorFileTitleItem = item
             return item
@@ -686,6 +684,7 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
     ) -> NSToolbarItem {
         let item = NSToolbarItem(itemIdentifier: identifier)
         item.isBordered = true
+        item.isNavigational = false
         item.view = button
         item.label = label
         item.paletteLabel = label
@@ -708,6 +707,12 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
         sidebarToggleButton?.update(symbolName: "sidebar.left", label: sidebarLabel, accessibilityID: "sidebar-toggle-button")
         sidebarToggleItem?.label = sidebarLabel
         sidebarToggleItem?.toolTip = sidebarLabel
+
+        let statsLabel = L10n.string("sidebar.stats")
+        statsButton?.update(symbolName: "chart.bar", label: statsLabel, accessibilityID: "toolbar-stats-button")
+        statsItem?.label = statsLabel
+        statsItem?.toolTip = statsLabel
+        statsItem?.isHidden = false
 
         let inspectorLabel = rightVisible ? L10n.string("inspector.collapse") : L10n.string("inspector.expand")
         inspectorToggleButton?.update(symbolName: "sidebar.right", label: inspectorLabel, accessibilityID: "inspector-toggle-button")
@@ -748,7 +753,7 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
         inspectorExternalOpenItem?.toolTip = externalLabel
         inspectorExternalOpenItem?.isHidden = !hasOpenDocument
 
-        // Update spacer items cleanly so hidden buttons do not occupy ghost space.
+        // Hide spacer items alongside hidden inspector controls so no ghost gap remains.
         let spaceItems = toolbar.items.filter { $0.itemIdentifier == .space }
         if spaceItems.count >= 2 {
             spaceItems[0].isHidden = !(showsBack && hasOpenDocument)
@@ -792,7 +797,7 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
         )
 
         if hasOpenDocument, let docTitle = store.inspector.toolbarDocumentTitle {
-            // Fixed chrome inside inspector toolbar: back (36) + space + mode (36) + external (36) + space + toggle (36) + margins + >= 8pt seam clearance.
+            // Fixed inspector chrome: back (36) + space + mode (36) + external (36) + space + toggle (36) + margins + >= 8pt seam clearance.
             var reserved: CGFloat = ChromeMetrics.toolbarButtonSize * 3 + 56
             if showsBack {
                 reserved += ChromeMetrics.toolbarButtonSize + 18
@@ -830,7 +835,11 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
 
     @objc private func handleToggleSidebar(_ sender: Any?) {
         store.leftSidebarVisible.toggle()
-        splitController?.syncCollapseStateFromStore(animated: true)
+        splitController?.requestSync()
+    }
+
+    @objc private func handleOpenStats(_ sender: Any?) {
+        store.openStatsSheet()
     }
 
     @objc private func handleReturnParent(_ sender: Any?) {
@@ -844,7 +853,7 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
     @objc private func handleInspectorModeToggle(_ sender: Any?) {
         Task { @MainActor [weak self] in
             await self?.store.inspector.togglePreviewAndSource()
-            self?.splitController?.syncToolbarNow()
+            self?.splitController?.requestSync()
         }
     }
 
@@ -854,472 +863,6 @@ public final class NativeShellToolbarController: NSObject, NSToolbarDelegate {
 
     @objc private func handleToggleInspector(_ sender: Any?) {
         store.rightInspectorVisible.toggle()
-        splitController?.syncCollapseStateFromStore(animated: true)
-    }
-}
-
-/// Snapshot of store state relevant to the split shell and toolbar to trigger targeted updates.
-struct ShellToolbarSnapshot: Equatable {
-    let leftSidebarVisible: Bool
-    let rightInspectorVisible: Bool
-    let activeSessionId: String?
-    let isChildSession: Bool
-    let activeSessionState: SessionStateInfo?
-    let inspectorMode: InspectorViewMode
-    let inspectorDocumentPath: String?
-    let inspectorDirty: Bool
-    let inspectorShowsBack: Bool
-    let inspectIncreasedContrast: Bool
-    let inspectReduceTransparency: Bool
-    let inspectForceInactive: Bool
-    let colorSchemePreference: AppColorSchemePreference
-}
-
-private struct SidebarPaneHost: View {
-    @Bindable var store: AppStore
-
-    var body: some View {
-        SidebarView(store: store)
-            .environment(\.anulusIncreasedContrastOverride, store.inspectIncreasedContrastOverride)
-            .environment(\.anulusReduceTransparencyOverride, store.inspectReduceTransparencyOverride)
-    }
-}
-
-private struct CenterPaneHost: View {
-    @Bindable var store: AppStore
-
-    var body: some View {
-        CenterPaneView(store: store)
-            .environment(\.anulusIncreasedContrastOverride, store.inspectIncreasedContrastOverride)
-            .environment(\.anulusReduceTransparencyOverride, store.inspectReduceTransparencyOverride)
-    }
-}
-
-private struct RightPaneHost: View {
-    @Bindable var store: AppStore
-
-    var body: some View {
-        RightPaneView(
-            inspector: store.inspector,
-            canInsertPathIntoComposer: store.canInsertPathIntoActiveComposer,
-            onExternalOpen: { store.openCurrentFileExternally() },
-            onExternalOpenURL: { url in store.openFileExternally(at: url) },
-            onInsertPath: { url in store.insertFilePathIntoActiveComposer(url) },
-            onCopyRelativePath: { url in store.copyRelativePathToPasteboard(url) },
-            onRevealInFinder: { url in store.revealFileInFinder(url) },
-            onCollapseInspector: { store.rightInspectorVisible = false },
-            onOpenLink: { dest in
-                let baseDir = store.inspector.document?.url.deletingLastPathComponent().path
-                Task { await store.openWorkspaceLink(dest, relativeTo: baseDir) }
-            }
-        )
-        .environment(\.anulusIncreasedContrastOverride, store.inspectIncreasedContrastOverride)
-        .environment(\.anulusReduceTransparencyOverride, store.inspectReduceTransparencyOverride)
-    }
-}
-
-/// Native macOS 27 AppKit `NSSplitViewController` owning the three-pane layout,
-/// tracking separators, single `NSToolbarDelegate`, and drag-safe width persistence.
-@MainActor
-public final class NativeSplitShellController: NSSplitViewController {
-    public let store: AppStore
-    public let trackingSplitView: TrackingSplitView
-    public private(set) lazy var toolbarController = NativeShellToolbarController(
-        store: store,
-        splitController: self
-    )
-
-    public let sidebarHostingController: NSHostingController<AnyView>
-    public let centerHostingController: NSHostingController<AnyView>
-    public let inspectorHostingController: NSHostingController<AnyView>
-
-    public let sidebarItem: NSSplitViewItem
-    public let centerItem: NSSplitViewItem
-    public let inspectorItem: NSSplitViewItem
-
-    public private(set) var hasAppliedInitialWidths = false
-    public private(set) var isProgrammaticDragSimulationActive = false
-
-    private weak var attachedWindow: NSWindow?
-    private var isSyncingFromAppKit = false
-    private var pendingDraggedLeftWidth: CGFloat?
-    private var pendingDraggedRightWidth: CGFloat?
-    private var lastSnapshot: ShellToolbarSnapshot?
-
-    public var isInteractiveDragInFlight: Bool {
-        trackingSplitView.isInteractiveDragInFlight || isProgrammaticDragSimulationActive
-    }
-
-    public init(store: AppStore) {
-        self.store = store
-        self.trackingSplitView = TrackingSplitView()
-        self.sidebarHostingController = NSHostingController(rootView: AnyView(SidebarPaneHost(store: store)))
-        self.centerHostingController = NSHostingController(rootView: AnyView(CenterPaneHost(store: store)))
-        self.inspectorHostingController = NSHostingController(rootView: AnyView(RightPaneHost(store: store)))
-
-        self.sidebarHostingController.sizingOptions = []
-        self.centerHostingController.sizingOptions = []
-        self.inspectorHostingController.sizingOptions = []
-
-        self.sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarHostingController)
-        self.centerItem = NSSplitViewItem(viewController: centerHostingController)
-        self.inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorHostingController)
-
-        super.init(nibName: nil, bundle: nil)
-
-        trackingSplitView.isVertical = true
-        trackingSplitView.dividerStyle = .thin
-        trackingSplitView.autosaveName = nil
-        trackingSplitView.onInteractiveDragBegan = { [weak self] in
-            self?.handleInteractiveDragBegan()
-        }
-        trackingSplitView.onInteractiveDragEnded = { [weak self] in
-            self?.handleInteractiveDragEnded()
-        }
-        self.splitView = trackingSplitView
-
-        configureSplitItems()
-        addSplitViewItem(sidebarItem)
-        addSplitViewItem(centerItem)
-        addSplitViewItem(inspectorItem)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func configureSplitItems() {
-        sidebarItem.minimumThickness = ChromeMetrics.leftMinWidth
-        sidebarItem.maximumThickness = ChromeMetrics.leftMaxWidth
-        sidebarItem.canCollapse = true
-        sidebarItem.allowsFullHeightLayout = true
-        sidebarItem.automaticallyAdjustsSafeAreaInsets = true
-        sidebarItem.titlebarSeparatorStyle = .none
-        sidebarItem.holdingPriority = NSLayoutConstraint.Priority(260)
-        sidebarItem.isCollapsed = !store.leftSidebarVisible
-
-        centerItem.minimumThickness = ChromeMetrics.centerMinWidth
-        centerItem.canCollapse = false
-        centerItem.allowsFullHeightLayout = true
-        centerItem.automaticallyAdjustsSafeAreaInsets = true
-        centerItem.titlebarSeparatorStyle = .none
-        centerItem.holdingPriority = .defaultLow
-
-        inspectorItem.minimumThickness = ChromeMetrics.rightMinWidth
-        inspectorItem.maximumThickness = ChromeMetrics.rightMaxWidth
-        inspectorItem.canCollapse = true
-        inspectorItem.allowsFullHeightLayout = true
-        inspectorItem.automaticallyAdjustsSafeAreaInsets = true
-        inspectorItem.titlebarSeparatorStyle = .none
-        inspectorItem.holdingPriority = NSLayoutConstraint.Priority(260)
-        inspectorItem.isCollapsed = !store.rightInspectorVisible
-    }
-
-    public override func viewDidLoad() {
-        super.viewDidLoad()
-        splitView.autosaveName = nil
-    }
-
-    public override func viewWillAppear() {
-        super.viewWillAppear()
-        attachWindowIfNeeded()
-    }
-
-    public override func viewDidAppear() {
-        super.viewDidAppear()
-        attachWindowIfNeeded()
-        applyInitialWidthsIfSettled()
-        syncToolbarNow()
-    }
-
-    public override func viewDidLayout() {
-        super.viewDidLayout()
-        attachWindowIfNeeded()
-        applyInitialWidthsIfSettled()
-        convergeNarrowWidthsIfNeeded()
-        syncToolbarBudgetsFromLiveLayout()
-    }
-
-    public override func toggleSidebar(_ sender: Any?) {
-        store.leftSidebarVisible.toggle()
-        syncCollapseStateFromStore(animated: true)
-    }
-
-    public override func toggleInspector(_ sender: Any?) {
-        store.rightInspectorVisible.toggle()
-        syncCollapseStateFromStore(animated: true)
-    }
-
-    // MARK: - Window & Toolbar Attachment
-
-    public func attachWindowIfNeeded() {
-        guard let window = view.window else { return }
-        if attachedWindow !== window {
-            attachedWindow = window
-            configureWindowChrome(window)
-            toolbarController.attach(to: window)
-        } else if window.toolbar !== toolbarController.toolbar {
-            toolbarController.attach(to: window)
-        }
-    }
-
-    private func configureWindowChrome(_ window: NSWindow) {
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = false
-        window.titlebarSeparatorStyle = .none
-        window.toolbarStyle = .unified
-        window.styleMask.insert(.fullSizeContentView)
-        window.isMovableByWindowBackground = false
-        window.initialFirstResponder = nil
-        window.minSize = NSSize(
-            width: ChromeMetrics.minWindowWidth,
-            height: ChromeMetrics.minWindowHeight
-        )
-        DispatchQueue.main.async { [weak window] in
-            guard let window else { return }
-            if let responder = window.firstResponder as? NSView,
-               !(responder is NSTextView || responder is NSTextField) {
-                window.makeFirstResponder(nil)
-            }
-        }
-    }
-
-    // MARK: - Width Initialization, Narrow Convergence & Drag Lifecycle
-
-    public func applyInitialWidthsIfSettled() {
-        guard !hasAppliedInitialWidths, !isInteractiveDragInFlight else { return }
-        let totalWidth = splitView.bounds.width
-        guard SplitShellWidthPolicy.shouldApplyInitialWidths(containerWidth: totalWidth) else { return }
-        hasAppliedInitialWidths = true
-        applyResolvedWidths(forContainerWidth: totalWidth)
-    }
-
-    private func convergeNarrowWidthsIfNeeded() {
-        guard hasAppliedInitialWidths, !isInteractiveDragInFlight else { return }
-        let totalWidth = splitView.bounds.width
-        guard SplitShellWidthPolicy.shouldApplyInitialWidths(containerWidth: totalWidth) else { return }
-        let leftVisible = !sidebarItem.isCollapsed
-        let rightVisible = !inspectorItem.isCollapsed
-        let currentLeft = leftVisible ? sidebarHostingController.view.frame.width : 0
-        let currentRight = rightVisible ? inspectorHostingController.view.frame.width : 0
-        let dividerCount = (leftVisible ? 1 : 0) + (rightVisible ? 1 : 0)
-        let totalDividers = CGFloat(dividerCount) * splitView.dividerThickness
-        let centerWidth = totalWidth - currentLeft - currentRight - totalDividers
-        let exceedsContainer = (currentLeft + currentRight + ChromeMetrics.centerMinWidth + totalDividers) > totalWidth + 1
-        if exceedsContainer || centerWidth < ChromeMetrics.centerMinWidth - 1 {
-            applyResolvedWidths(forContainerWidth: totalWidth)
-        }
-    }
-
-    private func applyResolvedWidths(forContainerWidth totalWidth: CGFloat) {
-        let leftVisible = !sidebarItem.isCollapsed
-        let rightVisible = !inspectorItem.isCollapsed
-        let resolved = SplitShellWidthPolicy.resolve(
-            containerWidth: totalWidth,
-            desiredLeft: store.leftSidebarWidth,
-            desiredRight: store.rightInspectorWidth,
-            leftVisible: leftVisible,
-            rightVisible: rightVisible,
-            dividerThickness: splitView.dividerThickness
-        )
-        if leftVisible {
-            splitView.setPosition(resolved.leftWidth, ofDividerAt: 0)
-        }
-        if rightVisible {
-            let rightDividerPosition = max(
-                resolved.leftWidth + ChromeMetrics.centerMinWidth + splitView.dividerThickness,
-                totalWidth - resolved.rightWidth - splitView.dividerThickness
-            )
-            splitView.setPosition(rightDividerPosition, ofDividerAt: 1)
-        }
-    }
-
-    public func beginSimulatedInteractiveDrag() {
-        isProgrammaticDragSimulationActive = true
-        handleInteractiveDragBegan()
-    }
-
-    public func endSimulatedInteractiveDrag() {
-        guard isProgrammaticDragSimulationActive else { return }
-        isProgrammaticDragSimulationActive = false
-        handleInteractiveDragEnded()
-    }
-
-    private func handleInteractiveDragBegan() {
-        pendingDraggedLeftWidth = nil
-        pendingDraggedRightWidth = nil
-    }
-
-    private func handleInteractiveDragEnded() {
-        captureLiveDragWidths()
-        let leftToPersist = sidebarItem.isCollapsed ? nil : pendingDraggedLeftWidth
-        let rightToPersist = inspectorItem.isCollapsed ? nil : pendingDraggedRightWidth
-        pendingDraggedLeftWidth = nil
-        pendingDraggedRightWidth = nil
-        if leftToPersist != nil || rightToPersist != nil {
-            store.persistSidebarWidths(left: leftToPersist, right: rightToPersist)
-        }
-        syncToolbarBudgetsFromLiveLayout()
-    }
-
-    private func captureLiveDragWidths() {
-        isSyncingFromAppKit = true
-        defer { isSyncingFromAppKit = false }
-
-        if sidebarItem.isCollapsed {
-            if store.leftSidebarVisible {
-                store.leftSidebarVisible = false
-            }
-        } else {
-            let liveLeft = sidebarHostingController.view.frame.width
-            if liveLeft >= ChromeMetrics.leftMinWidth - 0.5 {
-                let clamped = SplitShellWidthPolicy.clampLeft(liveLeft)
-                pendingDraggedLeftWidth = clamped
-                if abs(store.leftSidebarWidth - clamped) >= 0.5 {
-                    store.leftSidebarWidth = clamped
-                }
-            }
-            if !store.leftSidebarVisible {
-                store.leftSidebarVisible = true
-            }
-        }
-
-        if inspectorItem.isCollapsed {
-            if store.rightInspectorVisible {
-                store.rightInspectorVisible = false
-            }
-        } else {
-            let liveRight = inspectorHostingController.view.frame.width
-            if liveRight >= ChromeMetrics.rightMinWidth - 0.5 {
-                let clamped = SplitShellWidthPolicy.clampRight(liveRight)
-                pendingDraggedRightWidth = clamped
-                if abs(store.rightInspectorWidth - clamped) >= 0.5 {
-                    store.rightInspectorWidth = clamped
-                }
-            }
-            if !store.rightInspectorVisible {
-                store.rightInspectorVisible = true
-            }
-        }
-    }
-
-    // MARK: - NSSplitViewDelegate
-
-    public override func splitViewDidResizeSubviews(_ notification: Notification) {
-        super.splitViewDidResizeSubviews(notification)
-        if isInteractiveDragInFlight {
-            captureLiveDragWidths()
-        } else {
-            applyInitialWidthsIfSettled()
-        }
-        syncToolbarBudgetsFromLiveLayout()
-    }
-
-    // MARK: - Store Synchronization
-
-    func applyUpdate(snapshot: ShellToolbarSnapshot) {
-        guard !isInteractiveDragInFlight else {
-            // Never fight an active divider drag with setPosition or collapse updates.
-            return
-        }
-        attachWindowIfNeeded()
-        applyInitialWidthsIfSettled()
-        if !isSyncingFromAppKit {
-            syncCollapseStateFromStore(animated: false)
-        }
-        if lastSnapshot != snapshot {
-            lastSnapshot = snapshot
-            syncToolbarNow()
-        }
-    }
-
-    public func syncCollapseStateFromStore(animated: Bool) {
-        guard !isInteractiveDragInFlight else { return }
-        let wantLeftCollapsed = !store.leftSidebarVisible
-        let wantRightCollapsed = !store.rightInspectorVisible
-        var changed = false
-
-        if sidebarItem.isCollapsed != wantLeftCollapsed {
-            changed = true
-            if animated {
-                sidebarItem.animator().isCollapsed = wantLeftCollapsed
-            } else {
-                sidebarItem.isCollapsed = wantLeftCollapsed
-            }
-        }
-        if inspectorItem.isCollapsed != wantRightCollapsed {
-            changed = true
-            if animated {
-                inspectorItem.animator().isCollapsed = wantRightCollapsed
-            } else {
-                inspectorItem.isCollapsed = wantRightCollapsed
-            }
-        }
-
-        if changed {
-            if hasAppliedInitialWidths && (!wantLeftCollapsed || !wantRightCollapsed) {
-                let totalWidth = splitView.bounds.width
-                if SplitShellWidthPolicy.shouldApplyInitialWidths(containerWidth: totalWidth) {
-                    applyResolvedWidths(forContainerWidth: totalWidth)
-                }
-            }
-            syncToolbarNow()
-        }
-    }
-
-    public func syncToolbarNow() {
-        let centerWidth = centerHostingController.view.frame.width > 0
-            ? centerHostingController.view.frame.width
-            : ChromeMetrics.centerMinWidth
-        let inspectorWidth = inspectorItem.isCollapsed
-            ? 0
-            : (inspectorHostingController.view.frame.width > 0
-                ? inspectorHostingController.view.frame.width
-                : store.rightInspectorWidth)
-        toolbarController.syncItems(centerWidth: centerWidth, inspectorWidth: inspectorWidth)
-    }
-
-    private func syncToolbarBudgetsFromLiveLayout() {
-        let centerWidth = centerHostingController.view.frame.width > 0
-            ? centerHostingController.view.frame.width
-            : ChromeMetrics.centerMinWidth
-        let inspectorWidth = inspectorItem.isCollapsed
-            ? 0
-            : inspectorHostingController.view.frame.width
-        toolbarController.updateTitleWidthBudgets(
-            centerWidth: centerWidth,
-            inspectorWidth: inspectorWidth,
-            showsReturnParent: store.activeSessionOverview?.parentSessionId != nil,
-            showsBack: !inspectorItem.isCollapsed && store.inspector.showsBackButton,
-            hasOpenDocument: !inspectorItem.isCollapsed && store.inspector.toolbarDocumentTitle != nil
-        )
-    }
-}
-
-/// SwiftUI bridge mounting `NativeSplitShellController` while preserving proposed full window
-/// dimensions during live divider drags via `sizeThatFits`.
-struct NativeSplitShellRepresentable: NSViewControllerRepresentable {
-    let store: AppStore
-    let snapshot: ShellToolbarSnapshot
-
-    func makeNSViewController(context: Context) -> NativeSplitShellController {
-        NativeSplitShellController(store: store)
-    }
-
-    func updateNSViewController(_ controller: NativeSplitShellController, context: Context) {
-        controller.applyUpdate(snapshot: snapshot)
-    }
-
-    func sizeThatFits(
-        _ proposal: ProposedViewSize,
-        nsViewController: NativeSplitShellController,
-        context: Context
-    ) -> CGSize? {
-        proposal.replacingUnspecifiedDimensions(
-            by: CGSize(
-                width: ChromeMetrics.minWindowWidth,
-                height: ChromeMetrics.minWindowHeight
-            )
-        )
+        splitController?.requestSync()
     }
 }

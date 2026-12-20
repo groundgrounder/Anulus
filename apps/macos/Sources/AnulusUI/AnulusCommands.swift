@@ -68,7 +68,7 @@ public struct AnulusCommands: Commands {
 
         // 3. Edit Menu (Standard Undo/Redo/Cut/Copy/Paste/Select All retained natively by SwiftUI)
 
-        // 4. View Menu (Toggle Left Sidebar Cmd+Ctrl+S, Toggle Files Opt+Cmd+I, Appearance)
+        // 4. View Menu (Toggle Left Sidebar Cmd+Ctrl+S, Toggle Files Opt+Cmd+I, Run Statistics, Appearance)
         CommandGroup(after: .sidebar) {
             Button(store.leftSidebarVisible
                    ? L10n.string("menu.hide_sidebar")
@@ -83,6 +83,12 @@ public struct AnulusCommands: Commands {
                 store.rightInspectorVisible.toggle()
             }
             .keyboardShortcut("i", modifiers: [.option, .command])
+
+            Divider()
+
+            Button(L10n.string("stats.title")) {
+                store.openStatsSheet()
+            }
 
             Divider()
 
@@ -141,16 +147,17 @@ public enum WindowCloseGuard {
     }
 }
 
-/// Application and main window delegate enforcing `InspectionWindowPolicy`,
+/// Application delegate owning `MainWindowController`, enforcing `InspectionWindowPolicy`,
 /// hide-to-menu-bar background persistence, App Nap assertion tracking, and
 /// `host.hasRunningWork()` quit confirmation.
 @MainActor
-public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+public final class AnulusAppDelegate: NSObject, NSApplicationDelegate {
     public weak var store: AppStore?
-    public weak var mainWindow: NSWindow?
+    public private(set) var mainWindowController: MainWindowController?
+    public var mainWindow: NSWindow? { mainWindowController?.window }
     public let statusBarController: StatusBarController
-    nonisolated(unsafe) private weak var originalWindowDelegate: (any NSWindowDelegate)?
-    private var mainWindowFocusGuard: ChromeFocusGuard?
+    private var didFinishLaunching = false
+    private var didBootstrapMainWindow = false
     private var confirmedTermination = false
     private var terminationPending = false
     private var snapshotStarted = false
@@ -183,6 +190,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             self?.statusBarController.updateRunningCount(count)
         }
         statusBarController.updateRunningCount(store.activeRunningSessionCount)
+        bootstrapMainWindowIfReady()
     }
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
@@ -190,6 +198,8 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        didFinishLaunching = true
+        NSWindow.allowsAutomaticWindowTabbing = false
         InspectionWindowPolicy.configureApplication()
         store?.applyAppearanceToApplication()
         if !InspectionWindowPolicy.isBackground {
@@ -198,37 +208,55 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if let store {
             statusBarController.updateRunningCount(store.activeRunningSessionCount)
         }
+        bootstrapMainWindowIfReady()
     }
 
-    public func registerMainWindow(_ window: NSWindow) {
-        guard mainWindow !== window else { return }
-        if let previous = mainWindow, previous.delegate === self {
-            previous.delegate = originalWindowDelegate
+    @discardableResult
+    public func ensureMainWindowController(
+        initialSize: NSSize? = nil,
+        window customWindow: NSWindow? = nil
+    ) -> MainWindowController? {
+        if let existing = mainWindowController {
+            return existing
         }
-        mainWindow = window
-        if window.delegate !== self {
-            originalWindowDelegate = window.delegate
-        } else {
-            originalWindowDelegate = nil
-        }
-        window.delegate = self
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = false
-        window.titlebarSeparatorStyle = .none
-        window.toolbarStyle = .unified
-        window.styleMask.insert(.fullSizeContentView)
-        window.isMovableByWindowBackground = false
-        window.minSize = NSSize(width: ChromeMetrics.minWindowWidth, height: ChromeMetrics.minWindowHeight)
-        window.collectionBehavior.insert(.fullScreenPrimary)
-        if let requestedSize = store?.launchOptions.windowSize {
-            window.setContentSize(requestedSize)
-        }
-        InspectionWindowPolicy.prepareWindow(window)
-        mainWindowFocusGuard = ChromeFocusGuard(window: window, mode: .mainWindow)
-        if InspectionWindowPolicy.isBackground {
-            InspectionWindowPolicy.present(window)
+        guard let store else { return nil }
+        let controller = MainWindowController(
+            store: store,
+            initialSize: initialSize,
+            statusBarController: statusBarController,
+            window: customWindow,
+            onShouldClose: { [weak self] sender in
+                self?.handleMainWindowShouldClose(sender) ?? true
+            }
+        )
+        mainWindowController = controller
+        return controller
+    }
+
+    private func bootstrapMainWindowIfReady() {
+        guard didFinishLaunching, !didBootstrapMainWindow, let store else { return }
+        didBootstrapMainWindow = true
+        store.applyAppearanceToApplication()
+        statusBarController.updateRunningCount(store.activeRunningSessionCount)
+        let controller = ensureMainWindowController()
+        controller?.present()
+        if store.launchOptions.inspectScene == nil {
+            Task { @MainActor in
+                await store.start()
+            }
         }
         triggerSnapshotIfRequested()
+    }
+
+    private func handleMainWindowShouldClose(_ sender: NSWindow) -> Bool {
+        if confirmedTermination {
+            return true
+        }
+        if mainWindow === sender {
+            statusBarController.hideMainWindowToMenuBar(sender)
+            return false
+        }
+        return true
     }
 
     public func showAboutPanel() {
@@ -246,31 +274,10 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
     }
 
-    public override func responds(to selector: Selector!) -> Bool {
-        super.responds(to: selector) || originalWindowDelegate?.responds(to: selector) == true
-    }
-
-    public override func forwardingTarget(for selector: Selector!) -> Any? {
-        if originalWindowDelegate?.responds(to: selector) == true {
-            return originalWindowDelegate
-        }
-        return super.forwardingTarget(for: selector)
-    }
-
     public func restoreMainWindow() {
-        statusBarController.restoreMainWindow(mainWindow)
-        mainWindowFocusGuard?.sweepIfNeeded()
-    }
-
-    public func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if confirmedTermination {
-            return true
-        }
-        if mainWindow === sender {
-            statusBarController.hideMainWindowToMenuBar(sender)
-            return false
-        }
-        return true
+        let controller = ensureMainWindowController()
+        statusBarController.restoreMainWindow(controller?.window)
+        controller?.sweepFocusGuardIfNeeded()
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -298,6 +305,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             }
             confirmedTermination = true
             statusBarController.teardown()
+            mainWindowController?.teardown()
             await store.shutdown().value
             sender.reply(toApplicationShouldTerminate: true)
         }
@@ -313,13 +321,17 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
               let store,
               let outputPath = store.launchOptions.snapshotOutputPath,
               !outputPath.isEmpty,
-              let window = mainWindow else {
+              let controller = ensureMainWindowController() else {
             return
         }
         snapshotStarted = true
         Task { @MainActor in
             do {
-                try await SnapshotRunner.run(store: store, window: window, outputPath: outputPath)
+                try await SnapshotRunner.run(
+                    store: store,
+                    windowController: controller,
+                    outputPath: outputPath
+                )
                 self.confirmedTermination = true
                 self.statusBarController.teardown()
                 self.requestQuit()

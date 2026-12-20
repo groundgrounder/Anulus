@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import SwiftUI
 
 /// Window presentation and app activation modes for normal interactive sessions,
 /// background non-intrusive automated testing/snapshots, and explicit foreground inspection.
@@ -204,55 +203,6 @@ public enum InspectionWindowPolicy {
         }
         if window.isVisible {
             window.orderBack(nil)
-        }
-    }
-}
-
-/// Lightweight probe attached to SwiftUI windows so background layering is applied
-/// asynchronously off Core Animation commit as soon as the backing `NSWindow` mounts.
-public struct InspectionWindowProbe: NSViewRepresentable {
-    public var onWindowAvailable: ((NSWindow) -> Void)?
-
-    public init(onWindowAvailable: ((NSWindow) -> Void)? = nil) {
-        self.onWindowAvailable = onWindowAvailable
-    }
-
-    public func makeNSView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        view.onWindowAvailable = onWindowAvailable
-        return view
-    }
-
-    public func updateNSView(_ view: ProbeView, context: Context) {
-        view.onWindowAvailable = onWindowAvailable
-        view.scheduleApplyIfNeeded()
-    }
-
-    public final class ProbeView: NSView {
-        var onWindowAvailable: ((NSWindow) -> Void)?
-        private weak var lastConfiguredWindow: NSWindow?
-        private var applyScheduled = false
-
-        public override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            scheduleApplyIfNeeded()
-        }
-
-        func scheduleApplyIfNeeded() {
-            guard let window else {
-                lastConfiguredWindow = nil
-                return
-            }
-            guard lastConfiguredWindow !== window, !applyScheduled else { return }
-            applyScheduled = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.applyScheduled = false
-                guard let currentWindow = self.window, self.lastConfiguredWindow !== currentWindow else { return }
-                self.lastConfiguredWindow = currentWindow
-                InspectionWindowPolicy.prepareWindow(currentWindow)
-                self.onWindowAvailable?(currentWindow)
-            }
         }
     }
 }
