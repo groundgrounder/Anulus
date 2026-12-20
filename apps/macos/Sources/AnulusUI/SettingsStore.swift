@@ -5,6 +5,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case general
     case workspaces
     case tools
+    case routing
 
     public var id: String { rawValue }
 }
@@ -195,8 +196,14 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
             throw SettingsLocalValidationError.emptyCommand
         }
         let parsedArgs = try SettingsValidation.parseOptionalShellArgs(argsText)
-        let parsedProtocolReadOnly = try SettingsValidation.parseOptionalShellArgs(protocolReadOnlyArgsText)
-        let parsedReadOnly = try SettingsValidation.parseOptionalShellArgs(readOnlyArgsText)
+        let parsedProtocolReadOnly: [String]
+        let parsedReadOnly: [String]
+        do {
+            parsedProtocolReadOnly = try SettingsValidation.parseOptionalShellArgs(protocolReadOnlyArgsText)
+            parsedReadOnly = try SettingsValidation.parseOptionalShellArgs(readOnlyArgsText)
+        } catch {
+            throw SettingsLocalValidationError.invalidAdvancedArgumentsQuotes
+        }
 
         var envMap: [String: String] = [:]
         for row in envEntries {
@@ -245,17 +252,96 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
     }
 }
 
+enum RoutingSection: CaseIterable {
+    case execution
+    case verification
+
+    var title: String {
+        switch self {
+        case .execution: L10n.string("settings.route.execution")
+        case .verification: L10n.string("settings.route.verification")
+        }
+    }
+
+    var defaultProfileID: String {
+        switch self {
+        case .execution: "custom"
+        case .verification: "verify_custom"
+        }
+    }
+
+    static func section(for name: String) -> Self {
+        let id = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return id == "verify" || id.hasPrefix("verify_") ? .verification : .execution
+    }
+}
+
+struct RouteCandidateDraft: Identifiable {
+    let id = UUID()
+    var toolId: UUID?
+    var model: String
+    var thoughtLevel: String
+    let modelFamily: String?
+
+    init(toolId: UUID?, model: String = "", thoughtLevel: String = "", modelFamily: String? = nil) {
+        self.toolId = toolId
+        self.model = model
+        self.thoughtLevel = thoughtLevel
+        self.modelFamily = modelFamily
+    }
+
+    func validatedConfig(engine: EngineConfigEntryInfo?) throws -> ProfileCandidateConfigInfo {
+        guard let engine else { throw SettingsLocalValidationError.invalidRouteTool }
+        func optionalValue(_ text: String) throws -> String? {
+            guard !text.contains("\0") else { throw SettingsLocalValidationError.invalidRouteCandidate }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        }
+        return try .init(
+            engine: engine.id, model: optionalValue(model), modelFamily: modelFamily, thoughtLevel: optionalValue(thoughtLevel)
+        )
+    }
+}
+
+struct RouteProfileDraft: Identifiable {
+    static let builtInIDs = ["fast", "general", "code", "writing", "deep", "verify"]
+
+    let id = UUID()
+    var name: String
+    let isBuiltIn: Bool
+    var candidates: [RouteCandidateDraft]
+
+    var section: RoutingSection { RoutingSection.section(for: name) }
+
+    var description: String? {
+        switch name {
+        case "fast": L10n.string("settings.route.desc.fast")
+        case "general": L10n.string("settings.route.desc.general")
+        case "code": L10n.string("settings.route.desc.code")
+        case "writing": L10n.string("settings.route.desc.writing")
+        case "deep": L10n.string("settings.route.desc.deep")
+        case "verify": L10n.string("settings.route.desc.verify")
+        default: nil
+        }
+    }
+}
+
 public enum SettingsLocalValidationError: Error, Equatable, Sendable {
     case invalidExternalEditorQuotes
     case invalidEngineId
     case duplicateEngineId
     case emptyCommand
     case invalidArgumentsQuotes
+    case invalidAdvancedArgumentsQuotes
     case invalidEnvKey
     case invalidWorkspaceId
     case duplicateWorkspaceId
     case emptyWorkspacePath
     case invalidWorkspaceLevel2
+    case invalidRouteID
+    case duplicateRouteID
+    case emptyRoute
+    case invalidRouteTool
+    case invalidRouteCandidate
 
     public var localizedMessage: String {
         switch self {
@@ -267,7 +353,7 @@ public enum SettingsLocalValidationError: Error, Equatable, Sendable {
             return L10n.string("settings.error.engine_duplicate")
         case .emptyCommand:
             return L10n.string("settings.error.engine_command")
-        case .invalidArgumentsQuotes:
+        case .invalidArgumentsQuotes, .invalidAdvancedArgumentsQuotes:
             return L10n.string("settings.error.engine_args")
         case .invalidEnvKey:
             return L10n.string("settings.error.engine_env")
@@ -279,6 +365,16 @@ public enum SettingsLocalValidationError: Error, Equatable, Sendable {
             return L10n.string("settings.error.workspace_path")
         case .invalidWorkspaceLevel2:
             return L10n.string("settings.error.workspace_level2")
+        case .invalidRouteID:
+            return L10n.string("settings.error.route_id")
+        case .duplicateRouteID:
+            return L10n.string("settings.error.route_duplicate")
+        case .emptyRoute:
+            return L10n.string("settings.error.route_empty")
+        case .invalidRouteTool:
+            return L10n.string("settings.error.profile_ref")
+        case .invalidRouteCandidate:
+            return L10n.string("settings.error.route_candidate")
         }
     }
 }
@@ -336,6 +432,21 @@ public enum SettingsValidation {
             }
             suffix += 1
         }
+    }
+
+    static func workspaceID(for directory: URL, existing: Set<String>) -> String {
+        func name(_ component: String) -> String {
+            let parts = component.split { character in
+                !character.isASCII || (!character.isLetter && !character.isNumber && !".-_".contains(character))
+            }
+            let result = parts.joined(separator: "-")
+            return isValidEngineId(result) ? result : "workspace"
+        }
+
+        let leaf = name(directory.lastPathComponent)
+        if !existing.contains(leaf) { return leaf }
+        let parent = name(directory.deletingLastPathComponent().lastPathComponent)
+        return uniqueWorkspaceId(base: "\(parent)/\(leaf)", existing: existing)
     }
 
     public nonisolated static func isValidEnvKey(_ key: String) -> Bool {
@@ -467,7 +578,7 @@ public enum SettingsValidation {
         if lower.contains("codex_sandbox") || lower.contains("codex_approval_policy") {
             return L10n.string("settings.error.save_failed")
         }
-        if lower.contains("profiles") || lower.contains("unknown engine") {
+        if lower.contains("profile") || lower.contains("unknown engine") {
             return L10n.string("settings.error.profile_ref")
         }
         return L10n.string("settings.error.save_failed")
@@ -500,6 +611,13 @@ public final class SettingsStore {
     public var discoveredAgents: [DiscoveredAgentInfo] = []
     public var isScanningDiscovered: Bool = false
     public var commandProbeState: CommandProbeState = .idle
+    var advancedExpanded = false
+
+    var profiles: [RouteProfileDraft] = []
+    var selectedProfileId: UUID?
+
+    private var loadFailed = false
+    private var isOfflineShowcase = false
 
     private let host: (any AnulusHostHandleProtocol)?
     private let pathEnv: String?
@@ -590,11 +708,11 @@ public final class SettingsStore {
     }
 
     var unavailableMessage: String? {
-        host == nil ? L10n.string("settings.error.no_host") : nil
+        host == nil && !isOfflineShowcase ? L10n.string("settings.error.no_host") : nil
     }
 
     public var canSave: Bool {
-        host != nil && !isLoading && !isSaving && externalEditorValidationError == nil
+        host != nil && !loadFailed && !isLoading && !isSaving
     }
 
     public func load() async {
@@ -602,13 +720,14 @@ public final class SettingsStore {
         isLoading = true
         errorMessage = nil
 
-        let loaded: Result<(RuntimeSettingsInfo, WorkspacesConfigInfo, [EngineConfigEntryInfo]), Error> =
+        let loaded: Result<(RuntimeSettingsInfo, WorkspacesConfigInfo, [EngineConfigEntryInfo], [ProfileConfigEntryInfo]), Error> =
             await Task.detached(priority: .userInitiated) {
                 do {
                     let settings = try host.runtimeSettings()
                     let workspaces = try host.configuredWorkspaces()
                     let engines = try host.configuredEngines()
-                    return .success((settings, workspaces, engines))
+                    let profiles = try host.configuredProfiles()
+                    return .success((settings, workspaces, engines, profiles))
                 } catch {
                     return .failure(error)
                 }
@@ -617,10 +736,11 @@ public final class SettingsStore {
         guard !isTornDown, !Task.isCancelled else { return }
         isLoading = false
         switch loaded {
-        case let .success((settings, workspaces, engines)):
-            applyLoaded(settings: settings, workspaces: workspaces, engines: engines)
+        case let .success((settings, workspaces, engines, profiles)):
+            applyLoaded(settings: settings, workspaces: workspaces, engines: engines, profiles: profiles)
             rescanDiscoveredAgents()
         case let .failure(error):
+            loadFailed = true
             errorMessage = SettingsValidation.localizeSaveError(error)
         }
     }
@@ -628,8 +748,10 @@ public final class SettingsStore {
     public func applyLoaded(
         settings: RuntimeSettingsInfo,
         workspaces: WorkspacesConfigInfo? = nil,
-        engines: [EngineConfigEntryInfo]
+        engines: [EngineConfigEntryInfo],
+        profiles: [ProfileConfigEntryInfo] = []
     ) {
+        loadFailed = false
         confirmBeforeDispatch = settings.confirmBeforeDispatch
         strictDirect = settings.strictDirect
         externalEditorText = settings.externalEditor.map { formatShellArguments(args: $0) } ?? ""
@@ -641,6 +763,20 @@ public final class SettingsStore {
         }
         drafts = engines.map(EngineDraftItem.fromExisting)
         selectedDraftId = drafts.first?.id
+        let engineIDs = Dictionary(uniqueKeysWithValues: drafts.map { ($0.engineId, $0.id) })
+        func makeProfile(_ name: String, candidates: [ProfileCandidateConfigInfo], isBuiltIn: Bool) -> RouteProfileDraft {
+            RouteProfileDraft(name: name, isBuiltIn: isBuiltIn, candidates: candidates.map {
+                RouteCandidateDraft(toolId: engineIDs[$0.engine], model: $0.model ?? "",
+                                    thoughtLevel: $0.thoughtLevel ?? "", modelFamily: $0.modelFamily)
+            })
+        }
+        let builtIns = RouteProfileDraft.builtInIDs
+        self.profiles = builtIns.map { name in
+            makeProfile(name, candidates: profiles.first(where: { $0.id == name })?.candidates ?? [], isBuiltIn: true)
+        } + profiles.filter { !builtIns.contains($0.id) }.map {
+            makeProfile($0.id, candidates: $0.candidates, isBuiltIn: false)
+        }
+        selectedProfileId = self.profiles.first?.id
         errorMessage = nil
         scheduleCommandProbe(immediate: true)
     }
@@ -651,14 +787,16 @@ public final class SettingsStore {
         settings: RuntimeSettingsInfo,
         workspaces: WorkspacesConfigInfo? = nil,
         engines: [EngineConfigEntryInfo],
+        profiles: [ProfileConfigEntryInfo] = [],
         discovered: [DiscoveredAgentInfo],
         probeState: CommandProbeState
     ) {
+        isOfflineShowcase = true
         activeTab = tab
         isLoading = false
         isSaving = false
         errorMessage = nil
-        applyLoaded(settings: settings, workspaces: workspaces, engines: engines)
+        applyLoaded(settings: settings, workspaces: workspaces, engines: engines, profiles: profiles)
         discoveredAgents = discovered
         isScanningDiscovered = false
         invalidateCommandProbe()
@@ -679,19 +817,11 @@ public final class SettingsStore {
         return result
     }
 
-    private func allExistingWorkspaceIds() -> Set<String> {
-        var ids: Set<String> = []
-        let l1 = level1Workspace.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !l1.isEmpty { ids.insert(l1) }
-        for item in level2Workspaces {
-            let trimmed = item.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { ids.insert(trimmed) }
-        }
-        for item in level3Workspaces {
-            let trimmed = item.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { ids.insert(trimmed) }
-        }
-        return ids
+    private func allExistingWorkspaceIds(excluding rowId: UUID? = nil) -> Set<String> {
+        let rows = [level1Workspace] + level2Workspaces
+        let ids = rows.filter { $0.id != rowId }.map(\.workspaceId)
+            + level3Workspaces.filter { $0.id != rowId }.map(\.workspaceId)
+        return Set(ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
     }
 
     @discardableResult
@@ -736,19 +866,46 @@ public final class SettingsStore {
         errorMessage = nil
     }
 
+    private func directorySelection(_ rawPath: String, rowId: UUID) -> (path: String, id: String) {
+        let path = SettingsValidation.abbreviateHomePath(rawPath, homeDir: homeDir)
+        let directory = URL(fileURLWithPath: rawPath, isDirectory: true)
+        let id = SettingsValidation.workspaceID(for: directory, existing: allExistingWorkspaceIds(excluding: rowId))
+        return (path, id)
+    }
+
     public func setLevel1WorkspacePath(_ rawPath: String) {
-        level1Workspace.path = SettingsValidation.abbreviateHomePath(rawPath, homeDir: homeDir)
+        let selection = directorySelection(rawPath, rowId: level1Workspace.id)
+        level1Workspace.path = selection.path
+        level1Workspace.workspaceId = selection.id
         errorMessage = nil
     }
 
     public func setLevel2WorkspacePath(_ rawPath: String, id: UUID) {
-        let abbreviated = SettingsValidation.abbreviateHomePath(rawPath, homeDir: homeDir)
-        updateLevel2Workspace(id: id) { $0.path = abbreviated }
+        guard let row = level2Workspaces.first(where: { $0.id == id }) else { return }
+        let previousID = row.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selection = directorySelection(rawPath, rowId: id)
+        let otherParents = level2Workspaces.filter { $0.id != id }
+        let previousIDIsUnique = !otherParents.contains {
+            $0.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines) == previousID
+        }
+        if !previousID.isEmpty, previousIDIsUnique, previousID != selection.id {
+            for index in level3Workspaces.indices
+            where level3Workspaces[index].level2Id.trimmingCharacters(in: .whitespacesAndNewlines) == previousID {
+                level3Workspaces[index].level2Id = selection.id
+            }
+        }
+        updateLevel2Workspace(id: id) {
+            $0.path = selection.path
+            $0.workspaceId = selection.id
+        }
     }
 
     public func setLevel3WorkspacePath(_ rawPath: String, id: UUID) {
-        let abbreviated = SettingsValidation.abbreviateHomePath(rawPath, homeDir: homeDir)
-        updateLevel3Workspace(id: id) { $0.path = abbreviated }
+        let selection = directorySelection(rawPath, rowId: id)
+        updateLevel3Workspace(id: id) {
+            $0.path = selection.path
+            $0.workspaceId = selection.id
+        }
     }
 
     public func buildValidatedWorkspaces() throws -> WorkspacesConfigInfo {
@@ -853,9 +1010,58 @@ public final class SettingsStore {
 
     public func deleteSelectedTool() {
         guard let idx = selectedDraftIndex else { return }
-        drafts.remove(at: idx)
+        let removed = drafts.remove(at: idx)
+        for row in profiles.indices {
+            profiles[row].candidates.removeAll { $0.toolId == removed.id }
+        }
         selectedDraftId = drafts.isEmpty ? nil : drafts[min(idx, drafts.count - 1)].id
         scheduleCommandProbe(immediate: true)
+        errorMessage = nil
+    }
+
+    var selectedProfileIndex: Int? {
+        profiles.firstIndex { $0.id == selectedProfileId }
+    }
+
+    func profilesReferencingTool(_ id: UUID) -> [String] {
+        profiles.filter { $0.candidates.contains { $0.toolId == id } }.map(\.name)
+    }
+
+    func addProfile(in section: RoutingSection) {
+        let used = Set(profiles.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) })
+        let name = SettingsValidation.uniqueWorkspaceId(base: section.defaultProfileID, existing: used)
+        let candidates = drafts.first.map { [RouteCandidateDraft(toolId: $0.id)] } ?? []
+        let profile = RouteProfileDraft(name: name, isBuiltIn: false, candidates: candidates)
+        profiles.append(profile)
+        selectedProfileId = profile.id
+        errorMessage = nil
+    }
+
+    func deleteProfile(_ id: UUID) {
+        guard let index = profiles.firstIndex(where: { $0.id == id }), !profiles[index].isBuiltIn else { return }
+        let section = profiles.remove(at: index).section
+        if selectedProfileId == id { selectedProfileId = profiles.first(where: { $0.section == section })?.id }
+        errorMessage = nil
+    }
+
+    func addCandidate(to profileId: UUID) {
+        guard let index = profiles.firstIndex(where: { $0.id == profileId }), let tool = drafts.first else { return }
+        profiles[index].candidates.append(RouteCandidateDraft(toolId: tool.id))
+        errorMessage = nil
+    }
+
+    func moveCandidate(_ id: UUID, in profileId: UUID, by offset: Int) {
+        guard let index = profiles.firstIndex(where: { $0.id == profileId }),
+              let source = profiles[index].candidates.firstIndex(where: { $0.id == id }) else { return }
+        let target = source + offset
+        guard profiles[index].candidates.indices.contains(target) else { return }
+        profiles[index].candidates.swapAt(source, target)
+        errorMessage = nil
+    }
+
+    func deleteCandidate(_ id: UUID, from profileId: UUID) {
+        guard let index = profiles.firstIndex(where: { $0.id == profileId }) else { return }
+        profiles[index].candidates.removeAll { $0.id == id }
         errorMessage = nil
     }
 
@@ -940,59 +1146,78 @@ public final class SettingsStore {
         probeGeneration &+= 1
     }
 
-    /// Validates all drafts and atomically persists settings and engines via `host.saveSettingsAndEngines`.
+    /// Validates and atomically saves all settings drafts.
     public func save() async -> (choices: HostChoicesInfo, externalEditor: [String]?)? {
         guard let host else {
             errorMessage = unavailableMessage
             return nil
         }
-        guard !isSaving, !isTornDown else { return nil }
+        guard canSave, !isTornDown else { return nil }
         isSaving = true
         errorMessage = nil
         defer { isSaving = false }
 
         let parsedExternal: [String]?
-        let trimmedEditor = externalEditorText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedEditor.isEmpty {
-            parsedExternal = nil
-        } else {
-            do {
-                let parsed = try parseShellArguments(raw: trimmedEditor)
-                parsedExternal = parsed.isEmpty ? nil : parsed
-            } catch {
-                errorMessage = SettingsLocalValidationError.invalidExternalEditorQuotes.localizedMessage
-                return nil
+        do {
+            let parsed = try SettingsValidation.parseOptionalShellArgs(externalEditorText)
+            guard parsed.first?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true else {
+                throw SettingsLocalValidationError.invalidExternalEditorQuotes
             }
-        }
-
-        var entries: [EngineConfigEntryInfo] = []
-        var seenIds: Set<String> = []
-        for draft in drafts {
-            do {
-                let entry = try draft.toEngineConfigEntry()
-                guard seenIds.insert(entry.id).inserted else {
-                    errorMessage = SettingsLocalValidationError.duplicateEngineId.localizedMessage
-                    return nil
-                }
-                entries.append(entry)
-            } catch let validationError as SettingsLocalValidationError {
-                errorMessage = validationError.localizedMessage
-                return nil
-            } catch {
-                errorMessage = SettingsValidation.localizeSaveError(error)
-                return nil
-            }
+            parsedExternal = parsed.isEmpty ? nil : parsed
+        } catch {
+            activeTab = .general
+            errorMessage = SettingsLocalValidationError.invalidExternalEditorQuotes.localizedMessage
+            return nil
         }
 
         let workspacesToSave: WorkspacesConfigInfo
         do {
             workspacesToSave = try buildValidatedWorkspaces()
-        } catch let validationError as SettingsLocalValidationError {
-            errorMessage = validationError.localizedMessage
-            return nil
         } catch {
+            activeTab = .workspaces
             errorMessage = SettingsValidation.localizeSaveError(error)
             return nil
+        }
+
+        var entries: [EngineConfigEntryInfo] = []
+        var enginesByDraftID: [UUID: EngineConfigEntryInfo] = [:]
+        var seenIds: Set<String> = []
+        for draft in drafts {
+            do {
+                let entry = try draft.toEngineConfigEntry()
+                guard seenIds.insert(entry.id).inserted else {
+                    throw SettingsLocalValidationError.duplicateEngineId
+                }
+                entries.append(entry)
+                enginesByDraftID[draft.id] = entry
+            } catch {
+                let localError = error as? SettingsLocalValidationError
+                locateTool(draft.id, advanced: localError == .invalidEnvKey || localError == .invalidAdvancedArgumentsQuotes)
+                errorMessage = SettingsValidation.localizeSaveError(error)
+                return nil
+            }
+        }
+
+        var routeEntries: [ProfileConfigEntryInfo] = []
+        var seenRouteIds: Set<String> = []
+        for profile in profiles {
+            do {
+                let id = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard SettingsValidation.isValidEngineId(id) else { throw SettingsLocalValidationError.invalidRouteID }
+                guard seenRouteIds.insert(id).inserted else { throw SettingsLocalValidationError.duplicateRouteID }
+                // An absent built-in leaves the host's existing alias and fallback rules in effect.
+                if profile.isBuiltIn && profile.candidates.isEmpty { continue }
+                guard !profile.candidates.isEmpty else { throw SettingsLocalValidationError.emptyRoute }
+                let candidates = try profile.candidates.map { candidate in
+                    try candidate.validatedConfig(engine: candidate.toolId.flatMap { enginesByDraftID[$0] })
+                }
+                routeEntries.append(.init(id: id, candidates: candidates))
+            } catch {
+                activeTab = .routing
+                selectedProfileId = profile.id
+                errorMessage = SettingsValidation.localizeSaveError(error)
+                return nil
+            }
         }
 
         let updateInput = RuntimeSettingsUpdateInput(
@@ -1002,16 +1227,15 @@ public final class SettingsStore {
             externalEditor: parsedExternal
         )
         let enginesToSave = entries
-
+        let profilesToSave = routeEntries
         let saveResult: Result<HostChoicesInfo, Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                return .success(try host.saveAllSettings(
+            Result {
+                try host.saveFullSettings(
                     settings: updateInput,
                     workspaces: workspacesToSave,
-                    engines: enginesToSave
-                ))
-            } catch {
-                return .failure(error)
+                    engines: enginesToSave,
+                    profiles: profilesToSave
+                )
             }
         }.value
 
@@ -1019,8 +1243,45 @@ public final class SettingsStore {
         case let .success(choices):
             return (choices, parsedExternal)
         case let .failure(error):
+            locateHostValidationError(error)
             errorMessage = SettingsValidation.localizeSaveError(error)
             return nil
+        }
+    }
+
+    private func locateTool(_ id: UUID, advanced: Bool) {
+        activeTab = .tools
+        selectDraft(id)
+        advancedExpanded = advanced
+    }
+
+    private func locateHostValidationError(_ error: Error) {
+        guard let ffi = error as? AnulusFfiError else { return }
+        let message: String
+        switch ffi {
+        case let .Invalid(detail), let .Operation(detail): message = detail
+        default: return
+        }
+        let lower = message.lowercased()
+        if lower.contains("workspace") || lower.contains("directory lock") {
+            activeTab = .workspaces
+        } else if lower.contains("proxy") || lower.contains("external_editor") {
+            activeTab = .general
+        } else if lower.contains("profile") {
+            activeTab = .routing
+            if let profile = profiles.first(where: {
+                let id = $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return message.contains("profile \(id) ") || message.hasSuffix("chain: \(id)")
+            }) {
+                selectedProfileId = profile.id
+            }
+        } else if lower.contains("engine") || lower.contains("environment") {
+            activeTab = .tools
+            let draft = drafts.first { message.contains("engine \($0.engineId.trimmingCharacters(in: .whitespacesAndNewlines)):") }
+            if let id = draft?.id ?? selectedDraftId {
+                locateTool(id, advanced: lower.contains("protocol_env") || lower.contains("environment")
+                           || lower.contains("codex_sandbox") || lower.contains("codex_approval_policy"))
+            }
         }
     }
 

@@ -46,7 +46,7 @@ public enum SnapshotRunner {
                 store.historyWorkspaceId = "workspace-app"
                 try await Task.sleep(for: .milliseconds(450))
             case .settings:
-                store.openSettingsSheet(seeded: makeShowcaseSettingsStore(tab: .tools))
+                store.openSettingsSheet(seeded: makeShowcaseSettingsStore(tab: .routing))
                 try await Task.sleep(for: .milliseconds(550))
             case .settingsWorkspaces:
                 store.openSettingsSheet(seeded: makeShowcaseSettingsStore(tab: .workspaces))
@@ -667,7 +667,7 @@ public enum SnapshotRunner {
         return baseDir
     }
 
-    private static func makeShowcaseSettingsStore(tab: SettingsTab = .tools) -> SettingsStore {
+    private static func makeShowcaseSettingsStore(tab: SettingsTab) -> SettingsStore {
         let store = SettingsStore(host: nil, pathEnv: nil)
         let settings = RuntimeSettingsInfo(
             confirmBeforeDispatch: true,
@@ -754,14 +754,34 @@ public enum SnapshotRunner {
                 defaultArgs: ["acp"]
             ),
         ]
+        let codeCandidate = ProfileCandidateConfigInfo(
+            engine: "codex", model: "gpt-5.4", modelFamily: "gpt", thoughtLevel: "high"
+        )
+        let writingCandidate = ProfileCandidateConfigInfo(
+            engine: "claude", model: "claude-sonnet-4", modelFamily: "claude", thoughtLevel: nil
+        )
+        let defaultCandidate = ProfileCandidateConfigInfo(
+            engine: "codex", model: nil, modelFamily: nil, thoughtLevel: nil
+        )
+        let profiles: [ProfileConfigEntryInfo] = [
+            .init(id: "fast", candidates: [defaultCandidate]),
+            .init(id: "general", candidates: [defaultCandidate, writingCandidate]),
+            .init(id: "code", candidates: [codeCandidate, writingCandidate, defaultCandidate]),
+            .init(id: "writing", candidates: [writingCandidate]),
+            .init(id: "deep", candidates: [codeCandidate, writingCandidate]),
+            .init(id: "verify", candidates: [writingCandidate, codeCandidate]),
+            .init(id: "verify_cross", candidates: [writingCandidate]),
+        ]
         store.seedOfflineShowcase(
             tab: tab,
             settings: settings,
             workspaces: workspaces,
             engines: engines,
+            profiles: profiles,
             discovered: discovered,
             probeState: .found("/opt/homebrew/bin/codex")
         )
+        store.selectedProfileId = store.profiles.first { $0.name == "code" }?.id
         return store
     }
 

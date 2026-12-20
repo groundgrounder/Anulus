@@ -145,6 +145,7 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     override func choices() throws -> HostChoicesInfo { HostChoicesInfo(profiles: [], engines: []) }
     override func closeHost() {}
     override func configuredEngines() throws -> [EngineConfigEntryInfo] { [] }
+    override func configuredProfiles() throws -> [ProfileConfigEntryInfo] { [] }
     override func configuredWorkspaces() throws -> WorkspacesConfigInfo {
         WorkspacesConfigInfo(
             level1: WorkspaceConfigEntryInfo(id: "root", path: "~/root"),
@@ -188,6 +189,14 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     ) throws -> HostChoicesInfo {
         HostChoicesInfo(profiles: [], engines: engines.map(\.id))
     }
+    override func saveFullSettings(
+        settings: RuntimeSettingsUpdateInput,
+        workspaces: WorkspacesConfigInfo,
+        engines: [EngineConfigEntryInfo],
+        profiles: [ProfileConfigEntryInfo]
+    ) throws -> HostChoicesInfo {
+        HostChoicesInfo(profiles: profiles.map(\.id), engines: engines.map(\.id))
+    }
     override func saveSessionTranscript(sessionId: String, json: String) throws {}
     override func saveSessionTranscriptBounded(sessionId: String, json: String) throws -> Bool { false }
     override func saveSettingsAndEngines(
@@ -200,6 +209,7 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     override func sessionObservability(sessionId: String) throws -> ObservabilityInfo? { nil }
     override func sessionProtocol(sessionId: String) throws -> ProtocolSessionOverviewInfo? { nil }
     override func sessionReplayedEntries(sessionId: String) throws -> [ReplayedEntryInfo] { [] }
+    override func setInheritedProxyEnv(env: [String: String]) throws {}
     override func setSessionModel(sessionId: String, modelId: String) throws {}
     override func setSessionPermissionMode(sessionId: String, mode: PermissionModeInfo) throws {}
     override func setSessionThoughtLevel(sessionId: String, levelId: String) throws {}

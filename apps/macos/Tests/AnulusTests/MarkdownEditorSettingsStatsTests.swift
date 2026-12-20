@@ -1581,10 +1581,11 @@ private final class SettingsSaveStubHost: BaseStubHostHandle, @unchecked Sendabl
         return HostChoicesInfo(profiles: ["updated"], engines: ["sample"])
     }
 
-    override func saveAllSettings(
+    override func saveFullSettings(
         settings: RuntimeSettingsUpdateInput,
         workspaces: WorkspacesConfigInfo,
-        engines: [EngineConfigEntryInfo]
+        engines: [EngineConfigEntryInfo],
+        profiles: [ProfileConfigEntryInfo]
     ) throws -> HostChoicesInfo {
         gate.waitForRelease()
         return HostChoicesInfo(profiles: ["updated"], engines: ["sample"])

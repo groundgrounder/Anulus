@@ -1255,6 +1255,105 @@ struct DesktopPolishAndWorkspacesTests {
         #expect(NSApplication.shared.activationPolicy() == .prohibited)
     }
 
+    @Test("Settings atomically save routes, renamed workspace IDs, and tool references")
+    func routingSettingsRoundTrip() async throws {
+        let fixture = try WorkspaceSettingsHostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let settings = SettingsStore(host: host, pathEnv: fixture.pathEnv, homeDir: fixture.root.path)
+        defer { settings.teardown() }
+        await settings.load()
+
+        #expect(SettingsTab.allCases == [.general, .workspaces, .tools, .routing])
+        #expect(settings.profiles.prefix(6).map(\.name) == ["fast", "general", "code", "writing", "deep", "verify"])
+        #expect(settings.profiles.first { $0.name == "cheap" }?.section == .execution)
+        #expect(settings.profiles.first { $0.name == "verify_cross" }?.section == .verification)
+
+        let sample = try #require(settings.drafts.first)
+        let general = try #require(settings.profiles.firstIndex { $0.name == "general" })
+        let verify = try #require(settings.profiles.firstIndex { $0.name == "verify" })
+        #expect(settings.profilesReferencingTool(sample.id) == ["general", "cheap", "verify_cross"])
+        let secondary = settings.addCustomTool()
+        settings.updateSelectedDraft { $0.program = sample.program }
+        let routeId = settings.profiles[general].id
+        settings.addCandidate(to: routeId)
+        let added = try #require(settings.profiles[general].candidates.last?.id)
+        settings.profiles[general].candidates[1].toolId = secondary
+        settings.profiles[general].candidates[1].model = "sample-model-v2"
+        settings.profiles[general].candidates[1].thoughtLevel = "high"
+        #expect(settings.profilesReferencingTool(secondary) == ["general"])
+        settings.moveCandidate(added, in: routeId, by: -1)
+        #expect(settings.profiles[general].candidates.first?.id == added)
+        settings.addCandidate(to: routeId)
+        let redundant = try #require(settings.profiles[general].candidates.last?.id)
+        settings.deleteCandidate(redundant, from: routeId)
+        settings.addCandidate(to: settings.profiles[verify].id)
+        settings.profiles[verify].candidates[0].toolId = secondary
+        settings.addProfile(in: .verification)
+        let custom = try #require(settings.selectedProfileIndex)
+        let customId = settings.profiles[custom].id
+        settings.profiles[custom].candidates[0].toolId = secondary
+        settings.profiles[custom].name = "verify_custom_review"
+
+        let parent = settings.addLevel2Workspace()
+        settings.updateLevel2Workspace(id: parent) {
+            $0.workspaceId = "media"
+            $0.path = "~/alternate/media"
+        }
+        let child = settings.addLevel3Workspace()
+        settings.setLevel3WorkspacePath(fixture.root.appending(path: "storage/media").path, id: child)
+        #expect(settings.level3Workspaces.first?.workspaceId == "storage/media")
+        let secondChild = settings.addLevel3Workspace()
+        settings.setLevel3WorkspacePath(fixture.root.appending(path: "storage/media").path, id: secondChild)
+        #expect(settings.level3Workspaces.last?.workspaceId == "storage/media-2")
+        settings.removeLevel3Workspace(id: secondChild)
+
+        let before = try Data(contentsOf: fixture.config)
+        settings.updateSelectedDraft { $0.envEntries = [.init(key: "bad key", value: "fixture")] }
+        settings.activeTab = .general
+        settings.selectedDraftId = sample.id
+        #expect(await settings.save() == nil)
+        #expect(settings.activeTab == .tools)
+        #expect(settings.selectedDraftId == secondary)
+        #expect(settings.advancedExpanded)
+        #expect(try Data(contentsOf: fixture.config) == before)
+        settings.updateSelectedDraft { $0.envEntries = [] }
+
+        settings.profiles[custom].name = "general"
+        settings.selectedProfileId = routeId
+        #expect(await settings.save() == nil)
+        #expect(settings.activeTab == .routing)
+        #expect(settings.selectedProfileId == customId)
+        #expect(try Data(contentsOf: fixture.config) == before)
+        settings.profiles[custom].name = "verify_custom_review"
+
+        settings.confirmBeforeDispatch = true
+        _ = try #require(await settings.save())
+        let profiles = try host.configuredProfiles()
+        let saved = try #require(profiles.first { $0.id == "general" })
+        #expect(saved.candidates.map(\.engine) == ["custom", "sample"])
+        #expect(saved.candidates.first?.model == "sample-model-v2")
+        #expect(saved.candidates.first?.thoughtLevel == "high")
+        #expect(profiles.first { $0.id == "cheap" }?.candidates.first?.modelFamily == "example")
+        #expect(profiles.contains { $0.id == "verify_custom_review" })
+        #expect(try host.runtimeSettings().confirmBeforeDispatch)
+        #expect(try host.configuredWorkspaces().level3.map(\.id) == ["storage/media"])
+
+        settings.selectDraft(sample.id)
+        settings.deleteSelectedTool()
+        for legacy in settings.profiles.filter({ ["cheap", "verify_cross"].contains($0.name) }) {
+            #expect(legacy.candidates.isEmpty)
+            settings.deleteProfile(legacy.id)
+        }
+        settings.deleteProfile(customId)
+        #expect(settings.profilesReferencingTool(secondary) == ["general", "verify"])
+        _ = try #require(await settings.save())
+        #expect(try host.configuredEngines().map(\.id) == ["custom"])
+        let after = try host.configuredProfiles()
+        #expect(after.map(\.id) == ["general", "verify"])
+        #expect(after.allSatisfy { $0.candidates.map(\.engine) == ["custom"] })
+    }
+
     @Test("A4: Permission picker drops Tool Default and Workspaces tab validates, abbreviates, saves atomically, and protects active workspaces")
     func a4PermissionsAndWorkspacesEndToEnd() async throws {
         // 1. Permission picker options and nil -> .interactive mapping.
@@ -1276,7 +1375,7 @@ struct DesktopPolishAndWorkspacesTests {
         #expect(SettingsValidation.abbreviateHomePath("/sample-home", homeDir: "/sample-home") == "~")
         #expect(SettingsValidation.abbreviateHomePath("/opt/other/app", homeDir: "/sample-home") == "/opt/other/app")
 
-        // 3. Real AnulusHostHandle end-to-end workspaces load (preserving ~/), trim validation, saveAllSettings,
+        // 3. Real AnulusHostHandle end-to-end workspaces load (preserving ~/), trim validation, saveFullSettings,
         // overview refresh, and active-workspace protection error localization without secret leaks.
         let fixture = try WorkspaceSettingsHostFixture()
         let host = try fixture.open()
@@ -1329,11 +1428,13 @@ struct DesktopPolishAndWorkspacesTests {
             $0.level2Id = "missing-l2"
         }
         settings.setLevel3WorkspacePath(repoDir, id: newL3)
+        #expect(settings.level3Workspaces.first?.workspaceId == "ws-repo")
         #expect(await settings.save() == nil)
         #expect(settings.errorMessage == L10n.string("settings.error.workspace_level2"))
 
-        // Fix level2 ref and save atomically via host.saveAllSettings.
+        // Fix the parent and customize the auto-filled workspace ID.
         settings.updateLevel3Workspace(id: newL3) {
+            $0.workspaceId = " ws-beta/repo "
             $0.level2Id = " ws-beta "
         }
         let saved = try #require(await settings.save())
@@ -1595,6 +1696,8 @@ private final class WorkspaceSettingsHostFixture {
 
         [profiles]
         general = [{engine = "sample"}]
+        cheap = [{engine = "sample", model_family = "example"}]
+        verify_cross = [{engine = "sample"}]
         """
         try Data(toml.utf8).write(to: config)
     }

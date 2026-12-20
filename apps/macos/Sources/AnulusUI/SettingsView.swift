@@ -84,16 +84,35 @@ public struct PlainMonospacedEditor: NSViewRepresentable {
     }
 }
 
+private extension SettingsTab {
+    var title: String {
+        switch self {
+        case .general: L10n.string("settings.tab.general")
+        case .workspaces: L10n.string("settings.tab.workspaces")
+        case .tools: L10n.string("settings.tab.tools")
+        case .routing: L10n.string("settings.tab.routing")
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .general: "gearshape"
+        case .workspaces: "folder"
+        case .tools: "wrench.and.screwdriver"
+        case .routing: "arrow.triangle.branch"
+        }
+    }
+}
+
 /// Native macOS Master-Detail Settings window replacing the earlier placeholder sheet.
 public struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Bindable var model: SettingsStore
     let autoLoad: Bool
     let onCancel: () -> Void
     let onSaved: (HostChoicesInfo, [String]?) -> Void
-
-    @State private var advancedExpanded = false
 
     public init(
         model: SettingsStore,
@@ -123,41 +142,26 @@ public struct SettingsView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            headerBar
-
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                .frame(height: hairline)
-
-            Group {
-                if model.isLoading {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text(L10n.string("common.loading"))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    switch model.activeTab {
-                    case .general:
-                        generalTabView
-                    case .workspaces:
-                        workspacesTabView
-                    case .tools:
-                        toolsMasterDetailView
-                    }
+            HStack(spacing: 0) {
+                navigation
+                Divider()
+                VStack(spacing: 0) {
+                    Text(model.activeTab.title)
+                        .font(.system(size: 19, weight: .semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 13)
+                        .accessibilityAddTraits(.isHeader)
+                    Divider()
+                    content
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .disabled(model.isSaving)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                .frame(height: hairline)
-
+            Divider()
             footerBar
         }
-        .frame(width: 760, height: 590)
+        .frame(width: 854, height: 568)
         .background(ChromeFocusGuardAnchor(mode: .sheet, sweepTrigger: model.activeTab))
         .task {
             if autoLoad {
@@ -169,33 +173,69 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - Header & Footer
-
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            Text(L10n.string("sidebar.settings"))
-                .font(.system(size: 14.5, weight: .semibold))
-                .foregroundStyle(.primary)
-
-            Spacer(minLength: 12)
-
-            Picker(L10n.string("sidebar.settings"), selection: $model.activeTab) {
-                Text(L10n.string("settings.tab.general")).tag(SettingsTab.general)
-                Text(L10n.string("settings.tab.workspaces")).tag(SettingsTab.workspaces)
-                Text(L10n.string("settings.tab.tools")).tag(SettingsTab.tools)
+    @ViewBuilder
+    private var content: some View {
+        if model.isLoading {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text(L10n.string("common.loading"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(width: 290)
-            .accessibilityIdentifier("settings-tab-picker")
-
-            Spacer(minLength: 12)
-
-            // Balanced spacer mirroring title width for centered segmented control.
-            Color.clear.frame(width: 56, height: 1)
+        } else {
+            switch model.activeTab {
+            case .general: generalTabView
+            case .workspaces: workspacesTabView
+            case .tools: toolsMasterDetailView
+            case .routing: routingTabView
+            }
         }
-        .padding(.horizontal, 18)
-        .frame(height: 50)
+    }
+
+    private var navigation: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(L10n.string("sidebar.settings"))
+                .font(.system(size: 13, weight: .semibold))
+                .padding(.horizontal, 9)
+                .padding(.bottom, 10)
+            ForEach(SettingsTab.allCases) { tab in
+                Button {
+                    model.activeTab = tab
+                } label: {
+                    Label(tab.title, systemImage: tab.icon)
+                        .font(.system(size: 12.5, weight: model.activeTab == tab ? .semibold : .regular))
+                        .frame(maxWidth: .infinity, minHeight: 31, alignment: .leading)
+                        .padding(.horizontal, 9)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(model.activeTab == tab ? Color.accentColor : Color.primary)
+                .background {
+                    if model.activeTab == tab {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Color.accentColor.opacity(increasedContrast ? 0.23 : 0.12))
+                    }
+                }
+                .accessibilityAddTraits(model.activeTab == tab ? .isSelected : [])
+                .accessibilityIdentifier("settings-navigation-\(tab.rawValue)")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 9)
+        .padding(.top, 17)
+        .frame(width: 140)
+        .background {
+            if increasedContrast || reduceTransparency {
+                Color(nsColor: .windowBackgroundColor)
+            } else {
+                Rectangle().fill(.regularMaterial)
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if increasedContrast {
+                Rectangle().fill(cardBorder).frame(width: 1)
+            }
+        }
     }
 
     private var footerBar: some View {
@@ -337,248 +377,330 @@ public struct SettingsView: View {
     // MARK: - Workspaces Tab
 
     private var workspacesTabView: some View {
-        let level2Options = model.availableLevel2WorkspaceIds
-        return ScrollView(.vertical) {
+        ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 14) {
-                sectionCard(title: L10n.string("sidebar.tier.l1")) {
-                    HStack(spacing: 8) {
-                        TextField(
-                            "",
-                            text: $model.level1Workspace.workspaceId,
-                            prompt: Text(L10n.string("settings.workspace.id_placeholder"))
+                workspaceGroup(title: L10n.string("sidebar.tier.l1")) {
+                    workspaceRow(id: $model.level1Workspace.workspaceId, path: $model.level1Workspace.path) {
+                        model.setLevel1WorkspacePath($0)
+                    }
+                }
+                workspaceGroup(title: L10n.string("sidebar.tier.l2"), onAdd: { model.addLevel2Workspace() }) {
+                    if model.level2Workspaces.isEmpty { emptyWorkspaces }
+                    ForEach($model.level2Workspaces) { $item in
+                        let rowId = item.id
+                        workspaceRow(
+                            id: Binding(
+                                get: { model.level2Workspaces.first { $0.id == rowId }?.workspaceId ?? "" },
+                                set: { value in model.updateLevel2Workspace(id: rowId) { $0.workspaceId = value } }
+                            ),
+                            path: $item.path,
+                            onRemove: { model.removeLevel2Workspace(id: rowId) },
+                            onChoose: { model.setLevel2WorkspacePath($0, id: rowId) }
                         )
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .frame(width: 184)
-                        .accessibilityLabel(L10n.string("settings.workspace.id_placeholder"))
-
-                        TextField(
-                            "",
-                            text: $model.level1Workspace.path,
-                            prompt: Text(L10n.string("settings.workspace.path_placeholder"))
+                    }
+                }
+                workspaceGroup(title: L10n.string("sidebar.tier.l3"), hasParent: true, onAdd: { model.addLevel3Workspace() }) {
+                    if model.level3Workspaces.isEmpty { emptyWorkspaces }
+                    ForEach($model.level3Workspaces) { $item in
+                        let rowId = item.id
+                        workspaceRow(
+                            id: $item.workspaceId, path: $item.path, parent: $item.level2Id,
+                            onRemove: { model.removeLevel3Workspace(id: rowId) },
+                            onChoose: { model.setLevel3WorkspacePath($0, id: rowId) }
                         )
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .accessibilityLabel(L10n.string("settings.workspace.path_placeholder"))
-
-                        Button(L10n.string("settings.workspace.browse")) {
-                            chooseWorkspaceDirectory(initialPath: model.level1Workspace.path) { path in
-                                model.setLevel1WorkspacePath(path)
-                            }
-                        }
-                        .controlSize(.regular)
-                    }
-                    .padding(14)
-                }
-
-                workspaceListCard(
-                    title: L10n.string("sidebar.tier.l2"),
-                    onAdd: { _ = model.addLevel2Workspace() }
-                ) {
-                    if model.level2Workspaces.isEmpty {
-                        Text(L10n.string("settings.workspace.empty"))
-                            .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
-                            .padding(14)
-                    } else {
-                        VStack(spacing: 0) {
-                            ForEach(model.level2Workspaces) { item in
-                                if item.id != model.level2Workspaces.first?.id {
-                                    cardRowDivider
-                                }
-                                HStack(spacing: 8) {
-                                    TextField(
-                                        "",
-                                        text: Binding(
-                                            get: { model.level2Workspaces.first(where: { $0.id == item.id })?.workspaceId ?? "" },
-                                            set: { newVal in
-                                                model.updateLevel2Workspace(id: item.id) { $0.workspaceId = newVal }
-                                            }
-                                        ),
-                                        prompt: Text(L10n.string("settings.workspace.id_placeholder"))
-                                    )
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .frame(width: 184)
-                                    .accessibilityLabel(L10n.string("settings.workspace.id_placeholder"))
-
-                                    TextField(
-                                        "",
-                                        text: Binding(
-                                            get: { model.level2Workspaces.first(where: { $0.id == item.id })?.path ?? "" },
-                                            set: { newVal in
-                                                model.updateLevel2Workspace(id: item.id) { $0.path = newVal }
-                                            }
-                                        ),
-                                        prompt: Text(L10n.string("settings.workspace.path_placeholder"))
-                                    )
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .accessibilityLabel(L10n.string("settings.workspace.path_placeholder"))
-
-                                    Button(L10n.string("settings.workspace.browse")) {
-                                        let currentPath = model.level2Workspaces.first(where: { $0.id == item.id })?.path ?? ""
-                                        chooseWorkspaceDirectory(initialPath: currentPath) { path in
-                                            model.setLevel2WorkspacePath(path, id: item.id)
-                                        }
-                                    }
-                                    .controlSize(.regular)
-
-                                    Button {
-                                        model.removeLevel2Workspace(id: item.id)
-                                    } label: {
-                                        Image(systemName: "minus.circle")
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(L10n.string("settings.workspace.remove"))
-                                    .accessibilityLabel(L10n.string("settings.workspace.remove"))
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                            }
-                        }
                     }
                 }
-
-                workspaceListCard(
-                    title: L10n.string("sidebar.tier.l3"),
-                    onAdd: { _ = model.addLevel3Workspace() }
-                ) {
-                    if model.level3Workspaces.isEmpty {
-                        Text(L10n.string("settings.workspace.empty"))
-                            .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
-                            .padding(14)
-                    } else {
-                        VStack(spacing: 0) {
-                            ForEach(model.level3Workspaces) { item in
-                                if item.id != model.level3Workspaces.first?.id {
-                                    cardRowDivider
-                                }
-                                let currentLevel2 = model.level3Workspaces.first(where: { $0.id == item.id })?.level2Id ?? ""
-                                let pickerOptions: [String] = {
-                                    let trimmed = currentLevel2.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !trimmed.isEmpty && !level2Options.contains(trimmed) {
-                                        return [trimmed] + level2Options
-                                    }
-                                    return level2Options
-                                }()
-                                HStack(spacing: 8) {
-                                    TextField(
-                                        "",
-                                        text: Binding(
-                                            get: { model.level3Workspaces.first(where: { $0.id == item.id })?.workspaceId ?? "" },
-                                            set: { newVal in
-                                                model.updateLevel3Workspace(id: item.id) { $0.workspaceId = newVal }
-                                            }
-                                        ),
-                                        prompt: Text(L10n.string("settings.workspace.id_placeholder"))
-                                    )
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .frame(width: 184)
-                                    .accessibilityLabel(L10n.string("settings.workspace.id_placeholder"))
-
-                                    Picker(
-                                        L10n.string("settings.workspace.level2_label"),
-                                        selection: Binding(
-                                            get: { model.level3Workspaces.first(where: { $0.id == item.id })?.level2Id ?? "" },
-                                            set: { newVal in
-                                                model.updateLevel3Workspace(id: item.id) { $0.level2Id = newVal }
-                                            }
-                                        )
-                                    ) {
-                                        if currentLevel2.isEmpty {
-                                            Text(L10n.string("settings.workspace.level2_none")).tag("")
-                                        }
-                                        ForEach(pickerOptions, id: \.self) { option in
-                                            Text(option).tag(option)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 138)
-                                    .accessibilityLabel(L10n.string("settings.workspace.level2_label"))
-
-                                    TextField(
-                                        "",
-                                        text: Binding(
-                                            get: { model.level3Workspaces.first(where: { $0.id == item.id })?.path ?? "" },
-                                            set: { newVal in
-                                                model.updateLevel3Workspace(id: item.id) { $0.path = newVal }
-                                            }
-                                        ),
-                                        prompt: Text(L10n.string("settings.workspace.path_placeholder"))
-                                    )
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .accessibilityLabel(L10n.string("settings.workspace.path_placeholder"))
-
-                                    Button(L10n.string("settings.workspace.browse")) {
-                                        let currentPath = model.level3Workspaces.first(where: { $0.id == item.id })?.path ?? ""
-                                        chooseWorkspaceDirectory(initialPath: currentPath) { path in
-                                            model.setLevel3WorkspacePath(path, id: item.id)
-                                        }
-                                    }
-                                    .controlSize(.regular)
-
-                                    Button {
-                                        model.removeLevel3Workspace(id: item.id)
-                                    } label: {
-                                        Image(systemName: "minus.circle")
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(L10n.string("settings.workspace.remove"))
-                                    .accessibilityLabel(L10n.string("settings.workspace.remove"))
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                            }
-                        }
-                    }
-                }
-
                 Text(L10n.string("settings.workspace.path_hint"))
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 4)
+                    .foregroundStyle(.secondary)
             }
             .padding(18)
         }
     }
 
-    private func workspaceListCard<Content: View>(
+    private var emptyWorkspaces: some View {
+        Text(L10n.string("settings.workspace.empty"))
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .padding(10)
+    }
+
+    private func workspaceGroup<Content: View>(
         title: String,
-        onAdd: @escaping () -> Void,
+        hasParent: Bool = false,
+        onAdd: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button(L10n.string("settings.workspace.add"), action: onAdd)
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
+                if let onAdd {
+                    Button(L10n.string("settings.workspace.add"), systemImage: "plus", action: onAdd)
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                }
             }
-            .padding(.horizontal, 4)
-
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(cardFill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(cardBorder, lineWidth: hairline)
-                )
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text(L10n.string("settings.workspace.id_column")).frame(width: 192, alignment: .leading)
+                    if hasParent {
+                        Text(L10n.string("settings.workspace.level2_label")).frame(width: 152, alignment: .leading)
+                    }
+                    Text(L10n.string("settings.workspace.path_column")).frame(maxWidth: .infinity, alignment: .leading)
+                    Color.clear.frame(width: 64, height: 1).accessibilityHidden(true)
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                Divider()
+                content()
+            }
+            .background(cardFill, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(cardBorder, lineWidth: hairline))
         }
+    }
+
+    private func workspaceRow(
+        id: Binding<String>,
+        path: Binding<String>,
+        parent: Binding<String>? = nil,
+        onRemove: (() -> Void)? = nil,
+        onChoose: @escaping (String) -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            TextField(
+                L10n.string("settings.workspace.id_column"),
+                text: id,
+                prompt: Text(L10n.string("settings.workspace.id_placeholder"))
+            )
+            .frame(width: 192)
+            .help(id.wrappedValue)
+            if let parent {
+                let choices = model.availableLevel2WorkspaceIds
+                Picker(L10n.string("settings.workspace.level2_label"), selection: parent) {
+                    Text(L10n.string("settings.workspace.level2_none")).tag("")
+                    ForEach(choices, id: \.self) { Text($0).tag($0) }
+                    if !parent.wrappedValue.isEmpty, !choices.contains(parent.wrappedValue) {
+                        Text(parent.wrappedValue).tag(parent.wrappedValue)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 152)
+                .help(parent.wrappedValue)
+            }
+            TextField(
+                L10n.string("settings.workspace.path_column"),
+                text: path,
+                prompt: Text(L10n.string("settings.workspace.path_placeholder"))
+            )
+            iconButton("folder", title: L10n.string("settings.workspace.browse")) {
+                chooseWorkspaceDirectory(initialPath: path.wrappedValue, onSelected: onChoose)
+            }
+            if let onRemove {
+                iconButton("minus.circle", title: L10n.string("settings.workspace.remove"), action: onRemove)
+            } else {
+                Color.clear.frame(width: 28, height: 1).accessibilityHidden(true)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .font(.system(size: 12, design: .monospaced))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+    }
+
+    private func iconButton(_ icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 28, height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(title)
+        .accessibilityLabel(title)
+    }
+
+    // MARK: - Routing Tab
+
+    private var routingTabView: some View {
+        HStack(alignment: .top, spacing: 14) {
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(RoutingSection.allCases, id: \.self) { section in
+                            HStack(spacing: 0) {
+                                Text(section.title)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.leading, 7)
+                                    .accessibilityAddTraits(.isHeader)
+                                Spacer(minLength: 2)
+                                iconButton("plus", title: L10n.string("settings.route.add_profile")) {
+                                    model.addProfile(in: section)
+                                }
+                            }
+                            ForEach(model.profiles.filter { $0.section == section }) { profile in
+                                routeProfileRow(profile).id(profile.id)
+                            }
+                        }
+                    }
+                    .padding(7)
+                }
+                .onChange(of: model.selectedProfileId, initial: true) {
+                    if let id = model.selectedProfileId { scroll.scrollTo(id) }
+                }
+            }
+            .frame(width: 174)
+            .frame(maxHeight: .infinity)
+            .background(cardFill, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(cardBorder, lineWidth: hairline))
+
+            ScrollView {
+                if let index = model.selectedProfileIndex {
+                    routeDetail($model.profiles[index])
+                        .id(model.profiles[index].id)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(16)
+    }
+
+    private func routeProfileRow(_ profile: RouteProfileDraft) -> some View {
+        let selected = model.selectedProfileId == profile.id
+        return Button {
+            model.selectedProfileId = profile.id
+        } label: {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(profile.name)
+                        .font(.system(size: 12, weight: selected ? .semibold : .medium, design: .monospaced))
+                        .lineLimit(1)
+                    if let description = profile.description {
+                        Text(description)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+                Text(profile.candidates.count, format: .number)
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(Color.accentColor.opacity(selected ? 0.15 : 0), in: RoundedRectangle(cornerRadius: 7))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func routeDetail(_ profile: Binding<RouteProfileDraft>) -> some View {
+        let current = profile.wrappedValue
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                if current.isBuiltIn {
+                    Text(current.name)
+                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                        .accessibilityAddTraits(.isHeader)
+                } else {
+                    TextField(L10n.string("settings.route.profile_id"), text: profile.name)
+                        .textFieldStyle(.roundedBorder)
+                    iconButton("minus.circle", title: L10n.string("settings.route.remove_profile")) {
+                        model.deleteProfile(current.id)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button(L10n.string("settings.route.add_candidate"), systemImage: "plus") {
+                    model.addCandidate(to: current.id)
+                }
+                .controlSize(.small)
+                .disabled(model.drafts.isEmpty)
+            }
+
+            if !current.isBuiltIn {
+                Text(L10n.string("settings.route.custom_hint"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            if current.candidates.isEmpty {
+                Text(L10n.string("settings.route.unconfigured"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(cardFill, in: RoundedRectangle(cornerRadius: 9))
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        Text(L10n.string("settings.tab.tools")).frame(width: 100, alignment: .leading)
+                        Text(L10n.string("new_session.model")).frame(maxWidth: .infinity, alignment: .leading)
+                        Text(L10n.string("settings.route.thought")).frame(width: 94, alignment: .leading)
+                        Color.clear.frame(width: 96, height: 1).accessibilityHidden(true)
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    ForEach(profile.candidates) { candidate in
+                        Divider()
+                        routeCandidateRow(candidate, in: current)
+                    }
+                }
+                .background(cardFill, in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(cardBorder, lineWidth: hairline))
+            }
+            Text(L10n.string("settings.route.order_hint"))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func routeCandidateRow(_ candidate: Binding<RouteCandidateDraft>, in profile: RouteProfileDraft) -> some View {
+        let id = candidate.wrappedValue.id
+        return HStack(spacing: 6) {
+            Picker(L10n.string("new_session.engine"), selection: candidate.toolId) {
+                if candidate.wrappedValue.toolId == nil {
+                    Text(L10n.string("new_session.no_tools")).tag(nil as UUID?)
+                }
+                ForEach(model.drafts) { engine in Text(engine.displayId).tag(Optional(engine.id)) }
+            }
+            .labelsHidden()
+            .frame(width: 100)
+            TextField(
+                L10n.string("new_session.model"),
+                text: candidate.model,
+                prompt: Text(L10n.string("settings.route.default_value"))
+            )
+            TextField(
+                L10n.string("settings.route.thought"),
+                text: candidate.thoughtLevel,
+                prompt: Text(L10n.string("settings.route.default_value"))
+            )
+            .frame(width: 94)
+            iconButton("chevron.up", title: L10n.string("settings.route.move_up")) {
+                model.moveCandidate(id, in: profile.id, by: -1)
+            }
+            .disabled(id == profile.candidates.first?.id)
+            iconButton("chevron.down", title: L10n.string("settings.route.move_down")) {
+                model.moveCandidate(id, in: profile.id, by: 1)
+            }
+            .disabled(id == profile.candidates.last?.id)
+            iconButton("minus.circle", title: L10n.string("settings.route.remove_candidate")) {
+                model.deleteCandidate(id, from: profile.id)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .font(.system(size: 12, design: .monospaced))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
     }
 
     // MARK: - Tools Tab (Master-Detail)
@@ -586,7 +708,7 @@ public struct SettingsView: View {
     private var toolsMasterDetailView: some View {
         HStack(alignment: .top, spacing: 14) {
             masterSidebar
-                .frame(width: 224)
+                .frame(width: 182)
                 .frame(maxHeight: .infinity)
 
             detailPane
@@ -598,51 +720,56 @@ public struct SettingsView: View {
     private var masterSidebar: some View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         return VStack(spacing: 0) {
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 2) {
-                    masterSectionHeader(L10n.string("settings.tools.configured"))
-                    if model.drafts.isEmpty {
-                        Text(L10n.string("settings.tools.empty"))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                    } else {
-                        ForEach(model.drafts) { draft in
-                            masterToolRow(draft)
-                        }
-                    }
-
-                    Rectangle()
-                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                        .frame(height: hairline)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 8)
-
-                    masterSectionHeader(L10n.string("settings.tools.discovered"))
-                    if model.isScanningDiscovered && model.unconfiguredDiscoveredAgents.isEmpty {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text(L10n.string("settings.tools.scanning"))
+            ScrollViewReader { scroll in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        masterSectionHeader(L10n.string("settings.tools.configured"))
+                        if model.drafts.isEmpty {
+                            Text(L10n.string("settings.tools.empty"))
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                        } else {
+                            ForEach(model.drafts) { draft in
+                                masterToolRow(draft).id(draft.id)
+                            }
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                    } else if model.unconfiguredDiscoveredAgents.isEmpty {
-                        Text(L10n.string("settings.tools.discovered_empty"))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.tertiary)
+
+                        Rectangle()
+                            .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                            .frame(height: hairline)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 8)
+
+                        masterSectionHeader(L10n.string("settings.tools.discovered"))
+                        if model.isScanningDiscovered && model.unconfiguredDiscoveredAgents.isEmpty {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text(L10n.string("settings.tools.scanning"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.tertiary)
+                            }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)
-                    } else {
-                        ForEach(model.unconfiguredDiscoveredAgents, id: \.id) { agent in
-                            discoveredToolRow(agent)
+                        } else if model.unconfiguredDiscoveredAgents.isEmpty {
+                            Text(L10n.string("settings.tools.discovered_empty"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                        } else {
+                            ForEach(model.unconfiguredDiscoveredAgents, id: \.id) { agent in
+                                discoveredToolRow(agent)
+                            }
                         }
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 10)
+                .onChange(of: model.selectedDraftId, initial: true) {
+                    if let id = model.selectedDraftId { scroll.scrollTo(id) }
+                }
             }
 
             Rectangle()
@@ -792,15 +919,33 @@ public struct SettingsView: View {
     @ViewBuilder
     private var detailPane: some View {
         if let draft = model.selectedDraft {
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(draft.displayId)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 2)
+            ScrollViewReader { scroll in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(draft.displayId)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 2)
 
-                    toolCoreFormCard(draft)
-                    toolAdvancedCard(draft)
+                        toolCoreFormCard(draft)
+                        let references = model.profilesReferencingTool(draft.id)
+                        if !references.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(L10n.string("settings.tool.route_references"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Text(references.formatted(.list(type: .and)))
+                                    .font(.system(size: 11.5, design: .monospaced))
+                            }
+                            .padding(.horizontal, 2)
+                        }
+                        toolAdvancedCard(draft).id("tool-advanced")
+                    }
+                }
+                .onChange(of: model.errorMessage, initial: true) {
+                    if model.errorMessage != nil, model.advancedExpanded {
+                        scroll.scrollTo("tool-advanced", anchor: .top)
+                    }
                 }
             }
         } else {
@@ -988,11 +1133,11 @@ public struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 withAnimation(.easeInOut(duration: 0.14)) {
-                    advancedExpanded.toggle()
+                    model.advancedExpanded.toggle()
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: advancedExpanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: model.advancedExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(.tertiary)
                         .frame(width: 10)
@@ -1012,7 +1157,7 @@ public struct SettingsView: View {
             }
             .buttonStyle(.plain)
 
-            if advancedExpanded {
+            if model.advancedExpanded {
                 cardRowDivider
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -1254,7 +1399,7 @@ public enum PermissionPickerChoice: String, Hashable, Sendable {
 
     public var localizedLabel: String {
         switch self {
-        case .interactive: return L10n.string("permission.ask")
+        case .interactive: return L10n.string("settings.tool.ask_each_time")
         case .autoApprove: return L10n.string("permission.auto")
         }
     }

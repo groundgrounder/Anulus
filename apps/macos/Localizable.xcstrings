@@ -965,6 +965,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "可选会话名称" } }
       }
     },
+    "new_session.no_tools": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No tools configured" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "尚未配置工具" } }
+      }
+    },
     "new_session.profile": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Profile" } },
@@ -1141,14 +1147,38 @@
     },
     "settings.error.profile_ref": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "A routing profile still references a removed tool" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仍有画像引用了被移除的工具，请保留该工具或更新画像。" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Select a configured tool for each candidate." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请为画像中的每个候选选择一个已配置的工具。" } }
       }
     },
     "settings.error.proxy_toml": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Proxy configuration TOML is invalid. Check syntax and fields." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "代理配置格式有误。请检查 TOML 语法与字段。" } }
+      }
+    },
+    "settings.error.route_candidate": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Check the model and reasoning effort fields." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请检查画像候选的模型标识和思考强度设置。" } }
+      }
+    },
+    "settings.error.route_duplicate": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose a unique profile ID." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "此画像标识已被使用，请输入其他标识。" } }
+      }
+    },
+    "settings.error.route_empty": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Add a candidate or remove this profile." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "此画像没有候选项，请添加候选或删除画像。" } }
+      }
+    },
+    "settings.error.route_id": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Use letters, numbers, periods, underscores, or hyphens for the profile ID." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "画像标识可使用字母、数字、句点、下划线或连字符。" } }
       }
     },
     "settings.error.save_failed": {
@@ -1165,8 +1195,8 @@
     },
     "settings.error.workspace_duplicate": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Workspace IDs must be unique across all tiers" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "各层级工作区标识不能重复，请修改后再保存。" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace IDs must be unique across all levels. Try an ID such as parent/name." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区标识在各层级之间须唯一。可使用 parent/name 格式区分重名目录。" } }
       }
     },
     "settings.error.workspace_id": {
@@ -1259,6 +1289,126 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "Codex" } }
       }
     },
+    "settings.route.add_candidate": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Add Candidate" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "添加候选" } }
+      }
+    },
+    "settings.route.add_profile": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Add Custom Profile" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "添加自定义画像" } }
+      }
+    },
+    "settings.route.custom_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Start the profile ID with verify_ to list it under Verification Routes." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "以 verify_ 开头的画像列入验收路由。" } }
+      }
+    },
+    "settings.route.default_value": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Default" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "默认" } }
+      }
+    },
+    "settings.route.desc.code": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Code and engineering tasks" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "代码工程" } }
+      }
+    },
+    "settings.route.desc.deep": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Analysis and architecture" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "架构分析" } }
+      }
+    },
+    "settings.route.desc.fast": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Quick, lightweight tasks" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "轻量任务" } }
+      }
+    },
+    "settings.route.desc.general": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "General tasks" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "通用任务" } }
+      }
+    },
+    "settings.route.desc.verify": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Independent review" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "独立验收" } }
+      }
+    },
+    "settings.route.desc.writing": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Writing and editing" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文稿编辑" } }
+      }
+    },
+    "settings.route.execution": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Execution Routes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "执行路由" } }
+      }
+    },
+    "settings.route.move_down": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Move Down" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "下移" } }
+      }
+    },
+    "settings.route.move_up": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Move Up" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "上移" } }
+      }
+    },
+    "settings.route.order_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Candidates are tried in order. Empty fields use the tool’s defaults." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "按顺序尝试候选。留空时使用工具默认值。" } }
+      }
+    },
+    "settings.route.profile_id": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Profile ID" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "画像标识" } }
+      }
+    },
+    "settings.route.remove_candidate": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Remove Candidate" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "删除候选" } }
+      }
+    },
+    "settings.route.remove_profile": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Remove Profile" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "删除画像" } }
+      }
+    },
+    "settings.route.thought": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reasoning Effort" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "思考强度" } }
+      }
+    },
+    "settings.route.unconfigured": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No candidates configured" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "尚未配置候选" } }
+      }
+    },
+    "settings.route.verification": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Verification Routes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "验收路由" } }
+      }
+    },
     "settings.saving": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Saving…" } },
@@ -1269,6 +1419,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "General" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "通用" } }
+      }
+    },
+    "settings.tab.routing": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Routing" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "路由" } }
       }
     },
     "settings.tab.tools": {
@@ -1299,6 +1455,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Leave blank for defaults" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "留空使用默认参数" } }
+      }
+    },
+    "settings.tool.ask_each_time": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Ask Every Time" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "每次询问" } }
       }
     },
     "settings.tool.browse": {
@@ -1409,6 +1571,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "只读参数" } }
       }
     },
+    "settings.tool.route_references": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Referenced by these profiles" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "被以下路由画像引用" } }
+      }
+    },
     "settings.tool.unnamed": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Unnamed" } },
@@ -1499,6 +1667,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂未配置工作区" } }
       }
     },
+    "settings.workspace.id_column": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "ID" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "标识" } }
+      }
+    },
     "settings.workspace.id_placeholder": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Workspace ID" } },
@@ -1515,6 +1689,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Select Level 2" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择二级工作区" } }
+      }
+    },
+    "settings.workspace.path_column": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Path" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "目录路径" } }
       }
     },
     "settings.workspace.path_hint": {
