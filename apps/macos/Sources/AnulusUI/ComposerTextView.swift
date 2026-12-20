@@ -211,6 +211,68 @@ public struct ChatComposerTextView: NSViewRepresentable {
     }
 }
 
+@MainActor
+enum ComposerPasteboard {
+    enum Content: Equatable {
+        case paths(String)
+        case text(String)
+    }
+
+    static func read(_ pasteboard: NSPasteboard, temporaryDirectory: URL) -> Content? {
+        if let paths = filePaths(pasteboard) { return .paths(paths) }
+        if let text = pasteboard.string(forType: .string) { return .text(text) }
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = pasteboard.data(forType: type),
+               let url = try? saveImage(data, temporaryDirectory: temporaryDirectory) {
+                return .paths(formatPath(url.path))
+            }
+        }
+        if let rtf = pasteboard.data(forType: .rtf),
+           let text = NSAttributedString(rtf: rtf, documentAttributes: nil) {
+            return .text(text.string)
+        }
+        return nil
+    }
+
+    static func filePaths(_ pasteboard: NSPasteboard) -> String? {
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        guard let urls, !urls.isEmpty else { return nil }
+        return urls.map { formatPath($0.path) }.joined(separator: " ")
+    }
+
+    private static func formatPath(_ path: String) -> String {
+        guard path.contains(where: \.isWhitespace) || path.contains("\"") || path.contains("\\") else { return path }
+        let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    private static func saveImage(_ data: Data, temporaryDirectory: URL) throws -> URL {
+        guard let image = NSBitmapImageRep(data: data),
+              let png = image.representation(using: .png, properties: [:]) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let directory = temporaryDirectory.appending(path: "anulus-pasted-images", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let id = UUID().uuidString.prefix(12)
+        let url = directory.appending(path: "pasted-\(timestamp)-\(id).png")
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try file.write(contentsOf: png)
+            try file.close()
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+        return url
+    }
+}
+
 public final class ComposerNSTextView: NSTextView {
     public var onFocusChanged: ((Bool) -> Void)?
     public var onSubmitAttempt: (() -> Void)?
@@ -262,18 +324,40 @@ public final class ComposerNSTextView: NSTextView {
         super.keyDown(with: event)
     }
 
+    public override func paste(_ sender: Any?) {
+        pasteAsPlainText(sender)
+    }
+
+    public override func pasteAsPlainText(_ sender: Any?) {
+        guard isEditable else { return }
+        if !insertPaste(from: .general, temporaryDirectory: FileManager.default.temporaryDirectory) {
+            super.pasteAsPlainText(sender)
+        }
+    }
+
+    @discardableResult
+    func insertPaste(from pasteboard: NSPasteboard, temporaryDirectory: URL) -> Bool {
+        guard isEditable, let content = ComposerPasteboard.read(pasteboard, temporaryDirectory: temporaryDirectory)
+        else { return false }
+        switch content {
+        case let .paths(paths): insertPaths(paths)
+        case let .text(text): insertText(text, replacementRange: selectedRange())
+        }
+        return true
+    }
+
+    private func insertPaths(_ paths: String) {
+        let selection = selectedRange()
+        guard selection.location != NSNotFound else { return }
+        let prior = (string as NSString).substring(to: selection.location)
+        let prefix = prior.last.map { $0.isWhitespace ? "" : " " } ?? ""
+        insertText(prefix + paths, replacementRange: selection)
+    }
+
     public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         guard isEditable else { return false }
-        let pasteboard = sender.draggingPasteboard
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            let paths = urls.map { url -> String in
-                let path = url.path
-                return path.contains(" ") ? "\"\(path)\"" : path
-            }.joined(separator: " ")
-            let current = string
-            let prefix = (!current.isEmpty && !current.hasSuffix(" ") && !current.hasSuffix("\n")) ? " " : ""
-            insertText(prefix + paths, replacementRange: selectedRange())
+        if let paths = ComposerPasteboard.filePaths(sender.draggingPasteboard) {
+            insertPaths(paths)
             return true
         }
         return super.performDragOperation(sender)
