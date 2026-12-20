@@ -24,6 +24,9 @@ public enum ChromeMetrics {
     public nonisolated static let controlRadius: CGFloat = 6
     public nonisolated static let popoverRadius: CGFloat = 13
     public nonisolated static let codeBlockRadius: CGFloat = 10
+    public nonisolated static let codeLineSpacing: CGFloat = 4.5
+    public nonisolated static let inlineCodeCornerRadius: CGFloat = 4.5
+    public nonisolated static let settingsCardRadius: CGFloat = 11
     public nonisolated static let chatColumnMaxWidth: CGFloat = 720
 
     public nonisolated static func hairlineWidth(
@@ -425,6 +428,66 @@ public enum ChromePalette {
             : Color.white.opacity(0.82)
     }
 
+    public nonisolated static func nsRowHover(
+        dark: Bool,
+        increasedContrast: Bool,
+        reduceTransparency: Bool = false
+    ) -> NSColor {
+        let reinforced = increasedContrast || reduceTransparency
+        if dark {
+            return NSColor(srgbRed: 1, green: 1, blue: 1, alpha: reinforced ? 0.13 : 0.065)
+        }
+        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: reinforced ? 0.10 : 0.05)
+    }
+
+    public nonisolated static func nsRowSelected(
+        dark: Bool,
+        increasedContrast: Bool,
+        reduceTransparency: Bool = false
+    ) -> NSColor {
+        let reinforced = increasedContrast || reduceTransparency
+        if dark {
+            return NSColor(srgbRed: 1, green: 1, blue: 1, alpha: reinforced ? 0.22 : 0.125)
+        }
+        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: reinforced ? 0.17 : 0.085)
+    }
+
+    public nonisolated static func nsSelectionBorder(
+        dark: Bool,
+        increasedContrast: Bool,
+        reduceTransparency: Bool = false
+    ) -> NSColor {
+        guard increasedContrast || reduceTransparency else { return .clear }
+        if dark {
+            return NSColor(srgbRed: 1, green: 1, blue: 1, alpha: increasedContrast ? 0.50 : 0.32)
+        }
+        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.42 : 0.26)
+    }
+
+    public nonisolated static func settingsCardFill(
+        dark: Bool,
+        increasedContrast: Bool,
+        reduceTransparency: Bool = false
+    ) -> Color {
+        let reinforced = increasedContrast || reduceTransparency
+        if dark {
+            return Color.white.opacity(reinforced ? 0.095 : 0.055)
+        }
+        return Color(nsColor: .controlBackgroundColor)
+    }
+
+    public nonisolated static func settingsCardBorder(
+        dark: Bool,
+        increasedContrast: Bool,
+        reduceTransparency: Bool = false
+    ) -> Color {
+        let reinforced = increasedContrast || reduceTransparency
+        if dark {
+            return Color.white.opacity(reinforced ? 0.28 : 0.10)
+        }
+        return Color.black.opacity(reinforced ? 0.26 : 0.08)
+    }
+
     public nonisolated static func glassFallbackBorder(
         dark: Bool,
         increasedContrast: Bool,
@@ -436,5 +499,83 @@ public enum ChromePalette {
         }
         return Color(red: 0.059, green: 0.090, blue: 0.165)
             .opacity(reinforced ? 0.32 : 0.10)
+    }
+}
+
+/// OKLCH-to-sRGB color synthesis and WCAG 2.1 contrast utilities shared by Markdown/code palettes.
+public enum ColorMath {
+    public nonisolated static let lightCanvasBackground = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+    public nonisolated static let darkCanvasBackground = NSColor(srgbRed: 0.118, green: 0.118, blue: 0.122, alpha: 1.0)
+
+    /// Converts perceptual OKLCH `(l in 0...1, c >= 0, h in degrees)` to calibrated sRGB `NSColor`.
+    public nonisolated static func oklch(l: Double, c: Double, h: Double, alpha: Double = 1.0) -> NSColor {
+        let rad = h * Double.pi / 180.0
+        let a = c * cos(rad)
+        let b = c * sin(rad)
+
+        let l_ = l + 0.3963377774 * a + 0.2158037573 * b
+        let m_ = l - 0.1055613458 * a - 0.0638541728 * b
+        let s_ = l - 0.0894841775 * a - 1.2914855480 * b
+
+        let l3 = l_ * l_ * l_
+        let m3 = m_ * m_ * m_
+        let s3 = s_ * s_ * s_
+
+        let rLin = +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+        let gLin = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+        let bLin = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+
+        func encode(_ linear: Double) -> CGFloat {
+            let clamped = min(max(linear, 0.0), 1.0)
+            if clamped <= 0.0031308 {
+                return CGFloat(12.92 * clamped)
+            }
+            return CGFloat(1.055 * pow(clamped, 1.0 / 2.4) - 0.055)
+        }
+
+        return NSColor(
+            srgbRed: encode(rLin),
+            green: encode(gLin),
+            blue: encode(bLin),
+            alpha: CGFloat(min(max(alpha, 0.0), 1.0))
+        )
+    }
+
+    public nonisolated static func srgbComponents(of color: NSColor) -> (r: Double, g: Double, b: Double, a: Double) {
+        let resolved = color.usingColorSpace(.sRGB) ?? color
+        return (
+            Double(resolved.redComponent),
+            Double(resolved.greenComponent),
+            Double(resolved.blueComponent),
+            Double(resolved.alphaComponent)
+        )
+    }
+
+    public nonisolated static func composite(_ foreground: NSColor, over background: NSColor) -> NSColor {
+        let fg = srgbComponents(of: foreground)
+        let bg = srgbComponents(of: background)
+        let alpha = min(max(fg.a, 0.0), 1.0)
+        let inv = 1.0 - alpha
+        return NSColor(
+            srgbRed: CGFloat(fg.r * alpha + bg.r * inv),
+            green: CGFloat(fg.g * alpha + bg.g * inv),
+            blue: CGFloat(fg.b * alpha + bg.b * inv),
+            alpha: 1.0
+        )
+    }
+
+    public nonisolated static func relativeLuminance(of color: NSColor) -> Double {
+        let c = srgbComponents(of: color)
+        func linearize(_ channel: Double) -> Double {
+            channel <= 0.04045 ? (channel / 12.92) : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
+    }
+
+    public nonisolated static func contrastRatio(foreground: NSColor, over background: NSColor) -> Double {
+        let solid = composite(foreground, over: background)
+        let l1 = relativeLuminance(of: solid)
+        let l2 = relativeLuminance(of: background)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 }

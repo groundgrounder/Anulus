@@ -11,20 +11,45 @@ public struct RightPaneView: View {
     @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
     @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
     @Bindable var inspector: FileInspectorStore
+    let canInsertPathIntoComposer: Bool
     let onExternalOpen: () -> Void
+    let onExternalOpenURL: (URL) -> Void
+    let onInsertPath: (URL) -> Void
+    let onCopyRelativePath: (URL) -> Void
+    let onRevealInFinder: (URL) -> Void
     let onCollapseInspector: () -> Void
     let onOpenLink: (String) -> Void
     let onCopiedCode: () -> Void
 
+    @State private var treeScrollOffset: CGFloat = 0
+
     public init(
         inspector: FileInspectorStore,
+        canInsertPathIntoComposer: Bool = true,
         onExternalOpen: @escaping () -> Void,
+        onExternalOpenURL: ((URL) -> Void)? = nil,
+        onInsertPath: @escaping (URL) -> Void = { _ in },
+        onCopyRelativePath: ((URL) -> Void)? = nil,
+        onRevealInFinder: @escaping (URL) -> Void = { url in
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        },
         onCollapseInspector: @escaping () -> Void = {},
         onOpenLink: @escaping (String) -> Void = { _ in },
         onCopiedCode: @escaping () -> Void = {}
     ) {
         self.inspector = inspector
+        self.canInsertPathIntoComposer = canInsertPathIntoComposer
         self.onExternalOpen = onExternalOpen
+        self.onExternalOpenURL = onExternalOpenURL ?? { url in
+            _ = inspector.openEntryExternally(at: url, externalEditor: nil)
+        }
+        self.onInsertPath = onInsertPath
+        self.onCopyRelativePath = onCopyRelativePath ?? { url in
+            let relative = inspector.relativePath(for: url)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(relative, forType: .string)
+        }
+        self.onRevealInFinder = onRevealInFinder
         self.onCollapseInspector = onCollapseInspector
         self.onOpenLink = onOpenLink
         self.onCopiedCode = onCopiedCode
@@ -92,54 +117,69 @@ public struct RightPaneView: View {
         }
     }
 
-    // MARK: - View 1: Workspace Directory Browser
+    // MARK: - View 1: Workspace Hierarchical File Tree (AppKit NSOutlineView)
 
     private var fileListView: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 1) {
-                if !inspector.relativeDirectoryPath.isEmpty {
+        let hasRootPath = !inspector.relativeDirectoryPath.isEmpty
+        let topHintInset: CGFloat = hasRootPath ? 24 : 6
+        let hintFade = max(0.0, min(1.0, 1.0 - (treeScrollOffset / 18.0)))
+
+        return ZStack(alignment: .top) {
+            WorkspaceFileTreeView(
+                inspector: inspector,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency,
+                topInset: topHintInset,
+                actions: WorkspaceFileTreeActions(
+                    canInsertPath: canInsertPathIntoComposer,
+                    onOpenFile: { url in
+                        Task { await inspector.requestOpenFile(at: url, line: nil, preferredMode: nil) }
+                    },
+                    onInsertPath: onInsertPath,
+                    onCopyRelativePath: onCopyRelativePath,
+                    onOpenExternal: onExternalOpenURL,
+                    onRevealInFinder: onRevealInFinder
+                ),
+                onScrollOffsetChange: { offset in
+                    treeScrollOffset = offset
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if hasRootPath {
+                HStack(spacing: 0) {
                     Text(inspector.relativeDirectoryPath)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
-                        .padding(.bottom, 6)
+                    Spacer(minLength: 0)
                 }
-
-                if inspector.rootURL == nil {
-                    Text(L10n.string("inspector.select_workspace"))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 48)
-                } else if inspector.entries.isEmpty {
-                    Text(L10n.string("inspector.folder_empty"))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 48)
-                } else {
-                    let selectedPath = inspector.document?.url.resolvingSymlinksInPath().standardizedFileURL.path
-                    ForEach(inspector.entries) { entry in
-                        FileBrowserRowView(
-                            entry: entry,
-                            selected: selectedPath == entry.url.resolvingSymlinksInPath().standardizedFileURL.path,
-                            dark: dark,
-                            increasedContrast: increasedContrast,
-                            reduceTransparency: reduceTransparency
-                        ) {
-                            Task { await inspector.requestOpenEntry(entry) }
-                        }
-                    }
-                }
+                .padding(.horizontal, 8 + ChromeMetrics.sidebarRowHorizontalPadding)
+                .padding(.top, 4)
+                .padding(.bottom, 4)
+                .offset(y: -treeScrollOffset)
+                .opacity(hintFade)
+                .allowsHitTesting(false)
+                .accessibilityIdentifier("inspector-root-path-hint")
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 6)
-            .padding(.bottom, 12)
+
+            if inspector.rootURL == nil {
+                Text(L10n.string("inspector.select_workspace"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .allowsHitTesting(false)
+            } else if inspector.entries.isEmpty {
+                Text(L10n.string("inspector.folder_empty"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .allowsHitTesting(false)
+            }
         }
-        .scrollIndicators(.automatic)
-        .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             if prefersOpaqueSurface {
                 ChromePalette.inspectorSurface(
@@ -180,7 +220,12 @@ public struct RightPaneView: View {
                             )
                         } else if !text.isEmpty {
                             ScrollView(.horizontal, showsIndicators: true) {
-                                SourcePreviewText(source: text, language: doc.language, dark: dark)
+                                SourcePreviewText(
+                                    source: text,
+                                    language: doc.language,
+                                    dark: dark,
+                                    increasedContrast: increasedContrast || reduceTransparency
+                                )
                             }
                         }
                     }
@@ -207,18 +252,6 @@ public struct RightPaneView: View {
                             .font(.system(size: 11))
                             .monospacedDigit()
                             .foregroundStyle(.tertiary)
-
-                        if inspector.isDirty {
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(Color.accentColor)
-                                    .frame(width: 5.5, height: 5.5)
-                                Text(L10n.string("inspector.unsaved_badge"))
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .accessibilityIdentifier("inspector-dirty-indicator")
-                        }
 
                         if let line = doc.highlightedLine {
                             Text(L10n.format("inspector.line_indicator", Int64(line)))
@@ -382,15 +415,17 @@ private struct SourcePreviewText: View {
         let source: String
         let language: String?
         let dark: Bool
+        let increasedContrast: Bool
     }
 
     let source: String
     let language: String?
     let dark: Bool
+    let increasedContrast: Bool
     @State private var highlighted: (input: Input, text: AttributedString)?
 
     var body: some View {
-        let input = Input(source: source, language: language, dark: dark)
+        let input = Input(source: source, language: language, dark: dark, increasedContrast: increasedContrast)
         Group {
             if let highlighted, highlighted.input == input {
                 Text(highlighted.text)
@@ -399,93 +434,20 @@ private struct SourcePreviewText: View {
             }
         }
         .font(.system(size: 12, design: .monospaced))
+        .lineSpacing(ChromeMetrics.codeLineSpacing)
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: input) {
             let text = await Task.detached(priority: .utility) {
-                SyntaxHighlighterBridge.attributedCode(input.source, language: input.language, dark: input.dark)
+                SyntaxHighlighterBridge.attributedCode(
+                    input.source,
+                    language: input.language,
+                    dark: input.dark,
+                    increasedContrast: input.increasedContrast
+                )
             }.value
             guard !Task.isCancelled else { return }
             highlighted = (input, text)
         }
-    }
-}
-
-private struct FileBrowserRowView: View {
-    let entry: FileDirectoryEntry
-    let selected: Bool
-    let dark: Bool
-    let increasedContrast: Bool
-    let reduceTransparency: Bool
-    let action: () -> Void
-    @State private var hovered = false
-
-    private var iconStyle: Color {
-        switch ChromePalette.fileIconTone(
-            isDirectory: entry.isDirectory,
-            selected: selected,
-            hovered: hovered
-        ) {
-        case .accent:
-            return Color.accentColor
-        case .primary:
-            return Color.primary
-        case .secondary:
-            return Color.secondary
-        }
-    }
-
-    var body: some View {
-        let fallback = ChromeSurfaceFallback(
-            increasedContrast: increasedContrast,
-            reduceTransparency: reduceTransparency
-        )
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: entry.isDirectory ? "folder" : "doc.text")
-                    .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(iconStyle)
-                    .frame(width: 15)
-
-                Text(entry.name)
-                    .font(.system(size: 13, weight: selected ? .medium : .regular))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 4)
-
-                if !entry.isDirectory {
-                    Text(SidebarProjection.formatFileSize(entry.sizeBytes))
-                        .font(.system(size: 11))
-                        .monospacedDigit()
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
-            .frame(height: ChromeMetrics.sidebarRowHeight)
-            .background(
-                RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                    .fill(selected
-                        ? ChromePalette.rowSelected(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
-                        : (hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency) : .clear))
-            )
-            .overlay {
-                if selected && fallback.prefersOpaqueSurface {
-                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                        .strokeBorder(
-                            ChromePalette.selectionBorder(
-                                dark: dark,
-                                increasedContrast: increasedContrast,
-                                reduceTransparency: reduceTransparency
-                            ),
-                            lineWidth: 1.0
-                        )
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
     }
 }

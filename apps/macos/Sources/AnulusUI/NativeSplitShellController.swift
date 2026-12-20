@@ -901,7 +901,12 @@ private struct RightPaneHost: View {
     var body: some View {
         RightPaneView(
             inspector: store.inspector,
+            canInsertPathIntoComposer: store.canInsertPathIntoActiveComposer,
             onExternalOpen: { store.openCurrentFileExternally() },
+            onExternalOpenURL: { url in store.openFileExternally(at: url) },
+            onInsertPath: { url in store.insertFilePathIntoActiveComposer(url) },
+            onCopyRelativePath: { url in store.copyRelativePathToPasteboard(url) },
+            onRevealInFinder: { url in store.revealFileInFinder(url) },
             onCollapseInspector: { store.rightInspectorVisible = false },
             onOpenLink: { dest in
                 let baseDir = store.inspector.document?.url.deletingLastPathComponent().path

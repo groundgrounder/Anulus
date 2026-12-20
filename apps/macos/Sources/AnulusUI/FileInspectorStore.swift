@@ -102,12 +102,15 @@ public struct FileDocumentSnapshot: Equatable, Sendable {
 @MainActor
 public final class FileInspectorStore {
     public nonisolated static let maxFileSizeBytes: Int64 = 2 * 1024 * 1024
+    public nonisolated static let skippedDirectoryNames: Set<String> = [".git", ".DS_Store", "target", ".build"]
 
     public var mode: InspectorViewMode = .files
     public var rootURL: URL?
     public var rootDisplayName: String = ""
     public var currentDirectoryURL: URL?
     public var entries: [FileDirectoryEntry] = []
+    public var expandedDirectoryPaths: Set<String> = []
+    public var treeReloadToken: Int = 0
     public var document: FileDocumentSnapshot?
     public var draftText: String = ""
     public var isComposingText = false
@@ -281,15 +284,61 @@ public final class FileInspectorStore {
 
     public func browseWorkspace(path: String, displayName: String, switchToFiles: Bool = true) {
         let url = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        let rootChanged = rootURL?.standardizedFileURL.path != url.path
         rootURL = url
         rootDisplayName = displayName
         currentDirectoryURL = url
         errorMessage = nil
+        if rootChanged {
+            expandedDirectoryPaths.removeAll()
+        }
         if switchToFiles {
             mode = .files
             clearDocumentState()
         }
         reloadDirectoryEntries()
+    }
+
+    public func setDirectoryExpanded(_ path: String, expanded: Bool) {
+        let normalized = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+        if expanded {
+            expandedDirectoryPaths.insert(normalized)
+        } else {
+            expandedDirectoryPaths.remove(normalized)
+        }
+    }
+
+    public func expandDirectoryForShowcase(_ url: URL) {
+        setDirectoryExpanded(url.path, expanded: true)
+        treeReloadToken += 1
+    }
+
+    public func relativePath(for url: URL) -> String {
+        let target = url.standardizedFileURL.path
+        if let rootURL {
+            let rootPath = rootURL.standardizedFileURL.path
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            if target.hasPrefix(prefix) {
+                return String(target.dropFirst(prefix.count))
+            }
+            let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let resolvedTarget = url.resolvingSymlinksInPath().standardizedFileURL.path
+            let resolvedPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
+            if resolvedTarget.hasPrefix(resolvedPrefix) {
+                return String(resolvedTarget.dropFirst(resolvedPrefix.count))
+            }
+        }
+        return url.lastPathComponent
+    }
+
+    /// Formats a path with the same safe quoting and escaping used by composer drag/paste.
+    public nonisolated static func formatPathForComposer(_ path: String) -> String {
+        guard path.contains(where: \.isWhitespace) || path.contains("\"") || path.contains("\\") else {
+            return path
+        }
+        let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
     }
 
     public func navigateBack() {
@@ -663,6 +712,16 @@ public final class FileInspectorStore {
         homeDir: String = NSHomeDirectory()
     ) -> Bool {
         guard let url = document?.url else { return false }
+        return openEntryExternally(at: url, externalEditor: externalEditor, pathEnv: pathEnv, homeDir: homeDir)
+    }
+
+    @discardableResult
+    public func openEntryExternally(
+        at url: URL,
+        externalEditor: [String]?,
+        pathEnv: String? = nil,
+        homeDir: String = NSHomeDirectory()
+    ) -> Bool {
         guard let command = externalEditor else { return NSWorkspace.shared.open(url) }
         guard let program = command.first, !program.isEmpty else { return false }
 
@@ -684,38 +743,54 @@ public final class FileInspectorStore {
         }
     }
 
-    public func reloadDirectoryEntries() {
-        guard let dir = currentDirectoryURL else {
-            entries = []
-            return
-        }
+    public nonisolated static func listDirectoryEntries(at dir: URL) -> [FileDirectoryEntry] {
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(
             at: dir,
-            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .isSymbolicLinkKey],
             options: [.skipsPackageDescendants]
         ) else {
-            entries = []
-            return
+            return []
         }
         var result: [FileDirectoryEntry] = []
+        result.reserveCapacity(items.count)
         for item in items {
             let name = item.lastPathComponent
-            if name == ".git" || name == ".DS_Store" || name == "target" || name == ".build" {
+            if skippedDirectoryNames.contains(name) {
                 continue
             }
-            let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
-            let isDir = values?.isDirectory == true
+            let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .isSymbolicLinkKey])
+            var isDir = values?.isDirectory == true
+            if !isDir && values?.isSymbolicLink == true {
+                var targetIsDir: ObjCBool = false
+                if fm.fileExists(atPath: item.path, isDirectory: &targetIsDir) {
+                    isDir = targetIsDir.boolValue
+                }
+            }
             let size = Int64(values?.fileSize ?? 0)
-            result.append(FileDirectoryEntry(url: item, name: name, isDirectory: isDir, sizeBytes: size))
+            result.append(FileDirectoryEntry(url: item.standardizedFileURL, name: name, isDirectory: isDir, sizeBytes: size))
         }
         result.sort { lhs, rhs in
             if lhs.isDirectory != rhs.isDirectory {
                 return lhs.isDirectory
             }
+            let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if order != .orderedSame {
+                return order == .orderedAscending
+            }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
-        entries = result
+        return result
+    }
+
+    public func reloadDirectoryEntries() {
+        guard let dir = currentDirectoryURL else {
+            entries = []
+            treeReloadToken += 1
+            return
+        }
+        entries = Self.listDirectoryEntries(at: dir)
+        treeReloadToken += 1
     }
 
     public nonisolated static func syntaxLanguage(forExtension ext: String) -> String? {
