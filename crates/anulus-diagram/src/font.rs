@@ -181,6 +181,7 @@ impl SystemFonts {
             "Droid Sans Mono",
             #[cfg(target_os = "android")]
             "Roboto Mono",
+            "Noto Sans Mono",
             "DejaVu Sans Mono",
             "Liberation Mono",
         ])
@@ -586,5 +587,52 @@ mod tests {
         assert!(fallback.width.is_finite() && fallback.width > 0.0);
         assert!(fallback.ascent.is_finite() && fallback.ascent > 0.0);
         assert!(!fallback.runs.is_empty());
+    }
+
+    #[test]
+    fn noto_sans_mono_is_selected_for_monospace_when_present() {
+        let paths = sample_system_font_paths();
+        assert!(!paths.is_empty(), "expected at least one system font");
+        let bytes = Arc::new(std::fs::read(&paths[0]).expect("read system font"));
+
+        let mut db = Database::new();
+        db.push_face_info(fontdb::FaceInfo {
+            id: ID::dummy(),
+            source: Source::Binary(bytes.clone()),
+            index: 0,
+            families: vec![("Noto Sans".into(), fontdb::Language::English_UnitedStates)],
+            post_script_name: "NotoSans-Regular".into(),
+            style: fontdb::Style::Normal,
+            weight: Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        });
+        db.push_face_info(fontdb::FaceInfo {
+            id: ID::dummy(),
+            source: Source::Binary(bytes),
+            index: 0,
+            families: vec![(
+                "Noto Sans Mono".into(),
+                fontdb::Language::English_UnitedStates,
+            )],
+            post_script_name: "NotoSansMono-Regular".into(),
+            style: fontdb::Style::Normal,
+            weight: Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: true,
+        });
+
+        let mut fonts = SystemFonts::from_database(db).expect("load noto sans + noto sans mono");
+        assert_eq!(fonts.ui, "Noto Sans");
+        assert_eq!(fonts.monospace, "Noto Sans Mono");
+        let code = fonts.measure_code("fn main() {}", 14.0);
+        assert!(code.width.is_finite() && code.width > 0.0);
+        assert!(
+            code.runs
+                .iter()
+                .any(|run| run.font_family == "Noto Sans Mono"),
+            "expected Noto Sans Mono to be used for monospace runs, got {:?}",
+            code.runs
+        );
     }
 }

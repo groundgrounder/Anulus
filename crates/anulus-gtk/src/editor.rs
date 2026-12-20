@@ -1312,10 +1312,14 @@ pub fn launch_external(command: Option<&[String]>, path: &Path) -> io::Result<bo
     let (program, args) = command
         .split_first()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let mut child = std::process::Command::new(program)
-        .args(args)
-        .arg(path)
-        .spawn()?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).arg(path);
+    if std::env::var_os("ANULUS_FALLBACK_FONTCONFIG").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        cmd.env_remove("FONTCONFIG_FILE")
+            .env_remove("ANULUS_FALLBACK_FONTCONFIG");
+    }
+    let mut child = cmd.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });

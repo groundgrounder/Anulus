@@ -20,10 +20,10 @@ else
   printf 'Usage: %s [--exec command [arguments...]]\n' "$0" >&2
   exit 2
 fi
-cat > "$isolation/bus.conf" <<'DBUS'
+cat > "$isolation/bus.conf" <<DBUS
 <busconfig>
   <type>session</type>
-  <listen>unix:tmpdir=/tmp</listen>
+  <listen>unix:tmpdir=$isolation/runtime</listen>
   <policy context="default">
     <allow send_destination="*"/>
     <allow receive_sender="*"/>
