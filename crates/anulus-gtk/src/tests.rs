@@ -6235,6 +6235,381 @@ fn worker_call_delivers_fifo_callbacks_when_main_context_unheld() {
     assert_eq!(received.borrow().as_slice(), &[10, 20, 30, 40]);
 }
 
+fn wait_worker_barrier(worker: &worker::Worker) {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let barrier = Arc::new((Mutex::new(false), Condvar::new()));
+    let barrier_worker = barrier.clone();
+    worker.post(move |_| {
+        let mut done = barrier_worker.0.lock().unwrap();
+        *done = true;
+        barrier_worker.1.notify_all();
+    });
+    let mut done = barrier.0.lock().unwrap();
+    while !*done {
+        done = barrier.1.wait(done).unwrap();
+    }
+}
+
+#[test]
+fn worker_call_delivers_fifo_immediately_after_brief_cross_thread_iteration() {
+    let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ctx = glib::MainContext::default();
+    assert!(
+        !ctx.is_owner(),
+        "calling thread must not hold default MainContext before submitting Worker::call"
+    );
+
+    let worker = worker::Worker::new();
+    let received = Rc::new(RefCell::new(Vec::<usize>::new()));
+
+    for idx in [1usize, 2usize] {
+        let received_cb = received.clone();
+        worker.call(
+            move |_| idx,
+            move |value| received_cb.borrow_mut().push(value),
+        );
+    }
+    wait_worker_barrier(&worker);
+
+    // Another non-owner thread briefly iterates the same default MainContext once.
+    let dispatched_on_other = std::thread::spawn(|| {
+        let other_ctx = glib::MainContext::default();
+        other_ctx.iteration(false)
+    })
+    .join()
+    .expect("non-owner iteration thread panicked");
+    assert!(dispatched_on_other);
+    assert!(
+        received.borrow().is_empty(),
+        "callbacks must never run on non-owner threads"
+    );
+    assert_eq!(worker.test_completed_state(), (2, 1, 0));
+
+    // Immediately (0ms wait) draining on the owner thread delivers [1, 2] in strict FIFO.
+    while ctx.iteration(false) {}
+    assert_eq!(received.borrow().as_slice(), &[1, 2]);
+    assert_eq!(worker.test_completed_state(), (0, 0, 0));
+
+    // Second burst: two brief non-owner iterations still yield without backoff delay.
+    received.borrow_mut().clear();
+    for idx in [3usize, 4usize] {
+        let received_cb = received.clone();
+        worker.call(
+            move |_| idx,
+            move |value| received_cb.borrow_mut().push(value),
+        );
+    }
+    wait_worker_barrier(&worker);
+
+    let two_brief_dispatches = std::thread::spawn(|| {
+        let other_ctx = glib::MainContext::default();
+        (other_ctx.iteration(false), other_ctx.iteration(false))
+    })
+    .join()
+    .expect("second non-owner iteration thread panicked");
+    assert_eq!(two_brief_dispatches, (true, true));
+    assert!(received.borrow().is_empty());
+    assert_eq!(worker.test_completed_state(), (2, 1, 0));
+
+    while ctx.iteration(false) {}
+    assert_eq!(received.borrow().as_slice(), &[3, 4]);
+    assert_eq!(worker.test_completed_state(), (0, 0, 0));
+}
+
+#[test]
+fn worker_call_avoids_spin_on_cross_thread_drain_and_delivers_after_backoff() {
+    let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ctx = glib::MainContext::default();
+    assert!(!ctx.is_owner());
+
+    let worker = worker::Worker::new();
+    let received = Rc::new(RefCell::new(Vec::<usize>::new()));
+
+    // Pass 1: another thread loops `while ctx.iteration(false) {}` until idle.
+    for idx in [1usize, 2usize] {
+        let received_cb = received.clone();
+        worker.call(
+            move |_| idx,
+            move |value| received_cb.borrow_mut().push(value),
+        );
+    }
+    wait_worker_barrier(&worker);
+
+    let other_iters = std::thread::spawn(|| {
+        let other_ctx = glib::MainContext::default();
+        let mut iterations = 0usize;
+        while other_ctx.iteration(false) {
+            iterations += 1;
+            assert!(
+                iterations < 1_000,
+                "non-owner while iteration(false) loop must not spin infinitely"
+            );
+        }
+        iterations
+    })
+    .join()
+    .expect("non-owner drain loop panicked");
+    assert!((1..1_000).contains(&other_iters));
+    assert!(received.borrow().is_empty());
+    let (queued, scheduled, retries) = worker.test_completed_state();
+    assert_eq!((queued, scheduled), (2, 1));
+    assert!(retries >= 1, "expected backoff retry timeout to be scheduled");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while received.borrow().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "owner thread timed out waiting for backoff delivery: {:?}",
+            received.borrow()
+        );
+        while ctx.iteration(false) {}
+        if received.borrow().len() < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert_eq!(received.borrow().as_slice(), &[1, 2]);
+    let (queued, scheduled, retries_after_pass1) = worker.test_completed_state();
+    assert_eq!((queued, scheduled), (0, 0));
+
+    // Pass 2: another thread loops `while ctx.pending() { ctx.iteration(false); }`.
+    received.borrow_mut().clear();
+    for idx in [10usize, 20usize, 30usize] {
+        let received_cb = received.clone();
+        worker.call(
+            move |_| idx,
+            move |value| received_cb.borrow_mut().push(value),
+        );
+    }
+    wait_worker_barrier(&worker);
+
+    let pending_iters = std::thread::spawn(|| {
+        let other_ctx = glib::MainContext::default();
+        let mut iterations = 0usize;
+        while other_ctx.pending() {
+            other_ctx.iteration(false);
+            iterations += 1;
+            assert!(
+                iterations < 1_000,
+                "non-owner while pending() loop must not spin infinitely"
+            );
+        }
+        iterations
+    })
+    .join()
+    .expect("non-owner pending loop panicked");
+    assert!((1..1_000).contains(&pending_iters));
+    assert!(received.borrow().is_empty());
+    let (queued, scheduled, retries_after_pass2) = worker.test_completed_state();
+    assert_eq!((queued, scheduled), (3, 1));
+    assert!(
+        retries_after_pass2 > retries_after_pass1,
+        "expected pending loop to schedule a fresh backoff retry timeout"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while received.borrow().len() < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "owner thread timed out waiting for pending-loop backoff delivery: {:?}",
+            received.borrow()
+        );
+        while ctx.iteration(false) {}
+        if received.borrow().len() < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert_eq!(received.borrow().as_slice(), &[10, 20, 30]);
+    let (queued, scheduled, _) = worker.test_completed_state();
+    assert_eq!((queued, scheduled), (0, 0));
+}
+
+#[test]
+fn worker_call_cleans_up_without_leak_or_panic_when_caller_thread_exits() {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ctx = glib::MainContext::default();
+    assert!(!ctx.is_owner());
+
+    let worker = worker::Worker::new();
+
+    // Case A: Child thread submits calls, waits for worker to enqueue & attach idle source,
+    // then exits immediately without draining the MainContext.
+    let payload_drops_a = Arc::new(AtomicUsize::new(0));
+    let callback_drops_a = Arc::new(AtomicUsize::new(0));
+    let callback_runs_a = Arc::new(AtomicUsize::new(0));
+    {
+        let worker = worker.clone();
+        let payload_drops = payload_drops_a.clone();
+        let callback_drops = callback_drops_a.clone();
+        let callback_runs = callback_runs_a.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let p = DropCounter(payload_drops.clone());
+                let c = DropCounter(callback_drops.clone());
+                let runs = callback_runs.clone();
+                worker.call(
+                    move |_| p,
+                    move |_val| {
+                        let _keep = &c;
+                        runs.fetch_add(1, Ordering::SeqCst);
+                    },
+                );
+            }
+            wait_worker_barrier(&worker);
+        })
+        .join()
+        .expect("child thread A panicked");
+    }
+    assert_eq!(callback_drops_a.load(Ordering::SeqCst), 2);
+    assert_eq!(callback_runs_a.load(Ordering::SeqCst), 0);
+
+    let mut iters = 0usize;
+    while ctx.iteration(false) {
+        iters += 1;
+        assert!(iters < 1_000, "dead owner idle source must not spin");
+    }
+    assert_eq!(payload_drops_a.load(Ordering::SeqCst), 2);
+    assert_eq!(callback_runs_a.load(Ordering::SeqCst), 0);
+    assert_eq!(worker.test_completed_state(), (0, 0, 0));
+
+    // Case B: Child thread submits call while worker is blocked, exits before worker finishes.
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    {
+        let gate_w = gate.clone();
+        let entered_w = entered.clone();
+        worker.post(move |_| {
+            {
+                let mut e = entered_w.0.lock().unwrap();
+                *e = true;
+                entered_w.1.notify_all();
+            }
+            let mut open = gate_w.0.lock().unwrap();
+            while !*open {
+                open = gate_w.1.wait(open).unwrap();
+            }
+        });
+    }
+    {
+        let mut e = entered.0.lock().unwrap();
+        while !*e {
+            e = entered.1.wait(e).unwrap();
+        }
+    }
+
+    let payload_drops_b = Arc::new(AtomicUsize::new(0));
+    let callback_drops_b = Arc::new(AtomicUsize::new(0));
+    {
+        let worker = worker.clone();
+        let payload_drops = payload_drops_b.clone();
+        let callback_drops = callback_drops_b.clone();
+        std::thread::spawn(move || {
+            let p = DropCounter(payload_drops);
+            let c = DropCounter(callback_drops);
+            worker.call(
+                move |_| p,
+                move |_val| {
+                    let _keep = &c;
+                },
+            );
+        })
+        .join()
+        .expect("child thread B panicked");
+    }
+    assert_eq!(callback_drops_b.load(Ordering::SeqCst), 1);
+
+    {
+        let mut open = gate.0.lock().unwrap();
+        *open = true;
+        gate.1.notify_all();
+    }
+    wait_worker_barrier(&worker);
+    assert_eq!(payload_drops_b.load(Ordering::SeqCst), 1);
+    assert_eq!(worker.test_completed_state(), (0, 0, 0));
+
+    // Case C: Retry timeout is already armed while child is alive, then child exits without draining.
+    let payload_drops_c = Arc::new(AtomicUsize::new(0));
+    let callback_drops_c = Arc::new(AtomicUsize::new(0));
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (exit_tx, exit_rx) = mpsc::channel::<()>();
+    let child_c = {
+        let worker = worker.clone();
+        let payload_drops = payload_drops_c.clone();
+        let callback_drops = callback_drops_c.clone();
+        std::thread::spawn(move || {
+            let p = DropCounter(payload_drops);
+            let c = DropCounter(callback_drops);
+            worker.call(
+                move |_| p,
+                move |_val| {
+                    let _keep = &c;
+                },
+            );
+            wait_worker_barrier(&worker);
+            ready_tx.send(()).unwrap();
+            let _ = exit_rx.recv();
+        })
+    };
+    ready_rx.recv().unwrap();
+
+    let mut drain_iters = 0usize;
+    while ctx.iteration(false) {
+        drain_iters += 1;
+        assert!(drain_iters < 1_000, "live child drain must switch to backoff");
+    }
+    let (queued, scheduled, retries) = worker.test_completed_state();
+    assert_eq!((queued, scheduled), (1, 1));
+    assert!(retries >= 1);
+
+    exit_tx.send(()).unwrap();
+    child_c.join().expect("child thread C panicked");
+    assert_eq!(callback_drops_c.load(Ordering::SeqCst), 1);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        while ctx.iteration(false) {}
+        let (queued, scheduled, _) = worker.test_completed_state();
+        if queued == 0 && scheduled == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out cleaning up exited thread retry source: {:?}",
+            worker.test_completed_state()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(payload_drops_c.load(Ordering::SeqCst), 1);
+
+    let retries_after_cleanup = worker.test_completed_state().2;
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    while ctx.iteration(false) {}
+    assert_eq!(
+        worker.test_completed_state(),
+        (0, 0, retries_after_cleanup),
+        "exited caller thread must not leave recurring retry timers"
+    );
+}
+
 #[test]
 fn xvfb_session_view_ignores_stale_exited_overview_after_ready_and_recovers_overview_exit() {
     use anulus_core::{
