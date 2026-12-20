@@ -1,6 +1,6 @@
 # Anulus × Workflow v2 双通道协议契约
 
-> **状态：草案（`v2.1.0-draft` · 2026-12-15 · 纯结构化协议 ACP / Codex app-server 与原生对话界面）**。本文件是工作流 v2 与 `anulus-core` 之间的唯一接口规范，随 Anulus 仓库同版本演进。
+> **状态：正式版（`v2.0.0` · 纯结构化协议 ACP / Codex app-server 与原生对话界面）**。本文件是工作流 v2 与 `anulus-core` 之间的唯一接口规范，随 Anulus 仓库同版本演进。
 
 ## 1. 双通道与双面分工
 

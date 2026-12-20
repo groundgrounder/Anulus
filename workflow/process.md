@@ -1,6 +1,6 @@
 # 核心流程 v2（维护者视图）
 
-> **状态：草案（`v2.0.0-draft` · 2026-12-14）**。运行规则以 `skills/` 为准，跨引擎双通道契约、并行批调度、审批策略与运行账本见 [protocol.md](protocol.md)。
+> **状态：正式版（`v2.0.0`）**。运行规则以 `skills/` 为准，跨引擎双通道契约、并行批调度、审批策略与运行账本见 [protocol.md](protocol.md)。
 
 ```mermaid
 flowchart TD

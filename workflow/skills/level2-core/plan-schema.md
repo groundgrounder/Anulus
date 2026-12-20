@@ -34,7 +34,8 @@ decision_log:
 
 ## 运行态派生与目录约定
 
-- Anulus 侧栏与全局汇总自动归并 `plan.yaml` + `runs/*.jsonl` + 存活 PTY，派生 `待执行` / `执行中` / `待验收` / `返工` / `待人工签收` / `受阻` / `已完成`。
+- Anulus 侧栏与全局汇总自动归并 `plan.yaml` + `runs/*.jsonl` + 存活协议会话，派生 `待执行` / `执行中` / `待验收` / `返工` / `待人工签收` / `受阻` / `已完成`。
+- 只读历史统计导入分片（`runs/imported-*.jsonl`，事件 `host` 以 `imported-` 开头）仅作历史统计归档，不覆盖 `plan.yaml` 已声明的 `status: 已完成`；一旦出现原生运行事件或活跃作业，即恢复按运行态规则派生。
 - **冷热分离（硬触发）**：活跃 `plan.yaml` 保持 **≤ 300 行**；阶段收口、发版、切换 `meta.active_phase` 或超 300 行时，将上一阶段已完结任务与过期决议滚存至 `plan-archive.yaml`（`runs/*.jsonl` 体积小且只追加，可按年切分或原样保留）。
 - **跨机逻辑路径**：计划与任务书统一使用 `~/` 逻辑路径或相对路径，禁止 `/Users/...`、`/home/...` 等单机绝对路径。
 - **产物与轻重分流**：任务书 `prompts/{ID}-{vN}.md`、纯文本交付报告 `reports/{ID}-{vN}.md`、验收记录 `reports/{ID}-{vN}-verify.md`（或本地命名模板）、跨区交付件 `handoffs/{YYYY-MM-DD}-to-{目标工作区}-{短主题}.md`；截图、音视频、大 JSON 与压测产物全部写入 `ANULUS_EVIDENCE_DIR`（由本地 `config.toml` 模板映射到重资产目录，不进轻量文本同步目录也不进公开代码仓），不再建 `index.md`。
