@@ -560,6 +560,33 @@ private struct SessionTimelineStreamView: View {
     }
 }
 
+/// Pure narrow-width layout policy protecting composer model/thought and permission controls
+/// against wrapping or overflow clipping at `960pt` two-sidebar widths.
+public struct ComposerControlMetrics: Equatable, Sendable {
+    public let compactPermissionButton: Bool
+    public let maxModelButtonWidth: CGFloat
+
+    public nonisolated init(compactPermissionButton: Bool, maxModelButtonWidth: CGFloat) {
+        self.compactPermissionButton = compactPermissionButton
+        self.maxModelButtonWidth = maxModelButtonWidth
+    }
+}
+
+public enum ComposerControlLayout {
+    public nonisolated static let compactPermissionThreshold: CGFloat = 480
+
+    public nonisolated static func resolve(availableWidth: CGFloat) -> ComposerControlMetrics {
+        let safeWidth = availableWidth.isFinite ? max(160, availableWidth) : 520
+        let compact = safeWidth < compactPermissionThreshold
+        let trailingReserved: CGFloat = (compact ? 42 : 108) + 26 + 22
+        let maxModel = min(320, max(120, safeWidth - trailingReserved))
+        return ComposerControlMetrics(
+            compactPermissionButton: compact,
+            maxModelButtonWidth: maxModel
+        )
+    }
+}
+
 // MARK: - Docked Hairline Frameless Composer
 
 private struct DockedComposerView: View {
@@ -571,6 +598,7 @@ private struct DockedComposerView: View {
     @State private var isFocused = false
     @State private var hasMarkedText = false
     @State private var textHeight: CGFloat = 30
+    @State private var controlRowWidth: CGFloat = 520
     @State private var modelPillHovered = false
     @State private var permPillHovered = false
 
@@ -692,6 +720,7 @@ private struct DockedComposerView: View {
     }
 
     private var controlRow: some View {
+        let metrics = ComposerControlLayout.resolve(availableWidth: controlRowWidth)
         let modelDisplay = ModelPickerLogic.currentModelDisplay(
             controls: session.controls,
             fallbackModel: session.fallbackModel
@@ -717,24 +746,29 @@ private struct DockedComposerView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .truncationMode(.middle)
                     if let thoughtDisplay, !thoughtDisplay.isEmpty {
                         Text("·")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.quaternary)
+                            .fixedSize()
                         Text(thoughtDisplay)
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     if hasChoices {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                     }
                 }
                 .padding(.horizontal, 7)
                 .frame(height: 24)
+                .frame(maxWidth: metrics.maxModelButtonWidth, alignment: .leading)
                 .background(
                     Capsule()
                         .fill(modelPillHovered && controlsEditable
@@ -757,17 +791,27 @@ private struct DockedComposerView: View {
                 )
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             HStack(spacing: 4) {
-                permissionPillButton
+                permissionMenuControl(compact: metrics.compactPermissionButton)
                 sendOrStopButton
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .frame(minHeight: 26)
+        .frame(maxWidth: .infinity, minHeight: 26)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            guard newWidth.isFinite, newWidth > 0 else { return }
+            if abs(newWidth - controlRowWidth) >= 1 {
+                controlRowWidth = newWidth
+            }
+        }
     }
 
-    private var permissionPillButton: some View {
+    @ViewBuilder
+    private func permissionMenuControl(compact: Bool) -> some View {
         let locked = session.permissionLocked
         let mode = session.permissionMode
         let label = mode.localizedLabel
@@ -785,53 +829,109 @@ private struct DockedComposerView: View {
         }()
         let tooltip = locked
             ? L10n.string("permission.locked_tooltip")
-            : L10n.string("permission.label")
+            : (compact ? "\(L10n.string("permission.label")) · \(label)" : L10n.string("permission.label"))
         let canSwitch = !session.exited && session.isReady && !locked
+        let canAsk = session.canSwitchPermissionLive && !locked
 
-        return Button {
-            session.permissionPopoverPresented.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .medium))
+        if canSwitch {
+            Menu {
+                Section(L10n.string("permission.label")) {
+                    Toggle(
+                        isOn: Binding(
+                            get: { mode == .interactive },
+                            set: { if $0 { session.selectPermissionMode(.interactive) } }
+                        )
+                    ) {
+                        Label(L10n.string("permission.ask"), systemImage: "shield")
+                    }
+                    .disabled(!canAsk)
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { mode == .autoApprove },
+                            set: { if $0 { session.selectPermissionMode(.autoApprove) } }
+                        )
+                    ) {
+                        Label(L10n.string("permission.auto"), systemImage: "bolt.shield")
+                    }
+                }
+
+                if !canAsk {
+                    Section {
+                        Text(L10n.string("permission.cannot_ask_hint"))
+                    }
+                }
+            } label: {
+                permissionCapsuleLabel(
+                    symbol: symbol,
+                    label: label,
+                    tint: tint,
+                    locked: false,
+                    compact: compact,
+                    hovered: permPillHovered
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .onHover { permPillHovered = $0 }
+            .help(tooltip)
+            .accessibilityLabel(label)
+            .accessibilityHint(tooltip)
+            .accessibilityIdentifier("composer-permission-pill")
+        } else {
+            permissionCapsuleLabel(
+                symbol: symbol,
+                label: label,
+                tint: tint,
+                locked: locked,
+                compact: compact,
+                hovered: false
+            )
+            .opacity(locked ? 0.85 : 0.55)
+            .help(tooltip)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(label)
+            .accessibilityHint(tooltip)
+            .accessibilityIdentifier("composer-permission-pill")
+        }
+    }
+
+    private func permissionCapsuleLabel(
+        symbol: String,
+        label: String,
+        tint: Color,
+        locked: Bool,
+        compact: Bool,
+        hovered: Bool
+    ) -> some View {
+        HStack(spacing: compact ? 2.5 : 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 11.5, weight: .medium))
+            if !compact {
                 Text(label)
                     .font(.system(size: 11.5, weight: .medium))
                     .lineLimit(1)
-                if locked {
-                    Image(systemName: "lock")
-                        .font(.system(size: 8.5, weight: .semibold))
-                } else {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .opacity(0.75)
-                }
             }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .frame(height: 24)
-            .background(
-                Capsule()
-                    .fill(permPillHovered && canSwitch
-                          ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast)
-                          : .clear)
-            )
-            .contentShape(.capsule)
+            if locked {
+                Image(systemName: "lock")
+                    .font(.system(size: 8.5, weight: .semibold))
+            } else if !compact {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .opacity(0.75)
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(!canSwitch)
-        .onHover { permPillHovered = $0 }
-        .help(tooltip)
-        .accessibilityLabel(label)
-        .accessibilityHint(tooltip)
-        .accessibilityIdentifier("composer-permission-pill")
-        .popover(isPresented: $session.permissionPopoverPresented, arrowEdge: .top) {
-            PermissionPopoverView(
-                currentMode: session.permissionMode,
-                locked: locked,
-                canSwitchLive: session.canSwitchPermissionLive,
-                onSelectMode: { next in session.selectPermissionMode(next) }
-            )
-        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, compact ? 6 : 7)
+        .frame(height: 24)
+        .background(
+            Capsule()
+                .fill(hovered
+                      ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast)
+                      : .clear)
+        )
+        .contentShape(.capsule)
     }
 
     private var sendOrStopButton: some View {

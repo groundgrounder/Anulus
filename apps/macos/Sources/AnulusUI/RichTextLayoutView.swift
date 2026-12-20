@@ -45,7 +45,13 @@ public struct ScalarUTF16Mapper: Sendable {
     }
 }
 
+public extension NSAttributedString.Key {
+    /// Marks inline code spans for custom continuous 4.5pt rounded-pill drawing in `RichInlinePillLayoutManager`.
+    static let anulusInlineCodePill = NSAttributedString.Key("AnulusInlineCodePill")
+}
+
 /// Shared native color palette for Core Text rich text, callouts, tables, syntax tokens, and Mermaid overlays.
+/// Syntax tokens and inline-code pills use three-state (Light / Dark / Increased Contrast) calibrated OKLCH hues.
 public struct MarkdownVisualPalette: Sendable {
     public let bodyText: NSColor
     public let headingText: NSColor
@@ -54,6 +60,8 @@ public struct MarkdownVisualPalette: Sendable {
     public let linkText: NSColor
     public let inlineCodeText: NSColor
     public let inlineCodeBackground: NSColor
+    public let inlineCodeBorder: NSColor
+    public let inlineCodeBorderWidth: CGFloat
     public let taskCheckedText: NSColor
     public let taskUncheckedText: NSColor
 
@@ -69,39 +77,79 @@ public struct MarkdownVisualPalette: Sendable {
     public nonisolated static func forTheme(dark: Bool, increasedContrast: Bool) -> MarkdownVisualPalette {
         if dark {
             return MarkdownVisualPalette(
-                bodyText: NSColor(srgbRed: 0.922, green: 0.933, blue: 0.953, alpha: 1.0),
-                headingText: NSColor(srgbRed: 0.969, green: 0.976, blue: 0.992, alpha: 1.0),
-                quoteText: NSColor(srgbRed: 0.690, green: 0.725, blue: 0.780, alpha: 1.0),
-                mutedText: NSColor(srgbRed: 0.620, green: 0.659, blue: 0.718, alpha: 1.0),
-                linkText: NSColor(srgbRed: 0.494, green: 0.714, blue: 0.980, alpha: 1.0),
-                inlineCodeText: NSColor(srgbRed: 0.925, green: 0.725, blue: 0.525, alpha: 1.0),
-                inlineCodeBackground: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: increasedContrast ? 0.14 : 0.085),
-                taskCheckedText: NSColor(srgbRed: 0.435, green: 0.816, blue: 0.596, alpha: 1.0),
-                taskUncheckedText: NSColor(srgbRed: 0.600, green: 0.640, blue: 0.700, alpha: 1.0),
-                syntaxKeyword: NSColor(srgbRed: 0.824, green: 0.580, blue: 0.969, alpha: 1.0),
-                syntaxString: NSColor(srgbRed: 0.518, green: 0.839, blue: 0.592, alpha: 1.0),
-                syntaxComment: NSColor(srgbRed: 0.545, green: 0.588, blue: 0.655, alpha: 1.0),
-                syntaxNumber: NSColor(srgbRed: 0.941, green: 0.694, blue: 0.439, alpha: 1.0),
-                syntaxHeading: NSColor(srgbRed: 0.490, green: 0.706, blue: 1.000, alpha: 1.0),
+                bodyText: increasedContrast
+                    ? ColorMath.oklch(l: 0.96, c: 0.006, h: 255)
+                    : ColorMath.oklch(l: 0.92, c: 0.008, h: 255),
+                headingText: ColorMath.oklch(l: increasedContrast ? 0.99 : 0.96, c: 0.006, h: 255),
+                quoteText: ColorMath.oklch(l: increasedContrast ? 0.80 : 0.72, c: 0.012, h: 255),
+                mutedText: ColorMath.oklch(l: increasedContrast ? 0.74 : 0.65, c: 0.012, h: 255),
+                linkText: ColorMath.oklch(l: increasedContrast ? 0.84 : 0.76, c: 0.115, h: 252),
+                inlineCodeText: increasedContrast
+                    ? ColorMath.oklch(l: 0.94, c: 0.024, h: 48)
+                    : ColorMath.oklch(l: 0.89, c: 0.032, h: 48),
+                inlineCodeBackground: increasedContrast
+                    ? ColorMath.oklch(l: 0.295, c: 0.012, h: 260, alpha: 0.96)
+                    : ColorMath.oklch(l: 0.265, c: 0.010, h: 260, alpha: 0.92),
+                inlineCodeBorder: increasedContrast
+                    ? ColorMath.oklch(l: 0.58, c: 0.016, h: 260, alpha: 0.90)
+                    : ColorMath.oklch(l: 0.39, c: 0.014, h: 260, alpha: 0.72),
+                inlineCodeBorderWidth: increasedContrast ? 0.75 : 0.5,
+                taskCheckedText: ColorMath.oklch(l: increasedContrast ? 0.82 : 0.75, c: 0.115, h: 154),
+                taskUncheckedText: ColorMath.oklch(l: increasedContrast ? 0.72 : 0.63, c: 0.012, h: 255),
+                syntaxKeyword: increasedContrast
+                    ? ColorMath.oklch(l: 0.87, c: 0.105, h: 286)
+                    : ColorMath.oklch(l: 0.80, c: 0.105, h: 286),
+                syntaxString: increasedContrast
+                    ? ColorMath.oklch(l: 0.87, c: 0.100, h: 154)
+                    : ColorMath.oklch(l: 0.80, c: 0.095, h: 154),
+                syntaxComment: increasedContrast
+                    ? ColorMath.oklch(l: 0.75, c: 0.012, h: 260)
+                    : ColorMath.oklch(l: 0.66, c: 0.014, h: 260),
+                syntaxNumber: increasedContrast
+                    ? ColorMath.oklch(l: 0.87, c: 0.105, h: 18)
+                    : ColorMath.oklch(l: 0.79, c: 0.108, h: 18),
+                syntaxHeading: increasedContrast
+                    ? ColorMath.oklch(l: 0.87, c: 0.100, h: 252)
+                    : ColorMath.oklch(l: 0.80, c: 0.100, h: 252),
                 diagramHoverFill: CGColor(srgbRed: 0.45, green: 0.68, blue: 0.96, alpha: increasedContrast ? 0.22 : 0.14),
                 diagramHoverBorder: CGColor(srgbRed: 0.56, green: 0.76, blue: 0.98, alpha: increasedContrast ? 0.92 : 0.78)
             )
         }
         return MarkdownVisualPalette(
-            bodyText: NSColor(srgbRed: 0.110, green: 0.129, blue: 0.161, alpha: 1.0),
-            headingText: NSColor(srgbRed: 0.075, green: 0.094, blue: 0.125, alpha: 1.0),
-            quoteText: NSColor(srgbRed: 0.337, green: 0.376, blue: 0.427, alpha: 1.0),
-            mutedText: NSColor(srgbRed: 0.388, green: 0.427, blue: 0.478, alpha: 1.0),
-            linkText: NSColor(srgbRed: 0.086, green: 0.365, blue: 0.741, alpha: 1.0),
-            inlineCodeText: NSColor(srgbRed: 0.545, green: 0.243, blue: 0.090, alpha: 1.0),
-            inlineCodeBackground: NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.10 : 0.055),
-            taskCheckedText: NSColor(srgbRed: 0.118, green: 0.478, blue: 0.298, alpha: 1.0),
-            taskUncheckedText: NSColor(srgbRed: 0.430, green: 0.465, blue: 0.515, alpha: 1.0),
-            syntaxKeyword: NSColor(srgbRed: 0.545, green: 0.192, blue: 0.722, alpha: 1.0),
-            syntaxString: NSColor(srgbRed: 0.137, green: 0.478, blue: 0.231, alpha: 1.0),
-            syntaxComment: NSColor(srgbRed: 0.435, green: 0.475, blue: 0.535, alpha: 1.0),
-            syntaxNumber: NSColor(srgbRed: 0.690, green: 0.353, blue: 0.063, alpha: 1.0),
-            syntaxHeading: NSColor(srgbRed: 0.114, green: 0.341, blue: 0.722, alpha: 1.0),
+            bodyText: increasedContrast
+                ? ColorMath.oklch(l: 0.16, c: 0.010, h: 255)
+                : ColorMath.oklch(l: 0.24, c: 0.012, h: 255),
+            headingText: ColorMath.oklch(l: increasedContrast ? 0.13 : 0.19, c: 0.012, h: 255),
+            quoteText: ColorMath.oklch(l: increasedContrast ? 0.34 : 0.43, c: 0.014, h: 255),
+            mutedText: ColorMath.oklch(l: increasedContrast ? 0.38 : 0.48, c: 0.014, h: 255),
+            linkText: ColorMath.oklch(l: increasedContrast ? 0.34 : 0.44, c: 0.135, h: 252),
+            inlineCodeText: increasedContrast
+                ? ColorMath.oklch(l: 0.25, c: 0.068, h: 36)
+                : ColorMath.oklch(l: 0.34, c: 0.064, h: 36),
+            inlineCodeBackground: increasedContrast
+                ? ColorMath.oklch(l: 0.928, c: 0.009, h: 255, alpha: 0.96)
+                : ColorMath.oklch(l: 0.954, c: 0.006, h: 255, alpha: 0.94),
+            inlineCodeBorder: increasedContrast
+                ? ColorMath.oklch(l: 0.58, c: 0.014, h: 255, alpha: 0.85)
+                : ColorMath.oklch(l: 0.855, c: 0.010, h: 255, alpha: 0.80),
+            inlineCodeBorderWidth: increasedContrast ? 0.75 : 0.5,
+            taskCheckedText: ColorMath.oklch(l: increasedContrast ? 0.34 : 0.44, c: 0.105, h: 154),
+            taskUncheckedText: ColorMath.oklch(l: increasedContrast ? 0.40 : 0.50, c: 0.014, h: 255),
+            syntaxKeyword: increasedContrast
+                ? ColorMath.oklch(l: 0.31, c: 0.125, h: 286)
+                : ColorMath.oklch(l: 0.43, c: 0.122, h: 286),
+            syntaxString: increasedContrast
+                ? ColorMath.oklch(l: 0.31, c: 0.095, h: 154)
+                : ColorMath.oklch(l: 0.43, c: 0.098, h: 154),
+            syntaxComment: increasedContrast
+                ? ColorMath.oklch(l: 0.43, c: 0.012, h: 255)
+                : ColorMath.oklch(l: 0.53, c: 0.014, h: 255),
+            syntaxNumber: increasedContrast
+                ? ColorMath.oklch(l: 0.32, c: 0.115, h: 18)
+                : ColorMath.oklch(l: 0.44, c: 0.118, h: 18),
+            syntaxHeading: increasedContrast
+                ? ColorMath.oklch(l: 0.31, c: 0.118, h: 252)
+                : ColorMath.oklch(l: 0.43, c: 0.115, h: 252),
             diagramHoverFill: CGColor(srgbRed: 0.14, green: 0.44, blue: 0.80, alpha: increasedContrast ? 0.16 : 0.10),
             diagramHoverBorder: CGColor(srgbRed: 0.14, green: 0.44, blue: 0.80, alpha: increasedContrast ? 0.88 : 0.72)
         )
@@ -263,7 +311,7 @@ public enum RichTextAttributedBuilder {
 
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.alignment = alignment
-        paragraphStyle.lineSpacing = slice.headingLevel != nil ? 2.5 : (compact ? 4.0 : 5.0)
+        paragraphStyle.lineSpacing = slice.headingLevel != nil ? 3.0 : (compact ? 4.5 : 5.5)
         paragraphStyle.lineBreakMode = .byWordWrapping
 
         let attributed = NSMutableAttributedString(
@@ -311,7 +359,7 @@ public enum RichTextAttributedBuilder {
                 let mono = NSFont.monospacedSystemFont(ofSize: max(11.5, baseFontSize - 1.5), weight: .regular)
                 attributed.addAttribute(.font, value: mono, range: range)
                 attributed.addAttribute(.foregroundColor, value: palette.inlineCodeText, range: range)
-                attributed.addAttribute(.backgroundColor, value: palette.inlineCodeBackground, range: range)
+                attributed.addAttribute(.anulusInlineCodePill, value: true, range: range)
 
             case .link:
                 attributed.addAttribute(.foregroundColor, value: palette.linkText, range: range)
@@ -369,10 +417,10 @@ public enum RichTextAttributedBuilder {
     public nonisolated static func headingSize(level: UInt8, compact: Bool) -> CGFloat {
         let clamped = min(max(Int(level), 1), 6)
         if compact {
-            let sizes: [CGFloat] = [17.0, 15.5, 14.5, 13.5, 13.0, 12.5]
+            let sizes: [CGFloat] = [18.0, 16.0, 14.5, 13.5, 13.0, 12.5]
             return sizes[clamped - 1]
         }
-        let sizes: [CGFloat] = [20.0, 17.5, 15.5, 14.5, 13.5, 13.0]
+        let sizes: [CGFloat] = [22.0, 18.5, 16.0, 14.5, 13.5, 13.0]
         return sizes[clamped - 1]
     }
 
@@ -453,7 +501,7 @@ public struct RichTextParagraphView: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> RichParagraphTextView {
         let storage = context.coordinator.textStorage
-        let layoutManager = NSLayoutManager()
+        let layoutManager = RichInlinePillLayoutManager()
         let container = NSTextContainer(size: NSSize(width: 480, height: CGFloat.greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         container.widthTracksTextView = false
@@ -468,7 +516,7 @@ public struct RichTextParagraphView: NSViewRepresentable {
         textView.drawsBackground = false
         textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = false
-        textView.textContainerInset = .zero
+        textView.textContainerInset = NSSize(width: 3, height: 1.5)
         textView.importsGraphics = false
         textView.allowsUndo = false
         textView.isAutomaticLinkDetectionEnabled = false
@@ -538,6 +586,10 @@ public struct RichTextParagraphView: NSViewRepresentable {
                 dark: parent.dark,
                 increasedContrast: parent.increasedContrast
             )
+            if let pillLayout = textView.layoutManager as? RichInlinePillLayoutManager {
+                pillLayout.darkTheme = parent.dark
+                pillLayout.increasedContrast = parent.increasedContrast
+            }
             textView.linkTextAttributes = [
                 .foregroundColor: palette.linkText,
                 .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -595,6 +647,86 @@ public struct RichTextParagraphView: NSViewRepresentable {
     }
 }
 
+/// Custom `NSLayoutManager` drawing continuous 4.5pt rounded pills for inline code spans
+/// instead of sharp rectangular TextKit background boxes.
+public final class RichInlinePillLayoutManager: NSLayoutManager {
+    public nonisolated static let inlineCodeCornerRadius: CGFloat = ChromeMetrics.inlineCodeCornerRadius
+    public nonisolated static let horizontalPadding: CGFloat = 2.75
+    public nonisolated static let verticalPadding: CGFloat = 1.25
+
+    public var darkTheme: Bool = false
+    public var increasedContrast: Bool = false
+
+    public func inlineCodePillRects(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) -> [NSRect] {
+        guard let storage = textStorage, storage.length > 0 else { return [] }
+        let charRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        guard charRange.length > 0 else { return [] }
+        var rects: [NSRect] = []
+
+        storage.enumerateAttribute(.anulusInlineCodePill, in: charRange, options: []) { value, range, _ in
+            guard (value as? Bool) == true, range.length > 0 else { return }
+            let glyphRange = self.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphRange.location != NSNotFound, glyphRange.length > 0 else { return }
+            let font = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)
+                ?? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            let ascent = font.ascender
+            let descent = abs(font.descender)
+
+            self.enumerateLineFragments(forGlyphRange: glyphRange) { lineRect, _, container, lineGlyphRange, _ in
+                let intersection = NSIntersectionRange(glyphRange, lineGlyphRange)
+                guard intersection.length > 0 else { return }
+                let rawRect = self.boundingRect(forGlyphRange: intersection, in: container)
+                guard rawRect.width > 0.5 else { return }
+                let glyphLoc = self.location(forGlyphAt: intersection.location)
+                let baselineY = origin.y + lineRect.minY + glyphLoc.y
+                let pillTop = baselineY - ascent - Self.verticalPadding
+                let pillBottom = baselineY + descent + Self.verticalPadding
+                let pill = NSRect(
+                    x: origin.x + rawRect.minX - Self.horizontalPadding,
+                    y: pillTop,
+                    width: rawRect.width + Self.horizontalPadding * 2,
+                    height: max(12, pillBottom - pillTop)
+                )
+                rects.append(pill)
+            }
+        }
+        return rects
+    }
+
+    public override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+        let rects = inlineCodePillRects(forGlyphRange: glyphsToShow, at: origin)
+        guard !rects.isEmpty, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let palette = MarkdownVisualPalette.forTheme(dark: darkTheme, increasedContrast: increasedContrast)
+        let radius = Self.inlineCodeCornerRadius
+
+        ctx.saveGState()
+        for rect in rects {
+            let clamped = min(radius, rect.width / 2, rect.height / 2)
+            let path = CGPath(roundedRect: rect, cornerWidth: clamped, cornerHeight: clamped, transform: nil)
+            ctx.setFillColor(palette.inlineCodeBackground.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+
+            let strokeRect = rect.insetBy(dx: palette.inlineCodeBorderWidth / 2, dy: palette.inlineCodeBorderWidth / 2)
+            if strokeRect.width > 1, strokeRect.height > 1 {
+                let strokeRadius = min(clamped, strokeRect.width / 2, strokeRect.height / 2)
+                let strokePath = CGPath(
+                    roundedRect: strokeRect,
+                    cornerWidth: strokeRadius,
+                    cornerHeight: strokeRadius,
+                    transform: nil
+                )
+                ctx.setStrokeColor(palette.inlineCodeBorder.cgColor)
+                ctx.setLineWidth(palette.inlineCodeBorderWidth)
+                ctx.addPath(strokePath)
+                ctx.strokePath()
+            }
+        }
+        ctx.restoreGState()
+    }
+}
+
 /// Embedded read-only Core Text / TextKit text view that passes scroll events to enclosing `ScrollView`.
 public final class RichParagraphTextView: NSTextView {
     public override func scrollWheel(with event: NSEvent) {
@@ -611,24 +743,27 @@ public final class RichParagraphTextView: NSTextView {
             CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
             nil
         )
-        return ceil(suggested.width) + 2
+        return ceil(suggested.width) + textContainerInset.width * 2 + 2
     }
 
     public func measureHeight(forWidth width: CGFloat) -> CGFloat {
         guard let container = textContainer, let layoutManager else { return 18 }
-        let clamped = max(24, width)
+        let insetW = textContainerInset.width * 2
+        let insetH = textContainerInset.height * 2
+        let clamped = max(24, width - insetW)
         if abs(container.containerSize.width - clamped) > 0.25 {
             container.containerSize = NSSize(width: clamped, height: CGFloat.greatestFiniteMagnitude)
         }
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container)
-        return max(16, ceil(used.height))
+        return max(16, ceil(used.height + insetH))
     }
 
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         if let container = textContainer, newSize.width > 1 {
-            let target = NSSize(width: newSize.width, height: CGFloat.greatestFiniteMagnitude)
+            let targetWidth = max(24, newSize.width - textContainerInset.width * 2)
+            let target = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
             if abs(container.containerSize.width - target.width) > 0.25 {
                 container.containerSize = target
             }
@@ -773,13 +908,13 @@ public struct RichTextBlockView: View {
         if let heading = slice.headingLevel {
             let idx = min(max(Int(heading), 1), 6) - 1
             let table: [(CGFloat, CGFloat)] = compact
-                ? [(8, 4), (7, 3), (5, 3), (4, 2), (3, 2), (2, 2)]
-                : [(12, 6), (10, 5), (8, 4), (6, 3), (5, 2), (4, 2)]
+                ? [(10, 5), (8, 4), (6, 3), (5, 3), (4, 2), (3, 2)]
+                : [(14, 7), (12, 6), (9, 4.5), (7, 3.5), (5.5, 3), (4.5, 2.5)]
             (top, bottom) = table[idx]
         } else if slice.isListItem {
-            (top, bottom) = compact ? (1, 3) : (2, 4)
+            (top, bottom) = compact ? (1.5, 3.5) : (2, 4.5)
         } else {
-            (top, bottom) = compact ? (2, 5) : (3, 7)
+            (top, bottom) = compact ? (2.5, 6) : (3.5, 8)
         }
         if isFirst { top = 0 }
         if isLast { bottom = 0 }

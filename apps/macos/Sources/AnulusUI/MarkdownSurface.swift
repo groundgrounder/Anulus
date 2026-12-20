@@ -516,6 +516,85 @@ public struct MarkdownCalloutView: View {
     }
 }
 
+/// Shared hover-pill copy button with transient accent checkmark feedback for code and Mermaid cards.
+public struct CodeCardCopyButton: View {
+    let tooltip: String
+    let accessibilityIdentifier: String
+    let dark: Bool
+    let increasedContrast: Bool
+    let onCopy: () -> Void
+
+    @State private var hovered = false
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    public init(
+        tooltip: String,
+        accessibilityIdentifier: String = "code-copy-button",
+        dark: Bool,
+        increasedContrast: Bool,
+        onCopy: @escaping () -> Void
+    ) {
+        self.tooltip = tooltip
+        self.accessibilityIdentifier = accessibilityIdentifier
+        self.dark = dark
+        self.increasedContrast = increasedContrast
+        self.onCopy = onCopy
+    }
+
+    public var body: some View {
+        let pillFill: Color = {
+            if copied {
+                return Color.accentColor.opacity(dark ? 0.18 : 0.12)
+            }
+            if hovered {
+                return ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast)
+            }
+            return .clear
+        }()
+        let iconColor: Color = {
+            if copied { return Color.accentColor }
+            if hovered { return Color.primary }
+            return Color.secondary
+        }()
+
+        Button {
+            onCopy()
+            resetTask?.cancel()
+            copied = true
+            resetTask = Task {
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled else { return }
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(iconColor)
+                .frame(width: 26, height: 22)
+                .background(Capsule().fill(pillFill))
+                .overlay {
+                    if increasedContrast && (hovered || copied) {
+                        Capsule()
+                            .strokeBorder(
+                                copied
+                                    ? Color.accentColor.opacity(0.65)
+                                    : ChromePalette.selectionBorder(dark: dark, increasedContrast: true),
+                                lineWidth: 1.0
+                            )
+                    }
+                }
+                .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .onDisappear { resetTask?.cancel() }
+        .help(copied ? L10n.string("action.copied") : tooltip)
+        .accessibilityLabel(copied ? L10n.string("action.copied") : tooltip)
+        .accessibilityIdentifier(accessibilityIdentifier)
+    }
+}
+
 /// Syntax-highlighted fenced code card directly consuming Rust Unicode-scalar `SyntaxTokenInfo` spans.
 public struct MarkdownCodeBlockView: View {
     let language: String?
@@ -524,7 +603,6 @@ public struct MarkdownCodeBlockView: View {
     let dark: Bool
     let increasedContrast: Bool
     let onCopied: () -> Void
-    @State private var copied = false
 
     public init(
         language: String?,
@@ -551,25 +629,16 @@ public struct MarkdownCodeBlockView: View {
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(.tertiary)
                 Spacer()
-                Button {
+                CodeCardCopyButton(
+                    tooltip: L10n.string("chat.copy_code"),
+                    accessibilityIdentifier: "code-block-copy-button",
+                    dark: dark,
+                    increasedContrast: increasedContrast
+                ) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(code, forType: .string)
-                    copied = true
                     onCopied()
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(1200))
-                        copied = false
-                    }
-                } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
                 }
-                .buttonStyle(.plain)
-                .help(L10n.string("chat.copy_code"))
-                .accessibilityLabel(L10n.string("chat.copy_code"))
             }
             .padding(.leading, 12)
             .padding(.trailing, 6)
@@ -581,12 +650,20 @@ public struct MarkdownCodeBlockView: View {
             }
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(SyntaxHighlighterBridge.attributedCode(code, tokens: syntaxTokens, dark: dark))
-                    .font(.system(size: 12, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(
+                    SyntaxHighlighterBridge.attributedCode(
+                        code,
+                        tokens: syntaxTokens,
+                        dark: dark,
+                        increasedContrast: increasedContrast
+                    )
+                )
+                .font(.system(size: 12, design: .monospaced))
+                .lineSpacing(ChromeMetrics.codeLineSpacing)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .background(

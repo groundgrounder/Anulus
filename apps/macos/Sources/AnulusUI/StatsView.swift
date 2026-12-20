@@ -385,7 +385,9 @@ public struct StatsView: View {
         breakdownColumns(
             name: Text(L10n.string("stats.column.group")),
             counts: Text(L10n.string("stats.column.run_counts")),
-            rate: Text(L10n.string("stats.metric.rework_rate")),
+            rate: Text(L10n.string("stats.metric.rework_rate"))
+                .help(L10n.string("stats.metric.verify_rework_tooltip"))
+                .accessibilityIdentifier("stats-breakdown-verify-rework-header"),
             share: Text(L10n.string("stats.column.token_share")),
             cost: Text(L10n.string("stats.metric.cost")),
             duration: Text(L10n.string("stats.metric.mean_duration"))
@@ -462,7 +464,8 @@ public struct StatsView: View {
             name: name,
             counts: Text(counts(metrics.totalRuns, metrics.verifyRework)),
             rate: Text(StatsFormatter.formatPercent(metrics.reworkRate))
-                .foregroundStyle(rateColor(metrics.reworkRate, threshold: 0.15)),
+                .foregroundStyle(rateColor(metrics.reworkRate, threshold: 0.15))
+                .help(L10n.string("stats.metric.verify_rework_tooltip")),
             share: bar(share, label: StatsFormatter.compactTokens(tokens), width: 60, tint: .accentColor)
                 .help(StatsFormatter.formatPercent(totalTokens > 0 ? share : nil)),
             cost: Text(StatsFormatter.formatUSD(StatsFormatter.totalCost(metrics.cost))),
@@ -478,9 +481,9 @@ public struct StatsView: View {
     ) -> some View {
         HStack(spacing: 14) {
             name.frame(maxWidth: .infinity, alignment: .leading)
-            counts.frame(width: 116, alignment: .trailing)
-            rate.frame(width: 75, alignment: .trailing)
-            share.frame(width: 170, alignment: .trailing)
+            counts.frame(width: 112, alignment: .trailing)
+            rate.frame(width: 92, alignment: .trailing)
+            share.frame(width: 158, alignment: .trailing)
             cost.frame(width: 88, alignment: .trailing)
             duration.frame(width: 86, alignment: .trailing)
         }

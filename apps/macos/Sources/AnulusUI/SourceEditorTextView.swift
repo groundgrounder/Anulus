@@ -6,6 +6,8 @@ import SwiftUI
 /// IME-safe typing, full Undo/Redo, debounced Rust syntax highlighting (via temporary attributes
 /// so undo history stays clean), and `Cmd+S` save dispatch.
 public struct SourceEditorTextView: NSViewRepresentable {
+    public nonisolated static let codeLineSpacing: CGFloat = ChromeMetrics.codeLineSpacing
+
     @Binding var text: String
     let language: String?
     let highlightedLine: Int?
@@ -73,8 +75,17 @@ public struct SourceEditorTextView: NSViewRepresentable {
         textView.isContinuousSpellCheckingEnabled = false
         textView.isGrammarCheckingEnabled = false
         textView.drawsBackground = false
-        textView.font = NSFont.monospacedSystemFont(ofSize: 12.0, weight: .regular)
-        textView.textColor = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: increasedContrast).bodyText
+        let monoFont = NSFont.monospacedSystemFont(ofSize: 12.0, weight: .regular)
+        let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: increasedContrast)
+        let paragraphStyle = Self.makeCodeParagraphStyle()
+        textView.font = monoFont
+        textView.textColor = palette.bodyText
+        textView.defaultParagraphStyle = paragraphStyle
+        textView.typingAttributes = [
+            .font: monoFont,
+            .foregroundColor: palette.bodyText,
+            .paragraphStyle: paragraphStyle,
+        ]
         textView.insertionPointColor = NSColor.controlAccentColor
         textView.textContainerInset = NSSize(width: 8, height: 10)
         textView.isHorizontallyResizable = true
@@ -89,6 +100,7 @@ public struct SourceEditorTextView: NSViewRepresentable {
         )
         textView.textContainer?.lineFragmentPadding = 4
         textView.string = text
+        Self.applyParagraphStyle(to: textView)
         textView.highlightedLine = highlightedLine
         textView.darkTheme = dark
         textView.setAccessibilityLabel(L10n.string("inspector.editor.accessibility_label"))
@@ -146,6 +158,10 @@ public struct SourceEditorTextView: NSViewRepresentable {
             coordinator.lastIncreasedContrast = increasedContrast
             let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: increasedContrast)
             textView.textColor = palette.bodyText
+            var typing = textView.typingAttributes
+            typing[.foregroundColor] = palette.bodyText
+            typing[.paragraphStyle] = Self.makeCodeParagraphStyle()
+            textView.typingAttributes = typing
             textView.darkTheme = dark
             coordinator.rulerView?.darkTheme = dark
             coordinator.rulerView?.increasedContrast = increasedContrast
@@ -164,6 +180,7 @@ public struct SourceEditorTextView: NSViewRepresentable {
             coordinator.isProgrammaticUpdate = true
             textView.unmarkText()
             textView.string = text
+            Self.applyParagraphStyle(to: textView)
             coordinator.editorUndoManager.removeAllActions()
             coordinator.wasComposing = false
             coordinator.isProgrammaticUpdate = false
@@ -173,6 +190,7 @@ public struct SourceEditorTextView: NSViewRepresentable {
             coordinator.isProgrammaticUpdate = true
             let savedSelection = textView.selectedRange()
             textView.string = text
+            Self.applyParagraphStyle(to: textView)
             let maxLoc = (text as NSString).length
             let clamped = NSRange(location: min(savedSelection.location, maxLoc), length: 0)
             textView.setSelectedRange(clamped)
@@ -200,6 +218,19 @@ public struct SourceEditorTextView: NSViewRepresentable {
             let onCompositionChanged = coordinator.parent.onCompositionChanged
             DispatchQueue.main.async { onCompositionChanged(token, false) }
         }
+    }
+
+    private nonisolated static func makeCodeParagraphStyle() -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = codeLineSpacing
+        return style
+    }
+
+    private static func applyParagraphStyle(to textView: NSTextView) {
+        let style = makeCodeParagraphStyle()
+        textView.defaultParagraphStyle = style
+        guard let storage = textView.textStorage, storage.length > 0 else { return }
+        storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
     }
 
     @MainActor
@@ -464,6 +495,8 @@ public final class LineNumberRulerView: NSView {
 
         let nsText = textView.string as NSString
         let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        let editorFont = textView.font ?? NSFont.monospacedSystemFont(ofSize: 12.0, weight: .regular)
+        let textLineHeight = ceil(editorFont.ascender - editorFont.descender) + 2
         let normalColor = NSColor.tertiaryLabelColor
         let activeColor = NSColor.controlAccentColor
 
@@ -510,7 +543,7 @@ public final class LineNumberRulerView: NSView {
             drawLineNumber(
                 lineNumber,
                 y: y,
-                height: lineRect.height,
+                height: min(lineRect.height, textLineHeight),
                 font: font,
                 color: isHighlighted ? activeColor : normalColor
             )

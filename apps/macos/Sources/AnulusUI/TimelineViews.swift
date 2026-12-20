@@ -309,6 +309,7 @@ struct PlanChecklistBar: View {
     let dark: Bool
     let increasedContrast: Bool
     @State private var stepsHeight: CGFloat = 0
+    @State private var headerHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -331,17 +332,25 @@ struct PlanChecklistBar: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .padding(.top, 5)
-                .padding(.bottom, expanded ? 0 : 5)
-                .contentShape(.rect)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+                        .fill(headerHovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+                )
+                .padding(.top, 2)
+                .padding(.bottom, expanded ? 0 : 2)
+                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
             }
             .buttonStyle(.plain)
+            .onHover { headerHovered = $0 }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("plan-checklist-toggle")
 
             if expanded {
                 if let explanation = plan.explanation, !explanation.isEmpty {
                     Text(explanation)
+                        .padding(.horizontal, 4)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 ScrollView(.vertical) {
@@ -355,7 +364,7 @@ struct PlanChecklistBar: View {
         }
         .font(.system(size: 11.5))
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 9)
+        .padding(.horizontal, 5)
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast))
@@ -365,18 +374,13 @@ struct PlanChecklistBar: View {
     }
 
     private var steps: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(Array(plan.entries.enumerated()), id: \.offset) { _, step in
-                let presentation = Self.stepPresentation(step.status)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Image(systemName: presentation.symbol)
-                        .foregroundStyle(stepColor(step.status))
-                        .frame(width: 13)
-                        .accessibilityLabel(presentation.label)
-                    Text(step.content)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .accessibilityElement(children: .combine)
+                PlanChecklistStepRow(
+                    step: step,
+                    dark: dark,
+                    increasedContrast: increasedContrast
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -392,13 +396,43 @@ struct PlanChecklistBar: View {
         }
     }
 
-    private func stepColor(_ status: PlanEntryStatusInfo) -> Color {
+    static func stepColor(_ status: PlanEntryStatusInfo, dark: Bool) -> Color {
         switch status {
         case .pending, .skipped: .secondary
         case .inProgress: ChromePalette.amber(dark: dark)
-        case .completed: .green
+        case .completed: ChromePalette.success(dark: dark)
         case .failed: ChromePalette.danger(dark: dark)
         }
+    }
+}
+
+private struct PlanChecklistStepRow: View {
+    let step: PlanEntryInfo
+    let dark: Bool
+    let increasedContrast: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let presentation = PlanChecklistBar.stepPresentation(step.status)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: presentation.symbol)
+                .foregroundStyle(PlanChecklistBar.stepColor(step.status, dark: dark))
+                .frame(width: 13)
+                .accessibilityLabel(presentation.label)
+            Text(step.content)
+                .foregroundStyle(step.status == .completed ? .primary : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 1)
+        .background(
+            RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+                .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
+        .onHover { hovered = $0 }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -677,8 +711,6 @@ public struct AssistantTurnRowView: View {
     let onOpenLink: (String) -> Void
     let onCopied: () -> Void
 
-    @State private var copied = false
-
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(model.blocks) { block in
@@ -724,25 +756,16 @@ public struct AssistantTurnRowView: View {
                     }
                     Spacer(minLength: 6)
                     if !reply.isEmpty {
-                        Button {
+                        CodeCardCopyButton(
+                            tooltip: L10n.string("chat.copy_reply"),
+                            accessibilityIdentifier: "chat-reply-copy-button",
+                            dark: dark,
+                            increasedContrast: increasedContrast
+                        ) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(reply, forType: .string)
-                            copied = true
                             onCopied()
-                            Task {
-                                try? await Task.sleep(for: .milliseconds(1200))
-                                copied = false
-                            }
-                        } label: {
-                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 24, height: 24)
-                                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
                         }
-                        .buttonStyle(.plain)
-                        .help(L10n.string("chat.copy_reply"))
-                        .accessibilityLabel(L10n.string("chat.copy_reply"))
                     }
                 }
                 .padding(.top, 2)
@@ -796,15 +819,21 @@ public struct AssistantRichContentSlot: View {
 }
 
 public enum SyntaxHighlighterBridge {
-    public nonisolated static func attributedCode(_ source: String, language: String?, dark: Bool) -> AttributedString {
+    public nonisolated static func attributedCode(
+        _ source: String,
+        language: String?,
+        dark: Bool,
+        increasedContrast: Bool = false
+    ) -> AttributedString {
         let tokens = highlightSyntax(language: language ?? "", source: source)
-        return attributedCode(source, tokens: tokens, dark: dark)
+        return attributedCode(source, tokens: tokens, dark: dark, increasedContrast: increasedContrast)
     }
 
     public nonisolated static func attributedCode(
         _ source: String,
         tokens: [SyntaxTokenInfo],
-        dark: Bool
+        dark: Bool,
+        increasedContrast: Bool = false
     ) -> AttributedString {
         var result = AttributedString(source)
         guard !tokens.isEmpty, !source.isEmpty else { return result }
@@ -818,7 +847,7 @@ public enum SyntaxHighlighterBridge {
         }
         scalarIndices.append(scalars.endIndex)
         let scalarCount = scalarIndices.count - 1
-        let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: false)
+        let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: increasedContrast)
 
         for token in tokens {
             let startOffset = Int(token.start)

@@ -823,7 +823,6 @@ public struct MermaidDiagramCardView: View {
     @State private var relayout = MermaidRelayoutState()
     @State private var preparedCache: PreparedMermaidScene?
     @State private var lastPreparedScene: SceneData?
-    @State private var copied = false
 
     public init(
         source: String,
@@ -948,25 +947,16 @@ public struct MermaidDiagramCardView: View {
                 .foregroundStyle(Color.accentColor)
             }
 
-            Button {
+            CodeCardCopyButton(
+                tooltip: L10n.string("diagram.copy_source"),
+                accessibilityIdentifier: "mermaid-copy-button",
+                dark: dark,
+                increasedContrast: increasedContrast
+            ) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(source, forType: .string)
-                copied = true
                 onCopiedCode()
-                Task {
-                    try? await Task.sleep(for: .milliseconds(1200))
-                    copied = false
-                }
-            } label: {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
             }
-            .buttonStyle(.plain)
-            .help(L10n.string("diagram.copy_source"))
-            .accessibilityLabel(L10n.string("diagram.copy_source"))
         }
         .padding(.leading, 12)
         .padding(.trailing, 6)
