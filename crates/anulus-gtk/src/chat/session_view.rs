@@ -1773,6 +1773,31 @@ impl ChatSessionView {
     pub fn transcript_json_snapshot(&self) -> String {
         transcript::serialize_transcript(&self.snapshot_transcript_entries())
     }
+
+    #[cfg(test)]
+    pub fn test_transcript_dirty(&self) -> bool {
+        self.transcript_dirty.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_persist_transcript(self: &Rc<Self>) {
+        self.persist_transcript();
+    }
+
+    #[cfg(test)]
+    pub fn test_mark_transcript_dirty(&self) {
+        self.mark_transcript_dirty();
+    }
+
+    #[cfg(test)]
+    pub fn test_is_exited(&self) -> bool {
+        self.exited.get() || self.abnormal_exit.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_session_state(&self) -> SessionState {
+        self.session_state.get()
+    }
 }
 
 fn has_visible_popover_descendant(widget: &gtk4::Widget) -> bool {

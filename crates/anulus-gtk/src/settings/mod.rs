@@ -1242,7 +1242,7 @@ fn collect_submission_secrets(submission: &SettingsSubmission) -> Vec<String> {
     secrets
 }
 
-fn save_settings_submission(
+pub(crate) fn save_settings_submission(
     state: &Backend,
     submission: SettingsSubmission,
 ) -> Result<Vec<String>, (Key, String)> {

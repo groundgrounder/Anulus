@@ -1128,6 +1128,16 @@ impl Editor {
     pub fn test_file_changed(self: &Rc<Self>, current: String) {
         self.file_changed(current);
     }
+
+    #[cfg(test)]
+    pub fn test_value(&self) -> String {
+        self.value()
+    }
+
+    #[cfg(test)]
+    pub fn test_document_path(&self) -> Option<PathBuf> {
+        self.document.borrow().as_ref().map(|doc| doc.path.clone())
+    }
 }
 
 pub fn preview_kind(path: &Path) -> Option<PreviewKind> {

@@ -171,6 +171,15 @@ impl DiagramCanvas {
         let hit = scene.as_ref()?.hit_test(Point { x, y })?;
         Some(DiagramHit::from_region(hit))
     }
+
+    #[cfg(test)]
+    pub fn hit_regions(&self) -> Vec<DiagramHit> {
+        let scene = self.imp().scene.borrow();
+        scene
+            .as_ref()
+            .map(|scene| scene.hit_regions.iter().map(DiagramHit::from_region).collect())
+            .unwrap_or_default()
+    }
 }
 
 pub struct DiagramCard {
@@ -279,6 +288,21 @@ impl DiagramCard {
     #[cfg(test)]
     pub fn canvas(&self) -> &DiagramCanvas {
         &self.canvas
+    }
+
+    #[cfg(test)]
+    pub fn test_hover_at(&self, x: f64, y: f64) {
+        self.update_hover(x, y);
+    }
+
+    #[cfg(test)]
+    pub fn test_click_at(self: &Rc<Self>, x: f64, y: f64) {
+        self.handle_click(x, y);
+    }
+
+    #[cfg(test)]
+    pub fn test_is_collapsed(&self, node_id: &str) -> bool {
+        self.collapsed.borrow().iter().any(|item| item == node_id)
     }
 
     fn apply_result(&self, result: Result<Scene, DiagramError>) {

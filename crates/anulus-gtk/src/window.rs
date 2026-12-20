@@ -288,6 +288,61 @@ impl Window {
         }
     }
 
+    #[cfg(test)]
+    pub fn test_editor(&self) -> &Rc<Editor> {
+        &self.editor
+    }
+
+    #[cfg(test)]
+    pub fn test_show_history_popover(
+        self: &Rc<Self>,
+        anchor: &gtk4::Button,
+        workspace_id: &str,
+        entries: Vec<SessionHistoryEntry>,
+    ) {
+        self.show_history_popover(anchor, workspace_id, entries);
+    }
+
+    #[cfg(test)]
+    pub fn test_has_history_popover(&self) -> bool {
+        self.active_history_popover.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn test_deferred_tree_render(&self) -> bool {
+        self.deferred_tree_render.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_render_overview(self: &Rc<Self>, overview: HostOverview) {
+        self.render(overview);
+    }
+
+    #[cfg(test)]
+    pub fn test_trigger_refresh(self: &Rc<Self>) {
+        self.refresh();
+    }
+
+    #[cfg(test)]
+    pub fn test_is_refreshing(&self) -> bool {
+        self.refreshing.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_refresh_pending(&self) -> bool {
+        self.refresh_pending.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_is_closing(&self) -> bool {
+        self.closing.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_overview(&self) -> Option<HostOverview> {
+        self.overview.borrow().clone()
+    }
+
     fn session_by_id(&self, id: &str) -> Option<anulus_core::SessionOverview> {
         self.overview
             .borrow()

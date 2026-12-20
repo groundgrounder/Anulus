@@ -359,6 +359,18 @@ fn export(window: &Rc<Window>, report: StatsReport, format: Format) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_export_stats(
+    state: &crate::worker::Backend,
+    mut report: StatsReport,
+) -> Outcome<(String, String, String)> {
+    state.scrub_stats(&mut report);
+    let json = export_json(&report).map_err(|error| state.error(error))?;
+    let csv = export_csv(&report).map_err(|error| state.error(error))?;
+    let md = export_markdown(&report);
+    Ok((json, csv, md))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::model::SettingsSubmission;

@@ -4518,3 +4518,1626 @@ fn xvfb_chat_composer_large_model_popover_search_disambiguation_bounds_and_esc()
         pump_gtk_for(std::time::Duration::from_millis(50));
     });
 }
+
+#[test]
+fn launch_env_ignores_blank_expands_tilde_rejects_dir_and_resolves_skills_fallback() {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let home = root.join("home");
+    let cwd = root.join("repo/nested/sub");
+    let repo_skills = root.join("repo/workflow/skills");
+    let install_bin = root.join("install/bin");
+    let install_skills = root.join("install/share/anulus/skills");
+    let xdg_data_root = root.join("xdg-data");
+    let xdg_data_skills = xdg_data_root.join("anulus/skills");
+    let xdg_cfg_root = root.join("xdg-config");
+    let xdg_cfg_skills = xdg_cfg_root.join("anulus/skills");
+    let home_cfg_skills = home.join(".config/anulus/skills");
+    let dir_bin = root.join("path-dir-clash");
+    let real_bin = root.join("path-real-bin");
+
+    for path in [
+        &home,
+        &cwd,
+        &repo_skills,
+        &install_bin,
+        &dir_bin.join("anulus"),
+        &real_bin,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::set_permissions(dir_bin.join("anulus"), std::fs::Permissions::from_mode(0o755))
+        .unwrap();
+    let real_cli = real_bin.join("anulus");
+    std::fs::write(&real_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&real_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let tilde_cli = home.join("bin/anulus-custom");
+    std::fs::create_dir_all(tilde_cli.parent().unwrap()).unwrap();
+    std::fs::write(&tilde_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&tilde_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let current_exe = install_bin.join("anulus-gtk");
+    std::fs::write(&current_exe, b"").unwrap();
+
+    let base_env = |cli: Option<&str>, skills: Option<&str>, data: Option<&str>| worker::LaunchEnv {
+        home: home.clone(),
+        cwd: cwd.clone(),
+        current_exe: current_exe.clone(),
+        anulus_cli: cli.map(OsString::from),
+        anulus_skills: skills.map(OsString::from),
+        anulus_data_dir: data.map(OsString::from),
+        xdg_data_home: Some(root.join("xdg-data-home").into_os_string()),
+        xdg_data_dirs: Some(xdg_data_root.clone().into_os_string()),
+        xdg_config_home: Some(xdg_cfg_root.clone().into_os_string()),
+        path: Some(std::env::join_paths([&dir_bin, &real_bin]).unwrap()),
+        isolated_test: false,
+    };
+
+    // 1. Whitespace-only env vars are ignored, directory named `anulus/` in PATH is rejected,
+    //    and real executable later in PATH is selected.
+    let blank_env = base_env(Some("   \t\n "), Some("   "), Some("  "));
+    assert_eq!(worker::resolve_cli_path(&blank_env).unwrap(), real_cli);
+    assert_eq!(worker::resolve_skills_path(&blank_env).unwrap(), repo_skills);
+    assert_eq!(
+        worker::resolve_data_dir(&blank_env, false).unwrap(),
+        Some(root.join("xdg-data-home/anulus"))
+    );
+
+    // 2. Explicit ANULUS_CLI pointing to a directory is rejected.
+    let dir_cli_env = base_env(
+        Some(dir_bin.join("anulus").to_str().unwrap()),
+        None,
+        None,
+    );
+    assert!(worker::resolve_cli_path(&dir_cli_env).is_err());
+
+    // 3. Tilde expansion & relative path absolutization.
+    let tilde_env = base_env(Some("~/bin/anulus-custom"), Some("~/my-skills"), Some("~/data"));
+    assert_eq!(worker::resolve_cli_path(&tilde_env).unwrap(), tilde_cli);
+    assert_eq!(
+        worker::resolve_skills_path(&tilde_env).unwrap(),
+        home.join("my-skills")
+    );
+    assert_eq!(
+        worker::resolve_data_dir(&tilde_env, false).unwrap(),
+        Some(home.join("data"))
+    );
+
+    // 4. Unset ANULUS_SKILLS fallback order:
+    //    (a) source ancestor `workflow/skills` when no installed/XDG dirs exist (verified above).
+    //    (b) default `~/.config/anulus/skills` when XDG_CONFIG_HOME is unset.
+    std::fs::create_dir_all(&home_cfg_skills).unwrap();
+    let mut default_cfg_env = base_env(None, None, None);
+    default_cfg_env.xdg_config_home = None;
+    assert_eq!(
+        worker::resolve_skills_path(&default_cfg_env).unwrap(),
+        home_cfg_skills
+    );
+
+    //    (c) explicit `XDG_CONFIG_HOME/anulus/skills` wins over source tree.
+    std::fs::create_dir_all(&xdg_cfg_skills).unwrap();
+    let env_cfg = base_env(None, None, None);
+    assert_eq!(worker::resolve_skills_path(&env_cfg).unwrap(), xdg_cfg_skills);
+
+    //    (d) `XDG_DATA_DIRS` `anulus/skills` wins over `XDG_CONFIG_HOME`.
+    std::fs::create_dir_all(&xdg_data_skills).unwrap();
+    let env_xdg = base_env(None, None, None);
+    assert_eq!(worker::resolve_skills_path(&env_xdg).unwrap(), xdg_data_skills);
+
+    //    (e) `<exe_dir>/../share/anulus/skills` wins over `XDG_DATA_DIRS`, `XDG_CONFIG_HOME`, and source tree.
+    std::fs::create_dir_all(&install_skills).unwrap();
+    let env_install = base_env(None, None, None);
+    assert_eq!(
+        worker::resolve_skills_path(&env_install).unwrap(),
+        install_skills
+    );
+}
+
+#[test]
+fn diagram_draw_rounded_rect_and_scene_geometry_guard_degenerate_inputs() {
+    use anulus_diagram::{
+        Color, EdgeLine, Marker, Metrics, Point, Primitive, Rect, Scene, Shape,
+    };
+
+    let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, 64, 64).unwrap();
+    let cr = gtk4::cairo::Context::new(&surface).unwrap();
+
+    for (x, y, w, h, r) in [
+        (0.0, 0.0, -10.0, 20.0, 4.0),
+        (0.0, 0.0, 20.0, 0.0, 4.0),
+        (0.0, 0.0, 20.0, -5.0, 4.0),
+        (0.0, 0.0, f64::NAN, 20.0, 4.0),
+        (0.0, 0.0, 20.0, f64::INFINITY, 4.0),
+        (f64::NEG_INFINITY, 0.0, 10.0, 10.0, 2.0),
+        (0.0, f64::NAN, 10.0, 10.0, 2.0),
+        (0.0, 0.0, 10.0, 10.0, f64::NAN),
+        (0.0, 0.0, 10.0, 10.0, f64::INFINITY),
+        (0.0, 0.0, 10.0, 10.0, -5.0),
+        (4.0, 4.0, 20.0, 12.0, 999.0),
+    ] {
+        markdown::diagram::draw_rounded_rect(&cr, x, y, w, h, r);
+        cr.new_path();
+    }
+
+    let ok_color = Color {
+        r: 0.2,
+        g: 0.4,
+        b: 0.6,
+        a: 1.0,
+    };
+    let nan_color = Color {
+        r: f64::NAN,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let scene = Scene {
+        width: f64::NAN,
+        height: -10.0,
+        primitives: vec![
+            Primitive::RoundedRect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: -10.0,
+                    height: 12.0,
+                },
+                radius: 4.0,
+                color: ok_color,
+            },
+            Primitive::Line {
+                from: Point { x: f64::NAN, y: 1.0 },
+                to: Point { x: 10.0, y: 10.0 },
+                width: 1.0,
+                color: ok_color,
+            },
+            Primitive::GraphShape {
+                rect: Rect {
+                    x: 1.0,
+                    y: 1.0,
+                    width: -8.0,
+                    height: 0.0,
+                },
+                shape: Shape::Rounded,
+                outline: Vec::new(),
+                details: vec![vec![
+                    Point { x: 0.0, y: 0.0 },
+                    Point {
+                        x: f64::INFINITY,
+                        y: 1.0,
+                    },
+                ]],
+                fill: ok_color,
+                stroke: ok_color,
+                stroke_width: 1.5,
+            },
+            Primitive::GraphShape {
+                rect: Rect {
+                    x: 1.0,
+                    y: 1.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                shape: Shape::Stadium,
+                outline: Vec::new(),
+                details: Vec::new(),
+                fill: nan_color,
+                stroke: ok_color,
+                stroke_width: f64::NAN,
+            },
+            Primitive::LabelBackground {
+                edge_id: 1,
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: f64::INFINITY,
+                    height: 10.0,
+                },
+                color: ok_color,
+            },
+            Primitive::GraphPath {
+                edge_id: 2,
+                corner_radius: f64::NAN,
+                points: vec![
+                    Point { x: 0.0, y: 0.0 },
+                    Point { x: f64::NAN, y: 5.0 },
+                    Point { x: 10.0, y: 10.0 },
+                ],
+                source_range: 0..1,
+                label_range: None,
+                line: EdgeLine::Solid,
+                start: Marker::Circle,
+                end: Marker::Arrow,
+                color: ok_color,
+                width: 1.5,
+            },
+        ],
+        hit_regions: Vec::new(),
+        metrics: Metrics {
+            columns: 1,
+            diagram_height: 0.0,
+            min_font_px: 12.0,
+            horizontal_overflow: false,
+            node_overlaps: 0,
+            fonts: Vec::new(),
+            layout_ms: 0.0,
+            root_hue: None,
+            branch_hues: Vec::new(),
+            diagram_kind: "quadrantChart".into(),
+        },
+    };
+    let bad_hl = markdown::diagram::DiagramHighlight {
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: -4.0,
+            height: f64::NAN,
+        },
+        fill: ok_color,
+        border: ok_color,
+        border_width: f64::NAN,
+    };
+    markdown::diagram::draw_scene_geometry(&cr, &scene, Some(&bad_hl));
+}
+
+#[test]
+fn markdown_anchor_stripping_preserves_line_numbers_and_percent_encoded_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+
+    assert_eq!(
+        markdown::resolve_link_target("guide.md#intro", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: base.join("guide.md"),
+            line: None,
+            col: None,
+        })
+    );
+    assert_eq!(
+        markdown::resolve_link_target("guide.md#L12", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: base.join("guide.md"),
+            line: Some(12),
+            col: None,
+        })
+    );
+    assert_eq!(
+        markdown::resolve_link_target("guide.md#l2", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: base.join("guide.md"),
+            line: None,
+            col: None,
+        })
+    );
+    assert_eq!(
+        markdown::resolve_link_target("file:///tmp/notes%231.md#intro", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: std::path::PathBuf::from("/tmp/notes#1.md"),
+            line: None,
+            col: None,
+        })
+    );
+    assert_eq!(
+        markdown::resolve_link_target("file:///tmp/notes%231.md#L7", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: std::path::PathBuf::from("/tmp/notes#1.md"),
+            line: Some(7),
+            col: None,
+        })
+    );
+    assert_eq!(
+        markdown::resolve_link_target("notes%231.md#intro", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: base.join("notes#1.md"),
+            line: None,
+            col: None,
+        })
+    );
+    assert!(markdown::resolve_link_target("#intro", Some(base)).is_none());
+    assert!(markdown::resolve_link_target("file://remote/guide.md", Some(base)).is_none());
+}
+
+#[test]
+fn chat_error_classification_covers_size_queue_guardrails_missing_engine_and_network() {
+    use crate::chat::errors::{localize_host_error, localize_runtime_error};
+    use crate::i18n::{Key, text};
+    use anulus_core::agent::{ErrorCode, RuntimeError};
+
+    // >128 KiB vs queue full vs empty input.
+    let too_long = localize_host_error("invalid protocol input: message exceeds 128 KiB limit");
+    assert_eq!(too_long.message, text(Key::ChatErrMessageTooLong));
+    assert!(!too_long.retryable);
+
+    let queue_full = localize_host_error("cannot enqueue turn: full inbox");
+    assert_eq!(queue_full.message, text(Key::ChatErrQueueFull));
+    assert!(!queue_full.retryable);
+
+    let empty_input = localize_host_error("invalid protocol input: empty message");
+    assert_eq!(empty_input.message, text(Key::ChatErrInvalidInput));
+    assert!(!empty_input.retryable);
+
+    // All 9 guardrail codes in both JSON (`ERR_*`) and GuardrailError Debug (`Err*`) formats.
+    for (err_code, debug_code, expected_key) in [
+        (
+            "ERR_WORKSPACE_LOCKED",
+            "ErrWorkspaceLocked: busy",
+            Key::ChatErrWorkspaceLocked,
+        ),
+        (
+            "ERR_DIRTY_WORKTREE",
+            "ErrDirtyWorktree: dirty",
+            Key::ChatErrDirtyWorktree,
+        ),
+        (
+            "ERR_ROLE_FORBIDDEN",
+            "ErrRoleForbidden: denied",
+            Key::ChatErrRoleForbidden,
+        ),
+        (
+            "ERR_HUMAN_GATE_REQUIRED",
+            "ErrHumanGateRequired: pending",
+            Key::ChatErrHumanGateRequired,
+        ),
+        (
+            "ERR_UNAUTHORIZED",
+            "ErrUnauthorized: expired",
+            Key::ChatErrUnauthorized,
+        ),
+        (
+            "ERR_RETRY_LIMIT",
+            "ErrRetryLimit: exhausted",
+            Key::ChatErrRetryLimit,
+        ),
+        (
+            "ERR_CYCLE_DETECTED",
+            "ErrCycleDetected: loop",
+            Key::ChatErrCycleDetected,
+        ),
+        (
+            "ERR_MAX_DEPTH",
+            "ErrMaxDepth: depth exceeded",
+            Key::ChatErrMaxDepth,
+        ),
+        (
+            "ERR_BRIEF_VERSION_CONFLICT",
+            "ErrBriefVersionConflict: duplicate",
+            Key::ChatErrBriefVersionConflict,
+        ),
+    ] {
+        for raw in [err_code, debug_code] {
+            let localized = localize_host_error(raw);
+            assert_eq!(localized.message, text(expected_key), "for raw={raw}");
+            assert!(!localized.retryable, "guardrail {raw} must be non-retryable");
+        }
+    }
+
+    // Missing / deleted engine.
+    for raw in [
+        "engine 'old-codex' is not configured",
+        "engine is no longer configured",
+        "unknown engine: vanished",
+    ] {
+        let localized = localize_host_error(raw);
+        assert_eq!(
+            localized.message,
+            text(Key::ChatHistoryResumeMissingEngineError),
+            "for raw={raw}"
+        );
+        assert!(!localized.retryable);
+    }
+
+    // Network errors (host & runtime).
+    let host_net = localize_host_error("codex_network: connection reset by peer");
+    assert_eq!(host_net.message, text(Key::ChatErrNetwork));
+    assert!(host_net.retryable);
+
+    let rt_net = localize_runtime_error(&RuntimeError {
+        code: ErrorCode::TransportClosed,
+        stage: "codex_network",
+        protocol_code: None,
+        detail: Some("proxy http://user:secretpass@proxy.example:8080 failed".into()),
+    });
+    assert_eq!(rt_net.message, text(Key::ChatErrNetwork));
+    assert!(rt_net.retryable);
+    assert!(!rt_net.technical_detail.contains("secretpass"));
+}
+
+#[test]
+fn redaction_covers_overview_stats_exports_errors_and_settings_hot_reload() {
+    use anulus_core::{
+        AccessMode, EventKind, HostOverview, ProtocolKind, ProtocolSessionOverview, QueuedUserTurn,
+        Role, SessionOverview, StatsReport, TaskOverview,
+        agent::{
+            ModelOption, PermissionMode, SessionControls, SessionState, ThoughtLevelOption,
+        },
+        config::Config,
+        guardrails::BriefVersion,
+        ledger::{DerivedTaskState, ReasonCode, TaskStatus, Timestamp},
+        orchestrator::{HostOptions, UndeliveredReceipt},
+        stats::{AttributedQuality, FamilyStats, GroupStats, Metrics, ModelStats, Run},
+    };
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let home = root.join("home");
+    let ws = root.join("ws");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let secret_v1 = "sk-anl-lnx-secret-v1-9988776655";
+    let secret_v2 = "sk-anl-lnx-secret-v2-1122334455";
+    let proxy_pass = "proxyPassSecret77";
+    let proxy_url = format!("http://alice:{proxy_pass}@proxy.example.test:8080");
+
+    let config_path = root.join("config.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[engines.primary.protocol_env]
+OPENAI_API_KEY = "{secret_v1}"
+
+[profiles]
+general = [{{ engine = "primary" }}]
+
+[proxy]
+strict_direct = true
+default_profile = "corp"
+
+[proxy.profiles.corp.env]
+HTTPS_PROXY = "{proxy_url}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let cfg = Config::load(&config_path, &home).unwrap();
+    let options = HostOptions::new(
+        "test-host",
+        std::path::PathBuf::from("/bin/true"),
+        root.to_path_buf(),
+    )
+    .with_data_dir(data_dir);
+    let host = std::sync::Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
+    let backend = worker::Backend {
+        host: Some(host.clone()),
+        config_path: config_path.clone(),
+    };
+
+    let leak_payload = format!("token={secret_v1} via {proxy_url}");
+    let filter = host.runtime_output_filter();
+
+    // 1. Overview scrubbing across every UI-facing field.
+    let mut overview = HostOverview {
+        workspaces: Vec::new(),
+        tasks: vec![TaskOverview {
+            workspace: "daily".into(),
+            task_id: "T-1".into(),
+            title: format!("Task {leak_payload}"),
+            derived: DerivedTaskState {
+                status: TaskStatus::Pending,
+                awaiting_approval: false,
+                current_brief_version: None,
+                next_brief_version: None,
+                pending_verify_version: None,
+            },
+            project: Some(format!("proj-{secret_v1}")),
+            plan_path: Some(format!("plan-{proxy_url}.yaml")),
+            plan_line: Some(1),
+        }],
+        sessions: vec![SessionOverview {
+            session_id: "sess-1".into(),
+            label: Some(format!("lbl-{leak_payload}")),
+            title: Some(format!("title-{leak_payload}")),
+            brief_version: Some("v1".into()),
+            role: Role::L1,
+            workspace: "daily".into(),
+            cwd: ws.clone(),
+            engine: "primary".into(),
+            model: Some(format!("model-{secret_v1}")),
+            requested_model: Some(format!("req-{proxy_url}")),
+            job_id: None,
+            task_id: None,
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state: SessionState::Ready,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 0,
+                queued_user_turns: vec![QueuedUserTurn {
+                    id: 1,
+                    text: format!("queued {leak_payload}"),
+                }],
+                permission_mode: PermissionMode::Interactive,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: SessionControls {
+                    models: vec![ModelOption {
+                        id: "m1".into(),
+                        name: format!("Model {secret_v1}"),
+                        description: Some(format!("Desc {proxy_url}")),
+                        thought_levels: vec![ThoughtLevelOption {
+                            id: "high".into(),
+                            name: format!("High {secret_v1}"),
+                            description: Some(format!("Thought {proxy_url}")),
+                        }],
+                        default_thought_level_id: Some("high".into()),
+                    }],
+                    current_model_id: Some("m1".into()),
+                    thought_levels: vec![ThoughtLevelOption {
+                        id: "high".into(),
+                        name: format!("High {secret_v1}"),
+                        description: Some(format!("Thought {proxy_url}")),
+                    }],
+                    current_thought_level_id: Some("high".into()),
+                    model_config_id: None,
+                    thought_level_config_id: None,
+                },
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: Some(format!("ext-{secret_v1}")),
+                exit: None,
+            },
+        }],
+        pending_dispatches: Vec::new(),
+        batches: Vec::new(),
+        locks: Vec::new(),
+        undelivered_receipts: vec![UndeliveredReceipt {
+            receipt_id: format!("rcpt-{secret_v1}"),
+            workspace: "daily".into(),
+            caller_session_id: "sess-1".into(),
+            job_id: "job-1".into(),
+            batch_id: None,
+            role: Role::L3,
+            task_id: "T-1".into(),
+            brief_version: Some(BriefVersion::FIRST),
+            status: "delivered".into(),
+            reason_code: ReasonCode::Ok,
+            engine: "primary".into(),
+            model: Some(format!("m-{secret_v1}")),
+            report_path: Some(std::path::PathBuf::from(format!("/tmp/{secret_v1}.md"))),
+            artifact_version: Some(format!("art-{secret_v1}")),
+            execution_cwd: std::path::PathBuf::from(format!("/tmp/cwd-{secret_v1}")),
+            summary: format!("summary {leak_payload}"),
+            envelope: format!("envelope {leak_payload}"),
+            created_at: Timestamp::parse_from_rfc3339("2026-12-20T00:00:00Z").unwrap(),
+        }],
+        diagnostics: BTreeMap::from([(
+            format!("diag-{secret_v1}"),
+            format!("err {leak_payload}"),
+        )]),
+    };
+    worker::scrub_overview(&mut overview, &filter);
+    let overview_dump = format!("{overview:?}");
+    assert!(!overview_dump.contains(secret_v1));
+    assert!(!overview_dump.contains(proxy_pass));
+
+    // 2. StatsReport & JSON/CSV/Markdown exports scrubbing.
+    let report = StatsReport {
+        overall: Metrics::default(),
+        by_model_family: vec![FamilyStats {
+            name: format!("fam-{secret_v1}"),
+            metrics: Metrics::default(),
+            models: vec![ModelStats {
+                name: Some(format!("mod-{proxy_url}")),
+                is_trial: false,
+                metrics: Metrics::default(),
+            }],
+        }],
+        by_model: vec![ModelStats {
+            name: Some(format!("mod-{secret_v1}")),
+            is_trial: false,
+            metrics: Metrics::default(),
+        }],
+        by_engine: vec![GroupStats {
+            name: Some(format!("eng-{secret_v1}")),
+            metrics: Metrics::default(),
+        }],
+        by_profile: vec![GroupStats {
+            name: Some(format!("prof-{proxy_url}")),
+            metrics: Metrics::default(),
+        }],
+        by_workspace: vec![GroupStats {
+            name: Some(format!("ws-{secret_v1}")),
+            metrics: Metrics::default(),
+        }],
+        runs: vec![Run {
+            workspace: format!("ws-{secret_v1}"),
+            host: format!("host-{secret_v1}"),
+            task_id: format!("T-{secret_v1}"),
+            job_id: Some(format!("J-{secret_v1}")),
+            brief_version: Some(BriefVersion::FIRST),
+            event_id: format!("E-{secret_v1}"),
+            ts: Timestamp::parse_from_rfc3339("2026-12-20T00:00:00Z").unwrap(),
+            latest_event: EventKind::Delivered,
+            engine: Some(format!("eng-{secret_v1}")),
+            model: Some(format!("m-{secret_v1}")),
+            model_family: Some(format!("fam-{secret_v1}")),
+            profile: Some(format!("p-{secret_v1}")),
+            duration_sec: Some(3),
+            reason_code: Some(ReasonCode::Ok),
+            usage: None,
+            summary: Some(format!("run {leak_payload}")),
+        }],
+        l3_attributed_quality: vec![AttributedQuality {
+            model_family: format!("fam-{secret_v1}"),
+            model: Some(format!("m-{proxy_url}")),
+            verify_passed: 1,
+            verify_rework: 0,
+            tech_bug: 0,
+            rework_rate: 0.0,
+            tech_bug_rework_rate: 0.0,
+        }],
+    };
+    let (json_out, csv_out, md_out) = views::test_export_stats(&backend, report).unwrap();
+    for (label, text_out) in [("json", json_out), ("csv", csv_out), ("markdown", md_out)] {
+        assert!(!text_out.contains(secret_v1), "{label} leaked secret_v1");
+        assert!(!text_out.contains(proxy_pass), "{label} leaked proxy_pass");
+    }
+
+    // 3. Error / alert / settings validation error scrubbing (including newly submitted secrets).
+    let err_out = backend.error(format!("failed with {leak_payload} Bearer tok_xyz123"));
+    assert!(!err_out.contains(secret_v1));
+    assert!(!err_out.contains(proxy_pass));
+    assert!(!err_out.contains("tok_xyz123"));
+
+    let mut invalid_draft = crate::settings::model::EngineDraft::from_existing(
+        1,
+        "primary".into(),
+        host.configured_engines()["primary"].clone(),
+    );
+    invalid_draft.env_add_text = format!("API_KEY={secret_v2}\nBAD_LINE_NO_EQUALS_{secret_v2}");
+    let invalid_sub = crate::settings::model::SettingsSubmission {
+        confirm: true,
+        direct: true,
+        proxy: String::new(),
+        external: String::new(),
+        drafts: vec![invalid_draft],
+    };
+    let (_, scrubbed_err) = settings::save_settings_submission(&backend, invalid_sub).unwrap_err();
+    assert!(
+        !scrubbed_err.contains(secret_v2),
+        "validation error leaked newly submitted secret: {scrubbed_err}"
+    );
+
+    // 4. Hot settings reload updates RuntimeOutputFilter immediately for newly added secrets.
+    let mut updated_draft = crate::settings::model::EngineDraft::from_existing(
+        1,
+        "primary".into(),
+        host.configured_engines()["primary"].clone(),
+    );
+    updated_draft.env_add_text = format!("OPENAI_API_KEY={secret_v2}");
+    let valid_sub = crate::settings::model::SettingsSubmission {
+        confirm: true,
+        direct: true,
+        proxy: format!(
+            "[profiles.corp.env]\nHTTPS_PROXY = \"{proxy_url}\"\n"
+        ),
+        external: String::new(),
+        drafts: vec![updated_draft],
+    };
+    settings::save_settings_submission(&backend, valid_sub).unwrap();
+    let after_hot_reload = backend.redact_text(format!("leaked {secret_v2} and {proxy_url}"));
+    assert!(!after_hot_reload.contains(secret_v2));
+    assert!(!after_hot_reload.contains(proxy_pass));
+}
+
+#[test]
+fn xvfb_diagram_wikilink_click_and_collapse_node_behavior() {
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let arch_path = dir.path().join("architecture.md");
+        let design_path = dir.path().join("design.md");
+        std::fs::write(&arch_path, "# Architecture\n").unwrap();
+        std::fs::write(&design_path, "# Design\n\n## Section Two\n").unwrap();
+
+        let engine = markdown::shared_diagram_engine();
+        let opened = Rc::new(RefCell::new(Vec::<(std::path::PathBuf, Option<usize>)>::new()));
+        let callbacks = markdown::MarkdownCallbacks {
+            on_open_path: Some(Rc::new({
+                let opened = opened.clone();
+                move |path, line, _col| opened.borrow_mut().push((path, line))
+            })),
+            on_open_uri: None,
+        };
+
+        // 1. Non-tree flowchart with [[wikilink]] nodes: hover sets OpenLink tooltip & click dispatches on_open_path.
+        let flow_md = "```mermaid\nflowchart TB\n  A[\"[[architecture]]\"] --> B[\"[[design#Section Two|Design Spec]]\"]\n  B --> A\n```\n";
+        let prepared = markdown::prepare_markdown(
+            flow_md,
+            false,
+            markdown::RenderOptions {
+                style: markdown::RenderStyle::Document,
+                dark: false,
+                content_width: 600.0,
+                base_dir: Some(dir.path().to_path_buf()),
+            },
+            engine.as_ref(),
+        );
+        let surface = markdown::mount_prepared(prepared, engine.clone(), callbacks.clone());
+        let card = &surface.diagrams()[0];
+        assert!(!card.is_fallback());
+        let hits = card.canvas().hit_regions();
+        let arch_hit = hits
+            .iter()
+            .find(|hit| hit.link_target.as_deref() == Some("architecture"))
+            .expect("architecture wikilink hit region");
+        let design_hit = hits
+            .iter()
+            .find(|hit| hit.link_target.as_deref() == Some("design"))
+            .expect("design wikilink hit region");
+        assert_eq!(design_hit.link_heading.as_deref(), Some("Section Two"));
+
+        let arch_cx = arch_hit.rect.x + arch_hit.rect.width / 2.0;
+        let arch_cy = arch_hit.rect.y + arch_hit.rect.height / 2.0;
+        card.test_hover_at(arch_cx, arch_cy);
+        assert_eq!(
+            card.canvas().tooltip_text().as_deref(),
+            Some(i18n::text(i18n::Key::DiagramOpenLinkTooltip))
+        );
+        card.test_click_at(arch_cx, arch_cy);
+
+        let design_cx = design_hit.rect.x + design_hit.rect.width / 2.0;
+        let design_cy = design_hit.rect.y + design_hit.rect.height / 2.0;
+        card.test_click_at(design_cx, design_cy);
+
+        assert_eq!(
+            opened.borrow().as_slice(),
+            &[(arch_path, None), (design_path, None)]
+        );
+
+        // 2. Mindmap with collapsible branch: can_collapse still collapses instead of opening a link.
+        opened.borrow_mut().clear();
+        let mindmap_md = "```mermaid\nmindmap\n  root((Root))\n    Branch\n      LeafOne\n      LeafTwo\n```\n";
+        let prepared_tree = markdown::prepare_markdown(
+            mindmap_md,
+            false,
+            markdown::RenderOptions {
+                style: markdown::RenderStyle::Document,
+                dark: false,
+                content_width: 600.0,
+                base_dir: Some(dir.path().to_path_buf()),
+            },
+            engine.as_ref(),
+        );
+        let tree_surface = markdown::mount_prepared(prepared_tree, engine, callbacks);
+        let tree_card = &tree_surface.diagrams()[0];
+        assert!(!tree_card.is_fallback());
+        let collapsible = tree_card
+            .canvas()
+            .hit_regions()
+            .into_iter()
+            .find(|hit| hit.can_collapse)
+            .expect("collapsible mindmap branch");
+        let cx = collapsible.rect.x + collapsible.rect.width / 2.0;
+        let cy = collapsible.rect.y + collapsible.rect.height / 2.0;
+        tree_card.test_hover_at(cx, cy);
+        assert_eq!(
+            tree_card.canvas().tooltip_text().as_deref(),
+            Some(i18n::text(i18n::Key::DiagramCollapseTooltip))
+        );
+        tree_card.test_click_at(cx, cy);
+        assert!(tree_card.test_is_collapsed(&collapsible.node_id));
+        assert!(opened.borrow().is_empty());
+        pump_gtk_for(std::time::Duration::from_millis(60));
+    });
+}
+
+#[test]
+fn xvfb_history_popover_dismiss_reentrancy_and_unrelated_refresh_retention() {
+    use anulus_core::{
+        AccessMode, HistorySessionStatus, ProtocolKind, ProtocolSessionOverview, Role,
+        SessionHistoryEntry, SessionOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+    };
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("ws1")).unwrap();
+        std::fs::create_dir_all(root.join("ws2")).unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "ws1"
+
+[[level2]]
+id = "studio"
+path = "ws2"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestHistory")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home: root.join("home"),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        let mut buttons = Vec::new();
+        collect_buttons_in_widget(window.tree.upcast_ref(), &mut buttons);
+        let history_buttons: Vec<gtk4::Button> = buttons
+            .into_iter()
+            .filter(|btn| {
+                btn.tooltip_text().as_deref() == Some(i18n::text(i18n::Key::HistoryBtn))
+            })
+            .collect();
+        assert!(
+            history_buttons.len() >= 2,
+            "expected history buttons for both workspaces, got {}",
+            history_buttons.len()
+        );
+
+        let sample_entry = SessionHistoryEntry {
+            format: 1,
+            session_id: "hist-1".into(),
+            workspace: "daily".into(),
+            role: Role::L1,
+            engine: "primary".into(),
+            adapter: ProtocolKind::Acp,
+            external_session_id: Some("ext-1".into()),
+            label: Some("历史会话".into()),
+            title: "复盘记录".into(),
+            model: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_001_000,
+            status: HistorySessionStatus::Exited,
+            has_transcript: false,
+        };
+
+        // 1. Open history popover on workspace "daily".
+        window.test_show_history_popover(&history_buttons[0], "daily", vec![sample_entry.clone()]);
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(window.test_has_history_popover());
+
+        // 2. Unrelated overview refresh in workspace "studio" must NOT dismiss the active popover.
+        let mut updated = window.test_overview().unwrap();
+        updated.sessions.push(SessionOverview {
+            session_id: "studio-sess-1".into(),
+            label: Some("其他工作区会话".into()),
+            title: None,
+            brief_version: None,
+            role: Role::L2Interactive,
+            workspace: "studio".into(),
+            cwd: root.join("ws2"),
+            engine: "primary".into(),
+            model: None,
+            requested_model: None,
+            job_id: None,
+            task_id: None,
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state: SessionState::Ready,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::Interactive,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: SessionControls::default(),
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: None,
+                exit: None,
+            },
+        });
+        window.test_render_overview(updated);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(
+            window.test_has_history_popover(),
+            "unrelated refresh must keep active history popover open"
+        );
+        assert!(
+            window.test_deferred_tree_render(),
+            "tree rerender should be deferred while popover is open"
+        );
+
+        // 3. Direct dismiss_history_popover (B-01 reentrancy path): zero panic, flushes deferred tree render.
+        window.dismiss_history_popover();
+        assert!(!window.test_has_history_popover());
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_deferred_tree_render()
+        });
+
+        // 4. Switch between workspace popovers then dismiss again: zero panic.
+        let mut second_buttons = Vec::new();
+        collect_buttons_in_widget(window.tree.upcast_ref(), &mut second_buttons);
+        let second_history: Vec<gtk4::Button> = second_buttons
+            .into_iter()
+            .filter(|btn| {
+                btn.tooltip_text().as_deref() == Some(i18n::text(i18n::Key::HistoryBtn))
+            })
+            .collect();
+        window.test_show_history_popover(&second_history[0], "daily", vec![sample_entry.clone()]);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        window.test_show_history_popover(&second_history[1], "studio", vec![sample_entry]);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert!(window.test_has_history_popover());
+        window.dismiss_history_popover();
+        assert!(!window.test_has_history_popover());
+
+        let cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_worker_fifo_order_refresh_coalescing_and_ready_clears_exited() {
+    use anulus_core::{
+        HostSessionEvent,
+        agent::{
+            Adapter, AgentEvent, Capabilities, EngineSessionId, ExitOutcome, ModelProvenance,
+            SessionIdentity, SessionState,
+        },
+    };
+    use std::cell::Cell;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    run_on_test_gtk(|| {
+        // 1. Worker::call strict FIFO callback ordering.
+        let worker = worker::Worker::new();
+        let order = Rc::new(RefCell::new(Vec::<usize>::new()));
+        for idx in 1..=5 {
+            let delay_ms = match idx {
+                1 => 40,
+                2 => 20,
+                _ => 0,
+            };
+            let order_cb = order.clone();
+            worker.call(
+                move |_| {
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    idx
+                },
+                move |value| order_cb.borrow_mut().push(value),
+            );
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            order.borrow().len() == 5
+        });
+        assert_eq!(order.borrow().as_slice(), &[1, 2, 3, 4, 5]);
+
+        // 2. Window::refresh() coalesces calls arriving while `refreshing == true`.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestRefresh")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home: root.join("home"),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some() && !window.test_is_refreshing()
+        });
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = gate.clone();
+        let entered_worker = entered.clone();
+        window.worker.post(move |_| {
+            {
+                let mut e = entered_worker.0.lock().unwrap();
+                *e = true;
+                entered_worker.1.notify_all();
+            }
+            let mut open = gate_worker.0.lock().unwrap();
+            while !*open {
+                open = gate_worker.1.wait(open).unwrap();
+            }
+        });
+        {
+            let mut e = entered.0.lock().unwrap();
+            while !*e {
+                e = entered.1.wait(e).unwrap();
+            }
+        }
+
+        // First refresh queues behind the blocked worker job (`refreshing == true`).
+        window.test_trigger_refresh();
+        assert!(window.test_is_refreshing());
+        assert!(!window.test_refresh_pending());
+        // Second refresh while in-flight must set `refresh_pending == true`.
+        window.test_trigger_refresh();
+        assert!(window.test_refresh_pending());
+
+        // Write a plan task before releasing the gate so the follow-up refresh observes it.
+        std::fs::write(
+            root.join("ws/plan.yaml"),
+            "version: 1\ntasks:\n  - id: T-COAL\n    title: Coalesced Task\n",
+        )
+        .unwrap();
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_is_refreshing()
+                && !window.test_refresh_pending()
+                && window.test_overview().is_some_and(|ov| {
+                    ov.tasks.iter().any(|task| task.task_id == "T-COAL")
+                })
+        });
+
+        let cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        // 3. AgentEvent::Ready clears stale exited / abnormal_exit and re-enables composer.
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-ready-recover".into(),
+            root.join("ws"),
+            root.join("ws"),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::Exited(ExitOutcome {
+            code: Some(1),
+            signal: None,
+            group_reaped: true,
+            requested: false,
+        })));
+        assert!(view.test_is_exited());
+        assert!(view.exited_bar_visible());
+        assert!(!view.composer().input_view.is_sensitive());
+
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::Ready {
+            identity: SessionIdentity {
+                adapter: Adapter::Acp,
+                engine_session_id: EngineSessionId("ext-ready".into()),
+                model: ModelProvenance::default(),
+            },
+            capabilities: Capabilities::default(),
+        }));
+        assert!(!view.test_is_exited());
+        assert_eq!(view.test_session_state(), SessionState::Ready);
+        assert!(!view.exited_bar_visible());
+        assert!(view.composer().input_view.is_sensitive());
+        view.teardown();
+    });
+}
+
+#[test]
+fn xvfb_close_request_protects_dirty_editor_and_async_load_preserves_in_flight_edits() {
+    use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt, AlertDialogExt};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        let file_a = root.join("ws/a.txt");
+        let file_b = root.join("ws/b.txt");
+        std::fs::write(&file_a, "initial A\n").unwrap();
+        std::fs::write(&file_b, "initial B\n").unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestClose")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home: root.join("home"),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        let editor = window.test_editor().clone();
+        editor.open(location::Location {
+            path: file_a.clone(),
+            line: None,
+            col: None,
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            editor.test_document_path().is_some() && !editor.is_dirty()
+        });
+
+        // --- Part 1 (A-05): Async load of B must NOT overwrite edits made to A while load is in flight ---
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = gate.clone();
+        let entered_worker = entered.clone();
+        window.worker.post(move |_| {
+            {
+                let mut e = entered_worker.0.lock().unwrap();
+                *e = true;
+                entered_worker.1.notify_all();
+            }
+            let mut open = gate_worker.0.lock().unwrap();
+            while !*open {
+                open = gate_worker.1.wait(open).unwrap();
+            }
+        });
+        {
+            let mut e = entered.0.lock().unwrap();
+            while !*e {
+                e = entered.1.wait(e).unwrap();
+            }
+        }
+
+        // Start loading B while A is still clean (confirm_discard passes immediately and queues load on worker).
+        editor.open(location::Location {
+            path: file_b.clone(),
+            line: None,
+            col: None,
+        });
+        // User edits A while B's disk read is still in flight on the worker.
+        editor.test_set_buffer_text("edited A in flight\n");
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert!(editor.is_dirty());
+
+        // Release worker so B finishes loading.
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_some()
+        });
+        // Buffer MUST still hold the in-flight edit to A (NOT overwritten by B!).
+        assert_eq!(editor.test_value(), "edited A in flight\n");
+        assert!(editor.is_dirty());
+        let discard_dialog = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("discard alert dialog");
+        assert_eq!(
+            discard_dialog.heading().as_deref(),
+            Some(i18n::text(i18n::Key::DiscardTitle))
+        );
+        // Cancel discard dialog -> edits stay intact.
+        discard_dialog.emit_by_name::<()>("response", &[&"cancel"]);
+        discard_dialog.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_none()
+        });
+        assert_eq!(editor.test_value(), "edited A in flight\n");
+        assert!(editor.is_dirty());
+
+        // --- Part 2 (A-04 / B-49): Idle close request with dirty editor shows 3-way dialog ---
+        let stopped: bool = window.widget.emit_by_name("close-request", &[]);
+        assert!(stopped, "close-request must be intercepted");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_some()
+        });
+        assert!(window.test_is_closing());
+        let close_dialog = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("close alert dialog");
+        assert_eq!(
+            close_dialog.body().as_str(),
+            i18n::text(i18n::Key::CloseUnsavedMessage)
+        );
+        assert!(close_dialog.has_response("cancel"));
+        assert!(close_dialog.has_response("discard"));
+        assert!(close_dialog.has_response("save"));
+
+        // Cancel resets closing = false and preserves dirty edits, allowing close to be triggered again.
+        close_dialog.emit_by_name::<()>("response", &[&"cancel"]);
+        close_dialog.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_none() && !window.test_is_closing()
+        });
+        assert!(editor.is_dirty());
+        assert_eq!(editor.test_value(), "edited A in flight\n");
+
+        // Trigger close again while file A has an external modification: save detects conflict,
+        // resets closing = false, preserves dirty buffer, and surfaces conflict banner.
+        std::fs::write(&file_a, "external conflict\n").unwrap();
+        let stopped_conflict: bool = window.widget.emit_by_name("close-request", &[]);
+        assert!(stopped_conflict);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_some()
+        });
+        let conflict_close_dialog = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("conflict close alert dialog");
+        conflict_close_dialog.emit_by_name::<()>("response", &[&"save"]);
+        conflict_close_dialog.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            editor.test_banner_visible() && !window.test_is_closing()
+        });
+        assert!(editor.is_dirty());
+        assert_eq!(editor.test_value(), "edited A in flight\n");
+
+        // Restore disk content to match original so save succeeds, trigger close again and choose "save".
+        std::fs::write(&file_a, "initial A\n").unwrap();
+        let stopped2: bool = window.widget.emit_by_name("close-request", &[]);
+        assert!(stopped2);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_some()
+        });
+        let close_dialog2 = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("second close alert dialog");
+        close_dialog2.emit_by_name::<()>("response", &[&"save"]);
+        close_dialog2.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !editor.is_dirty()
+                && std::fs::read_to_string(&file_a).ok().as_deref() == Some("edited A in flight\n")
+        });
+        assert_eq!(
+            std::fs::read_to_string(&file_a).unwrap(),
+            "edited A in flight\n"
+        );
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_chat_submit_rejection_draft_recovery_and_bounded_transcript_save_dirty_state() {
+    use anulus_core::{
+        HistorySessionStatus, HostSessionEvent, ProtocolKind, Role, SessionHistoryEntry,
+        TurnOrigin,
+        agent::{AgentEvent, TurnId},
+        config::Config,
+        orchestrator::HostOptions,
+    };
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Pre-seed one valid session history record so save_session_transcript_bounded succeeds for it.
+        let seeded_id = "sess-bounded-ok";
+        let seeded_dir = data_dir.join("sessions").join(seeded_id);
+        std::fs::create_dir_all(&seeded_dir).unwrap();
+        let seeded_meta = SessionHistoryEntry {
+            format: 1,
+            session_id: seeded_id.into(),
+            workspace: "daily".into(),
+            role: Role::L1,
+            engine: "primary".into(),
+            adapter: ProtocolKind::Acp,
+            external_session_id: Some("ext-bounded".into()),
+            label: None,
+            title: "Bounded".into(),
+            model: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            status: HistorySessionStatus::Exited,
+            has_transcript: false,
+        };
+        std::fs::write(
+            seeded_dir.join("meta.json"),
+            serde_json::to_string_pretty(&seeded_meta).unwrap(),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new(
+            "test-host",
+            std::path::PathBuf::from("/bin/true"),
+            root.to_path_buf(),
+        )
+        .with_data_dir(data_dir.clone());
+        let host = std::sync::Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
+
+        // 1. Over-limit (>8 MiB) transcript succeeds through save_session_transcript_bounded with truncation.
+        let backend_direct = worker::Backend {
+            host: Some(host.clone()),
+            config_path: config_path.clone(),
+        };
+        let huge_payload = "x".repeat(9 * 1024 * 1024);
+        let huge_json = serde_json::json!({
+            "version": 1,
+            "entries": [
+                { "kind": "user", "text": huge_payload },
+                { "kind": "user", "text": "tail-kept" }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            backend_direct
+                .save_session_transcript_bounded(seeded_id, &huge_json)
+                .unwrap(),
+            Some(true)
+        );
+        let saved_json = host.load_session_transcript(seeded_id).unwrap().unwrap();
+        assert!(saved_json.len() <= 8 * 1024 * 1024);
+        assert!(saved_json.contains("tail-kept"));
+
+        // Attach host to worker for ChatSessionView tests.
+        let worker = worker::Worker::new();
+        let ready_flag = Rc::new(Cell::new(false));
+        {
+            let host_clone = host.clone();
+            let cfg_clone = config_path.clone();
+            let ready_flag = ready_flag.clone();
+            worker.call(
+                move |state| {
+                    state.host = Some(host_clone);
+                    state.config_path = cfg_clone;
+                },
+                move |()| ready_flag.set(true),
+            );
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            ready_flag.get()
+        });
+
+        // 2. A-06: Submit rejection restores draft into empty composer, or preserves user's new draft with toast.
+        let toasts = Rc::new(RefCell::new(Vec::<String>::new()));
+        let mut cbs = chat::ChatSessionCallbacks::noop();
+        cbs.on_toast = Rc::new({
+            let toasts = toasts.clone();
+            move |msg| toasts.borrow_mut().push(msg)
+        });
+        let view_fail = chat::ChatSessionView::new(
+            &worker,
+            "sess-unknown-for-error".into(),
+            ws.clone(),
+            ws.clone(),
+            cbs,
+        );
+        view_fail.handle_submit_rejected(
+            "需要恢复的原始草稿",
+            "invalid protocol input: message exceeds 128 KiB limit",
+        );
+        assert_eq!(view_fail.composer().text(), "需要恢复的原始草稿");
+        assert_eq!(
+            view_fail.composer().input_view.buffer().cursor_position(),
+            "需要恢复的原始草稿".chars().count() as i32
+        );
+        assert!(view_fail.error_banner_visible());
+        assert_eq!(
+            view_fail.error_banner_text(),
+            i18n::text(i18n::Key::ChatErrMessageTooLong)
+        );
+        assert!(toasts.borrow().is_empty());
+
+        // When user has already typed a new draft, do NOT overwrite it and emit preserved toast.
+        view_fail.composer().set_text_and_focus_end("用户新写的草稿");
+        view_fail.handle_submit_rejected("旧失败草稿", "cannot enqueue turn: full inbox");
+        assert_eq!(view_fail.composer().text(), "用户新写的草稿");
+        assert_eq!(
+            toasts.borrow().last().map(String::as_str),
+            Some(i18n::text(i18n::Key::ChatDraftPreservedToast))
+        );
+
+        // 3. A-13: Transcript save failure preserves transcript_dirty = true and surfaces non-silent error banner.
+        view_fail.apply_event(HostSessionEvent::TurnSubmitted {
+            turn: TurnId(1),
+            text: "触发失败落盘".into(),
+            origin: TurnOrigin::User,
+        });
+        assert!(view_fail.test_transcript_dirty());
+        view_fail.test_persist_transcript();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            view_fail.error_banner_text() == i18n::text(i18n::Key::ChatTranscriptSaveError)
+        });
+        assert!(view_fail.test_transcript_dirty());
+        assert!(view_fail.error_banner_visible());
+        assert!(!view_fail.retry_banner_button().is_visible());
+        view_fail.teardown();
+
+        // 4. A-13: Transcript save success clears dirty when version matches, and stays dirty if edited in flight.
+        let view_ok = chat::ChatSessionView::new(
+            &worker,
+            seeded_id.into(),
+            ws.clone(),
+            ws.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        view_ok.apply_event(HostSessionEvent::TurnSubmitted {
+            turn: TurnId(1),
+            text: "正常落盘记录".into(),
+            origin: TurnOrigin::User,
+        });
+        assert!(view_ok.test_transcript_dirty());
+        view_ok.test_persist_transcript();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !view_ok.test_transcript_dirty()
+        });
+        // Now trigger another save and bump transcript_version in flight -> dirty MUST stay true.
+        view_ok.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+            turn: TurnId(1),
+            item: anulus_core::agent::ItemId(1),
+            text: "追加内容".into(),
+        }));
+        assert!(view_ok.test_transcript_dirty());
+        view_ok.test_persist_transcript();
+        view_ok.test_mark_transcript_dirty();
+        pump_gtk_for(std::time::Duration::from_millis(80));
+        assert!(
+            view_ok.test_transcript_dirty(),
+            "stale save completion must not clear newer dirty edits"
+        );
+        view_ok.teardown();
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+    });
+}
