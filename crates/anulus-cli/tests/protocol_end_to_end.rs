@@ -331,7 +331,7 @@ fn undelivered_verify_batch_receipt_is_recovered_and_acknowledged_in_scope() {
 #[test]
 fn single_outcome_is_retained_and_l1_receives_first_turn_context() {
     let fixture = Fixture::with_history(true);
-    let result = fixture.dispatch("SINGLE", json!({"auto_verify": false}));
+    let result = fixture.dispatch("RECEIPT", json!({"auto_verify": false}));
     assert_eq!(result["ok"], true, "{result}");
     let child = id(&result, "session_id");
     let job = id(&result, "job_id");
@@ -341,7 +341,7 @@ fn single_outcome_is_retained_and_l1_receives_first_turn_context() {
     fs::write(
         fixture
             .root()
-            .join(format!("evidence/SINGLE-v1/release-{job}")),
+            .join(format!("evidence/RECEIPT-v1/release-{job}")),
         "",
     )
     .unwrap();
@@ -356,7 +356,7 @@ fn single_outcome_is_retained_and_l1_receives_first_turn_context() {
     });
     assert_eq!(receipt.batch_id, None);
     assert_eq!(receipt.role, Role::L3);
-    assert_eq!(receipt.task_id, "SINGLE");
+    assert_eq!(receipt.task_id, "RECEIPT");
     assert_eq!(receipt.status, "delivered");
 
     let l1 = fixture

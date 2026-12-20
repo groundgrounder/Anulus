@@ -182,6 +182,10 @@ fn ffi_overview_exposes_redacted_receipts_and_dismisses_them() {
         .unwrap();
     assert!(host.overview().unwrap().undelivered_receipts.is_empty());
     assert!(
+        host.dismiss_undelivered_receipt("receipt-ffi".into())
+            .is_err()
+    );
+    assert!(
         host.dismiss_undelivered_receipt("receipt-unknown".into())
             .is_err()
     );

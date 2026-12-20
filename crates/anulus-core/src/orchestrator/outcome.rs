@@ -7,7 +7,7 @@ use crate::{
     ledger::{HeaderKind, LightHeader, ensure_light_header},
     routing::{UNKNOWN_FAMILY, select_verify_candidate},
 };
-use anulus_agent::TurnStatus;
+use anulus_agent::{SessionState, TurnStatus};
 
 impl State {
     pub(super) fn outcome(&mut self, identity: &Identity, request: Outcome) -> Result<Value> {
@@ -586,7 +586,7 @@ impl State {
             );
             if self.notify(&key.0, message.clone()) {
                 self.batches.get_mut(&key).unwrap().notified = true;
-            } else if !self.registry.contains(&key.0) && self.receipt_callers.contains_key(&key.0) {
+            } else if self.caller_closed(&key.0) && self.receipt_callers.contains_key(&key.0) {
                 let receipts = self.batches[&key]
                     .members
                     .iter()
@@ -676,7 +676,7 @@ impl State {
         if let Some(role) = role {
             let envelope = outcome_envelope(job, result, &self.skill_path(role));
             if !self.notify(&job.caller_session, envelope.clone())
-                && !self.registry.contains(&job.caller_session)
+                && self.caller_closed(&job.caller_session)
                 && self.receipt_callers.contains_key(&job.caller_session)
             {
                 let receipts = self
@@ -685,6 +685,16 @@ impl State {
                 self.retain_receipts(receipts);
             }
         }
+    }
+
+    fn caller_closed(&self, session_id: &str) -> bool {
+        !self.registry.contains(session_id)
+            || self.protocols.get(session_id).is_none_or(|protocol| {
+                matches!(
+                    protocol.overview().state,
+                    SessionState::Closing | SessionState::Exited
+                ) || protocol.exit().is_some()
+            })
     }
 
     fn retain_receipts(&mut self, receipts: Result<Vec<UndeliveredReceipt>>) {
@@ -698,7 +708,7 @@ impl State {
         match self.enqueue_message(session_id, envelope, TurnOrigin::Receipt) {
             Ok(()) => true,
             Err(error) => {
-                if self.protocols.contains_key(session_id) {
+                if !self.caller_closed(session_id) {
                     self.diagnostics
                         .insert(session_id.into(), error.to_string());
                 }

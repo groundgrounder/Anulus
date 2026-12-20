@@ -333,6 +333,9 @@ struct AnulusCoreSmokeTests {
         try host.dismissUndeliveredReceipt(receiptId: pending.receiptId)
         #expect(try host.overview().undeliveredReceipts.isEmpty)
         #expect(throws: AnulusFfiError.self) {
+            try host.dismissUndeliveredReceipt(receiptId: pending.receiptId)
+        }
+        #expect(throws: AnulusFfiError.self) {
             try host.dismissUndeliveredReceipt(receiptId: "receipt-unknown")
         }
     }
