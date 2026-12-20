@@ -1138,6 +1138,12 @@ impl Editor {
     pub fn test_document_path(&self) -> Option<PathBuf> {
         self.document.borrow().as_ref().map(|doc| doc.path.clone())
     }
+
+    #[cfg(test)]
+    pub fn test_cursor_line(&self) -> usize {
+        let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        iter.line().max(0) as usize + 1
+    }
 }
 
 pub fn preview_kind(path: &Path) -> Option<PreviewKind> {

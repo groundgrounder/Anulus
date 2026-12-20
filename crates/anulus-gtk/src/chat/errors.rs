@@ -1,14 +1,64 @@
 use crate::i18n::{Key, text};
-use anulus_core::agent::{ErrorCode, RuntimeError};
+use anulus_core::{
+    agent::{ErrorCode, RuntimeError},
+    orchestrator::RuntimeOutputFilter,
+};
+
+const INLINE_DETAIL_MAX_CHARS: usize = 160;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalizedError {
     pub message: &'static str,
+    pub inline_detail: Option<String>,
     pub technical_detail: String,
     pub retryable: bool,
 }
 
-pub fn localize_runtime_error(error: &RuntimeError) -> LocalizedError {
+impl LocalizedError {
+    pub fn display_text(&self) -> String {
+        match self
+            .inline_detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+        {
+            Some(detail) => format!("{} · {detail}", self.message),
+            None => self.message.to_owned(),
+        }
+    }
+}
+
+pub fn sanitize_detail_summary(
+    raw: Option<&str>,
+    filter: Option<&RuntimeOutputFilter>,
+) -> Option<String> {
+    let raw = raw?;
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let filtered = match filter {
+        Some(filter) => filter.text(collapsed),
+        None => collapsed,
+    };
+    let redacted = crate::worker::sanitize_credentials_in_error(filtered);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > INLINE_DETAIL_MAX_CHARS {
+        let mut prefix: String = trimmed.chars().take(INLINE_DETAIL_MAX_CHARS - 1).collect();
+        prefix.push('…');
+        Some(prefix)
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+pub fn localize_runtime_error_with_filter(
+    error: &RuntimeError,
+    filter: Option<&RuntimeOutputFilter>,
+) -> LocalizedError {
     let (key, retryable) = if error.stage == "codex_network" {
         (Key::ChatErrNetwork, true)
     } else {
@@ -26,14 +76,28 @@ pub fn localize_runtime_error(error: &RuntimeError) -> LocalizedError {
             ErrorCode::ApprovalExpired => (Key::ChatErrApprovalExpired, false),
         }
     };
+    let raw_full = error.to_string();
+    let filtered_full = match filter {
+        Some(filter) => filter.text(raw_full),
+        None => raw_full,
+    };
     LocalizedError {
         message: text(key),
-        technical_detail: crate::worker::sanitize_credentials_in_error(error.to_string()),
+        inline_detail: sanitize_detail_summary(error.detail.as_deref(), filter),
+        technical_detail: crate::worker::sanitize_credentials_in_error(filtered_full),
         retryable,
     }
 }
 
-pub fn localize_host_error(raw: &str) -> LocalizedError {
+#[cfg(test)]
+pub fn localize_runtime_error(error: &RuntimeError) -> LocalizedError {
+    localize_runtime_error_with_filter(error, None)
+}
+
+pub fn localize_host_error_with_filter(
+    raw: &str,
+    filter: Option<&RuntimeOutputFilter>,
+) -> LocalizedError {
     let lower = raw.to_ascii_lowercase();
     let compact = lower.replace('_', "");
     let (key, retryable) = if compact.contains("errworkspacelocked") {
@@ -106,9 +170,19 @@ pub fn localize_host_error(raw: &str) -> LocalizedError {
     } else {
         (Key::ChatErrGeneric, true)
     };
+    let filtered = match filter {
+        Some(filter) => filter.text(raw.to_owned()),
+        None => raw.to_owned(),
+    };
     LocalizedError {
         message: text(key),
-        technical_detail: crate::worker::sanitize_credentials_in_error(raw.to_owned()),
+        inline_detail: None,
+        technical_detail: crate::worker::sanitize_credentials_in_error(filtered),
         retryable,
     }
+}
+
+#[cfg(test)]
+pub fn localize_host_error(raw: &str) -> LocalizedError {
+    localize_host_error_with_filter(raw, None)
 }

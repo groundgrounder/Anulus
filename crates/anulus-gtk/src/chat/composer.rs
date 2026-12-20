@@ -12,11 +12,19 @@ use libadwaita as adw;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    path::PathBuf,
+    fs::{self, DirBuilder, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+static PASTED_IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const NARROW_WIDTH_THRESHOLD: i32 = 420;
 const MODEL_SEARCH_THRESHOLD: usize = 10;
@@ -359,6 +367,23 @@ impl ChatComposer {
                     }
                     return (this.callbacks.on_escape)(key, mods);
                 }
+                let paste_extra_mods = gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::META_MASK
+                    | gdk::ModifierType::HYPER_MASK;
+                if matches!(key, gdk::Key::v | gdk::Key::V)
+                    && mods.contains(gdk::ModifierType::CONTROL_MASK)
+                    && !mods.intersects(paste_extra_mods)
+                {
+                    if this.enabled.get() && !this.ime_preediting.get() {
+                        let clipboard = this.input_view.clipboard();
+                        if this.paste_from_clipboard(&clipboard) {
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                    return glib::Propagation::Proceed;
+                }
                 if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
                     return glib::Propagation::Proceed;
                 }
@@ -379,6 +404,20 @@ impl ChatComposer {
             }
         ));
         self.input_view.add_controller(keys);
+
+        self.input_view.connect_paste_clipboard(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |view| {
+                if !this.enabled.get() {
+                    return;
+                }
+                let clipboard = view.clipboard();
+                if this.paste_from_clipboard(&clipboard) {
+                    view.stop_signal_emission_by_name("paste-clipboard");
+                }
+            }
+        ));
 
         self.send_stop_btn.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
@@ -513,6 +552,10 @@ impl ChatComposer {
 
     pub fn insert_files(&self, files: &gdk::FileList) -> bool {
         let paths: Vec<PathBuf> = files.files().iter().filter_map(gio::File::path).collect();
+        self.insert_paths(&paths)
+    }
+
+    pub fn insert_paths(&self, paths: &[PathBuf]) -> bool {
         let quoted = location::quoted_files(paths.iter().map(PathBuf::as_path));
         if quoted.is_empty() {
             return false;
@@ -531,6 +574,62 @@ impl ChatComposer {
         self.sync_state();
         self.input_view.grab_focus();
         true
+    }
+
+    pub fn insert_pasted_texture(
+        &self,
+        texture: &gdk::Texture,
+        temp_root: &Path,
+    ) -> Result<PathBuf, String> {
+        let png = texture.save_to_png_bytes();
+        let path = save_pasted_png_bytes(png.as_ref(), temp_root)?;
+        if !self.insert_paths(std::slice::from_ref(&path)) {
+            let _ = fs::remove_file(&path);
+            return Err("failed to insert pasted image path".to_owned());
+        }
+        Ok(path)
+    }
+
+    pub fn paste_from_clipboard(self: &Rc<Self>, clipboard: &gdk::Clipboard) -> bool {
+        if !self.enabled.get() {
+            return false;
+        }
+        let formats = clipboard.formats();
+        if formats.contains_type(gdk::FileList::static_type()) {
+            let weak = Rc::downgrade(self);
+            clipboard.read_value_async(
+                gdk::FileList::static_type(),
+                glib::Priority::DEFAULT,
+                gio::Cancellable::NONE,
+                move |result| {
+                    if let (Some(this), Ok(value)) = (weak.upgrade(), result)
+                        && let Ok(files) = value.get::<gdk::FileList>()
+                    {
+                        this.insert_files(&files);
+                    }
+                },
+            );
+            return true;
+        }
+        let has_plain_text = formats.contain_mime_type("text/plain")
+            || formats.contain_mime_type("text/plain;charset=utf-8")
+            || formats.contains_type(String::static_type());
+        let has_image = formats.contains_type(gdk::Texture::static_type())
+            || formats.contain_mime_type("image/png")
+            || formats.contain_mime_type("image/jpeg")
+            || formats.contain_mime_type("image/tiff")
+            || formats.contain_mime_type("image/webp")
+            || formats.contain_mime_type("image/bmp");
+        if !has_plain_text && has_image {
+            let weak = Rc::downgrade(self);
+            clipboard.read_texture_async(gio::Cancellable::NONE, move |result| {
+                if let (Some(this), Ok(Some(texture))) = (weak.upgrade(), result) {
+                    let _ = this.insert_pasted_texture(&texture, &std::env::temp_dir());
+                }
+            });
+            return true;
+        }
+        false
     }
 
     pub fn set_stage_width(&self, width: i32) {
@@ -1535,4 +1634,53 @@ fn wrap_popover_scroll(child: &gtk4::Box, min_width: i32, max_height: i32) -> gt
         .max_content_width(POPOVER_MAX_CONTENT_WIDTH)
         .child(child)
         .build()
+}
+
+pub fn save_pasted_png_bytes(bytes: &[u8], temp_root: &Path) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("empty image payload".to_owned());
+    }
+    let dir = temp_root.join("anulus-pasted-images");
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err("pasted image directory is invalid".to_owned());
+            }
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|err| err.to_string())?;
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| dur.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = PASTED_IMAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("pasted-{millis}-{pid}-{seq}.png"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&path);
+                    return Err(err.to_string());
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("could not allocate unique pasted image file".to_owned())
 }
