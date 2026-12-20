@@ -10,6 +10,7 @@ use std::{
 
 const ENGINE_VALUE: &str = "offline-engine-secret";
 const PROXY_URL: &str = "http://offline-user:offline-proxy-secret@127.0.0.1:9";
+const FALLBACK_PROXY: &str = "http://fallback-user:fallback-password@127.0.0.1:9";
 const WORKSPACE: &str = "area1-info-true";
 
 struct Fixture {
@@ -19,6 +20,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_proxy_rule(false, true)
+    }
+
+    fn with_proxy_rule(strict_direct: bool, enabled: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         for name in ["root", WORKSPACE, "skills", "credentials"] {
@@ -74,6 +79,7 @@ codex_approval_policy = "on-request"
 general = [{{engine = "example"}}]
 
 [proxy]
+strict_direct = {strict_direct}
 default_profile = "example"
 
 [proxy.profiles.example.env]
@@ -82,6 +88,7 @@ HTTP_PROXY = "{PROXY_URL}"
 [[proxy.rules]]
 engines = ["example"]
 profile = "example"
+enabled = {enabled}
 "#,
         );
         fs::write(root.join("config.toml"), config).unwrap();
@@ -156,22 +163,14 @@ fn finish(stream: &SessionEventStream) -> Vec<HostSessionEventInfo> {
 }
 
 #[test]
-fn lifecycle_controls_approvals_queue_and_history_survive_reopen() {
-    let fixture = Fixture::new();
+fn inherited_proxy_applies_only_in_inherit_mode_and_can_be_cleared() {
+    let fixture = Fixture::with_proxy_rule(false, false);
     let host = fixture.host();
-    let bus = host.bus_address().unwrap();
-    let socket = Path::new(bus.strip_prefix("unix://").unwrap());
-    assert!(socket.exists());
-    assert!(!host.has_active_sessions());
-    assert_eq!(host.choices().unwrap().engines, ["example", "review"]);
-    let session = host.open_session(Fixture::request()).unwrap();
-    assert!(
-        host.set_inherited_proxy_env(HashMap::from([(
-            "HTTPS_PROXY".into(),
-            "http://system-proxy.invalid".into()
-        ),]))
-            .is_ok()
-    );
+    let fallback = HashMap::from([
+        ("HTTP_PROXY".into(), FALLBACK_PROXY.into()),
+        ("NO_PROXY".into(), "fallback-only.invalid".into()),
+    ]);
+    host.set_inherited_proxy_env(fallback.clone()).unwrap();
     for invalid in [
         HashMap::from([("PATH".into(), "/tmp".into())]),
         HashMap::from([("ANULUS_SECRET".into(), "hidden".into())]),
@@ -182,7 +181,111 @@ fn lifecycle_controls_approvals_queue_and_history_survive_reopen() {
             Err(AnulusFfiError::Invalid { .. })
         ));
     }
-    assert!(host.set_inherited_proxy_env(HashMap::new()).is_ok());
+    let open = |fixture: &Fixture, host: &AnulusHostHandle, proxy_override| {
+        let request = SessionRequestInput {
+            proxy_override,
+            ..Fixture::request()
+        };
+        let session = host.open_session(request).unwrap();
+        wait_state(host, &session, SessionStateInfo::Ready);
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(
+                fixture
+                    .root
+                    .join("credentials")
+                    .join(format!("{session}.ready")),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let inherited = open(&fixture, &host, ProxyOverrideInput::FollowRules);
+    assert!(inherited["proxy"].as_str() == Some(FALLBACK_PROXY));
+    assert_eq!(inherited["fallback_bypass"].as_bool(), Some(true));
+
+    for (override_mode, expected) in [
+        (ProxyOverrideInput::ForceDisable, None),
+        (
+            ProxyOverrideInput::ForceEnable {
+                profile: Some("example".into()),
+            },
+            Some(PROXY_URL),
+        ),
+    ] {
+        let environment = open(&fixture, &host, override_mode);
+        assert!(environment["proxy"].as_str() == expected);
+        assert_eq!(environment["fallback_bypass"].as_bool(), Some(false));
+    }
+
+    host.set_inherited_proxy_env(HashMap::new()).unwrap();
+    let cleared = open(&fixture, &host, ProxyOverrideInput::FollowRules);
+    assert!(cleared["proxy"].as_str() == std::env::var("HTTP_PROXY").ok().as_deref());
+    assert_eq!(cleared["fallback_bypass"].as_bool(), Some(false));
+    host.close_host();
+
+    let strict_fixture = Fixture::with_proxy_rule(true, false);
+    let strict_host = strict_fixture.host();
+    strict_host.set_inherited_proxy_env(fallback).unwrap();
+    let direct = open(
+        &strict_fixture,
+        &strict_host,
+        ProxyOverrideInput::FollowRules,
+    );
+    assert!(direct["proxy"].is_null());
+    assert_eq!(direct["fallback_bypass"].as_bool(), Some(false));
+    strict_host.close_host();
+}
+
+#[test]
+fn ffi_redacts_subagent_and_plan_metadata() {
+    let fixture = Fixture::with_proxy_rule(false, false);
+    let host = fixture.host();
+    host.set_inherited_proxy_env(HashMap::from([(
+        "HTTP_PROXY".into(),
+        FALLBACK_PROXY.into(),
+    )]))
+    .unwrap();
+    let session = host
+        .resume_session(Fixture::request(), "prior-session".into())
+        .unwrap();
+    let stream = host.subscribe_session_events(session.clone()).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Ready);
+    let expected = SubagentInfo {
+        action: "run".into(),
+        role: Some("reviewer".into()),
+        agent_type: Some("Review".into()),
+        agent_id: Some("agent-[redacted]".into()),
+        prompt: Some("Review [redacted] via [redacted]".into()),
+        agent_status: Some("completed".into()),
+    };
+    let replay = host.session_replayed_entries(session.clone()).unwrap();
+    assert!(replay.iter().any(
+        |entry| entry.title.as_deref() == Some("Subagent · reviewer")
+            && entry.subagent.as_ref() == Some(&expected)
+    ));
+    host.submit_turn(session, "FFI_METADATA".into()).unwrap();
+    let events = finish(&stream);
+    assert!(events.iter().any(|event| matches!(event, HostSessionEventInfo::ToolUpdated { update }
+        if update.title.as_deref() == Some("Subagent · reviewer") && update.subagent.as_ref() == Some(&expected))));
+    assert!(events.iter().any(|event| matches!(event, HostSessionEventInfo::PlanUpdated { turn_id, explanation, entries }
+        if *turn_id > 0 && explanation.as_deref() == Some("Review [redacted]")
+            && entries == &[
+                PlanEntryInfo { content: "Check route [redacted]".into(), status: PlanEntryStatusInfo::InProgress },
+                PlanEntryInfo { content: "Read report".into(), status: PlanEntryStatusInfo::Completed },
+            ])));
+    host.close_host();
+}
+
+#[test]
+fn lifecycle_controls_approvals_queue_and_history_survive_reopen() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let bus = host.bus_address().unwrap();
+    let socket = Path::new(bus.strip_prefix("unix://").unwrap());
+    assert!(socket.exists());
+    assert!(!host.has_active_sessions());
+    assert_eq!(host.choices().unwrap().engines, ["example", "review"]);
+    let session = host.open_session(Fixture::request()).unwrap();
     let stream = host.subscribe_session_events(session.clone()).unwrap();
     let mut observed = stream.initial_events();
     assert!(stream.initial_events().is_empty());

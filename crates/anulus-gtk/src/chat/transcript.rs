@@ -113,12 +113,7 @@ pub fn from_replayed_entries(replayed: &[ReplayedEntry]) -> Vec<TranscriptEntry>
                     Some(item.content.join("\n"))
                 };
                 slot.tools.push(TranscriptTool {
-                    title: item
-                        .subagent
-                        .as_ref()
-                        .and_then(|info| info.role.as_deref().or(info.agent_type.as_deref()))
-                        .map(|name| format!("Subagent · {name}"))
-                        .or_else(|| item.title.clone()),
+                    title: item.title.clone(),
                     kind: item.tool_kind.clone(),
                     status: item.status.clone(),
                     output,

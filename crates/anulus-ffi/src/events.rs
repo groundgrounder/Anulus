@@ -1,6 +1,6 @@
 use crate::{
     ApprovalDispositionInfo, ApprovalOptionKindInfo, CapabilitiesInfo, QueuedUserTurnInfo,
-    SessionControlsInfo, SubagentInfoInfo, TurnOriginInfo, TurnStatusInfo, TurnUsageInfo,
+    SessionControlsInfo, SubagentInfo, TurnOriginInfo, TurnStatusInfo, TurnUsageInfo,
     scrub::scrub_json,
 };
 use anulus_core::{
@@ -45,7 +45,7 @@ pub struct ToolUpdateInfo {
     pub status: Option<String>,
     pub structured_content: Vec<String>,
     pub content: Vec<String>,
-    pub subagent: Option<SubagentInfoInfo>,
+    pub subagent: Option<SubagentInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -210,14 +210,9 @@ impl HostSessionEventInfo {
                             .into_iter()
                             .map(|data| scrub_json(data.0, filter))
                             .collect(),
-                        subagent: update.subagent.map(|info| SubagentInfoInfo {
-                            action: filter.text(info.action),
-                            role: info.role.map(|text| filter.text(text)),
-                            agent_type: info.agent_type.map(|text| filter.text(text)),
-                            agent_id: info.agent_id.map(|text| filter.text(text)),
-                            prompt: info.prompt.map(|text| filter.text(text)),
-                            agent_status: info.agent_status.map(|text| filter.text(text)),
-                        }),
+                        subagent: update
+                            .subagent
+                            .map(|info| SubagentInfo::from_core(info, filter)),
                     },
                 },
                 AgentEvent::PlanUpdated {

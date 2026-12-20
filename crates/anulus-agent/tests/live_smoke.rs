@@ -47,7 +47,7 @@ fn smoke(adapter: Adapter, command_key: &str, args_key: &str) {
     let session = AgentRuntime::new()
         .with_timeouts(Timeouts {
             first_response: Duration::from_secs(90),
-            turn: Duration::from_secs(120),
+            turn: Some(Duration::from_secs(120)),
             ..Timeouts::default()
         })
         .start(SessionConfig {

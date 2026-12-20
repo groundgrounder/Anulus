@@ -1049,7 +1049,11 @@ impl Worker {
         }
         let active = self.active.as_ref().unwrap();
         let now = self.clock.now();
-        let stage = if now.duration_since(active.started) >= self.timeouts.turn {
+        let stage = if self
+            .timeouts
+            .turn
+            .is_some_and(|limit| now.duration_since(active.started) >= limit)
+        {
             "turn"
         } else if active.approvals.is_empty() {
             if now.duration_since(active.last_activity) >= self.timeouts.turn_idle {
@@ -1522,7 +1526,6 @@ impl Worker {
     }
 
     fn terminate(&mut self, requested: bool, error: Option<RuntimeError>) {
-        let was_ready = self.state() == SessionState::Ready;
         self.set_state(SessionState::Closing);
         let mut close_result = Ok(());
         let reported_timeout = self.timeout_stage().is_some();
@@ -1545,7 +1548,7 @@ impl Worker {
         if requested && self.caps.close_session && self.identity.is_some() {
             close_result = self.close_protocol().and(close_result);
         }
-        if !was_ready {
+        if self.identity.is_none() {
             self.timeouts.exit_grace = Duration::from_millis(20);
             self.timeouts.term_grace = Duration::from_millis(60);
         }

@@ -564,30 +564,99 @@ fn codex_network_failures_are_classified_and_duplicate_errors_are_suppressed() {
 }
 
 #[test]
-fn codex_retry_notice_is_silent_and_refreshes_turn_activity() {
+fn codex_failed_turn_reports_its_own_classified_error() {
     let (session, peer) = codex();
+    for (id, remote, stage, detail) in [
+        (
+            "typed-network",
+            json!({"codexErrorInfo":{"type":"ResponseStreamDisconnected"},"message":"upstream failed"}),
+            "codex_network",
+            "upstream failed",
+        ),
+        (
+            "message-network",
+            json!({"message":"connection reset"}),
+            "codex_network",
+            "connection reset",
+        ),
+        (
+            "details-network",
+            json!({"additionalDetails":"DNS lookup timed out"}),
+            "codex_network",
+            "DNS lookup timed out",
+        ),
+        (
+            "details-classification",
+            json!({"message":"request failed","additional_details":"proxy unreachable"}),
+            "codex_network",
+            "request failed",
+        ),
+        (
+            "other",
+            json!({"message":"Usage limit reached"}),
+            "codex_turn",
+            "Usage limit reached",
+        ),
+    ] {
+        let turn = started(&session, "Fail");
+        let prompt = peer.call("turn/start");
+        peer.codex_ack(&prompt, id);
+        peer.frame(json!({"method":"turn/completed","params":{
+            "threadId":"codex-engine","turn":{"id":id,"status":"failed","error":remote}
+        }}));
+        assert!(matches!(next(&session), AgentEvent::Error(error)
+            if error.stage == stage && error.detail.as_deref() == Some(detail)));
+        finished(&session, turn, TurnStatus::Failed);
+    }
+    session.close().unwrap();
+}
+
+#[test]
+fn codex_retry_notice_is_silent_and_refreshes_turn_activity() {
+    let (engine, peer) = mock(Handshake::Codex);
+    let clock = ManualClock::new();
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .with_timeouts(Timeouts {
+            turn_idle: Duration::from_secs(10),
+            ..Timeouts::default()
+        })
+        .start(config(Adapter::Codex))
+        .unwrap();
+    peer.init(Adapter::Codex, "thread/start");
+    ready(&session);
     let turn = started(&session, "retry");
     let prompt = peer.call("turn/start");
     peer.codex_ack(&prompt, "retry-turn");
+    clock.advance_by(8);
     peer.frame(json!({"method":"error","params":{
         "threadId":"codex-engine","turnId":"retry-turn","willRetry":true,
         "error":{"message":"connection reset"}
     }}));
-    assert!(
-        session
-            .events()
-            .recv_timeout(Duration::from_millis(30))
-            .is_err()
-    );
+    // A round trip for an unsupported request confirms earlier frames were
+    // processed without registering additional activity for the turn.
+    for id in ["after-retry", "past-original-deadline"] {
+        peer.frame(json!({"id":id,"method":"fixture/barrier","params":{}}));
+        assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], id);
+        assert!(
+            session
+                .events()
+                .recv_timeout(Duration::from_millis(30))
+                .is_err()
+        );
+        if id == "after-retry" {
+            clock.advance_by(4);
+        }
+    }
+    assert_eq!(session.state(), SessionState::Running);
     peer.codex_finish("retry-turn", "completed");
-    assert!(matches!(next(&session), AgentEvent::TurnFinished {
-        turn: actual, status: TurnStatus::Completed, ..
-    } if actual == turn));
+    finished(&session, turn, TurnStatus::Completed);
     session.close().unwrap();
 }
 
 #[test]
 fn acp_and_codex_plan_notifications_emit_normalized_entries() {
+    let long_text = "界".repeat(1_000);
     for adapter in [Adapter::Acp, Adapter::Codex] {
         let (session, peer) = if adapter == Adapter::Acp {
             acp()
@@ -595,20 +664,54 @@ fn acp_and_codex_plan_notifications_emit_normalized_entries() {
             codex()
         };
         let turn = started(&session, "plan");
+        let mut expected = vec![
+            PlanEntry {
+                content: "Read sources".into(),
+                status: PlanEntryStatus::InProgress,
+            },
+            PlanEntry {
+                content: "Check tests".into(),
+                status: PlanEntryStatus::Completed,
+            },
+            PlanEntry {
+                content: "界".repeat(682),
+                status: PlanEntryStatus::Pending,
+            },
+        ];
+        expected.extend((3..64).map(|index| PlanEntry {
+            content: format!("Step {index}"),
+            status: PlanEntryStatus::Pending,
+        }));
         if adapter == Adapter::Acp {
-            peer.update("acp-engine", json!({"sessionUpdate":"plan","explanation":"Inspect modules",
-                "entries":[{"content":"Read sources","status":"in_progress"},{"content":"Check tests","status":"done"}]}));
+            let mut entries = vec![
+                json!({"content":"Read sources","status":"in_progress"}),
+                json!({"content":"Check tests","status":"done"}),
+                json!({"content":long_text,"status":"pending"}),
+            ];
+            entries.extend(
+                (3..66).map(|index| json!({"content":format!("Step {index}"),"status":"pending"})),
+            );
+            peer.update(
+                "acp-engine",
+                json!({"sessionUpdate":"plan","explanation":long_text,"entries":entries}),
+            );
         } else {
             let prompt = peer.call("turn/start");
             peer.codex_ack(&prompt, "plan-turn");
+            let mut entries = vec![
+                json!({"step":"Read sources","status":"inProgress"}),
+                json!({"step":"Check tests","status":"completed"}),
+                json!({"step":long_text,"status":"pending"}),
+            ];
+            entries.extend(
+                (3..66).map(|index| json!({"step":format!("Step {index}"),"status":"pending"})),
+            );
             peer.frame(json!({"method":"turn/plan/updated","params":{"threadId":"codex-engine","turnId":"plan-turn",
-                "explanation":"Inspect modules","plan":[{"step":"Read sources","status":"inProgress"},{"step":"Check tests","status":"completed"}]}}));
+                "explanation":long_text,"plan":entries}}));
         }
         assert!(matches!(next(&session), AgentEvent::PlanUpdated {
             turn: actual, explanation: Some(explanation), entries
-        } if actual == turn && explanation == "Inspect modules"
-            && entries == [PlanEntry { content:"Read sources".into(), status:PlanEntryStatus::InProgress },
-                PlanEntry { content:"Check tests".into(), status:PlanEntryStatus::Completed }]));
+        } if actual == turn && explanation == "界".repeat(682) && entries == expected));
         if adapter == Adapter::Acp {
             let prompt = peer.call("session/prompt");
             peer.acp_finish(&prompt, "end_turn", None);
@@ -637,12 +740,15 @@ fn built_in_subagent_metadata_is_emitted_and_anulus_tools_are_excluded() {
             && update.subagent == Some(SubagentInfo { action:"run".into(), role:Some("reviewer".into()),
                 agent_type:Some("RustReview".into()), agent_id:Some("agent-42".into()),
                 prompt:Some("Review the runtime".into()), agent_status:Some("completed".into()) })));
-    peer.update(
-        "acp-engine",
-        json!({"sessionUpdate":"tool_call","toolCallId":"anulus-1",
-        "kind":"subagent","title":"anulus_dispatch","rawInput":{"role":"L3","prompt":"ignored"}}),
-    );
-    assert!(matches!(next(&session), AgentEvent::ToolUpdated(update) if update.subagent.is_none()));
+    for tool in ["anulus_dispatch", "anulus_handoff"] {
+        peer.update(
+            "acp-engine",
+            json!({"sessionUpdate":"tool_call","toolCallId":tool,
+            "kind":"subagent","title":tool,"rawInput":{"role":"L3","prompt":"ignored"}}),
+        );
+        assert!(matches!(next(&session), AgentEvent::ToolUpdated(update)
+            if update.title.as_deref() == Some(tool) && update.subagent.is_none()));
+    }
     let prompt = peer.call("session/prompt");
     peer.acp_finish(&prompt, "end_turn", None);
     finished(&session, turn, TurnStatus::Completed);
@@ -657,7 +763,8 @@ fn built_in_subagent_metadata_is_emitted_and_anulus_tools_are_excluded() {
             "prompt":"Inspect errors","receiverThreadIds":["thread-42"],
             "agentsStates":{"thread-42":{"status":"running","message":"Reading files"}}}}}));
     assert!(matches!(next(&codex), AgentEvent::ToolUpdated(update)
-        if update.subagent.as_ref().is_some_and(|info| info.action == "spawn"
+        if update.title.as_deref() == Some("Subagent spawn · Inspect errors")
+            && update.subagent.as_ref().is_some_and(|info| info.action == "spawn"
             && info.agent_id.as_deref() == Some("thread-42")
             && info.prompt.as_deref() == Some("Inspect errors"))
             && update.content.iter().any(|text| text.contains("Reading files"))));
@@ -724,6 +831,23 @@ fn control_rpc_wait_services_cancel_and_permission_changes_then_defers_commands_
 }
 
 #[test]
+fn running_session_close_uses_normal_transport_reaping_grace() {
+    let (session, peer) = acp();
+    let turn = started(&session, "close while running");
+    peer.call("session/prompt");
+    assert_eq!(session.state(), SessionState::Running);
+    session.close().unwrap();
+    peer.call("session/close");
+    assert!(matches!(next(&session), AgentEvent::TurnFinished {
+        turn: actual, status: TurnStatus::Cancelled, ..
+    } if actual == turn));
+    assert!(matches!(next(&session), AgentEvent::Exited(exit) if exit.requested));
+    let timeouts = peer.shutdown_timeouts.lock().unwrap().unwrap();
+    assert_eq!(timeouts.exit_grace, Duration::from_millis(300));
+    assert_eq!(timeouts.term_grace, Duration::from_millis(500));
+}
+
+#[test]
 fn startup_close_uses_short_transport_reaping_grace() {
     let (engine, peer) = mock(Handshake::Silent);
     let session = runtime([engine])
@@ -781,7 +905,7 @@ fn timed_acp() -> (SessionHandle, Peer, ManualClock, TurnId) {
         .with_clock(clock.clone())
         .with_timeouts(Timeouts {
             turn_idle: Duration::from_secs(10),
-            turn: Duration::from_secs(40),
+            turn: Some(Duration::from_secs(40)),
             approval: Some(Duration::from_secs(25)),
             ..Timeouts::default()
         })
@@ -812,6 +936,30 @@ fn active_output_can_continue_past_the_idle_timeout() {
     let prompt = peer.call("session/prompt");
     for _ in 0..3 {
         clock.advance_by(8);
+        activity(&session, &peer);
+    }
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn default_active_turn_continues_past_an_hour() {
+    let (engine, peer) = mock(ACP);
+    let clock = ManualClock::new();
+    assert_eq!(Timeouts::default().turn, None);
+    assert_eq!(Timeouts::default().turn_idle, Duration::from_secs(600));
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .start(config(Adapter::Acp))
+        .unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    let turn = started(&session, "Keep working");
+    let prompt = peer.call("session/prompt");
+    activity(&session, &peer);
+    for _ in 0..8 {
+        clock.advance_by(500);
         activity(&session, &peer);
     }
     peer.acp_finish(&prompt, "end_turn", None);
@@ -885,7 +1033,7 @@ fn codex_timeout_grace_starts_before_the_turn_id_is_available() {
     let session = runtime([engine])
         .with_clock(clock.clone())
         .with_timeouts(Timeouts {
-            turn: Duration::from_secs(10),
+            turn: Some(Duration::from_secs(10)),
             cancel: Duration::from_secs(5),
             ..Timeouts::default()
         })
@@ -2071,6 +2219,41 @@ fn resume_with_replay(frames: Vec<Value>) -> (SessionHandle, Peer) {
 }
 
 #[test]
+fn acp_load_replays_subagent_metadata_and_excludes_anulus_handoff() {
+    let (session, peer) = resume_with_replay(vec![
+        replay_frame(
+            "acp-engine",
+            json!({"sessionUpdate":"tool_call","toolCallId":"subagent",
+            "title":"Run invoke_subagent","kind":"other","status":"completed",
+            "rawInput":{"Role":"reviewer","TypeName":"RustReview","Prompt":"Review runtime"},
+            "rawOutput":{"conversationId":"review-1"}}),
+        ),
+        replay_frame(
+            "acp-engine",
+            json!({"sessionUpdate":"tool_call","toolCallId":"handoff",
+            "title":"anulus_handoff","kind":"subagent","rawInput":{"role":"L3","prompt":"ignored"}}),
+        ),
+    ]);
+    let entries = session.replayed_entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].title.as_deref(), Some("Subagent · reviewer"));
+    assert_eq!(
+        entries[0].subagent,
+        Some(SubagentInfo {
+            action: "run".into(),
+            role: Some("reviewer".into()),
+            agent_type: Some("RustReview".into()),
+            agent_id: Some("review-1".into()),
+            prompt: Some("Review runtime".into()),
+            agent_status: Some("completed".into()),
+        })
+    );
+    assert_eq!(entries[1].title.as_deref(), Some("anulus_handoff"));
+    assert!(entries[1].subagent.is_none());
+    peer.close_acp(&session);
+}
+
+#[test]
 fn acp_load_replays_session_text_and_merges_tool_frames_before_ready() {
     let sid = "acp-engine";
     let frames = vec![
@@ -2111,6 +2294,80 @@ fn acp_load_replays_session_text_and_merges_tool_frames_before_ready() {
     assert_eq!(entries[2].content, ["Result"]);
     assert_eq!(entries[3].text.as_deref(), Some("The answer"));
     peer.close_acp(&session);
+}
+
+#[test]
+fn codex_live_and_resumed_subagent_tools_share_readable_titles() {
+    let long_prompt = format!("Inspect\n\t{}", "界界界界界界界界界界 ".repeat(100));
+    let cases = [
+        ("spawnAgent", "spawn", json!(long_prompt)),
+        ("wait", "wait", Value::Null),
+        ("sendInput", "send", json!("Send\r\n a note")),
+        ("closeAgent", "close", Value::Null),
+    ];
+    let items = cases.each_ref().map(|(tool, action, prompt)| {
+        json!({"type":"collabAgentToolCall","id":action,"tool":tool,"prompt":prompt,
+            "receiverThreadIds":["thread-42"],
+            "agentsStates":{"thread-42":{"status":"completed","message":"Review complete"}}})
+    });
+    let (mut engine, peer) = mock(Handshake::Codex);
+    engine.opening = Some((
+        "thread/resume",
+        json!({"thread":{"id":"codex-engine","turns":[{"id":"earlier","items":items}]}}),
+        vec![],
+    ));
+    let session = runtime([engine])
+        .resume(
+            config(Adapter::Codex),
+            EngineSessionId("codex-engine".into()),
+        )
+        .unwrap();
+    peer.init(Adapter::Codex, "thread/resume");
+    ready(&session);
+    let entries = session.replayed_entries();
+    assert_eq!(entries.len(), items.len());
+    let turn = started(&session, "Inspect subagent events");
+    let prompt = peer.call("turn/start");
+    peer.codex_ack(&prompt, "current");
+    let titles = [
+        format!(
+            "Subagent spawn · Inspect {}",
+            "界界界界界界界界界界 ".repeat(5).trim_end()
+        ),
+        "Subagent wait".into(),
+        "Subagent send · Send a note".into(),
+        "Subagent close".into(),
+    ];
+    for (((item, replay), (_, action, prompt)), title) in
+        items.into_iter().zip(entries).zip(cases).zip(titles)
+    {
+        peer.frame(json!({"method":"item/completed","params":{
+            "threadId":"codex-engine","turnId":"current","item":item
+        }}));
+        let AgentEvent::ToolUpdated(live) = next(&session) else {
+            panic!("missing live subagent tool {action}");
+        };
+        assert_eq!(live.title.as_deref(), Some(title.as_str()));
+        assert_eq!(live.title, replay.title);
+        assert!(title.chars().count() <= 80 && !title.chars().any(char::is_control));
+        assert_eq!(live.content, ["thread-42: completed · Review complete"]);
+        assert_eq!(live.content, replay.content);
+        let info = live.subagent.unwrap();
+        assert_eq!(Some(&info), replay.subagent.as_ref());
+        assert_eq!(info.action, action);
+        assert_eq!(info.agent_id.as_deref(), Some("thread-42"));
+        assert_eq!(info.agent_status.as_deref(), Some("completed"));
+        match action {
+            "spawn" => assert_eq!(
+                info.prompt.as_deref(),
+                Some(&long_prompt[..long_prompt.floor_char_boundary(2048)])
+            ),
+            _ => assert_eq!(info.prompt.as_deref(), prompt.as_str()),
+        }
+    }
+    peer.codex_finish("current", "completed");
+    finished(&session, turn, TurnStatus::Completed);
+    session.close().unwrap();
 }
 
 #[test]
@@ -2506,7 +2763,7 @@ fn matching_protocol_progress_keeps_each_turn_alive() {
             .with_timeouts(Timeouts {
                 first_response: Duration::from_secs(12),
                 turn_idle: Duration::from_secs(10),
-                turn: Duration::from_secs(45),
+                turn: Some(Duration::from_secs(45)),
                 ..Timeouts::default()
             })
             .start(config(adapter))

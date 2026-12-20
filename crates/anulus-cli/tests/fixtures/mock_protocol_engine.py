@@ -158,6 +158,7 @@ def dump_credentials():
             {
                 "pid": os.getpid(),
                 "proxy": os.environ.get("HTTP_PROXY"),
+                "fallback_bypass": "fallback-only.invalid" in os.environ.get("NO_PROXY", "").split(","),
                 "cwd": os.getcwd(),
                 "role": env.get("ANULUS_ROLE"),
                 "workspace": env.get("ANULUS_WORKSPACE"),
@@ -268,6 +269,15 @@ def turn_interactive(text):
     finish()
 
 
+def ffi_subagent():
+    secret = os.environ["EXAMPLE_ENGINE_VALUE"]
+    proxy = os.environ.get("HTTP_PROXY", "unset")
+    update("tool_call", toolCallId="ffi-subagent", title="Run invoke_subagent", kind="other",
+           status="completed",
+           rawInput={"Role": "reviewer", "TypeName": "Review", "Prompt": f"Review {secret} via {proxy}"},
+           rawOutput={"conversationId": f"agent-{secret}"})
+
+
 def turn_desktop(text):
     role = env["ANULUS_ROLE"]
     if text.startswith("MCP "):
@@ -298,6 +308,12 @@ def turn_desktop(text):
                + os.environ["EXAMPLE_ENGINE_VALUE"] + " " + os.environ["HTTP_PROXY"]
                + " " + env["ANULUS_EXECUTION_CWD"])
         return
+    elif text == "FFI_METADATA" and "--ffi" in ARGS:
+        ffi_subagent()
+        update("plan", explanation=f"Review {os.environ['EXAMPLE_ENGINE_VALUE']}", entries=[
+            {"content": f"Check route {os.environ.get('HTTP_PROXY', 'unset')}", "status": "in_progress"},
+            {"content": "Read report", "status": "completed"},
+        ])
     elif text == "DEMO_PATH":
         say("请打开 src.rs:4 或 01-preview.md:9 查看源码。")
         log_desktop_turn({"text": text, "kind": "path"})
@@ -539,6 +555,8 @@ def handle(frame):
             if method == "session/load":
                 update("user_message_chunk", content={"type": "text", "text": "Prior question"})
                 update("agent_message_chunk", content={"type": "text", "text": "Prior answer"})
+                if "--ffi" in ARGS:
+                    ffi_subagent()
             if MODE == "desktop":
                 reply(frame, {
                     "sessionId": session,

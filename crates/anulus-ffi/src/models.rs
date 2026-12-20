@@ -5,8 +5,8 @@ use anulus_core::{
     SessionOverview, TaskOverview, TurnOrigin, WorkspaceOverview,
     agent::{
         ApprovalDisposition, ApprovalOptionKind, Capabilities, ModelOption, PermissionMode,
-        ReplayedEntry, ReplayedEntryKind, SessionControls, SessionState, ThoughtLevelOption,
-        TurnStatus, TurnUsage, UsageScope,
+        ReplayedEntry, ReplayedEntryKind, SessionControls, SessionState,
+        SubagentInfo as AgentSubagentInfo, ThoughtLevelOption, TurnStatus, TurnUsage, UsageScope,
     },
     engines::Observability,
     guardrails::WorkspaceLock,
@@ -516,17 +516,30 @@ pub struct ReplayedEntryInfo {
     pub title: Option<String>,
     pub status: Option<String>,
     pub content: Vec<String>,
-    pub subagent: Option<SubagentInfoInfo>,
+    pub subagent: Option<SubagentInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct SubagentInfoInfo {
+pub struct SubagentInfo {
     pub action: String,
     pub role: Option<String>,
     pub agent_type: Option<String>,
     pub agent_id: Option<String>,
     pub prompt: Option<String>,
     pub agent_status: Option<String>,
+}
+
+impl SubagentInfo {
+    pub(crate) fn from_core(info: AgentSubagentInfo, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            action: filter.text(info.action),
+            role: info.role.map(|item| filter.text(item)),
+            agent_type: info.agent_type.map(|item| filter.text(item)),
+            agent_id: info.agent_id.map(|item| filter.text(item)),
+            prompt: info.prompt.map(|item| filter.text(item)),
+            agent_status: info.agent_status.map(|item| filter.text(item)),
+        }
+    }
 }
 
 impl ReplayedEntryInfo {
@@ -543,14 +556,9 @@ impl ReplayedEntryInfo {
                 .into_iter()
                 .map(|item| filter.text(item))
                 .collect(),
-            subagent: value.subagent.map(|info| SubagentInfoInfo {
-                action: filter.text(info.action),
-                role: info.role.map(|item| filter.text(item)),
-                agent_type: info.agent_type.map(|item| filter.text(item)),
-                agent_id: info.agent_id.map(|item| filter.text(item)),
-                prompt: info.prompt.map(|item| filter.text(item)),
-                agent_status: info.agent_status.map(|item| filter.text(item)),
-            }),
+            subagent: value
+                .subagent
+                .map(|info| SubagentInfo::from_core(info, filter)),
         }
     }
 }

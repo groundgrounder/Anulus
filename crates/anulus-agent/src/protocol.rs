@@ -510,9 +510,7 @@ pub(crate) fn subagent_fields(
     )
 }
 
-pub(crate) fn subagent_tool_fields(
-    value: &Value,
-) -> Option<(Option<String>, Vec<String>, SubagentInfo)> {
+pub(crate) fn subagent_tool_fields(value: &Value) -> Option<(String, Vec<String>, SubagentInfo)> {
     let tool = value["tool"].as_str()?;
     let action = match tool {
         "spawnAgent" => "spawn".to_owned(),
@@ -563,8 +561,30 @@ pub(crate) fn subagent_tool_fields(
             .and_then(|state| state["status"].as_str())
             .and_then(|status| bounded_optional_text(Some(status), 256))
     });
+    let mut title = match tool {
+        "spawnAgent" => "Subagent spawn",
+        "wait" => "Subagent wait",
+        "sendInput" => "Subagent send",
+        "closeAgent" => "Subagent close",
+        _ => "Subagent",
+    }
+    .to_owned();
+    let mut remaining = 80 - title.len() - 3;
+    let mut separator = " · ";
+    if let Some(prompt) = prompt {
+        for word in prompt.split_whitespace() {
+            let length = word.chars().take(remaining + 1).count();
+            if length > remaining || word.chars().any(char::is_control) {
+                break;
+            }
+            title.push_str(separator);
+            title.push_str(word);
+            separator = " ";
+            remaining = remaining.saturating_sub(length + 1);
+        }
+    }
     Some((
-        prompt.and_then(|text| bounded_optional_text(Some(text), 2048)),
+        title,
         bounded_tool_text(summaries.iter().map(String::as_str)),
         info,
     ))

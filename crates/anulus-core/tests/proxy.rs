@@ -427,3 +427,90 @@ fn inherited_proxy_fallback_is_whitelisted_and_respects_engine_overrides() {
     );
     assert_eq!(direct.env[OsStr::new("HTTPS_PROXY")], None);
 }
+
+#[test]
+fn engine_proxy_unset_takes_precedence_over_inherited_proxy() {
+    let parent = BTreeMap::from([("HTTPS_PROXY".into(), "http://parent.invalid".into())]);
+    let fallback = BTreeMap::from([
+        ("HTTPS_PROXY".into(), "http://fallback.invalid".into()),
+        ("https_proxy".into(), "http://fallback.invalid".into()),
+    ]);
+    let launch = apply_proxy_to_protocol_with_inherited(
+        "agent".into(),
+        vec![],
+        &ProxyPlan::Inherit,
+        &parent,
+        BTreeMap::from([("HTTPS_PROXY".into(), None)]),
+        &fallback,
+    );
+    assert_eq!(launch.env[OsStr::new("HTTPS_PROXY")], None);
+    assert!(!launch.env.contains_key(OsStr::new("https_proxy")));
+    let (environment, _) = anulus_core::agent::build_environment(
+        &parent,
+        &launch.env,
+        &anulus_core::agent::ProxyPolicy::Follow,
+        None,
+    );
+    assert!(!environment.contains_key(OsStr::new("HTTPS_PROXY")));
+    assert!(!environment.contains_key(OsStr::new("https_proxy")));
+}
+
+#[test]
+fn enabled_proxy_ignores_fallback_and_clearing_it_restores_parent_proxy() {
+    let parent = BTreeMap::from([
+        ("HTTPS_PROXY".into(), "http://parent.invalid".into()),
+        ("NO_PROXY".into(), "parent.invalid".into()),
+    ]);
+    let mut fallback = BTreeMap::from([
+        ("HTTPS_PROXY".into(), "http://fallback.invalid".into()),
+        ("FTP_PROXY".into(), "http://fallback.invalid".into()),
+        ("NO_PROXY".into(), "fallback.invalid".into()),
+    ]);
+    let launch = |plan, fallback: &BTreeMap<OsString, OsString>| {
+        let launch = apply_proxy_to_protocol_with_inherited(
+            "agent".into(),
+            vec![],
+            &plan,
+            &parent,
+            BTreeMap::new(),
+            fallback,
+        );
+        anulus_core::agent::build_environment(
+            &parent,
+            &launch.env,
+            &anulus_core::agent::ProxyPolicy::Follow,
+            None,
+        )
+        .0
+    };
+    let enabled = launch(
+        ProxyPlan::Enabled(ProxyProfile {
+            env: BTreeMap::from([("HTTPS_PROXY".into(), "http://enabled.invalid".into())]),
+            ..ProxyProfile::default()
+        }),
+        &fallback,
+    );
+    assert_eq!(enabled[OsStr::new("HTTPS_PROXY")], "http://enabled.invalid");
+    assert!(!enabled.contains_key(OsStr::new("FTP_PROXY")));
+    assert_eq!(
+        enabled[OsStr::new("NO_PROXY")],
+        "parent.invalid,127.0.0.1,localhost,::1"
+    );
+
+    let inherited = launch(ProxyPlan::Inherit, &fallback);
+    assert_eq!(
+        inherited[OsStr::new("HTTPS_PROXY")],
+        "http://fallback.invalid"
+    );
+    fallback.clear();
+    let cleared = launch(ProxyPlan::Inherit, &fallback);
+    assert_eq!(
+        cleared[OsStr::new("HTTPS_PROXY")],
+        parent[OsStr::new("HTTPS_PROXY")]
+    );
+    assert!(!cleared.contains_key(OsStr::new("FTP_PROXY")));
+    assert_eq!(
+        cleared[OsStr::new("NO_PROXY")],
+        "parent.invalid,127.0.0.1,localhost,::1"
+    );
+}

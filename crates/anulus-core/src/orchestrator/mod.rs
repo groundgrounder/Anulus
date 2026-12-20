@@ -459,7 +459,7 @@ impl AnulusHost {
             timeouts.turn_idle = Duration::from_secs(seconds);
         }
         if let Some(seconds) = config.turn_timeout_sec {
-            timeouts.turn = Duration::from_secs(seconds);
+            timeouts.turn = Some(Duration::from_secs(seconds));
         }
         let state = Arc::new(Mutex::new(State {
             config,

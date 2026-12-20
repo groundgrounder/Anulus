@@ -110,6 +110,8 @@ pub(super) fn updates(method: &str, params: &Value) -> RuntimeResult<Vec<Update>
                     &failure["codexErrorInfo"]
                 };
                 let detail = crate::wire::error_text(&failure["message"])
+                    .or_else(|| crate::wire::error_text(&failure["additionalDetails"]))
+                    .or_else(|| crate::wire::error_text(&failure["additional_details"]))
                     .or_else(|| crate::wire::error_text(info))
                     .or_else(|| crate::wire::error_text(failure))
                     .map(str::to_owned)
@@ -168,9 +170,7 @@ pub(crate) fn tool_fields(value: &Value) -> Option<ToolFields> {
         "commandExecution" => string(&value["command"]),
         "fileChange" => file_change_title(value),
         "mcpToolCall" | "dynamicToolCall" => string(&value["tool"]),
-        "collabAgentToolCall" => value["tool"]
-            .as_str()
-            .map(|tool| format!("Subagent {tool}")),
+        "collabAgentToolCall" => None,
         "webSearch" => string(&value["query"]),
         _ => return None,
     };
@@ -194,7 +194,7 @@ pub(crate) fn tool_fields(value: &Value) -> Option<ToolFields> {
     let subagent = if kind == "collabAgentToolCall" {
         let (action_title, summaries, info) = super::subagent_tool_fields(value)?;
         content.extend(summaries);
-        title = action_title;
+        title = Some(action_title);
         Some(info)
     } else {
         None

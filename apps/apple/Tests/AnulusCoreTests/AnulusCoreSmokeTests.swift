@@ -50,6 +50,77 @@ struct AnulusCoreSmokeTests {
     }
 
     @Test
+    func inheritedProxyAppliesOnlyToInheritingSessionsAndCanBeCleared() throws {
+        let fixture = try HostFixture(proxyRuleEnabled: false)
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let fallback = ["HTTP_PROXY": HostFixture.fallbackProxy, "NO_PROXY": "fallback-only.invalid"]
+        try host.setInheritedProxyEnv(env: fallback)
+        for invalid in [["PATH": "/tmp"], ["ANULUS_SECRET": "hidden"], ["HTTPS_PROXY": "bad\0value"]] {
+            #expect(throws: AnulusFfiError.self) { try host.setInheritedProxyEnv(env: invalid) }
+        }
+
+        let inherited = try fixture.engineProxy(host: host)
+        #expect(inherited.proxy == HostFixture.fallbackProxy)
+        #expect(inherited.fallbackBypass)
+
+        let isolated: [(ProxyOverrideInput, String?)] = [
+            (.forceDisable, nil), (.forceEnable(profile: "fixture"), HostFixture.proxyURL),
+        ]
+        for (override, expected) in isolated {
+            let environment = try fixture.engineProxy(host: host, proxyOverride: override)
+            #expect(environment.proxy == expected)
+            #expect(!environment.fallbackBypass)
+        }
+
+        try host.setInheritedProxyEnv(env: [:])
+        let cleared = try fixture.engineProxy(host: host)
+        #expect(cleared.proxy == ProcessInfo.processInfo.environment["HTTP_PROXY"])
+        #expect(!cleared.fallbackBypass)
+
+        let strictFixture = try HostFixture(strictDirect: true, proxyRuleEnabled: false)
+        let strictHost = try strictFixture.open()
+        defer { strictHost.closeHost() }
+        try strictHost.setInheritedProxyEnv(env: fallback)
+        let direct = try strictFixture.engineProxy(host: strictHost)
+        #expect(direct.proxy == nil)
+        #expect(!direct.fallbackBypass)
+    }
+
+    @Test
+    func exposesRedactedSubagentAndPlanMetadata() throws {
+        let fixture = try HostFixture(proxyRuleEnabled: false)
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        try host.setInheritedProxyEnv(env: ["HTTP_PROXY": HostFixture.fallbackProxy])
+        let session = try host.resumeSession(request: fixture.request, externalSessionId: "prior-session")
+        let stream = try host.subscribeSessionEvents(sessionId: session)
+        try fixture.waitForState(.ready, host: host, session: session)
+        let expected = SubagentInfo(
+            action: "run", role: "reviewer", agentType: "Review", agentId: "agent-[redacted]",
+            prompt: "Review [redacted] via [redacted]", agentStatus: "completed"
+        )
+        #expect(try host.sessionReplayedEntries(sessionId: session).contains {
+            $0.title == "Subagent · reviewer" && $0.subagent == expected
+        })
+        try host.submitTurn(sessionId: session, text: "FFI_METADATA")
+        let events = try eventsThroughFinish(stream)
+        #expect(events.contains {
+            if case let .toolUpdated(update) = $0 {
+                update.title == "Subagent · reviewer" && update.subagent == expected
+            } else { false }
+        })
+        #expect(events.contains {
+            if case let .planUpdated(turnId, explanation, entries) = $0 {
+                turnId > 0 && explanation == "Review [redacted]" && entries == [
+                    PlanEntryInfo(content: "Check route [redacted]", status: .inProgress),
+                    PlanEntryInfo(content: "Read report", status: .completed),
+                ]
+            } else { false }
+        })
+    }
+
+    @Test
     func managesProtocolSessionsAndSettings() throws {
         let fixture = try HostFixture()
         let host = try fixture.open()
@@ -555,8 +626,14 @@ private final class TemporaryDirectory {
 }
 
 private struct HostFixture {
+    struct EngineProxy: Decodable {
+        let proxy: String?
+        let fallbackBypass: Bool
+    }
+
     static let engineValue = "fixture-engine-value"
     static let proxyURL = "http://fixture-proxy-user:fixture-proxy-secret@127.0.0.1:9"
+    static let fallbackProxy = "http://fallback-user:fallback-password@127.0.0.1:9"
     static let workspace = "area1-info-true"
 
     let directory: TemporaryDirectory
@@ -571,7 +648,7 @@ private struct HostFixture {
         )
     }
 
-    init() throws {
+    init(strictDirect: Bool = false, proxyRuleEnabled: Bool = true) throws {
         directory = try TemporaryDirectory()
         for path in ["root", Self.workspace, "skills", "bin", "credentials"] {
             try FileManager.default.createDirectory(at: root.appending(path: path), withIntermediateDirectories: false)
@@ -621,6 +698,7 @@ private struct HostFixture {
         general = [{engine = "sample"}]
 
         [proxy]
+        strict_direct = \(strictDirect)
         default_profile = "fixture"
 
         [proxy.profiles.fixture.env]
@@ -629,8 +707,22 @@ private struct HostFixture {
         [[proxy.rules]]
         engines = ["sample"]
         profile = "fixture"
+        enabled = \(proxyRuleEnabled)
         """
         try Data(source.utf8).write(to: config)
+    }
+
+    func engineProxy(
+        host: AnulusHostHandle, proxyOverride: ProxyOverrideInput = .followRules
+    ) throws -> EngineProxy {
+        var request = self.request
+        request.proxyOverride = proxyOverride
+        let session = try host.openSession(request: request)
+        try waitForState(.ready, host: host, session: session)
+        let data = try Data(contentsOf: root.appending(path: "credentials/\(session).ready"))
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(EngineProxy.self, from: data)
     }
 
     func open() throws -> AnulusHostHandle {
