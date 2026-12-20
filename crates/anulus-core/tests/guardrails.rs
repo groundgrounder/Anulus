@@ -126,7 +126,7 @@ fn all_nine_errors_use_the_protocol_envelope() {
 }
 
 #[test]
-fn all_thirty_permissions_match_the_wire_contract() {
+fn all_tool_permissions_match_the_wire_contract() {
     use Tool::*;
     let tools = [
         AnulusDispatch,
@@ -135,13 +135,23 @@ fn all_thirty_permissions_match_the_wire_contract() {
         AnulusHandoff,
         AnulusReportOutcome,
         AnulusStatus,
+        AnulusAckReceipt,
     ];
     for (role, expected) in [
-        (Role::L1, [false, false, false, false, false, true]),
-        (Role::L2Interactive, [true, true, true, true, false, true]),
-        (Role::L2Handoff, [true, true, false, false, true, true]),
-        (Role::L3, [false, false, false, false, true, true]),
-        (Role::Verify, [false, false, false, false, true, true]),
+        (Role::L1, [false, false, false, false, false, true, false]),
+        (
+            Role::L2Interactive,
+            [true, true, true, true, false, true, true],
+        ),
+        (
+            Role::L2Handoff,
+            [true, true, false, false, true, true, false],
+        ),
+        (Role::L3, [false, false, false, false, true, true, false]),
+        (
+            Role::Verify,
+            [false, false, false, false, true, true, false],
+        ),
     ] {
         for (tool, allowed) in tools.into_iter().zip(expected) {
             if allowed {

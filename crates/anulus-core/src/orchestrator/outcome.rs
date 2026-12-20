@@ -221,7 +221,7 @@ impl State {
         if let Some(job) = blocked {
             let mut event = self.job_event(job, EventKind::Replied, None)?;
             event.summary = Some("Resumed from the session by the user".into());
-            protocol.enqueue_after(text, TurnOrigin::User, || {
+            protocol.enqueue_after(text, TurnOrigin::User, None, || {
                 self.append(&job.workspace, &event)
             })?;
             let id = job.id.clone();
@@ -229,7 +229,11 @@ impl State {
             job.phase = Phase::Running;
             job.result = None;
         } else {
-            protocol.enqueue(text, TurnOrigin::User)?;
+            let extra_context = self.opening_context(session_id)?;
+            protocol.enqueue_after(text, TurnOrigin::User, extra_context, || Ok(()))?;
+            if let Some(caller) = self.receipt_callers.get_mut(session_id) {
+                caller.introduced = true;
+            }
         }
         if let (Some(history), Some(title)) = (&self.history, title)
             && history.first_user_message(session_id, &title).is_err()
@@ -336,6 +340,7 @@ impl State {
                 self.protocol_session(&job.session_id)?.enqueue_after(
                     envelope,
                     TurnOrigin::Reply,
+                    None,
                     || self.append(&job.workspace, &event),
                 )?;
                 let live = self.jobs.get_mut(&job.id).expect("job exists");
@@ -543,7 +548,7 @@ impl State {
             .batches
             .iter()
             .filter(|((caller, _), batch)| {
-                self.registry.contains(caller)
+                (self.registry.contains(caller) || self.receipt_callers.contains_key(caller))
                     && batch.mode == NotifyMode::OnBatchComplete
                     && !batch.notified
                     && batch
@@ -579,8 +584,26 @@ impl State {
                 results.len() - passed,
                 json!(reports)
             );
-            if self.notify(&key.0, message) {
+            if self.notify(&key.0, message.clone()) {
                 self.batches.get_mut(&key).unwrap().notified = true;
+            } else if !self.registry.contains(&key.0) && self.receipt_callers.contains_key(&key.0) {
+                let receipts = self.batches[&key]
+                    .members
+                    .iter()
+                    .filter_map(|member| {
+                        let job = self
+                            .jobs
+                            .values()
+                            .find(|job| {
+                                job.parent.as_ref() == Some(member) && job.phase == Phase::Complete
+                            })
+                            .unwrap_or(&self.jobs[member]);
+                        let result = job.result.as_ref()?;
+                        Some(self.make_receipt(job, result, message.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>();
+                self.batches.get_mut(&key).unwrap().notified = true;
+                self.retain_receipts(receipts);
             }
         }
     }
@@ -641,9 +664,33 @@ impl State {
     }
 
     fn notify_outcome(&mut self, job: &Job, result: &JobResult) {
-        if let Some(caller) = self.sessions.get(&job.caller_session) {
-            let envelope = outcome_envelope(job, result, &self.skill_path(caller.role));
-            self.notify(&job.caller_session, envelope);
+        let role = self
+            .sessions
+            .get(&job.caller_session)
+            .map(|caller| caller.role)
+            .or_else(|| {
+                self.receipt_callers
+                    .get(&job.caller_session)
+                    .map(|caller| caller.role)
+            });
+        if let Some(role) = role {
+            let envelope = outcome_envelope(job, result, &self.skill_path(role));
+            if !self.notify(&job.caller_session, envelope.clone())
+                && !self.registry.contains(&job.caller_session)
+                && self.receipt_callers.contains_key(&job.caller_session)
+            {
+                let receipts = self
+                    .make_receipt(job, result, envelope)
+                    .map(|receipt| vec![receipt]);
+                self.retain_receipts(receipts);
+            }
+        }
+    }
+
+    fn retain_receipts(&mut self, receipts: Result<Vec<UndeliveredReceipt>>) {
+        if let Err(error) = receipts.and_then(|items| self.receipts.add(items)) {
+            self.diagnostics
+                .insert("undelivered_receipts".into(), error.to_string());
         }
     }
 

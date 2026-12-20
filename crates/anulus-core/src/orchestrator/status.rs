@@ -136,6 +136,13 @@ fn ledger_directories<'a>(
         if seen.insert((project.id.as_str(), parent.clone())) {
             dirs.push((project.id.as_str(), parent));
         }
+        let cli = project.path.join("runs");
+        if fs::symlink_metadata(&cli)
+            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            && seen.insert((project.id.as_str(), cli.clone()))
+        {
+            dirs.push((project.id.as_str(), cli));
+        }
         // Read-only compatibility merge for legacy subproject `runs/` directories (never follow symlinks).
         if let Ok(discovered) = discover_plans(&project.path) {
             for entry in discovered {
@@ -368,12 +375,22 @@ impl State {
             .map_or(Some(BriefVersion::FIRST), BriefVersion::next);
         let events_total = filtered_events.len();
         let events_start = events_total.saturating_sub(request.events_limit.unwrap_or(200));
+        let undelivered_receipts: Vec<_> = self
+            .receipts
+            .list()?
+            .into_iter()
+            .filter(|receipt| {
+                scope.is_none_or(|id| id == receipt.workspace)
+                    && (!leaf || own_job == Some(receipt.job_id.as_str()))
+            })
+            .collect();
         let mut response = json!({
             "ok":true, "workspace":scope,"sessions":sessions,"jobs":snapshots,"batches":batches,
             "locks":locks,"projects":projects,"next_brief_version":next_brief_version,
             "events":filtered_events[events_start..],
             "events_total":events_total, "events_truncated":events_start > 0,
             "diagnostics":diagnostics,
+            "undelivered_receipts":undelivered_receipts,
             "caller":{
                 "session_id":identity.session_id,"role":identity.role,"workspace":own,
                 "skill_path":self.skill_path(identity.role),"job_id":own_job

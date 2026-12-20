@@ -77,6 +77,7 @@ pub struct ProtocolSessionOverview {
 struct QueuedTurn {
     id: u64,
     text: String,
+    extra_context: Option<String>,
     origin: TurnOrigin,
 }
 
@@ -763,6 +764,7 @@ impl ProtocolSession {
             .map(|text| QueuedTurn {
                 id: 0,
                 text,
+                extra_context: None,
                 origin: TurnOrigin::Dispatch,
             })
             .collect();
@@ -820,13 +822,14 @@ impl ProtocolSession {
     }
 
     pub fn enqueue(&self, text: String, origin: TurnOrigin) -> Result<()> {
-        self.enqueue_after(text, origin, || Ok(()))
+        self.enqueue_after(text, origin, None, || Ok(()))
     }
 
     pub fn enqueue_after(
         &self,
         text: String,
         origin: TurnOrigin,
+        extra_context: Option<String>,
         before_enqueue: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut view = self.view.lock().unwrap();
@@ -837,7 +840,12 @@ impl ProtocolSession {
             .ok_or_else(|| HostError::invalid("protocol queue ID space exhausted"))?;
         before_enqueue()?;
         view.next_queued_id = next_id;
-        view.inbox.push_back(QueuedTurn { id, text, origin });
+        view.inbox.push_back(QueuedTurn {
+            id,
+            text,
+            extra_context,
+            origin,
+        });
         if origin == TurnOrigin::User {
             view.queue_updated();
         }
@@ -1316,6 +1324,7 @@ fn run_session(
         if let Some(item) = claimed {
             match handle.submit(TurnInput {
                 text: item.text.clone(),
+                extra_context: item.extra_context.clone(),
             }) {
                 Ok(turn) => {
                     active = Some(turn);

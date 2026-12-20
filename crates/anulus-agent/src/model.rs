@@ -230,11 +230,15 @@ pub enum SessionState {
 #[derive(Clone)]
 pub struct TurnInput {
     pub text: String,
+    pub extra_context: Option<String>,
 }
 
 impl From<&str> for TurnInput {
     fn from(text: &str) -> Self {
-        Self { text: text.into() }
+        Self {
+            text: text.into(),
+            extra_context: None,
+        }
     }
 }
 

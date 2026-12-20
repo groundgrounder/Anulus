@@ -31,7 +31,9 @@ pub fn session_instructions(context: &SessionInstructionContext) -> String {
                 "Use anulus_reply only for gap_blocked (including mid-execution pauses; resume in place or abort before restructuring); anulus_handoff for symptoms and reproduction only (one hop maximum); ",
                 "and anulus_record_event for lightweight completion or human sign-off. ",
                 "Pause for the user only on hard boundaries (irreversible external effects, confirm_before_dispatch, hard-stop error codes) or genuine goal/scope/ambiguity questions; treat VERIFY needs_human as objective unverified facts and decide when to confirm. ",
-                "Use anulus_status for caller, next_brief_version and active locks. The host derives runtime state from the run ledger, so do not edit it in plan.yaml."
+                "Use anulus_status for caller, next_brief_version, active locks and undelivered receipts. ",
+                "Use anulus_ack_receipt only after checking and handling a receipt for the current project. Leave other projects' receipts pending. ",
+                "The host derives runtime state from the run ledger, so do not edit it in plan.yaml."
             ),
             &[],
         ),
@@ -216,6 +218,11 @@ pub fn tools() -> Vec<Value> {
                 }),
                 &["target_workspace", "handoff_path", "kind"],
             ),
+        ),
+        tool(
+            "anulus_ack_receipt",
+            "Only L2_INTERACTIVE can acknowledge an undelivered receipt in its own workspace after reviewing and handling it for the current project.",
+            object(json!({"receipt_id":text()}), &["receipt_id"]),
         ),
     ]
 }

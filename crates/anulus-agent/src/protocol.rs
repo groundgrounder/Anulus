@@ -281,17 +281,24 @@ impl Protocol {
     }
 
     pub fn prompt(&self, session: &EngineSessionId, input: TurnInput) -> (&'static str, Value) {
+        let blocks = std::iter::once(input.text)
+            .chain(input.extra_context)
+            .map(|text| match self.adapter {
+                Adapter::Acp => json!({"type":"text","text":text}),
+                Adapter::Codex => json!({"type":"text","text":text,"text_elements":[]}),
+            })
+            .collect::<Vec<_>>();
         match self.adapter {
             Adapter::Acp => (
                 "session/prompt",
                 json!({
-                    "sessionId":session.0,"prompt":[{"type":"text","text":input.text}],
+                    "sessionId":session.0,"prompt":blocks,
                 }),
             ),
             Adapter::Codex => (
                 "turn/start",
                 json!({
-                    "threadId":session.0,"input":[{"type":"text","text":input.text,"text_elements":[]}],
+                    "threadId":session.0,"input":blocks,
                 }),
             ),
         }

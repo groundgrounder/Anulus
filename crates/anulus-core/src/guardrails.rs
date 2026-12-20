@@ -58,6 +58,7 @@ pub enum Tool {
     AnulusHandoff,
     AnulusReportOutcome,
     AnulusStatus,
+    AnulusAckReceipt,
 }
 
 pub fn check_permission(role: Role, tool: Tool) -> Result<(), GuardrailError> {

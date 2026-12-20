@@ -19,6 +19,7 @@ pub struct HostOverview {
     pub pending_dispatches: Vec<PendingDispatch>,
     pub batches: Vec<BatchOverview>,
     pub locks: Vec<WorkspaceLock>,
+    pub undelivered_receipts: Vec<UndeliveredReceipt>,
     pub diagnostics: BTreeMap<String, String>,
 }
 
@@ -94,7 +95,19 @@ pub(super) fn history_title(
 impl AnulusHost {
     /// Read the planning files and runtime state for the local human interface.
     pub fn overview_status(&self) -> Result<HostOverview> {
-        Ok(self.state.lock().unwrap().overview())
+        let state = self.state.lock().unwrap();
+        Ok(state.overview(state.receipts.list()?))
+    }
+
+    pub fn interactive_activity(&self) -> (Vec<String>, Vec<PendingDispatch>) {
+        let state = self.state.lock().unwrap();
+        let sessions = state
+            .protocols
+            .keys()
+            .chain(state.exited.keys())
+            .cloned()
+            .collect();
+        (sessions, state.pending_dispatches())
     }
 
     pub fn has_active_sessions(&self) -> bool {
@@ -383,7 +396,7 @@ impl State {
         }
     }
 
-    fn overview(&self) -> HostOverview {
+    fn overview(&self, undelivered_receipts: Vec<UndeliveredReceipt>) -> HostOverview {
         let projects = std::iter::once((&self.config.level1, Role::L1)).chain(
             self.config
                 .level2
@@ -512,18 +525,7 @@ impl State {
             })
             .collect();
         sessions.extend(self.exited.values().map(|(session, _)| session.clone()));
-        let pending_dispatches = self
-            .jobs
-            .values()
-            .filter(|job| job.phase == Phase::AwaitingApproval)
-            .map(|job| PendingDispatch {
-                job_id: job.id.clone(),
-                task_id: job.task.clone(),
-                target: job.target.clone(),
-                role: job.role,
-                parent_session_id: job.caller_session.clone(),
-            })
-            .collect();
+        let pending_dispatches = self.pending_dispatches();
         let batches = self
             .batches
             .iter()
@@ -547,7 +549,22 @@ impl State {
             pending_dispatches,
             batches,
             locks: self.locks.snapshot(),
+            undelivered_receipts,
             diagnostics,
         }
+    }
+
+    fn pending_dispatches(&self) -> Vec<PendingDispatch> {
+        self.jobs
+            .values()
+            .filter(|job| job.phase == Phase::AwaitingApproval)
+            .map(|job| PendingDispatch {
+                job_id: job.id.clone(),
+                task_id: job.task.clone(),
+                target: job.target.clone(),
+                role: job.role,
+                parent_session_id: job.caller_session.clone(),
+            })
+            .collect()
     }
 }

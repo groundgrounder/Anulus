@@ -25,7 +25,7 @@ pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
 pub use orchestrator::{
     AnulusHost, BatchOverview, HostOverview, HostSessionEvent, PendingDispatch,
     ProtocolSessionOverview, QueuedUserTurn, SessionExit, SessionOverview, TaskOverview,
-    TurnOrigin, WorkspaceOverview,
+    TurnOrigin, UndeliveredReceipt, WorkspaceOverview,
 };
 pub use routing::StackCandidate;
 pub use session_history::{HistorySessionStatus, SessionHistoryEntry, trim_transcript_json};

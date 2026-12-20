@@ -6,11 +6,14 @@ mod handoff;
 mod outcome;
 mod overview;
 mod protocol;
+mod receipts;
 mod status;
 mod structured;
 pub use overview::{
     BatchOverview, HostOverview, PendingDispatch, SessionOverview, TaskOverview, WorkspaceOverview,
 };
+pub use receipts::UndeliveredReceipt;
+use receipts::{AckReceipt, ReceiptCaller, ReceiptStore};
 pub use status::read_configured_ledgers;
 use structured::{HistorySession, ProtocolLaunch, ProtocolSession, SessionChange};
 pub use structured::{
@@ -426,7 +429,7 @@ impl AnulusHost {
                 "host requires a valid host ID and absolute executable and skills paths",
             ));
         }
-        let history = options
+        let data_dir = options
             .data_dir
             .as_deref()
             .map(|path| {
@@ -446,9 +449,15 @@ impl AnulusHost {
                         "data directory must be outside repositories and configured workspaces",
                     ));
                 }
-                HistoryStore::open(path).map(Arc::new)
+                Ok(path)
             })
             .transpose()?;
+        let history = data_dir
+            .clone()
+            .map(HistoryStore::open)
+            .transpose()?
+            .map(Arc::new);
+        let receipts = ReceiptStore::open(data_dir.as_deref())?;
         let registry = Arc::new(Registry::default());
         let output_filter = Arc::new(RuntimeOutputFilter::default());
         output_filter.remember_config(&config);
@@ -480,6 +489,8 @@ impl AnulusHost {
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             batches: BTreeMap::new(),
+            receipt_callers: BTreeMap::new(),
+            receipts,
             diagnostics: BTreeMap::new(),
             ledger_cache: Mutex::new(status::LedgerCache::default()),
             checkout_rollbacks: Vec::new(),
@@ -992,6 +1003,8 @@ struct State {
     exit_retries: BTreeMap<String, (u8, Instant)>,
     jobs: BTreeMap<String, Job>,
     batches: BTreeMap<(String, String), Batch>,
+    receipt_callers: BTreeMap<String, ReceiptCaller>,
+    receipts: ReceiptStore,
     diagnostics: BTreeMap<String, String>,
     ledger_cache: Mutex<status::LedgerCache>,
     checkout_rollbacks: Vec<git::WorktreeCreation>,
@@ -1018,6 +1031,7 @@ impl State {
                 AnulusRecordEvent => guard.record(identity, decode::<Record>(tool, args)?),
                 AnulusStatus => guard.status(identity, decode::<Status>(tool, args)?),
                 AnulusHandoff => guard.handoff(identity, decode::<Handoff>(tool, args)?),
+                AnulusAckReceipt => guard.ack_receipt(identity, decode::<AckReceipt>(tool, args)?),
             });
         match response {
             Ok(response) if tool == AnulusStatus => response,
@@ -1182,6 +1196,16 @@ impl State {
         }
         self.registry.register(credentials);
         self.protocols.insert(id.into(), protocol);
+        if job.is_none() && matches!(role, Role::L1 | Role::L2Interactive) {
+            self.receipt_callers.insert(
+                id.into(),
+                ReceiptCaller {
+                    role,
+                    workspace: workspace.into(),
+                    introduced: false,
+                },
+            );
+        }
         self.sessions.insert(
             id.into(),
             Session {
@@ -1199,6 +1223,10 @@ impl State {
     }
 
     fn tick(&mut self) {
+        if let Err(error) = self.receipts.retry() {
+            self.diagnostics
+                .insert("undelivered_receipts".into(), error.to_string());
+        }
         for session in self
             .discarded_protocols
             .extract_if(.., |session| session.is_finished())
@@ -1464,33 +1492,7 @@ impl State {
     }
 
     fn make_event(&self, task: &str, role: Role, kind: EventKind) -> Result<Event> {
-        Ok(Event {
-            ts: DateTime::<Utc>::from(SystemTime::now()).fixed_offset(),
-            event_id: new_id("evt")?,
-            host: self.options.host.clone(),
-            task_id: task.into(),
-            job_id: None,
-            parent_job_id: None,
-            batch_id: None,
-            session_id: None,
-            engine_session_id: None,
-            role,
-            access_mode: None,
-            brief_version: None,
-            event: kind,
-            engine: None,
-            model: None,
-            model_family: None,
-            profile: None,
-            artifact_version: None,
-            report_path: None,
-            reason_code: None,
-            duration_sec: None,
-            exit_code: None,
-            signal: None,
-            usage: None,
-            summary: None,
-        })
+        Event::new(self.options.host.clone(), task.into(), role, kind).map_err(HostError::operation)
     }
 
     fn job_event(

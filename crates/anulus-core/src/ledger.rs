@@ -7,8 +7,14 @@ pub(crate) use headers::validate_report_artifact;
 pub use headers::{HeaderKind, LightHeader, ensure_light_header};
 pub use state::{ActiveJob, DerivedTaskState, TaskStatus, derive_task_state};
 
-use crate::{Role, guardrails::BriefVersion};
-use chrono::{DateTime, FixedOffset};
+use crate::{
+    Config, Role,
+    bus::random_hex,
+    guardrails::BriefVersion,
+    paths::{identifier, resolve_artifact},
+    routing::classify_model_family,
+};
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -19,6 +25,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 pub type Timestamp = DateTime<FixedOffset>;
@@ -121,6 +128,110 @@ pub struct Event {
     pub signal: Option<i32>,
     pub usage: Option<Usage>,
     pub summary: Option<String>,
+}
+
+impl Event {
+    pub fn new(host: String, task_id: String, role: Role, event: EventKind) -> io::Result<Self> {
+        Ok(Self {
+            ts: DateTime::<Utc>::from(SystemTime::now()).fixed_offset(),
+            event_id: format!("evt_{}", random_hex::<16>()?),
+            host,
+            task_id,
+            job_id: None,
+            batch_id: None,
+            parent_job_id: None,
+            session_id: None,
+            engine_session_id: None,
+            role,
+            access_mode: None,
+            brief_version: None,
+            event,
+            engine: None,
+            model: None,
+            model_family: None,
+            profile: None,
+            artifact_version: None,
+            report_path: None,
+            reason_code: None,
+            duration_sec: None,
+            exit_code: None,
+            signal: None,
+            usage: None,
+            summary: None,
+        })
+    }
+}
+
+impl EventKind {
+    pub const fn default_record_role(self) -> Role {
+        match self {
+            Self::VerifyStarted | Self::VerifyPassed | Self::VerifyRework | Self::NeedsHuman => {
+                Role::Verify
+            }
+            Self::HandoffDelivered | Self::HandoffEscalated => Role::L2Handoff,
+            Self::Delivered | Self::GapBlocked | Self::ExternalBlocked | Self::Failed => Role::L3,
+            _ => Role::L2Interactive,
+        }
+    }
+}
+
+pub fn sanitize_host(host: &str) -> String {
+    let host: String = host
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || "._-".contains(ch) {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if identifier(&host) {
+        host
+    } else {
+        "localhost".into()
+    }
+}
+
+/// Append a manually supplied event to the governance workspace's CLI shard.
+pub fn append_cli_event(
+    config: &Config,
+    workspace: &str,
+    event: &mut Event,
+) -> Result<PathBuf, LedgerError> {
+    let project = config.project(workspace).map_err(|err| {
+        io_at(Path::new("runs"))(io::Error::new(io::ErrorKind::InvalidInput, err))
+    })?;
+    let invalid =
+        |message| io_at(&project.path)(io::Error::new(io::ErrorKind::InvalidInput, message));
+    if !identifier(&event.task_id) {
+        return Err(invalid("invalid task ID"));
+    }
+    if event
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.cost_usd)
+        .is_some_and(|cost| !cost.is_finite() || cost < 0.0)
+    {
+        return Err(invalid("cost must be finite and nonnegative"));
+    }
+    event.host = sanitize_host(&event.host);
+    let path = resolve_artifact(
+        &project.path,
+        &Path::new("runs").join(format!("{}.cli.jsonl", event.host)),
+    )
+    .map_err(io_at(&project.path))?;
+    if event.model_family.is_none() && event.model.is_some() {
+        event.model_family = Some(classify_model_family(
+            event.model.as_deref(),
+            None,
+            None,
+            &config.family_rules,
+        ));
+    }
+    append_event(&path, event)?;
+    Ok(path)
 }
 
 fn deserialize_timestamp<'de, D: Deserializer<'de>>(
@@ -228,7 +339,11 @@ pub fn discover_plans(root: &Path) -> io::Result<Vec<DiscoveredPlan>> {
         Err(error) => return Err(error),
     };
     scan_plan_entries(entries, None, 1, &mut plans);
-    plans.sort_by(|a, b| a.project.cmp(&b.project).then_with(|| a.plan_path.cmp(&b.plan_path)));
+    plans.sort_by(|a, b| {
+        a.project
+            .cmp(&b.project)
+            .then_with(|| a.plan_path.cmp(&b.plan_path))
+    });
     Ok(plans)
 }
 
@@ -274,8 +389,7 @@ fn scan_plan_entries(
 }
 
 fn is_regular_non_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
 }
 
 impl PlanTask {
@@ -731,7 +845,8 @@ fn index_task_id_lines(source: &str) -> BTreeMap<String, VecDeque<u32>> {
             }
             block_scalar_indent = None;
         }
-        if indent == 0 && !trimmed.starts_with(['-', '{', '['])
+        if indent == 0
+            && !trimmed.starts_with(['-', '{', '['])
             && let Some((key, rest)) = split_yaml_key_value(trimmed)
         {
             in_ignored_section = matches!(
@@ -890,7 +1005,9 @@ fn should_quote_plain_scalar(value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
-    if value.starts_with(['[', '{', '|', '>', '&', '*', '!', '%', '@', '`', '?', '\'', '"']) {
+    if value.starts_with([
+        '[', '{', '|', '>', '&', '*', '!', '%', '@', '`', '?', '\'', '"',
+    ]) {
         return false;
     }
     if value == "-" || value.starts_with("- ") || value.starts_with("-\t") {
@@ -1022,11 +1139,7 @@ fn split_yaml_key_value(input: &str) -> Option<(String, &str)> {
     (!key.is_empty()).then_some((key, after_key))
 }
 
-fn extract_flow_id_values(
-    input: &str,
-    line_no: u32,
-    index: &mut BTreeMap<String, VecDeque<u32>>,
-) {
+fn extract_flow_id_values(input: &str, line_no: u32, index: &mut BTreeMap<String, VecDeque<u32>>) {
     let mut rest = input;
     while let Some(pos) = rest.find('{') {
         let mut inner = &rest[pos + 1..];
@@ -1087,7 +1200,9 @@ fn extract_flow_id_values(
                 Some(b'"') if !at_end && b == b'"' => seg_quote = None,
                 None if !at_end && (b == b'\'' || b == b'"') => seg_quote = Some(b),
                 None if !at_end && (b == b'{' || b == b'[') => seg_depth += 1,
-                None if !at_end && (b == b'}' || b == b']') => seg_depth = seg_depth.saturating_sub(1),
+                None if !at_end && (b == b'}' || b == b']') => {
+                    seg_depth = seg_depth.saturating_sub(1)
+                }
                 None if at_end || (b == b',' && seg_depth == 0) => {
                     let segment = body[seg_start..j].trim();
                     if let Some((key, val)) = split_yaml_key_value(segment)

@@ -341,6 +341,33 @@ fn codex() -> (SessionHandle, Peer) {
     (session, peer)
 }
 
+#[test]
+fn extra_context_is_a_second_protocol_text_block() {
+    for (start, method, field) in [
+        (
+            acp as fn() -> (SessionHandle, Peer),
+            "session/prompt",
+            "prompt",
+        ),
+        (codex, "turn/start", "input"),
+    ] {
+        let (session, peer) = start();
+        session
+            .submit(TurnInput {
+                text: "Exact user text\n".into(),
+                extra_context: Some("Separate host context".into()),
+            })
+            .unwrap();
+        let prompt = peer.call(method);
+        let blocks = prompt["params"][field].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "Exact user text\n");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "Separate host context");
+    }
+}
+
 fn finished(session: &SessionHandle, turn: TurnId, status: TurnStatus) -> Option<TurnUsage> {
     match next(session) {
         AgentEvent::TurnFinished {
