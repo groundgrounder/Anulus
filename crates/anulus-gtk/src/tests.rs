@@ -18,6 +18,8 @@ fn isolated(
     Ok(display)
 }
 
+static DEFAULT_MAIN_CONTEXT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
     match isolated(
         std::env::var_os("WAYLAND_DISPLAY").is_some(),
@@ -40,8 +42,16 @@ fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
     let tx = GTK_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<GtkJob>();
         std::thread::spawn(move || {
-            libadwaita::init().expect("initialize private X11 GTK session");
+            {
+                let _init_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                libadwaita::init().expect("initialize private X11 GTK session");
+            }
             while let Ok(job) = rx.recv() {
+                let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 job();
                 let ctx = glib::MainContext::default();
                 while ctx.pending() {
@@ -6140,4 +6150,1220 @@ general = [{ engine = "primary" }]
             cleared.get()
         });
     });
+}
+
+#[test]
+fn worker_call_delivers_fifo_callbacks_when_main_context_unheld() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ctx = glib::MainContext::default();
+    assert!(
+        !ctx.is_owner(),
+        "calling thread must not hold default MainContext before submitting Worker::call"
+    );
+    let worker = worker::Worker::new();
+    let received = Rc::new(RefCell::new(Vec::<usize>::new()));
+
+    for idx in [1usize, 2usize] {
+        let received_cb = received.clone();
+        worker.call(
+            move |_| idx,
+            move |value| received_cb.borrow_mut().push(value),
+        );
+    }
+
+    // Wait via Worker queue barrier until both background jobs have finished and attached
+    // their idle wakeups while the calling thread still does NOT hold the MainContext.
+    let barrier = Arc::new((Mutex::new(false), Condvar::new()));
+    let barrier_worker = barrier.clone();
+    worker.post(move |_| {
+        let mut done = barrier_worker.0.lock().unwrap();
+        *done = true;
+        barrier_worker.1.notify_all();
+    });
+    {
+        let mut done = barrier.0.lock().unwrap();
+        while !*done {
+            done = barrier.1.wait(done).unwrap();
+        }
+    }
+    assert!(
+        !ctx.is_owner(),
+        "calling thread must still not hold default MainContext before iterating"
+    );
+    assert!(
+        received.borrow().is_empty(),
+        "callbacks must never run on the background worker thread"
+    );
+
+    while ctx.iteration(false) {}
+    assert_eq!(received.borrow().as_slice(), &[1, 2]);
+
+    // Second burst with staggered durations while default MainContext is again unheld.
+    received.borrow_mut().clear();
+    for (idx, delay_ms) in [(10usize, 20u64), (20, 5), (30, 0), (40, 0)] {
+        let received_cb = received.clone();
+        worker.call(
+            move |_| {
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                idx
+            },
+            move |value| received_cb.borrow_mut().push(value),
+        );
+    }
+    let barrier2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let barrier2_worker = barrier2.clone();
+    worker.post(move |_| {
+        let mut done = barrier2_worker.0.lock().unwrap();
+        *done = true;
+        barrier2_worker.1.notify_all();
+    });
+    {
+        let mut done = barrier2.0.lock().unwrap();
+        while !*done {
+            done = barrier2.1.wait(done).unwrap();
+        }
+    }
+    assert!(!ctx.is_owner());
+    assert!(received.borrow().is_empty());
+    while ctx.iteration(false) {}
+    assert_eq!(received.borrow().as_slice(), &[10, 20, 30, 40]);
+}
+
+#[test]
+fn xvfb_session_view_ignores_stale_exited_overview_after_ready_and_recovers_overview_exit() {
+    use anulus_core::{
+        AccessMode, HostSessionEvent, ProtocolKind, ProtocolSessionOverview, Role, SessionExit,
+        SessionOverview,
+        agent::{
+            Adapter, AgentEvent, Capabilities, EngineSessionId, ExitOutcome, ModelOption,
+            ModelProvenance, PermissionMode, SessionControls, SessionIdentity, SessionState,
+        },
+    };
+
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let worker = worker::Worker::new();
+
+        let make_overview = |state: SessionState, exit: Option<SessionExit>| {
+            SessionOverview {
+                session_id: "sess-stale-overview".into(),
+                label: Some("测试会话".into()),
+                title: None,
+                brief_version: None,
+                role: Role::L1,
+                workspace: "daily".into(),
+                cwd: ws.clone(),
+                engine: "primary".into(),
+                model: None,
+                requested_model: None,
+                job_id: None,
+                task_id: None,
+                governance_workspace: None,
+                parent_session_id: None,
+                parent_job_id: None,
+                handoff_origin: None,
+                batch_id: None,
+                waiting_reply: false,
+                protocol: ProtocolSessionOverview {
+                    protocol: ProtocolKind::Acp,
+                    state,
+                    pending_approvals: Vec::new(),
+                    pending_inbox_count: 0,
+                    queued_user_turns: Vec::new(),
+                    permission_mode: PermissionMode::Interactive,
+                    access_mode: AccessMode::Write,
+                    permission_locked: false,
+                    can_switch_permission_live: true,
+                    controls: SessionControls {
+                        models: vec![ModelOption {
+                            id: "m1".into(),
+                            name: "Model 1".into(),
+                            description: None,
+                            thought_levels: Vec::new(),
+                            default_thought_level_id: None,
+                        }],
+                        current_model_id: Some("m1".into()),
+                        thought_levels: Vec::new(),
+                        current_thought_level_id: None,
+                        model_config_id: None,
+                        thought_level_config_id: None,
+                    },
+                    active_turn: None,
+                    capabilities: None,
+                    engine_session_id: Some("ext-1".into()),
+                    exit,
+                },
+            }
+        };
+
+        let stale_exited = make_overview(
+            SessionState::Exited,
+            Some(SessionExit {
+                exit_code: Some(1),
+                signal: None,
+            }),
+        );
+        let healthy_ready = make_overview(SessionState::Ready, None);
+
+        // 1. Live AgentEvent::Ready -> stale Exited overview -> newer Ready overview:
+        //    composer must stay enabled throughout (never re-locked by stale snapshot).
+        let view1 = chat::ChatSessionView::new(
+            &worker,
+            "sess-stale-overview".into(),
+            ws.clone(),
+            ws.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        view1.apply_event(HostSessionEvent::Agent(AgentEvent::Ready {
+            identity: SessionIdentity {
+                adapter: Adapter::Acp,
+                engine_session_id: EngineSessionId("ext-1".into()),
+                model: ModelProvenance::default(),
+            },
+            capabilities: Capabilities::default(),
+        }));
+        assert!(view1.composer().input_view.is_sensitive());
+        assert!(!view1.test_is_exited());
+        assert!(!view1.exited_bar_visible());
+
+        view1.sync_overview(&stale_exited);
+        assert!(
+            view1.composer().input_view.is_sensitive(),
+            "stale Exited overview after live Ready must not lock composer"
+        );
+        assert!(!view1.test_is_exited());
+        assert!(!view1.exited_bar_visible());
+        assert_eq!(view1.test_session_state(), SessionState::Ready);
+
+        view1.sync_overview(&healthy_ready);
+        assert!(view1.composer().input_view.is_sensitive());
+        assert!(view1.composer().model_btn.is_sensitive());
+        assert!(!view1.test_is_exited());
+        assert!(!view1.exited_bar_visible());
+
+        // Real-time AgentEvent::Exited still locks view and stays locked on stale Ready overview
+        // until a fresh live AgentEvent::Ready arrives.
+        view1.apply_event(HostSessionEvent::Agent(AgentEvent::Exited(ExitOutcome {
+            code: Some(0),
+            signal: None,
+            requested: true,
+            group_reaped: true,
+        })));
+        assert!(view1.test_is_exited());
+        assert!(!view1.composer().input_view.is_sensitive());
+
+        view1.sync_overview(&healthy_ready);
+        assert!(
+            view1.test_is_exited(),
+            "stale Ready overview must not unlock a live AgentEvent::Exited session"
+        );
+        assert!(!view1.composer().input_view.is_sensitive());
+
+        view1.apply_event(HostSessionEvent::Agent(AgentEvent::Ready {
+            identity: SessionIdentity {
+                adapter: Adapter::Acp,
+                engine_session_id: EngineSessionId("ext-2".into()),
+                model: ModelProvenance::default(),
+            },
+            capabilities: Capabilities::default(),
+        }));
+        assert!(!view1.test_is_exited());
+        assert!(view1.composer().input_view.is_sensitive());
+        view1.teardown();
+
+        // 2. Overview-only Exited -> newer Ready overview (without live Exited event):
+        //    healthy overview must recover exited=false and re-enable composer and controls.
+        let view2 = chat::ChatSessionView::new(
+            &worker,
+            "sess-stale-overview".into(),
+            ws.clone(),
+            ws.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        view2.sync_overview(&stale_exited);
+        assert!(view2.test_is_exited());
+        assert!(view2.exited_bar_visible());
+        assert!(!view2.composer().input_view.is_sensitive());
+
+        view2.sync_overview(&healthy_ready);
+        assert!(
+            !view2.test_is_exited(),
+            "healthy overview must recover overview-only exited state"
+        );
+        assert!(!view2.exited_bar_visible());
+        assert!(view2.composer().input_view.is_sensitive());
+        assert!(view2.composer().model_btn.is_sensitive());
+        assert_eq!(view2.test_session_state(), SessionState::Ready);
+        view2.teardown();
+    });
+}
+
+#[test]
+fn xvfb_model_controls_redact_secret_ids_in_ui_while_preserving_protocol_ids() {
+    use anulus_core::{
+        HostSessionEvent,
+        agent::{AgentEvent, ModelOption, SessionControls, ThoughtLevelOption},
+        config::Config,
+        orchestrator::HostOptions,
+    };
+    use std::cell::Cell;
+
+    fn collect_ui_texts_and_tooltips(root: &gtk4::Widget, out: &mut Vec<String>) {
+        if let Some(tip) = root.tooltip_text() {
+            out.push(tip.to_string());
+        }
+        if let Some(label) = root.downcast_ref::<gtk4::Label>() {
+            out.push(label.text().to_string());
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            collect_ui_texts_and_tooltips(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let secret = "sk-anl-model-id-secret-424242";
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[engines.primary.protocol_env]
+OPENAI_API_KEY = "{secret}"
+
+[profiles]
+general = [{{ engine = "primary" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new(
+            "test-host",
+            std::path::PathBuf::from("/bin/true"),
+            root.to_path_buf(),
+        );
+        let host = std::sync::Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
+        let filter = host.runtime_output_filter();
+
+        let provider_secret_id = format!("{secret}/gpt-secret");
+        let thought_secret_id = format!("high-{secret}");
+        let controls = SessionControls {
+            models: vec![
+                ModelOption {
+                    id: secret.to_owned(),
+                    name: secret.to_owned(),
+                    description: Some(format!("desc {secret}")),
+                    thought_levels: Vec::new(),
+                    default_thought_level_id: None,
+                },
+                ModelOption {
+                    id: provider_secret_id.clone(),
+                    name: "SharedModel".into(),
+                    description: None,
+                    thought_levels: Vec::new(),
+                    default_thought_level_id: None,
+                },
+                ModelOption {
+                    id: "other/gpt-clean".into(),
+                    name: "SharedModel".into(),
+                    description: None,
+                    thought_levels: Vec::new(),
+                    default_thought_level_id: None,
+                },
+                ModelOption {
+                    id: format!("fallback-{secret}"),
+                    name: String::new(),
+                    description: None,
+                    thought_levels: Vec::new(),
+                    default_thought_level_id: None,
+                },
+            ],
+            current_model_id: Some(secret.to_owned()),
+            thought_levels: vec![
+                ThoughtLevelOption {
+                    id: secret.to_owned(),
+                    name: String::new(),
+                    description: None,
+                },
+                ThoughtLevelOption {
+                    id: thought_secret_id.clone(),
+                    name: "High".into(),
+                    description: None,
+                },
+            ],
+            current_thought_level_id: Some(secret.to_owned()),
+            model_config_id: None,
+            thought_level_config_id: None,
+        };
+
+        // 1. Direct ChatComposer verification: zero plaintext secret anywhere in labels/tags/tooltips,
+        //    and clicking an option emits the original protocol ID.
+        let picked_models = Rc::new(RefCell::new(Vec::<String>::new()));
+        let picked_thoughts = Rc::new(RefCell::new(Vec::<String>::new()));
+        let composer = chat::composer::ChatComposer::new(chat::composer::ComposerCallbacks {
+            on_submit: Rc::new(|_| {}),
+            on_cancel: Rc::new(|| {}),
+            on_escape: Rc::new(|_, _| glib::Propagation::Proceed),
+            on_select_model: Rc::new({
+                let picked_models = picked_models.clone();
+                move |id| picked_models.borrow_mut().push(id)
+            }),
+            on_select_thought: Rc::new({
+                let picked_thoughts = picked_thoughts.clone();
+                move |id| picked_thoughts.borrow_mut().push(id)
+            }),
+            on_select_permission: Rc::new(|_| {}),
+        });
+        composer.set_ready(true);
+        composer.set_output_filter(Some(filter.clone()));
+        composer.set_controls(&controls, Some(secret));
+
+        let mut ui_strings = Vec::new();
+        for widget in [
+            composer.widget.clone().upcast::<gtk4::Widget>(),
+            composer.model_popover().clone().upcast::<gtk4::Widget>(),
+            composer.thought_popover().clone().upcast::<gtk4::Widget>(),
+            composer.combined_popover().clone().upcast::<gtk4::Widget>(),
+        ] {
+            collect_ui_texts_and_tooltips(&widget, &mut ui_strings);
+        }
+        assert!(
+            ui_strings.iter().all(|s| !s.contains(secret)),
+            "model/thought UI leaked secret: {ui_strings:?}"
+        );
+        assert!(
+            !composer.model_label_text().contains(secret)
+                && !composer.thought_label_text().contains(secret)
+                && !composer.combined_label_text().contains(secret)
+        );
+
+        // Clicking the 2nd model item in the popover must still send the raw protocol ID.
+        let mut model_buttons = Vec::new();
+        collect_buttons_in_widget(
+            composer.model_popover().upcast_ref(),
+            &mut model_buttons,
+        );
+        assert_eq!(model_buttons.len(), 4);
+        assert!(
+            model_buttons[1]
+                .tooltip_text()
+                .is_some_and(|tip| !tip.contains(secret) && tip.contains("[redacted]")),
+            "model item tooltip must be redacted"
+        );
+        model_buttons[1].emit_clicked();
+        assert_eq!(
+            picked_models.borrow().as_slice(),
+            &[provider_secret_id.as_str()]
+        );
+
+        // Clicking the 2nd thought item must still send the raw protocol ID.
+        let mut thought_buttons = Vec::new();
+        collect_buttons_in_widget(
+            composer.thought_popover().upcast_ref(),
+            &mut thought_buttons,
+        );
+        assert_eq!(thought_buttons.len(), 2);
+        thought_buttons[1].emit_clicked();
+        assert_eq!(
+            picked_thoughts.borrow().as_slice(),
+            &[thought_secret_id.as_str()]
+        );
+
+        // Fallback when current_model_id / current_thought_level_id is not present in options list.
+        composer.set_controls(
+            &SessionControls {
+                models: Vec::new(),
+                current_model_id: Some(secret.to_owned()),
+                thought_levels: vec![ThoughtLevelOption {
+                    id: "other".into(),
+                    name: "Other".into(),
+                    description: None,
+                }],
+                current_thought_level_id: Some(secret.to_owned()),
+                model_config_id: None,
+                thought_level_config_id: None,
+            },
+            Some(secret),
+        );
+        assert!(!composer.model_label_text().contains(secret));
+        assert!(!composer.thought_label_text().contains(secret));
+        assert!(!composer.combined_label_text().contains(secret));
+
+        // 2. End-to-end through Worker + ChatSessionView::apply_event(ControlsUpdated).
+        let worker = worker::Worker::new();
+        let ready_flag = Rc::new(Cell::new(false));
+        {
+            let host_clone = host.clone();
+            let cfg_clone = config_path.clone();
+            let ready_flag = ready_flag.clone();
+            worker.call(
+                move |state| {
+                    state.host = Some(host_clone);
+                    state.config_path = cfg_clone;
+                },
+                move |()| ready_flag.set(true),
+            );
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            ready_flag.get()
+        });
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-controls-redact".into(),
+            ws.clone(),
+            ws.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ControlsUpdated(
+            controls,
+        )));
+        let mut view_strings = Vec::new();
+        for widget in [
+            view.composer().widget.clone().upcast::<gtk4::Widget>(),
+            view.composer()
+                .model_popover()
+                .clone()
+                .upcast::<gtk4::Widget>(),
+            view.composer()
+                .thought_popover()
+                .clone()
+                .upcast::<gtk4::Widget>(),
+            view.composer()
+                .combined_popover()
+                .clone()
+                .upcast::<gtk4::Widget>(),
+        ] {
+            collect_ui_texts_and_tooltips(&widget, &mut view_strings);
+        }
+        assert!(
+            view_strings.iter().all(|s| !s.contains(secret)),
+            "ChatSessionView composer leaked secret: {view_strings:?}"
+        );
+        view.teardown();
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+    });
+}
+
+#[test]
+fn xvfb_broken_toml_quoted_secret_redacted_in_backend_start_and_stage_config_error() {
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let double_secret = "sk-broken-toml-double-77889900";
+        let single_secret = "sk-broken-toml-single-11223344";
+
+        // 1. Direct sanitize_credentials_in_error coverage for quoted keys and broken RHS.
+        let s1 = worker::sanitize_credentials_in_error(format!(
+            "\"OPENAI_API_KEY\" = \"{double_secret}\" trailing_bad_syntax"
+        ));
+        assert!(
+            !s1.contains(double_secret),
+            "double-quoted key leaked secret: {s1}"
+        );
+        let s2 = worker::sanitize_credentials_in_error(format!(
+            "'OPENAI_API_KEY' = '{single_secret}' trailing_bad_syntax"
+        ));
+        assert!(
+            !s2.contains(single_secret),
+            "single-quoted key leaked secret: {s2}"
+        );
+
+        // 2. Broken config.toml with double-quoted OPENAI_API_KEY under protocol_env.
+        let bad_double = root.join("bad-double.toml");
+        std::fs::write(
+            &bad_double,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+
+[engines.primary.protocol_env]
+"OPENAI_API_KEY" = "{double_secret}" trailing_bad_syntax
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut backend = worker::Backend {
+            host: None,
+            config_path: std::path::PathBuf::new(),
+        };
+        let err_double = backend
+            .start(bad_double, &home)
+            .err()
+            .expect("broken TOML must fail Backend::start");
+        assert!(
+            !err_double.contains(double_secret),
+            "Backend::start error leaked double-quoted secret: {err_double}"
+        );
+
+        let stage = stage::SessionStage::new();
+        stage.show_config_missing(&err_double);
+        let tip1 = stage.empty_tooltip().expect("config error tooltip");
+        assert!(!tip1.contains(double_secret), "stage tooltip leaked secret: {tip1}");
+
+        // 3. Broken config.toml with single-quoted OPENAI_API_KEY and direct raw error into stage.
+        let bad_single = root.join("bad-single.toml");
+        std::fs::write(
+            &bad_single,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+
+[engines.primary.protocol_env]
+'OPENAI_API_KEY' = '{single_secret}' trailing_bad_syntax
+"#
+            ),
+        )
+        .unwrap();
+        let err_single = backend
+            .start(bad_single.clone(), &home)
+            .err()
+            .expect("broken single-quoted TOML must fail Backend::start");
+        assert!(
+            !err_single.contains(single_secret),
+            "Backend::start error leaked single-quoted secret: {err_single}"
+        );
+
+        // Even if an unredacted Config::load error is passed directly into show_config_missing,
+        // SessionStage must scrub all raw config snippet lines and credentials.
+        let raw_toml_err = anulus_core::Config::load(&bad_single, &home)
+            .unwrap_err()
+            .to_string();
+        stage.show_config_missing(&raw_toml_err);
+        let tip2 = stage.empty_tooltip().expect("raw config error tooltip");
+        assert!(
+            !tip2.contains(single_secret),
+            "stage.show_config_missing leaked raw config error secret: {tip2}"
+        );
+    });
+}
+
+#[test]
+fn xvfb_teardown_and_close_surface_transcript_save_failure_without_silent_loss() {
+    use anulus_core::{
+        HistorySessionStatus, HostSessionEvent, ProtocolKind, Role, SessionHistoryEntry,
+        TurnOrigin,
+        agent::{AgentEvent, ItemId, TurnId},
+        config::Config,
+        orchestrator::HostOptions,
+    };
+    use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt, AlertDialogExt};
+    use std::cell::Cell;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let seed_session = |sid: &str| {
+            let sdir = data_dir.join("sessions").join(sid);
+            std::fs::create_dir_all(&sdir).unwrap();
+            let meta = SessionHistoryEntry {
+                format: 1,
+                session_id: sid.into(),
+                workspace: "daily".into(),
+                role: Role::L1,
+                engine: "primary".into(),
+                adapter: ProtocolKind::Acp,
+                external_session_id: Some(format!("ext-{sid}")),
+                label: None,
+                title: "TranscriptTest".into(),
+                model: None,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+                status: HistorySessionStatus::Exited,
+                has_transcript: false,
+            };
+            std::fs::write(
+                sdir.join("meta.json"),
+                serde_json::to_string_pretty(&meta).unwrap(),
+            )
+            .unwrap();
+            sdir.join("transcript.json")
+        };
+
+        let td_transcript = seed_session("sess-td-fail");
+        let close_transcript = seed_session("sess-close-fail");
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new(
+            "test-host",
+            std::path::PathBuf::from("/bin/true"),
+            root.to_path_buf(),
+        )
+        .with_data_dir(data_dir.clone());
+        let host = Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
+
+        // --- Part 1: Direct ChatSessionView::teardown() when transcript.json becomes a directory ---
+        let worker = worker::Worker::new();
+        let ready = Rc::new(Cell::new(false));
+        {
+            let host_clone = host.clone();
+            let cfg_clone = config_path.clone();
+            let ready = ready.clone();
+            worker.call(
+                move |state| {
+                    state.host = Some(host_clone);
+                    state.config_path = cfg_clone;
+                },
+                move |()| ready.set(true),
+            );
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            ready.get()
+        });
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-td-fail".into(),
+            ws.clone(),
+            ws.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        view.apply_event(HostSessionEvent::TurnSubmitted {
+            turn: TurnId(1),
+            text: "首次成功落盘".into(),
+            origin: TurnOrigin::User,
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !view.test_transcript_dirty() && td_transcript.is_file()
+        });
+
+        // Replace transcript.json with a directory to force write failure on teardown.
+        std::fs::remove_file(&td_transcript).unwrap();
+        std::fs::create_dir_all(&td_transcript).unwrap();
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+            turn: TurnId(1),
+            item: ItemId(1),
+            text: "追加后在 teardown 落盘失败".into(),
+        }));
+        assert!(view.test_transcript_dirty());
+
+        view.teardown();
+        // Wait for worker queue barrier so teardown save definitely finishes.
+        let barrier = Arc::new((Mutex::new(false), Condvar::new()));
+        let barrier_w = barrier.clone();
+        worker.post(move |_| {
+            let mut done = barrier_w.0.lock().unwrap();
+            *done = true;
+            barrier_w.1.notify_all();
+        });
+        {
+            let mut done = barrier.0.lock().unwrap();
+            while !*done {
+                done = barrier.1.wait(done).unwrap();
+            }
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            view.error_banner_visible()
+        });
+        assert!(
+            view.test_transcript_dirty(),
+            "teardown transcript save failure must preserve transcript_dirty=true"
+        );
+        assert_eq!(
+            view.error_banner_text(),
+            i18n::text(i18n::Key::ChatTranscriptSaveError)
+        );
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+
+        // --- Part 2: Window close flow blocks silent exit when final transcript save fails ---
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestCloseTranscriptFail")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        // Attach host with data_dir enabled so transcript persistence writes into data_dir.
+        let attached = Rc::new(Cell::new(false));
+        {
+            let host_clone = host.clone();
+            let attached = attached.clone();
+            window.worker.call(
+                move |state| state.host = Some(host_clone),
+                move |()| attached.set(true),
+            );
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        std::fs::create_dir_all(&close_transcript).unwrap();
+        window.test_stage().open_session_view(
+            &window.worker,
+            "sess-close-fail",
+            ws.clone(),
+            home.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        window.test_stage().select_session("sess-close-fail");
+        let close_view = window
+            .test_stage()
+            .test_session_view("sess-close-fail")
+            .expect("opened session view");
+        close_view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+            turn: TurnId(1),
+            item: ItemId(1),
+            text: "关窗前未落盘消息".into(),
+        }));
+        assert!(close_view.test_transcript_dirty());
+
+        let stopped: bool = window.widget.emit_by_name("close-request", &[]);
+        assert!(stopped);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_some()
+        });
+        assert!(close_view.test_transcript_dirty());
+        assert!(close_view.error_banner_visible());
+        assert_eq!(
+            close_view.error_banner_text(),
+            i18n::text(i18n::Key::ChatTranscriptSaveError)
+        );
+        let dialog = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("close transcript failure dialog");
+        assert_eq!(
+            dialog.body().as_str(),
+            i18n::text(i18n::Key::CloseTranscriptSaveFailedMessage)
+        );
+        dialog.emit_by_name::<()>("response", &[&"cancel"]);
+        dialog.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_none() && !window.test_is_closing()
+        });
+        assert!(close_view.test_transcript_dirty());
+
+        let cleared_win = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared_win = cleared_win.clone();
+            move |()| cleared_win.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared_win.get()
+        });
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_submit_current_rejection_restores_raw_whitespace_and_protects_blank_new_draft() {
+    use anulus_core::{config::Config, orchestrator::HostOptions};
+    use std::cell::Cell;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new(
+            "test-host",
+            std::path::PathBuf::from("/bin/true"),
+            root.to_path_buf(),
+        );
+        let host = Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
+
+        let worker = worker::Worker::new();
+        let ready = Rc::new(Cell::new(false));
+        {
+            let host_clone = host.clone();
+            let cfg_clone = config_path.clone();
+            let ready = ready.clone();
+            worker.call(
+                move |state| {
+                    state.host = Some(host_clone);
+                    state.config_path = cfg_clone;
+                },
+                move |()| ready.set(true),
+            );
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            ready.get()
+        });
+
+        let toasts = Rc::new(RefCell::new(Vec::<String>::new()));
+        let mut cbs = chat::ChatSessionCallbacks::noop();
+        cbs.on_toast = Rc::new({
+            let toasts = toasts.clone();
+            move |msg| toasts.borrow_mut().push(msg)
+        });
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-missing-for-reject".into(),
+            ws.clone(),
+            ws.clone(),
+            cbs,
+        );
+        view.composer().set_enabled(true);
+        view.composer().set_ready(true);
+
+        // 1. Submitting text with leading/trailing whitespace via ChatComposer::submit_current()
+        //    must restore the exact character-for-character raw draft on backend rejection.
+        let raw_with_ws = "  \n  保留前后空白与换行 \t\n  ";
+        view.composer().set_text_and_focus_end(raw_with_ws);
+        assert!(view.composer().submit_current());
+        assert_eq!(view.composer().text(), "");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            view.error_banner_visible() && !view.composer().text().is_empty()
+        });
+        assert_eq!(view.composer().text(), raw_with_ws);
+        assert!(toasts.borrow().is_empty());
+
+        // 2. If user types a whitespace-only new draft (spaces/newlines) before rejection arrives,
+        //    rejection MUST NOT overwrite it and MUST emit ChatDraftPreservedToast.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let gate_w = gate.clone();
+            let entered_w = entered.clone();
+            worker.post(move |_| {
+                {
+                    let mut e = entered_w.0.lock().unwrap();
+                    *e = true;
+                    entered_w.1.notify_all();
+                }
+                let mut open = gate_w.0.lock().unwrap();
+                while !*open {
+                    open = gate_w.1.wait(open).unwrap();
+                }
+            });
+        }
+        {
+            let mut e = entered.0.lock().unwrap();
+            while !*e {
+                e = entered.1.wait(e).unwrap();
+            }
+        }
+
+        view.composer().set_text_and_focus_end("  待拒绝旧草稿  ");
+        assert!(view.composer().submit_current());
+        assert_eq!(view.composer().text(), "");
+
+        // User starts typing whitespace-only draft while submit is in flight.
+        let new_blank_draft = "   \n\t ";
+        view.composer()
+            .input_view
+            .buffer()
+            .set_text(new_blank_draft);
+        assert_eq!(view.composer().text(), new_blank_draft);
+
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !toasts.borrow().is_empty()
+        });
+        assert_eq!(
+            view.composer().text(),
+            new_blank_draft,
+            "rejection must not overwrite user's new whitespace draft"
+        );
+        assert!(
+            !view.composer().restore_draft_if_empty("  不应覆写空白草稿  "),
+            "restore_draft_if_empty must treat whitespace-only buffer as non-empty"
+        );
+        assert_eq!(view.composer().text(), new_blank_draft);
+        assert_eq!(
+            toasts.borrow().last().map(String::as_str),
+            Some(i18n::text(i18n::Key::ChatDraftPreservedToast))
+        );
+
+        // 3. Even if user types and deletes back to empty before rejection returns,
+        //    the edit generation changed so the stale rejected draft is not resurrected.
+        toasts.borrow_mut().clear();
+        let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered2 = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let gate_w = gate2.clone();
+            let entered_w = entered2.clone();
+            worker.post(move |_| {
+                {
+                    let mut e = entered_w.0.lock().unwrap();
+                    *e = true;
+                    entered_w.1.notify_all();
+                }
+                let mut open = gate_w.0.lock().unwrap();
+                while !*open {
+                    open = gate_w.1.wait(open).unwrap();
+                }
+            });
+        }
+        {
+            let mut e = entered2.0.lock().unwrap();
+            while !*e {
+                e = entered2.1.wait(e).unwrap();
+            }
+        }
+
+        view.composer().set_text_and_focus_end("  旧草稿二  ");
+        assert!(view.composer().submit_current());
+        view.composer().input_view.buffer().set_text("x");
+        view.composer().input_view.buffer().set_text("");
+
+        {
+            let mut open = gate2.0.lock().unwrap();
+            *open = true;
+            gate2.1.notify_all();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !toasts.borrow().is_empty()
+        });
+        assert_eq!(view.composer().text(), "");
+        assert_eq!(
+            toasts.borrow().last().map(String::as_str),
+            Some(i18n::text(i18n::Key::ChatDraftPreservedToast))
+        );
+
+        view.teardown();
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+    });
+}
+
+#[test]
+fn plain_chat_path_preserves_hash_filenames_while_markdown_links_strip_heading_anchors() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let hash_file = base.join("notes#draft.md");
+    std::fs::write(&hash_file, "# Draft\n").unwrap();
+
+    // 1. Plain chat path detection & resolution keep `notes#draft.md` intact (never truncated to `notes`).
+    let detected = location::find_paths("请查看 notes#draft.md 和 notes#draft.md#L12", Some(base));
+    let raws: Vec<&str> = detected.iter().map(|d| d.raw.as_str()).collect();
+    assert_eq!(raws, vec!["notes#draft.md", "notes#draft.md#L12"]);
+
+    assert_eq!(
+        location::location("notes#draft.md", base, base),
+        Some(location::Location {
+            path: hash_file.clone(),
+            line: None,
+            col: None,
+        })
+    );
+    assert_eq!(
+        location::location("notes#draft.md#L12", base, base),
+        Some(location::Location {
+            path: hash_file.clone(),
+            line: Some(12),
+            col: None,
+        })
+    );
+    assert_eq!(
+        location::location("notes#draft.md#l7", base, base),
+        Some(location::Location {
+            path: hash_file.clone(),
+            line: Some(7),
+            col: None,
+        })
+    );
+    assert_eq!(
+        location::location("notes#draft.md:10:3", base, base),
+        Some(location::Location {
+            path: hash_file.clone(),
+            line: Some(10),
+            col: Some(3),
+        })
+    );
+
+    // Auto-detected plain path embedded in Markdown paragraph also resolves to `notes#draft.md`.
+    let encoded_for_md = location::encode_plain_path_for_markdown("notes#draft.md");
+    assert_eq!(encoded_for_md, "notes%23draft.md");
+    assert_eq!(
+        markdown::resolve_link_target(&encoded_for_md, Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: hash_file.clone(),
+            line: None,
+            col: None,
+        })
+    );
+    let encoded_with_line = location::encode_plain_path_for_markdown("notes#draft.md#L12");
+    assert_eq!(
+        markdown::resolve_link_target(&encoded_with_line, Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: hash_file,
+            line: Some(12),
+            col: None,
+        })
+    );
+
+    // 2. Markdown local links continue stripping `#heading`, parsing `#L<line>`, and decoding `%23`.
+    assert_eq!(
+        markdown::resolve_link_target("guide.md#intro", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: base.join("guide.md"),
+            line: None,
+            col: None,
+        })
+    );
+    assert_eq!(
+        markdown::resolve_link_target("guide.md#L12", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: base.join("guide.md"),
+            line: Some(12),
+            col: None,
+        })
+    );
+    assert_eq!(
+        markdown::resolve_link_target("notes%231.md#intro", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: base.join("notes#1.md"),
+            line: None,
+            col: None,
+        })
+    );
+    assert_eq!(
+        markdown::resolve_link_target("notes%231.md#L9", Some(base)),
+        Some(markdown::LinkTarget::LocalPath {
+            path: base.join("notes#1.md"),
+            line: Some(9),
+            col: None,
+        })
+    );
 }
