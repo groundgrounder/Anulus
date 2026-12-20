@@ -7,7 +7,6 @@ import SwiftUI
 struct AppSheet: Identifiable {
     enum Content {
         case newSession(NewSessionDraft)
-        case settings(SettingsStore, autoLoad: Bool)
         case stats(StatsStore, autoLoad: Bool)
         case diagnostics
     }
@@ -17,7 +16,6 @@ struct AppSheet: Identifiable {
 
     func teardown() {
         switch content {
-        case let .settings(store, _): store.teardown()
         case let .stats(store, _): store.teardown()
         case .newSession, .diagnostics: break
         }
@@ -86,6 +84,9 @@ public final class AppStore {
     private(set) var dismissingSheet: AppSheet?
     private var queuedSheet: AppSheet?
     private var mountedSheetID: UUID?
+    public let settingsWindowController = SettingsWindowController()
+    public private(set) var loadedConfigFingerprint: FileDiskFingerprint?
+    private var settingsPrepareTask: Task<Void, Never>?
     public var globalErrorBanner: LocalizedSessionError?
     public var onRunningStateChanged: ((Int) -> Void)?
     private var lastReportedRunningCount: Int?
@@ -110,6 +111,9 @@ public final class AppStore {
     }
     @ObservationIgnored var resolveInheritedProxy: @Sendable ([String: String]) -> [String: String] = {
         SystemProxyResolver.resolve(login: $0)
+    }
+    @ObservationIgnored var revealInFinderHandler: (URL) -> Void = { url in
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
     private var resumedSessionIds: Set<String> = []
     private var restartingSessionIds: Set<String> = []
@@ -202,9 +206,36 @@ public final class AppStore {
         }
     }
 
+    public var settingsWindow: NSWindow? {
+        settingsWindowController.window
+    }
+
+    public var activeSettingsStore: SettingsStore? {
+        settingsWindowController.activeStore
+    }
+
     public func setColorScheme(_ preference: AppColorSchemePreference) {
         colorSchemePreference = preference
         applyAppearanceToApplication()
+        settingsWindowController.applyAppearance(preference)
+    }
+
+    public nonisolated static func readConfigDiskFingerprint(at path: String) -> FileDiskFingerprint? {
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return FileDiskFingerprint.compute(data: data, modificationDate: attrs[.modificationDate] as? Date)
+    }
+
+    public nonisolated static func configFingerprintChanged(
+        from baseline: FileDiskFingerprint?,
+        to current: FileDiskFingerprint?
+    ) -> Bool {
+        guard let baseline, let current else { return false }
+        return baseline != current
     }
 
     typealias OpenedHost = (any AnulusHostHandleProtocol, HostChoicesInfo, HostOverviewInfo, [String]?)
@@ -244,9 +275,10 @@ public final class AppStore {
         let result = await Task.detached(priority: .userInitiated) {
             Result {
                 let opened = try open(options, mergedPath)
+                let fingerprint = AppStore.readConfigDiskFingerprint(at: options.configPath)
                 do {
                     try opened.0.setInheritedProxyEnv(env: proxies)
-                    return opened
+                    return (opened, fingerprint)
                 } catch {
                     opened.0.closeHost()
                     throw error
@@ -254,7 +286,7 @@ public final class AppStore {
             }
         }.value
         guard !isShutDown, generation == startGeneration else {
-            if case let .success((stale, _, _, _)) = result {
+            if case let .success(((stale, _, _, _), _)) = result {
                 await Task.detached(priority: .utility) { stale.closeHost() }.value
             }
             return
@@ -262,13 +294,14 @@ public final class AppStore {
 
         isLoading = false
         switch result {
-        case let .success((handle, choices, initialOverview, externalEditor)):
+        case let .success(((handle, choices, initialOverview, externalEditor), fingerprint)):
             resolvedPathEnv = mergedPath
             attachOpenedHost(
                 handle,
                 choices: choices,
                 initialOverview: initialOverview,
-                externalEditor: externalEditor
+                externalEditor: externalEditor,
+                configFingerprint: fingerprint
             )
         case let .failure(error):
             configLoadError = ErrorLocalizer.localizeHostError(error).message
@@ -309,11 +342,13 @@ public final class AppStore {
         _ handle: any AnulusHostHandleProtocol,
         choices: HostChoicesInfo,
         initialOverview: HostOverviewInfo,
-        externalEditor: [String]? = nil
+        externalEditor: [String]? = nil,
+        configFingerprint: FileDiskFingerprint? = nil
     ) {
         self.host = handle
         self.choices = choices
         self.cachedExternalEditor = externalEditor
+        self.loadedConfigFingerprint = configFingerprint ?? Self.readConfigDiskFingerprint(at: launchOptions.configPath)
         self.isLoading = false
         self.configLoadError = nil
         applyOverview(initialOverview)
@@ -388,13 +423,39 @@ public final class AppStore {
         return WindowCloseGuard.requiresConfirmation(hasRunningWork: running, hasUnsavedFile: inspector.hasUnsavedEdits)
     }
 
+    public func hasActiveSessionsForConfigReload() async -> Bool {
+        if overview.sessions.contains(where: { $0.protocol.exit == nil && $0.protocol.state != .exited }) {
+            return true
+        }
+        if sessionStores.values.contains(where: { !$0.exited }) {
+            return true
+        }
+        if !overview.pendingDispatches.isEmpty || !overview.locks.isEmpty {
+            return true
+        }
+        guard let host else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            host.hasActiveSessions() || host.hasRunningWork()
+        }.value
+    }
+
+    private func reloadHostSilentlyForExternalConfig() async {
+        guard !isShutDown, !isReloading else { return }
+        isReloading = true
+        defer { isReloading = false }
+        await shutdownHostOnly(preserveSettingsWindow: true).value
+        guard !isShutDown else { return }
+        shutdownTask = nil
+        await start()
+    }
+
     @discardableResult
     public func shutdown() -> Task<Void, Never> {
         isShutDown = true
-        return shutdownHostOnly()
+        return shutdownHostOnly(preserveSettingsWindow: false)
     }
 
-    private func shutdownHostOnly() -> Task<Void, Never> {
+    private func shutdownHostOnly(preserveSettingsWindow: Bool = false) -> Task<Void, Never> {
         if let shutdownTask { return shutdownTask }
         startGeneration += 1
         let starting = startupTask
@@ -404,6 +465,11 @@ public final class AppStore {
         overviewRefresh?.cancel()
         overviewRefresh = nil
         refreshPending = false
+        if !preserveSettingsWindow {
+            settingsPrepareTask?.cancel()
+            settingsPrepareTask = nil
+            settingsWindowController.teardown()
+        }
         let writes = sessionStores.values.compactMap { $0.teardown() }
         sessionStores.removeAll()
         activeSessionId = nil
@@ -428,6 +494,7 @@ public final class AppStore {
         host = nil
         resolvedPathEnv = nil
         cachedExternalEditor = nil
+        loadedConfigFingerprint = nil
         let task = Task.detached(priority: .utility) {
             await starting?.value
             for write in writes { await write.value }
@@ -476,7 +543,6 @@ public final class AppStore {
         let survivingIDs = Set(next.sessions.map(\.sessionId))
         if let id = activeSessionId, !survivingIDs.contains(id) {
             activeSession?.modelPopoverPresented = false
-            activeSession?.permissionPopoverPresented = false
             activeSessionId = nil
         }
         overview = next
@@ -548,7 +614,6 @@ public final class AppStore {
         }
         if activeSessionId != sessionId {
             activeSession?.modelPopoverPresented = false
-            activeSession?.permissionPopoverPresented = false
         }
         activeSessionId = sessionId
         let store: SessionStore
@@ -780,6 +845,40 @@ public final class AppStore {
         }
     }
 
+    public func openFileExternally(at url: URL) {
+        if !inspector.openEntryExternally(
+            at: url,
+            externalEditor: cachedExternalEditor,
+            pathEnv: resolvedPathEnv,
+            homeDir: launchOptions.homeDir
+        ) {
+            rightInspectorVisible = true
+            inspector.saveErrorMessage = L10n.string("inspector.external_open_error")
+        }
+    }
+
+    public var canInsertPathIntoActiveComposer: Bool {
+        guard let activeSession else { return false }
+        return !activeSession.exited
+    }
+
+    @discardableResult
+    public func insertFilePathIntoActiveComposer(_ url: URL) -> Bool {
+        guard let activeSession, !activeSession.exited else { return false }
+        activeSession.insertPathIntoComposer(url.path)
+        return true
+    }
+
+    public func copyRelativePathToPasteboard(_ url: URL, pasteboard: NSPasteboard = .general) {
+        let relative = inspector.relativePath(for: url)
+        pasteboard.clearContents()
+        pasteboard.setString(relative, forType: .string)
+    }
+
+    public func revealFileInFinder(_ url: URL) {
+        revealInFinderHandler(url)
+    }
+
     // MARK: - History Popover & New Session Sheet
 
     public func openHistoryPopover(for workspaceId: String) {
@@ -919,25 +1018,43 @@ public final class AppStore {
 
     private func retrySession(sessionId: String, externalId: String?, canResume: Bool) {
         guard let current = overview.sessions.first(where: { $0.sessionId == sessionId }) else { return }
+        let savedSessionPref = controlPreferences.sessionPreference(for: sessionId)
+        let preferredModel = savedSessionPref?.modelId ?? current.model ?? current.requestedModel
         var request = launchMetaBySession[sessionId] ?? SessionRequestInput(
             role: current.role,
             workspace: current.workspace,
             profile: defaultProfile,
-            stackOverride: [StackCandidateInput(engine: current.engine, model: current.model, modelFamily: nil)],
-            modelOverride: current.model ?? current.requestedModel,
+            stackOverride: [StackCandidateInput(engine: current.engine, model: preferredModel, modelFamily: nil)],
+            modelOverride: preferredModel,
             proxyOverride: .followRules,
             label: current.label,
             permissionMode: current.protocol.permissionMode
         )
+        if let savedModel = savedSessionPref?.modelId, !savedModel.isEmpty {
+            request.modelOverride = savedModel
+            request.stackOverride = [StackCandidateInput(engine: current.engine, model: savedModel, modelFamily: nil)]
+        }
         request.permissionMode = current.protocol.permissionMode
-        restartSession(sessionId, request: request, mayResume: canResume && externalId?.isEmpty == false)
+        restartSession(
+            sessionId,
+            request: request,
+            mayResume: canResume && externalId?.isEmpty == false,
+            sourceEngine: current.engine
+        )
     }
 
     private func restartSession(
-        _ sessionId: String, request: SessionRequestInput, history: SessionHistoryEntryInfo? = nil, mayResume: Bool
+        _ sessionId: String,
+        request: SessionRequestInput,
+        history: SessionHistoryEntryInfo? = nil,
+        mayResume: Bool,
+        sourceEngine: String? = nil
     ) {
         guard let host, restartingSessionIds.insert(sessionId).inserted else { return }
         let generation = startGeneration
+        let inheritedSessionPref = controlPreferences.sessionPreference(for: sessionId)
+        let engineId = sourceEngine ?? history?.engine ?? request.stackOverride.first?.engine
+        let inheritedEnginePref = engineId.flatMap { controlPreferences.preference(for: $0) }
         Task { [weak self] in
             guard let self else { return }
             defer {
@@ -979,6 +1096,23 @@ public final class AppStore {
                     nextId = try await self.openSession(host: host, request: request)
                 }
                 guard self.host === host, self.startGeneration == generation else { return }
+                // Carry persisted model & thought-level preferences onto the restarted session ID
+                // before overview/selection so restore runs and serializes ahead of any user submitTurn.
+                if let inheritedSessionPref {
+                    if nextId != sessionId || self.controlPreferences.sessionPreference(for: nextId) == nil {
+                        self.controlPreferences.saveSessionPreference(inheritedSessionPref, for: nextId)
+                    }
+                } else if let inheritedThought = inheritedEnginePref?.thoughtLevelId,
+                          !inheritedThought.isEmpty,
+                          self.controlPreferences.sessionPreference(for: nextId) == nil {
+                    self.controlPreferences.saveSessionPreference(
+                        PersistedEngineControls(
+                            modelId: nextRequest.modelOverride ?? inheritedEnginePref?.modelId,
+                            thoughtLevelId: inheritedThought
+                        ),
+                        for: nextId
+                    )
+                }
                 await self.refreshOverview()
                 guard self.host === host, self.startGeneration == generation else { return }
                 self.launchMetaBySession[nextId] = nextRequest
@@ -1044,12 +1178,127 @@ public final class AppStore {
         }
     }
 
+    /// Opens (or focuses) the native non-modal independent Settings window.
+    /// Keeps the `openSettingsSheet` name available so sidebar callers remain binary/source compatible.
     public func openSettingsSheet(seeded: SettingsStore? = nil) {
-        if case .settings = (queuedSheet ?? activeSheet)?.content { return }
-        presentSheet(.settings(
-            seeded ?? SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir),
-            autoLoad: seeded == nil
-        ))
+        openSettingsWindow(seeded: seeded)
+    }
+
+    public func openSettingsWindow(seeded: SettingsStore? = nil) {
+        if let seeded {
+            settingsPrepareTask?.cancel()
+            settingsPrepareTask = nil
+            presentSettingsWindow(with: seeded, autoLoad: false)
+            return
+        }
+        if settingsWindowController.isVisible, let existing = settingsWindowController.activeStore {
+            settingsWindowController.focusExistingWindow(colorScheme: colorSchemePreference)
+            settingsPrepareTask?.cancel()
+            settingsPrepareTask = Task { [weak self] in
+                await self?.checkExternalConfigForOpenSettings(existingStore: existing)
+            }
+            return
+        }
+        let settingsStore = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
+        if host != nil {
+            settingsStore.isLoading = true
+        }
+        presentSettingsWindow(with: settingsStore, autoLoad: false)
+        settingsPrepareTask?.cancel()
+        settingsPrepareTask = Task { [weak self] in
+            await self?.prepareSettingsStoreOnOpen(settingsStore)
+        }
+    }
+
+    /// Async variant used by tests to await external-config fingerprint verification and initial load.
+    public func openSettingsWindowAndPrepare(seeded: SettingsStore? = nil) async {
+        openSettingsWindow(seeded: seeded)
+        await settingsPrepareTask?.value
+    }
+
+    public func closeSettingsWindow() {
+        settingsPrepareTask?.cancel()
+        settingsPrepareTask = nil
+        settingsWindowController.close(matching: nil)
+    }
+
+    private func presentSettingsWindow(with settingsStore: SettingsStore, autoLoad: Bool) {
+        settingsWindowController.present(
+            store: settingsStore,
+            autoLoad: autoLoad,
+            colorScheme: colorSchemePreference,
+            increasedContrastOverride: inspectIncreasedContrastOverride,
+            reduceTransparencyOverride: inspectReduceTransparencyOverride,
+            onReloadConfig: { [weak self] in
+                Task { await self?.reloadConfiguration() }
+            },
+            onSaved: { [weak self] choices, externalEditor, source in
+                self?.applySavedSettings(choices: choices, externalEditor: externalEditor, from: source)
+            }
+        )
+    }
+
+    private func prepareSettingsStoreOnOpen(_ settingsStore: SettingsStore) async {
+        guard !isShutDown, settingsWindowController.activeStore === settingsStore else { return }
+        let configPath = launchOptions.configPath
+        let currentFingerprint = await Task.detached(priority: .userInitiated) {
+            AppStore.readConfigDiskFingerprint(at: configPath)
+        }.value
+        guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === settingsStore else { return }
+
+        if Self.configFingerprintChanged(from: loadedConfigFingerprint, to: currentFingerprint) {
+            let hasActive = await hasActiveSessionsForConfigReload()
+            guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === settingsStore else { return }
+            if !hasActive {
+                await reloadHostSilentlyForExternalConfig()
+                guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === settingsStore else { return }
+                let refreshed = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
+                refreshed.activeTab = settingsStore.activeTab
+                settingsWindowController.replaceStore(
+                    refreshed,
+                    autoLoad: false,
+                    colorScheme: colorSchemePreference,
+                    increasedContrastOverride: inspectIncreasedContrastOverride,
+                    reduceTransparencyOverride: inspectReduceTransparencyOverride
+                )
+                await refreshed.load()
+                return
+            } else {
+                settingsStore.externalConfigChanged = true
+            }
+        } else {
+            settingsStore.externalConfigChanged = false
+        }
+        await settingsStore.load()
+    }
+
+    private func checkExternalConfigForOpenSettings(existingStore: SettingsStore) async {
+        guard !isShutDown, settingsWindowController.activeStore === existingStore else { return }
+        let configPath = launchOptions.configPath
+        let currentFingerprint = await Task.detached(priority: .userInitiated) {
+            AppStore.readConfigDiskFingerprint(at: configPath)
+        }.value
+        guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === existingStore else { return }
+        guard Self.configFingerprintChanged(from: loadedConfigFingerprint, to: currentFingerprint) else { return }
+
+        let hasActive = await hasActiveSessionsForConfigReload()
+        guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === existingStore else { return }
+        if !hasActive {
+            await reloadHostSilentlyForExternalConfig()
+            guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === existingStore else { return }
+            let refreshed = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
+            refreshed.activeTab = existingStore.activeTab
+            settingsWindowController.replaceStore(
+                refreshed,
+                autoLoad: false,
+                colorScheme: colorSchemePreference,
+                increasedContrastOverride: inspectIncreasedContrastOverride,
+                reduceTransparencyOverride: inspectReduceTransparencyOverride
+            )
+            await refreshed.load()
+        } else {
+            existingStore.externalConfigChanged = true
+        }
     }
 
     public func openStatsSheet(seeded: StatsStore? = nil) {
@@ -1125,10 +1374,9 @@ public final class AppStore {
         if let source, !source.belongsToHost(host) { return }
         self.choices = choices
         self.cachedExternalEditor = externalEditor
-        if let sheet = activeSheet,
-           case let .settings(current, _) = sheet.content,
-           current === source {
-            dismissSheet(id: sheet.id)
+        self.loadedConfigFingerprint = Self.readConfigDiskFingerprint(at: launchOptions.configPath)
+        if let source {
+            settingsWindowController.close(matching: source)
         }
         Task { [weak self] in
             await self?.refreshOverview()

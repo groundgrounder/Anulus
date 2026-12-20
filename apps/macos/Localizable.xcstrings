@@ -25,6 +25,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "关闭" } }
       }
     },
+    "action.copied": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Copied" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已复制" } }
+      }
+    },
     "action.create": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Create" } },
@@ -763,6 +769,54 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "第 %lld 行" } }
       }
     },
+    "inspector.menu.collapse_folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Collapse Folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "折叠文件夹" } }
+      }
+    },
+    "inspector.menu.copy_relative_path": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Copy Relative Path" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "复制相对路径" } }
+      }
+    },
+    "inspector.menu.expand_folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Expand Folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "展开文件夹" } }
+      }
+    },
+    "inspector.menu.insert_path": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Insert Path into Input" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "将路径插入输入框" } }
+      }
+    },
+    "inspector.menu.open_external": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Open in External App" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "用外部应用打开" } }
+      }
+    },
+    "inspector.menu.open_file": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Open File" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "打开文件" } }
+      }
+    },
+    "inspector.menu.reveal_in_finder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reveal in Finder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "在访达中显示" } }
+      }
+    },
+    "inspector.tree.accessibility_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace file tree" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区文件树" } }
+      }
+    },
     "inspector.read_preview": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Reading Preview" } },
@@ -1221,6 +1275,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Workspace path cannot be empty" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区路径不能为空" } }
+      }
+    },
+    "settings.external_change.message": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "config.toml was changed on disk while sessions are active. Reload configuration to apply the latest file." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "磁盘上的 config.toml 已被外部修改。当前仍有活跃会话，重新加载配置后即可应用最新文件。" } }
       }
     },
     "settings.general.confirm_dispatch": {
@@ -2323,8 +2383,14 @@
     },
     "stats.metric.rework_rate": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Rework Rate" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "返工率" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Verify Rework" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "验收打回率" } }
+      }
+    },
+    "stats.metric.verify_rework_tooltip": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Share of VERIFY runs by this model or group that requested rework. See L3 Quality by Verification Receipt for coding defect attribution." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "统计该模型或分组担任 VERIFY 时的打回比例；L3 编码质量见「L3 质量归因（按验收回执）」。" } }
       }
     },
     "stats.metric.tech_bug_rate": {

@@ -130,15 +130,6 @@ public struct MainShellView: View {
                     store.submitNewSession(draft)
                 }
             )
-        case let .settings(settingsStore, autoLoad):
-            SettingsView(
-                model: settingsStore,
-                autoLoad: autoLoad,
-                onCancel: { store.dismissSheet(id: sheet.id) },
-                onSaved: { choices, externalEditor in
-                    store.applySavedSettings(choices: choices, externalEditor: externalEditor, from: settingsStore)
-                }
-            )
         case let .stats(statsStore, autoLoad):
             StatsView(
                 model: statsStore,

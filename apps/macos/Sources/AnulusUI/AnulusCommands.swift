@@ -27,7 +27,7 @@ public struct AnulusCommands: Commands {
         }
         CommandGroup(replacing: .appSettings) {
             Button(L10n.string("menu.settings")) {
-                store.openSettingsSheet()
+                store.openSettingsWindow()
             }
             .keyboardShortcut(",", modifiers: .command)
         }

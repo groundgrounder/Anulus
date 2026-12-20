@@ -104,65 +104,94 @@ private extension SettingsTab {
     }
 }
 
-/// Native macOS Master-Detail Settings window replacing the earlier placeholder sheet.
+/// Native macOS non-modal Master-Detail Settings window with elevated grouped cards,
+/// left-aligned primary labels, uniform hover feedback, and external `config.toml` change notice.
 public struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
     @Bindable var model: SettingsStore
     let autoLoad: Bool
     let onCancel: () -> Void
     let onSaved: (HostChoicesInfo, [String]?) -> Void
+    let onReloadConfig: (() -> Void)?
+
+    @State private var advancedHeaderHovered = false
 
     public init(
         model: SettingsStore,
         autoLoad: Bool = true,
         onCancel: @escaping () -> Void,
-        onSaved: @escaping (HostChoicesInfo, [String]?) -> Void
+        onSaved: @escaping (HostChoicesInfo, [String]?) -> Void,
+        onReloadConfig: (() -> Void)? = nil
     ) {
         self.model = model
         self.autoLoad = autoLoad
         self.onCancel = onCancel
         self.onSaved = onSaved
+        self.onReloadConfig = onReloadConfig
     }
 
     private var dark: Bool { colorScheme == .dark }
-    private var increasedContrast: Bool { contrast == .increased }
-    private var hairline: CGFloat { ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast) }
+    private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
+    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
+    private var hairline: CGFloat {
+        ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
+    }
 
     private var cardFill: Color {
-        dark
-            ? Color.white.opacity(increasedContrast ? 0.08 : 0.045)
-            : Color.black.opacity(increasedContrast ? 0.045 : 0.024)
+        ChromePalette.settingsCardFill(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     private var cardBorder: Color {
-        ChromePalette.codeBorder(dark: dark, increasedContrast: increasedContrast)
+        ChromePalette.settingsCardBorder(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 navigation
-                Divider()
+                Rectangle()
+                    .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+                    .frame(width: hairline)
                 VStack(spacing: 0) {
                     Text(model.activeTab.title)
-                        .font(.system(size: 19, weight: .semibold))
+                        .font(.system(size: 18, weight: .semibold))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 20)
                         .padding(.vertical, 13)
                         .accessibilityAddTraits(.isHeader)
-                    Divider()
+                    Rectangle()
+                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+                        .frame(height: hairline)
+                    if model.externalConfigChanged {
+                        externalConfigChangedBanner
+                    }
                     content
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .disabled(model.isSaving)
                 }
+                .background(Color(nsColor: .windowBackgroundColor))
             }
-            Divider()
+            Rectangle()
+                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+                .frame(height: hairline)
             footerBar
+                .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(width: 854, height: 568)
-        .background(ChromeFocusGuardAnchor(mode: .sheet, sweepTrigger: model.activeTab))
+        .frame(width: 860, height: 580)
+        .background(ChromeFocusGuardAnchor(mode: .settings, sweepTrigger: model.activeTab))
         .task {
             if autoLoad {
                 await model.load()
@@ -171,6 +200,36 @@ public struct SettingsView: View {
         .onDisappear {
             model.teardown()
         }
+    }
+
+    private var externalConfigChangedBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(ChromePalette.amber(dark: dark))
+            Text(L10n.string("settings.external_change.message"))
+                .font(.system(size: 12))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let onReloadConfig {
+                Button(L10n.string("menu.reload_config")) {
+                    onReloadConfig()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .accessibilityIdentifier("settings-external-config-reload")
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(ChromePalette.amber(dark: dark).opacity(dark ? 0.16 : 0.10))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(ChromePalette.amber(dark: dark).opacity(dark ? 0.34 : 0.24))
+                .frame(height: hairline)
+        }
+        .accessibilityIdentifier("settings-external-config-banner")
     }
 
     @ViewBuilder
@@ -194,46 +253,33 @@ public struct SettingsView: View {
 
     private var navigation: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(L10n.string("sidebar.settings"))
-                .font(.system(size: 13, weight: .semibold))
-                .padding(.horizontal, 9)
-                .padding(.bottom, 10)
             ForEach(SettingsTab.allCases) { tab in
-                Button {
+                SettingsNavTabRow(
+                    title: tab.title,
+                    icon: tab.icon,
+                    selected: model.activeTab == tab,
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency,
+                    accessibilityIdentifier: "settings-navigation-\(tab.rawValue)"
+                ) {
                     model.activeTab = tab
-                } label: {
-                    Label(tab.title, systemImage: tab.icon)
-                        .font(.system(size: 12.5, weight: model.activeTab == tab ? .semibold : .regular))
-                        .frame(maxWidth: .infinity, minHeight: 31, alignment: .leading)
-                        .padding(.horizontal, 9)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(model.activeTab == tab ? Color.accentColor : Color.primary)
-                .background {
-                    if model.activeTab == tab {
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(Color.accentColor.opacity(increasedContrast ? 0.23 : 0.12))
-                    }
-                }
-                .accessibilityAddTraits(model.activeTab == tab ? .isSelected : [])
-                .accessibilityIdentifier("settings-navigation-\(tab.rawValue)")
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 9)
-        .padding(.top, 17)
-        .frame(width: 140)
+        .padding(.horizontal, 10)
+        .padding(.top, 14)
+        .frame(width: 150)
         .background {
-            if increasedContrast || reduceTransparency {
-                Color(nsColor: .windowBackgroundColor)
+            if prefersOpaqueSurface {
+                ChromePalette.sidebarSurface(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                )
             } else {
                 Rectangle().fill(.regularMaterial)
-            }
-        }
-        .overlay(alignment: .trailing) {
-            if increasedContrast {
-                Rectangle().fill(cardBorder).frame(width: 1)
             }
         }
     }
@@ -459,8 +505,12 @@ public struct SettingsView: View {
                 Divider()
                 content()
             }
-            .background(cardFill, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(cardBorder, lineWidth: hairline))
+            .background(cardFill, in: RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
+                    .strokeBorder(cardBorder, lineWidth: hairline)
+            )
+            .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
         }
     }
 
@@ -513,15 +563,14 @@ public struct SettingsView: View {
     }
 
     private func iconButton(_ icon: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 28, height: 26)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .help(title)
-        .accessibilityLabel(title)
+        SettingsHoverIconButton(
+            icon: icon,
+            title: title,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency,
+            action: action
+        )
     }
 
     // MARK: - Routing Tab
@@ -556,8 +605,12 @@ public struct SettingsView: View {
             }
             .frame(width: 174)
             .frame(maxHeight: .infinity)
-            .background(cardFill, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(cardBorder, lineWidth: hairline))
+            .background(cardFill, in: RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
+                    .strokeBorder(cardBorder, lineWidth: hairline)
+            )
+            .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
 
             ScrollView {
                 if let index = model.selectedProfileIndex {
@@ -572,13 +625,19 @@ public struct SettingsView: View {
 
     private func routeProfileRow(_ profile: RouteProfileDraft) -> some View {
         let selected = model.selectedProfileId == profile.id
-        return Button {
-            model.selectedProfileId = profile.id
-        } label: {
+        return SettingsHoverRowButton(
+            selected: selected,
+            cornerRadius: ChromeMetrics.rowRadius,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency,
+            action: { model.selectedProfileId = profile.id }
+        ) {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(profile.name)
                         .font(.system(size: 12, weight: selected ? .semibold : .medium, design: .monospaced))
+                        .foregroundStyle(selected ? Color.accentColor : .primary)
                         .lineLimit(1)
                     if let description = profile.description {
                         Text(description)
@@ -592,13 +651,10 @@ public struct SettingsView: View {
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .frame(minHeight: 32)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .background(Color.accentColor.opacity(selected ? 0.15 : 0), in: RoundedRectangle(cornerRadius: 7))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -653,8 +709,12 @@ public struct SettingsView: View {
                         routeCandidateRow(candidate, in: current)
                     }
                 }
-                .background(cardFill, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(cardBorder, lineWidth: hairline))
+                .background(cardFill, in: RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
+                        .strokeBorder(cardBorder, lineWidth: hairline)
+                )
+                .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
             }
             Text(L10n.string("settings.route.order_hint"))
                 .font(.system(size: 11))
@@ -797,9 +857,14 @@ public struct SettingsView: View {
         let hasIssue = SettingsValidation.hasIdConflict(for: draft.id, in: model.drafts)
             || draft.program.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        return Button {
-            model.selectDraft(draft.id)
-        } label: {
+        return SettingsHoverRowButton(
+            selected: selected,
+            cornerRadius: ChromeMetrics.rowRadius,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency,
+            action: { model.selectDraft(draft.id) }
+        ) {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(draft.displayId)
@@ -823,20 +888,19 @@ public struct SettingsView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                    .fill(selected ? ChromePalette.rowSelected(dark: dark, increasedContrast: increasedContrast) : .clear)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
         }
-        .buttonStyle(.plain)
         .accessibilityLabel(draft.displayId)
     }
 
     private func discoveredToolRow(_ agent: DiscoveredAgentInfo) -> some View {
-        Button {
-            _ = model.addDiscoveredAgent(agent)
-        } label: {
+        SettingsHoverRowButton(
+            selected: false,
+            cornerRadius: ChromeMetrics.rowRadius,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency,
+            action: { _ = model.addDiscoveredAgent(agent) }
+        ) {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 1.5) {
                     Text(agent.displayName)
@@ -858,39 +922,37 @@ public struct SettingsView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
         }
-        .buttonStyle(.plain)
         .help(agent.resolvedPath)
         .accessibilityLabel(L10n.format("settings.tools.add_named", agent.displayName))
     }
 
     private var masterBottomBar: some View {
         HStack(spacing: 4) {
-            Button {
+            SettingsHoverIconButton(
+                icon: "plus",
+                title: L10n.string("settings.tools.add_custom"),
+                size: 24,
+                iconSize: 12,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency
+            ) {
                 _ = model.addCustomTool()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain)
-            .help(L10n.string("settings.tools.add_custom"))
-            .accessibilityLabel(L10n.string("settings.tools.add_custom"))
 
-            Button {
+            SettingsHoverIconButton(
+                icon: "minus",
+                title: L10n.string("settings.tools.remove"),
+                size: 24,
+                iconSize: 12,
+                disabled: model.selectedDraftId == nil,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency
+            ) {
                 model.deleteSelectedTool()
-            } label: {
-                Image(systemName: "minus")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(model.selectedDraftId == nil ? .tertiary : .secondary)
-                    .frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain)
-            .disabled(model.selectedDraftId == nil)
-            .help(L10n.string("settings.tools.remove"))
-            .accessibilityLabel(L10n.string("settings.tools.remove"))
 
             Spacer(minLength: 4)
 
@@ -899,17 +961,17 @@ public struct SettingsView: View {
                     .controlSize(.mini)
                     .frame(width: 24, height: 24)
             } else {
-                Button {
+                SettingsHoverIconButton(
+                    icon: "arrow.clockwise",
+                    title: L10n.string("settings.tools.rescan"),
+                    size: 24,
+                    iconSize: 11.5,
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                ) {
                     model.rescanDiscoveredAgents()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
                 }
-                .buttonStyle(.plain)
-                .help(L10n.string("settings.tools.rescan"))
-                .accessibilityLabel(L10n.string("settings.tools.rescan"))
             }
         }
         .padding(.horizontal, 8)
@@ -1153,9 +1215,15 @@ public struct SettingsView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
+                .background(
+                    advancedHeaderHovered
+                        ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
+                        : .clear
+                )
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { advancedHeaderHovered = $0 }
 
             if model.advancedExpanded {
                 cardRowDivider
@@ -1304,7 +1372,8 @@ public struct SettingsView: View {
     // MARK: - Helpers
 
     private func sectionCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
             Text(title)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.secondary)
@@ -1312,14 +1381,10 @@ public struct SettingsView: View {
 
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(cardFill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(cardBorder, lineWidth: hairline)
-                )
+                .background(shape.fill(cardFill))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(cardBorder, lineWidth: hairline))
+                .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
         }
     }
 
@@ -1330,9 +1395,9 @@ public struct SettingsView: View {
     ) -> some View {
         HStack(alignment: alignTop ? .top : .center, spacing: 12) {
             Text(label)
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
-                .frame(width: 92, alignment: .trailing)
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundStyle(.primary)
+                .frame(width: 108, alignment: .leading)
                 .padding(.top, alignTop ? 4 : 0)
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1343,7 +1408,7 @@ public struct SettingsView: View {
 
     private var cardRowDivider: some View {
         Rectangle()
-            .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+            .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
             .frame(height: hairline)
             .padding(.leading, 14)
     }
@@ -1406,5 +1471,147 @@ public enum PermissionPickerChoice: String, Hashable, Sendable {
 
     public static func availableChoices(for _: ProtocolKindInfo) -> [PermissionPickerChoice] {
         [.interactive, .autoApprove]
+    }
+}
+
+private struct SettingsNavTabRow: View {
+    let title: String
+    let icon: String
+    let selected: Bool
+    let dark: Bool
+    let increasedContrast: Bool
+    let reduceTransparency: Bool
+    let accessibilityIdentifier: String
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+        let fill: Color = {
+            if selected {
+                return Color.accentColor.opacity(increasedContrast ? 0.24 : (dark ? 0.20 : 0.13))
+            }
+            if hovered {
+                return ChromePalette.rowHover(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                )
+            }
+            return .clear
+        }()
+
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                .frame(maxWidth: .infinity, minHeight: ChromeMetrics.sidebarRowHeight, alignment: .leading)
+                .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
+                .background(shape.fill(fill))
+                .overlay {
+                    if selected && (increasedContrast || reduceTransparency) {
+                        shape.strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.0)
+                    }
+                }
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovered = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(accessibilityIdentifier)
+    }
+}
+
+private struct SettingsHoverRowButton<Content: View>: View {
+    let selected: Bool
+    let cornerRadius: CGFloat
+    let dark: Bool
+    let increasedContrast: Bool
+    let reduceTransparency: Bool
+    let action: () -> Void
+    @ViewBuilder let content: () -> Content
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let fill: Color = {
+            if selected {
+                return ChromePalette.rowSelected(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                )
+            }
+            if hovered {
+                return ChromePalette.rowHover(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                )
+            }
+            return .clear
+        }()
+
+        Button(action: action) {
+            content()
+                .background(shape.fill(fill))
+                .overlay {
+                    if selected && (increasedContrast || reduceTransparency) {
+                        shape.strokeBorder(
+                            ChromePalette.selectionBorder(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ),
+                            lineWidth: 1.0
+                        )
+                    }
+                }
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct SettingsHoverIconButton: View {
+    let icon: String
+    let title: String
+    var size: CGFloat = 26
+    var iconSize: CGFloat = 13
+    var disabled: Bool = false
+    let dark: Bool
+    let increasedContrast: Bool
+    let reduceTransparency: Bool
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: iconSize, weight: .medium))
+                .foregroundStyle(disabled ? .tertiary : (hovered ? .primary : .secondary))
+                .frame(width: size, height: size)
+                .background(
+                    shape.fill(
+                        hovered && !disabled
+                            ? ChromePalette.rowHover(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            )
+                            : .clear
+                    )
+                )
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { hovered = $0 }
+        .help(title)
+        .accessibilityLabel(title)
     }
 }

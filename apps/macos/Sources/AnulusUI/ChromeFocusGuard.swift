@@ -9,6 +9,7 @@ public final class ChromeFocusGuard {
     public enum Mode: Equatable, Sendable {
         case mainWindow
         case sheet
+        case settings
     }
 
     private weak var window: NSWindow?
@@ -51,10 +52,21 @@ public final class ChromeFocusGuard {
     }
 
     public func sweepIfNeeded() {
+        clearChromeFocusImmediately()
         firstResponderChanged(from: nil)
         DispatchQueue.main.async { [weak self] in
+            self?.clearChromeFocusImmediately()
             self?.firstResponderChanged(from: nil)
         }
+    }
+
+    public func clearChromeFocusImmediately() {
+        guard let window,
+              isGuardedChromeControl(window.firstResponder, of: window),
+              !userNavigated() else {
+            return
+        }
+        window.makeFirstResponder(nil)
     }
 
     public func firstResponderChanged(from old: NSResponder?) {
@@ -79,7 +91,7 @@ public final class ChromeFocusGuard {
             switch self.mode {
             case .mainWindow:
                 target = previous
-            case .sheet:
+            case .sheet, .settings:
                 target = nil
             }
             if !(target.map { window.makeFirstResponder($0) } ?? false) {

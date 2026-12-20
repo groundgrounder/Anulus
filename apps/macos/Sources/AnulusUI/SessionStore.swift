@@ -640,7 +640,6 @@ public final class SessionStore {
     public var focusInputCounter: Int = 0
 
     public var modelPopoverPresented: Bool = false
-    public var permissionPopoverPresented: Bool = false
 
     public let controlPreferences: EngineControlPreferences
     private let isResumedSession: Bool
@@ -669,6 +668,7 @@ public final class SessionStore {
     private var controlRestoreTask: Task<Void, Never>?
     private var controlSelectionTask: Task<Void, Never>?
     private var permissionTask: Task<Void, Never>?
+    private var pendingSubmitTask: Task<Void, Never>?
     private var permissionSequence: UInt64 = 0
     private var confirmedPermissionMode: PermissionModeInfo
     private var isTornDown = false
@@ -767,7 +767,7 @@ public final class SessionStore {
     }
 
     public var anyPopoverPresented: Bool {
-        modelPopoverPresented || permissionPopoverPresented
+        modelPopoverPresented
     }
 
     public var exitedStatusSummary: String {
@@ -834,10 +834,11 @@ public final class SessionStore {
     public func teardown() -> Task<Void, Never>? {
         isTornDown = true
         modelPopoverPresented = false
-        permissionPopoverPresented = false
         pollGeneration += 1
         pollTask?.cancel()
         pollTask = nil
+        pendingSubmitTask?.cancel()
+        pendingSubmitTask = nil
         let controlTasks = [controlRestoreTask, controlSelectionTask, permissionTask].compactMap { $0 }
         for task in controlTasks { task.cancel() }
         controlRestoreTask = nil
@@ -1380,16 +1381,26 @@ public final class SessionStore {
         hiddenAutoApprovals.removeAll()
         controlRestoreTask?.cancel()
         controlRestoreTask = nil
+        pendingSubmitTask?.cancel()
+        pendingSubmitTask = nil
         restoringControlsInFlight = false
         turnFinishedDuringControlRestore = false
         modelPopoverPresented = false
-        permissionPopoverPresented = false
         if transcriptDirty {
             enqueueTranscriptWrite()
         }
     }
 
     // MARK: - User Actions
+
+    public func insertPathIntoComposer(_ rawPath: String) {
+        guard !exited else { return }
+        let formatted = FileInspectorStore.formatPathForComposer(rawPath)
+        guard !formatted.isEmpty else { return }
+        let prefix = composerText.last.map { $0.isWhitespace ? "" : " " } ?? ""
+        composerText.append(prefix + formatted)
+        focusInputCounter += 1
+    }
 
     @discardableResult
     public func submitComposerPrompt() -> Bool {
@@ -1405,7 +1416,12 @@ public final class SessionStore {
         if shouldUpdateTitle {
             titleUpdatedFromUser = true
         }
-        Task { [weak self] in
+        let previousSubmit = pendingSubmitTask
+        pendingSubmitTask = Task { [weak self] in
+            await previousSubmit?.value
+            guard let self, !Task.isCancelled, !self.exited, !self.isTornDown else { return }
+            await self.ensureControlsAppliedBeforeSubmit()
+            guard !Task.isCancelled, !self.exited, !self.isTornDown else { return }
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.submitTurn(sessionId: sid, text: trimmed)
@@ -1424,7 +1440,7 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard !Task.isCancelled else { return }
             if case let .failure(error) = result {
                 if shouldUpdateTitle && self.timeline.isEmpty {
                     self.titleUpdatedFromUser = false
@@ -1631,7 +1647,6 @@ public final class SessionStore {
     }
 
     public func selectPermissionMode(_ mode: PermissionModeInfo) {
-        permissionPopoverPresented = false
         guard !exited, !isTornDown, !permissionLocked, permissionMode != mode else { return }
         if mode == .interactive && !canSwitchPermissionLive {
             return
@@ -1937,18 +1952,20 @@ public final class SessionStore {
         return nil
     }
 
-    public func maybeRestorePreferredControls() {
-        guard !exited, !isTornDown,
-              isEligibleForEnginePreferenceRestore,
-              !appliedEnginePreferenceRestore,
-              !restoringControlsInFlight,
-              controlSelectionTask == nil,
-              let host else {
-            return
+    private struct PreferredControlTargets {
+        let savedModelID: String?
+        let savedThoughtID: String?
+        let targetModelID: String?
+        let targetThoughtID: String?
+        let waitingForCatalog: Bool
+        let waitingForThoughtCatalog: Bool
+
+        var hasSavedPreference: Bool {
+            (savedModelID?.isEmpty == false) || (savedThoughtID?.isEmpty == false)
         }
-        guard !controls.models.isEmpty || !controls.thoughtLevels.isEmpty else {
-            return
-        }
+    }
+
+    private func resolvePreferredControlTargets() -> PreferredControlTargets {
         let engine = controlPreferences.preference(for: overview.engine)
         let savedSession = controlPreferences.sessionPreference(for: sessionId)
         let resumed = isResumedSession || restoredHistory
@@ -1957,8 +1974,10 @@ public final class SessionStore {
         let savedModelID = savedSession?.modelId ?? (allowEngineModel ? engine?.modelId : nil)
         let useEngineThought = resumed || allowEngineModel || requested == engine?.modelId
         let savedThoughtID = savedSession?.thoughtLevelId ?? (useEngineThought ? engine?.thoughtLevelId : nil)
+        let hasSavedModel = savedModelID.map { !$0.isEmpty } ?? false
         let hasSavedThought = savedThoughtID.map { !$0.isEmpty } ?? false
         let waitingForThoughtCatalog = hasSavedThought && controls.thoughtLevels.isEmpty
+        let waitingForModelCatalog = hasSavedModel && controls.models.isEmpty
 
         let targetModelID: String? = {
             guard let savedModelID, !savedModelID.isEmpty,
@@ -1977,8 +1996,92 @@ public final class SessionStore {
             return savedThoughtID
         }()
 
+        return PreferredControlTargets(
+            savedModelID: savedModelID,
+            savedThoughtID: savedThoughtID,
+            targetModelID: targetModelID,
+            targetThoughtID: targetThoughtID,
+            waitingForCatalog: waitingForThoughtCatalog || waitingForModelCatalog,
+            waitingForThoughtCatalog: waitingForThoughtCatalog
+        )
+    }
+
+    private var needsPreferredControlRestoreBeforeSubmit: Bool {
+        guard !exited, !isTornDown, isEligibleForEnginePreferenceRestore, !appliedEnginePreferenceRestore else {
+            return false
+        }
+        if restoringControlsInFlight || pendingDeferredControlRestore {
+            return true
+        }
+        let targets = resolvePreferredControlTargets()
+        return targets.targetModelID != nil || targets.targetThoughtID != nil || targets.waitingForCatalog
+    }
+
+    /// Ensures any in-flight or pending persisted model / thought-level restoration completes
+    /// strictly before `host.submitTurn` dispatches a user message to the engine.
+    private func ensureControlsAppliedBeforeSubmit() async {
+        let deadline = ContinuousClock.now + .seconds(2)
+        var restoreAttempts = 0
+        var catalogRefreshed = false
+
+        while !Task.isCancelled, !exited, !isTornDown, ContinuousClock.now < deadline {
+            if let selectionTask = controlSelectionTask {
+                await selectionTask.value
+                continue
+            }
+            if let restoreTask = controlRestoreTask {
+                await restoreTask.value
+                continue
+            }
+            guard needsPreferredControlRestoreBeforeSubmit else { break }
+            if isBusy { break }
+            if !isReady {
+                try? await Task.sleep(for: .milliseconds(25))
+                continue
+            }
+            let targets = resolvePreferredControlTargets()
+            if targets.targetModelID == nil && targets.targetThoughtID == nil {
+                if targets.waitingForCatalog && !catalogRefreshed {
+                    catalogRefreshed = true
+                    _ = await refreshControlsFromHost(triggerRestore: true)
+                    if controlRestoreTask != nil { continue }
+                    let refreshedTargets = resolvePreferredControlTargets()
+                    if refreshedTargets.targetModelID == nil && refreshedTargets.targetThoughtID == nil {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            guard restoreAttempts < 6 else { break }
+            restoreAttempts += 1
+            maybeRestorePreferredControls()
+            if controlRestoreTask == nil {
+                break
+            }
+        }
+    }
+
+    public func maybeRestorePreferredControls() {
+        guard !exited, !isTornDown,
+              isEligibleForEnginePreferenceRestore,
+              !appliedEnginePreferenceRestore,
+              !restoringControlsInFlight,
+              controlSelectionTask == nil,
+              let host else {
+            return
+        }
+        guard !controls.models.isEmpty || !controls.thoughtLevels.isEmpty else {
+            return
+        }
+        let targets = resolvePreferredControlTargets()
+        let savedThoughtID = targets.savedThoughtID
+        let waitingForThoughtCatalog = targets.waitingForThoughtCatalog
+        let targetModelID = targets.targetModelID
+        let targetThoughtID = targets.targetThoughtID
+
         guard targetModelID != nil || targetThoughtID != nil else {
-            if waitingForThoughtCatalog || (savedModelID != nil && controls.models.isEmpty) {
+            if targets.waitingForCatalog {
                 pendingDeferredControlRestore = true
             } else {
                 appliedEnginePreferenceRestore = true
@@ -1998,7 +2101,7 @@ public final class SessionStore {
         let sid = sessionId
         controlRestoreTask = Task { [weak self] in
             let outcome: (appliedModel: Bool, appliedThought: Bool, delay: RestoreDelay?) =
-                await Task.detached(priority: .utility) {
+                await Task.detached(priority: .userInitiated) {
                 var appliedModel = false
                 if let targetModelID {
                     do {
@@ -2032,22 +2135,34 @@ public final class SessionStore {
                     if outcome.appliedThought { self.controls.currentThoughtLevelId = targetThoughtID }
                 }
             }
-            self.restoringControlsInFlight = false
-            self.controlRestoreTask = nil
 
             let finishedMeanwhile = self.turnFinishedDuringControlRestore
             self.turnFinishedDuringControlRestore = false
             if let delay = outcome.delay {
                 self.pendingDeferredControlRestore = true
                 if finishedMeanwhile {
+                    self.restoringControlsInFlight = false
+                    self.controlRestoreTask = nil
                     self.maybeRestorePreferredControls()
                 } else if delay == .notReady, !self.deferredReadyRetryUsed {
                     self.deferredReadyRetryUsed = true
                     try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled, !self.exited, !self.isTornDown else {
+                        self.restoringControlsInFlight = false
+                        self.controlRestoreTask = nil
+                        return
+                    }
+                    self.restoringControlsInFlight = false
+                    self.controlRestoreTask = nil
                     self.maybeRestorePreferredControls()
+                } else {
+                    self.restoringControlsInFlight = false
+                    self.controlRestoreTask = nil
                 }
                 return
             }
+            self.restoringControlsInFlight = false
+            self.controlRestoreTask = nil
             if outcome.appliedModel,
                self.controls.currentModelId == targetModelID, let savedThoughtID,
                self.controls.currentThoughtLevelId != savedThoughtID {

@@ -593,6 +593,7 @@ public final class SettingsStore {
     public var isLoading: Bool = false
     public var isSaving: Bool = false
     public var errorMessage: String?
+    public var externalConfigChanged: Bool = false
 
     // General fields
     public var confirmBeforeDispatch: Bool = false
