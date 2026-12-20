@@ -302,10 +302,13 @@ private struct SubagentCardView: View {
 }
 
 struct PlanChecklistBar: View {
+    private static let maximumStepsHeight: CGFloat = 145
+
     let plan: PlanChecklistModel
     @Binding var expanded: Bool
     let dark: Bool
     let increasedContrast: Bool
+    @State private var stepsHeight: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -328,7 +331,8 @@ struct PlanChecklistBar: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .padding(.vertical, 5)
+                .padding(.top, 5)
+                .padding(.bottom, expanded ? 0 : 5)
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
@@ -340,13 +344,12 @@ struct PlanChecklistBar: View {
                     Text(explanation)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                ViewThatFits(in: .vertical) {
+                ScrollView(.vertical) {
                     steps
-                        .fixedSize(horizontal: false, vertical: true)
-                    ScrollView { steps }
-                        .frame(height: 145)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stepsHeight = $0 }
                 }
-                .frame(maxHeight: 145)
+                .frame(height: min(stepsHeight, Self.maximumStepsHeight))
+                .scrollDisabled(stepsHeight <= Self.maximumStepsHeight)
                 .padding(.bottom, 6)
             }
         }

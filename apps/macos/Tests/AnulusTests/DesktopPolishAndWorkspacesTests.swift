@@ -537,6 +537,43 @@ struct DesktopPolishAndWorkspacesTests {
         #expect(session.planChecklist == nil && !session.planChecklistExpanded)
     }
 
+    @Test("An expanded checklist fits short plans and scrolls long plans in the background window")
+    func expandedPlanChecklistHeight() async throws {
+        func measureChecklist(stepCount: Int) async throws -> (
+            barHeight: CGFloat, viewportHeight: CGFloat, contentHeight: CGFloat, hasVerticalScroller: Bool
+        ) {
+            let plan = PlanChecklistModel(turnId: 1, explanation: nil, entries: (1...stepCount).map {
+                PlanEntryInfo(content: "Step \($0)", status: .pending)
+            })
+            var height: CGFloat?
+            let window = mountTestWindow(VStack(spacing: 0) {
+                Color.clear.frame(maxHeight: .infinity)
+                PlanChecklistBar(plan: plan, expanded: .constant(true), dark: false, increasedContrast: false)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+            })
+            defer { window.close() }
+            await pumpTestWindow(window)
+            await pumpTestWindow(window)
+
+            let scrollView = try #require(findAppKitView(NSScrollView.self, in: window.contentView))
+            return (
+                try #require(height), scrollView.contentView.bounds.height,
+                scrollView.contentView.documentRect.height, scrollView.hasVerticalScroller
+            )
+        }
+
+        let short = try await measureChecklist(stepCount: 5)
+        #expect((100...125).contains(short.barHeight))
+        #expect(short.contentHeight == short.viewportHeight)
+        #expect(!short.hasVerticalScroller)
+
+        let long = try await measureChecklist(stepCount: 15)
+        #expect((165...180).contains(long.barHeight))
+        #expect(long.viewportHeight == 145)
+        #expect(long.contentHeight > long.viewportHeight)
+        #expect(long.hasVerticalScroller)
+    }
+
     @Test("Only initial backlog deduplicates the restored conversation tail")
     func replayedTailAndRepeatedLiveMessages() {
         let overview = makeSession(id: "replay", role: .l2Interactive, workspace: "dev")
