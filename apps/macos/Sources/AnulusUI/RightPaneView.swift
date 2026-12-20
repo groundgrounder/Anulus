@@ -2,12 +2,14 @@ import AnulusCore
 import AppKit
 import SwiftUI
 
-/// Right pane: single-file workspace browser, pure-icon `pencil`↔`book` mode toggle + external open
-/// inside one Liquid Glass capsule, mirrored `sidebar.right` collapse button, native Core Text/Mermaid
-/// preview, and lightweight AppKit source editor with external modification conflict detection.
+/// Right pane: single-file workspace browser, native Core Text/Mermaid preview, and lightweight
+/// AppKit source editor. Top-bar navigation and actions are owned by the native AppKit `NSToolbar`.
 public struct RightPaneView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
     @Bindable var inspector: FileInspectorStore
     let onExternalOpen: () -> Void
     let onCollapseInspector: () -> Void
@@ -29,12 +31,12 @@ public struct RightPaneView: View {
     }
 
     private var dark: Bool { colorScheme == .dark }
-    private var increasedContrast: Bool { contrast == .increased }
+    private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
+    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
 
     public var body: some View {
         VStack(spacing: 0) {
-            topBar
-
             if let saveError = inspector.saveErrorMessage {
                 inspectorInlineErrorBar(saveError)
             }
@@ -51,7 +53,7 @@ public struct RightPaneView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: inspector.document?.url) {
             guard inspector.document != nil else { return }
             while !Task.isCancelled {
@@ -90,70 +92,6 @@ public struct RightPaneView: View {
         }
     }
 
-    private var topBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                if inspector.showsBackButton {
-                    InspectorBackButton(dark: dark, increasedContrast: increasedContrast) {
-                        inspector.requestNavigateBack()
-                    }
-                }
-                if inspector.isDirty {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 6.5, height: 6.5)
-                        .accessibilityLabel(L10n.string("inspector.unsaved_badge"))
-                }
-                Text(inspector.headerTitle)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .frame(minWidth: 0, alignment: .leading)
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 6) {
-                if inspector.mode != .files, inspector.document != nil {
-                    GlassCapsuleContainer {
-                        let isSource = inspector.mode == .source
-                        GlassCapsuleIconButton(
-                            systemImage: isSource ? "book" : "pencil",
-                            label: isSource ? L10n.string("inspector.read_preview") : L10n.string("inspector.edit_source"),
-                            accessibilityID: "inspector-mode-toggle"
-                        ) {
-                            Task { await inspector.togglePreviewAndSource() }
-                        }
-                        GlassCapsuleIconButton(
-                            systemImage: "arrow.up.forward.square",
-                            label: L10n.string("inspector.external_open"),
-                            accessibilityID: "inspector-external-open"
-                        ) {
-                            onExternalOpen()
-                        }
-                    }
-                }
-
-                GlassCircleButton(
-                    systemImage: "sidebar.right",
-                    label: L10n.string("inspector.collapse"),
-                    iconSize: 13.5,
-                    accessibilityID: "inspector-collapse-button"
-                ) {
-                    onCollapseInspector()
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(height: ChromeMetrics.topBarHeight)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
-        }
-    }
-
     // MARK: - View 1: Workspace Directory Browser
 
     private var fileListView: some View {
@@ -165,8 +103,8 @@ public struct RightPaneView: View {
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
+                        .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
+                        .padding(.bottom, 6)
                 }
 
                 if inspector.rootURL == nil {
@@ -182,12 +120,14 @@ public struct RightPaneView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 48)
                 } else {
+                    let selectedPath = inspector.document?.url.resolvingSymlinksInPath().standardizedFileURL.path
                     ForEach(inspector.entries) { entry in
                         FileBrowserRowView(
                             entry: entry,
-                            selected: inspector.document?.url.path == entry.url.path,
+                            selected: selectedPath == entry.url.resolvingSymlinksInPath().standardizedFileURL.path,
                             dark: dark,
-                            increasedContrast: increasedContrast
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
                         ) {
                             Task { await inspector.requestOpenEntry(entry) }
                         }
@@ -195,7 +135,20 @@ public struct RightPaneView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 12)
+        }
+        .scrollIndicators(.automatic)
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .background {
+            if prefersOpaqueSurface {
+                ChromePalette.inspectorSurface(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                )
+                .ignoresSafeArea()
+            }
         }
     }
 
@@ -219,7 +172,7 @@ public struct RightPaneView: View {
                                 source: text,
                                 mmd: doc.isMermaid,
                                 dark: dark,
-                                increasedContrast: increasedContrast,
+                                increasedContrast: increasedContrast || reduceTransparency,
                                 compact: false,
                                 baseDir: doc.url.deletingLastPathComponent().path,
                                 onOpenLink: onOpenLink,
@@ -232,9 +185,10 @@ public struct RightPaneView: View {
                         }
                     }
                     .padding(.horizontal, 18)
-                    .padding(.top, 16)
+                    .padding(.top, 12)
                     .padding(.bottom, 28)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .background(ChromePalette.canvasBackground(dark: dark))
             }
         }
@@ -457,49 +411,44 @@ private struct SourcePreviewText: View {
     }
 }
 
-private struct InspectorBackButton: View {
-    let dark: Bool
-    let increasedContrast: Bool
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "chevron.left")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(hovered ? .primary : .secondary)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                        .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help(L10n.string("inspector.back_folder"))
-        .accessibilityLabel(L10n.string("inspector.back_folder"))
-    }
-}
-
 private struct FileBrowserRowView: View {
     let entry: FileDirectoryEntry
     let selected: Bool
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let action: () -> Void
     @State private var hovered = false
 
+    private var iconStyle: Color {
+        switch ChromePalette.fileIconTone(
+            isDirectory: entry.isDirectory,
+            selected: selected,
+            hovered: hovered
+        ) {
+        case .accent:
+            return Color.accentColor
+        case .primary:
+            return Color.primary
+        case .secondary:
+            return Color.secondary
+        }
+    }
+
     var body: some View {
+        let fallback = ChromeSurfaceFallback(
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: entry.isDirectory ? "folder" : "doc.text")
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(Color.accentColor.opacity(0.85))
-                    .frame(width: 14)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(iconStyle)
+                    .frame(width: 15)
 
                 Text(entry.name)
-                    .font(.system(size: 12.5, weight: selected ? .medium : .regular))
+                    .font(.system(size: 13, weight: selected ? .medium : .regular))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -513,14 +462,27 @@ private struct FileBrowserRowView: View {
                         .foregroundStyle(.tertiary)
                 }
             }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
+            .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
+            .frame(height: ChromeMetrics.sidebarRowHeight)
             .background(
                 RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
                     .fill(selected
-                        ? ChromePalette.rowSelected(dark: dark, increasedContrast: increasedContrast)
-                        : (hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear))
+                        ? ChromePalette.rowSelected(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
+                        : (hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency) : .clear))
             )
+            .overlay {
+                if selected && fallback.prefersOpaqueSurface {
+                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                        .strokeBorder(
+                            ChromePalette.selectionBorder(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ),
+                            lineWidth: 1.0
+                        )
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
         }
         .buttonStyle(.plain)

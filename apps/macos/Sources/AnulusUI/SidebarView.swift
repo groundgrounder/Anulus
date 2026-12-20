@@ -5,7 +5,10 @@ import SwiftUI
 /// and sign-off strips, semantic multi-agent batch disclosure, history popover, and footer.
 public struct SidebarView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
     @Bindable var store: AppStore
 
     public init(store: AppStore) {
@@ -13,7 +16,9 @@ public struct SidebarView: View {
     }
 
     private var dark: Bool { colorScheme == .dark }
-    private var increasedContrast: Bool { contrast == .increased }
+    private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
+    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
 
     public var body: some View {
         let pendingDispatches = store.overview.pendingDispatches
@@ -21,8 +26,6 @@ public struct SidebarView: View {
         let receipts = store.overview.undeliveredReceipts
 
         VStack(spacing: 0) {
-            topBar
-
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 12) {
                     if !pendingDispatches.isEmpty || !pendingSignOffs.isEmpty || !receipts.isEmpty {
@@ -33,18 +36,19 @@ public struct SidebarView: View {
                                     subtitle: receipt.workspace,
                                     tooltip: receipt.summary,
                                     dark: dark,
-                                    increasedContrast: increasedContrast
+                                    increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency
                                 ) {
                                     if receipt.reportPath != nil {
                                         Button(L10n.string("receipt.view_report")) {
                                             Task { await store.openReceiptReport(receipt) }
                                         }
-                                        .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast))
+                                        .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                                     }
                                     Button(L10n.string("receipt.dismiss")) {
                                         store.dismissReceipt(receipt.receiptId)
                                     }
-                                    .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast))
+                                    .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                                 }
                             }
                             ForEach(pendingDispatches, id: \.jobId) { pending in
@@ -52,6 +56,7 @@ public struct SidebarView: View {
                                     pending: pending,
                                     dark: dark,
                                     increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency,
                                     onAllow: { store.confirmDispatch(jobId: pending.jobId, allow: true) },
                                     onDeny: { store.confirmDispatch(jobId: pending.jobId, allow: false) }
                                 )
@@ -62,6 +67,7 @@ public struct SidebarView: View {
                                     task: task,
                                     dark: dark,
                                     increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency,
                                     onSignOff: { store.signOffTask(workspace: task.workspace, taskId: task.taskId) },
                                     onOpenPlan: { store.openTaskInInspector(task) }
                                 )
@@ -84,58 +90,52 @@ public struct SidebarView: View {
                                     node: wsNode,
                                     store: store,
                                     dark: dark,
-                                    increasedContrast: increasedContrast
+                                    increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency
                                 )
                             }
                         }
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.top, 2)
+                .padding(.top, 6)
                 .padding(.bottom, 12)
             }
             .scrollIndicators(.automatic)
+            .scrollEdgeEffectStyle(.soft, for: .vertical)
 
             footerBar
         }
-        .frame(maxHeight: .infinity)
-    }
-
-    /// Top 52pt region aligns with native macOS traffic lights (leading edge kept clear)
-    /// and places the 34pt glass collapse button on the trailing edge.
-    private var topBar: some View {
-        HStack {
-            Spacer(minLength: 76)
-            GlassCircleButton(
-                systemImage: "sidebar.left",
-                label: L10n.string("sidebar.collapse"),
-                accessibilityID: "sidebar-collapse-button"
-            ) {
-                store.leftSidebarVisible = false
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            if prefersOpaqueSurface {
+                ChromePalette.sidebarSurface(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                )
+                .ignoresSafeArea()
             }
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 12)
-        .frame(height: ChromeMetrics.topBarHeight)
     }
 
     private var footerBar: some View {
         HStack(spacing: 4) {
             SidebarFooterButton(
-                systemImage: "chart.bar",
                 title: L10n.string("sidebar.stats"),
                 dark: dark,
                 increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency,
                 accessibilityID: "sidebar-stats-button"
             ) {
                 store.openStatsSheet()
             }
 
             SidebarFooterButton(
-                systemImage: "gearshape",
                 title: L10n.string("sidebar.settings"),
                 dark: dark,
                 increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency,
                 accessibilityID: "sidebar-settings-button"
             ) {
                 store.openSettingsSheet()
@@ -146,7 +146,7 @@ public struct SidebarView: View {
                     store.openDiagnosticsSheet()
                 } label: {
                     Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(ChromePalette.amber(dark: dark))
                         .frame(width: 28, height: 28)
                         .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
@@ -160,8 +160,8 @@ public struct SidebarView: View {
         .padding(.vertical, 7)
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
         }
     }
 }
@@ -170,6 +170,7 @@ private struct PendingDispatchStrip: View {
     let pending: PendingDispatchInfo
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let onAllow: () -> Void
     let onDeny: () -> Void
 
@@ -200,9 +201,9 @@ private struct PendingDispatchStrip: View {
 
             HStack(spacing: 6) {
                 Button(L10n.string("action.allow"), action: onAllow)
-                    .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast))
+                    .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                 Button(L10n.string("action.deny"), action: onDeny)
-                    .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast))
+                    .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
             }
             .padding(.leading, 12.5)
         }
@@ -211,13 +212,13 @@ private struct PendingDispatchStrip: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast))
+                .fill(ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(
-                    ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast),
-                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                    ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency),
+                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
                 )
         )
         .padding(.horizontal, 2)
@@ -228,6 +229,7 @@ private struct CompactStripButtonStyle: ButtonStyle {
     let prominent: Bool
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -239,14 +241,14 @@ private struct CompactStripButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
                     .fill(prominent
                         ? Color.accentColor.opacity(configuration.isPressed ? 0.85 : 1.0)
-                        : ChromePalette.glassFallbackFill(dark: dark, increasedContrast: increasedContrast))
+                        : ChromePalette.glassFallbackFill(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
             )
             .overlay {
                 if !prominent {
                     RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
                         .strokeBorder(
-                            ChromePalette.glassFallbackBorder(dark: dark, increasedContrast: increasedContrast),
-                            lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                            ChromePalette.glassFallbackBorder(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency),
+                            lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
                         )
                 }
             }
@@ -257,6 +259,7 @@ private struct PendingSignOffStrip: View {
     let task: SidebarTaskNode
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let onSignOff: () -> Void
     let onOpenPlan: () -> Void
 
@@ -267,12 +270,13 @@ private struct PendingSignOffStrip: View {
             subtitle: "\(L10n.string("status.needs_human")) · \(location)",
             tooltip: task.tooltip,
             dark: dark,
-            increasedContrast: increasedContrast
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
         ) {
             Button(L10n.string("task.sign_off"), action: onSignOff)
-                .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast))
+                .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
             Button(L10n.string("task.view_plan"), action: onOpenPlan)
-                .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast))
+                .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                 .help(L10n.string("task.open_plan_hint"))
         }
     }
@@ -284,6 +288,7 @@ private struct SidebarNotice<Actions: View>: View {
     let tooltip: String
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
@@ -315,13 +320,13 @@ private struct SidebarNotice<Actions: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast))
+                .fill(ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(
-                    ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast),
-                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                    ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency),
+                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
                 )
         )
         .padding(.horizontal, 2)
@@ -333,6 +338,7 @@ private struct WorkspaceSectionView: View {
     @Bindable var store: AppStore
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
 
     @State private var headHovered = false
     @State private var chevronHovered = false
@@ -354,7 +360,7 @@ private struct WorkspaceSectionView: View {
                             Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                                 .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(chevronHovered ? .primary : .tertiary)
-                                .frame(width: 14, height: 24)
+                                .frame(width: 14, height: ChromeMetrics.sidebarRowHeight)
                                 .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
                         }
                         .buttonStyle(.plain)
@@ -363,7 +369,7 @@ private struct WorkspaceSectionView: View {
                         .accessibilityLabel(toggleLabel)
                     } else {
                         Color.clear
-                            .frame(width: 14, height: 24)
+                            .frame(width: 14, height: ChromeMetrics.sidebarRowHeight)
                     }
                 }
 
@@ -371,7 +377,8 @@ private struct WorkspaceSectionView: View {
                     name: node.displayName,
                     tooltip: node.workspace.id,
                     dark: dark,
-                    increasedContrast: increasedContrast
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
                 ) {
                     store.browseWorkspace(node.workspace)
                 }
@@ -381,7 +388,8 @@ private struct WorkspaceSectionView: View {
                     label: L10n.string("sidebar.history"),
                     parentHovered: headHovered,
                     dark: dark,
-                    increasedContrast: increasedContrast
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
                 ) {
                     store.openHistoryPopover(for: node.workspace.id)
                 }
@@ -409,7 +417,8 @@ private struct WorkspaceSectionView: View {
                     label: L10n.string("sidebar.new_session"),
                     parentHovered: headHovered,
                     dark: dark,
-                    increasedContrast: increasedContrast
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
                 ) {
                     store.presentNewSessionSheet(for: node.workspace)
                 }
@@ -424,6 +433,7 @@ private struct WorkspaceSectionView: View {
                         indented: true,
                         dark: dark,
                         increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency,
                         onSelect: { store.selectSession(sessionNode.id) },
                         onKillSession: { store.killSession(sessionNode.id) }
                     )
@@ -436,6 +446,7 @@ private struct WorkspaceSectionView: View {
                         activeSessionId: store.activeSessionId,
                         dark: dark,
                         increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency,
                         onToggle: { store.toggleBatchExpanded(batch.id) },
                         onSelectSession: { sid in store.selectSession(sid) },
                         onKillSession: { sid in store.killSession(sid) }
@@ -452,6 +463,7 @@ private struct WorkspaceRootRowButton: View {
     let tooltip: String
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let action: () -> Void
     @State private var hovered = false
 
@@ -459,21 +471,20 @@ private struct WorkspaceRootRowButton: View {
         Button(action: action) {
             HStack(spacing: 7) {
                 Image(systemName: "folder")
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(Color.accentColor.opacity(0.88))
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(Color.accentColor)
                 Text(name)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 2)
             }
-            .padding(.leading, 3)
-            .padding(.trailing, 7)
-            .frame(height: 27)
+            .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
+            .frame(height: ChromeMetrics.sidebarRowHeight)
             .background(
                 RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                    .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+                    .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency) : .clear)
             )
             .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
         }
@@ -489,19 +500,20 @@ private struct WorkspaceMiniIconButton: View {
     let parentHovered: Bool
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .regular))
+                .font(.system(size: ChromeMetrics.inlineActionIconSize, weight: .regular))
                 .foregroundStyle(hovered ? .primary : .tertiary)
                 .opacity(hovered ? 1.0 : (parentHovered ? 0.92 : 0.58))
-                .frame(width: 24, height: 24)
+                .frame(width: ChromeMetrics.inlineActionButtonSize, height: ChromeMetrics.inlineActionButtonSize)
                 .background(
                     RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                        .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+                        .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency) : .clear)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
         }
@@ -518,19 +530,24 @@ private struct SidebarSessionRow: View {
     let indented: Bool
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let onSelect: () -> Void
     let onKillSession: () -> Void
     @State private var hovered = false
 
     var body: some View {
         let isExited = node.visualState == .exited
+        let fallback = ChromeSurfaceFallback(
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
         Button(action: onSelect) {
             HStack(spacing: 7) {
                 statusDot
                     .frame(width: 12, height: 12)
 
                 Text(node.displayName)
-                    .font(.system(size: 12.5, weight: selected ? .medium : .regular))
+                    .font(.system(size: 13, weight: selected ? .medium : .regular))
                     .foregroundStyle(isExited && !selected ? .secondary : .primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -539,7 +556,7 @@ private struct SidebarSessionRow: View {
 
                 if node.isReadOnlyLocked {
                     Image(systemName: "lock")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.tertiary)
                 }
 
@@ -551,14 +568,27 @@ private struct SidebarSessionRow: View {
                         .padding(.horizontal, 2)
                 }
             }
-            .padding(.horizontal, 8)
-            .frame(height: indented ? 28 : 27)
+            .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
+            .frame(height: ChromeMetrics.sidebarRowHeight)
             .background(
                 RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
                     .fill(selected
-                        ? ChromePalette.rowSelected(dark: dark, increasedContrast: increasedContrast)
-                        : (hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear))
+                        ? ChromePalette.rowSelected(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
+                        : (hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency) : .clear))
             )
+            .overlay {
+                if selected && fallback.prefersOpaqueSurface {
+                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                        .strokeBorder(
+                            ChromePalette.selectionBorder(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ),
+                            lineWidth: 1.0
+                        )
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -604,6 +634,7 @@ private struct SidebarBatchDisclosureView: View {
     let activeSessionId: String?
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let onToggle: () -> Void
     let onSelectSession: (String) -> Void
     let onKillSession: (String) -> Void
@@ -619,7 +650,7 @@ private struct SidebarBatchDisclosureView: View {
                         .frame(width: 10)
 
                     Text(batch.title)
-                        .font(.system(size: 12.5, weight: .regular))
+                        .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -633,15 +664,15 @@ private struct SidebarBatchDisclosureView: View {
 
                     if batch.isAllVerify {
                         Image(systemName: "lock")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.tertiary)
                     }
                 }
-                .padding(.horizontal, 7)
-                .frame(height: 27)
+                .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
+                .frame(height: ChromeMetrics.sidebarRowHeight)
                 .background(
                     RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                        .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+                        .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency) : .clear)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
             }
@@ -653,7 +684,7 @@ private struct SidebarBatchDisclosureView: View {
             if expanded {
                 HStack(alignment: .top, spacing: 7) {
                     Rectangle()
-                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                         .frame(width: 1)
                         .padding(.vertical, 2)
 
@@ -665,6 +696,7 @@ private struct SidebarBatchDisclosureView: View {
                                 indented: false,
                                 dark: dark,
                                 increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency,
                                 onSelect: { onSelectSession(member.id) },
                                 onKillSession: { onKillSession(member.id) }
                             )
@@ -679,30 +711,26 @@ private struct SidebarBatchDisclosureView: View {
 }
 
 private struct SidebarFooterButton: View {
-    let systemImage: String
     let title: String
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let accessibilityID: String
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 12.5, weight: .regular))
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .foregroundStyle(hovered ? .primary : .secondary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 28)
-            .background(
-                RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                    .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
+            Text(title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(hovered ? .primary : .secondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: ChromeMetrics.sidebarRowHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                        .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency) : .clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }

@@ -59,11 +59,14 @@ public enum TopBarSymmetryLayout {
     }
 }
 
-/// Center pane: soft-edged floating pure-icon top bar, borderless hairline conversation timeline,
-/// and docked hairline frameless composer with zero card chrome or text bleed.
+/// Center pane: borderless hairline conversation timeline scrolling beneath the native AppKit
+/// toolbar (`NSScrollPocket`) and docked hairline frameless composer.
 public struct CenterPaneView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
     @Bindable var store: AppStore
 
     @State private var escapeRouter = ChatEscapeRouter()
@@ -73,7 +76,8 @@ public struct CenterPaneView: View {
     }
 
     private var dark: Bool { colorScheme == .dark }
-    private var increasedContrast: Bool { contrast == .increased }
+    private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
     private var canvasColor: Color { ChromePalette.canvasBackground(dark: dark) }
 
     public var body: some View {
@@ -82,14 +86,11 @@ public struct CenterPaneView: View {
                 contentBody
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                VStack(spacing: 8) {
-                    topBar
-
-                    if let globalError = store.globalErrorBanner {
-                        globalErrorBannerView(globalError)
-                            .frame(maxWidth: ChromeMetrics.chatColumnMaxWidth)
-                            .padding(.horizontal, 26)
-                    }
+                if let globalError = store.globalErrorBanner {
+                    globalErrorBannerView(globalError)
+                        .frame(maxWidth: ChromeMetrics.chatColumnMaxWidth)
+                        .padding(.horizontal, 26)
+                        .padding(.top, 8)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -99,7 +100,7 @@ public struct CenterPaneView: View {
                     @Bindable var session = session
                     PlanChecklistBar(
                         plan: plan, expanded: $session.planChecklistExpanded,
-                        dark: dark, increasedContrast: increasedContrast
+                        dark: dark, increasedContrast: increasedContrast || reduceTransparency
                     )
                     .frame(maxWidth: ChromeMetrics.chatColumnMaxWidth)
                     .padding(.horizontal, 26)
@@ -108,7 +109,7 @@ public struct CenterPaneView: View {
                     session: session,
                     escapeRouter: escapeRouter,
                     dark: dark,
-                    increasedContrast: increasedContrast
+                    increasedContrast: increasedContrast || reduceTransparency
                 )
                 .id(ObjectIdentifier(session))
             }
@@ -117,137 +118,6 @@ public struct CenterPaneView: View {
         .background {
             ChatEscapeAnchor(router: escapeRouter, store: store)
                 .ignoresSafeArea(edges: .top)
-        }
-    }
-
-    // MARK: - Soft-Edged Pure-Icon Topbar
-
-    private var topBar: some View {
-        let symmetry = TopBarSymmetryLayout.resolve(
-            leftSidebarVisible: store.leftSidebarVisible,
-            rightInspectorVisible: store.rightInspectorVisible,
-            isChildSession: store.activeSessionOverview?.parentSessionId != nil
-        )
-        return HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                if symmetry.showsLeftExpandInCenter {
-                    // Keep leading clearance for macOS traffic lights when left pane is collapsed.
-                    Spacer().frame(width: 68)
-                    GlassCircleButton(
-                        systemImage: "sidebar.left",
-                        label: L10n.string("sidebar.expand"),
-                        accessibilityID: "sidebar-expand-button"
-                    ) {
-                        store.leftSidebarVisible = true
-                    }
-                }
-
-                if let sessionOverview = store.activeSessionOverview {
-                    HStack(spacing: 7) {
-                        Text(SidebarProjection.sessionDisplayName(sessionOverview, isChild: sessionOverview.parentSessionId != nil))
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        if let badge = activeHeaderStatus(for: sessionOverview) {
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(badge.color)
-                                    .frame(width: 6, height: 6)
-                                Text(badge.label)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule()
-                                    .fill(ChromePalette.badgeFill(dark: dark, increasedContrast: increasedContrast))
-                            )
-                            .help(badge.tooltip)
-                            .accessibilityElement(children: .combine)
-                            .accessibilityLabel(badge.tooltip)
-                        }
-                    }
-                } else {
-                    Text(L10n.string("app.title"))
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                }
-            }
-            .frame(minWidth: 0, alignment: .leading)
-
-            Spacer(minLength: 8)
-
-            if symmetry.showsReturnParentInCenter || symmetry.showsRightExpandInCenter {
-                HStack(spacing: 6) {
-                    if symmetry.showsReturnParentInCenter {
-                        GlassCircleButton(
-                            systemImage: "arrow.uturn.backward",
-                            label: L10n.string("action.return_parent"),
-                            iconSize: 13.5,
-                            accessibilityID: "topbar-return-parent"
-                        ) {
-                            store.returnToParentSession()
-                        }
-                    }
-
-                    if symmetry.showsRightExpandInCenter {
-                        GlassCircleButton(
-                            systemImage: "sidebar.right",
-                            label: L10n.string("inspector.expand"),
-                            iconSize: 13.5,
-                            accessibilityID: "inspector-expand-button"
-                        ) {
-                            store.rightInspectorVisible = true
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .frame(height: ChromeMetrics.topBarHeight)
-        .background(alignment: .top) {
-            SoftTopScrim(surfaceColor: canvasColor, increasedContrast: increasedContrast)
-                .frame(height: ChromeMetrics.topBarHeight + 16)
-                .ignoresSafeArea(edges: .top)
-        }
-    }
-
-    private struct HeaderStatusBadge {
-        let label: String
-        let tooltip: String
-        let color: Color
-    }
-
-    private func activeHeaderStatus(for overview: SessionOverviewInfo) -> HeaderStatusBadge? {
-        if overview.role == .verify {
-            return nil
-        }
-        let state = SidebarProjection.visualState(for: overview)
-        switch state {
-        case .running:
-            return HeaderStatusBadge(
-                label: L10n.string("status.running"),
-                tooltip: L10n.string("status.session_running_tooltip"),
-                color: Color.accentColor
-            )
-        case .attention(.approval):
-            return HeaderStatusBadge(
-                label: L10n.string("status.approval"),
-                tooltip: L10n.string("status.approval"),
-                color: ChromePalette.amber(dark: dark)
-            )
-        case .attention(.waitingReply):
-            return HeaderStatusBadge(
-                label: L10n.string("status.waiting_reply"),
-                tooltip: L10n.string("status.waiting_reply"),
-                color: ChromePalette.amber(dark: dark)
-            )
-        case .ready, .exited:
-            return nil
         }
     }
 
@@ -466,7 +336,7 @@ private struct SessionTimelineStreamView: View {
                 }
                 .frame(maxWidth: ChromeMetrics.chatColumnMaxWidth, alignment: .leading)
                 .frame(maxWidth: .infinity)
-                .padding(.top, ChromeMetrics.topBarHeight + 6)
+                .padding(.top, 10)
                 .padding(.horizontal, 26)
                 .padding(.bottom, 18)
             }
