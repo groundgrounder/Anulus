@@ -15,6 +15,7 @@ use anulus_core::{
 };
 use std::{
     collections::BTreeMap,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock, Weak},
 };
@@ -207,6 +208,22 @@ impl AnulusHostHandle {
             }
             drop(open);
         }
+    }
+
+    pub fn set_inherited_proxy_env(
+        &self,
+        env: HashMap<String, String>,
+    ) -> Result<(), AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .set_inherited_proxy_env(env.into_iter().collect())
+                .map_err(|error| match error {
+                    HostError::Invalid(_) => {
+                        AnulusFfiError::invalid("invalid inherited proxy environment")
+                    }
+                    _ => AnulusFfiError::operation("could not update inherited proxy environment"),
+                })
+        })
     }
 
     pub fn bus_address(&self) -> Result<String, AnulusFfiError> {

@@ -60,6 +60,7 @@ pub struct HostOptions {
     pub skills_root: PathBuf,
     pub data_dir: Option<PathBuf>,
     pub path_env: Option<OsString>,
+    pub inherited_proxy_env: BTreeMap<OsString, OsString>,
 }
 
 impl HostOptions {
@@ -70,6 +71,7 @@ impl HostOptions {
             skills_root,
             data_dir: None,
             path_env: None,
+            inherited_proxy_env: BTreeMap::new(),
         }
     }
 
@@ -80,6 +82,11 @@ impl HostOptions {
 
     pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
         self.data_dir = Some(dir);
+        self
+    }
+
+    pub fn with_inherited_proxy_env(mut self, env: BTreeMap<OsString, OsString>) -> Self {
+        self.inherited_proxy_env = env;
         self
     }
 }
@@ -409,6 +416,8 @@ pub struct AnulusHost {
 
 impl AnulusHost {
     pub fn new(config: Config, options: HostOptions) -> Result<Self> {
+        crate::config::validate_inherited_proxy_env(&options.inherited_proxy_env)
+            .map_err(|error| HostError::invalid(error.to_string()))?;
         if !identifier(&options.host)
             || !options.mcp_program.is_absolute()
             || !options.skills_root.is_absolute()
@@ -444,6 +453,7 @@ impl AnulusHost {
         let output_filter = Arc::new(RuntimeOutputFilter::default());
         output_filter.remember_config(&config);
         output_filter.remember_environment(std::env::vars_os());
+        output_filter.remember_environment(options.inherited_proxy_env.clone());
         let mut timeouts = anulus_agent::Timeouts::default();
         if let Some(seconds) = config.turn_idle_timeout_sec {
             timeouts.turn_idle = Duration::from_secs(seconds);
@@ -696,6 +706,19 @@ impl AnulusHost {
             .lock()
             .unwrap()
             .submit_user_turn(session_id, text)
+    }
+
+    pub fn set_inherited_proxy_env(&self, env: BTreeMap<String, String>) -> Result<()> {
+        let env = env
+            .into_iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect();
+        crate::config::validate_inherited_proxy_env(&env)
+            .map_err(|error| HostError::invalid(error.to_string()))?;
+        self.runtime_output_filter()
+            .remember_environment(env.clone());
+        self.state.lock().unwrap().options.inherited_proxy_env = env;
+        Ok(())
     }
 
     pub fn cancel_queued_turn(&self, session_id: &str, queued_id: u64) -> Result<Option<String>> {
@@ -1774,11 +1797,7 @@ mod multiproject_tests {
             fs::create_dir_all(dir).unwrap();
         }
         let mock = root.join("mock_engine.py");
-        fs::write(
-            &mock,
-            "import sys\nsys.exit(0)\n",
-        )
-        .unwrap();
+        fs::write(&mock, "import sys\nsys.exit(0)\n").unwrap();
         let config_src = format!(
             r#"
 [level1]
@@ -1858,9 +1877,18 @@ verify_standard = [{{ engine = "verifier" }}]
 
         // Legacy subproject runs/ merged read-only and deduplicated against root runs/.
         let root_runs = domain.join("runs/host-a.jsonl");
-        let dup_event = sample_event("evt-dup", "ALP-1", EventKind::LightDone, "2026-05-01T00:00:00Z");
-        let legacy_only =
-            sample_event("evt-leg", "LEG-9", EventKind::HumanSignedOff, "2026-05-01T01:00:00Z");
+        let dup_event = sample_event(
+            "evt-dup",
+            "ALP-1",
+            EventKind::LightDone,
+            "2026-05-01T00:00:00Z",
+        );
+        let legacy_only = sample_event(
+            "evt-leg",
+            "LEG-9",
+            EventKind::HumanSignedOff,
+            "2026-05-01T01:00:00Z",
+        );
         append_event(&root_runs, &dup_event).unwrap();
         append_event(&domain.join("alpha/runs/legacy.jsonl"), &dup_event).unwrap();
         append_event(&domain.join("alpha/runs/legacy.jsonl"), &legacy_only).unwrap();
@@ -1870,7 +1898,12 @@ verify_standard = [{{ engine = "verifier" }}]
         fs::create_dir_all(&outside_runs).unwrap();
         append_event(
             &outside_runs.join("ext.jsonl"),
-            &sample_event("evt-ext", "EXT-1", EventKind::LightDone, "2026-05-01T02:00:00Z"),
+            &sample_event(
+                "evt-ext",
+                "EXT-1",
+                EventKind::LightDone,
+                "2026-05-01T02:00:00Z",
+            ),
         )
         .unwrap();
         symlink(&outside_runs, domain.join("group/beta/runs")).unwrap();
@@ -1903,7 +1936,10 @@ verify_standard = [{{ engine = "verifier" }}]
         assert_eq!(alpha_task.plan_path.as_deref(), Some("alpha/plan.yaml"));
         assert_eq!(alpha_task.plan_line, Some(3));
         assert_eq!(alpha_task.title, "Alpha Stage");
-        assert_eq!(alpha_task.derived.status, crate::ledger::TaskStatus::Completed);
+        assert_eq!(
+            alpha_task.derived.status,
+            crate::ledger::TaskStatus::Completed
+        );
 
         let beta_task = overview
             .tasks
@@ -1911,10 +1947,7 @@ verify_standard = [{{ engine = "verifier" }}]
             .find(|task| task.task_id == "BET-1")
             .unwrap();
         assert_eq!(beta_task.project.as_deref(), Some("group/beta"));
-        assert_eq!(
-            beta_task.plan_path.as_deref(),
-            Some("group/beta/plan.yaml")
-        );
+        assert_eq!(beta_task.plan_path.as_deref(), Some("group/beta/plan.yaml"));
         assert_eq!(beta_task.plan_line, Some(2));
         assert_eq!(beta_task.title, "Beta Name");
 
@@ -2053,28 +2086,29 @@ verify_standard = [{{ engine = "verifier" }}]
             },
         );
 
-        let req = |task_id: &str, brief_path: &str, role: Role, report_path: Option<&str>| Dispatch {
-            role,
-            task_id: task_id.into(),
-            brief_version: "v1".into(),
-            tier: Tier::Standard,
-            brief_path: Some(PathBuf::from(brief_path)),
-            report_path: report_path.map(PathBuf::from),
-            execution_cwd: repo_a.clone(),
-            target_workspace: Some("domain/repo-alpha".into()),
-            access_mode: Some(AccessMode::ReadOnly),
-            profile: Some("general".into()),
-            stack_override: None,
-            model_override: None,
-            proxy_override: ProxyOverride::FollowRules,
-            kind: None,
-            parent_job_id: None,
-            auto_verify: Some(false),
-            verify_profile: None,
-            batch_id: None,
-            notify_mode: NotifyMode::Each,
-            summary: None,
-        };
+        let req =
+            |task_id: &str, brief_path: &str, role: Role, report_path: Option<&str>| Dispatch {
+                role,
+                task_id: task_id.into(),
+                brief_version: "v1".into(),
+                tier: Tier::Standard,
+                brief_path: Some(PathBuf::from(brief_path)),
+                report_path: report_path.map(PathBuf::from),
+                execution_cwd: repo_a.clone(),
+                target_workspace: Some("domain/repo-alpha".into()),
+                access_mode: Some(AccessMode::ReadOnly),
+                profile: Some("general".into()),
+                stack_override: None,
+                model_override: None,
+                proxy_override: ProxyOverride::FollowRules,
+                kind: None,
+                parent_job_id: None,
+                auto_verify: Some(false),
+                verify_profile: None,
+                batch_id: None,
+                notify_mode: NotifyMode::Each,
+                summary: None,
+            };
 
         // Valid 1-segment subproject auto-derives report and verify_report.
         let (job, _) = state
@@ -2106,14 +2140,22 @@ verify_standard = [{{ engine = "verifier" }}]
         );
 
         // VERIFY inherits parent.report_path subproject prefix.
-        let mut dispatched =
-            sample_event("evt-disp", "ALP-01", EventKind::Dispatched, "2026-05-01T00:00:00Z");
+        let mut dispatched = sample_event(
+            "evt-disp",
+            "ALP-01",
+            EventKind::Dispatched,
+            "2026-05-01T00:00:00Z",
+        );
         dispatched.role = Role::L3;
         dispatched.job_id = Some("job-alp-l3".into());
         dispatched.brief_version = Some(BriefVersion::FIRST);
         dispatched.report_path = Some(PathBuf::from("alpha/reports/ALP-01-v1.md"));
-        let mut delivered =
-            sample_event("evt-del", "ALP-01", EventKind::Delivered, "2026-05-01T00:01:00Z");
+        let mut delivered = sample_event(
+            "evt-del",
+            "ALP-01",
+            EventKind::Delivered,
+            "2026-05-01T00:01:00Z",
+        );
         delivered.role = Role::L3;
         delivered.job_id = Some("job-alp-l3".into());
         delivered.brief_version = Some(BriefVersion::FIRST);
@@ -2223,7 +2265,11 @@ verify_standard = [{{ engine = "verifier" }}]
         fs::write(origin.join("alpha/handoffs/not-md.txt"), "txt\n").unwrap();
         fs::write(origin.join("root.md"), "# root\n").unwrap();
         fs::create_dir_all(origin.join("sym_ho")).unwrap();
-        symlink(origin.join("alpha/handoffs"), origin.join("sym_ho/handoffs")).unwrap();
+        symlink(
+            origin.join("alpha/handoffs"),
+            origin.join("sym_ho/handoffs"),
+        )
+        .unwrap();
         symlink(
             origin.join("alpha/handoffs/sub.md"),
             origin.join("alpha/handoffs/sym.md"),
@@ -2472,8 +2518,12 @@ general = [{{ engine = "example" }}]
             workspace: "domain".into(),
         };
         state.registry.register(
-            Credentials::issue(&handoff_id.session_id, handoff_id.role, &handoff_id.workspace)
-                .unwrap(),
+            Credentials::issue(
+                &handoff_id.session_id,
+                handoff_id.role,
+                &handoff_id.workspace,
+            )
+            .unwrap(),
         );
         state.sessions.insert(
             handoff_id.session_id.clone(),

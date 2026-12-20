@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    config::{
-        HomeMode, ProtocolKind, ProtocolPermissionMode,
-        proxy::{apply_proxy_to_protocol, launch_program},
-    },
+    config::{HomeMode, ProtocolKind, ProtocolPermissionMode, proxy::launch_program},
     ledger::Usage,
     session_history::HistoryStore,
 };
@@ -48,6 +45,7 @@ pub struct QueuedUserTurn {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum HostSessionEvent {
     QueueUpdated(Vec<QueuedUserTurn>),
     TurnSubmitted {
@@ -169,12 +167,13 @@ impl ProtocolLaunch {
                 .collect(),
             auto_approve: true,
         };
-        let command = apply_proxy_to_protocol(
+        let command = crate::config::apply_proxy_to_protocol_with_inherited(
             program_path,
             spec.args.into_iter().map(OsString::from).collect(),
             proxy,
             &parent,
             env,
+            &state.options.inherited_proxy_env,
         );
         for (key, value) in &command.env {
             if key.as_encoded_bytes().starts_with(b"ANULUS_")
@@ -505,6 +504,33 @@ impl SessionView {
                 }
                 for item in &mut update.structured_content {
                     scrub(&mut item.0);
+                }
+                if let Some(info) = &mut update.subagent {
+                    scrub(&mut info.action);
+                    for value in [
+                        &mut info.role,
+                        &mut info.agent_type,
+                        &mut info.agent_id,
+                        &mut info.prompt,
+                        &mut info.agent_status,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        scrub(value);
+                    }
+                }
+            }
+            HostSessionEvent::Agent(AgentEvent::PlanUpdated {
+                explanation,
+                entries,
+                ..
+            }) => {
+                if let Some(explanation) = explanation {
+                    scrub(explanation);
+                }
+                for entry in entries {
+                    scrub(&mut entry.content);
                 }
             }
             HostSessionEvent::Agent(AgentEvent::ApprovalRequested(request)) => {
@@ -1076,7 +1102,8 @@ fn drain_handle_events(
     usage: &mut UsageAccumulator,
 ) -> bool {
     loop {
-        let event = match handle.events().try_recv() {
+        let event_result = handle.events().try_recv();
+        let event = match event_result {
             Ok(event) => event,
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
@@ -1132,6 +1159,21 @@ fn drain_handle_events(
                         .chain(&mut entry.content)
                         {
                             view.output_filter.scrub(text);
+                        }
+                        if let Some(info) = &mut entry.subagent {
+                            view.output_filter.scrub(&mut info.action);
+                            for text in [
+                                &mut info.role,
+                                &mut info.agent_type,
+                                &mut info.agent_id,
+                                &mut info.prompt,
+                                &mut info.agent_status,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                view.output_filter.scrub(text);
+                            }
                         }
                     }
                     view.replay = replay;

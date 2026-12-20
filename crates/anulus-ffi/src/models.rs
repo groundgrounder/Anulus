@@ -516,6 +516,17 @@ pub struct ReplayedEntryInfo {
     pub title: Option<String>,
     pub status: Option<String>,
     pub content: Vec<String>,
+    pub subagent: Option<SubagentInfoInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SubagentInfoInfo {
+    pub action: String,
+    pub role: Option<String>,
+    pub agent_type: Option<String>,
+    pub agent_id: Option<String>,
+    pub prompt: Option<String>,
+    pub agent_status: Option<String>,
 }
 
 impl ReplayedEntryInfo {
@@ -532,6 +543,14 @@ impl ReplayedEntryInfo {
                 .into_iter()
                 .map(|item| filter.text(item))
                 .collect(),
+            subagent: value.subagent.map(|info| SubagentInfoInfo {
+                action: filter.text(info.action),
+                role: info.role.map(|item| filter.text(item)),
+                agent_type: info.agent_type.map(|item| filter.text(item)),
+                agent_id: info.agent_id.map(|item| filter.text(item)),
+                prompt: info.prompt.map(|item| filter.text(item)),
+                agent_status: info.agent_status.map(|item| filter.text(item)),
+            }),
         }
     }
 }

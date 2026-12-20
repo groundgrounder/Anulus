@@ -17,6 +17,7 @@ const POLL: Duration = Duration::from_millis(10);
 const MAX_EVENTS: usize = 128;
 const MAX_APPROVALS: usize = 8;
 const MAX_ITEMS: usize = 4096;
+const MAX_COMMANDS: usize = 16;
 const MAX_TEXT: usize = 16 * 1024 * 1024;
 const MAX_DELTA_BATCH: usize = 64 * 1024;
 
@@ -134,6 +135,7 @@ impl AgentRuntime {
             },
             lines: Lines::default(),
             incoming: VecDeque::new(),
+            deferred: VecDeque::new(),
             rpc_serial: 0,
             turn_serial: 0,
             item_serial: 0,
@@ -166,7 +168,7 @@ impl AgentRuntime {
             .map_err(|_| RuntimeError::new(ErrorCode::SpawnFailed, "session_worker"))?;
         Ok(SessionHandle {
             commands,
-            events,
+            events: Arc::new(Mutex::new(events)),
             shared,
             join: Mutex::new(Some(join)),
         })
@@ -189,7 +191,7 @@ struct Shared {
 
 pub struct SessionHandle {
     commands: SyncSender<Command>,
-    events: Receiver<AgentEvent>,
+    events: Arc<Mutex<Receiver<AgentEvent>>>,
     shared: Arc<Shared>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
@@ -232,8 +234,8 @@ impl SessionHandle {
         self.shared.info.lock().unwrap().close_result.clone()
     }
 
-    pub fn events(&self) -> &Receiver<AgentEvent> {
-        &self.events
+    pub fn events(&self) -> EventReceiver {
+        EventReceiver(self.events.clone())
     }
 
     pub fn identity(&self) -> SessionIdentity {
@@ -295,6 +297,23 @@ impl SessionHandle {
     }
 }
 
+#[derive(Clone)]
+pub struct EventReceiver(Arc<Mutex<Receiver<AgentEvent>>>);
+
+impl EventReceiver {
+    pub fn recv(&self) -> Result<AgentEvent, mpsc::RecvError> {
+        self.0.lock().unwrap().recv()
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<AgentEvent, RecvTimeoutError> {
+        self.0.lock().unwrap().recv_timeout(timeout)
+    }
+
+    pub fn try_recv(&self) -> Result<AgentEvent, mpsc::TryRecvError> {
+        self.0.lock().unwrap().try_recv()
+    }
+}
+
 impl Drop for SessionHandle {
     fn drop(&mut self) {
         let _ = self.close();
@@ -310,6 +329,7 @@ struct Worker {
     events: Publisher,
     lines: Lines,
     incoming: VecDeque<RuntimeResult<Message>>,
+    deferred: VecDeque<Command>,
     rpc_serial: u64,
     turn_serial: u64,
     item_serial: u64,
@@ -345,6 +365,7 @@ struct Active {
     approvals: BTreeMap<ApprovalId, PendingApproval>,
     answered: Vec<Value>,
     items: BTreeMap<String, Item>,
+    error_emitted: bool,
 }
 
 struct Item {
@@ -360,6 +381,12 @@ struct PendingApproval {
     begun: Instant,
 }
 
+enum WaitMode<'a> {
+    Open,
+    Control(&'a Receiver<Command>),
+    Close,
+}
+
 impl Worker {
     fn open(&mut self, resume: Option<&EngineSessionId>) -> RuntimeResult<()> {
         self.set_state(SessionState::Handshaking);
@@ -369,6 +396,7 @@ impl Worker {
                 initialize,
                 self.timeouts.handshake,
                 "initialize",
+                WaitMode::Open,
                 |_, _, _| {},
             )?
             .map_err(|error| error.at(ErrorCode::ProtocolError, "initialize"))?;
@@ -386,6 +414,7 @@ impl Worker {
                 open,
                 self.timeouts.opening,
                 method,
+                WaitMode::Open,
                 |worker, name, params| {
                     if method == "session/load"
                         && name == "session/update"
@@ -483,6 +512,7 @@ impl Worker {
                 params,
                 self.timeouts.opening,
                 Control::Model,
+                None,
             )? {
                 Ok(result) => {
                     self.acp_controls.read(&result);
@@ -502,7 +532,7 @@ impl Worker {
         let method = "session/set_model";
         let params = json!({"sessionId":self.session().0,"modelId":model});
         let result = self
-            .acp_control_response(method, params, self.timeouts.opening, Control::Model)?
+            .acp_control_response(method, params, self.timeouts.opening, Control::Model, None)?
             .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
         self.acp_controls.read_legacy_response(&result);
         Ok(())
@@ -526,7 +556,7 @@ impl Worker {
             return Ok(());
         };
         let result = self
-            .acp_control_response(method, params, self.timeouts.opening, control)?
+            .acp_control_response(method, params, self.timeouts.opening, control, None)?
             .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
         self.acp_controls.read(&result);
         Ok(())
@@ -538,12 +568,14 @@ impl Worker {
         params: Value,
         timeout: Duration,
         control: Control,
+        commands: Option<&Receiver<Command>>,
     ) -> RuntimeResult<Result<Value, wire::RemoteError>> {
         let config_id = params["configId"].as_str().map(str::to_owned);
         let requested = params["value"].as_str().map(str::to_owned);
         let id = self.request(method, params)?;
         let mut notified = false;
-        let result = self.wait_response(id, timeout, method, |worker, name, params| {
+        let mode = commands.map_or(WaitMode::Open, WaitMode::Control);
+        let result = self.wait_response(id, timeout, method, mode, |worker, name, params| {
             if worker.acp_controls_notification(name, params)
                 && let Some(config_id) = &config_id
             {
@@ -595,8 +627,10 @@ impl Worker {
             if self.events.overflow {
                 return Err(RuntimeError::new(ErrorCode::QueueFull, "events"));
             }
-            if let Ok(command) = commands.try_recv() {
-                self.command(command);
+            if let Some(command) = self.deferred.pop_front() {
+                self.command(command, commands);
+            } else if let Ok(command) = commands.try_recv() {
+                self.command(command, commands);
             }
             self.check_deadlines()?;
             let result = match self.receive(POLL) {
@@ -614,7 +648,7 @@ impl Worker {
         }
     }
 
-    fn command(&mut self, command: Command) {
+    fn command(&mut self, command: Command, commands: &Receiver<Command>) {
         match command {
             Command::Submit(input, reply) => {
                 let _ = reply.send(self.submit(input));
@@ -626,7 +660,7 @@ impl Worker {
                 let _ = reply.send(self.decide(id, decision));
             }
             Command::SetControl(control, value, reply) => {
-                let _ = reply.send(self.set_control(control, value));
+                let _ = reply.send(self.set_control(control, value, commands));
             }
             Command::SetPermissionMode(mode, reply) => {
                 let _ = reply.send(self.set_permission_mode(mode));
@@ -639,7 +673,12 @@ impl Worker {
             && mode == PermissionMode::AutoApprove;
         self.protocol.mode = mode;
         self.shared.info.lock().unwrap().permission_mode = mode;
-        if auto_resolve && let Some(active) = self.active.as_ref() {
+        if auto_resolve
+            && let Some(active) = self
+                .active
+                .as_ref()
+                .filter(|active| active.cancelling.is_none())
+        {
             let ids = active.approvals.keys().copied().collect::<Vec<_>>();
             let mut result = Ok(());
             for id in ids {
@@ -674,7 +713,12 @@ impl Worker {
         Ok(())
     }
 
-    fn set_control(&mut self, control: Control, value: String) -> RuntimeResult<()> {
+    fn set_control(
+        &mut self,
+        control: Control,
+        value: String,
+        commands: &Receiver<Command>,
+    ) -> RuntimeResult<()> {
         if self.active.is_some() {
             return Err(RuntimeError::new(ErrorCode::TurnBusy, control.stage()));
         }
@@ -683,7 +727,13 @@ impl Worker {
                 let (method, params) =
                     self.acp_controls.request(control, self.session(), &value)?;
                 let result = self
-                    .acp_control_response(method, params, self.timeouts.handshake, control)?
+                    .acp_control_response(
+                        method,
+                        params,
+                        self.timeouts.handshake,
+                        control,
+                        Some(commands),
+                    )?
                     .map_err(|error| {
                         let kind = if error.code == -32601 {
                             ErrorCode::UnsupportedCapability
@@ -801,6 +851,7 @@ impl Worker {
             approvals: BTreeMap::new(),
             answered: Vec::new(),
             items: BTreeMap::new(),
+            error_emitted: false,
         });
         self.turn_model(None);
         self.set_state(SessionState::Running);
@@ -989,6 +1040,13 @@ impl Worker {
         for id in expired {
             self.reject(id, ApprovalDisposition::Expired, true)?;
         }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.cancelling.is_some())
+        {
+            return Ok(());
+        }
         let active = self.active.as_ref().unwrap();
         let now = self.clock.now();
         let stage = if now.duration_since(active.started) >= self.timeouts.turn {
@@ -1156,18 +1214,44 @@ impl Worker {
                                         .any(|past| Some(past.as_str()) == id))
                         })
                     {
+                        if params["willRetry"].as_bool() == Some(true) {
+                            if let Some(active) = &mut self.active
+                                && id.is_some_and(|id| active.external.as_deref() == Some(id))
+                            {
+                                active.heard = true;
+                                active.last_activity = self.clock.now();
+                            }
+                            return Ok(());
+                        }
                         if let Some(active) = &mut self.active
-                            && id.is_some()
-                            && active.external.as_deref() == id
+                            && (id.is_none() || active.external.as_deref() == id)
                         {
                             active.heard = true;
                             active.last_activity = self.clock.now();
+                            active.error_emitted = true;
                         }
                         let detail = wire::error_text(&params["error"]["message"])
-                            .or_else(|| wire::error_text(&params["message"]));
+                            .or_else(|| wire::error_text(&params["error"]["additionalDetails"]))
+                            .or_else(|| wire::error_text(&params["error"]["additional_details"]))
+                            .or_else(|| wire::error_text(&params["error"]["codexErrorInfo"]))
+                            .or_else(|| wire::error_text(&params["error"]["codex_error_info"]))
+                            .or_else(|| wire::error_text(&params["message"]))
+                            .or_else(|| wire::error_text(&params["error"]))
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                (!params["error"]["codexErrorInfo"].is_null())
+                                    .then(|| params["error"]["codexErrorInfo"].to_string())
+                            })
+                            .or_else(|| {
+                                (!params["error"]["codex_error_info"].is_null())
+                                    .then(|| params["error"]["codex_error_info"].to_string())
+                            });
                         self.events.emit(AgentEvent::Error(
-                            protocol::error("codex_notification")
-                                .with_detail(detail.unwrap_or_default()),
+                            protocol::error(protocol::codex_error_stage(
+                                &params["error"],
+                                "codex_notification",
+                            ))
+                            .with_detail(detail.as_deref().unwrap_or_default()),
                         ));
                     }
                     return Ok(());
@@ -1329,8 +1413,20 @@ impl Worker {
                     status: item.status.clone(),
                     structured_content: tool.structured,
                     content: tool.content,
+                    subagent: tool.subagent,
                 };
                 self.events.emit(AgentEvent::ToolUpdated(update));
+            }
+            Update::Plan {
+                explanation,
+                entries,
+            } => {
+                let turn = self.active.as_ref().unwrap().id;
+                self.events.emit(AgentEvent::PlanUpdated {
+                    turn,
+                    explanation,
+                    entries,
+                });
             }
             Update::Finished(finish) => self.finish(finish, true)?,
         }
@@ -1402,7 +1498,7 @@ impl Worker {
                 finish.status = TurnStatus::Failed;
                 finish.error = Some(timeout(stage));
             }
-            if let Some(error) = finish.error {
+            if let Some(error) = finish.error.filter(|_| !active.error_emitted) {
                 self.events.emit(AgentEvent::Error(error));
             }
             if let Some(external) = active.external {
@@ -1426,6 +1522,7 @@ impl Worker {
     }
 
     fn terminate(&mut self, requested: bool, error: Option<RuntimeError>) {
+        let was_ready = self.state() == SessionState::Ready;
         self.set_state(SessionState::Closing);
         let mut close_result = Ok(());
         let reported_timeout = self.timeout_stage().is_some();
@@ -1447,6 +1544,10 @@ impl Worker {
         }
         if requested && self.caps.close_session && self.identity.is_some() {
             close_result = self.close_protocol().and(close_result);
+        }
+        if !was_ready {
+            self.timeouts.exit_grace = Duration::from_millis(20);
+            self.timeouts.term_grace = Duration::from_millis(60);
         }
         if let Some(error) = error
             && !reported_timeout
@@ -1483,6 +1584,7 @@ impl Worker {
             id,
             self.timeouts.protocol_close,
             "session/close",
+            WaitMode::Close,
             |_, _, _| {},
         )?
         .map_err(|error| error.at(ErrorCode::ProtocolError, "session/close"))?;
@@ -1494,12 +1596,39 @@ impl Worker {
         id: u64,
         duration: Duration,
         stage: &'static str,
+        mode: WaitMode<'_>,
         mut on_notification: impl FnMut(&mut Self, &str, &Value),
     ) -> RuntimeResult<Result<Value, wire::RemoteError>> {
         let start = self.clock.now();
         loop {
-            if stage != "session/close" && self.shared.closing.load(Ordering::Acquire) {
-                return Err(closed(stage));
+            match &mode {
+                WaitMode::Open if self.shared.closing.load(Ordering::Acquire) => {
+                    return Err(closed(stage));
+                }
+                WaitMode::Control(commands) => {
+                    if self.shared.closing.load(Ordering::Acquire) {
+                        return Err(closed(stage));
+                    }
+                    if let Ok(command) = commands.try_recv() {
+                        match command {
+                            command @ (Command::Submit(_, _) | Command::SetControl(_, _, _))
+                                if self.deferred.len() < MAX_COMMANDS =>
+                            {
+                                self.deferred.push_back(command)
+                            }
+                            Command::Submit(_, reply) => {
+                                let _ = reply
+                                    .send(Err(RuntimeError::new(ErrorCode::QueueFull, "command")));
+                            }
+                            Command::SetControl(_, _, reply) => {
+                                let _ = reply
+                                    .send(Err(RuntimeError::new(ErrorCode::QueueFull, "command")));
+                            }
+                            command => self.command(command, commands),
+                        }
+                    }
+                }
+                WaitMode::Open | WaitMode::Close => {}
             }
             if self.events.overflow {
                 return Err(RuntimeError::new(ErrorCode::QueueFull, "events"));
@@ -1802,7 +1931,7 @@ mod tests {
         let caller = thread::spawn(move || {
             let handle = SessionHandle {
                 commands,
-                events,
+                events: Arc::new(Mutex::new(events)),
                 shared: caller_shared,
                 join: Mutex::new(None),
             };

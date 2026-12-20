@@ -41,6 +41,10 @@ pub(crate) enum Update {
         item: String,
         tool: ToolFields,
     },
+    Plan {
+        explanation: Option<String>,
+        entries: Vec<PlanEntry>,
+    },
     Usage(TurnUsage),
     Finished(Finish),
 }
@@ -52,6 +56,7 @@ pub(crate) struct ToolFields {
     pub status: Option<String>,
     pub structured: Vec<StructuredContent>,
     pub content: Vec<String>,
+    pub subagent: Option<SubagentInfo>,
 }
 
 pub(crate) struct Finish {
@@ -322,6 +327,14 @@ pub(crate) fn error(stage: &'static str) -> RuntimeError {
     RuntimeError::new(ErrorCode::ProtocolError, stage)
 }
 
+pub(crate) fn acp_subagent_from_update(update: &Value) -> Option<SubagentInfo> {
+    acp::subagent_from_update(update)
+}
+
+pub(crate) fn acp_subagent_title_from_update(update: &Value) -> Option<String> {
+    acp::subagent_title_from_update(update)
+}
+
 fn utf8(value: &OsStr) -> RuntimeResult<String> {
     value
         .to_str()
@@ -406,6 +419,246 @@ fn bounded_tool_text<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<String> {
             (end != 0).then(|| text[..end].to_owned())
         })
         .collect()
+}
+
+pub(crate) fn subagent_fields(
+    action: &str,
+    kind: Option<&str>,
+    title: Option<&str>,
+    input: &Value,
+    output: &Value,
+    status: Option<&str>,
+    content: Vec<String>,
+) -> (Option<String>, Option<SubagentInfo>, Vec<String>) {
+    let title_lower = title.unwrap_or_default().to_ascii_lowercase();
+    let name_lower = ["name", "tool", "toolName", "tool_name"]
+        .iter()
+        .filter_map(|key| input[*key].as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if title_lower.contains("anulus_") || name_lower.contains("anulus_") {
+        return (title.map(str::to_owned), None, content);
+    }
+    let field = |keys: &[&str], sources: &[&Value], limit| {
+        sources.iter().find_map(|source| {
+            keys.iter()
+                .find_map(|key| bounded_optional_text(source[*key].as_str(), limit))
+        })
+    };
+    let role = field(&["Role", "role"], &[input], 512);
+    let agent_type = field(&["TypeName", "subagent_type", "agent_type"], &[input], 512);
+    let prompt = field(&["Prompt", "prompt"], &[input], 2048);
+    let recognized = kind.is_some_and(|value| value.eq_ignore_ascii_case("subagent"))
+        || title_lower.contains("invoke_subagent")
+        || title_lower.contains("subagent")
+        || (role.is_some() && (agent_type.is_some() || prompt.is_some()));
+    if !recognized {
+        return (title.map(str::to_owned), None, content);
+    }
+    let agent_id = ["conversationId", "agentId", "id"]
+        .iter()
+        .find_map(|key| bounded_optional_text(output[*key].as_str(), 256))
+        .or_else(|| {
+            output
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .and_then(|value| {
+                    ["conversationId", "agentId", "id"]
+                        .iter()
+                        .find_map(|key| bounded_optional_text(value[*key].as_str(), 256))
+                })
+        })
+        .or_else(|| {
+            ["conversationId", "agentId", "id"]
+                .iter()
+                .find_map(|key| bounded_optional_text(input[*key].as_str(), 256))
+        });
+    let readable_title = if title.is_none_or(|value| {
+        value.eq_ignore_ascii_case("Run invoke_subagent")
+            || value.eq_ignore_ascii_case("invoke_subagent")
+    }) {
+        role.as_deref()
+            .or(agent_type.as_deref())
+            .map(|value| format!("Subagent · {value}"))
+    } else {
+        title.map(str::to_owned)
+    };
+    let content = if content.iter().all(|text| text.trim().is_empty()) {
+        output
+            .as_str()
+            .or_else(|| output["text"].as_str())
+            .and_then(|text| bounded_optional_text(Some(text), 4096))
+            .map_or(content, |text| vec![text])
+    } else {
+        content
+    };
+    (
+        readable_title,
+        Some(SubagentInfo {
+            action: input["action"]
+                .as_str()
+                .and_then(|value| bounded_optional_text(Some(value), 64))
+                .unwrap_or_else(|| action.to_owned()),
+            role,
+            agent_type,
+            agent_id,
+            prompt,
+            agent_status: status.and_then(|value| bounded_optional_text(Some(value), 256)),
+        }),
+        content,
+    )
+}
+
+pub(crate) fn subagent_tool_fields(
+    value: &Value,
+) -> Option<(Option<String>, Vec<String>, SubagentInfo)> {
+    let tool = value["tool"].as_str()?;
+    let action = match tool {
+        "spawnAgent" => "spawn".to_owned(),
+        "wait" => "wait".to_owned(),
+        "sendInput" => "send".to_owned(),
+        "closeAgent" => "close".to_owned(),
+        other => bounded_optional_text(Some(other), 64).unwrap_or_else(|| "run".into()),
+    };
+    let prompt = value["prompt"].as_str().or_else(|| value["input"].as_str());
+    let input = serde_json::json!({"prompt":prompt});
+    let mut summaries = Vec::new();
+    if let Some(states) = value["agentsStates"].as_object() {
+        for (agent, state) in states.iter().take(16) {
+            let status = state["status"].as_str().unwrap_or("unknown");
+            let message = state["message"].as_str().unwrap_or_default();
+            summaries.push(if message.is_empty() {
+                format!("{agent}: {status}")
+            } else {
+                format!("{agent}: {status} · {message}")
+            });
+        }
+    }
+    let output = serde_json::json!({
+        "agentId":value["receiverThreadIds"].as_array().and_then(|ids| ids.first()).and_then(Value::as_str),
+        "text":summaries.join("\n")
+    });
+    let (_, info, _) = subagent_fields(
+        &action,
+        Some("subagent"),
+        Some("invoke_subagent"),
+        &input,
+        &output,
+        value["status"].as_str(),
+        Vec::new(),
+    );
+    let mut info = info?;
+    info.agent_id = info.agent_id.or_else(|| {
+        value["receiverThreadIds"]
+            .as_array()
+            .and_then(|ids| ids.first())
+            .and_then(Value::as_str)
+            .and_then(|id| bounded_optional_text(Some(id), 256))
+    });
+    info.agent_status = info.agent_status.or_else(|| {
+        value["agentsStates"]
+            .as_object()
+            .and_then(|states| states.values().next())
+            .and_then(|state| state["status"].as_str())
+            .and_then(|status| bounded_optional_text(Some(status), 256))
+    });
+    Some((
+        prompt.and_then(|text| bounded_optional_text(Some(text), 2048)),
+        bounded_tool_text(summaries.iter().map(String::as_str)),
+        info,
+    ))
+}
+
+fn bounded_optional_text(value: Option<&str>, limit: usize) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let end = value.floor_char_boundary(value.len().min(limit));
+    (end > 0).then(|| value[..end].to_owned())
+}
+
+pub(crate) fn bounded_plan_entries(
+    value: &Value,
+    text_key: &str,
+    status_key: &str,
+) -> Vec<PlanEntry> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(64)
+        .filter_map(|entry| {
+            let content = bounded_optional_text(entry[text_key].as_str(), 2048)?;
+            let status = match entry[status_key].as_str()? {
+                "in_progress" | "inProgress" => PlanEntryStatus::InProgress,
+                "completed" | "done" => PlanEntryStatus::Completed,
+                "skipped" => PlanEntryStatus::Skipped,
+                "failed" => PlanEntryStatus::Failed,
+                "pending" => PlanEntryStatus::Pending,
+                _ => return None,
+            };
+            Some(PlanEntry { content, status })
+        })
+        .collect()
+}
+
+pub(crate) fn codex_error_stage(error: &Value, fallback: &'static str) -> &'static str {
+    const KINDS: [&str; 5] = [
+        "responsestreamdisconnected",
+        "httpconnectionfailed",
+        "connectionfailed",
+        "streamdisconnected",
+        "networkerror",
+    ];
+    const TEXT: [&str; 10] = [
+        "connection reset",
+        "timed out",
+        "dns",
+        "proxy",
+        "network",
+        "websocket",
+        "failed to connect",
+        "connection refused",
+        "broken pipe",
+        "stream disconnected",
+    ];
+    fn has_kind(text: &str) -> bool {
+        let normalized: String = text
+            .chars()
+            .filter(|character| {
+                *character != '_' && *character != '-' && !character.is_whitespace()
+            })
+            .flat_map(char::to_lowercase)
+            .collect();
+        KINDS.iter().any(|needle| normalized.contains(needle))
+    }
+    let info_network = ["codexErrorInfo", "codex_error_info"].iter().any(|key| {
+        let info = &error[*key];
+        info.as_str().is_some_and(has_kind)
+            || info.as_object().is_some_and(|object| {
+                object.keys().any(|key| has_kind(key))
+                    || object.values().filter_map(Value::as_str).any(has_kind)
+            })
+    });
+    let detail_network = ["additionalDetails", "additional_details", "message"]
+        .iter()
+        .any(|key| {
+            error[*key].as_str().is_some_and(|text| {
+                let text = text.to_ascii_lowercase();
+                TEXT.iter().any(|needle| text.contains(needle))
+            })
+        })
+        || error.as_str().is_some_and(|text| {
+            let text = text.to_ascii_lowercase();
+            TEXT.iter().any(|needle| text.contains(needle))
+        });
+    if info_network || detail_network {
+        "codex_network"
+    } else {
+        fallback
+    }
 }
 
 fn usage_scope(value: &Value, default: UsageScope) -> UsageScope {

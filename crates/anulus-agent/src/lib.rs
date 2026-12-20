@@ -8,5 +8,5 @@ mod wire;
 
 pub use environment::{Environment, EnvironmentSummary, build_environment};
 pub use model::*;
-pub use runtime::{AgentRuntime, Clock, SessionHandle};
+pub use runtime::{AgentRuntime, Clock, EventReceiver, SessionHandle};
 pub use transport::{ProcessTransport, Transport, TransportEvent, TransportFactory};

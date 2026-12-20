@@ -40,7 +40,7 @@ struct AnulusCoreSmokeTests {
         let parsed = parseTranscriptJson(raw: v1)
         #expect(parsed.count == 2)
         #expect(parseTranscriptJson(raw: encodeTranscriptJson(entries: parsed)) == parsed)
-        let replay = ReplayedEntryInfo(kind: .userMessage, id: "1", text: "prior question", toolKind: nil, title: nil, status: nil, content: [])
+        let replay = ReplayedEntryInfo(kind: .userMessage, id: "1", text: "prior question", toolKind: nil, title: nil, status: nil, content: [], subagent: nil)
         #expect(parseTranscriptJson(raw: transcriptFromReplayedEntries(entries: [replay])) == [.user(text: "prior question")])
         #expect(resolveLinkTarget(destination: "file:///sample/test%20file.rs#L4", baseDir: nil, homeDir: "/sample")
             == .localPath(path: "/sample/test file.rs", line: 4, col: nil))

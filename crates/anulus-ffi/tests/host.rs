@@ -1,5 +1,6 @@
 use anulus_ffi::*;
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Barrier},
@@ -164,6 +165,24 @@ fn lifecycle_controls_approvals_queue_and_history_survive_reopen() {
     assert!(!host.has_active_sessions());
     assert_eq!(host.choices().unwrap().engines, ["example", "review"]);
     let session = host.open_session(Fixture::request()).unwrap();
+    assert!(
+        host.set_inherited_proxy_env(HashMap::from([(
+            "HTTPS_PROXY".into(),
+            "http://system-proxy.invalid".into()
+        ),]))
+            .is_ok()
+    );
+    for invalid in [
+        HashMap::from([("PATH".into(), "/tmp".into())]),
+        HashMap::from([("ANULUS_SECRET".into(), "hidden".into())]),
+        HashMap::from([("HTTPS_PROXY".into(), "bad\0value".into())]),
+    ] {
+        assert!(matches!(
+            host.set_inherited_proxy_env(invalid),
+            Err(AnulusFfiError::Invalid { .. })
+        ));
+    }
+    assert!(host.set_inherited_proxy_env(HashMap::new()).is_ok());
     let stream = host.subscribe_session_events(session.clone()).unwrap();
     let mut observed = stream.initial_events();
     assert!(stream.initial_events().is_empty());

@@ -80,14 +80,25 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
                         capture(&command["inner"], &mut structured);
                     }
                 }
+                let raw_input = subagent_input(update);
+                let (title, subagent, content) = subagent_fields(
+                    "run",
+                    update["kind"].as_str(),
+                    update["title"].as_str(),
+                    &raw_input,
+                    &update["rawOutput"],
+                    update["status"].as_str(),
+                    tool_text(update),
+                );
                 Update::Tool {
                     item,
                     tool: ToolFields {
                         kind: string(&update["kind"]),
-                        title: string(&update["title"]),
+                        title,
                         status: string(&update["status"]),
                         structured,
-                        content: tool_text(update),
+                        content,
+                        subagent,
                     },
                 }
             })
@@ -100,8 +111,62 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
                 .into_iter()
                 .collect()
         }
+        Some("plan") => vec![Update::Plan {
+            explanation: bounded_optional_text(update["explanation"].as_str(), 2048),
+            entries: super::bounded_plan_entries(&update["entries"], "content", "status"),
+        }],
         _ => vec![],
     }
+}
+
+pub(super) fn subagent_from_update(update: &Value) -> Option<SubagentInfo> {
+    let raw_input = subagent_input(update);
+    subagent_fields(
+        "run",
+        update["kind"].as_str(),
+        update["title"].as_str(),
+        &raw_input,
+        &update["rawOutput"],
+        update["status"].as_str(),
+        Vec::new(),
+    )
+    .1
+}
+
+pub(super) fn subagent_title_from_update(update: &Value) -> Option<String> {
+    let raw_input = subagent_input(update);
+    subagent_fields(
+        "run",
+        update["kind"].as_str(),
+        update["title"].as_str(),
+        &raw_input,
+        &update["rawOutput"],
+        update["status"].as_str(),
+        Vec::new(),
+    )
+    .0
+}
+
+fn subagent_input(update: &Value) -> Value {
+    let mut input = update["rawInput"].clone();
+    if !input.is_object() {
+        input = Value::Object(serde_json::Map::new());
+    }
+    for key in ["name", "tool", "toolName", "tool_name", "action"] {
+        if let Some(value) = update.get(key).filter(|value| value.is_string()) {
+            input[key] = value.clone();
+        }
+    }
+    input
+}
+
+fn bounded_optional_text(value: Option<&str>, limit: usize) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let end = value.floor_char_boundary(value.len().min(limit));
+    (end > 0).then(|| value[..end].to_owned())
 }
 
 fn capture(value: &Value, out: &mut Vec<StructuredContent>) {

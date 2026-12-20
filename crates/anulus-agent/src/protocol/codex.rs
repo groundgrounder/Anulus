@@ -83,6 +83,10 @@ pub(super) fn updates(method: &str, params: &Value) -> RuntimeResult<Vec<Update>
             }]
         }
         "item/started" | "item/completed" => tool(&params["item"]).into_iter().collect(),
+        "turn/plan/updated" => vec![Update::Plan {
+            explanation: bounded_text(params["explanation"].as_str(), 2048),
+            entries: super::bounded_plan_entries(&params["plan"], "step", "status"),
+        }],
         "thread/tokenUsage/updated" => {
             let usage_update = &params["tokenUsage"];
             [("last", UsageScope::Turn), ("total", UsageScope::Session)]
@@ -100,13 +104,19 @@ pub(super) fn updates(method: &str, params: &Value) -> RuntimeResult<Vec<Update>
             };
             let failure = &turn["error"];
             let error = if status == TurnStatus::Failed {
-                let info = &failure["codexErrorInfo"];
+                let info = if failure["codexErrorInfo"].is_null() {
+                    &failure["codex_error_info"]
+                } else {
+                    &failure["codexErrorInfo"]
+                };
                 let detail = crate::wire::error_text(&failure["message"])
                     .or_else(|| crate::wire::error_text(info))
                     .or_else(|| crate::wire::error_text(failure))
                     .map(str::to_owned)
                     .or_else(|| (!info.is_null()).then(|| info.to_string()));
-                detail.map(|detail| error("codex_turn").with_detail(&detail))
+                detail.map(|detail| {
+                    error(super::codex_error_stage(failure, "codex_turn")).with_detail(&detail)
+                })
             } else {
                 None
             };
@@ -120,6 +130,15 @@ pub(super) fn updates(method: &str, params: &Value) -> RuntimeResult<Vec<Update>
         _ => vec![],
     };
     Ok(updates)
+}
+
+fn bounded_text(value: Option<&str>, limit: usize) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let end = value.floor_char_boundary(value.len().min(limit));
+    (end > 0).then(|| value[..end].to_owned())
 }
 
 fn usage(value: &Value, scope: UsageScope) -> Option<TurnUsage> {
@@ -145,10 +164,13 @@ fn tool(value: &Value) -> Option<Update> {
 
 pub(crate) fn tool_fields(value: &Value) -> Option<ToolFields> {
     let kind = value["type"].as_str()?;
-    let title = match kind {
+    let mut title = match kind {
         "commandExecution" => string(&value["command"]),
         "fileChange" => file_change_title(value),
         "mcpToolCall" | "dynamicToolCall" => string(&value["tool"]),
+        "collabAgentToolCall" => value["tool"]
+            .as_str()
+            .map(|tool| format!("Subagent {tool}")),
         "webSearch" => string(&value["query"]),
         _ => return None,
     };
@@ -162,17 +184,27 @@ pub(crate) fn tool_fields(value: &Value) -> Option<ToolFields> {
                 .flatten()
         });
     let diffs = changes(value).filter_map(|change| change["diff"].as_str());
+    let mut content = bounded_tool_text(
+        value["aggregatedOutput"]
+            .as_str()
+            .into_iter()
+            .chain(content)
+            .chain(diffs),
+    );
+    let subagent = if kind == "collabAgentToolCall" {
+        let (action_title, summaries, info) = super::subagent_tool_fields(value)?;
+        content.extend(summaries);
+        title = action_title;
+        Some(info)
+    } else {
+        None
+    };
     Some(ToolFields {
         kind: Some(kind.into()),
         title,
         status: string(&value["status"]),
-        content: bounded_tool_text(
-            value["aggregatedOutput"]
-                .as_str()
-                .into_iter()
-                .chain(content)
-                .chain(diffs),
-        ),
+        content,
+        subagent,
         structured: value["result"]
             .get("structuredContent")
             .filter(|value| !value.is_null())

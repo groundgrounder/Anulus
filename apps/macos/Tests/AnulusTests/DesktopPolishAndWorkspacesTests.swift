@@ -411,7 +411,8 @@ struct DesktopPolishAndWorkspacesTests {
             title: "cargo test",
             status: "timed_out",
             structuredContent: ["{\"text\":\"structured detail\"}"],
-            content: ["plain stdout chunk"]
+            content: ["plain stdout chunk"],
+            subagent: nil
         )))
         // Same itemId after a tool must start a new independent thought step.
         session.applyEvent(.thoughtDelta(turnId: 1, itemId: 1, text: "Second thought"))

@@ -984,6 +984,7 @@ fn xvfb_chat_approval_row_trace_group_and_streaming_markdown_convergence() {
                 status: Some("completed".into()),
                 structured_content: vec![StructuredContent("\"ok\"".into())],
                 content: Vec::new(),
+                subagent: None,
             });
             let trace = card.trace_group().expect("trace group created");
             assert_eq!(trace.step_count(), 2);
@@ -2984,6 +2985,7 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
                 title: None,
                 status: None,
                 content: vec![],
+                subagent: None,
             },
             ReplayedEntry {
                 kind: ReplayedEntryKind::AgentMessage,
@@ -2993,6 +2995,7 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
                 title: None,
                 status: None,
                 content: vec![],
+                subagent: None,
             },
         ];
         assert!(!view.apply_acp_replay(&acp_entries));
@@ -3076,6 +3079,7 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
                 title: None,
                 status: None,
                 content: vec![],
+                subagent: None,
             },
             ReplayedEntry {
                 kind: ReplayedEntryKind::AgentThought,
@@ -3085,6 +3089,7 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
                 title: None,
                 status: None,
                 content: vec![],
+                subagent: None,
             },
             ReplayedEntry {
                 kind: ReplayedEntryKind::Tool,
@@ -3094,6 +3099,7 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
                 title: Some("git status".into()),
                 status: Some("completed".into()),
                 content: vec!["clean".into()],
+                subagent: None,
             },
             ReplayedEntry {
                 kind: ReplayedEntryKind::AgentMessage,
@@ -3103,6 +3109,7 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
                 title: None,
                 status: None,
                 content: vec![],
+                subagent: None,
             },
         ]));
         assert_eq!(fallback_view.user_bubble_count(), 1);

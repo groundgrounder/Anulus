@@ -150,6 +150,33 @@ pub struct ReplayedEntry {
     pub title: Option<String>,
     pub status: Option<String>,
     pub content: Vec<String>,
+    #[serde(default)]
+    pub subagent: Option<SubagentInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentInfo {
+    pub action: String,
+    pub role: Option<String>,
+    pub agent_type: Option<String>,
+    pub agent_id: Option<String>,
+    pub prompt: Option<String>,
+    pub agent_status: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlanEntryStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Skipped,
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanEntry {
+    pub content: String,
+    pub status: PlanEntryStatus,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -286,6 +313,7 @@ pub struct ToolUpdate {
     pub status: Option<String>,
     pub structured_content: Vec<StructuredContent>,
     pub content: Vec<String>,
+    pub subagent: Option<SubagentInfo>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -356,6 +384,11 @@ pub enum AgentEvent {
         text: String,
     },
     ToolUpdated(ToolUpdate),
+    PlanUpdated {
+        turn: TurnId,
+        explanation: Option<String>,
+        entries: Vec<PlanEntry>,
+    },
     ApprovalRequested(ApprovalRequest),
     ApprovalResolved {
         id: ApprovalId,

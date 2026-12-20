@@ -479,7 +479,7 @@ fn l3_remote_error_is_redacted_through_abort() {
     let receipt = fixture.receipt("ERROR", "gap_blocked", "Quota exhausted");
     assert!(receipt.contains("End of provider output"));
     assert!(receipt.contains(
-        r#""error":"ProtocolError (codex_turn): Quota exhausted: [redacted] [redacted] [redacted]""#
+        r#""error":"ProtocolError (codex_network): Quota exhausted: [redacted] [redacted] [redacted]""#
     ));
     let details = receipt
         .split_once(" details=")

@@ -1244,6 +1244,7 @@ impl AssistantTurnCard {
                 status: tool.status.clone(),
                 structured_content,
                 content: Vec::new(),
+                subagent: None,
             });
         }
         for appr in &entry.approvals {

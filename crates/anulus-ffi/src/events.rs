@@ -1,6 +1,7 @@
 use crate::{
     ApprovalDispositionInfo, ApprovalOptionKindInfo, CapabilitiesInfo, QueuedUserTurnInfo,
-    SessionControlsInfo, TurnOriginInfo, TurnStatusInfo, TurnUsageInfo, scrub::scrub_json,
+    SessionControlsInfo, SubagentInfoInfo, TurnOriginInfo, TurnStatusInfo, TurnUsageInfo,
+    scrub::scrub_json,
 };
 use anulus_core::{
     HostSessionEvent,
@@ -44,6 +45,22 @@ pub struct ToolUpdateInfo {
     pub status: Option<String>,
     pub structured_content: Vec<String>,
     pub content: Vec<String>,
+    pub subagent: Option<SubagentInfoInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PlanEntryInfo {
+    pub content: String,
+    pub status: PlanEntryStatusInfo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PlanEntryStatusInfo {
+    Pending,
+    InProgress,
+    Completed,
+    Skipped,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -93,6 +110,11 @@ pub enum HostSessionEventInfo {
     },
     ToolUpdated {
         update: ToolUpdateInfo,
+    },
+    PlanUpdated {
+        turn_id: u64,
+        explanation: Option<String>,
+        entries: Vec<PlanEntryInfo>,
     },
     ApprovalRequested {
         request: ApprovalRequestInfo,
@@ -188,7 +210,46 @@ impl HostSessionEventInfo {
                             .into_iter()
                             .map(|data| scrub_json(data.0, filter))
                             .collect(),
+                        subagent: update.subagent.map(|info| SubagentInfoInfo {
+                            action: filter.text(info.action),
+                            role: info.role.map(|text| filter.text(text)),
+                            agent_type: info.agent_type.map(|text| filter.text(text)),
+                            agent_id: info.agent_id.map(|text| filter.text(text)),
+                            prompt: info.prompt.map(|text| filter.text(text)),
+                            agent_status: info.agent_status.map(|text| filter.text(text)),
+                        }),
                     },
+                },
+                AgentEvent::PlanUpdated {
+                    turn,
+                    explanation,
+                    entries,
+                } => Self::PlanUpdated {
+                    turn_id: turn.0,
+                    explanation: optional(explanation),
+                    entries: entries
+                        .into_iter()
+                        .map(|entry| PlanEntryInfo {
+                            content: filter.text(entry.content),
+                            status: match entry.status {
+                                anulus_core::agent::PlanEntryStatus::Pending => {
+                                    PlanEntryStatusInfo::Pending
+                                }
+                                anulus_core::agent::PlanEntryStatus::InProgress => {
+                                    PlanEntryStatusInfo::InProgress
+                                }
+                                anulus_core::agent::PlanEntryStatus::Completed => {
+                                    PlanEntryStatusInfo::Completed
+                                }
+                                anulus_core::agent::PlanEntryStatus::Skipped => {
+                                    PlanEntryStatusInfo::Skipped
+                                }
+                                anulus_core::agent::PlanEntryStatus::Failed => {
+                                    PlanEntryStatusInfo::Failed
+                                }
+                            },
+                        })
+                        .collect(),
                 },
                 AgentEvent::ApprovalRequested(request) => Self::ApprovalRequested {
                     request: ApprovalRequestInfo {

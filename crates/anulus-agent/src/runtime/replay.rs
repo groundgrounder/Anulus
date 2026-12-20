@@ -43,8 +43,12 @@ impl Replay {
                     Some("agentMessage") => ReplayedEntryKind::AgentMessage,
                     Some("reasoning") => ReplayedEntryKind::AgentThought,
                     Some(
-                        "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall"
-                        | "webSearch",
+                        "commandExecution"
+                        | "fileChange"
+                        | "mcpToolCall"
+                        | "dynamicToolCall"
+                        | "webSearch"
+                        | "collabAgentToolCall",
                     ) => ReplayedEntryKind::Tool,
                     _ => continue,
                 };
@@ -107,6 +111,7 @@ impl Replay {
             title: bounded_field(tool.title.as_deref(), &mut bytes),
             status: bounded_field(tool.status.as_deref(), &mut bytes),
             content: vec![],
+            subagent: tool.subagent,
         };
         for text in tool.content {
             if self.tool_blocks == MAX_ITEMS || bytes == MAX_TEXT {
@@ -151,6 +156,7 @@ impl Replay {
                 title: None,
                 status: None,
                 content: vec![],
+                subagent: None,
             });
         }
     }
@@ -177,6 +183,7 @@ impl Replay {
                     title: None,
                     status: None,
                     content: vec![],
+                    subagent: None,
                 });
                 index
             }
@@ -193,6 +200,15 @@ impl Replay {
                 append(&mut bounded, value, &mut self.bytes);
                 *target = (!bounded.is_empty()).then_some(bounded);
             }
+        }
+        if let Some(subagent) = crate::protocol::acp_subagent_from_update(update) {
+            if let Some(title) = crate::protocol::acp_subagent_title_from_update(update) {
+                self.bytes -= entry.title.as_ref().map_or(0, String::len);
+                let mut bounded = String::new();
+                append(&mut bounded, &title, &mut self.bytes);
+                entry.title = (!bounded.is_empty()).then_some(bounded);
+            }
+            entry.subagent = Some(subagent);
         }
         if let Some(content) = update["content"].as_array() {
             self.bytes -= entry.content.iter().map(String::len).sum::<usize>();

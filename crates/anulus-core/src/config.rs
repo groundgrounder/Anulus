@@ -7,7 +7,8 @@ pub use discovery::{DiscoveredProtocolAgent, discover_protocol_agents};
 
 pub use proxy::{
     ProtocolProxyLaunch, ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile, ProxyRule,
-    apply_proxy_to_protocol, resolve_proxy_plan,
+    apply_proxy_to_protocol, apply_proxy_to_protocol_with_inherited, resolve_proxy_plan,
+    validate_inherited_proxy_env,
 };
 
 use crate::{

@@ -1,5 +1,9 @@
 use anulus_core::config::{
-    Config, ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile, proxy::apply_proxy_to_protocol,
+    Config, ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile,
+    proxy::{
+        apply_proxy_to_protocol, apply_proxy_to_protocol_with_inherited,
+        validate_inherited_proxy_env,
+    },
     resolve_proxy_plan,
 };
 use std::{
@@ -266,7 +270,7 @@ fn protocol_proxy_preserves_argv_and_protects_loopback_in_both_spellings() {
         Some(OsStr::new("http://example.invalid"))
     );
     let bypass = enabled.env[OsStr::new("NO_PROXY")].as_ref().unwrap();
-    assert_eq!(enabled.env[OsStr::new("no_proxy")].as_ref(), Some(bypass));
+    let lower_bypass = enabled.env[OsStr::new("no_proxy")].as_ref().unwrap();
     for entry in [
         "example.invalid",
         "other.invalid",
@@ -275,15 +279,17 @@ fn protocol_proxy_preserves_argv_and_protects_loopback_in_both_spellings() {
         "::1",
         "127.0.0.1",
     ] {
-        assert_eq!(
-            bypass
-                .to_str()
-                .unwrap()
-                .split(',')
-                .filter(|value| *value == entry)
-                .count(),
-            1
-        );
+        for value in [bypass, lower_bypass] {
+            assert_eq!(
+                value
+                    .to_str()
+                    .unwrap()
+                    .split(',')
+                    .filter(|value| *value == entry)
+                    .count(),
+                1
+            );
+        }
     }
 
     for (proxy, mode) in [
@@ -318,4 +324,106 @@ fn protocol_proxy_preserves_argv_and_protects_loopback_in_both_spellings() {
             );
         }
     }
+}
+
+#[test]
+fn inherited_proxy_fallback_is_whitelisted_and_respects_engine_overrides() {
+    let valid = BTreeMap::from([
+        (
+            OsString::from("HTTPS_PROXY"),
+            OsString::from("http://proxy.invalid"),
+        ),
+        (
+            OsString::from("NO_PROXY"),
+            OsString::from("example.invalid"),
+        ),
+    ]);
+    validate_inherited_proxy_env(&valid).unwrap();
+    for invalid in [
+        BTreeMap::from([(OsString::from("PATH"), OsString::from("/tmp"))]),
+        BTreeMap::from([(OsString::from("ANULUS_TOKEN"), OsString::from("x"))]),
+        BTreeMap::from([(OsString::from("HTTPS_PROXY"), OsString::from("x\0y"))]),
+    ] {
+        assert!(validate_inherited_proxy_env(&invalid).is_err());
+    }
+    let fallback = BTreeMap::from([
+        (
+            OsString::from("HTTPS_PROXY"),
+            OsString::from("http://fallback.invalid"),
+        ),
+        (
+            OsString::from("NO_PROXY"),
+            OsString::from("fallback.invalid"),
+        ),
+    ]);
+    let engine = BTreeMap::from([
+        (
+            OsString::from("https_proxy"),
+            Some(OsString::from("http://engine.invalid")),
+        ),
+        (
+            OsString::from("no_proxy"),
+            Some(OsString::from("engine.invalid")),
+        ),
+    ]);
+    let inherited = apply_proxy_to_protocol_with_inherited(
+        "agent".into(),
+        vec![],
+        &ProxyPlan::Inherit,
+        &BTreeMap::new(),
+        engine,
+        &fallback,
+    );
+    assert_eq!(
+        inherited.env[OsStr::new("https_proxy")].as_deref(),
+        Some(OsStr::new("http://engine.invalid"))
+    );
+    assert!(!inherited.env.contains_key(OsStr::new("HTTPS_PROXY")));
+    assert!(
+        inherited.env[OsStr::new("no_proxy")]
+            .as_deref()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("engine.invalid")
+    );
+
+    let fallback_only = apply_proxy_to_protocol_with_inherited(
+        "agent".into(),
+        vec![],
+        &ProxyPlan::Inherit,
+        &BTreeMap::new(),
+        BTreeMap::new(),
+        &fallback,
+    );
+    assert_eq!(
+        fallback_only.env[OsStr::new("HTTPS_PROXY")].as_deref(),
+        Some(OsStr::new("http://fallback.invalid"))
+    );
+    assert_eq!(
+        fallback_only.env[OsStr::new("NO_PROXY")].as_deref(),
+        Some(OsStr::new("fallback.invalid,127.0.0.1,localhost,::1"))
+    );
+    let (with_runtime_defaults, _) = anulus_core::agent::build_environment(
+        &BTreeMap::new(),
+        &fallback_only.env,
+        &anulus_core::agent::ProxyPolicy::Follow,
+        None,
+    );
+    assert!(
+        with_runtime_defaults[OsStr::new("NO_PROXY")]
+            .to_str()
+            .unwrap()
+            .contains("127.0.0.1")
+    );
+
+    let direct = apply_proxy_to_protocol_with_inherited(
+        "agent".into(),
+        vec![],
+        &ProxyPlan::Direct,
+        &BTreeMap::new(),
+        BTreeMap::new(),
+        &fallback,
+    );
+    assert_eq!(direct.env[OsStr::new("HTTPS_PROXY")], None);
 }

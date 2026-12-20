@@ -745,6 +745,9 @@ public final class SessionStore {
             markTranscriptDirty()
             softScrollToBottomCounter += 1
 
+        case .planUpdated:
+            break
+
         case let .toolUpdated(update):
             guard !completedTurnIds.contains(update.turnId) else { return }
             let formattedOutput = Self.formatToolOutput(

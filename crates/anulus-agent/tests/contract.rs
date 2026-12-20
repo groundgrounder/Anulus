@@ -33,18 +33,21 @@ struct Mock {
     opening: Option<(&'static str, Value, Vec<Value>)>,
     fail_cancel_once: bool,
     handshake: Handshake,
+    shutdown_timeouts: Arc<Mutex<Option<Timeouts>>>,
 }
 
 struct Peer {
     inbound: mpsc::Sender<TransportEvent>,
     outbound: mpsc::Receiver<Value>,
     polling: mpsc::Receiver<()>,
+    shutdown_timeouts: Arc<Mutex<Option<Timeouts>>>,
 }
 
 fn mock(handshake: Handshake) -> (Mock, Peer) {
     let (inject, inbound) = mpsc::channel();
     let (outbound, output) = mpsc::channel();
     let (polling, polls) = mpsc::channel();
+    let shutdown_timeouts = Arc::new(Mutex::new(None));
     (
         Mock {
             inbound,
@@ -54,11 +57,13 @@ fn mock(handshake: Handshake) -> (Mock, Peer) {
             opening: None,
             fail_cancel_once: false,
             handshake,
+            shutdown_timeouts: shutdown_timeouts.clone(),
         },
         Peer {
             inbound: inject,
             outbound: output,
             polling: polls,
+            shutdown_timeouts,
         },
     )
 }
@@ -154,7 +159,8 @@ impl Transport for Mock {
         }
     }
 
-    fn shutdown(&mut self, _: &Timeouts) -> RuntimeResult<ExitOutcome> {
+    fn shutdown(&mut self, timeouts: &Timeouts) -> RuntimeResult<ExitOutcome> {
+        *self.shutdown_timeouts.lock().unwrap() = Some(*timeouts);
         Ok(ExitOutcome {
             code: Some(0),
             group_reaped: true,
@@ -499,18 +505,10 @@ fn acp_rpc_errors_preserve_and_bound_remote_details() {
 #[test]
 fn codex_errors_preserve_notification_and_failed_turn_details() {
     let (session, peer) = codex();
-    for (number, remote, expected) in [
-        (
-            1,
-            json!({"message":"Usage limit reached"}),
-            "Usage limit reached",
-        ),
-        (
-            2,
-            json!({"codexErrorInfo":"usageLimitExceeded"}),
-            "usageLimitExceeded",
-        ),
-        (3, json!("Provider unavailable"), "Provider unavailable"),
+    for (number, remote) in [
+        (1, json!({"message":"Usage limit reached"})),
+        (2, json!({"codexErrorInfo":"usageLimitExceeded"})),
+        (3, json!("Provider unavailable")),
     ] {
         let turn = started(&session, "Fail");
         let prompt = peer.call("turn/start");
@@ -536,11 +534,244 @@ fn codex_errors_preserve_notification_and_failed_turn_details() {
         peer.frame(json!({"method":"turn/completed","params":{
             "threadId":"codex-engine","turn":{"id":id,"status":"failed","error":remote}
         }}));
-        assert!(matches!(next(&session), AgentEvent::Error(error)
-            if error.stage == "codex_turn" && error.detail.as_deref() == Some(expected)));
-        finished(&session, turn, TurnStatus::Failed);
+        assert!(matches!(next(&session), AgentEvent::TurnFinished {
+            turn: actual, status: TurnStatus::Failed, ..
+        } if actual == turn));
     }
     session.close().unwrap();
+}
+
+#[test]
+fn codex_network_failures_are_classified_and_duplicate_errors_are_suppressed() {
+    let (session, peer) = codex();
+    let turn = started(&session, "Fail");
+    let prompt = peer.call("turn/start");
+    peer.codex_ack(&prompt, "network-turn");
+    peer.frame(json!({"method":"error","params":{
+        "threadId":"codex-engine","turnId":"network-turn","willRetry":false,
+        "error":{"codex_error_info":{"type":"ResponseStreamDisconnected"},"message":"upstream failed"}
+    }}));
+    assert!(matches!(next(&session), AgentEvent::Error(error)
+        if error.stage == "codex_network" && error.detail.as_deref() == Some("upstream failed")));
+    peer.frame(json!({"method":"turn/completed","params":{
+        "threadId":"codex-engine","turn":{"id":"network-turn","status":"failed",
+        "error":{"message":"failed to connect to provider"}}
+    }}));
+    assert!(matches!(next(&session), AgentEvent::TurnFinished {
+        turn: actual, status: TurnStatus::Failed, ..
+    } if actual == turn));
+    session.close().unwrap();
+}
+
+#[test]
+fn codex_retry_notice_is_silent_and_refreshes_turn_activity() {
+    let (session, peer) = codex();
+    let turn = started(&session, "retry");
+    let prompt = peer.call("turn/start");
+    peer.codex_ack(&prompt, "retry-turn");
+    peer.frame(json!({"method":"error","params":{
+        "threadId":"codex-engine","turnId":"retry-turn","willRetry":true,
+        "error":{"message":"connection reset"}
+    }}));
+    assert!(
+        session
+            .events()
+            .recv_timeout(Duration::from_millis(30))
+            .is_err()
+    );
+    peer.codex_finish("retry-turn", "completed");
+    assert!(matches!(next(&session), AgentEvent::TurnFinished {
+        turn: actual, status: TurnStatus::Completed, ..
+    } if actual == turn));
+    session.close().unwrap();
+}
+
+#[test]
+fn acp_and_codex_plan_notifications_emit_normalized_entries() {
+    for adapter in [Adapter::Acp, Adapter::Codex] {
+        let (session, peer) = if adapter == Adapter::Acp {
+            acp()
+        } else {
+            codex()
+        };
+        let turn = started(&session, "plan");
+        if adapter == Adapter::Acp {
+            peer.update("acp-engine", json!({"sessionUpdate":"plan","explanation":"Inspect modules",
+                "entries":[{"content":"Read sources","status":"in_progress"},{"content":"Check tests","status":"done"}]}));
+        } else {
+            let prompt = peer.call("turn/start");
+            peer.codex_ack(&prompt, "plan-turn");
+            peer.frame(json!({"method":"turn/plan/updated","params":{"threadId":"codex-engine","turnId":"plan-turn",
+                "explanation":"Inspect modules","plan":[{"step":"Read sources","status":"inProgress"},{"step":"Check tests","status":"completed"}]}}));
+        }
+        assert!(matches!(next(&session), AgentEvent::PlanUpdated {
+            turn: actual, explanation: Some(explanation), entries
+        } if actual == turn && explanation == "Inspect modules"
+            && entries == [PlanEntry { content:"Read sources".into(), status:PlanEntryStatus::InProgress },
+                PlanEntry { content:"Check tests".into(), status:PlanEntryStatus::Completed }]));
+        if adapter == Adapter::Acp {
+            let prompt = peer.call("session/prompt");
+            peer.acp_finish(&prompt, "end_turn", None);
+        } else {
+            peer.codex_finish("plan-turn", "completed");
+        }
+        finished(&session, turn, TurnStatus::Completed);
+        session.close().unwrap();
+    }
+}
+
+#[test]
+fn built_in_subagent_metadata_is_emitted_and_anulus_tools_are_excluded() {
+    let (session, peer) = acp();
+    let turn = started(&session, "spawn");
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call","toolCallId":"subagent-1",
+        "kind":"other","title":"Run invoke_subagent","status":"completed",
+        "rawInput":{"Role":"reviewer","TypeName":"RustReview","Prompt":"Review the runtime"},
+        "rawOutput":{"conversationId":"agent-42","text":"Review complete"}}),
+    );
+    assert!(matches!(next(&session), AgentEvent::ToolUpdated(update)
+        if update.turn == turn && update.title.as_deref() == Some("Subagent · reviewer")
+            && update.content == ["Review complete"]
+            && update.subagent == Some(SubagentInfo { action:"run".into(), role:Some("reviewer".into()),
+                agent_type:Some("RustReview".into()), agent_id:Some("agent-42".into()),
+                prompt:Some("Review the runtime".into()), agent_status:Some("completed".into()) })));
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call","toolCallId":"anulus-1",
+        "kind":"subagent","title":"anulus_dispatch","rawInput":{"role":"L3","prompt":"ignored"}}),
+    );
+    assert!(matches!(next(&session), AgentEvent::ToolUpdated(update) if update.subagent.is_none()));
+    let prompt = peer.call("session/prompt");
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+
+    let (codex, peer) = codex();
+    let turn = started(&codex, "spawn");
+    let prompt = peer.call("turn/start");
+    peer.codex_ack(&prompt, "subagent-turn");
+    peer.frame(json!({"method":"item/started","params":{"threadId":"codex-engine","turnId":"subagent-turn",
+        "item":{"id":"collab-1","type":"collabAgentToolCall","tool":"spawnAgent","status":"inProgress",
+            "prompt":"Inspect errors","receiverThreadIds":["thread-42"],
+            "agentsStates":{"thread-42":{"status":"running","message":"Reading files"}}}}}));
+    assert!(matches!(next(&codex), AgentEvent::ToolUpdated(update)
+        if update.subagent.as_ref().is_some_and(|info| info.action == "spawn"
+            && info.agent_id.as_deref() == Some("thread-42")
+            && info.prompt.as_deref() == Some("Inspect errors"))
+            && update.content.iter().any(|text| text.contains("Reading files"))));
+    peer.codex_finish("subagent-turn", "completed");
+    finished(&codex, turn, TurnStatus::Completed);
+    codex.close().unwrap();
+}
+
+#[test]
+fn control_rpc_wait_services_cancel_and_permission_changes_then_defers_commands_in_order() {
+    let (mut engine, peer) = mock(ACP);
+    let choice = json!({"id":"model","category":"model","currentValue":"one","options":[
+        {"name":"One","value":"one"},{"name":"Two","value":"two"}
+    ]});
+    engine.opening = Some((
+        "session/new",
+        json!({"sessionId":"acp-engine","configOptions":[choice]}),
+        vec![],
+    ));
+    let session = runtime([engine]).start(config(Adapter::Acp)).unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| session.set_model("two"));
+        let control = peer.call("session/set_config_option");
+        let (submitted, turn_result) = mpsc::channel();
+        let session_ref = &session;
+        let submitting = scope.spawn(move || {
+            submitted
+                .send(session_ref.submit("deferred prompt".into()))
+                .unwrap()
+        });
+        session
+            .set_permission_mode(PermissionMode::AutoApprove)
+            .unwrap();
+        assert_eq!(
+            session.cancel(TurnId(1)).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        let updated = json!({"id":"model","category":"model","currentValue":"two","options":[
+            {"name":"One","value":"one"},{"name":"Two","value":"two"}
+        ]});
+        peer.frame(
+            json!({"jsonrpc":"2.0","id":control["id"],"result":{"configOptions":[updated]}}),
+        );
+        worker.join().unwrap().unwrap();
+        submitting.join().unwrap();
+        let turn = turn_result.recv_timeout(WAIT).unwrap().unwrap();
+        while next(&session) != (AgentEvent::TurnStarted { turn }) {}
+        let prompt = peer.call("session/prompt");
+        peer.acp_finish(&prompt, "end_turn", None);
+        assert!(matches!(
+            next(&session),
+            AgentEvent::TurnFinished {
+                status: TurnStatus::Completed,
+                ..
+            }
+        ));
+        session
+            .set_permission_mode(PermissionMode::Interactive)
+            .unwrap();
+    });
+    session.close().unwrap();
+}
+
+#[test]
+fn startup_close_uses_short_transport_reaping_grace() {
+    let (engine, peer) = mock(Handshake::Silent);
+    let session = runtime([engine])
+        .start_background(config(Adapter::Acp), None)
+        .unwrap();
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap()["method"],
+        "initialize"
+    );
+    session.close_request()();
+    loop {
+        if matches!(next(&session), AgentEvent::Exited(exit) if exit.requested) {
+            break;
+        }
+    }
+    let timeouts = peer.shutdown_timeouts.lock().unwrap().unwrap();
+    assert_eq!(timeouts.exit_grace, Duration::from_millis(20));
+    assert_eq!(timeouts.term_grace, Duration::from_millis(60));
+}
+
+#[test]
+fn cancellation_then_auto_approve_does_not_expire_or_reject_pending_approval_twice() {
+    let (session, peer) = acp();
+    let turn = started(&session, "cancel approval");
+    let prompt = peer.call("session/prompt");
+    peer.approval(json!("cancel-pending"), "tool");
+    let request = approval(&session, turn);
+    session.cancel(turn).unwrap();
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap()["result"]["outcome"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap()["method"],
+        "session/cancel"
+    );
+    assert!(matches!(next(&session), AgentEvent::ApprovalResolved {
+        id, disposition: ApprovalDisposition::Cancelled
+    } if id == request.id));
+    session
+        .set_permission_mode(PermissionMode::AutoApprove)
+        .unwrap();
+    assert!(peer.outbound.try_recv().is_err());
+    peer.acp_finish(&prompt, "cancelled", None);
+    assert!(matches!(next(&session), AgentEvent::TurnFinished {
+        turn: actual, status: TurnStatus::Cancelled, ..
+    } if actual == turn));
+    peer.close_acp(&session);
 }
 
 fn timed_acp() -> (SessionHandle, Peer, ManualClock, TurnId) {

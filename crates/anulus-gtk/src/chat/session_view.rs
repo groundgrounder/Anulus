@@ -927,6 +927,7 @@ impl ChatSessionView {
                 self.transcript_dirty.set(true);
                 self.scroll_to_bottom_if_sticky();
             }
+            AgentEvent::PlanUpdated { .. } => {}
             AgentEvent::ApprovalRequested(request) => {
                 self.welcome_box.set_visible(false);
                 self.pending_approvals.borrow_mut().insert(request.id);

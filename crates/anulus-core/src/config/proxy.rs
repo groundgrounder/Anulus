@@ -239,11 +239,48 @@ pub fn apply_proxy_to_protocol(
     args: Vec<OsString>,
     plan: &ProxyPlan,
     parent: &BTreeMap<OsString, OsString>,
+    env: BTreeMap<OsString, Option<OsString>>,
+) -> ProtocolProxyLaunch {
+    apply_proxy_to_protocol_with_inherited(program, args, plan, parent, env, &BTreeMap::new())
+}
+
+pub fn apply_proxy_to_protocol_with_inherited(
+    program: PathBuf,
+    args: Vec<OsString>,
+    plan: &ProxyPlan,
+    parent: &BTreeMap<OsString, OsString>,
     mut env: BTreeMap<OsString, Option<OsString>>,
+    inherited_proxy_env: &BTreeMap<OsString, OsString>,
 ) -> ProtocolProxyLaunch {
     let mut argv = Vec::new();
     match plan {
-        ProxyPlan::Inherit => {}
+        ProxyPlan::Inherit => {
+            for (key, value) in inherited_proxy_env {
+                let key_utf8 = key.to_str();
+                let covered = key_utf8.is_some_and(|key| {
+                    env.keys().any(|set| {
+                        set.to_str().is_some_and(|set| {
+                            if key.eq_ignore_ascii_case("NO_PROXY") {
+                                set.eq_ignore_ascii_case("NO_PROXY")
+                            } else {
+                                key.eq_ignore_ascii_case(set)
+                                    || key.eq_ignore_ascii_case("HTTP_PROXY")
+                                        && set.eq_ignore_ascii_case("http_proxy")
+                                    || key.eq_ignore_ascii_case("HTTPS_PROXY")
+                                        && set.eq_ignore_ascii_case("https_proxy")
+                                    || key.eq_ignore_ascii_case("ALL_PROXY")
+                                        && set.eq_ignore_ascii_case("all_proxy")
+                                    || key.eq_ignore_ascii_case("FTP_PROXY")
+                                        && set.eq_ignore_ascii_case("ftp_proxy")
+                            }
+                        })
+                    })
+                });
+                if key_utf8.is_some_and(is_proxy_key) && !covered {
+                    env.insert(key.clone(), Some(value.clone()));
+                }
+            }
+        }
         ProxyPlan::Direct => {
             for key in PROXY_KEYS.into_iter().chain(BYPASS_KEYS) {
                 env.insert(key.into(), None);
@@ -306,6 +343,35 @@ pub fn apply_proxy_to_protocol(
         args: argv.collect(),
         env,
     }
+}
+
+pub fn validate_inherited_proxy_env(
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<(), super::ConfigError> {
+    if env.iter().any(|(key, value)| {
+        !key.to_str().is_some_and(is_proxy_key) || value.as_encoded_bytes().contains(&0)
+    }) {
+        return Err(super::ConfigError::Invalid(
+            "invalid inherited proxy environment".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_proxy_key(key: &str) -> bool {
+    matches!(
+        key,
+        "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "FTP_PROXY"
+            | "NO_PROXY"
+            | "http_proxy"
+            | "https_proxy"
+            | "all_proxy"
+            | "ftp_proxy"
+            | "no_proxy"
+    )
 }
 
 fn proxy_script(pre_command: &str) -> OsString {
