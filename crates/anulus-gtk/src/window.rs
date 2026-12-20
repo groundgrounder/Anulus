@@ -51,6 +51,10 @@ pub struct Window {
     choices: RefCell<Option<Choices>>,
     launch_meta: RefCell<BTreeMap<String, SessionLaunchMeta>>,
     active_history_popover: RefCell<Option<gtk4::Popover>>,
+    active_history_workspace: RefCell<Option<String>>,
+    history_request_gen: Cell<u64>,
+    history_request_in_flight: Cell<bool>,
+    deferred_tree_render: Cell<bool>,
     active_toast: RefCell<Option<adw::Toast>>,
     tree_state: RefCell<String>,
     selecting: RefCell<Option<String>>,
@@ -207,6 +211,10 @@ impl Window {
             choices: RefCell::new(None),
             launch_meta: RefCell::new(BTreeMap::new()),
             active_history_popover: RefCell::new(None),
+            active_history_workspace: RefCell::new(None),
+            history_request_gen: Cell::new(0),
+            history_request_in_flight: Cell::new(false),
+            deferred_tree_render: Cell::new(false),
             active_toast: RefCell::new(None),
             tree_state: RefCell::new(String::new()),
             selecting: RefCell::new(None),
@@ -404,6 +412,10 @@ impl Window {
     }
 
     fn shutdown(&self, app: &adw::Application) {
+        self.history_request_gen
+            .set(self.history_request_gen.get().wrapping_add(1));
+        self.history_request_in_flight.set(false);
+        self.deferred_tree_render.set(false);
         self.dismiss_history_popover();
         self.stage.teardown();
         self.worker.call(
@@ -431,10 +443,48 @@ impl Window {
     }
 
     pub fn dismiss_history_popover(&self) {
-        if let Some(popover) = self.active_history_popover.borrow_mut().take() {
+        let popover = self.active_history_popover.borrow_mut().take();
+        self.active_history_workspace.borrow_mut().take();
+        if let Some(popover) = popover {
             popover.popdown();
-            popover.unparent();
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
         }
+    }
+
+    fn has_live_history_popover_for(&self, overview: &HostOverview) -> bool {
+        let has_popover = self
+            .active_history_popover
+            .borrow()
+            .as_ref()
+            .is_some_and(|pop| pop.parent().is_some());
+        if !has_popover {
+            return false;
+        }
+        self.active_history_workspace
+            .borrow()
+            .as_deref()
+            .is_some_and(|ws_id| overview.workspaces.iter().any(|ws| ws.id == ws_id))
+    }
+
+    fn schedule_deferred_tree_render(self: &Rc<Self>) {
+        if !self.deferred_tree_render.get() || self.closing.get() {
+            return;
+        }
+        glib::idle_add_local_once(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move || {
+                if !this.closing.get()
+                    && !this.history_request_in_flight.get()
+                    && this.active_history_popover.borrow().is_none()
+                    && this.deferred_tree_render.replace(false)
+                {
+                    this.render_tree();
+                }
+            }
+        ));
     }
 
     pub fn open_workspace_history(
@@ -442,34 +492,45 @@ impl Window {
         workspace: &WorkspaceOverview,
         anchor: &gtk4::Button,
     ) {
+        let request_gen = self.history_request_gen.get().wrapping_add(1);
+        self.history_request_gen.set(request_gen);
+        self.history_request_in_flight.set(true);
         self.dismiss_history_popover();
         let workspace_id = workspace.id.clone();
+        let workspace_for_fetch = workspace_id.clone();
         let anchor_weak = anchor.downgrade();
         self.worker.call::<Outcome<Vec<SessionHistoryEntry>>>(
             move |state| {
                 state
                     .host()?
-                    .list_session_history(Some(&workspace_id))
+                    .list_session_history(Some(&workspace_for_fetch))
                     .map_err(problem)
             },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |result| {
+                    if this.history_request_gen.get() != request_gen {
+                        return;
+                    }
+                    this.history_request_in_flight.set(false);
                     let Some(anchor) = anchor_weak.upgrade() else {
+                        this.schedule_deferred_tree_render();
                         return;
                     };
                     if anchor.root().is_none() {
+                        this.schedule_deferred_tree_render();
                         return;
                     }
                     let entries = match result {
                         Ok(entries) => entries,
                         Err(error) => {
                             alert(&this.widget, Key::GenericError, Some(&error));
+                            this.schedule_deferred_tree_render();
                             return;
                         }
                     };
-                    this.show_history_popover(&anchor, entries);
+                    this.show_history_popover(&anchor, &workspace_id, entries);
                 }
             ),
         );
@@ -478,6 +539,7 @@ impl Window {
     fn show_history_popover(
         self: &Rc<Self>,
         anchor: &gtk4::Button,
+        workspace_id: &str,
         entries: Vec<SessionHistoryEntry>,
     ) {
         self.dismiss_history_popover();
@@ -585,13 +647,25 @@ impl Window {
             #[weak(rename_to = this)]
             self,
             move |pop| {
-                let mut slot = this.active_history_popover.borrow_mut();
-                if slot.as_ref().is_some_and(|current| current == pop) {
-                    slot.take();
+                let should_flush = {
+                    let mut slot = this.active_history_popover.borrow_mut();
+                    if slot.as_ref().is_some_and(|current| current == pop) {
+                        slot.take();
+                        this.active_history_workspace.borrow_mut().take();
+                        true
+                    } else {
+                        slot.is_none()
+                    }
+                };
+                if pop.parent().is_some() {
+                    pop.unparent();
                 }
-                pop.unparent();
+                if should_flush {
+                    this.schedule_deferred_tree_render();
+                }
             }
         ));
+        *self.active_history_workspace.borrow_mut() = Some(workspace_id.to_owned());
         *self.active_history_popover.borrow_mut() = Some(popover.clone());
         popover.popup();
     }
@@ -755,8 +829,13 @@ impl Window {
             self.active.borrow()
         );
         if *self.tree_state.borrow() != mark {
-            sidebar::render(self, overview);
-            *self.tree_state.borrow_mut() = mark;
+            if self.history_request_in_flight.get() || self.has_live_history_popover_for(overview) {
+                self.deferred_tree_render.set(true);
+            } else {
+                self.deferred_tree_render.set(false);
+                sidebar::render(self, overview);
+                *self.tree_state.borrow_mut() = mark;
+            }
         }
         self.diagnostics
             .set_visible(!overview.diagnostics.is_empty());
