@@ -465,7 +465,7 @@ def turn(text):
                     return
             elif task == "CONTROL":
                 pass
-            elif task in {"BATCH", "CHILD"} and role == "L3":
+            elif task in {"BATCH", "CHILD", "RECEIPT"} and role == "L3":
                 if task == "BATCH":
                     assert "--readonly" in sys.argv
                 release = Path(env["ANULUS_EVIDENCE_DIR"]) / ("release-" + env["ANULUS_JOB_ID"])
@@ -625,7 +625,14 @@ def handle(frame):
         item = "turn-" + str(serial)
         if not ACP:
             reply(frame, {"turn": {"id": item, "status": "inProgress"}})
-        turn(params["prompt" if ACP else "input"][0]["text"])
+        blocks = params["prompt" if ACP else "input"]
+        if len(blocks) > 1:
+            assert env["ANULUS_ROLE"] in {"L1", "L2_INTERACTIVE"} and not env["ANULUS_JOB_ID"]
+        if blocks[0]["text"] == "inspect host context":
+            say("HOST CONTEXT " + json.dumps([block["text"] for block in blocks[1:]]))
+            finish()
+        else:
+            turn(blocks[0]["text"])
     elif method in {"session/cancel", "turn/interrupt"}:
         if not ACP:
             reply(frame, {})
@@ -663,7 +670,7 @@ while True:
         elif task == "CHECK":
             finish(error="Verifier unavailable" if "--verify-error" in ARGS else None)
         else:
-            if task in {"BATCH", "CHILD", "ERROR"}:
+            if task in {"BATCH", "CHILD", "ERROR", "RECEIPT"}:
                 report("delivered", path=env["ANULUS_REPORT_PATH"])
             finish()
     if MODE == "interactive" and CRED_DIR and active is not None and env["ANULUS_JOB_ID"]:

@@ -10,9 +10,10 @@ use anulus_core::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -84,6 +85,249 @@ struct Fixture {
     initial_head: String,
 }
 
+struct Terminal {
+    child: Child,
+    output: mpsc::Receiver<String>,
+    seen: String,
+}
+
+impl Terminal {
+    fn start(fixture: &Fixture) -> Self {
+        let mut child = Command::new(BIN)
+            .arg("run")
+            .arg(fixture.root().join("config.toml"))
+            .args([
+                "--workspace",
+                "area",
+                "--permission",
+                "interactive",
+                "--skills-root",
+            ])
+            .arg(fixture.root().join("skills"))
+            .env("ANULUS_DATA_DIR", fixture.root().join("terminal"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (send, output) = mpsc::channel();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        thread::spawn(move || {
+            for line in stdout.lines() {
+                if send.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            output,
+            seen: String::new(),
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    fn read_through(&mut self, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let line = self
+                .output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("waiting for {expected}: {error}\n{}", self.seen));
+            self.seen.push_str(&line);
+            self.seen.push('\n');
+            if line.contains(expected) {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn run_terminal_streams_approves_dispatches_verifies_and_closes() {
+    let mut fixture = Fixture::new();
+    drop(fixture.host.take());
+    fixture.host = None;
+    let config = fixture.root().join("config.toml");
+    let source = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("confirm_before_dispatch = true\n{source}")).unwrap();
+    let mut terminal = Terminal::start(&fixture);
+    terminal.read_through("[ready]");
+    terminal.send("offline terminal conversation");
+    terminal.read_through("ECHO offline terminal conversation");
+    terminal.send("approval");
+    terminal.read_through("[approval] Offline approval");
+    terminal.send("y");
+    terminal.read_through("[turn Completed]");
+    let mut args = fixture.dispatch_args("SINGLE", fixture.root().join("checkout"), "build");
+    args["auto_verify"] = json!(true);
+    terminal.send(&format!("MCP {}", json!(["anulus_dispatch", args])));
+    terminal.read_through("[approval] Dispatch L3 SINGLE");
+    terminal.send("/status");
+    terminal.read_through("\"awaiting_approval\"");
+    terminal.send("y");
+    terminal.read_through("status=passed");
+    terminal.send("/status");
+    terminal.read_through("\"undelivered_receipts\":[]");
+    terminal.send("/quit");
+    terminal.read_through("Session closed.");
+    assert!(wait(|| terminal.child.try_wait().unwrap()).success());
+    let events = anulus_core::orchestrator::read_configured_ledgers(
+        &Config::load(&config, fixture.root()).unwrap(),
+        Some("area"),
+    )
+    .unwrap();
+    assert_eq!(
+        events
+            .into_iter()
+            .map(|row| row.event.event)
+            .collect::<Vec<_>>(),
+        [
+            anulus_core::EventKind::Dispatched,
+            anulus_core::EventKind::Delivered,
+            anulus_core::EventKind::VerifyStarted,
+            anulus_core::EventKind::VerifyPassed
+        ],
+    );
+    let mut eof = Terminal::start(&fixture);
+    eof.read_through("[ready]");
+    drop(eof.child.stdin.take());
+    eof.read_through("Session closed.");
+    assert!(wait(|| eof.child.try_wait().unwrap()).success());
+}
+
+#[test]
+fn undelivered_verify_batch_receipt_is_recovered_and_acknowledged_in_scope() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = Fixture::with_history(true);
+    let result = fixture.dispatch(
+        "RECEIPT",
+        json!({
+            "auto_verify":true, "batch_id":"closed-parent", "notify_mode":"on_batch_complete",
+        }),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let job = id(&result, "job_id");
+    let child = id(&result, "session_id");
+    wait(|| fixture.has_text(&child, "STARTED").then_some(()));
+    fixture.host().kill_session(&fixture.parent).unwrap();
+    fixture.state(&fixture.parent, SessionState::Exited);
+    fs::write(
+        fixture
+            .root()
+            .join(format!("evidence/RECEIPT-v1/release-{job}")),
+        "",
+    )
+    .unwrap();
+    let receipt = wait(|| {
+        fixture
+            .host()
+            .overview_status()
+            .unwrap()
+            .undelivered_receipts
+            .into_iter()
+            .next()
+    });
+    assert_eq!(receipt.role, Role::Verify);
+    assert_eq!(receipt.batch_id.as_deref(), Some("closed-parent"));
+    assert_eq!(receipt.status, "passed");
+    assert_eq!(receipt.workspace, "area");
+    assert_eq!(receipt.caller_session_id, fixture.parent);
+    assert!(receipt.envelope.contains("[ANULUS BATCH OUTCOME]"));
+    let path = fixture.root().join("history/undelivered_receipts.json");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(fixture.host.take());
+    let reopened = AnulusHost::new(
+        Config::load(&fixture.root().join("config.toml"), fixture.root()).unwrap(),
+        HostOptions::new("offline", BIN.into(), fixture.root().join("skills"))
+            .with_data_dir(fixture.root().join("history")),
+    )
+    .unwrap();
+    let new_parent = reopened
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    let other = reopened
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            "target",
+            "general",
+        ))
+        .unwrap();
+    let l1 = reopened
+        .open_session(SessionRequest::new(Role::L1, "root", "general"))
+        .unwrap();
+    fixture.host = Some(reopened);
+    fixture.parent = new_parent;
+    for session in [&fixture.parent, &other, &l1] {
+        fixture.state(session, SessionState::Ready);
+    }
+    let args = json!({"receipt_id":receipt.receipt_id});
+    fixture
+        .host()
+        .submit_turn(&fixture.parent, "inspect host context".into())
+        .unwrap();
+    wait(|| {
+        fixture
+            .has_text(&fixture.parent, args["receipt_id"].as_str().unwrap())
+            .then_some(())
+    });
+    assert!(fixture.has_text(&fixture.parent, "anulus_ack_receipt"));
+    fixture
+        .host()
+        .submit_turn(&fixture.parent, "inspect host context".into())
+        .unwrap();
+    wait(|| {
+        fixture
+            .has_text(&fixture.parent, "HOST CONTEXT []")
+            .then_some(())
+    });
+    let entry = fixture
+        .host()
+        .list_session_history(Some("area"))
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.session_id == fixture.parent)
+        .unwrap();
+    assert_eq!(entry.title, "inspect host context");
+    assert!(fixture.events(&fixture.parent).iter().all(|event| !matches!(
+        event, HostSessionEvent::TurnSubmitted { text, .. } if text.contains("[Anulus host context]")
+    )));
+    assert_eq!(
+        fixture.status()["undelivered_receipts"][0]["receipt_id"],
+        args["receipt_id"]
+    );
+    assert_eq!(
+        fixture.response_from(&other, "anulus_status", json!({}))["undelivered_receipts"],
+        json!([])
+    );
+    assert_eq!(
+        fixture.response_from(&other, "anulus_ack_receipt", args.clone())["error_code"],
+        "ERR_UNAUTHORIZED"
+    );
+    assert_eq!(
+        fixture.response_from(&l1, "anulus_ack_receipt", args.clone())["error_code"],
+        "ERR_ROLE_FORBIDDEN"
+    );
+    assert_eq!(fixture.response("anulus_ack_receipt", args)["ok"], true);
+    assert_eq!(fixture.status()["undelivered_receipts"], json!([]));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+        json!([])
+    );
+}
+
 impl Fixture {
     fn new() -> Self {
         Self::with_history(false)
@@ -133,7 +377,7 @@ impl Fixture {
                 "area",
                 &[
                     "SINGLE", "BATCH", "LOCK", "ABORT", "GAP", "READY", "EXIT", "FAIL", "READ",
-                    "CONTROL", "STOP", "ERROR", "CHECK", "CRASH",
+                    "CONTROL", "STOP", "ERROR", "CHECK", "CRASH", "RECEIPT",
                 ][..],
             ),
             ("target", &["HAND", "CHILD"][..]),
@@ -262,9 +506,13 @@ fail = [{{engine = "fail"}}]
     }
 
     fn response(&self, name: &str, args: Value) -> Value {
-        let (history, stream) = self.host().subscribe_session_events(&self.parent).unwrap();
+        self.response_from(&self.parent, name, args)
+    }
+
+    fn response_from(&self, session: &str, name: &str, args: Value) -> Value {
+        let (history, stream) = self.host().subscribe_session_events(session).unwrap();
         self.host()
-            .submit_turn(&self.parent, format!("MCP {}", json!([name, args])))
+            .submit_turn(session, format!("MCP {}", json!([name, args])))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -390,7 +638,7 @@ fail = [{{engine = "fail"}}]
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let host = self.host.take().unwrap();
+        let Some(host) = self.host.take() else { return };
         let address = host.bus_address();
         drop(host);
         assert!(!Path::new(address.strip_prefix("unix://").unwrap()).exists());

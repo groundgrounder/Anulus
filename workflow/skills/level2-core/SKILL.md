@@ -11,6 +11,8 @@ description: 二级核心流程（Anulus Workflow v2）：产品与领域规划�
 
 MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压缩后，以及每次起草或派发任务书前，重读 `ANULUS_SKILL_PATH` 指向的规范。路径可从 `anulus_status.caller.skill_path` 找回。
 
+在宿主模式下，可通过 `Anulus.app` 或 `anulus run <config.toml> --workspace <id>` 完成同一派发与验收流程。首轮引导与 `anulus_status.undelivered_receipts` 提供本区未送达回执。先核实任务、报告与项目归属，只对本线已处理条目调用 `anulus_ack_receipt(receipt_id)`，保留同区其他项目的回执。
+
 ## 1. 分级与规划面
 
 新建或维护极简 `plan.yaml`（仅留规划与决策字段、300 行硬归档与 `decision_log`），按需读 [plan-schema.md](plan-schema.md)。
@@ -92,4 +94,4 @@ MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压�
 
 ---
 
-> **无 Anulus 降级说明**（未检测到 `ANULUS_BUS_ADDR`）：先做来件归属核对（防走错会话）；任务书补写执行目录与报告/证据路径；派发时按本地模型策略在回复末附推荐栈与手动启动提示词；手工在 `plan.yaml` 记状态并由本会话或独立子代理验收。
+> **无 Anulus 降级说明**（未检测到 `ANULUS_BUS_ADDR`）：先做来件归属核对（防走错会话）；任务书补写执行目录与报告/证据路径；派发时按本地模型策略在回复末附推荐栈与手动启动提示词；由独立会话验收并用 `anulus record` 记录结果。

@@ -905,7 +905,12 @@ fn a8_cli_protocol_configuration_and_deterministic_statistics() {
     assert_eq!(response.len(), 7);
     assert_eq!(response[0]["result"], json!({}));
     let tools = response[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "anulus_ack_receipt")
+    );
     assert!(
         tools
             .iter()
@@ -1183,6 +1188,12 @@ fn mcp_tools_list_retains_six_tools_and_describes_their_contracts() {
             &["handoff_path"],
             "one hop",
             &["target_workspace", "handoff_path", "kind"],
+        ),
+        (
+            "anulus_ack_receipt",
+            &[],
+            "acknowledge an undelivered receipt",
+            &["receipt_id"],
         ),
     ];
     assert_eq!(tools.len(), expected.len());

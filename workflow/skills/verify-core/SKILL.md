@@ -9,6 +9,8 @@ description: 独立验收工位核心流程（Anulus Workflow v2）：归入三�
 
 **硬边界**：对目标代码/正文仓库**严格只读**（绝不顺手改代码修 bug）；仅允许运行检查/测试/抓图并写入 `ANULUS_VERIFY_REPORT_PATH` 与 `ANULUS_EVIDENCE_DIR`（临时产物留 `/tmp/`）；严禁调用 `anulus_dispatch` 或 `anulus_handoff`。
 
+宿主模式可从 `Anulus.app` 或 `anulus run` 发起。原交互会话关闭时，宿主保留未送达回执供交互 L2 审阅处理。纯终端验收仍需独立核验并写验收记录，可按 [协议](../../protocol.md) 用 `anulus record` 记入已核实的结果。
+
 ## 1. 锁定基线
 
 1. 读取 `ANULUS_BRIEF_PATH`（任务书）与 `ANULUS_REPORT_PATH`（L3 交付报告）。

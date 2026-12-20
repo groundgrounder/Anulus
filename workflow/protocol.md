@@ -4,6 +4,11 @@
 
 ## 1. 双通道与双面分工
 
+### 两种运行模式
+
+- **宿主模式**。通过 `Anulus.app` 或 `anulus run <config.toml> --workspace <id>` 启动本机交互会话。两种入口共用角色、派发、审批、验收和回执协议。终端以 `y` 或 `n` 回答审批，`/status` 查看作业、锁与未送达回执，`/cancel` 取消当前回合，`/dismiss <receipt_id>` 标记本区回执已处理，`/quit`、`/exit` 或 EOF 关闭宿主及其会话。`--resume <session_id>` 恢复同一数据目录中的会话。
+- **纯终端模式**。在宿主之外手动执行任务和验收，用 `anulus record <config.toml> --workspace <id> --task <task_id> --event <kind>` 记录已知的结果。可显式补充模型、版本、报告、耗时和用量等字段，完整选项见 `anulus record --help`。事件追加到工作区的 `runs/<host>.cli.jsonl`，由 `anulus stats` 与宿主分片合并并按 `event_id` 去重。纯终端模式不启动引擎、总线或验收会话。
+
 - **通道 A · 结构化会话与交互**。宿主统一经 `anulus-agent` 通过无伪终端（zero-PTY）有界 stdio JSON-RPC 与引擎交互，支持 `protocol = "acp"`（ACP）与 `protocol = "codex"`（Codex `app-server`）两种协议（已知 `agy`/`omp` 自动推断 `acp`，`codex` 自动推断 `codex`，`generic` 须显式声明 `protocol`），收发结构化回合、流式正文/思考/工具事件、原生审批请求与退出结果，并在桌面端原生对话界面中呈现。
 - **通道 B · 内置 MCP / 本地 IPC**。Agent 通过 MCP 单发、并行派发、热答复和结单。结构化会话通过 ACP `mcpServers` 或 Codex `config.mcp_servers` 挂载 `anulus mcp`。宿主仅向该 MCP 进程环境传递专属身份与路径凭证，不将 `ANULUS_SESSION_TOKEN` 暴露给底层引擎主进程或持久化配置文件。
 - **状态双面分离**：
@@ -36,13 +41,13 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 ## 3. 角色权限矩阵（宿主硬执行）
 
-| `ANULUS_ROLE` | `anulus_dispatch` | `anulus_reply` | `anulus_record_event` | `anulus_handoff` | `anulus_report_outcome` | `anulus_status` |
-|---|---|---|---|---|---|---|
-| `L1` | **拒绝** | **拒绝** | **拒绝** | **拒绝** | **拒绝** | 允许（全局只读，含活跃作业与锁占用） |
-| `L2_INTERACTIVE` | 允许（本线单发/并行复数 `L3`、`VERIFY`） | 允许（本线挂起 L3） | 允许（本线轻量/签收） | 允许（他区 `L2_HANDOFF`） | 不适用 | 允许（含己方出站 Handoff） |
-| `L2_HANDOFF` | 允许（本线，强制双轨 worktree + 返工与总写派发轮次护栏） | 允许（开工前或执行中途缺口，受轮次护栏约束） | 拒绝 | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 |
-| `L3` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） |
-| `VERIFY` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） |
+| `ANULUS_ROLE` | `anulus_dispatch` | `anulus_reply` | `anulus_record_event` | `anulus_handoff` | `anulus_report_outcome` | `anulus_status` | `anulus_ack_receipt` |
+|---|---|---|---|---|---|---|---|
+| `L1` | **拒绝** | **拒绝** | **拒绝** | **拒绝** | **拒绝** | 允许（全局只读，含活跃作业与锁占用） | 拒绝 |
+| `L2_INTERACTIVE` | 允许（本线单发/并行复数 `L3`、`VERIFY`） | 允许（本线挂起 L3） | 允许（本线轻量/签收） | 允许（他区 `L2_HANDOFF`） | 不适用 | 允许（含己方出站 Handoff） | 允许（本工作区） |
+| `L2_HANDOFF` | 允许（本线，强制双轨 worktree + 返工与总写派发轮次护栏） | 允许（开工前或执行中途缺口，受轮次护栏约束） | 拒绝 | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 | 拒绝 |
+| `L3` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） | 拒绝 |
+| `VERIFY` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） | 拒绝 |
 
 > **L1 文件访问说明**：L1 定位为日常总管，可在工作区文件系统中直接读写二三级工作区文件；动手前应调用 `anulus_status` 查看当前活跃作业与目录锁占用，避开正在施工的目录，但协议层严禁任何下游 Agent 启动或调度调用。
 
@@ -295,6 +300,14 @@ L3 家族已知时，宿主先选择链中第一个已知且不同家族的候�
 
 `events_limit` 是可选非负整数，默认 200。宿主按时间顺序返回最新事件，`events_total` 给出筛选后的总数，`events_truncated` 指示是否省略了较旧事件。传 0 可仅查状态或统计汇总。总线帧预算不足时进一步裁剪事件与统计明细，`stats_runs_truncated` 指示 `stats.runs` 已缩短，汇总口径仍基于完整筛选结果。其他区块因体积被省略时返回 `response_truncated`。无法读取的规划单独列入 `diagnostics`。
 
+`undelivered_receipts` 始终按调用方授权范围返回。L1 可全局只读，L2 可查本区，L3 和 VERIFY 的范围收窄到本作业。读取状态不会消单。
+
+### 6.7 `anulus_ack_receipt`（确认已处理）
+
+仅 `L2_INTERACTIVE` 可提交 `{"receipt_id":"receipt_…"}` 确认本工作区的一条回执已处理。先根据任务、版本、执行目录与报告核实它属于当前项目，再显式消单。同区其他项目的回执应继续保留。成功响应含 `ok` 与 `receipt_id`，不追加账本事件。跨区或找不到回执返回 `ERR_UNAUTHORIZED`，其他角色返回 `ERR_ROLE_FORBIDDEN`。
+
+原 L1 或交互 L2 会话退出后，无法投递的单条或批次结果经脱敏保存在宿主数据目录 `undelivered_receipts.json`，权限为 `0600`，重启后可继续处理。桌面用户可在侧栏查看报告并标记已处理。
+
 ## 7. 硬护栏错误码
 
 被宿主拦截时统一返回 `{"ok": false, "error_code": "...", "message": "..."}`：
@@ -309,11 +322,13 @@ L3 家族已知时，宿主先选择链中第一个已知且不同家族的候�
 | `ERR_DIRTY_WORKTREE` | 写派发目标 Git 工作树存在未提交改动（`git status --porcelain=v1 --untracked-files=normal` 非空），或 `L2_HANDOFF` 写派发指向非 Git / 无有效 `HEAD` 目录 | L2 可自处：先排查目录状态，清理/提交或改用合法干净 linked worktree / `read_only` 后重试（`L2_HANDOFF` 在派发上限内可核查重试一次）；确无解再上报用户或回执 `escalated` |
 | `ERR_BRIEF_VERSION_CONFLICT` | `brief_version` 覆盖已有历史版本或跳号 | L2 可自处：按 `anulus_status` 返回的下一合法版本补齐或更新任务书后重试 |
 | `ERR_RETRY_LIMIT` | 触达极端死循环工程兜底上限（前台 `L2_INTERACTIVE` 高阈值），或无人后台 `L2_HANDOFF` 返工/热答复上限（`handoff_retry_limit`）或总 `L3` 写派发上限（`handoff_retry_limit + 1`）已满 | 宿主防失控熔断：停止自动流转，打包历史差距交用户拍板（`L2_HANDOFF` 向发起方返回 `escalated`） |
-| `ERR_HUMAN_GATE_REQUIRED` | 用户主动开启派发前确认开关（`confirm_before_dispatch`），或在 `anulus_report_outcome` 中 `needs_human` 的 `reason_code` 非 `human_gate` | 开关命中时等待用户在 GUI 确认（属硬边界）；若因回执枚举校验触发，补齐 `reason_code="human_gate"` 后重报 |
+| `ERR_HUMAN_GATE_REQUIRED` | 用户主动开启派发前确认开关（`confirm_before_dispatch`），或在 `anulus_report_outcome` 中 `needs_human` 的 `reason_code` 非 `human_gate` | 开关命中时等待用户在桌面或终端确认（属硬边界）；若因回执枚举校验触发，补齐 `reason_code="human_gate"` 后重报 |
 
 ## 8. 首条指令、回执与热答复
 
 结构化会话在独立工作线程完成协议握手。宿主将 `[ANULUS START]`（`TurnOrigin::Dispatch`）、`[ANULUS OUTCOME]` / `[ANULUS BATCH OUTCOME]`（`TurnOrigin::Receipt`）、`[ANULUS CLARIFICATION]`（`TurnOrigin::Reply`）与用户输入（`TurnOrigin::User`）按到达顺序排入同一会话队列。会话进入 `Ready` 后以 `submit(TurnInput)` 提交下一条，忙碌、审批待决和取消中的回合结束后自动冲刷下一条，无需人工触发投递。派发可在引擎返回底层 ID 前先返回宿主 `session_id`；此时未知字段置空，随后用 `anulus_status` 查询。
+
+手动新建或恢复的 L1 与交互 L2 会话在首个用户回合附带简短的角色、工作区及规范路径，最多列出本区 10 条未送达回执。ACP 与 Codex 都使用第二个文本块传递引导，首块保留用户原话。读取这段引导不会消单。
 
 结构化回执信封格式：
 

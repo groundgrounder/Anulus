@@ -7,6 +7,8 @@ description: 三级核心流程（Anulus Workflow v2）：按任务书实现或�
 
 三级是纯执行工位，负责按任务书实现、测试、自检、落盘交付报告并原路回报（叶子节点，严禁调用 `anulus_dispatch` 或 `anulus_handoff`）；既可由 L2 单发或并行复数派发，也可由用户在左侧三级工作区手动新建执行。路径由宿主通过 `ANULUS_BRIEF_PATH`、`ANULUS_REPORT_PATH` 与 `ANULUS_EVIDENCE_DIR` 自动注入；回执契约见 [protocol.md](../../protocol.md)。
 
+宿主模式可从 `Anulus.app` 或 `anulus run` 发起。原交互会话关闭后，宿主保留未送达回执供交互 L2 核实并调用 `anulus_ack_receipt`。纯终端模式可按 [协议](../../protocol.md) 使用 `anulus record` 记录已完成的结果。
+
 ## 1. 核对任务与开工
 
 1. 读取三级项目 `AGENTS.md`、`ANULUS_BRIEF_PATH` 任务书（如由 L2 派发）及指定工作材料。

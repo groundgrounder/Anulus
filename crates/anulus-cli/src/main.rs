@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod mcp;
+mod record;
 mod restricted;
+mod run;
 
 use anulus_core::{
     Config, StatsFilter,
@@ -9,14 +11,16 @@ use anulus_core::{
     stats::{aggregate, export_csv, export_json, export_markdown},
 };
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
+    ffi::OsString,
     io::{self, Write},
     path::Path,
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage:\n  anulus mcp\n  anulus check-config <config.toml>\n  anulus stats <config.toml> [--format json|csv|markdown] [--workspace <id>] [--host <name>]";
+const USAGE: &str = "Usage:\n  anulus mcp\n  anulus check-config <config.toml>\n  anulus stats <config.toml> [--format json|csv|markdown] [--workspace <id>] [--host <name>]\n  anulus record <config.toml> --workspace <id> --task <task_id> --event <kind> [options]\n  anulus run <config.toml> --workspace <id> [options]";
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
@@ -35,6 +39,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             mcp::serve(io::stdin().lock(), io::stdout().lock())?
         }
         Some("__exec-read-only") => restricted::exec(args)?,
+        Some("record") => record::execute(args)?,
+        Some("run") => run::execute(args)?,
         Some("check-config") => {
             let path = args
                 .next()
@@ -87,6 +93,43 @@ fn run() -> Result<(), Box<dyn Error>> {
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+fn options(
+    mut args: impl Iterator<Item = OsString>,
+    valued: &[&str],
+    switches: &[&str],
+) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let mut options = BTreeMap::new();
+    while let Some(flag) = args.next() {
+        let flag = flag.to_str().ok_or("expected a UTF-8 option")?;
+        let value = if valued.contains(&flag) {
+            args.next()
+                .and_then(|arg| arg.into_string().ok())
+                .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {flag}"))?
+        } else if switches.contains(&flag) {
+            String::new()
+        } else {
+            return Err("unknown option".into());
+        };
+        if options.insert(flag.into(), value).is_some() {
+            return Err(format!("duplicate option {flag}").into());
+        }
+    }
+    Ok(options)
+}
+
+fn local_host() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map_or_else(
+            || "localhost".into(),
+            |name| anulus_core::ledger::sanitize_host(&name),
+        )
 }
 
 fn load(path: &Path) -> Result<Config, Box<dyn Error>> {
