@@ -8482,7 +8482,44 @@ fn xvfb_new_session_deprofiled_and_per_engine_control_preferences() {
             .unwrap()
             .parent()
             .unwrap();
-        let mock = repo_root.join("crates/anulus-cli/tests/fixtures/mock_protocol_engine.py");
+        let mock_sh = root.join("mock-acp.sh");
+        std::fs::write(
+            &mock_sh,
+            r#"#!/bin/sh
+model="sample-v2"
+thought="medium"
+while IFS= read -r line; do
+  rest=${line#*\"id\":}
+  id=${rest%%,*}
+  id=${id%%\}*}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sh-acp-1","models":{"currentModelId":"%s"},"configOptions":[{"id":"model","category":"model","currentValue":"%s","options":[{"value":"sample-v2","name":"sample-v2"},{"value":"sample-pro","name":"sample-pro"}]},{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{"value":"low","name":"low"},{"value":"medium","name":"medium"},{"value":"high","name":"high"}]}]}}\n' "$id" "$model" "$model" "$thought"
+      ;;
+    *\"method\":\"session/set_config_option\"*)
+      case "$line" in
+        *\"sample-pro\"*) model="sample-pro" ;;
+        *\"sample-v2\"*) model="sample-v2" ;;
+      esac
+      case "$line" in
+        *\"high\"*) thought="high" ;;
+        *\"low\"*) thought="low" ;;
+        *\"medium\"*) thought="medium" ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"%s","options":[{"value":"sample-v2","name":"sample-v2"},{"value":"sample-pro","name":"sample-pro"}]},{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{"value":"low","name":"low"},{"value":"medium","name":"medium"},{"value":"high","name":"high"}]}]}}\n' "$id" "$model" "$thought"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
         let config_path = root.join("config.toml");
         std::fs::write(
             &config_path,
@@ -8497,9 +8534,9 @@ id = "studio"
 path = "l2"
 
 [engines.acp-mock]
-program = "python3"
+program = "/bin/sh"
 protocol = "acp"
-protocol_args = ["-u", {mock:?}, "acp", "desktop", "--cred-dir", {reports_dir:?}, "--model", "sample-v2"]
+protocol_args = [{mock_sh:?}]
 
 [engines.beta]
 program = "/bin/sh"
