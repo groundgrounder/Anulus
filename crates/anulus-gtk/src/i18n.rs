@@ -208,6 +208,7 @@ resources! {
     ChatErrQueueFull => "待发送队列已满，请等待当前消息处理完成后再试。",
     ChatErrApprovalExpired => "该审批请求已过期，请重新触发所需操作。",
     ChatErrGeneric => "会话运行出现异常，请重试连接或稍后再试。",
+    ChatTranscriptSaveError => "无法保存会话记录，请检查存储目录权限或空间。",
     ChatHistoryResumeNoExternalError => "该历史记录缺少可恢复的会话标识，无法继续连接。",
     ChatHistoryResumeMissingEngineError => "原会话使用的工具已不在当前配置中，无法恢复。",
     HistoryBtn => "历史对话",

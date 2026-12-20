@@ -56,10 +56,11 @@ impl SessionStage {
     }
 
     pub fn show_config_missing(&self, detail: &str) {
+        let safe_detail = crate::worker::sanitize_credentials_in_error(detail.to_owned());
         self.empty.set_icon_name(Some("dialog-warning-symbolic"));
         self.empty.set_title(text(Key::ConfigErrorTitle));
         self.empty.set_description(Some(text(Key::ConfigMissing)));
-        self.empty.set_tooltip_text(Some(detail));
+        self.empty.set_tooltip_text(Some(&safe_detail));
         self.stack.set_visible_child_name("welcome");
     }
 

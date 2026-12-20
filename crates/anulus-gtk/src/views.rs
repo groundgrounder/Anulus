@@ -2,7 +2,7 @@ use crate::{
     i18n::{Key, text},
     sidebar::label,
     window::{Window, alert, clear, message, scroll},
-    worker::{Outcome, problem},
+    worker::Outcome,
 };
 use anulus_core::{
     StatsFilter, StatsReport,
@@ -74,11 +74,7 @@ pub fn stats(window: &Rc<Window>) {
     }
     dialog.present(Some(&window.widget));
     window.worker.call::<Outcome<StatsReport>>(
-        |state| {
-            state
-                .host()
-                .and_then(|host| host.stats_report(&StatsFilter::default()).map_err(problem))
-        },
+        |state| state.stats_report(&StatsFilter::default()),
         glib::clone!(
             #[weak]
             window,
@@ -330,13 +326,19 @@ fn export(window: &Rc<Window>, report: StatsReport, format: Format) {
                     && let Some(path) = file.path()
                 {
                     window.worker.call::<Outcome<()>>(
-                        move |_| {
+                        move |state| {
+                            let mut report = report;
+                            state.scrub_stats(&mut report);
                             let result = match format {
-                                Format::Json => export_json(&report).map_err(problem),
-                                Format::Csv => export_csv(&report).map_err(problem),
+                                Format::Json => {
+                                    export_json(&report).map_err(|error| state.error(error))
+                                }
+                                Format::Csv => {
+                                    export_csv(&report).map_err(|error| state.error(error))
+                                }
                                 Format::Markdown => Ok(export_markdown(&report)),
                             }?;
-                            std::fs::write(path, result).map_err(problem)
+                            std::fs::write(path, result).map_err(|error| state.error(error))
                         },
                         glib::clone!(
                             #[weak]

@@ -3,7 +3,7 @@ pub mod model;
 use crate::{
     i18n::{Key, text},
     window::{Window, alert, scroll},
-    worker::{Outcome, Worker, problem},
+    worker::{Backend, Outcome, Worker, redact_literal_secrets, sanitize_credentials_in_error},
 };
 use anulus_core::{DiscoveredProtocolAgent, ProtocolKind, RuntimeSettings, config::EngineConfig};
 use gtk4::{gio, pango, prelude::*};
@@ -49,24 +49,7 @@ pub fn open(window: &Rc<Window>) {
                     let save_worker = worker.clone();
                     let on_save: SaveCallback = Box::new(move |submission, done| {
                         save_worker.call::<Result<Vec<String>, (Key, String)>>(
-                            move |state| {
-                                let (settings, engines) = submission.validate()?;
-                                let engine_ids: Vec<String> = engines.keys().cloned().collect();
-                                state
-                                    .host()
-                                    .and_then(|host| {
-                                        host.update_settings_and_engines(
-                                            settings,
-                                            engines,
-                                            Some(&state.config_path),
-                                        )
-                                        .map_err(problem)
-                                    })
-                                    .map_err(|detail| {
-                                        (classify_host_save_error(&detail), detail)
-                                    })?;
-                                Ok(engine_ids)
-                            },
+                            move |state| save_settings_submission(state, submission),
                             done,
                         );
                     });
@@ -1241,6 +1224,52 @@ fn buffer_text(buffer: &gtk4::TextBuffer) -> String {
         .into()
 }
 
+fn collect_submission_secrets(submission: &SettingsSubmission) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for draft in &submission.drafts {
+        for raw_line in draft.env_add_text.lines() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if let Some((_, value)) = line.split_once('=') {
+                let trimmed = value.trim();
+                if trimmed.chars().take(6).count() == 6 {
+                    secrets.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    secrets.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    secrets.dedup();
+    secrets
+}
+
+fn save_settings_submission(
+    state: &Backend,
+    submission: SettingsSubmission,
+) -> Result<Vec<String>, (Key, String)> {
+    let extra_secrets = collect_submission_secrets(&submission);
+    let scrub_detail = |detail: String| {
+        sanitize_credentials_in_error(redact_literal_secrets(
+            state.redact_text(detail),
+            &extra_secrets,
+        ))
+    };
+    let (settings, engines) = submission
+        .validate()
+        .map_err(|(key, detail)| (key, scrub_detail(detail)))?;
+    let engine_ids: Vec<String> = engines.keys().cloned().collect();
+    state
+        .host()
+        .and_then(|host| {
+            host.update_settings_and_engines(settings, engines, Some(&state.config_path))
+                .map_err(|error| state.error(error))
+        })
+        .map_err(|detail| {
+            let safe = scrub_detail(detail);
+            (classify_host_save_error(&safe), safe)
+        })?;
+    Ok(engine_ids)
+}
+
 #[cfg(test)]
 pub(crate) struct SettingsTestHandle {
     controller: Weak<SettingsController>,
@@ -1260,22 +1289,7 @@ impl SettingsTestHandle {
         let save_worker = worker.clone();
         let on_save: SaveCallback = Box::new(move |submission, done| {
             save_worker.call::<Result<Vec<String>, (Key, String)>>(
-                move |state| {
-                    let (settings, engines) = submission.validate()?;
-                    let engine_ids: Vec<String> = engines.keys().cloned().collect();
-                    state
-                        .host()
-                        .and_then(|host| {
-                            host.update_settings_and_engines(
-                                settings,
-                                engines,
-                                Some(&state.config_path),
-                            )
-                            .map_err(problem)
-                        })
-                        .map_err(|detail| (classify_host_save_error(&detail), detail))?;
-                    Ok(engine_ids)
-                },
+                move |state| save_settings_submission(state, submission),
                 done,
             );
         });

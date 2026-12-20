@@ -6,7 +6,7 @@ use crate::{
     sidebar,
     stage::SessionStage,
     views,
-    worker::{Choices, Outcome, Worker, problem},
+    worker::{Choices, Outcome, Worker, sanitize_credentials_in_error},
 };
 use anulus_core::{
     EventKind, HostOverview, ProtocolPermissionMode, Role, SessionHistoryEntry, WorkspaceOverview,
@@ -504,7 +504,7 @@ impl Window {
                 state
                     .host()?
                     .list_session_history(Some(&workspace_for_fetch))
-                    .map_err(problem)
+                    .map_err(|error| state.error(error))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -728,7 +728,7 @@ impl Window {
                 state
                     .host()?
                     .resume_history_session(&history_id, request)
-                    .map_err(problem)
+                    .map_err(|error| state.error(error))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -751,11 +751,7 @@ impl Window {
             return;
         }
         self.worker.call(
-            |state| {
-                state
-                    .host()
-                    .and_then(|host| host.overview_status().map_err(problem))
-            },
+            |state| state.overview_status(),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -1003,7 +999,9 @@ impl Window {
                     let host = state.host()?;
                     match host.resume_history_session(&session_id, req_history) {
                         Ok(id) => Ok(id),
-                        Err(_) => host.resume_session(req_fallback, ext_id).map_err(problem),
+                        Err(_) => host
+                            .resume_session(req_fallback, ext_id)
+                            .map_err(|error| state.error(error)),
                     }
                 },
                 glib::clone!(
@@ -1023,7 +1021,12 @@ impl Window {
         } else {
             let request = build_request();
             self.worker.call::<Outcome<String>>(
-                move |state| state.host()?.open_session(request).map_err(problem),
+                move |state| {
+                    state
+                        .host()?
+                        .open_session(request)
+                        .map_err(|error| state.error(error))
+                },
                 glib::clone!(
                     #[weak(rename_to = this)]
                     self,
@@ -1090,7 +1093,9 @@ impl Window {
                 let host = state.host()?;
                 match host.resume_history_session(&session_id, req_history) {
                     Ok(id) => Ok(id),
-                    Err(_) => host.resume_session(request, external_id).map_err(problem),
+                    Err(_) => host
+                        .resume_session(request, external_id)
+                        .map_err(|error| state.error(error)),
                 }
             },
             glib::clone!(
@@ -1122,7 +1127,12 @@ impl Window {
 
     fn kill_session(self: &Rc<Self>, id: String) {
         self.worker.call::<Outcome<()>>(
-            move |state| state.host()?.kill_session(&id).map_err(problem),
+            move |state| {
+                state
+                    .host()?
+                    .kill_session(&id)
+                    .map_err(|error| state.error(error))
+            },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -1136,7 +1146,12 @@ impl Window {
 
     pub fn confirm_dispatch(self: &Rc<Self>, job: String, allow: bool) {
         self.worker.call::<Outcome<serde_json::Value>>(
-            move |state| state.host()?.confirm_dispatch(&job, allow).map_err(problem),
+            move |state| {
+                state
+                    .host()?
+                    .confirm_dispatch(&job, allow)
+                    .map_err(|error| state.error(error))
+            },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -1180,7 +1195,7 @@ impl Window {
                                     None,
                                     text(Key::SignSummary),
                                 )
-                                .map_err(problem)
+                                .map_err(|error| state.error(error))
                         },
                         glib::clone!(
                             #[weak]
@@ -1339,7 +1354,12 @@ impl Window {
                 };
                 dialog.close();
                 this.worker.call::<Outcome<String>>(
-                    move |state| state.host()?.open_session(request).map_err(problem),
+                    move |state| {
+                    state
+                        .host()?
+                        .open_session(request)
+                        .map_err(|error| state.error(error))
+                },
                     glib::clone!(
                         #[weak]
                         this,
@@ -1557,8 +1577,9 @@ pub fn question(
 pub fn alert(parent: &impl IsA<gtk4::Widget>, title: Key, detail: Option<&str>) {
     let dialog = adw::AlertDialog::new(Some(text(title)), None);
     if let Some(detail) = detail {
+        let safe_detail = sanitize_credentials_in_error(detail.to_owned());
         let list = gtk4::Expander::new(Some(text(Key::DiagDetails)));
-        let label = gtk4::Label::new(Some(detail));
+        let label = gtk4::Label::new(Some(&safe_detail));
         label.set_selectable(true);
         label.set_wrap(true);
         label.set_max_width_chars(60);

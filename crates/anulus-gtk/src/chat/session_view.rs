@@ -10,7 +10,7 @@ use super::{
 use crate::{
     i18n::{Key, text},
     window::clear,
-    worker::{Outcome, Worker, problem},
+    worker::{Outcome, Worker},
 };
 use anulus_core::{
     HostSessionEvent, ProtocolPermissionMode, QueuedUserTurn, SessionOverview, TurnOrigin,
@@ -122,6 +122,7 @@ pub struct ChatSessionView {
     restored_history: Cell<bool>,
     acp_replay_checked: Cell<bool>,
     transcript_dirty: Cell<bool>,
+    transcript_version: Cell<u64>,
     dark: Cell<bool>,
     content_width: Cell<f64>,
     sticky_bottom: Cell<bool>,
@@ -438,6 +439,7 @@ impl ChatSessionView {
             restored_history: Cell::new(false),
             acp_replay_checked: Cell::new(false),
             transcript_dirty: Cell::new(false),
+            transcript_version: Cell::new(0),
             dark: Cell::new(dark),
             content_width: Cell::new(640.0),
             sticky_bottom: Cell::new(true),
@@ -687,7 +689,7 @@ impl ChatSessionView {
         }
         self.render_restored_entries(&entries, true);
         self.restored_history.set(true);
-        self.transcript_dirty.set(true);
+        self.mark_transcript_dirty();
         self.persist_transcript();
         self.force_scroll_to_bottom();
         true
@@ -769,13 +771,7 @@ impl ChatSessionView {
         }
         let id = self.session_id.clone();
         self.worker.call(
-            move |state| {
-                state
-                    .host
-                    .as_ref()
-                    .map(|host| host.session_replayed_entries(&id))
-                    .unwrap_or_default()
-            },
+            move |state| state.session_replayed_entries(&id),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -791,12 +787,7 @@ impl ChatSessionView {
     fn refresh_controls_from_host(self: &Rc<Self>) {
         let id = self.session_id.clone();
         self.worker.call(
-            move |state| {
-                state
-                    .host
-                    .as_ref()
-                    .and_then(|host| host.session_controls(&id))
-            },
+            move |state| state.session_controls(&id),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -857,7 +848,7 @@ impl ChatSessionView {
                 self.session_state.set(SessionState::Running);
                 self.composer.set_ready(true);
                 self.composer.set_busy(true);
-                self.transcript_dirty.set(true);
+                self.mark_transcript_dirty();
                 self.persist_transcript();
                 self.force_scroll_to_bottom();
             }
@@ -910,21 +901,21 @@ impl ChatSessionView {
                 self.welcome_box.set_visible(false);
                 let card = self.ensure_turn_card(turn);
                 card.append_text(&text);
-                self.transcript_dirty.set(true);
+                self.mark_transcript_dirty();
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ThoughtDelta { turn, item, text } => {
                 self.welcome_box.set_visible(false);
                 let card = self.ensure_turn_card(turn);
                 card.append_thought(item, &text);
-                self.transcript_dirty.set(true);
+                self.mark_transcript_dirty();
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ToolUpdated(update) => {
                 self.welcome_box.set_visible(false);
                 let card = self.ensure_turn_card(update.turn);
                 card.upsert_tool(&update);
-                self.transcript_dirty.set(true);
+                self.mark_transcript_dirty();
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::PlanUpdated { .. } => {}
@@ -949,7 +940,7 @@ impl ChatSessionView {
                 }
                 for card in self.turns.borrow().values() {
                     if card.resolve_approval(id, disposition) {
-                        self.transcript_dirty.set(true);
+                        self.mark_transcript_dirty();
                         self.persist_transcript();
                         break;
                     }
@@ -990,7 +981,7 @@ impl ChatSessionView {
                     self.session_state.set(SessionState::Ready);
                 }
                 self.composer.set_busy(false);
-                self.transcript_dirty.set(true);
+                self.mark_transcript_dirty();
                 self.persist_transcript();
                 self.scroll_to_bottom_if_sticky();
             }
@@ -1110,12 +1101,7 @@ impl ChatSessionView {
     fn withdraw_queued_turn(self: &Rc<Self>, queued_id: u64) {
         let id = self.session_id.clone();
         self.worker.call::<Outcome<Option<String>>>(
-            move |state| {
-                state
-                    .host()?
-                    .cancel_queued_turn(&id, queued_id)
-                    .map_err(problem)
-            },
+            move |state| state.cancel_queued_turn(&id, queued_id),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -1142,12 +1128,12 @@ impl ChatSessionView {
         }
     }
 
-    fn mark_exited(&self, exit: ExitOutcome) {
+    fn mark_exited(self: &Rc<Self>, exit: ExitOutcome) {
         if let Some(active) = self.active_turn.take()
             && let Some(card) = self.turns.borrow().get(&active).cloned()
         {
             card.finalize(TurnStatus::Failed, None, None);
-            self.transcript_dirty.set(true);
+            self.mark_transcript_dirty();
         }
         self.pending_approvals.borrow_mut().clear();
         self.exited.set(true);
@@ -1323,7 +1309,7 @@ impl ChatSessionView {
                 state
                     .host()?
                     .set_session_model(&id, model_id)
-                    .map_err(problem)
+                    .map_err(|error| state.error(error))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -1346,7 +1332,7 @@ impl ChatSessionView {
                 state
                     .host()?
                     .set_session_thought_level(&id, level_id)
-                    .map_err(problem)
+                    .map_err(|error| state.error(error))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -1369,7 +1355,7 @@ impl ChatSessionView {
                 state
                     .host()?
                     .set_session_permission_mode(&id, mode)
-                    .map_err(problem)
+                    .map_err(|error| state.error(error))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -1397,7 +1383,12 @@ impl ChatSessionView {
         self.sticky_bottom.set(true);
         let id = self.session_id.clone();
         self.worker.call::<Outcome<()>>(
-            move |state| state.host()?.submit_turn(&id, payload).map_err(problem),
+            move |state| {
+                state
+                    .host()?
+                    .submit_turn(&id, payload)
+                    .map_err(|error| state.error(error))
+            },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -1421,7 +1412,12 @@ impl ChatSessionView {
         self.cancel_count.set(self.cancel_count.get() + 1);
         let id = self.session_id.clone();
         self.worker.call::<Outcome<()>>(
-            move |state| state.host()?.cancel_turn(&id).map_err(problem),
+            move |state| {
+                state
+                    .host()?
+                    .cancel_turn(&id)
+                    .map_err(|error| state.error(error))
+            },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -1441,7 +1437,7 @@ impl ChatSessionView {
                 state
                     .host()?
                     .decide_approval(&id, approval_id, decision)
-                    .map_err(problem)
+                    .map_err(|error| state.error(error))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -1510,18 +1506,58 @@ impl ChatSessionView {
         entries
     }
 
-    fn persist_transcript(&self) {
+    fn mark_transcript_dirty(&self) {
+        self.transcript_dirty.set(true);
+        self.transcript_version
+            .set(self.transcript_version.get().wrapping_add(1));
+    }
+
+    fn show_transcript_save_error(&self, detail: &str) {
+        let safe_detail = crate::worker::sanitize_credentials_in_error(detail.to_owned());
+        self.error_label.set_text(text(Key::ChatTranscriptSaveError));
+        self.error_label.set_tooltip_text(Some(&safe_detail));
+        self.retry_banner_btn.set_visible(false);
+        self.error_banner.set_visible(true);
+    }
+
+    fn persist_transcript(self: &Rc<Self>) {
         let entries = self.snapshot_transcript_entries();
         if entries.is_empty() {
             return;
         }
         let json = transcript::serialize_transcript(&entries);
         let id = self.session_id.clone();
-        self.transcript_dirty.set(false);
+        let save_version = self.transcript_version.get();
+        self.worker.call::<Outcome<Option<bool>>>(
+            move |state| state.save_session_transcript_bounded(&id, &json),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| match result {
+                    Ok(Some(_truncated)) => {
+                        if this.transcript_version.get() == save_version {
+                            this.transcript_dirty.set(false);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        this.transcript_dirty.set(true);
+                        this.show_transcript_save_error(&error);
+                    }
+                }
+            ),
+        );
+    }
+
+    fn persist_transcript_on_teardown(&self) {
+        let entries = self.snapshot_transcript_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let json = transcript::serialize_transcript(&entries);
+        let id = self.session_id.clone();
         self.worker.post(move |state| {
-            if let Some(host) = state.host.as_ref() {
-                let _ = host.save_session_transcript(&id, &json);
-            }
+            let _ = state.save_session_transcript_bounded(&id, &json);
         });
     }
 
@@ -1590,7 +1626,7 @@ impl ChatSessionView {
 
     pub fn teardown(&self) {
         if self.transcript_dirty.get() || !self.timeline.borrow().is_empty() {
-            self.persist_transcript();
+            self.persist_transcript_on_teardown();
         }
         self.composer.popdown_all();
         if let Some(source) = self.poll_source.borrow_mut().take() {

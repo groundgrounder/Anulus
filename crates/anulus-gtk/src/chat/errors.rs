@@ -24,7 +24,7 @@ pub fn localize_runtime_error(error: &RuntimeError) -> LocalizedError {
     };
     LocalizedError {
         message: text(key),
-        technical_detail: error.to_string(),
+        technical_detail: crate::worker::sanitize_credentials_in_error(error.to_string()),
         retryable,
     }
 }
@@ -67,7 +67,7 @@ pub fn localize_host_error(raw: &str) -> LocalizedError {
     };
     LocalizedError {
         message: text(key),
-        technical_detail: raw.to_owned(),
+        technical_detail: crate::worker::sanitize_credentials_in_error(raw.to_owned()),
         retryable,
     }
 }

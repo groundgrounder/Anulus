@@ -1001,7 +1001,7 @@ impl Editor {
                 let path = path.clone();
                 move |state| {
                     let command = state.host()?.runtime_settings().external_editor;
-                    launch_external(command.as_deref(), &path).map_err(problem)
+                    launch_external(command.as_deref(), &path).map_err(|error| state.error(error))
                 }
             },
             glib::clone!(
