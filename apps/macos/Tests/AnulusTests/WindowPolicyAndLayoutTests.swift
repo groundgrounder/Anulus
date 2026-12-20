@@ -260,18 +260,19 @@ struct WindowPolicyAndLayoutTests {
           exec /bin/sh -c "$2"
         fi
         /bin/sleep 30 &
-        echo $! > "$PROBE_PID_FILE"
+        printf '%s\\n' "$!" > "$PROBE_PID_FILE.tmp"
+        mv "$PROBE_PID_FILE.tmp" "$PROBE_PID_FILE"
         trap 'wait; exit 0' TERM
         wait
         """
         try Data(zshFixture.utf8).write(to: zsh)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: zsh.path)
 
-        let fishPath = await Task.detached {
+        let fishPath = await Task.detached(priority: .userInitiated) {
             LoginShellEnvironment.probePathSync(environment: ["SHELL": fish.path])
         }.value
         #expect(fishPath == "/test/fish:/usr/bin")
-        let fallback = await Task.detached {
+        let fallback = await Task.detached(priority: .userInitiated) {
             LoginShellEnvironment.probePathSync(environment: [
                 "SHELL": "/bin/tcsh", "ZDOTDIR": root.path, "PATH": "/usr/bin:/bin"
             ])
@@ -283,7 +284,7 @@ struct WindowPolicyAndLayoutTests {
         }
         let started = ContinuousClock.now
         #expect(await cache.snapshot().path == nil)
-        #expect(ContinuousClock.now - started < .seconds(4))
+        #expect(ContinuousClock.now - started < .seconds(6))
         let pid = try #require(Int32(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
         #expect(kill(pid, 0) == -1)
         #expect(await cache.snapshot().path == "/test/retry:/usr/bin")

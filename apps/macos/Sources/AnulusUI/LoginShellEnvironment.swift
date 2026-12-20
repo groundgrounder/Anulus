@@ -23,7 +23,7 @@ public enum LoginShellEnvironment {
         func snapshot(refresh: Bool = false) async -> Snapshot {
             if let inFlight { return await inFlight.value }
             if !refresh, let resolved { return resolved }
-            let task = Task.detached(priority: .utility, operation: probe)
+            let task = Task.detached(priority: .userInitiated, operation: probe)
             inFlight = task
             let snapshot = await task.value
             resolved = snapshot.path == nil ? nil : snapshot
@@ -93,7 +93,8 @@ public enum LoginShellEnvironment {
     }
 
     nonisolated static func probeSync(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        timeout: Duration = .milliseconds(2500)
     ) -> Snapshot {
         let shell = shellExecutable(environment["SHELL"])
         let fish = URL(fileURLWithPath: shell).lastPathComponent == "fish"
@@ -103,7 +104,7 @@ public enum LoginShellEnvironment {
             return "printf '\(key)=%s\\000' \"\(expansion)\""
         }.joined(separator: "; ")
         let command = "printf '\\n\(beginMarker)\\000'; \(fields); printf '\(endMarker)\\n'"
-        var snapshot = readProbe(shell: shell, command: command, environment: environment)
+        var snapshot = readProbe(shell: shell, command: command, environment: environment, timeout: timeout)
         if let injected = environment["ANULUS_LOGIN_PATH_OVERRIDE"] {
             snapshot.path = validatedPath(injected)
         }
@@ -111,7 +112,8 @@ public enum LoginShellEnvironment {
     }
 
     private nonisolated static func readProbe(
-        shell: String, command: String, environment: [String: String]
+        shell: String, command: String, environment: [String: String],
+        timeout: Duration = .milliseconds(2500)
     ) -> Snapshot {
         let outputURL = FileManager.default.temporaryDirectory
             .appending(path: "anulus-login-env-\(UUID().uuidString)")
@@ -148,7 +150,7 @@ public enum LoginShellEnvironment {
             return Snapshot()
         }
 
-        let deadline = ContinuousClock.now + .milliseconds(1500)
+        let deadline = ContinuousClock.now + timeout
         var status: Int32 = 0
         while ContinuousClock.now < deadline {
             switch waitpid(pid, &status, WNOHANG) {
