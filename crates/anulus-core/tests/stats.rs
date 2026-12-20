@@ -446,3 +446,101 @@ fn groups_missing_identity_and_uses_nearest_rank_p90() {
     assert!(!report.by_model[0].is_trial);
     assert_eq!(report.by_model[0].name, None);
 }
+
+#[test]
+fn counts_needs_human_as_passed_in_overall_and_attributed_quality() {
+    use EventKind::*;
+    use ReasonCode as Reason;
+
+    let mut delivery = event("l3-delivery", "2026-05-12T10:00:00Z", Delivered);
+    delivery.job_id = Some("l3-job".into());
+    delivery.role = Role::L3;
+    delivery.reason_code = Some(Reason::Ok);
+    delivery.model = Some("family-a-1".into());
+    delivery.model_family = Some("family-a".into());
+    delivery.brief_version = Some("v1".parse().unwrap());
+    let mut rows = vec![ScopedEvent {
+        workspace: "app".into(),
+        event: delivery,
+    }];
+
+    let verdicts = (0..6)
+        .map(|_| (VerifyPassed, Reason::Ok))
+        .chain((0..5).map(|_| (NeedsHuman, Reason::HumanGate)))
+        .chain((0..5).map(|_| (VerifyRework, Reason::TechBug)))
+        .chain((0..4).map(|_| (VerifyRework, Reason::SpecGap)));
+    for (index, (kind, reason)) in verdicts.enumerate() {
+        let mut row = event(
+            &format!("v-{index:02}"),
+            &format!("2026-05-12T10:00:{:02}Z", index + 1),
+            kind,
+        );
+        row.job_id = Some(format!("verify-{index:02}"));
+        row.parent_job_id = Some("l3-job".into());
+        row.role = Role::Verify;
+        row.reason_code = Some(reason);
+        row.model = Some("family-b-1".into());
+        row.model_family = Some("family-b".into());
+        row.brief_version = Some("v1".parse().unwrap());
+        rows.push(ScopedEvent {
+            workspace: "app".into(),
+            event: row,
+        });
+    }
+
+    let report = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let overall = &report.overall;
+    assert_eq!(overall.total_runs, 21);
+    assert_eq!(overall.deliveries, 1);
+    assert_eq!(overall.verify_passed, 11);
+    assert_eq!(overall.verify_rework, 9);
+    assert!((overall.rework_rate.unwrap() - 0.45).abs() < 1e-12);
+    assert!((overall.tech_bug_rework_rate.unwrap() - 0.25).abs() < 1e-12);
+    assert_eq!(overall.reason_codes[&Reason::HumanGate], 5);
+    assert_eq!(overall.reason_codes[&Reason::Ok], 7);
+    assert_eq!(overall.reason_codes[&Reason::TechBug], 5);
+    assert_eq!(overall.reason_codes[&Reason::SpecGap], 4);
+
+    assert_eq!(report.l3_attributed_quality.len(), 1);
+    let quality = &report.l3_attributed_quality[0];
+    assert_eq!(quality.model_family, "family-a");
+    assert_eq!(quality.model.as_deref(), Some("family-a-1"));
+    assert_eq!(quality.verify_passed, 11);
+    assert_eq!(quality.verify_rework, 9);
+    assert_eq!(quality.tech_bug, 5);
+    assert!((quality.rework_rate - 0.45).abs() < 1e-12);
+    assert!((quality.tech_bug_rework_rate - 0.25).abs() < 1e-12);
+
+    let json = export_json(&report).unwrap();
+    let csv = export_csv(&report).unwrap();
+    let markdown = export_markdown(&report);
+    rows.reverse();
+    let reversed = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    assert_eq!(export_json(&reversed).unwrap(), json);
+    assert_eq!(export_csv(&reversed).unwrap(), csv);
+    assert_eq!(export_markdown(&reversed), markdown);
+    let exported: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(exported["overall"]["verify_passed"], 11);
+    assert_eq!(exported["l3_attributed_quality"][0]["verify_passed"], 11);
+    assert!(markdown.contains("human_gate=5"));
+    assert!(markdown.contains("| family-a | family-a-1 | 11 | 9 | 5 | 45.0% | 25.0% |"));
+
+    let mut only_human_gate = event("only-hg", "2026-05-12T11:00:00Z", NeedsHuman);
+    only_human_gate.job_id = Some("verify-only-hg".into());
+    only_human_gate.role = Role::Verify;
+    only_human_gate.reason_code = Some(Reason::HumanGate);
+    let single = aggregate(
+        &[ScopedEvent {
+            workspace: "app".into(),
+            event: only_human_gate,
+        }],
+        StatsFilter::default(),
+        3,
+    )
+    .unwrap();
+    assert_eq!(single.overall.verify_passed, 1);
+    assert_eq!(single.overall.verify_rework, 0);
+    assert_eq!(single.overall.rework_rate, Some(0.0));
+    assert_eq!(single.overall.tech_bug_rework_rate, Some(0.0));
+    assert_eq!(single.overall.reason_codes[&Reason::HumanGate], 1);
+}

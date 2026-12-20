@@ -72,9 +72,9 @@ pub struct Metrics {
     pub deliveries: usize,
     pub verify_passed: usize,
     pub verify_rework: usize,
-    /// Reworks divided by decided verifications (passed + rework).
+    /// Reworks divided by decided verifications (passed including `needs_human` automated passes + rework).
     pub rework_rate: Option<f64>,
-    /// Technical reworks divided by the same decided-verification denominator.
+    /// Technical reworks divided by the same decided-verification denominator (including `needs_human`).
     pub tech_bug_rework_rate: Option<f64>,
     pub reason_codes: BTreeMap<ReasonCode, usize>,
     pub failures: usize,
@@ -218,7 +218,7 @@ fn attributed_quality(events: &[ScopedEvent], runs: &[Run]) -> Vec<AttributedQua
         if event.role != Role::Verify
             || !matches!(
                 event.event,
-                EventKind::VerifyPassed | EventKind::VerifyRework
+                EventKind::VerifyPassed | EventKind::NeedsHuman | EventKind::VerifyRework
             )
         {
             continue;
@@ -238,7 +238,7 @@ fn attributed_quality(events: &[ScopedEvent], runs: &[Run]) -> Vec<AttributedQua
             .as_deref()
             .unwrap_or(crate::routing::UNKNOWN_FAMILY);
         let (passed, rework, bugs) = counts.entry((family, parent.model.as_deref())).or_default();
-        if event.event == EventKind::VerifyPassed {
+        if matches!(event.event, EventKind::VerifyPassed | EventKind::NeedsHuman) {
             *passed += 1;
         } else {
             *rework += 1;
@@ -426,7 +426,7 @@ fn summarize(runs: Vec<&Run>) -> Result<Metrics, StatsError> {
     for run in runs {
         match run.latest_event {
             EventKind::Delivered | EventKind::HandoffDelivered => metrics.deliveries += 1,
-            EventKind::VerifyPassed => metrics.verify_passed += 1,
+            EventKind::VerifyPassed | EventKind::NeedsHuman => metrics.verify_passed += 1,
             EventKind::VerifyRework => {
                 metrics.verify_rework += 1;
                 tech_reworks += usize::from(run.reason_code == Some(ReasonCode::TechBug));
