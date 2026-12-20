@@ -4,6 +4,7 @@ import Darwin
 import SwiftUI
 import Foundation
 import Testing
+import os
 @testable import AnulusUI
 
 @Suite("Window Policy, Startup Config & Layout")
@@ -243,7 +244,7 @@ struct WindowPolicyAndLayoutTests {
         let fishFixture = """
         #!/bin/sh
         test "$1" = "-lc" || exit 1
-        case "$2" in *"/usr/bin/printenv PATH"*) ;; *) exit 2;; esac
+        case "$2" in *'"$PATH"'*) ;; *) exit 2;; esac
         if read stray; then exit 3; fi
         export PATH="/test/fish:/usr/bin"
         exec /bin/sh -c "$2"
@@ -278,16 +279,16 @@ struct WindowPolicyAndLayoutTests {
         #expect(fallback?.contains("/usr/bin") == true)
 
         let cache = LoginShellEnvironment.Cache {
-            LoginShellEnvironment.probePathSync(environment: ["SHELL": zsh.path, "PROBE_PID_FILE": pidFile.path])
+            LoginShellEnvironment.probeSync(environment: ["SHELL": zsh.path, "PROBE_PID_FILE": pidFile.path])
         }
         let started = ContinuousClock.now
-        #expect(await cache.path() == nil)
+        #expect(await cache.snapshot().path == nil)
         #expect(ContinuousClock.now - started < .seconds(4))
         let pid = try #require(Int32(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
         #expect(kill(pid, 0) == -1)
-        #expect(await cache.path() == "/test/retry:/usr/bin")
+        #expect(await cache.snapshot().path == "/test/retry:/usr/bin")
         try FileManager.default.removeItem(at: zsh)
-        #expect(await cache.path() == "/test/retry:/usr/bin")
+        #expect(await cache.snapshot().path == "/test/retry:/usr/bin")
     }
 
     @Test("Cold-start and settings errors localize precisely in both languages")
@@ -401,6 +402,29 @@ struct WindowPolicyAndLayoutTests {
         await app.shutdown().value
     }
 
+    @Test("Startup and reload each send a fresh proxy snapshot to the opened host")
+    func startupAndReloadSendProxyEnvironment() async throws {
+        let first = LifecycleStubHost()
+        let second = LifecycleStubHost()
+        let app = AppStore()
+        let inputs = OSAllocatedUnfairLock(initialState: [
+            LoginShellEnvironment.Snapshot(path: "/first/bin", proxyEnvironment: ["HTTP_PROXY": "http://first.invalid"]),
+            LoginShellEnvironment.Snapshot(path: "/second/bin", proxyEnvironment: ["HTTP_PROXY": "http://second.invalid"]),
+        ])
+        app.loginEnvironment = { inputs.withLock { $0.removeFirst() } }
+        app.resolveInheritedProxy = { $0 }
+        app.hostOpener = { _, path in
+            let host = path.hasPrefix("/first/bin:") ? first : second
+            return (host, HostChoicesInfo(profiles: [], engines: []), AppStore.emptyOverview, nil)
+        }
+        await app.start()
+        #expect(first.proxyUpdates == [["HTTP_PROXY": "http://first.invalid"]])
+        await app.reloadConfiguration { _ in false }
+        #expect(first.closeCount == 1)
+        #expect(second.proxyUpdates == [["HTTP_PROXY": "http://second.invalid"]])
+        await app.shutdown().value
+    }
+
     @Test("Window delegate forwards AppKit callbacks after installing close protection")
     func windowDelegateForwardsOriginalCallbacks() async throws {
         let window = mountTestWindow(EmptyView())
@@ -409,6 +433,8 @@ struct WindowPolicyAndLayoutTests {
         window.delegate = original
         let delegate = AnulusAppDelegate()
         delegate.registerMainWindow(window)
+        delegate.registerMainWindow(window)
+        #expect(window.delegate === delegate)
         let selector = #selector(NSWindowDelegate.windowWillResize(_:to:))
         #expect(window.delegate?.responds(to: selector) == true)
         let result = window.delegate?.windowWillResize?(window, to: NSSize(width: 1090, height: 700))
@@ -420,6 +446,13 @@ struct WindowPolicyAndLayoutTests {
 private final class LifecycleStubHost: BaseStubHostHandle, @unchecked Sendable {
     private let lock = NSLock()
     private var closed = 0
+    private var proxies: [[String: String]] = []
+    var proxyUpdates: [[String: String]] { lock.withLock { proxies } }
+
+    override func setInheritedProxyEnv(env: [String: String]) throws {
+        lock.withLock { proxies.append(env) }
+    }
+
     private var mainThread = false
     private var hasWork = false
     private var enteredStartup = false

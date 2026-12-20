@@ -611,7 +611,6 @@ struct SidebarAndControlsTests {
             Issue.record("Missing draft for a presented sheet")
             return
         }
-        draft.profile = "review"
         draft.engine = "sample"
         draft.model = " sample-v2 "
         draft.label = " Edited session "
@@ -625,7 +624,7 @@ struct SidebarAndControlsTests {
         #expect(host.openRequests.count == 1)
         #expect(request.workspace == workspace.id)
         #expect(request.role == workspace.role)
-        #expect(request.profile == "review")
+        #expect(request.profile == "general")
         #expect(request.stackOverride == [StackCandidateInput(engine: "sample", model: "sample-v2", modelFamily: nil)])
         #expect(request.modelOverride == "sample-v2")
         #expect(request.label == "Edited session")
@@ -647,6 +646,8 @@ struct SidebarAndControlsTests {
         host.setOpenResult(live)
         app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: initial)
         defer { app.shutdown() }
+        app.loginEnvironment = { .init(proxyEnvironment: ["FTP_PROXY": "http://resume.invalid:8124"]) }
+        app.resolveInheritedProxy = { $0 }
         let exitedStore = try #require(app.activeSession)
         try await waitUntilCondition(timeout: .seconds(3)) { exitedStore.pollTask == nil }
 
@@ -672,9 +673,10 @@ struct SidebarAndControlsTests {
         resumed.attachIfNeeded()
         try await waitUntilCondition(timeout: .seconds(3)) { host.subscriptionCount > subscriptions && resumed.pollTask == nil }
         #expect(host.overviewCallCount >= 2)
+        #expect(host.proxyAtLaunch == [["FTP_PROXY": "http://resume.invalid:8124"]])
     }
 
-    @Test("A manual launch with no model uses the selected tool's saved model")
+    @Test("Manual launch uses the selected tool's saved controls and remembers the tool across app instances")
     func manualLaunchUsesSavedModel() async throws {
         let suite = "anulus.manual-launch.test.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -683,32 +685,54 @@ struct SidebarAndControlsTests {
         defer { app.shutdown() }
         let host = StubTestHostHandle()
         let workspace = WorkspaceOverviewInfo(id: "app", path: "/tmp/app", role: .l2Interactive, parent: nil)
-        let opened = makeSession(id: "new", role: .l2Interactive, workspace: workspace.id)
+        var opened = makeSession(id: "new", role: .l2Interactive, workspace: workspace.id)
+        opened.requestedModel = "saved-model"
+        opened.protocol.controls = makeControls(
+            thoughtLevels: [.init(id: "high", name: "High", description: nil)],
+            currentModelId: "saved-model"
+        )
         var initial = AppStore.emptyOverview
         initial.workspaces = [workspace]
         host.setOverview(initial)
         host.setOpenResult(opened)
+        app.loginEnvironment = { .init(path: "/usr/bin", proxyEnvironment: ["HTTPS_PROXY": "http://login.invalid:8123"]) }
+        app.resolveInheritedProxy = { $0 }
         app.attachOpenedHost(
-            host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: initial
+            host, choices: HostChoicesInfo(profiles: ["compat"], engines: ["first", "sample"]), initialOverview: initial
         )
-        app.controlPreferences.saveModel("saved-model", for: "sample")
+        app.controlPreferences.saveModel("saved-model", thoughtLevelId: "high", for: "sample")
         app.presentNewSessionSheet(for: workspace)
         guard case var .newSession(draft) = app.activeSheet?.content else { throw CancellationError() }
+        #expect(draft.engine == "first")
         draft.engine = "sample"
         app.submitNewSession(draft)
-        try await waitUntilCondition(timeout: .seconds(3)) { app.activeSessionId == opened.sessionId }
+        try await waitUntilCondition(timeout: .seconds(8)) {
+            host.openRequests.count == 1 && host.thoughtChanges == ["high"]
+        }
         let request = try #require(host.openRequests.first)
+        #expect(request.profile == "compat")
         #expect(request.modelOverride == "saved-model")
-        #expect(request.stackOverride.first?.model == "saved-model")
-        host.launchProfiles = [.init(id: "general", candidates: [
-            .init(engine: "unavailable", model: nil, modelFamily: nil, thoughtLevel: nil),
-            .init(engine: "sample", model: nil, modelFamily: nil, thoughtLevel: nil),
-        ])]
-        app.presentNewSessionSheet(for: workspace)
-        app.submitNewSession()
-        try await waitUntilCondition(timeout: .seconds(3)) { host.openRequests.count == 2 }
-        let routed = try #require(host.openRequests.last)
-        #expect(routed.stackOverride.isEmpty && routed.modelOverride == "saved-model")
+        #expect(request.stackOverride == [.init(engine: "sample", model: "saved-model", modelFamily: nil)])
+        #expect(host.proxyAtLaunch == [["HTTPS_PROXY": "http://login.invalid:8123"]])
+
+        app.loginEnvironment = { .init(proxyEnvironment: ["HTTPS_PROXY": "http://retry.invalid:8124"]) }
+        let active = try #require(app.activeSession)
+        active.triggerRetry()
+        try await waitUntilCondition(timeout: .seconds(4)) { host.openRequests.count == 2 }
+        #expect(host.openRequests.last?.stackOverride == request.stackOverride)
+        #expect(host.proxyAtLaunch.last == ["HTTPS_PROXY": "http://retry.invalid:8124"])
+
+        let reopened = AppStore(userDefaults: defaults)
+        defer { reopened.shutdown() }
+        reopened.choices = app.choices
+        reopened.presentNewSessionSheet(for: workspace)
+        guard case let .newSession(remembered) = reopened.activeSheet?.content else { throw CancellationError() }
+        #expect(remembered.engine == "sample")
+        if let sheet = reopened.activeSheet { reopened.dismissSheet(id: sheet.id) }
+        reopened.choices.engines = ["first"]
+        reopened.presentNewSessionSheet(for: workspace)
+        guard case let .newSession(fallback) = reopened.activeSheet?.content else { throw CancellationError() }
+        #expect(fallback.engine == "first")
     }
 
     @Test("Cross-workspace handoff keeps its direct and batch children visible once")
@@ -760,6 +784,15 @@ struct SidebarAndControlsTests {
         overview.sessions.removeLast()
         app.applyOverview(overview)
         #expect(app.sessionStores[exited.sessionId] == nil)
+        #expect(app.activeSessionId == parent.sessionId)
+
+        app.selectSession(verifier.sessionId)
+        let evicted = try #require(app.activeSession)
+        #expect(!evicted.exited)
+        overview.sessions.removeAll { $0.sessionId == verifier.sessionId }
+        app.applyOverview(overview)
+        #expect(evicted.exited && evicted.sessionState == .exited)
+        #expect(app.sessionStores[verifier.sessionId] == nil)
         #expect(app.activeSessionId == parent.sessionId)
     }
 
@@ -1141,13 +1174,20 @@ private final class StubTestHostHandle: BaseStubHostHandle, @unchecked Sendable 
     private var operationFailure: String?
 
     var openRequests: [SessionRequestInput] { lock.withLock { requests } }
-    private var profiles: [ProfileConfigEntryInfo] = []
-    var launchProfiles: [ProfileConfigEntryInfo] {
-        get { lock.withLock { profiles } }
-        set { lock.withLock { profiles = newValue } }
+    private var thoughtLevels: [String] = []
+    var thoughtChanges: [String] { lock.withLock { thoughtLevels } }
+
+    override func setSessionThoughtLevel(sessionId: String, levelId: String) throws {
+        lock.withLock { thoughtLevels.append(levelId) }
     }
 
-    override func configuredProfiles() throws -> [ProfileConfigEntryInfo] { launchProfiles }
+    private var proxyEnvironment: [String: String] = [:]
+    private var launchProxies: [[String: String]] = []
+    var proxyAtLaunch: [[String: String]] { lock.withLock { launchProxies } }
+
+    override func setInheritedProxyEnv(env: [String: String]) throws {
+        lock.withLock { proxyEnvironment = env }
+    }
     var historyResumed: Bool { lock.withLock { resumeCalled } }
     var overviewBlocked: Bool { lock.withLock { blocked } }
     var overviewCallCount: Int { lock.withLock { overviewCalls } }
@@ -1184,6 +1224,7 @@ private final class StubTestHostHandle: BaseStubHostHandle, @unchecked Sendable 
     override func openSession(request: SessionRequestInput) throws -> String {
         try lock.withLock {
             requests.append(request)
+            launchProxies.append(proxyEnvironment)
             guard let nextSession else { throw AnulusFfiError.Closed }
             overviewValue.sessions = [nextSession]
             return nextSession.sessionId
@@ -1193,6 +1234,7 @@ private final class StubTestHostHandle: BaseStubHostHandle, @unchecked Sendable 
     override func resumeHistorySession(historySessionId: String, request: SessionRequestInput) throws -> String {
         try lock.withLock {
             resumeCalled = true
+            launchProxies.append(proxyEnvironment)
             guard let nextSession, nextSession.sessionId == historySessionId else { throw AnulusFfiError.Closed }
             overviewValue.sessions = [nextSession]
             return nextSession.sessionId

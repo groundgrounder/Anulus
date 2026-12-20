@@ -1,47 +1,71 @@
 import Darwin
 import Foundation
 
-/// Reads the login shell PATH for applications launched from Finder or Dock.
+/// Reads PATH and proxy settings for applications launched from Finder or Dock.
 public enum LoginShellEnvironment {
     private static let beginMarker = "__ANULUS_LOGIN_ENV_BEGIN__"
     private static let endMarker = "__ANULUS_LOGIN_ENV_END__"
 
-    actor Cache {
-        private var resolved: String?
-        private var inFlight: Task<String?, Never>?
-        private let probe: @Sendable () -> String?
+    struct Snapshot: Equatable, Sendable {
+        var path: String?
+        var proxyEnvironment: [String: String] = [:]
+    }
 
-        init(probe: @escaping @Sendable () -> String?) {
+    actor Cache {
+        private var resolved: Snapshot?
+        private var inFlight: Task<Snapshot, Never>?
+        private let probe: @Sendable () -> Snapshot
+
+        init(probe: @escaping @Sendable () -> Snapshot) {
             self.probe = probe
         }
 
-        func path() async -> String? {
-            if let resolved { return resolved }
+        func snapshot(refresh: Bool = false) async -> Snapshot {
             if let inFlight { return await inFlight.value }
+            if !refresh, let resolved { return resolved }
             let task = Task.detached(priority: .utility, operation: probe)
             inFlight = task
-            let path = await task.value
-            resolved = path
+            let snapshot = await task.value
+            resolved = snapshot.path == nil ? nil : snapshot
             inFlight = nil
-            return path
+            return snapshot
         }
     }
 
-    private static let cache = Cache { probePathSync() }
+    private static let cache = Cache { probeSync() }
 
     public static func resolvedPath() async -> String? {
-        await cache.path()
+        await resolvedSnapshot().path
+    }
+
+    static func resolvedSnapshot(refresh: Bool = false) async -> Snapshot {
+        await cache.snapshot(refresh: refresh)
     }
 
     public nonisolated static func parseProbeOutput(_ text: String) -> String? {
-        guard let begin = text.range(of: beginMarker, options: .backwards) else { return nil }
+        parseSnapshot(text).path
+    }
+
+    nonisolated static func parseSnapshot(_ text: String) -> Snapshot {
+        var snapshot = Snapshot()
+        guard let begin = text.range(of: beginMarker, options: .backwards) else { return snapshot }
         let afterBegin = text[begin.upperBound...]
         let body = afterBegin.range(of: endMarker).map { afterBegin[..<$0.lowerBound] } ?? afterBegin
-        for line in body.split(whereSeparator: \.isNewline) {
-            guard line.hasPrefix("PATH="), let path = validatedPath(String(line.dropFirst(5))) else { continue }
-            return path
+        let fields = body.contains("\0")
+            ? body.split(separator: "\0")
+            : body.split(whereSeparator: \.isNewline)
+        for line in fields {
+            guard let equals = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<equals])
+            let value = String(line[line.index(after: equals)...])
+            if key == "PATH" {
+                snapshot.path = snapshot.path ?? validatedPath(value)
+            } else if SystemProxyResolver.proxyKeys.contains(key),
+                      let value = SystemProxyResolver.cleanValue(value) {
+                snapshot.proxyEnvironment[key] = value
+            }
         }
-        return nil
+        return snapshot
     }
 
     private nonisolated static func validatedPath(_ raw: String) -> String? {
@@ -57,45 +81,60 @@ public enum LoginShellEnvironment {
             return validatedPath(injected)
         }
 
-        let configured = environment["SHELL"] ?? "/bin/zsh"
-        let basename = URL(fileURLWithPath: configured).lastPathComponent
-        let shell: String
-        let command: String
-        switch basename {
-        case "fish":
-            shell = configured
-            command = "printf '\\n\(beginMarker)\\nPATH='; /usr/bin/printenv PATH; printf '\\n\(endMarker)\\n'"
-        case "sh", "bash", "zsh", "ksh", "dash":
-            shell = configured
-            command = "printf '\\n\(beginMarker)\\nPATH=%s\\n\(endMarker)\\n' \"${PATH:-}\""
-        default:
-            shell = "/bin/zsh"
-            command = "printf '\\n\(beginMarker)\\nPATH=%s\\n\(endMarker)\\n' \"${PATH:-}\""
-        }
-        guard shell.hasPrefix("/") else { return nil }
+        return probeSync(environment: environment).path
+    }
 
+    nonisolated static func shellExecutable(_ configured: String?) -> String {
+        guard let path = configured?.trimmingCharacters(in: .whitespacesAndNewlines),
+              path.hasPrefix("/"),
+              ["fish", "sh", "bash", "zsh", "ksh", "dash"].contains(URL(fileURLWithPath: path).lastPathComponent)
+        else { return "/bin/zsh" }
+        return path
+    }
+
+    nonisolated static func probeSync(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Snapshot {
+        let shell = shellExecutable(environment["SHELL"])
+        let fish = URL(fileURLWithPath: shell).lastPathComponent == "fish"
+        let keys = ["PATH"] + SystemProxyResolver.proxyKeys
+        let fields = keys.map { key in
+            let expansion = fish ? "$\(key)" : "${\(key):-}"
+            return "printf '\(key)=%s\\000' \"\(expansion)\""
+        }.joined(separator: "; ")
+        let command = "printf '\\n\(beginMarker)\\000'; \(fields); printf '\(endMarker)\\n'"
+        var snapshot = readProbe(shell: shell, command: command, environment: environment)
+        if let injected = environment["ANULUS_LOGIN_PATH_OVERRIDE"] {
+            snapshot.path = validatedPath(injected)
+        }
+        return snapshot
+    }
+
+    private nonisolated static func readProbe(
+        shell: String, command: String, environment: [String: String]
+    ) -> Snapshot {
         let outputURL = FileManager.default.temporaryDirectory
             .appending(path: "anulus-login-env-\(UUID().uuidString)")
         guard FileManager.default.createFile(
             atPath: outputURL.path, contents: nil, attributes: [.posixPermissions: 0o600]
-        ) else { return nil }
+        ) else { return Snapshot() }
         defer { try? FileManager.default.removeItem(at: outputURL) }
-        guard let output = try? FileHandle(forUpdating: outputURL) else { return nil }
+        guard let output = try? FileHandle(forUpdating: outputURL) else { return Snapshot() }
         defer { try? output.close() }
 
         // Set the process group before exec so timeouts also stop profile subprocesses.
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
-        guard posix_spawn_file_actions_init(&actions) == 0 else { return nil }
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return Snapshot() }
         defer { posix_spawn_file_actions_destroy(&actions) }
-        guard posix_spawnattr_init(&attributes) == 0 else { return nil }
+        guard posix_spawnattr_init(&attributes) == 0 else { return Snapshot() }
         defer { posix_spawnattr_destroy(&attributes) }
         guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP)) == 0,
               posix_spawnattr_setpgroup(&attributes, 0) == 0,
               posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
               posix_spawn_file_actions_adddup2(&actions, output.fileDescriptor, STDOUT_FILENO) == 0,
               posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0 else {
-            return nil
+            return Snapshot()
         }
 
         var arguments = [shell, "-lc", command].map { strdup($0) } + [nil]
@@ -106,7 +145,7 @@ public enum LoginShellEnvironment {
         }
         var pid: pid_t = 0
         guard posix_spawn(&pid, shell, &actions, &attributes, &arguments, &environmentPointers) == 0 else {
-            return nil
+            return Snapshot()
         }
 
         let deadline = ContinuousClock.now + .milliseconds(1500)
@@ -114,12 +153,12 @@ public enum LoginShellEnvironment {
         while ContinuousClock.now < deadline {
             switch waitpid(pid, &status, WNOHANG) {
             case pid:
-                guard status == 0, let size = try? output.seekToEnd() else { return nil }
+                guard status == 0, let size = try? output.seekToEnd() else { return Snapshot() }
                 try? output.seek(toOffset: size - min(size, 64 * 1024))
-                guard let data = try? output.read(upToCount: 64 * 1024) else { return nil }
-                return parseProbeOutput(String(decoding: data, as: UTF8.self))
+                guard let data = try? output.read(upToCount: 64 * 1024) else { return Snapshot() }
+                return parseSnapshot(String(decoding: data, as: UTF8.self))
             case -1 where errno != EINTR:
-                return nil
+                return Snapshot()
             default:
                 Thread.sleep(forTimeInterval: 0.01)
             }
@@ -128,6 +167,6 @@ public enum LoginShellEnvironment {
         Thread.sleep(forTimeInterval: 0.2)
         kill(-pid, SIGKILL)
         while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
-        return nil
+        return Snapshot()
     }
 }

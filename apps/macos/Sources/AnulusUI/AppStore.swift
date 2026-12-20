@@ -26,8 +26,7 @@ struct AppSheet: Identifiable {
 
 public struct NewSessionDraft: Equatable, Sendable {
     public var workspace: WorkspaceOverviewInfo
-    public var profile: String
-    public var engine: String // empty means route by profile
+    public var engine: String
     public var model: String
     public var label: String
     public var proxyMode: ProxyModeChoice
@@ -98,6 +97,14 @@ public final class AppStore {
     private var shutdownTask: Task<Void, Never>?
     private var isReloading = false
     public let controlPreferences: EngineControlPreferences
+    private let userDefaults: UserDefaults
+    private static let lastManualEngineKey = "anulus.lastManualEngine"
+    @ObservationIgnored var loginEnvironment: @Sendable () async -> LoginShellEnvironment.Snapshot = {
+        await LoginShellEnvironment.resolvedSnapshot(refresh: true)
+    }
+    @ObservationIgnored var resolveInheritedProxy: @Sendable ([String: String]) -> [String: String] = {
+        SystemProxyResolver.resolve(login: $0)
+    }
     private var resumedSessionIds: Set<String> = []
     private var restartingSessionIds: Set<String> = []
     private var launchMetaBySession: [String: SessionRequestInput] = [:]
@@ -111,6 +118,7 @@ public final class AppStore {
     ) {
         self.launchOptions = launchOptions
         self.colorSchemePreference = launchOptions.colorScheme
+        self.userDefaults = userDefaults
         self.controlPreferences = EngineControlPreferences(userDefaults: userDefaults)
         if let lang = launchOptions.language, !lang.isEmpty {
             L10n.configure(language: lang)
@@ -191,16 +199,26 @@ public final class AppStore {
 
     private func startHost(generation: UInt64) async {
         let options = launchOptions
-        let loginPath = await LoginShellEnvironment.resolvedPath()
+        let login = await loginEnvironment()
         guard !isShutDown, generation == startGeneration else { return }
         let mergedPath = effectiveAgentPath(
-            loginPath: loginPath,
+            loginPath: login.path,
             currentPath: ProcessInfo.processInfo.environment["PATH"],
             homeDir: options.homeDir
         )
         let open = hostOpener
+        let proxies = resolveInheritedProxy(login.proxyEnvironment)
         let result = await Task.detached(priority: .userInitiated) {
-            Result { try open(options, mergedPath) }
+            Result {
+                let opened = try open(options, mergedPath)
+                do {
+                    try opened.0.setInheritedProxyEnv(env: proxies)
+                    return opened
+                } catch {
+                    opened.0.closeHost()
+                    throw error
+                }
+            }
         }.value
         guard !isShutDown, generation == startGeneration else {
             if case let .success((stale, _, _, _)) = result {
@@ -423,17 +441,20 @@ public final class AppStore {
         let previousSessionsByID = Dictionary(uniqueKeysWithValues: overview.sessions.map { ($0.sessionId, $0) })
         hasAppliedOverview = true
         let survivingIDs = Set(next.sessions.map(\.sessionId))
-        for (id, store) in sessionStores where store.exited && !survivingIDs.contains(id) {
-            store.teardown()
-            sessionStores.removeValue(forKey: id)
-        }
-        launchMetaBySession = launchMetaBySession.filter { survivingIDs.contains($0.key) || sessionStores[$0.key] != nil }
         if let id = activeSessionId, !survivingIDs.contains(id) {
             activeSession?.modelPopoverPresented = false
             activeSession?.permissionPopoverPresented = false
             activeSessionId = nil
         }
         overview = next
+        for (id, store) in sessionStores where !survivingIDs.contains(id) {
+            if !store.exited {
+                store.applyEvent(.exited(code: nil, signal: nil, requested: true, groupReaped: false))
+            }
+            store.teardown()
+            sessionStores.removeValue(forKey: id)
+        }
+        launchMetaBySession = launchMetaBySession.filter { survivingIDs.contains($0.key) }
         var activeBatchKeys: Set<String> = []
         activeBatchKeys.reserveCapacity(next.batches.count)
         for batch in next.batches {
@@ -767,12 +788,18 @@ public final class AppStore {
         guard let target else { return }
         presentSheet(.newSession(NewSessionDraft(
             workspace: target,
-            profile: defaultProfile,
-            engine: "",
+            engine: manualEngineSelection,
             model: "",
             label: "",
             proxyMode: .followRules
         )))
+    }
+
+    private var manualEngineSelection: String {
+        if let last = userDefaults.string(forKey: Self.lastManualEngineKey), choices.engines.contains(last) {
+            return last
+        }
+        return choices.engines.first ?? ""
     }
 
     public func submitNewSession() {
@@ -782,69 +809,53 @@ public final class AppStore {
 
     public func submitNewSession(_ draft: NewSessionDraft) {
         guard let sheet = activeSheet, case .newSession = sheet.content else { return }
+        let engine = choices.engines.contains(draft.engine) ? draft.engine : manualEngineSelection
+        guard let host, !engine.isEmpty else { return }
+        userDefaults.set(engine, forKey: Self.lastManualEngineKey)
         dismissSheet(id: sheet.id)
-        guard let host else { return }
 
         let trimmedModel = draft.model.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedLabel = draft.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let model = trimmedModel.isEmpty
-            ? controlPreferences.preference(for: draft.engine)?.modelId
-            : trimmedModel
-        let stackOverride: [StackCandidateInput] = draft.engine.isEmpty
-            ? []
-            : [StackCandidateInput(
-                engine: draft.engine,
-                model: model,
-                modelFamily: nil
-            )]
-        let proxyOverride: ProxyOverrideInput = {
-            switch draft.proxyMode {
-            case .followRules: return .followRules
-            case .forceEnable: return .forceEnable(profile: nil)
-            case .forceDisable: return .forceDisable
-            }
-        }()
+        let model = trimmedModel.isEmpty ? controlPreferences.preference(for: engine)?.modelId : trimmedModel
+        let proxyOverride: ProxyOverrideInput = switch draft.proxyMode {
+        case .followRules: .followRules
+        case .forceEnable: .forceEnable(profile: nil)
+        case .forceDisable: .forceDisable
+        }
         let request = SessionRequestInput(
             role: draft.workspace.role,
             workspace: draft.workspace.id,
-            profile: draft.profile,
-            stackOverride: stackOverride,
+            profile: defaultProfile,
+            stackOverride: [StackCandidateInput(engine: engine, model: model, modelFamily: nil)],
             modelOverride: model,
             proxyOverride: proxyOverride,
             label: trimmedLabel.isEmpty ? nil : trimmedLabel,
             permissionMode: nil
         )
-        let configuredEngines = Set(choices.engines)
-        let preferences = controlPreferences
         Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
-                Result {
-                    var resolved = request
-                    if resolved.stackOverride.isEmpty, resolved.modelOverride == nil,
-                       let profiles = try? host.configuredProfiles(),
-                       let profile = profiles.first(where: { $0.id == resolved.profile }),
-                       let candidate = profile.candidates.first(where: {
-                           configuredEngines.contains($0.engine)
-                               && ($0.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true)
-                               && ($0.modelFamily?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true)
-                               && ($0.thoughtLevel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true)
-                       }) {
-                        resolved.modelOverride = preferences.preference(for: candidate.engine)?.modelId
-                    }
-                    return (try host.openSession(request: resolved), resolved)
-                }
-            }.value
-            guard let self, self.host === host else { return }
-            switch result {
-            case let .success((sessionId, resolved)):
+            guard let self else { return }
+            do {
+                let sessionId = try await self.openSession(host: host, request: request)
+                guard self.host === host else { return }
                 await self.refreshOverview()
                 guard self.host === host else { return }
-                self.launchMetaBySession[sessionId] = resolved
+                self.launchMetaBySession[sessionId] = request
                 self.selectSession(sessionId)
-            case let .failure(error):
+            } catch {
+                guard self.host === host else { return }
                 self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
+    }
+
+    private func openSession(host: any AnulusHostHandleProtocol, request: SessionRequestInput) async throws -> String {
+        let login = await loginEnvironment()
+        guard self.host === host else { throw CancellationError() }
+        let proxies = resolveInheritedProxy(login.proxyEnvironment)
+        return try await Task.detached(priority: .userInitiated) {
+            try host.setInheritedProxyEnv(env: proxies)
+            return try host.openSession(request: request)
+        }.value
     }
 
     private func retrySession(sessionId: String, externalId: String?, canResume: Bool) {
@@ -894,16 +905,19 @@ public final class AppStore {
                     guard self.host === host, self.startGeneration == generation else { return }
                     await self.sessionStores[sessionId]?.teardown()?.value
                     guard self.host === host, self.startGeneration == generation else { return }
-                    nextId = try await Self.resumeAfterExit(host: host, sessionId: sessionId, request: resumeRequest)
+                    let login = await self.loginEnvironment()
+                    guard self.host === host, self.startGeneration == generation else { return }
+                    let proxies = self.resolveInheritedProxy(login.proxyEnvironment)
+                    nextId = try await Self.resumeAfterExit(
+                        host: host, sessionId: sessionId, request: resumeRequest, proxies: proxies
+                    )
                     guard self.host === host, self.startGeneration == generation else { return }
                     self.sessionStores.removeValue(forKey: sessionId)
                     self.resumedSessionIds.insert(nextId)
                     nextRequest = resumeRequest
                 } else {
                     nextRequest = request
-                    nextId = try await Task.detached(priority: .userInitiated) {
-                        try host.openSession(request: request)
-                    }.value
+                    nextId = try await self.openSession(host: host, request: request)
                 }
                 guard self.host === host, self.startGeneration == generation else { return }
                 await self.refreshOverview()
@@ -921,9 +935,11 @@ public final class AppStore {
     }
 
     private nonisolated static func resumeAfterExit(
-        host: any AnulusHostHandleProtocol, sessionId: String, request: SessionRequestInput
+        host: any AnulusHostHandleProtocol, sessionId: String, request: SessionRequestInput,
+        proxies: [String: String]
     ) async throws -> String {
         try await Task.detached(priority: .userInitiated) {
+            try host.setInheritedProxyEnv(env: proxies)
             let deadline = ContinuousClock.now + .seconds(8)
             while true {
                 do {

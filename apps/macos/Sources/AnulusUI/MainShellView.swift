@@ -128,7 +128,7 @@ public struct MainShellView: View {
         case let .newSession(draft):
             NewSessionSheetView(
                 initialDraft: draft,
-                choices: store.choices,
+                engines: store.choices.engines,
                 onCancel: { store.dismissSheet(id: sheet.id) },
                 onCreate: { draft in
                     guard store.activeSheet?.id == sheet.id else { return }

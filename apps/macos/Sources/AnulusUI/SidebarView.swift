@@ -781,27 +781,21 @@ private struct HistoryPopoverRow: View {
 
 /// Native modal sheet for creating a new session under any workspace.
 public struct NewSessionSheetView: View {
-    let initialDraft: NewSessionDraft
     @State private var draft: NewSessionDraft
-    let choices: HostChoicesInfo
+    let engines: [String]
     let onCancel: () -> Void
     let onCreate: (NewSessionDraft) -> Void
 
     init(
         initialDraft: NewSessionDraft,
-        choices: HostChoicesInfo,
+        engines: [String],
         onCancel: @escaping () -> Void,
         onCreate: @escaping (NewSessionDraft) -> Void
     ) {
-        self.initialDraft = initialDraft
         _draft = State(initialValue: initialDraft)
-        self.choices = choices
+        self.engines = engines
         self.onCancel = onCancel
         self.onCreate = onCreate
-    }
-
-    private var profiles: [String] {
-        choices.profiles.contains(draft.profile) ? choices.profiles : choices.profiles + [draft.profile]
     }
 
     public var body: some View {
@@ -832,18 +826,15 @@ public struct NewSessionSheetView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                Picker(L10n.string("new_session.profile"), selection: $draft.profile) {
-                    ForEach(profiles, id: \.self) { profile in
-                        Text(profile).tag(profile)
-                    }
-                }
-
                 Picker(L10n.string("new_session.engine"), selection: $draft.engine) {
-                    Text(L10n.string("new_session.route_by_profile")).tag("")
-                    ForEach(choices.engines, id: \.self) { engine in
+                    if engines.isEmpty {
+                        Text(L10n.string("new_session.no_tools")).tag("")
+                    }
+                    ForEach(engines, id: \.self) { engine in
                         Text(engine).tag(engine)
                     }
                 }
+                .disabled(engines.isEmpty)
 
                 TextField(
                     L10n.string("new_session.model"),
@@ -874,6 +865,7 @@ public struct NewSessionSheetView: View {
                 Button(L10n.string("action.cancel"), action: onCancel)
                     .keyboardShortcut(.cancelAction)
                 Button(L10n.string("action.create")) { onCreate(draft) }
+                    .disabled(engines.isEmpty)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             }
@@ -881,5 +873,10 @@ public struct NewSessionSheetView: View {
             .padding(.vertical, 12)
         }
         .frame(width: 432)
+        .onChange(of: engines) {
+            if !engines.contains(draft.engine) {
+                draft.engine = engines.first ?? ""
+            }
+        }
     }
 }
