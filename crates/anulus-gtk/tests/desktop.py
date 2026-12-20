@@ -1309,6 +1309,7 @@ def run(desktop, scheme):
         report_path=str(report), artifact_version="fixture-1", summary="one member completed",
     )
     assert result["ok"], result
+    (desktop.reports / f'{a["ANULUS_SESSION_ID"]}.command').write_text("FINISH", encoding="utf-8")
     wait(lambda: desktop.rpc(parent, "status")["batches"][0]["complete"] == 1, "batch never reached 1/2")
     wait(
         lambda: (desktop.reports / "receipt").exists(),

@@ -366,6 +366,8 @@ def turn_desktop(text):
         think("正在执行长任务")
         say("正在处理长任务…")
         return
+    elif text == "FINISH":
+        pass
     elif text.startswith("[ANULUS START]"):
         say(f"已启动 {role} 作业。")
         log_desktop_turn({"text": text, "kind": "start"})
@@ -679,12 +681,15 @@ while True:
             if task in {"BATCH", "CHILD", "ERROR", "RECEIPT"}:
                 report("delivered", path=env["ANULUS_REPORT_PATH"])
             finish()
-    if MODE == "interactive" and CRED_DIR and active is not None and env["ANULUS_JOB_ID"]:
+    if MODE in {"interactive", "desktop"} and CRED_DIR and active is not None and env["ANULUS_JOB_ID"]:
         control = Path(CRED_DIR) / f'{env["ANULUS_SESSION_ID"]}.command'
         if control.exists():
             text = control.read_text(encoding="utf-8")
             control.unlink()
-            turn_interactive(text)
+            if MODE == "interactive":
+                turn_interactive(text)
+            else:
+                turn_desktop(text)
     readers, _, _ = select.select([0], [], [], 0.01)
     if not readers:
         continue
