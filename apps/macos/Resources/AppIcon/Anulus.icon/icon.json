@@ -1,38 +1,83 @@
 {
   "fill": {
-    "solid": "extended-srgb:0.09020,0.10196,0.12941,1.00000"
+    "linear-gradient": [
+      "extended-srgb:0.18039,0.20000,0.24314,1.00000",
+      "extended-srgb:0.09020,0.10196,0.12941,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.5,
+        "y": 0.0
+      },
+      "stop": {
+        "x": 0.5,
+        "y": 1.0
+      }
+    }
   },
+  "fill-specializations": [
+    {
+      "appearance": "dark",
+      "value": "system-dark"
+    }
+  ],
   "groups": [
     {
+      "name": "Beacon",
+      "lighting": "individual",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.48
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      },
       "layers": [
         {
-          "image-name": "3-beacon.svg",
-          "name": "3-beacon",
-          "glass": false,
-          "position": {
-            "scale": 1,
-            "translation-in-points": [
-              0,
-              0
-            ]
-          }
-        },
-        {
-          "image-name": "2-rings.svg",
-          "name": "2-rings",
-          "glass": false,
-          "position": {
-            "scale": 1,
-            "translation-in-points": [
-              0,
-              0
-            ]
-          }
-        },
-        {
-          "image-name": "1-background.svg",
-          "name": "1-background",
-          "glass": false,
+          "name": "beacon",
+          "image-name": "beacon.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.94902,0.74118,0.40784,1.00000",
+                  "extended-srgb:0.83137,0.55686,0.21961,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.1
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 0.9
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.98039,0.80392,0.48627,1.00000",
+                  "extended-srgb:0.87843,0.60784,0.25882,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.1
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 0.9
+                  }
+                }
+              }
+            }
+          ],
           "position": {
             "scale": 1,
             "translation-in-points": [
@@ -41,8 +86,190 @@
             ]
           }
         }
-      ],
-      "name": "Concentric rings"
+      ]
+    },
+    {
+      "name": "Core",
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.36
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.20
+      },
+      "layers": [
+        {
+          "name": "core",
+          "image-name": "core.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.96471,0.95294,0.92549,1.00000",
+                  "extended-srgb:0.86667,0.84706,0.80784,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.5,
+                    "y": 0.0
+                  },
+                  "stop": {
+                    "x": 0.5,
+                    "y": 1.0
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.87843,0.90196,0.94118,1.00000",
+                  "extended-srgb:0.69020,0.73333,0.80784,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.5,
+                    "y": 0.0
+                  },
+                  "stop": {
+                    "x": 0.5,
+                    "y": 1.0
+                  }
+                }
+              }
+            }
+          ],
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Rings",
+      "lighting": "combined",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.44
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.24
+      },
+      "layers": [
+        {
+          "name": "rings-outer",
+          "image-name": "rings-outer.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.96471,0.95294,0.92549,1.00000",
+                  "extended-srgb:0.85098,0.83529,0.80000,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.1,
+                    "y": 0.0
+                  },
+                  "stop": {
+                    "x": 0.9,
+                    "y": 1.0
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.81961,0.85098,0.90588,1.00000",
+                  "extended-srgb:0.59216,0.64314,0.72941,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.1,
+                    "y": 0.0
+                  },
+                  "stop": {
+                    "x": 0.9,
+                    "y": 1.0
+                  }
+                }
+              }
+            }
+          ],
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "name": "rings-inner",
+          "image-name": "rings-inner.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.65882,0.69804,0.76078,1.00000",
+                  "extended-srgb:0.54118,0.58431,0.65882,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.0
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 1.0
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.49412,0.55686,0.65490,1.00000",
+                  "extended-srgb:0.35294,0.41176,0.50588,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.0
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 1.0
+                  }
+                }
+              }
+            }
+          ],
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        }
+      ]
     }
   ],
   "supported-platforms": {
