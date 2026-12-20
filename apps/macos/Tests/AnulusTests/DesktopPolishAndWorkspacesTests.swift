@@ -1620,7 +1620,7 @@ private final class ControlAndTranscriptStubHost: BaseStubHostHandle, @unchecked
         return ""
     }
 
-    override func exportStats(format: StatsFormat, workspace: String?, hostFilter: String?) throws -> String {
+    override func exportStatsFiltered(format: StatsFormat, filter: StatsFilterInput) throws -> String {
         if lock.withLock({ _failAllActions }) {
             throw AnulusFfiError.Operation(message: "export unavailable")
         }

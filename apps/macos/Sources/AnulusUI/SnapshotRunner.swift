@@ -3,6 +3,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
+import SwiftUI
 
 /// Background non-intrusive Retina 2x screenshot runner using `SCShareableContent.currentProcess`
 /// so automated captures never steal focus, switch Spaces, or trigger Screen Recording prompts.
@@ -32,6 +33,11 @@ public enum SnapshotRunner {
         }
 
         store.applyAppearanceToApplication()
+        if store.launchOptions.inspectScene == .stats {
+            window.orderOut(nil)
+            try await captureShowcaseStats(to: outputPath, colorScheme: store.preferredSwiftUIColorScheme)
+            return
+        }
         InspectionWindowPolicy.present(window)
         try await Task.sleep(for: .milliseconds(950))
 
@@ -51,15 +57,32 @@ public enum SnapshotRunner {
             case .settingsWorkspaces:
                 store.openSettingsSheet(seeded: makeShowcaseSettingsStore(tab: .workspaces))
                 try await Task.sleep(for: .milliseconds(550))
-            case .stats:
-                store.openStatsSheet(seeded: makeShowcaseStatsStore())
-                try await Task.sleep(for: .milliseconds(550))
-            case .l2, .verify, .editorConflict:
+            case .l2, .verify, .editorConflict, .stats:
                 break
             }
         }
 
         try await captureWindowComposite(window: window, to: outputPath)
+    }
+
+    private static func captureShowcaseStats(to outputPath: String, colorScheme: ColorScheme?) async throws {
+        let content = StatsView(model: makeShowcaseStatsStore(), autoLoad: false, onClose: {})
+            .background(Color(nsColor: .windowBackgroundColor))
+            .preferredColorScheme(colorScheme)
+        let hostingView = NSHostingView(rootView: content)
+        let panel = NSPanel(
+            contentRect: CGRect(origin: .zero, size: hostingView.fittingSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.contentView = hostingView
+        panel.hasShadow = false
+        panel.center()
+        InspectionWindowPolicy.present(panel)
+        defer { panel.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(550))
+        try await captureWindowComposite(window: panel, to: outputPath)
     }
 
     /// Captures the main window (including attached Liquid Glass popovers and sheets natively
@@ -786,194 +809,132 @@ public enum SnapshotRunner {
     }
 
     private static func makeShowcaseStatsStore() -> StatsStore {
-        let store = StatsStore(host: nil, knownWorkspaces: ["workspace-app", "workspace-app/checkout"])
-        let claudeSonnetMetrics = StatsMetricsInfo(
-            totalRuns: 18,
-            deliveries: 16,
-            verifyPassed: 15,
-            verifyRework: 1,
-            reworkRate: 1.0 / 16.0,
-            techBugReworkRate: 1.0 / 16.0,
-            reasonCodes: ["ok": 15, "tech_bug": 1],
-            failures: 0,
-            envIssues: 0,
-            meanDurationSec: 42.6,
-            medianDurationSec: 38.0,
-            p90DurationSec: 74,
-            tokens: StatsTokenTotalsInfo(input: "124800", output: "28400", cacheRead: "86200", cacheWrite: "11200", reasoning: "6400"),
-            cost: StatsCostTotalsInfo(actualUsd: 1.248, estimatedUsd: 0.140, actualSamples: 16, estimatedSamples: 2)
-        )
-        let gptMetrics = StatsMetricsInfo(
-            totalRuns: 16,
-            deliveries: 14,
-            verifyPassed: 12,
-            verifyRework: 2,
-            reworkRate: 2.0 / 14.0,
-            techBugReworkRate: 1.0 / 14.0,
-            reasonCodes: ["ok": 12, "tech_bug": 1, "spec_gap": 1],
-            failures: 1,
-            envIssues: 0,
-            meanDurationSec: 51.2,
-            medianDurationSec: 44.5,
-            p90DurationSec: 89,
-            tokens: StatsTokenTotalsInfo(input: "118200", output: "24900", cacheRead: "54100", cacheWrite: "0", reasoning: "19800"),
-            cost: StatsCostTotalsInfo(actualUsd: 0.962, estimatedUsd: 0.085, actualSamples: 14, estimatedSamples: 2)
-        )
-        let geminiMetrics = StatsMetricsInfo(
-            totalRuns: 4,
-            deliveries: 3,
-            verifyPassed: 3,
-            verifyRework: 0,
-            reworkRate: 0.0,
-            techBugReworkRate: 0.0,
-            reasonCodes: ["ok": 3],
-            failures: 0,
-            envIssues: 1,
-            meanDurationSec: 33.4,
-            medianDurationSec: 31.0,
-            p90DurationSec: 48,
-            tokens: StatsTokenTotalsInfo(input: "32600", output: "7900", cacheRead: "9400", cacheWrite: "0", reasoning: "3100"),
-            cost: StatsCostTotalsInfo(actualUsd: 0.214, estimatedUsd: 0.032, actualSamples: 3, estimatedSamples: 1)
-        )
-        let overall = StatsMetricsInfo(
-            totalRuns: 38,
-            deliveries: 33,
-            verifyPassed: 30,
-            verifyRework: 3,
-            reworkRate: 3.0 / 33.0,
-            techBugReworkRate: 2.0 / 33.0,
-            reasonCodes: ["ok": 30, "tech_bug": 2, "spec_gap": 1],
-            failures: 1,
-            envIssues: 1,
-            meanDurationSec: 45.2,
-            medianDurationSec: 39.5,
-            p90DurationSec: 82,
-            tokens: StatsTokenTotalsInfo(input: "275600", output: "61200", cacheRead: "149700", cacheWrite: "11200", reasoning: "29300"),
-            cost: StatsCostTotalsInfo(actualUsd: 2.424, estimatedUsd: 0.257, actualSamples: 33, estimatedSamples: 5)
-        )
+        let workspaces = ["example-app", "example-docs"]
+        let hosts = ["workstation", "archive"]
+        let store = StatsStore(host: nil, knownWorkspaces: workspaces)
 
+        func metrics(
+            runs: UInt64, deliveries: UInt64, passed: UInt64, rework: UInt64, defects: UInt64,
+            failures: UInt64, envIssues: UInt64, input: UInt64, output: UInt64, cache: UInt64,
+            cost: Double, median: Double, p90: UInt64
+        ) -> StatsMetricsInfo {
+            let decided = Double(passed + rework)
+            return StatsMetricsInfo(
+                totalRuns: runs,
+                deliveries: deliveries,
+                verifyPassed: passed,
+                verifyRework: rework,
+                reworkRate: Double(rework) / decided,
+                techBugReworkRate: Double(defects) / decided,
+                reasonCodes: [:],
+                failures: failures,
+                envIssues: envIssues,
+                meanDurationSec: median * 1.3,
+                medianDurationSec: median,
+                p90DurationSec: p90,
+                tokens: StatsTokenTotalsInfo(
+                    input: String(input), output: String(output), cacheRead: String(cache),
+                    cacheWrite: "0", reasoning: String(output / 10)
+                ),
+                cacheHitRate: Double(cache) / Double(cache + input),
+                cost: StatsCostTotalsInfo(actualUsd: cost, estimatedUsd: 0, actualSamples: runs, estimatedSamples: 0)
+            )
+        }
+
+        let overall = metrics(
+            runs: 212, deliveries: 100, passed: 90, rework: 17, defects: 13, failures: 4, envIssues: 2,
+            input: 410_000_000, output: 62_000_000, cache: 8_850_000_000, cost: 3_264, median: 372, p90: 1_120
+        )
+        let familyA = metrics(
+            runs: 152, deliveries: 64, passed: 73, rework: 12, defects: 10, failures: 3, envIssues: 1,
+            input: 270_000_000, output: 40_000_000, cache: 6_600_000_000, cost: 2_528, median: 420, p90: 1_200
+        )
+        let primary = metrics(
+            runs: 147, deliveries: 62, passed: 70, rework: 12, defects: 10, failures: 3, envIssues: 1,
+            input: 258_000_000, output: 37_000_000, cache: 6_548_000_000, cost: 2_483, median: 436, p90: 1_200
+        )
+        let preview = metrics(
+            runs: 5, deliveries: 2, passed: 3, rework: 0, defects: 0, failures: 0, envIssues: 0,
+            input: 12_000_000, output: 3_000_000, cache: 52_000_000, cost: 45, median: 85, p90: 184
+        )
+        let familyB = metrics(
+            runs: 37, deliveries: 20, passed: 13, rework: 3, defects: 2, failures: 1, envIssues: 1,
+            input: 86_000_000, output: 15_000_000, cache: 1_700_000_000, cost: 567, median: 355, p90: 920
+        )
+        let familyC = metrics(
+            runs: 23, deliveries: 16, passed: 4, rework: 2, defects: 1, failures: 0, envIssues: 0,
+            input: 54_000_000, output: 7_000_000, cache: 550_000_000, cost: 169, median: 45, p90: 204
+        )
+        let models = [
+            StatsModelStatsInfo(name: "alpha-main", isTrial: false, metrics: primary),
+            StatsModelStatsInfo(name: "alpha-preview", isTrial: true, metrics: preview),
+            StatsModelStatsInfo(name: "beta-pro", isTrial: false, metrics: familyB),
+            StatsModelStatsInfo(name: "gamma-fast", isTrial: false, metrics: familyC),
+        ]
+        let runs: [(String, String?, Int, EventKindInfo, String, UInt64)] = [
+            ("DOCS-01", nil, 3, .failed, "fast", 45),
+            ("CORE-04", "v1", 0, .delivered, "general", 3_900),
+            ("UI-02", "v1", 0, .verifyRework, "general", 962),
+            ("CORE-04", "v3", 2, .verifyPassed, "code", 585),
+            ("UI-02", "v2", 1, .verifyPassed, "general", 738),
+        ]
+        let recentRuns = runs.enumerated().map { index, run in
+            let (task, version, model, event, profile, duration) = run
+            return StatsRunInfo(
+                workspace: workspaces[index % workspaces.count],
+                host: hosts[index % hosts.count],
+                taskId: task,
+                jobId: "sample-job-\(index)",
+                briefVersion: version,
+                eventId: "sample-event-\(index)",
+                ts: "2026-12-19T04:0\(index):00Z",
+                latestEvent: event,
+                engine: "example",
+                model: models[model].name,
+                modelFamily: nil,
+                profile: profile,
+                durationSec: duration,
+                reasonCode: nil,
+                usage: nil,
+                summary: nil
+            )
+        }
+        let quality: [(String, String, UInt64, UInt64, UInt64)] = [
+            ("Alpha", "alpha-main", 64, 12, 10),
+            ("Alpha", "alpha-preview", 5, 0, 0),
+            ("Beta", "beta-pro", 17, 3, 2),
+            ("Gamma", "gamma-fast", 4, 2, 1),
+        ]
         let report = StatsReportInfo(
             overall: overall,
             byModelFamily: [
-                StatsFamilyStatsInfo(
-                    name: "claude",
-                    metrics: claudeSonnetMetrics,
-                    models: [
-                        StatsModelStatsInfo(name: "claude-sonnet-4", isTrial: false, metrics: claudeSonnetMetrics),
-                    ]
-                ),
-                StatsFamilyStatsInfo(
-                    name: "gpt",
-                    metrics: gptMetrics,
-                    models: [
-                        StatsModelStatsInfo(name: "gpt-5.4", isTrial: false, metrics: gptMetrics),
-                    ]
-                ),
-                StatsFamilyStatsInfo(
-                    name: "gemini",
-                    metrics: geminiMetrics,
-                    models: [
-                        StatsModelStatsInfo(name: "gemini-2.5-pro", isTrial: true, metrics: geminiMetrics),
-                    ]
-                ),
+                StatsFamilyStatsInfo(name: "Alpha", metrics: familyA, models: Array(models[0...1])),
+                StatsFamilyStatsInfo(name: "Beta", metrics: familyB, models: [models[2]]),
+                StatsFamilyStatsInfo(name: "Gamma", metrics: familyC, models: [models[3]]),
             ],
-            byModel: [
-                StatsModelStatsInfo(name: "claude-sonnet-4", isTrial: false, metrics: claudeSonnetMetrics),
-                StatsModelStatsInfo(name: "gpt-5.4", isTrial: false, metrics: gptMetrics),
-                StatsModelStatsInfo(name: "gemini-2.5-pro", isTrial: true, metrics: geminiMetrics),
-            ],
+            byModel: models,
             byEngine: [
-                StatsGroupStatsInfo(name: "claude", metrics: claudeSonnetMetrics),
-                StatsGroupStatsInfo(name: "codex", metrics: gptMetrics),
-                StatsGroupStatsInfo(name: "gemini", metrics: geminiMetrics),
+                StatsGroupStatsInfo(name: "Tool A", metrics: familyA),
+                StatsGroupStatsInfo(name: "Tool B", metrics: familyB),
+                StatsGroupStatsInfo(name: "Tool C", metrics: familyC),
             ],
             byProfile: [
-                StatsGroupStatsInfo(name: "general", metrics: claudeSonnetMetrics),
-                StatsGroupStatsInfo(name: "verify_cross", metrics: gptMetrics),
+                StatsGroupStatsInfo(name: "general", metrics: familyA),
+                StatsGroupStatsInfo(name: "code", metrics: familyB),
+                StatsGroupStatsInfo(name: "fast", metrics: familyC),
             ],
-            byWorkspace: [
-                StatsGroupStatsInfo(name: "workspace-app", metrics: claudeSonnetMetrics),
-                StatsGroupStatsInfo(name: "workspace-app/checkout", metrics: gptMetrics),
-            ],
-            runs: [
-                StatsRunInfo(
-                    workspace: "workspace-app",
-                    host: "mac-studio",
-                    taskId: "CORE-01",
-                    jobId: "job-01",
-                    eventId: "ev-01",
-                    ts: "2026-12-19T04:42:10Z",
-                    latestEvent: .verifyPassed,
-                    engine: "claude",
-                    model: "claude-sonnet-4",
-                    modelFamily: "claude",
-                    profile: "verify_cross",
-                    durationSec: 41,
-                    reasonCode: .ok,
-                    usage: LedgerUsageInfo(
-                        inputTokens: 8420,
-                        outputTokens: 1920,
-                        cacheReadTokens: 4200,
-                        cacheWriteTokens: 0,
-                        reasoningTokens: 480,
-                        costUsd: 0.084,
-                        costEstimated: false
-                    ),
-                    summary: nil
-                ),
-                StatsRunInfo(
-                    workspace: "workspace-app/checkout",
-                    host: "mac-studio",
-                    taskId: "UI-02",
-                    jobId: "job-02",
-                    eventId: "ev-02",
-                    ts: "2026-12-19T04:28:05Z",
-                    latestEvent: .delivered,
-                    engine: "codex",
-                    model: "gpt-5.4",
-                    modelFamily: "gpt",
-                    profile: "general",
-                    durationSec: 53,
-                    reasonCode: .ok,
-                    usage: LedgerUsageInfo(
-                        inputTokens: 9150,
-                        outputTokens: 2140,
-                        cacheReadTokens: 3100,
-                        cacheWriteTokens: 0,
-                        reasoningTokens: 1320,
-                        costUsd: 0.068,
-                        costEstimated: false
-                    ),
-                    summary: nil
-                ),
-            ],
-            l3AttributedQuality: [
-                StatsAttributedQualityInfo(
-                    modelFamily: "claude",
-                    model: "claude-sonnet-4",
-                    verifyPassed: 15,
-                    verifyRework: 1,
-                    techBug: 1,
-                    reworkRate: 1.0 / 16.0,
-                    techBugReworkRate: 1.0 / 16.0
-                ),
-                StatsAttributedQualityInfo(
-                    modelFamily: "gpt",
-                    model: "gpt-5.4",
-                    verifyPassed: 12,
-                    verifyRework: 2,
-                    techBug: 1,
-                    reworkRate: 2.0 / 14.0,
-                    techBugReworkRate: 1.0 / 14.0
-                ),
-            ]
+            byWorkspace: [StatsGroupStatsInfo(name: workspaces[0], metrics: overall)],
+            runs: recentRuns,
+            l3AttributedQuality: quality.map { family, model, passed, rework, defects in
+                let decided = Double(passed + rework)
+                return StatsAttributedQualityInfo(
+                    modelFamily: family, model: model, verifyPassed: passed, verifyRework: rework, techBug: defects,
+                    reworkRate: Double(rework) / decided, techBugReworkRate: Double(defects) / decided
+                )
+            }
         )
 
-        store.seedOfflineShowcase(
-            report: report,
-            workspaces: ["workspace-app", "workspace-app/checkout"],
-            hosts: ["mac-studio"]
-        )
+        store.seedOfflineShowcase(report: report, workspaces: workspaces, hosts: hosts)
         return store
     }
 }

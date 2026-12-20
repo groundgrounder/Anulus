@@ -3,6 +3,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import SwiftUI
+import Synchronization
 import Testing
 @testable import AnulusUI
 
@@ -1092,13 +1093,13 @@ struct MarkdownEditorSettingsStatsTests {
                 oldGate.release()
                 newGate.release()
             }
-            let stub = StatsReloadStubHost { workspace, hostFilter in
-                switch (workspace, hostFilter) {
-                case (SettingsAndStatsHostFixture.workspaceAlpha, nil):
+            let stub = StatsReloadStubHost { filter in
+                switch (filter.workspace, filter.hostFilter, filter.startRfc3339) {
+                case (SettingsAndStatsHostFixture.workspaceAlpha, nil, "2026-12-13T00:00:00Z"):
                     oldGate.waitForRelease()
                     if oldRequestFails { throw AnulusFfiError.Closed }
                     return previousReport
-                case (nil, "host-mac-b"):
+                case (nil, "host-mac-b", "2026-12-05T00:00:00Z"):
                     newGate.waitForRelease()
                     return currentReport
                 default:
@@ -1106,12 +1107,14 @@ struct MarkdownEditorSettingsStatsTests {
                     throw AnulusFfiError.Closed
                 }
             }
-            let store = StatsStore(host: stub)
+            let store = StatsStore(host: stub, now: { Date(timeIntervalSince1970: 1_797_724_800) })
+            store.selectedTimeRange = .last7Days
             store.selectedWorkspace = SettingsAndStatsHostFixture.workspaceAlpha
             let old = Task { await store.reload() }
             try await waitUntilAsync(timeout: .seconds(3)) { oldGate.hasStarted }
             store.selectedWorkspace = nil
             store.selectedHost = "host-mac-b"
+            store.selectedTimeRange = .last15Days
             let latest = Task { await store.reload() }
             try await waitUntilAsync(timeout: .seconds(3)) { newGate.hasStarted }
 
@@ -1126,9 +1129,103 @@ struct MarkdownEditorSettingsStatsTests {
             oldGate.release()
             await old.value
             #expect(store.report == currentReport)
+            #expect(store.reportTimeRange == .last15Days)
             #expect(store.errorMessage == nil)
             #expect(!store.isLoading)
         }
+    }
+
+    @Test("Statistics uses the same UTC bounds for loading and export")
+    func statsTimeRangesShareBoundsWithExport() async throws {
+        let fixture = try SettingsAndStatsHostFixture()
+        try fixture.seedLedgerRuns()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let report = try host.statsReport(workspace: nil, hostFilter: nil)
+        let loaded = Mutex<[StatsFilterInput]>([])
+        let exported = Mutex<[StatsFilterInput]>([])
+        let stub = StatsReloadStubHost(
+            loadReport: { filter in
+                loaded.withLock { $0.append(filter) }
+                return report
+            },
+            exportReport: { filter in
+                exported.withLock { $0.append(filter) }
+                return "fixture"
+            }
+        )
+        let fixedDate = try Date("2026-12-20T03:02:01Z", strategy: .iso8601)
+        var now = fixedDate
+        let store = StatsStore(host: stub, now: { now })
+        #expect(store.selectedTimeRange == .all)
+        store.selectedWorkspace = "ws-alpha"
+        store.selectedHost = "host-mac-b"
+
+        for (range, start) in [
+            (StatsTimeRange.last7Days, "2026-12-13T03:02:01Z"),
+            (.last15Days, "2026-12-05T03:02:01Z"),
+            (.last30Days, "2026-11-20T03:02:01Z"),
+            (.all, nil),
+        ] {
+            now = fixedDate
+            store.selectedTimeRange = range
+            await store.reload()
+            now.addTimeInterval(600)
+            let expected = StatsFilterInput(
+                workspace: "ws-alpha", hostFilter: "host-mac-b", startRfc3339: start, endRfc3339: nil
+            )
+            #expect(loaded.withLock { $0.last } == expected)
+            for format in [StatsFormat.json, .csv, .markdown] {
+                #expect(try await store.generateExportContent(format: format) == "fixture")
+                #expect(exported.withLock { $0.last } == expected)
+            }
+        }
+    }
+
+    @Test("Statistics formatting keeps compact units and distinguishes unavailable metrics")
+    func statsFormatterBoundaries() {
+        #expect(StatsFormatter.compactTokens(9_320_000_000) == "9.32B")
+        #expect(StatsFormatter.compactTokens(142_500_000) == "142.5M")
+        #expect(StatsFormatter.compactTokens(38_400) == "38.4K")
+        #expect(StatsFormatter.compactTokens(950) == "950")
+        #expect(StatsFormatter.compactTokens(999_999) == "1M")
+        #expect(StatsFormatter.formatDuration(45) == "45s")
+        #expect(StatsFormatter.formatDuration(59.8) == "1m 0s")
+        #expect(StatsFormatter.formatDuration(372) == "6m 12s")
+        #expect(StatsFormatter.formatDurationInt(3_900) == "1h 05m")
+        #expect(StatsFormatter.formatDuration(nil) == "—")
+        #expect(StatsFormatter.firstPassRate(passed: 0, rework: 0) == nil)
+        #expect(StatsFormatter.firstPassRate(passed: 0, rework: 5) == 0)
+        #expect(StatsFormatter.firstPassRate(passed: 7, rework: 3) == 0.7)
+        #expect(StatsFormatter.formatUSD(nil) == "—")
+        #expect(StatsFormatter.formatUSD(0) == "$0")
+        #expect(StatsFormatter.formatUSD(0.0025) == "$0.0025")
+        #expect(StatsFormatter.formatUSD(3_264) == "$3,264")
+        #expect(StatsFormatter.costPerMillion(cost: 0, tokens: 1_000_000) == nil)
+        #expect(StatsFormatter.costPerMillion(cost: 2, tokens: 0) == nil)
+        #expect(StatsFormatter.costPerMillion(cost: 2, tokens: 4_000_000) == 0.5)
+        let tokens = StatsTokenTotalsInfo(input: "100", output: "20", cacheRead: "40", cacheWrite: "5", reasoning: "15")
+        #expect(StatsFormatter.totalTokens(tokens) == 165)
+    }
+
+    @Test("Recent runs show the newest 25 ledger entries first")
+    func recentStatsRunsAreNewestFirst() async throws {
+        let fixture = try SettingsAndStatsHostFixture()
+        let runs = fixture.root.appending(path: "\(SettingsAndStatsHostFixture.workspaceAlpha)/runs")
+        try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true)
+        let rows = (0..<30).reversed().map { index in
+            let timestamp = String(format: "2026-12-19T03:00:%02dZ", index)
+            return #"{"ts":"\#(timestamp)","event_id":"ev-\#(index)","host":"host-mac-a","task_id":"TASK-\#(index)","role":"L3","event":"delivered","brief_version":"v2"}"#
+        }
+        try (rows.joined(separator: "\n") + "\n").write(
+            to: runs.appending(path: "host-mac-a.jsonl"), atomically: true, encoding: .utf8
+        )
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let store = StatsStore(host: host)
+        await store.reload()
+        #expect(store.recentRuns.map(\.taskId) == (5..<30).reversed().map { "TASK-\($0)" })
+        #expect(store.recentRuns.first?.briefVersion == "v2")
     }
 
     @Test("StatsStore loads multi-dimensional metrics, filters by workspace/host, exports JSON/CSV/Markdown, and DiagnosticsFormatter summarizes cleanly")
@@ -1143,7 +1240,8 @@ struct MarkdownEditorSettingsStatsTests {
 
         let statsStore = StatsStore(
             host: host,
-            knownWorkspaces: [SettingsAndStatsHostFixture.workspaceAlpha, SettingsAndStatsHostFixture.workspaceBeta]
+            knownWorkspaces: [SettingsAndStatsHostFixture.workspaceAlpha, "known-empty"],
+            now: { Date(timeIntervalSince1970: 1_798_588_800) }
         )
         await statsStore.reload()
         #expect(statsStore.errorMessage == nil)
@@ -1171,8 +1269,14 @@ struct MarkdownEditorSettingsStatsTests {
         let hostReport = try #require(statsStore.report)
         #expect(!hostReport.runs.isEmpty)
         #expect(hostReport.runs.allSatisfy { $0.host == "host-mac-b" })
+        statsStore.selectedTimeRange = .last7Days
+        await statsStore.reload()
+        #expect(statsStore.report?.runs.isEmpty == true)
+        #expect(statsStore.availableWorkspaces == ["known-empty", "ws-alpha", "ws-beta"])
+        #expect(statsStore.availableHosts == ["host-mac-a", "host-mac-b"])
 
         // Decoupled 3-format export + atomic file write verification.
+        statsStore.selectedTimeRange = .all
         statsStore.selectedHost = nil
         let exportDir = fixture.root.appending(path: "exports", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
@@ -1593,10 +1697,15 @@ private final class SettingsSaveStubHost: BaseStubHostHandle, @unchecked Sendabl
 }
 
 private final class StatsReloadStubHost: BaseStubHostHandle, @unchecked Sendable {
-    private let loadReport: @Sendable (String?, String?) throws -> StatsReportInfo
+    private let loadReport: @Sendable (StatsFilterInput) throws -> StatsReportInfo
+    private let exportReport: @Sendable (StatsFilterInput) throws -> String
 
-    init(loadReport: @escaping @Sendable (String?, String?) throws -> StatsReportInfo) {
+    init(
+        loadReport: @escaping @Sendable (StatsFilterInput) throws -> StatsReportInfo,
+        exportReport: @escaping @Sendable (StatsFilterInput) throws -> String = { _ in "" }
+    ) {
         self.loadReport = loadReport
+        self.exportReport = exportReport
         super.init()
     }
 
@@ -1604,8 +1713,12 @@ private final class StatsReloadStubHost: BaseStubHostHandle, @unchecked Sendable
         fatalError("Use init(loadReport:) for this stub")
     }
 
-    override func statsReport(workspace: String?, hostFilter: String?) throws -> StatsReportInfo {
-        try loadReport(workspace, hostFilter)
+    override func statsReportFiltered(filter: StatsFilterInput) throws -> StatsReportInfo {
+        try loadReport(filter)
+    }
+
+    override func exportStatsFiltered(format: StatsFormat, filter: StatsFilterInput) throws -> String {
+        try exportReport(filter)
     }
 }
 

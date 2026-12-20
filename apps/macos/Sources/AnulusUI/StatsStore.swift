@@ -11,50 +11,117 @@ public enum StatsBreakdownTab: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+public enum StatsTimeRange: CaseIterable, Hashable, Sendable {
+    case last7Days, last15Days, last30Days, all
+
+    var title: String {
+        switch self {
+        case .last7Days: L10n.string("stats.range.7d")
+        case .last15Days: L10n.string("stats.range.15d")
+        case .last30Days: L10n.string("stats.range.30d")
+        case .all: L10n.string("stats.range.all")
+        }
+    }
+
+    fileprivate func start(from now: () -> Date) -> String? {
+        let days: Int
+        switch self {
+        case .last7Days: days = 7
+        case .last15Days: days = 15
+        case .last30Days: days = 30
+        case .all: return nil
+        }
+        return now().addingTimeInterval(-Double(days * 86_400)).ISO8601Format()
+    }
+}
+
 /// Pure formatting helpers for multi-dimensional run statistics.
 public enum StatsFormatter {
     public nonisolated static func groupedInteger(_ value: UInt64) -> String {
-        groupedDigits(String(value))
+        value.formatted(.number.locale(Locale(identifier: "en_US")))
     }
 
-    public nonisolated static func groupedDigits(_ raw: String) -> String {
-        let digits = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard digits.count > 3, digits.allSatisfy(\.isASCII) else { return digits }
-        var out = ""
-        out.reserveCapacity(digits.count + (digits.count - 1) / 3)
-        for (idx, ch) in digits.enumerated() {
-            if idx > 0 && (digits.count - idx) % 3 == 0 {
-                out.append(",")
+    public static func compactTokens(_ count: Double) -> String {
+        guard count.isFinite, count >= 0 else { return L10n.string("stats.unavailable") }
+        let number = FloatingPointFormatStyle<Double>(locale: Locale(identifier: "en_US"))
+            .grouping(.never)
+        var scaled = count
+        for unit in 0...3 {
+            let digits = unit == 0 ? 0 : (scaled < 10 ? 2 : 1)
+            let scale = pow(10.0, Double(digits))
+            if unit < 3 && (scaled * scale).rounded() / scale >= 1_000 {
+                scaled /= 1_000
+                continue
             }
-            out.append(ch)
+            let value = scaled.formatted(number.precision(.fractionLength(0...digits)))
+            switch unit {
+            case 1: return L10n.format("stats.tokens.thousands", value)
+            case 2: return L10n.format("stats.tokens.millions", value)
+            case 3: return L10n.format("stats.tokens.billions", value)
+            default: return value
+            }
         }
-        return out
+        return L10n.string("stats.unavailable")
     }
 
-    public nonisolated static func sumTokenTotals(_ a: String, _ b: String) -> String {
-        let lhs = UInt64(a.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        let rhs = UInt64(b.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
-        return overflow ? a : groupedInteger(sum)
+    static func cachedTokens(_ tokens: StatsTokenTotalsInfo) -> Double {
+        (Double(tokens.cacheRead) ?? 0) + (Double(tokens.cacheWrite) ?? 0)
+    }
+
+    static func totalTokens(_ tokens: StatsTokenTotalsInfo) -> Double {
+        (Double(tokens.input) ?? 0) + cachedTokens(tokens) + (Double(tokens.output) ?? 0)
     }
 
     public static func formatDuration(_ seconds: Double?) -> String {
-        guard let seconds, seconds.isFinite else { return L10n.string("stats.unknown") }
-        return L10n.format("stats.duration_sec", seconds)
+        formatDurationInt(seconds.flatMap { UInt64(exactly: $0.rounded()) })
     }
 
     public static func formatDurationInt(_ seconds: UInt64?) -> String {
-        guard let seconds else { return L10n.string("stats.unknown") }
-        return L10n.format("stats.duration_sec", Double(seconds))
+        guard let seconds else { return L10n.string("stats.unavailable") }
+        if seconds >= 3_600 {
+            return L10n.format("stats.duration.hours", seconds / 3_600, (seconds / 60) % 60)
+        }
+        if seconds >= 60 {
+            return L10n.format("stats.duration.minutes", seconds / 60, seconds % 60)
+        }
+        return L10n.format("stats.duration.seconds", seconds)
     }
 
     public static func formatPercent(_ ratio: Double?) -> String {
-        guard let ratio, ratio.isFinite else { return L10n.string("stats.unknown") }
+        guard let ratio, ratio.isFinite else { return L10n.string("stats.unavailable") }
         return String(format: "%.1f%%", ratio * 100.0)
     }
 
-    public nonisolated static func formatUSD(_ value: Double) -> String {
-        String(format: "$%.3f", value.isFinite ? value : 0.0)
+    public static func formatUSD(_ value: Double?) -> String {
+        guard let value, value.isFinite, value >= 0 else { return L10n.string("stats.unavailable") }
+        let digits = switch value {
+        case 0, 0.01..<1_000: 2
+        case 1_000...: 0
+        default: 4
+        }
+        if value > 0 && value < 0.0001 {
+            return L10n.string("stats.cost.below_minimum")
+        }
+        return value.formatted(
+            .currency(code: "USD").locale(Locale(identifier: "en_US"))
+                .precision(.fractionLength(0...digits))
+        )
+    }
+
+    static func totalCost(_ cost: StatsCostTotalsInfo) -> Double? {
+        guard cost.actualSamples > 0 || cost.estimatedSamples > 0 else { return nil }
+        return cost.actualUsd + cost.estimatedUsd
+    }
+
+    static func costPerMillion(cost: Double?, tokens: Double) -> Double? {
+        guard let cost, cost.isFinite, cost > 0, tokens.isFinite, tokens > 0 else { return nil }
+        let rate = cost / (tokens / 1_000_000)
+        return rate.isFinite ? rate : nil
+    }
+
+    static func firstPassRate(passed: UInt64, rework: UInt64) -> Double? {
+        let decided = Double(passed) + Double(rework)
+        return decided > 0 ? Double(passed) / decided : nil
     }
 
     public static func displayFamily(_ family: String) -> String {
@@ -126,19 +193,39 @@ public final class StatsStore {
     public var exportErrorMessage: String?
     public var selectedWorkspace: String?
     public var selectedHost: String?
+    public var selectedTimeRange: StatsTimeRange = .all
+    private(set) var reportTimeRange: StatsTimeRange = .all
     public var availableWorkspaces: [String] = []
     public var availableHosts: [String] = []
     public var activeBreakdownTab: StatsBreakdownTab = .modelFamily
     public var expandedFamilies: Set<String> = []
 
+    private var didChooseInitialFamily = false
     private let host: (any AnulusHostHandleProtocol)?
     private let knownWorkspaces: [String]
+    private let now: () -> Date
+    private struct Selection: Equatable {
+        let workspace: String?
+        let host: String?
+        let range: StatsTimeRange
+
+        func filter(now: () -> Date) -> StatsFilterInput {
+            StatsFilterInput(workspace: workspace, hostFilter: host, startRfc3339: range.start(from: now), endRfc3339: nil)
+        }
+    }
+
+    private var selection: Selection {
+        Selection(workspace: selectedWorkspace, host: selectedHost, range: selectedTimeRange)
+    }
+
+    @ObservationIgnored private var lastRequest: (selection: Selection, filter: StatsFilterInput)?
     @ObservationIgnored private var reloadGeneration: UInt64 = 0
     @ObservationIgnored private var reloadTask: Task<Result<StatsReportInfo, Error>, Never>?
 
-    public init(host: (any AnulusHostHandleProtocol)?, knownWorkspaces: [String] = []) {
+    public init(host: (any AnulusHostHandleProtocol)?, knownWorkspaces: [String] = [], now: @escaping () -> Date = Date.init) {
         self.host = host
         self.knownWorkspaces = knownWorkspaces
+        self.now = now
         self.availableWorkspaces = Array(Set(knownWorkspaces)).sorted()
     }
 
@@ -149,13 +236,14 @@ public final class StatsStore {
         let generation = reloadGeneration
         isLoading = true
         errorMessage = nil
-        let wsFilter = selectedWorkspace
-        let hostFilter = selectedHost
+        let requestSelection = selection
+        let filter = requestSelection.filter(now: now)
+        lastRequest = (requestSelection, filter)
 
         let task = Task.detached(priority: .userInitiated) { () -> Result<StatsReportInfo, Error> in
             do {
                 try Task.checkCancellation()
-                return .success(try host.statsReport(workspace: wsFilter, hostFilter: hostFilter))
+                return .success(try host.statsReportFiltered(filter: filter))
             } catch {
                 return .failure(error)
             }
@@ -165,14 +253,16 @@ public final class StatsStore {
 
         guard generation == reloadGeneration else { return }
         reloadTask = nil
-        guard selectedWorkspace == wsFilter, selectedHost == hostFilter else { return }
         isLoading = false
+        guard selection == requestSelection else { return }
         switch result {
         case let .success(loaded):
             report = loaded
+            reportTimeRange = requestSelection.range
             mergeFilterOptions(from: loaded)
-            if expandedFamilies.isEmpty, let first = loaded.byModelFamily.first {
+            if !didChooseInitialFamily, let first = loaded.byModelFamily.first {
                 expandedFamilies.insert(first.name)
+                didChooseInitialFamily = true
             }
         case .failure:
             errorMessage = L10n.string("stats.error.load")
@@ -194,10 +284,12 @@ public final class StatsStore {
         self.isLoading = false
         self.errorMessage = nil
         self.report = report
+        self.reportTimeRange = selectedTimeRange
         self.availableWorkspaces = workspaces
         self.availableHosts = hosts
         if let first = report.byModelFamily.first {
             self.expandedFamilies.insert(first.name)
+            self.didChooseInitialFamily = true
         }
     }
 
@@ -209,15 +301,22 @@ public final class StatsStore {
         }
     }
 
-    /// Generates formatted export text off the main thread using `host.exportStats`.
+    var recentRuns: [StatsRunInfo] {
+        guard let report else { return [] }
+        // The ledger returns runs in ascending timestamp and event ID order.
+        return Array(report.runs.reversed().prefix(25))
+    }
+
+    /// Generates formatted export text off the main thread with the same bounds as the current report.
     public func generateExportContent(format: StatsFormat) async throws -> String {
         guard let host else {
             throw AnulusFfiError.Closed
         }
-        let wsFilter = selectedWorkspace
-        let hostFilter = selectedHost
+        let current = selection
+        let filter = lastRequest.flatMap { $0.selection == current ? $0.filter : nil }
+            ?? current.filter(now: now)
         return try await Task.detached(priority: .userInitiated) {
-            try host.exportStats(format: format, workspace: wsFilter, hostFilter: hostFilter)
+            try host.exportStatsFiltered(format: format, filter: filter)
         }.value
     }
 
