@@ -392,6 +392,204 @@ struct DesktopPolishAndWorkspacesTests {
 
     // MARK: - A3 Tests
 
+    @Test("The network stage uses bilingual copy and retains redacted details")
+    func protocolNetworkErrorLocalization() {
+        defer { L10n.resetConfigurationForTesting() }
+        for (language, marker) in [("en", "network or proxy"), ("zh-Hans", "网络或代理")] {
+            L10n.configure(language: language)
+            let error = ErrorLocalizer.localizeProtocolError(
+                code: "ProtocolError", stage: "codex_network", detail: "HTTP 502 Bearer secret-value"
+            )
+            #expect(error.retryable && error.message.contains(marker))
+            #expect(error.message.contains("HTTP 502") && error.message.contains("[REDACTED]"))
+            #expect(!error.message.contains("secret-value"))
+        }
+    }
+
+    @Test("Timeline seals groups on the first text delta, updates prior tools in place, and round-trips v1 segments")
+    func interleavedTimelineRoundTrip() throws {
+        let overview = makeSession(id: "timeline", role: .l2Interactive, workspace: "dev")
+        let session = SessionStore(overview: overview, host: nil)
+        func update(_ item: UInt64, _ title: String, status: String = "inProgress") {
+            session.applyEvent(.toolUpdated(update: .init(
+                turnId: 1, itemId: item, kind: "command", title: title, status: status,
+                structuredContent: [], content: [], subagent: nil
+            )))
+        }
+        session.applyEvent(.turnStarted(turnId: 1))
+        update(1, "Scan")
+        guard case let .assistant(single) = try #require(session.timeline.last),
+              let singleGroup = single.blocks.first?.traceGroup else { throw CancellationError() }
+        #expect(!singleGroup.showsGroupHeader)
+        session.applyEvent(.thoughtDelta(turnId: 1, itemId: 2, text: "Think"))
+        guard case let .assistant(multiple) = try #require(session.timeline.last),
+              let multipleGroup = multiple.blocks.first?.traceGroup else { throw CancellationError() }
+        #expect(multipleGroup.showsGroupHeader)
+        #expect(multipleGroup.summaryText.contains(L10n.string("chat.thought.label")))
+        session.applyEvent(.textDelta(turnId: 1, itemId: 3, text: "A"))
+        update(4, "Verify")
+        session.applyEvent(.textDelta(turnId: 1, itemId: 5, text: "First"))
+        update(1, "Scan complete", status: "completed")
+        session.applyEvent(.textDelta(turnId: 1, itemId: 5, text: " result"))
+        session.applyEvent(.textDelta(turnId: 1, itemId: 6, text: "Second"))
+
+        guard case let .assistant(stream) = try #require(session.timeline.last),
+              case let .traceGroup(first) = stream.blocks[0],
+              case let .text(intro) = stream.blocks[1],
+              case .traceGroup = stream.blocks[2],
+              case let .text(result) = stream.blocks[3],
+              case let .text(conclusion) = stream.blocks[4] else { throw CancellationError() }
+        #expect(stream.blocks.count == 5)
+        #expect(!first.expanded && !first.isActive)
+        #expect(first.steps.first?.title == "Scan complete")
+        #expect(intro.text == "A")
+        #expect(result.text == "First result")
+        #expect(conclusion.text == "Second")
+        #expect(!stream.isStreamingText(result) && stream.isStreamingText(conclusion))
+        #expect(stream.text == "A\n\nFirst result\n\nSecond")
+        session.applyEvent(.turnFinished(turnId: 1, status: .completed, usage: nil, resolvedModel: "saved-model"))
+        let raw = session.transcriptJSONSnapshot()
+        #expect(parseTranscriptJson(raw: raw).count == 6)
+        let restored = SessionStore(overview: overview, host: nil)
+        #expect(restored.restoreFromTranscriptJSON(raw))
+        guard case let .assistant(history) = try #require(restored.timeline.last),
+              case let .traceGroup(historyGroup) = history.blocks[0] else { throw CancellationError() }
+        #expect(restored.timeline.count == 1)
+        #expect(history.blocks.count == 5 && history.text == stream.text)
+        #expect(historyGroup.steps.map(\.title) == first.steps.map(\.title))
+        #expect(history.resolvedModel == "saved-model")
+
+        var pinned = AssistantTurnModel(turnId: 1, blocks: [
+            .traceGroup(.init(steps: first.steps, expanded: true, userToggled: true))
+        ])
+        pinned.appendText(itemId: 7, text: "Body")
+        #expect(pinned.blocks.first?.traceGroup?.expanded == true)
+    }
+
+    @Test("Only subagent metadata creates cards, and the checklist follows the active turn")
+    func subagentCardsAndPlans() throws {
+        let overview = makeSession(id: "subagent", role: .l2Interactive, workspace: "dev")
+        let session = SessionStore(overview: overview, host: nil)
+        let meta = SubagentInfo(
+            action: "spawn", role: "reviewer", agentType: "research",
+            agentId: "helper", prompt: "Inspect result", agentStatus: "inProgress"
+        )
+        func tool(_ itemId: UInt64, _ title: String, status: String, subagent: SubagentInfo? = nil, content: [String] = []) {
+            session.applyEvent(.toolUpdated(update: .init(
+                turnId: 3, itemId: itemId, kind: "mcp", title: title, status: status,
+                structuredContent: [], content: content, subagent: subagent
+            )))
+        }
+        session.applyEvent(.turnStarted(turnId: 3))
+        tool(1, "anulus_dispatch", status: "completed")
+        tool(2, "anulus_handoff", status: "completed")
+        tool(3, "invoke_subagent", status: "running", subagent: meta)
+        session.applyEvent(.textDelta(turnId: 3, itemId: 4, text: "Working"))
+        tool(3, "invoke_subagent", status: "completed", content: ["Found the result"])
+        guard case let .assistant(turn) = try #require(session.timeline.last),
+              case let .subagent(card) = turn.blocks[1],
+              case let .text(segment) = turn.blocks[2] else { throw CancellationError() }
+        #expect(turn.steps.map(\.title) == ["anulus_dispatch", "anulus_handoff"])
+        #expect(card.title == "reviewer" && card.subagent.agentType == "research")
+        #expect(card.status == "completed" && card.subagent.prompt == "Inspect result")
+        #expect(card.tool.output == "Found the result")
+        #expect(turn.isStreamingText(segment))
+        session.toggleSubagent(turnItemId: turn.id, cardId: card.id)
+        if case let .assistant(updated) = session.timeline.last, case let .subagent(expanded) = updated.blocks[1] {
+            #expect(expanded.tool.expanded)
+        } else {
+            Issue.record("Expanded subagent card missing")
+        }
+
+        let replay = SessionStore(overview: overview, host: nil)
+        #expect(replay.applyReplayedEntries([
+            .init(kind: .tool, id: "tool", text: nil, toolKind: "mcp",
+                  title: "anulus_dispatch", status: "completed", content: [], subagent: nil),
+            .init(kind: .tool, id: "agent", text: nil, toolKind: "collab",
+                  title: "spawn_agent", status: "completed", content: ["Result"], subagent: meta)
+        ]))
+        let restored = SessionStore(overview: overview, host: nil)
+        #expect(restored.restoreFromTranscriptJSON(replay.transcriptJSONSnapshot()))
+        for source in [replay, restored] {
+            guard case let .assistant(history) = try #require(source.timeline.last),
+                  case let .subagent(card) = history.blocks[1] else { throw CancellationError() }
+            #expect(history.steps.map(\.title) == ["anulus_dispatch"])
+            #expect(card.subagent == meta && card.tool.output == "Result")
+        }
+
+        let statuses: [PlanEntryStatusInfo] = [.pending, .completed, .inProgress, .skipped, .failed]
+        let entries = statuses.enumerated().map { PlanEntryInfo(content: "Step \($0.offset)", status: $0.element) }
+        session.applyEvent(.planUpdated(turnId: 3, explanation: "Check results", entries: entries))
+        #expect(session.planChecklist?.completedCount == 1)
+        #expect(session.planChecklist?.currentStep == entries[2])
+        #expect(session.planChecklist?.explanation == "Check results")
+        #expect(!session.planChecklistExpanded)
+        session.planChecklistExpanded.toggle()
+        session.applyEvent(.planUpdated(turnId: 3, explanation: nil, entries: entries))
+        #expect(session.planChecklistExpanded)
+        #expect(Set(statuses.map { PlanChecklistBar.stepPresentation($0).symbol }).count == 5)
+        session.applyEvent(.turnStarted(turnId: 4))
+        session.applyEvent(.planUpdated(turnId: 3, explanation: nil, entries: entries))
+        #expect(session.planChecklist == nil && !session.planChecklistExpanded)
+        session.applyEvent(.planUpdated(turnId: 4, explanation: nil, entries: entries))
+        session.planChecklistExpanded.toggle()
+        session.applyEvent(.planUpdated(turnId: 4, explanation: nil, entries: []))
+        #expect(session.planChecklist == nil && !session.planChecklistExpanded)
+    }
+
+    @Test("Only initial backlog deduplicates the restored conversation tail")
+    func replayedTailAndRepeatedLiveMessages() {
+        let overview = makeSession(id: "replay", role: .l2Interactive, workspace: "dev")
+        let session = SessionStore(overview: overview, host: nil)
+        let old = #"{"version":1,"entries":[{"kind":"user","text":"可以"},{"kind":"assistant","text":"Old answer"},{"kind":"user","text":"Different"},{"kind":"governance","origin":"receipt","text":"Receipt"}]}"#
+        #expect(session.restoreFromTranscriptJSON(old))
+        session.applyInitialEvents([
+            .turnSubmitted(turnId: 8, text: "Different", origin: .user),
+            .turnSubmitted(turnId: 9, text: "Receipt", origin: .receipt),
+            .turnSubmitted(turnId: 10, text: "可以", origin: .user)
+        ])
+        session.applyEvent(.turnSubmitted(turnId: 11, text: "可以", origin: .user))
+        session.applyEvent(.turnSubmitted(turnId: 12, text: "Receipt", origin: .receipt))
+        session.applyEvent(.turnSubmitted(turnId: 13, text: "Receipt", origin: .receipt))
+        let users = session.timeline.compactMap { item -> String? in
+            if case let .user(_, text) = item { return text }
+            return nil
+        }
+        let receipts = session.timeline.filter {
+            if case .governance(_, .receipt, "Receipt", _) = $0 { return true }
+            return false
+        }
+        #expect(users == ["可以", "Different", "可以", "可以"])
+        #expect(receipts.count == 3)
+    }
+
+    @Test("Bottom tracking follows content growth and respects an upward scroll during a forced scroll")
+    func timelineBottomTracking() {
+        var state = TimelineBottomTracking()
+        let bottom = TimelineBottomTracking.Metrics(nearBottom: true, contentHeight: 500, contentOffsetY: 200)
+        let grown = TimelineBottomTracking.Metrics(nearBottom: false, contentHeight: 630, contentOffsetY: 231)
+        var follows = state.geometryChanged(from: bottom, to: grown)
+        #expect(follows)
+        #expect(state.stickToBottom)
+        state.beginForceScroll()
+        follows = state.geometryChanged(from: bottom, to: grown)
+        #expect(follows)
+        var repeats = state.shouldRepeatForceScroll()
+        #expect(repeats)
+        state.beginForceScroll()
+        let upward = TimelineBottomTracking.Metrics(nearBottom: false, contentHeight: 500, contentOffsetY: 155)
+        follows = state.geometryChanged(from: bottom, to: upward)
+        #expect(!follows)
+        #expect(!state.stickToBottom && state.leftBottomDuringForceScroll)
+        repeats = state.shouldRepeatForceScroll()
+        #expect(!repeats)
+        follows = state.geometryChanged(from: upward, to: grown)
+        #expect(!follows)
+        follows = state.geometryChanged(from: grown, to: bottom)
+        #expect(!follows)
+        #expect(state.stickToBottom)
+    }
+
     @Test("A3: Timeline merges ToolUpdate.content, splits Thought-Tool-Thought, isolates session usage, localizes tool statuses, and retains empty failed turns")
     func a3TimelineAlignmentUsageIsolationAndStatuses() throws {
         L10n.configure(language: "zh-Hans")
@@ -452,6 +650,8 @@ struct DesktopPolishAndWorkspacesTests {
         for (raw, expectedTone) in [
             ("completed", ToolStatusTone.neutral),
             ("in_progress", .running),
+            ("inProgress", .running),
+            ("inprogress", .running),
             ("running", .running),
             ("pending", .running),
             ("failed", .error),
@@ -464,6 +664,8 @@ struct DesktopPolishAndWorkspacesTests {
             ("canceled", .error),
             ("timeout", .error),
             ("timed_out", .error),
+            ("timedout", .error),
+            ("expired", .error),
         ] {
             let desc = ToolStatusLocalizer.describe(raw)
             #expect(desc.tone == expectedTone, "Wrong tone for \(raw)")
@@ -471,6 +673,10 @@ struct DesktopPolishAndWorkspacesTests {
             #expect(!desc.label.isEmpty)
             #expect(desc.label != raw)
         }
+        #expect(SessionStore.formatToolOutput(
+            content: ["  first", "second  ", "first", " "],
+            structuredContent: [#"{"text":" first "}"#, #""second""#, #"{"text":"third"}"#, "third"]
+        ) == "first\nsecond\nthird")
 
         // Empty-text terminal .failed and .cancelled assistant turns are retained in transcript snapshot.
         session.applyEvent(.turnStarted(turnId: 2))
@@ -482,7 +688,7 @@ struct DesktopPolishAndWorkspacesTests {
             if case let .assistant(info) = entry { return info.status }
             return nil
         }
-        #expect(statuses == [.completed, .failed, .cancelled])
+        #expect(statuses == [.completed, .completed, .completed, .failed, .cancelled])
     }
 
     @Test("A3: AutoApprove hides AllowOnce silently, reveals non-allowed outcomes, and hides checkmark for AllowAlways-only")
@@ -592,7 +798,7 @@ struct DesktopPolishAndWorkspacesTests {
         #expect(fresh.transcriptTruncated)
     }
 
-    @Test("A3: EngineControlPreferences persists confirmed choices per engine, restores async with TurnBusy retry, and skips jobs/resumed")
+    @Test("Engine controls persist confirmed choices and retry restoration when a turn finishes")
     func a3EngineControlPreferencesLifecycle() async throws {
         let suiteName = "anulus.engine.prefs.test.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -632,6 +838,8 @@ struct DesktopPolishAndWorkspacesTests {
         s1.selectThoughtLevel("high")
         try await waitForCondition(timeout: .seconds(3)) { prefs.preference(for: "eng-a")?.thoughtLevelId == "high" }
         #expect(prefs.preference(for: "eng-b") == nil)
+        #expect(EngineControlPreferences(userDefaults: defaults).sessionPreference(for: "s-1")
+            == .init(modelId: "m-pro", thoughtLevelId: "high"))
 
         // 3. New manual session (even with engine-filled overview.model != nil, requestedModel == nil)
         // restores asynchronously off main thread and retries after TurnBusy.
@@ -664,7 +872,7 @@ struct DesktopPolishAndWorkspacesTests {
         }
         #expect(!restoreHost.calledControlOnMainThread)
 
-        // 4. Dispatched job, explicit requestedModel, and resumed/restored sessions never override.
+        // 4. Dispatched jobs and explicit new-session models keep their supplied controls.
         let guardHost = ControlAndTranscriptStubHost()
         guardHost.controlsToReturn = catalog
         let sJob = SessionStore(
@@ -685,10 +893,87 @@ struct DesktopPolishAndWorkspacesTests {
         )
         sJob.applyEvent(.controlsUpdated(controls: catalog))
         sExplicit.applyEvent(.controlsUpdated(controls: catalog))
-        sResumed.applyEvent(.controlsUpdated(controls: catalog))
         try await Task.sleep(for: .milliseconds(80))
         #expect(guardHost.setModelCalls.isEmpty)
         #expect(guardHost.setThoughtCalls.isEmpty)
+
+        // Old history has only the engine's thought preference.
+        sResumed.applyEvent(.controlsUpdated(controls: catalog))
+        try await waitForCondition(timeout: .seconds(3)) { sResumed.controls.currentThoughtLevelId == "high" }
+        #expect(guardHost.setThoughtCalls == ["high"])
+        #expect(guardHost.setModelCalls.isEmpty)
+    }
+
+    @Test("Session preferences keep the latest 200 selections and restore through overview and a transient not-ready response")
+    func resumedControlsAndDeferredReady() async throws {
+        let suite = "anulus.session-controls.test.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = EngineControlPreferences(userDefaults: defaults)
+        prefs.saveModel("engine-model", thoughtLevelId: "low", for: "sample")
+        for index in 0..<201 {
+            prefs.saveSessionPreference(.init(modelId: "manual", thoughtLevelId: "xhigh"), for: "session-\(index)")
+        }
+        #expect(prefs.sessionPreference(for: "session-0") == nil)
+        #expect(prefs.sessionPreference(for: "session-1")?.thoughtLevelId == "xhigh")
+        prefs.saveSessionPreference(.init(modelId: "manual", thoughtLevelId: "xhigh"), for: "session-1")
+        prefs.saveSessionPreference(.init(modelId: "manual"), for: "next")
+        #expect(prefs.sessionPreference(for: "session-1") != nil)
+        #expect(prefs.sessionPreference(for: "session-2") == nil)
+
+        let catalog = makeControls(
+            models: ["engine-model", "manual"].map {
+                .init(id: $0, name: $0, description: nil, thoughtLevels: [], defaultThoughtLevelId: nil)
+            },
+            thoughtLevels: ["low", "xhigh"].map { .init(id: $0, name: $0, description: nil) },
+            currentModelId: "engine-model", currentThoughtLevelId: "low"
+        )
+        let host = ControlAndTranscriptStubHost()
+        host.controlsToReturn = catalog
+        host.failNextModel(.Invalid(message: "protocol session is not ready"))
+        let starting = makeSession(
+            id: "session-1", role: .l2Interactive, workspace: "dev", requestedModel: "engine-model", state: .starting
+        )
+        let session = SessionStore(overview: starting, host: host, controlPreferences: prefs, isResumedSession: true)
+        var next = starting
+        next.protocol.controls = catalog
+        session.syncOverview(next)
+        #expect(host.setModelCalls.isEmpty)
+        next.protocol.state = .ready
+        session.syncOverview(next)
+        try await waitForCondition(timeout: .seconds(10)) { session.controls.currentThoughtLevelId == "xhigh" }
+        #expect(host.setModelCalls == ["manual", "manual"])
+        #expect(host.setThoughtCalls == ["xhigh"])
+    }
+
+    @Test("Model and thought controls ignore repeat clicks and permission failures roll back in request order")
+    func controlClickAndPermissionRaces() async throws {
+        let host = ControlAndTranscriptStubHost()
+        let overview = makeSession(id: UUID().uuidString, role: .l2Interactive, workspace: "dev")
+        let suite = "anulus.control-race.test.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = EngineControlPreferences(userDefaults: defaults)
+        host.controlsToReturn = overview.protocol.controls
+        let session = SessionStore(overview: overview, host: host, controlPreferences: prefs)
+
+        session.selectModel("manual")
+        session.selectModel("other")
+        session.selectThoughtLevel("premature")
+        try await waitForCondition(timeout: .seconds(3)) { prefs.sessionPreference(for: overview.sessionId)?.modelId == "manual" }
+        #expect(host.setModelCalls == ["manual"] && host.setThoughtCalls.isEmpty)
+        session.selectThoughtLevel("xhigh")
+        session.selectThoughtLevel("low")
+        try await waitForCondition(timeout: .seconds(3)) { prefs.sessionPreference(for: overview.sessionId)?.thoughtLevelId == "xhigh" }
+        #expect(host.setThoughtCalls == ["xhigh"])
+
+        host.configurePermissionFailure(.interactive)
+        session.selectPermissionMode(.autoApprove)
+        session.selectPermissionMode(.interactive)
+        #expect(session.permissionMode == .interactive)
+        try await waitForCondition(timeout: .seconds(3)) { session.errorBanner != nil }
+        #expect(host.permissionCalls == [.autoApprove, .interactive])
+        #expect(session.permissionMode == .autoApprove)
     }
 
     // MARK: - A4 Tests
@@ -1086,12 +1371,25 @@ private final class ControlAndTranscriptStubHost: BaseStubHostHandle, @unchecked
     private var _boundedSaveResult: Result<Bool, Error> = .success(false)
     private var _controlsToReturn: SessionControlsInfo?
     private var _setModelError: Error?
+    private var nextModelError: AnulusFfiError?
     private var _failModelOnceWithTurnBusy = false
     private var _setModelCalls: [String] = []
     private var _setThoughtCalls: [String] = []
     private var _calledOnMain = false
     private var _failAllActions = false
     private var _closeCount = 0
+    private var permissionFailure: PermissionModeInfo?
+    private var _permissionCalls: [PermissionModeInfo] = []
+
+    func failNextModel(_ error: AnulusFfiError) {
+        lock.withLock { nextModelError = error }
+    }
+
+    func configurePermissionFailure(_ mode: PermissionModeInfo) {
+        lock.withLock { permissionFailure = mode }
+    }
+
+    var permissionCalls: [PermissionModeInfo] { lock.withLock { _permissionCalls } }
 
     var boundedSaveResult: Result<Bool, Error> {
         get { lock.withLock { _boundedSaveResult } }
@@ -1135,6 +1433,10 @@ private final class ControlAndTranscriptStubHost: BaseStubHostHandle, @unchecked
         try lock.withLock {
             if Thread.isMainThread { _calledOnMain = true }
             _setModelCalls.append(modelId)
+            if let error = nextModelError {
+                nextModelError = nil
+                throw error
+            }
             if _failModelOnceWithTurnBusy {
                 _failModelOnceWithTurnBusy = false
                 throw AnulusFfiError.Operation(message: "TurnBusy")
@@ -1162,6 +1464,15 @@ private final class ControlAndTranscriptStubHost: BaseStubHostHandle, @unchecked
 
     override func sessionControls(sessionId: String) throws -> SessionControlsInfo? {
         lock.withLock { _controlsToReturn }
+    }
+
+    override func setSessionPermissionMode(sessionId: String, mode: PermissionModeInfo) throws {
+        try lock.withLock {
+            _permissionCalls.append(mode)
+            if permissionFailure == mode {
+                throw AnulusFfiError.Operation(message: "Timeout")
+            }
+        }
     }
 
     override func confirmDispatch(jobId: String, allow: Bool) throws -> String {

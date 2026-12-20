@@ -6,6 +6,83 @@ import Testing
 @Suite("Offline Protocol Host End-to-End")
 @MainActor
 struct OfflineProtocolEndToEndTests {
+    @Test("Codex streams an interleaved reply and reconnects twice under the same sidebar session")
+    func interleavedCodexReconnect() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let fixture = try OfflineHostFixture(protocolKind: "codex")
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let app = AppStore(launchOptions: LaunchOptions(
+            configPath: fixture.config.path, dataDir: fixture.dataDir.path, homeDir: fixture.root.path
+        ))
+        defer { app.shutdown() }
+        app.attachOpenedHost(host, choices: try host.choices(), initialOverview: try host.overview())
+        let id = try host.openSession(request: fixture.request)
+        await app.refreshOverview()
+        app.selectSession(id)
+        let original = try #require(app.activeSession)
+        try await waitUntil(timeout: .seconds(8)) { original.isReady && original.canResumeExternal }
+        original.composerText = "DEMO_INTERLEAVED"
+        #expect(original.submitComposerPrompt())
+        try await waitUntil(timeout: .seconds(8)) {
+            if case let .assistant(turn) = original.timeline.last {
+                return !turn.isStreaming && turn.text.contains("Final result")
+            }
+            return false
+        }
+        try checkInterleavedReply(original)
+        await original.persistTranscriptNow()
+
+        original.triggerRetry()
+        try await waitUntil(timeout: .seconds(8)) {
+            app.activeSession !== original && app.activeSession?.isReady == true
+        }
+        let retried = try #require(app.activeSession)
+        try await waitUntil(timeout: .seconds(8)) { !retried.timeline.isEmpty && retried.canResumeExternal }
+        #expect(retried.sessionId == id && app.overview.sessions.map(\.sessionId) == [id])
+        try checkInterleavedReply(retried)
+
+        try host.killSession(sessionId: id)
+        try await waitUntil(timeout: .seconds(8)) { retried.exited }
+        retried.triggerResume()
+        try await waitUntil(timeout: .seconds(8)) {
+            app.activeSession !== retried && app.activeSession?.isReady == true
+        }
+        let resumed = try #require(app.activeSession)
+        #expect(resumed.sessionId == id && app.overview.sessions.map(\.sessionId) == [id])
+        try await waitUntil(timeout: .seconds(8)) { !resumed.timeline.isEmpty }
+        resumed.composerText = "DEMO_INTERLEAVED"
+        #expect(resumed.submitComposerPrompt())
+        try await waitUntil(timeout: .seconds(8)) {
+            resumed.timeline.count {
+                if case .user(_, "DEMO_INTERLEAVED") = $0 { return true }
+                return false
+            } == 2
+        }
+    }
+
+    private func checkInterleavedReply(_ session: SessionStore) throws {
+        guard case let .assistant(turn) = try #require(session.timeline.last),
+              turn.blocks.count == 5,
+              case let .traceGroup(first) = turn.blocks[0],
+              case let .text(update) = turn.blocks[1],
+              case let .subagent(agent) = turn.blocks[2],
+              case let .traceGroup(second) = turn.blocks[3],
+              case let .text(conclusion) = turn.blocks[4] else {
+            Issue.record("Unexpected interleaved reply")
+            return
+        }
+        #expect(first.steps.map(\.title) == ["Read input"])
+        #expect(update.text == "Input loaded.")
+        #expect(agent.title.hasPrefix("Subagent spawn") && agent.subagent.prompt == "Check the result")
+        #expect(second.steps.map(\.title) == ["Verify output"])
+        #expect(conclusion.text == "Final result.")
+        if turn.turnId != nil {
+            #expect(session.planChecklist?.completedCount == 1)
+            #expect(session.planChecklist?.currentStep?.content == "Verify output")
+        }
+    }
+
     @Test("Live Codex tool titles and output reach the chat timeline")
     func liveCodexToolTimeline() async throws {
         TestWindowSupport.ensureBackgroundHost()
@@ -47,9 +124,12 @@ struct OfflineProtocolEndToEndTests {
         if let path = ProcessInfo.processInfo.environment["ANULUS_CODEX_TIMELINE_SNAPSHOT"] {
             let window = mountTestWindow(CenterPaneView(store: app))
             defer { window.close() }
-            if !observed.traceExpanded { session.toggleTraceGroup(turnItemId: observed.id) }
-            for step in observed.steps {
-                session.toggleTraceStep(turnItemId: observed.id, stepId: step.id)
+            for block in observed.blocks {
+                guard case let .traceGroup(group) = block else { continue }
+                if !group.expanded { session.toggleTraceGroup(turnItemId: observed.id, groupId: group.id) }
+                for step in group.steps {
+                    session.toggleTraceStep(turnItemId: observed.id, groupId: group.id, stepId: step.id)
+                }
             }
             await pumpTestWindow(window)
             try await SnapshotRunner.captureWindowComposite(window: window, to: path)
@@ -96,7 +176,10 @@ struct OfflineProtocolEndToEndTests {
                     return !model.isStreaming
                         && model.text.contains("架构摘要")
                         && model.steps.count >= 3
-                        && !model.traceExpanded
+                        && model.blocks.allSatisfy {
+                            if case let .traceGroup(group) = $0 { return !group.expanded }
+                            return true
+                        }
                 }
                 return false
             }
@@ -329,6 +412,7 @@ private final class OfflineHostFixture {
         )
         try mockSrc
             .replacingOccurrences(of: "EXAMPLE_ENGINE_VALUE", with: "EXAMPLE_API_KEY")
+            .replacingOccurrences(of: #"    elif text == "DEMO_CODEX_TOOLS" and not ACP:"#, with: Self.codexTimelineFixture)
             .write(to: mockDst, atomically: true, encoding: .utf8)
 
         let runner = root.appending(path: "bin/example-agent")
@@ -376,6 +460,34 @@ private final class OfflineHostFixture {
         """
         try Data(toml.utf8).write(to: config)
     }
+
+    private static let codexTimelineFixture = """
+        elif text == "DEMO_INTERLEAVED" and not ACP:
+            codex("item/started", item={
+                "id": "input", "type": "commandExecution", "command": "Read input", "status": "inProgress"
+            })
+            codex("item/agentMessage/delta", itemId="intro", delta="Input loaded.")
+            codex("item/completed", item={
+                "id": "helper", "type": "collabAgentToolCall", "tool": "spawnAgent",
+                "status": "completed", "prompt": "Check the result", "role": "reviewer",
+                "agentsStates": {"reviewer": {"status": "completed", "message": "Looks good"}}
+            })
+            codex("item/completed", item={
+                "id": "output", "type": "commandExecution", "command": "Verify output",
+                "status": "completed", "aggregatedOutput": "All checks pass"
+            })
+            codex("turn/plan/updated", plan=[
+                {"step": "Read input", "status": "completed"},
+                {"step": "Verify output", "status": "inProgress"}
+            ])
+            codex("item/agentMessage/delta", itemId="final", delta="Final")
+            codex("item/completed", item={
+                "id": "input", "type": "commandExecution", "command": "Read input",
+                "status": "completed", "aggregatedOutput": "Read"
+            })
+            codex("item/agentMessage/delta", itemId="final", delta=" result.")
+        elif text == "DEMO_CODEX_TOOLS" and not ACP:
+    """
 
     func open() throws -> AnulusHostHandle {
         try AnulusHostHandle.open(

@@ -18,6 +18,13 @@ public enum TraceStepModel: Identifiable, Equatable, Sendable {
         }
     }
 
+    var title: String {
+        switch self {
+        case .thought: L10n.string("chat.thought.label")
+        case let .tool(step): step.title
+        }
+    }
+
     public struct ThoughtStep: Equatable, Sendable {
         public let id: UUID
         public let itemId: UInt64
@@ -106,14 +113,103 @@ public struct ApprovalRowModel: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct TraceGroupModel: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var steps: [TraceStepModel]
+    public var expanded: Bool
+    public var userToggled: Bool
+    public var isActive: Bool
+
+    public init(
+        id: UUID = UUID(), steps: [TraceStepModel] = [], expanded: Bool = true,
+        userToggled: Bool = false, isActive: Bool = true
+    ) {
+        self.id = id
+        self.steps = steps
+        self.expanded = expanded
+        self.userToggled = userToggled
+        self.isActive = isActive
+    }
+
+    var showsGroupHeader: Bool { steps.count > 1 }
+
+    var summaryText: String {
+        if isActive, let latest = steps.last {
+            return L10n.format("chat.trace.running_step", latest.title)
+        }
+        return L10n.format("chat.trace.completed_steps", Int64(steps.count))
+    }
+}
+
+public struct SubagentCardModel: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var tool: TraceStepModel.ToolStep
+    public var subagent: SubagentInfo
+
+    public init(id: UUID = UUID(), tool: TraceStepModel.ToolStep, subagent: SubagentInfo) {
+        self.id = id
+        self.tool = tool
+        self.subagent = subagent
+    }
+
+    var title: String {
+        Self.nonblank(subagent.role) ?? Self.nonblank(subagent.agentType) ?? tool.title
+    }
+
+    var status: String? {
+        Self.nonblank(subagent.agentStatus) ?? Self.nonblank(tool.status)
+    }
+
+    private static func nonblank(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+}
+
+public struct TextSegmentModel: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let itemId: UInt64
+    public var text: String
+
+    public init(id: UUID = UUID(), itemId: UInt64, text: String) {
+        self.id = id
+        self.itemId = itemId
+        self.text = text
+    }
+}
+
+public enum TurnBlock: Identifiable, Equatable, Sendable {
+    case traceGroup(TraceGroupModel)
+    case subagent(SubagentCardModel)
+    case approval(ApprovalRowModel)
+    case text(TextSegmentModel)
+
+    public var id: String {
+        switch self {
+        case let .traceGroup(group): "trace-\(group.id)"
+        case let .subagent(card): "agent-\(card.id)"
+        case let .approval(row): "approval-\(row.id)"
+        case let .text(segment): "text-\(segment.id)"
+        }
+    }
+
+    var approval: ApprovalRowModel? {
+        if case let .approval(row) = self { return row }
+        return nil
+    }
+
+    var traceGroup: TraceGroupModel? {
+        if case let .traceGroup(group) = self { return group }
+        return nil
+    }
+}
+
 public struct AssistantTurnModel: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let turnId: UInt64?
-    public var text: String
-    public var steps: [TraceStepModel]
-    public var traceExpanded: Bool
-    public var traceUserToggled: Bool
-    public var approvals: [ApprovalRowModel]
+    public var blocks: [TurnBlock]
     public var isStreaming: Bool
     public var status: TurnStatusInfo
     public var resolvedModel: String?
@@ -122,11 +218,7 @@ public struct AssistantTurnModel: Identifiable, Equatable, Sendable {
     public init(
         id: UUID = UUID(),
         turnId: UInt64?,
-        text: String = "",
-        steps: [TraceStepModel] = [],
-        traceExpanded: Bool = true,
-        traceUserToggled: Bool = false,
-        approvals: [ApprovalRowModel] = [],
+        blocks: [TurnBlock] = [],
         isStreaming: Bool = true,
         status: TurnStatusInfo = .completed,
         resolvedModel: String? = nil,
@@ -134,32 +226,181 @@ public struct AssistantTurnModel: Identifiable, Equatable, Sendable {
     ) {
         self.id = id
         self.turnId = turnId
-        self.text = text
-        self.steps = steps
-        self.traceExpanded = traceExpanded
-        self.traceUserToggled = traceUserToggled
-        self.approvals = approvals
+        self.blocks = blocks
         self.isStreaming = isStreaming
         self.status = status
         self.resolvedModel = resolvedModel
         self.usage = usage
     }
 
+    public var text: String {
+        blocks.compactMap {
+            if case let .text(segment) = $0 { return segment.text }
+            return nil
+        }.joined(separator: "\n\n")
+    }
+
+    public var steps: [TraceStepModel] {
+        blocks.compactMap(\.traceGroup).flatMap(\.steps)
+    }
+
+    public var approvals: [ApprovalRowModel] { blocks.compactMap(\.approval) }
+
     public var hasVisibleContent: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !steps.isEmpty
-            || !approvals.isEmpty
+        blocks.contains { block in
+            if case let .text(segment) = block {
+                return !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return true
+        }
     }
 
     public var shouldPersistInTranscript: Bool {
         hasVisibleContent || (!isStreaming && (status == .failed || status == .cancelled))
     }
 
-    public var traceSummaryText: String {
-        if isStreaming {
-            return L10n.string("chat.trace.running")
+    mutating func sealTraceGroup() {
+        guard case var .traceGroup(group) = blocks.last, group.isActive else { return }
+        group.isActive = false
+        if !group.userToggled { group.expanded = false }
+        blocks[blocks.count - 1] = .traceGroup(group)
+    }
+
+    mutating func appendBlock(_ block: TurnBlock) {
+        sealTraceGroup()
+        blocks.append(block)
+    }
+
+    mutating func appendTraceStep(_ step: TraceStepModel) {
+        if case var .traceGroup(group) = blocks.last, group.isActive {
+            group.steps.append(step)
+            blocks[blocks.count - 1] = .traceGroup(group)
+        } else {
+            blocks.append(.traceGroup(.init(steps: [step])))
         }
-        return L10n.format("chat.trace.completed_steps", Int64(steps.count))
+    }
+
+    mutating func appendText(itemId: UInt64, text: String) {
+        sealTraceGroup()
+        if let index = blocks.lastIndex(where: {
+            if case let .text(segment) = $0 { return segment.itemId == itemId }
+            return false
+        }), case var .text(segment) = blocks[index] {
+            segment.text.append(text)
+            blocks[index] = .text(segment)
+        } else {
+            appendBlock(.text(.init(itemId: itemId, text: text)))
+        }
+    }
+
+    mutating func appendThought(itemId: UInt64, text: String) {
+        if case var .traceGroup(group) = blocks.last, group.isActive,
+           case var .thought(step) = group.steps.last, step.itemId == itemId {
+            step.text.append(text)
+            group.steps[group.steps.count - 1] = .thought(step)
+            blocks[blocks.count - 1] = .traceGroup(group)
+        } else {
+            appendTraceStep(.thought(.init(itemId: itemId, text: text)))
+        }
+    }
+
+    mutating func updateTool(_ update: ToolUpdateInfo, output: String) {
+        func merge(into tool: inout TraceStepModel.ToolStep) {
+            if let title = update.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                tool.title = title
+            }
+            if let kind = update.kind { tool.kind = kind }
+            if let status = update.status { tool.status = status }
+            if !output.isEmpty { tool.output = output }
+        }
+
+        for index in blocks.indices {
+            switch blocks[index] {
+            case var .subagent(card) where card.tool.itemId == update.itemId:
+                merge(into: &card.tool)
+                if let meta = update.subagent {
+                    card.subagent = SubagentInfo(
+                        action: meta.action.isEmpty ? card.subagent.action : meta.action,
+                        role: meta.role ?? card.subagent.role,
+                        agentType: meta.agentType ?? card.subagent.agentType,
+                        agentId: meta.agentId ?? card.subagent.agentId,
+                        prompt: meta.prompt ?? card.subagent.prompt,
+                        agentStatus: meta.agentStatus ?? update.status ?? card.subagent.agentStatus
+                    )
+                } else if let status = update.status {
+                    card.subagent.agentStatus = status
+                }
+                blocks[index] = .subagent(card)
+                return
+            case var .traceGroup(group):
+                guard let stepIndex = group.steps.firstIndex(where: { step in
+                    if case let .tool(tool) = step { return tool.itemId == update.itemId }
+                    return false
+                }), case var .tool(tool) = group.steps[stepIndex] else { continue }
+                merge(into: &tool)
+                if let meta = update.subagent {
+                    let card = TurnBlock.subagent(.init(tool: tool, subagent: meta))
+                    let before = Array(group.steps.prefix(stepIndex))
+                    let after = Array(group.steps.dropFirst(stepIndex + 1))
+                    var replacement: [TurnBlock] = []
+                    if !before.isEmpty {
+                        replacement.append(.traceGroup(.init(
+                            id: group.id, steps: before, expanded: group.userToggled && group.expanded,
+                            userToggled: group.userToggled, isActive: false
+                        )))
+                    }
+                    replacement.append(card)
+                    if !after.isEmpty {
+                        group = .init(
+                            id: before.isEmpty ? group.id : UUID(), steps: after, expanded: group.expanded,
+                            userToggled: group.userToggled, isActive: group.isActive
+                        )
+                        replacement.append(.traceGroup(group))
+                    }
+                    blocks.replaceSubrange(index...index, with: replacement)
+                } else {
+                    group.steps[stepIndex] = .tool(tool)
+                    blocks[index] = .traceGroup(group)
+                }
+                return
+            default:
+                continue
+            }
+        }
+        let tool = TraceStepModel.ToolStep(
+            itemId: update.itemId,
+            title: Self.toolTitle(update.title, kind: update.kind),
+            kind: update.kind, status: update.status, output: output
+        )
+        if let meta = update.subagent {
+            appendBlock(.subagent(.init(tool: tool, subagent: meta)))
+        } else {
+            appendTraceStep(.tool(tool))
+        }
+    }
+
+    static func toolTitle(_ title: String?, kind: String?) -> String {
+        for candidate in [title, kind] {
+            if let value = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+        }
+        return L10n.string("chat.tool.default")
+    }
+
+    func isStreamingText(_ segment: TextSegmentModel) -> Bool {
+        guard isStreaming, case let .text(last) = blocks.last else { return false }
+        return segment.id == last.id
+    }
+
+    func approvalIndex(_ id: UInt64) -> Int? {
+        blocks.firstIndex { $0.approval?.approvalId == id }
+    }
+
+    mutating func mutateApproval(at index: Int, _ update: (inout ApprovalRowModel) -> Void) {
+        guard case var .approval(row) = blocks[index] else { return }
+        update(&row)
+        blocks[index] = .approval(row)
     }
 
     public func footerMeta(engineName: String, isReadOnlyVerify: Bool) -> String {
@@ -192,6 +433,95 @@ public struct AssistantTurnModel: Identifiable, Equatable, Sendable {
         }
         return parts.joined(separator: " · ")
     }
+}
+
+public struct PlanChecklistModel: Equatable, Sendable {
+    public let turnId: UInt64
+    public let explanation: String?
+    public let entries: [PlanEntryInfo]
+
+    var completedCount: Int { entries.count { $0.status == .completed } }
+    var currentStep: PlanEntryInfo? { entries.first { $0.status == .inProgress } }
+}
+
+// Each ordered segment is a standard v1 assistant entry. Optional fields let the
+// macOS reader reassemble a turn while older readers can still display every segment.
+private struct TranscriptBlockMetadata: Codable, Sendable {
+    var turn: UUID
+    var traceGroup: UUID?
+    var textItem: UInt64?
+    var subagent: SavedSubagent?
+    var unfinished: Bool?
+
+    struct SavedSubagent: Codable, Sendable {
+        let action: String
+        let role: String?
+        let agentType: String?
+        let agentId: String?
+        let prompt: String?
+        let agentStatus: String?
+
+        init(_ info: SubagentInfo) {
+            action = info.action
+            role = info.role
+            agentType = info.agentType
+            agentId = info.agentId
+            prompt = info.prompt
+            agentStatus = info.agentStatus
+        }
+
+        var info: SubagentInfo {
+            .init(action: action, role: role, agentType: agentType, agentId: agentId,
+                  prompt: prompt, agentStatus: agentStatus)
+        }
+    }
+
+    static func read(from raw: String, count: Int) -> [Self?] {
+        let fallback = Array<Self?>(repeating: nil, count: count)
+        guard let root = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              let entries = root["entries"] as? [Any] else { return fallback }
+        let decoder = JSONDecoder()
+        let metadata: [Self?] = entries.compactMap { rawEntry -> (Self?)? in
+            guard let entry = rawEntry as? [String: Any] else { return nil }
+            switch entry["kind"] as? String {
+            case "user":
+                return entry["text"] is String ? .some(nil) : nil
+            case "governance":
+                return entry["origin"] is String && entry["text"] is String ? .some(nil) : nil
+            case "assistant":
+                guard let value = entry["macosBlock"],
+                      let data = try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed)
+                else { return .some(nil) }
+                return .some(try? decoder.decode(Self.self, from: data))
+            default:
+                return nil
+            }
+        }
+        return metadata.count == count ? metadata : fallback
+    }
+
+    static func encode(_ segments: [TranscriptSegment]) -> String {
+        let raw = encodeTranscriptJson(entries: segments.map(\.entry))
+        guard segments.contains(where: { $0.metadata != nil }),
+              var root = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              var entries = root["entries"] as? [[String: Any]], entries.count == segments.count else { return raw }
+        let encoder = JSONEncoder()
+        for index in entries.indices {
+            if let metadata = segments[index].metadata,
+               let data = try? encoder.encode(metadata),
+               let object = try? JSONSerialization.jsonObject(with: data) {
+                entries[index]["macosBlock"] = object
+            }
+        }
+        root["entries"] = entries
+        guard let data = try? JSONSerialization.data(withJSONObject: root, options: .sortedKeys) else { return raw }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+private struct TranscriptSegment: Sendable {
+    var entry: TranscriptEntryInfo
+    var metadata: TranscriptBlockMetadata?
 }
 
 public enum ChatTimelineItem: Identifiable, Equatable, Sendable {
@@ -302,6 +632,8 @@ public final class SessionStore {
     public var hadRetryableError: Bool = false
     public var transcriptTruncated: Bool = false
     public var sessionUsage: TurnUsageInfo?
+    public private(set) var planChecklist: PlanChecklistModel?
+    public var planChecklistExpanded = false
 
     public var forceScrollToBottomCounter: Int = 0
     public var softScrollToBottomCounter: Int = 0
@@ -319,11 +651,13 @@ public final class SessionStore {
     private var turnIndexById: [UInt64: UUID] = [:]
     private var appliedSubmittedTurnIds: Set<UInt64> = []
     private var completedTurnIds: Set<UInt64> = []
+    private var latestTurnId: UInt64?
     private var completedExitedAttach = false
     internal private(set) var overviewSyncCount: Int = 0
     private var pendingUsageByTurn: [UInt64: TurnUsageInfo] = [:]
-    private var hiddenAutoApprovals: [UInt64: (turnId: UInt64, row: ApprovalRowModel)] = [:]
+    private var hiddenAutoApprovals: [UInt64: (turnId: UInt64, row: ApprovalRowModel, afterBlock: String?)] = [:]
     private var restoredHistory: Bool = false
+    private var unfinishedRestoredTurns: Set<UUID> = []
     private var replayChecked: Bool = false
     private var titleUpdatedFromUser: Bool = false
     private var userSelectedControlsInSession: Bool = false
@@ -331,7 +665,13 @@ public final class SessionStore {
     private var pendingDeferredControlRestore: Bool = false
     private var restoringControlsInFlight: Bool = false
     private var turnFinishedDuringControlRestore: Bool = false
+    private var deferredReadyRetryUsed = false
     private var controlRestoreTask: Task<Void, Never>?
+    private var controlSelectionTask: Task<Void, Never>?
+    private var permissionTask: Task<Void, Never>?
+    private var permissionSequence: UInt64 = 0
+    private var confirmedPermissionMode: PermissionModeInfo
+    private var isTornDown = false
     private(set) var transcriptDirty = false
     private var transcriptRevision: UInt64 = 0
     private var savedTranscriptRevision: UInt64?
@@ -357,6 +697,7 @@ public final class SessionStore {
         self.controls = overview.protocol.controls
         self.fallbackModel = overview.model ?? overview.requestedModel
         self.permissionMode = overview.protocol.permissionMode
+        self.confirmedPermissionMode = overview.protocol.permissionMode
         self.permissionLocked = overview.protocol.permissionLocked
         self.canSwitchPermissionLive = overview.protocol.canSwitchPermissionLive
         self.sessionState = overview.protocol.state
@@ -442,6 +783,7 @@ public final class SessionStore {
     /// Loads saved local transcript, subscribes to live event stream, and starts background polling.
     public func attachIfNeeded() {
         guard pollTask == nil, !completedExitedAttach, let host else { return }
+        isTornDown = false
         pollGeneration += 1
         let generation = pollGeneration
         let sid = sessionId
@@ -469,9 +811,7 @@ public final class SessionStore {
             if let savedJSON, !savedJSON.isEmpty, self?.restoredHistory == false {
                 _ = self?.restoreFromTranscriptJSON(savedJSON)
             }
-            for event in stream.initialEvents() {
-                self?.applyEvent(event)
-            }
+            self?.applyInitialEvents(stream.initialEvents())
             if self?.isReady == true {
                 await self?.checkReplayedEntriesIfNeeded()
                 self?.maybeRestorePreferredControls()
@@ -492,18 +832,28 @@ public final class SessionStore {
 
     @discardableResult
     public func teardown() -> Task<Void, Never>? {
+        isTornDown = true
         modelPopoverPresented = false
         permissionPopoverPresented = false
         pollGeneration += 1
         pollTask?.cancel()
         pollTask = nil
-        controlRestoreTask?.cancel()
+        let controlTasks = [controlRestoreTask, controlSelectionTask, permissionTask].compactMap { $0 }
+        for task in controlTasks { task.cancel() }
         controlRestoreTask = nil
+        controlSelectionTask = nil
+        permissionTask = nil
+        permissionMode = confirmedPermissionMode
         restoringControlsInFlight = false
         turnFinishedDuringControlRestore = false
         stream?.closeStream()
         stream = nil
-        return enqueueTranscriptWrite()
+        let write = enqueueTranscriptWrite()
+        guard !controlTasks.isEmpty else { return write }
+        return Task {
+            for task in controlTasks { await task.value }
+            await write?.value
+        }
     }
 
     public func syncOverview(_ next: SessionOverviewInfo) {
@@ -527,8 +877,12 @@ public final class SessionStore {
         if controls != next.protocol.controls {
             self.controls = next.protocol.controls
         }
-        if self.permissionMode != next.protocol.permissionMode {
-            self.permissionMode = next.protocol.permissionMode
+        if permissionTask == nil {
+            confirmedPermissionMode = next.protocol.permissionMode
+            if permissionMode != confirmedPermissionMode {
+                permissionMode = confirmedPermissionMode
+                if permissionMode != .autoApprove { revealHiddenAutoApprovals() }
+            }
         }
         let nextLocked = next.protocol.permissionLocked
         if self.permissionLocked != nextLocked {
@@ -554,9 +908,7 @@ public final class SessionStore {
         if let exit = next.protocol.exit, !exited {
             markExited(code: exit.exitCode, signal: exit.signal, requested: false)
         }
-        if !exited && (!controls.models.isEmpty || !controls.thoughtLevels.isEmpty) {
-            maybeRestorePreferredControls()
-        }
+        maybeRestorePreferredControls()
     }
 
     @discardableResult
@@ -566,7 +918,7 @@ public final class SessionStore {
             transcriptTruncated = true
         }
         guard !parsed.isEmpty else { return false }
-        appendRestoredEntries(parsed, prepend: false)
+        appendRestoredEntries(parsed, metadata: TranscriptBlockMetadata.read(from: raw, count: parsed.count))
         restoredHistory = true
         forceScrollToBottomCounter += 1
         return true
@@ -575,10 +927,46 @@ public final class SessionStore {
     @discardableResult
     public func applyReplayedEntries(_ entries: [ReplayedEntryInfo]) -> Bool {
         guard !restoredHistory, !entries.isEmpty else { return false }
-        let json = transcriptFromReplayedEntries(entries: entries)
-        let parsed = parseTranscriptJson(raw: json)
-        guard !parsed.isEmpty else { return false }
-        appendRestoredEntries(parsed, prepend: true)
+        var projected: [ChatTimelineItem] = []
+        var turn = AssistantTurnModel(turnId: nil)
+        var itemIds: [String: UInt64] = [:]
+        for entry in entries {
+            if entry.kind == .userMessage {
+                if turn.hasVisibleContent {
+                    turn.sealTraceGroup()
+                    turn.isStreaming = false
+                    projected.append(.assistant(turn))
+                    turn = AssistantTurnModel(turnId: nil)
+                    itemIds.removeAll()
+                }
+                if let text = entry.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    projected.append(.user(id: UUID(), text: text))
+                }
+                continue
+            }
+            let itemId = itemIds[entry.id] ?? makeSyntheticItemId()
+            itemIds[entry.id] = itemId
+            switch entry.kind {
+            case .agentMessage:
+                if let text = entry.text, !text.isEmpty { turn.appendText(itemId: itemId, text: text) }
+            case .agentThought:
+                if let text = entry.text, !text.isEmpty { turn.appendThought(itemId: itemId, text: text) }
+            case .tool:
+                turn.updateTool(ToolUpdateInfo(
+                    turnId: 0, itemId: itemId, kind: entry.toolKind, title: entry.title,
+                    status: entry.status, structuredContent: [], content: entry.content, subagent: entry.subagent
+                ), output: Self.formatToolOutput(content: entry.content, structuredContent: []))
+            case .userMessage:
+                break
+            }
+        }
+        if turn.hasVisibleContent {
+            turn.sealTraceGroup()
+            turn.isStreaming = false
+            projected.append(.assistant(turn))
+        }
+        guard !projected.isEmpty else { return false }
+        timeline.insert(contentsOf: projected, at: 0)
         restoredHistory = true
         markTranscriptDirty()
         enqueueTranscriptWrite()
@@ -598,62 +986,135 @@ public final class SessionStore {
         }
     }
 
-    private func appendRestoredEntries(_ entries: [TranscriptEntryInfo], prepend: Bool) {
-        var projected: [ChatTimelineItem] = []
-        projected.reserveCapacity(entries.count)
-        for entry in entries {
+    private func makeSyntheticItemId() -> UInt64 {
+        nextSyntheticItemId += 1
+        return nextSyntheticItemId
+    }
+
+    private func appendRestoredEntries(_ entries: [TranscriptEntryInfo], metadata: [TranscriptBlockMetadata?]) {
+        var previousTurn: UUID?
+        for (index, entry) in entries.enumerated() {
+            let meta = metadata[index]
+            defer { previousTurn = meta?.turn }
             switch entry {
             case let .user(text):
-                projected.append(.user(id: UUID(), text: text))
+                timeline.append(.user(id: UUID(), text: text))
             case let .governance(origin, text):
-                projected.append(.governance(id: UUID(), origin: origin, text: text, expanded: false))
+                timeline.append(.governance(id: UUID(), origin: origin, text: text, expanded: false))
             case let .assistant(info):
+                if let meta, meta.unfinished == true { unfinishedRestoredTurns.insert(meta.turn) }
+                var turn = AssistantTurnModel(
+                    id: meta?.turn ?? UUID(), turnId: nil, isStreaming: false,
+                    status: info.status, resolvedModel: info.model, usage: info.usage
+                )
+                let extendsTurn = meta != nil && previousTurn == meta?.turn
+                if extendsTurn, case let .assistant(previous) = timeline.last {
+                    turn = previous
+                    turn.status = info.status
+                    turn.resolvedModel = info.model ?? turn.resolvedModel
+                    turn.usage = info.usage ?? turn.usage
+                }
                 var steps: [TraceStepModel] = []
                 for thought in info.thoughts {
-                    nextSyntheticItemId += 1
-                    steps.append(.thought(.init(itemId: nextSyntheticItemId, text: thought, expanded: false)))
+                    steps.append(.thought(.init(itemId: makeSyntheticItemId(), text: thought)))
                 }
                 for tool in info.tools {
-                    nextSyntheticItemId += 1
-                    let title = tool.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let display = (title?.isEmpty == false ? title! : (tool.kind ?? L10n.string("chat.tool.default")))
-                    steps.append(.tool(.init(
-                        itemId: nextSyntheticItemId,
-                        title: display,
-                        kind: tool.kind,
-                        status: tool.status,
-                        output: tool.output ?? "",
-                        expanded: false
-                    )))
+                    let model = TraceStepModel.ToolStep(
+                        itemId: makeSyntheticItemId(),
+                        title: AssistantTurnModel.toolTitle(tool.title, kind: tool.kind),
+                        kind: tool.kind, status: tool.status, output: tool.output ?? ""
+                    )
+                    if let subagent = meta?.subagent?.info {
+                        turn.blocks.append(.subagent(.init(tool: model, subagent: subagent)))
+                    } else {
+                        steps.append(.tool(model))
+                    }
                 }
-                let approvals: [ApprovalRowModel] = info.approvals.enumerated().map { idx, appr in
-                    ApprovalRowModel(
-                        approvalId: UInt64(9_000_000 + idx),
+                if !steps.isEmpty {
+                    if let groupId = meta?.traceGroup,
+                       case var .traceGroup(group) = turn.blocks.last, group.id == groupId {
+                        group.steps.append(contentsOf: steps)
+                        turn.blocks[turn.blocks.count - 1] = .traceGroup(group)
+                    } else {
+                        turn.blocks.append(.traceGroup(.init(
+                            id: meta?.traceGroup ?? UUID(), steps: steps, expanded: false, isActive: false
+                        )))
+                    }
+                }
+                for appr in info.approvals {
+                    turn.blocks.append(.approval(ApprovalRowModel(
+                        approvalId: makeSyntheticItemId(),
                         title: appr.title,
                         offersAllowAlways: false,
                         decisionSent: true,
                         disposition: appr.disposition
-                    )
+                    )))
                 }
-                let turn = AssistantTurnModel(
-                    turnId: nil,
-                    text: info.text,
-                    steps: steps,
-                    traceExpanded: false,
-                    traceUserToggled: false,
-                    approvals: approvals,
-                    isStreaming: false,
-                    status: info.status,
-                    resolvedModel: info.model,
-                    usage: info.usage
-                )
-                projected.append(.assistant(turn))
+                if !info.text.isEmpty {
+                    turn.blocks.append(.text(.init(itemId: meta?.textItem ?? makeSyntheticItemId(), text: info.text)))
+                }
+                if extendsTurn {
+                    timeline[timeline.count - 1] = .assistant(turn)
+                } else {
+                    timeline.append(.assistant(turn))
+                }
             }
         }
-        if prepend {
-            timeline.insert(contentsOf: projected, at: 0)
-        } else {
-            timeline.append(contentsOf: projected)
+    }
+
+    // Match only the overlap between the restored tail and the subscription's initial history.
+    func applyInitialEvents(_ events: [HostSessionEventInfo]) {
+        struct Submission: Equatable {
+            let origin: TurnOriginInfo
+            let text: String
+        }
+        let stored: [(submission: Submission, reply: AssistantTurnModel?)] = timeline.indices.compactMap { index in
+            let submission: Submission
+            switch timeline[index] {
+            case let .user(_, text): submission = .init(origin: .user, text: text)
+            case let .governance(_, origin, text, _): submission = .init(origin: origin, text: text)
+            case .assistant: return nil
+            }
+            let next = index + 1
+            let reply: AssistantTurnModel?
+            if next < timeline.count, case let .assistant(model) = timeline[next] {
+                reply = model
+            } else {
+                reply = nil
+            }
+            return (submission, reply)
+        }
+        let backlog: [(id: UInt64, submission: Submission)] = events.compactMap { event in
+            guard case let .turnSubmitted(id, text, origin) = event else { return nil }
+            return (id, .init(origin: origin, text: text))
+        }
+        var duplicateApprovals: Set<UInt64> = []
+        if restoredHistory && !isResumedSession {
+            var overlap = min(stored.count, backlog.count)
+            while overlap > 0,
+                  !stored.suffix(overlap).map(\.submission).elementsEqual(backlog.prefix(overlap).map(\.submission)) {
+                overlap -= 1
+            }
+            for (saved, replayed) in zip(stored.suffix(overlap), backlog) {
+                appliedSubmittedTurnIds.insert(replayed.id)
+                guard let reply = saved.reply else { continue }
+                if unfinishedRestoredTurns.contains(reply.id),
+                   let index = timeline.firstIndex(where: { $0.id == reply.id }) {
+                    timeline[index] = .assistant(.init(id: reply.id, turnId: replayed.id))
+                    turnIndexById[replayed.id] = reply.id
+                } else {
+                    completedTurnIds.insert(replayed.id)
+                }
+            }
+        }
+        unfinishedRestoredTurns.removeAll()
+        for event in events {
+            if case let .approvalRequested(request) = event, completedTurnIds.contains(request.turnId) {
+                duplicateApprovals.insert(request.id)
+                continue
+            }
+            if case let .approvalResolved(id, _) = event, duplicateApprovals.contains(id) { continue }
+            applyEvent(event)
         }
     }
 
@@ -665,31 +1126,11 @@ public final class SessionStore {
 
         case let .turnSubmitted(turnId, text, origin):
             guard appliedSubmittedTurnIds.insert(turnId).inserted else { return }
+            beginPlanTurn(turnId)
             if origin == .user {
-                // Deduplicate identical trailing user entry when replaying initial events right after transcript load.
-                let alreadyRestored = restoredHistory && timeline.contains {
-                    if case let .user(_, existing) = $0 { return existing == text }
-                    return false
-                }
-                if case let .user(_, existing) = timeline.last, existing == text {
-                    // Already restored from local transcript.
-                } else if !alreadyRestored {
-                    timeline.append(.user(id: UUID(), text: text))
-                }
+                timeline.append(.user(id: UUID(), text: text))
             } else {
-                let alreadyRestored = restoredHistory && timeline.contains {
-                    if case let .governance(_, existingOrigin, existingText, _) = $0 {
-                        return existingOrigin == origin && existingText == text
-                    }
-                    return false
-                }
-                if case let .governance(_, existingOrigin, existingText, _) = timeline.last,
-                   existingOrigin == origin,
-                   existingText == text {
-                    // Already restored.
-                } else if !alreadyRestored {
-                    timeline.append(.governance(id: UUID(), origin: origin, text: text, expanded: false))
-                }
+                timeline.append(.governance(id: UUID(), origin: origin, text: text, expanded: false))
             }
             _ = ensureAssistantTurn(turnId: turnId)
             sessionState = .running
@@ -719,15 +1160,16 @@ public final class SessionStore {
 
         case let .turnStarted(turnId):
             guard !completedTurnIds.contains(turnId) else { return }
+            beginPlanTurn(turnId)
             _ = ensureAssistantTurn(turnId: turnId)
             sessionState = .running
             onActivityStateChanged?()
             softScrollToBottomCounter += 1
 
-        case let .textDelta(turnId, _, text):
-            guard !completedTurnIds.contains(turnId) else { return }
+        case let .textDelta(turnId, itemId, text):
+            guard !completedTurnIds.contains(turnId), !text.isEmpty else { return }
             mutateAssistantTurn(turnId: turnId) { model in
-                model.text.append(text)
+                model.appendText(itemId: itemId, text: text)
             }
             markTranscriptDirty()
             softScrollToBottomCounter += 1
@@ -735,18 +1177,20 @@ public final class SessionStore {
         case let .thoughtDelta(turnId, itemId, text):
             guard !completedTurnIds.contains(turnId), !text.isEmpty else { return }
             mutateAssistantTurn(turnId: turnId) { model in
-                if case var .thought(step) = model.steps.last, step.itemId == itemId {
-                    step.text.append(text)
-                    model.steps[model.steps.count - 1] = .thought(step)
-                } else {
-                    model.steps.append(.thought(.init(itemId: itemId, text: text, expanded: false)))
-                }
+                model.appendThought(itemId: itemId, text: text)
             }
             markTranscriptDirty()
             softScrollToBottomCounter += 1
 
-        case .planUpdated:
-            break
+        case let .planUpdated(turnId, explanation, entries):
+            guard !exited, latestTurnId.map({ turnId >= $0 }) ?? true else { return }
+            beginPlanTurn(turnId)
+            if entries.isEmpty {
+                planChecklist = nil
+                planChecklistExpanded = false
+            } else {
+                planChecklist = .init(turnId: turnId, explanation: explanation, entries: entries)
+            }
 
         case let .toolUpdated(update):
             guard !completedTurnIds.contains(update.turnId) else { return }
@@ -754,37 +1198,8 @@ public final class SessionStore {
                 content: update.content,
                 structuredContent: update.structuredContent
             )
-            let resolvedTitle: String = {
-                if let raw = update.title?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                    return raw
-                }
-                if let kind = update.kind?.trimmingCharacters(in: .whitespacesAndNewlines), !kind.isEmpty {
-                    return kind
-                }
-                return L10n.string("chat.tool.default")
-            }()
             mutateAssistantTurn(turnId: update.turnId) { model in
-                if let idx = model.steps.firstIndex(where: {
-                    if case let .tool(step) = $0 { return step.itemId == update.itemId }
-                    return false
-                }), case var .tool(step) = model.steps[idx] {
-                    if let title = update.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-                        step.title = title
-                    }
-                    if let kind = update.kind { step.kind = kind }
-                    if let status = update.status { step.status = status }
-                    if !formattedOutput.isEmpty { step.output = formattedOutput }
-                    model.steps[idx] = .tool(step)
-                } else {
-                    model.steps.append(.tool(.init(
-                        itemId: update.itemId,
-                        title: resolvedTitle,
-                        kind: update.kind,
-                        status: update.status,
-                        output: formattedOutput,
-                        expanded: false
-                    )))
-                }
+                model.updateTool(update, output: formattedOutput)
             }
             markTranscriptDirty()
             softScrollToBottomCounter += 1
@@ -801,13 +1216,20 @@ public final class SessionStore {
                 offersAllowAlways: offersAlways
             )
             if permissionMode == .autoApprove && offersOnce {
-                hiddenAutoApprovals[request.id] = (turnId: request.turnId, row: row)
+                let anchor = timeline.first(where: { $0.id == turnIndexById[request.turnId] })
+                let lastBlock: String?
+                if case let .assistant(model) = anchor {
+                    lastBlock = model.blocks.last?.id
+                } else {
+                    lastBlock = nil
+                }
+                hiddenAutoApprovals[request.id] = (turnId: request.turnId, row: row, afterBlock: lastBlock)
                 return
             }
             sessionState = .awaitingApproval
             mutateAssistantTurn(turnId: request.turnId) { model in
-                if !model.approvals.contains(where: { $0.approvalId == request.id }) {
-                    model.approvals.append(row)
+                if model.approvalIndex(request.id) == nil {
+                    model.appendBlock(.approval(row))
                 }
             }
             softScrollToBottomCounter += 1
@@ -819,9 +1241,7 @@ public final class SessionStore {
                     revealed.decisionSent = true
                     revealed.disposition = disposition
                     mutateAssistantTurn(turnId: hidden.turnId) { model in
-                        if !model.approvals.contains(where: { $0.approvalId == id }) {
-                            model.approvals.append(revealed)
-                        }
+                        Self.insertRevealedApproval(revealed, after: hidden.afterBlock, into: &model)
                     }
                     markTranscriptDirty()
                     enqueueTranscriptWrite()
@@ -832,22 +1252,16 @@ public final class SessionStore {
             var hasUnresolved = false
             for idx in timeline.indices {
                 guard case var .assistant(model) = timeline[idx] else { continue }
-                var changed = false
-                for aIdx in model.approvals.indices {
-                    if model.approvals[aIdx].approvalId == id {
-                        model.approvals[aIdx].decisionSent = true
-                        model.approvals[aIdx].disposition = disposition
-                        changed = true
+                if model.turnId != nil, let index = model.approvalIndex(id) {
+                    model.mutateApproval(at: index) {
+                        $0.decisionSent = true
+                        $0.disposition = disposition
                     }
-                    if !model.approvals[aIdx].isResolved {
-                        hasUnresolved = true
-                    }
-                }
-                if changed {
                     timeline[idx] = .assistant(model)
                     markTranscriptDirty()
                     enqueueTranscriptWrite()
                 }
+                hasUnresolved = hasUnresolved || model.approvals.contains { !$0.isResolved }
             }
             if !hasUnresolved && sessionState == .awaitingApproval {
                 sessionState = .running
@@ -894,9 +1308,7 @@ public final class SessionStore {
                 if let effectiveUsage {
                     model.usage = effectiveUsage
                 }
-                if !model.traceUserToggled {
-                    model.traceExpanded = false
-                }
+                model.sealTraceGroup()
             }
             if let resolvedModel, !resolvedModel.isEmpty {
                 fallbackModel = resolvedModel
@@ -914,13 +1326,20 @@ public final class SessionStore {
             enqueueTranscriptWrite()
             softScrollToBottomCounter += 1
 
-        case let .error(code, _, _, detail):
-            let localized = ErrorLocalizer.localizeProtocolError(code: code, detail: detail)
+        case let .error(code, stage, _, detail):
+            let localized = ErrorLocalizer.localizeProtocolError(code: code, stage: stage, detail: detail)
             showLocalizedError(localized)
 
         case let .exited(code, signal, requested, _):
             markExited(code: code, signal: signal, requested: requested)
         }
+    }
+
+    private func beginPlanTurn(_ turnId: UInt64) {
+        guard latestTurnId.map({ turnId > $0 }) ?? true else { return }
+        latestTurnId = turnId
+        planChecklist = nil
+        planChecklistExpanded = false
     }
 
     private func ensureAssistantTurn(turnId: UInt64) -> Int {
@@ -946,6 +1365,7 @@ public final class SessionStore {
             if case var .assistant(model) = timeline[idx], model.isStreaming {
                 model.isStreaming = false
                 model.status = .failed
+                model.sealTraceGroup()
                 timeline[idx] = .assistant(model)
                 markTranscriptDirty()
             }
@@ -1073,13 +1493,13 @@ public final class SessionStore {
 
     public func decideApproval(approvalId: UInt64, decision: ApprovalDecisionInput) {
         for idx in timeline.indices {
-            guard case var .assistant(model) = timeline[idx] else { continue }
-            if let aIdx = model.approvals.firstIndex(where: { $0.approvalId == approvalId }) {
-                guard !model.approvals[aIdx].decisionSent else { return }
-                model.approvals[aIdx].decisionSent = true
-                timeline[idx] = .assistant(model)
-                break
-            }
+            guard case var .assistant(model) = timeline[idx],
+                  let index = model.approvalIndex(approvalId),
+                  let row = model.blocks[index].approval else { continue }
+            guard !row.decisionSent else { return }
+            model.mutateApproval(at: index) { $0.decisionSent = true }
+            timeline[idx] = .assistant(model)
+            break
         }
         guard let host else { return }
         let sid = sessionId
@@ -1098,9 +1518,9 @@ public final class SessionStore {
                 if localized.message != L10n.string("error.approval_expired") {
                     for index in self.timeline.indices {
                         guard case var .assistant(model) = self.timeline[index],
-                              let pending = model.approvals.firstIndex(where: { $0.approvalId == approvalId }),
-                              !model.approvals[pending].isResolved else { continue }
-                        model.approvals[pending].decisionSent = false
+                              let pending = model.approvalIndex(approvalId),
+                              model.blocks[pending].approval?.isResolved == false else { continue }
+                        model.mutateApproval(at: pending) { $0.decisionSent = false }
                         self.timeline[index] = .assistant(model)
                     }
                 }
@@ -1111,7 +1531,8 @@ public final class SessionStore {
 
     public func selectModel(_ modelId: String) {
         modelPopoverPresented = false
-        guard !isBusy, controls.currentModelId != modelId else { return }
+        guard !exited, !isTornDown, !isBusy, controlSelectionTask == nil, !restoringControlsInFlight,
+              controls.currentModelId != modelId else { return }
         userSelectedControlsInSession = true
         pendingDeferredControlRestore = false
         let engineId = overview.engine
@@ -1123,10 +1544,11 @@ public final class SessionStore {
                 clearThoughtIfUnsupported: controls.thoughtLevels.isEmpty,
                 for: engineId
             )
+            saveConfirmedSessionControls(model: modelId, thought: controls.currentThoughtLevelId)
             return
         }
         let sid = sessionId
-        Task { [weak self] in
+        controlSelectionTask = Task { [weak self] in
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.setSessionModel(sessionId: sid, modelId: modelId)
@@ -1135,18 +1557,22 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
+            defer { self.controlSelectionTask = nil }
             switch result {
             case .success:
-                await self.refreshControlsFromHost(triggerRestore: false)
-                let confirmed = self.controls.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let savedModel = (confirmed?.isEmpty == false ? confirmed! : modelId)
+                let fetched = await self.refreshControlsFromHost(triggerRestore: false)
+                guard !Task.isCancelled else { return }
+                if fetched == nil { self.controls.currentModelId = modelId }
+                let savedModel = fetched?.currentModelId ?? modelId
+                let thought = self.controls.currentThoughtLevelId
                 self.controlPreferences.saveModel(
                     savedModel,
-                    thoughtLevelId: self.controls.currentThoughtLevelId,
+                    thoughtLevelId: thought,
                     clearThoughtIfUnsupported: self.controls.thoughtLevels.isEmpty,
                     for: engineId
                 )
+                self.saveConfirmedSessionControls(model: savedModel, thought: thought)
             case let .failure(error):
                 self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
             }
@@ -1155,7 +1581,8 @@ public final class SessionStore {
 
     public func selectThoughtLevel(_ levelId: String) {
         modelPopoverPresented = false
-        guard !isBusy, controls.currentThoughtLevelId != levelId else { return }
+        guard !exited, !isTornDown, !isBusy, controlSelectionTask == nil, !restoringControlsInFlight,
+              controls.currentThoughtLevelId != levelId else { return }
         userSelectedControlsInSession = true
         pendingDeferredControlRestore = false
         let engineId = overview.engine
@@ -1166,10 +1593,11 @@ public final class SessionStore {
                 modelId: controls.currentModelId,
                 for: engineId
             )
+            saveConfirmedSessionControls(model: controls.currentModelId, thought: levelId)
             return
         }
         let sid = sessionId
-        Task { [weak self] in
+        controlSelectionTask = Task { [weak self] in
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.setSessionThoughtLevel(sessionId: sid, levelId: levelId)
@@ -1178,30 +1606,38 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
+            defer { self.controlSelectionTask = nil }
             switch result {
             case .success:
-                await self.refreshControlsFromHost(triggerRestore: false)
-                let confirmed = self.controls.currentThoughtLevelId?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let savedLevel = (confirmed?.isEmpty == false ? confirmed! : levelId)
+                let fetched = await self.refreshControlsFromHost(triggerRestore: false)
+                guard !Task.isCancelled else { return }
+                if fetched == nil { self.controls.currentThoughtLevelId = levelId }
+                let savedLevel = fetched?.currentThoughtLevelId ?? levelId
                 self.controlPreferences.saveThoughtLevel(
                     savedLevel,
                     modelId: self.controls.currentModelId,
                     for: engineId
                 )
+                self.saveConfirmedSessionControls(model: self.controls.currentModelId, thought: savedLevel)
             case let .failure(error):
                 self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
             }
         }
     }
 
+    private func saveConfirmedSessionControls(model: String?, thought: String?) {
+        controlPreferences.saveSessionPreference(.init(modelId: model, thoughtLevelId: thought), for: sessionId)
+    }
+
     public func selectPermissionMode(_ mode: PermissionModeInfo) {
         permissionPopoverPresented = false
-        guard !permissionLocked, permissionMode != mode else { return }
+        guard !exited, !isTornDown, !permissionLocked, permissionMode != mode else { return }
         if mode == .interactive && !canSwitchPermissionLive {
             return
         }
         guard let host else {
+            confirmedPermissionMode = mode
             permissionMode = mode
             if mode != .autoApprove {
                 revealHiddenAutoApprovals()
@@ -1209,7 +1645,13 @@ public final class SessionStore {
             return
         }
         let sid = sessionId
-        Task { [weak self] in
+        let previous = permissionTask
+        permissionSequence += 1
+        let sequence = permissionSequence
+        permissionMode = mode
+        permissionTask = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, !self.exited else { return }
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.setSessionPermissionMode(sessionId: sid, mode: mode)
@@ -1218,14 +1660,17 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
-            switch result {
-            case .success:
-                self.permissionMode = mode
-                if mode != .autoApprove {
-                    self.revealHiddenAutoApprovals()
-                }
-            case let .failure(error):
+            guard !Task.isCancelled, !self.exited else { return }
+            if case .success = result {
+                self.confirmedPermissionMode = mode
+            }
+            guard sequence == self.permissionSequence else { return }
+            self.permissionTask = nil
+            self.permissionMode = self.confirmedPermissionMode
+            if self.permissionMode != .autoApprove {
+                self.revealHiddenAutoApprovals()
+            }
+            if case let .failure(error) = result {
                 self.showLocalizedError(ErrorLocalizer.localizeHostError(error))
             }
         }
@@ -1239,31 +1684,48 @@ public final class SessionStore {
         timeline[idx] = .governance(id: itemId, origin: origin, text: text, expanded: !expanded)
     }
 
-    public func toggleTraceGroup(turnItemId: UUID) {
+    public func toggleTraceGroup(turnItemId: UUID, groupId: UUID) {
         guard let idx = timeline.firstIndex(where: { $0.id == turnItemId }),
-              case var .assistant(model) = timeline[idx] else {
-            return
-        }
-        model.traceUserToggled = true
-        model.traceExpanded.toggle()
+              case var .assistant(model) = timeline[idx],
+              let blockIndex = model.blocks.firstIndex(where: { $0.traceGroup?.id == groupId }),
+              case var .traceGroup(group) = model.blocks[blockIndex] else { return }
+        group.userToggled = true
+        group.expanded.toggle()
+        model.blocks[blockIndex] = .traceGroup(group)
         timeline[idx] = .assistant(model)
     }
 
-    public func toggleTraceStep(turnItemId: UUID, stepId: String) {
+    public func toggleTraceStep(turnItemId: UUID, groupId: UUID, stepId: String) {
         guard let idx = timeline.firstIndex(where: { $0.id == turnItemId }),
               case var .assistant(model) = timeline[idx],
-              let sIdx = model.steps.firstIndex(where: { $0.id == stepId }) else {
+              let blockIndex = model.blocks.firstIndex(where: { $0.traceGroup?.id == groupId }),
+              case var .traceGroup(group) = model.blocks[blockIndex],
+              let sIdx = group.steps.firstIndex(where: { $0.id == stepId }) else {
             return
         }
-        switch model.steps[sIdx] {
+        switch group.steps[sIdx] {
         case var .thought(step):
             step.expanded.toggle()
-            model.steps[sIdx] = .thought(step)
+            group.steps[sIdx] = .thought(step)
         case var .tool(step):
             step.expanded.toggle()
-            model.steps[sIdx] = .tool(step)
+            group.steps[sIdx] = .tool(step)
         }
+        model.blocks[blockIndex] = .traceGroup(group)
         timeline[idx] = .assistant(model)
+    }
+
+    public func toggleSubagent(turnItemId: UUID, cardId: UUID) {
+        guard let index = timeline.firstIndex(where: { $0.id == turnItemId }),
+              case var .assistant(model) = timeline[index],
+              let blockIndex = model.blocks.firstIndex(where: {
+                  if case let .subagent(card) = $0 { return card.id == cardId }
+                  return false
+              }),
+              case var .subagent(card) = model.blocks[blockIndex] else { return }
+        card.tool.expanded.toggle()
+        model.blocks[blockIndex] = .subagent(card)
+        timeline[index] = .assistant(model)
     }
 
     public func dismissErrorBanner() {
@@ -1287,53 +1749,78 @@ public final class SessionStore {
     }
 
     public func snapshotTranscriptEntries() -> [TranscriptEntryInfo] {
-        var out: [TranscriptEntryInfo] = []
+        snapshotTranscriptSegments().map(\.entry)
+    }
+
+    private func snapshotTranscriptSegments() -> [TranscriptSegment] {
+        var out: [TranscriptSegment] = []
         out.reserveCapacity(timeline.count)
         for item in timeline {
             switch item {
             case let .user(_, text):
-                out.append(.user(text: text))
+                out.append(.init(entry: .user(text: text)))
             case let .governance(_, origin, text, _):
-                out.append(.governance(origin: origin, text: text))
+                out.append(.init(entry: .governance(origin: origin, text: text)))
             case let .assistant(model):
                 guard model.shouldPersistInTranscript else { continue }
-                let thoughts = model.steps.compactMap { step -> String? in
-                    if case let .thought(t) = step, !t.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        return t.text
+                let first = out.count
+                let metadata = TranscriptBlockMetadata(turn: model.id, unfinished: model.isStreaming ? true : nil)
+                func append(
+                    text: String = "", thoughts: [String] = [], tools: [TranscriptToolInfo] = [],
+                    approvals: [TranscriptApprovalInfo] = [], metadata: TranscriptBlockMetadata
+                ) {
+                    out.append(.init(entry: .assistant(item: .init(
+                        text: text, thoughts: thoughts, tools: tools, approvals: approvals,
+                        status: model.status, model: nil, usage: nil
+                    )), metadata: metadata))
+                }
+                for block in model.blocks {
+                    switch block {
+                    case let .traceGroup(group):
+                        var meta = metadata
+                        meta.traceGroup = group.id
+                        for step in group.steps {
+                            switch step {
+                            case let .thought(thought):
+                                append(thoughts: [thought.text], metadata: meta)
+                            case let .tool(tool):
+                                append(tools: [Self.transcriptTool(tool)], metadata: meta)
+                            }
+                        }
+                    case let .subagent(card):
+                        var meta = metadata
+                        meta.subagent = .init(card.subagent)
+                        append(tools: [Self.transcriptTool(card.tool)], metadata: meta)
+                    case let .approval(row):
+                        if let disposition = row.disposition {
+                            append(approvals: [.init(title: row.title, disposition: disposition)], metadata: metadata)
+                        }
+                    case let .text(segment):
+                        var meta = metadata
+                        meta.textItem = segment.itemId
+                        append(text: segment.text, metadata: meta)
                     }
-                    return nil
                 }
-                let tools = model.steps.compactMap { step -> TranscriptToolInfo? in
-                    if case let .tool(t) = step {
-                        return TranscriptToolInfo(
-                            title: t.title,
-                            kind: t.kind,
-                            status: t.status,
-                            output: t.output.isEmpty ? nil : t.output
-                        )
-                    }
-                    return nil
+                if out.count == first {
+                    guard !model.isStreaming && model.status != .completed else { continue }
+                    append(metadata: metadata)
                 }
-                let approvals = model.approvals.compactMap { appr -> TranscriptApprovalInfo? in
-                    guard let disposition = appr.disposition else { return nil }
-                    return TranscriptApprovalInfo(title: appr.title, disposition: disposition)
+                if case var .assistant(info) = out[out.count - 1].entry {
+                    info.model = model.resolvedModel
+                    info.usage = model.usage
+                    out[out.count - 1].entry = .assistant(item: info)
                 }
-                out.append(.assistant(item: TranscriptAssistantInfo(
-                    text: model.text,
-                    thoughts: thoughts,
-                    tools: tools,
-                    approvals: approvals,
-                    status: model.status,
-                    model: model.resolvedModel,
-                    usage: model.usage
-                )))
             }
         }
         return out
     }
 
     public func transcriptJSONSnapshot() -> String {
-        encodeTranscriptJson(entries: snapshotTranscriptEntries())
+        TranscriptBlockMetadata.encode(snapshotTranscriptSegments())
+    }
+
+    private static func transcriptTool(_ tool: TraceStepModel.ToolStep) -> TranscriptToolInfo {
+        .init(title: tool.title, kind: tool.kind, status: tool.status, output: tool.output.isEmpty ? nil : tool.output)
     }
 
     private func markTranscriptDirty() {
@@ -1350,7 +1837,7 @@ public final class SessionStore {
         let revision = transcriptRevision
         if enqueuedTranscriptRevision == revision { return transcriptWrite }
         guard savedTranscriptRevision != revision, let host else { return transcriptWrite }
-        let entries = snapshotTranscriptEntries()
+        let entries = snapshotTranscriptSegments()
         guard !entries.isEmpty else { return transcriptWrite }
         let previous = transcriptWrite
         let sid = sessionId
@@ -1359,7 +1846,7 @@ public final class SessionStore {
             await previous?.value
             let saveResult: Result<Bool, Error> = await Task.detached(priority: .utility) {
                 do {
-                    let json = encodeTranscriptJson(entries: entries)
+                    let json = TranscriptBlockMetadata.encode(entries)
                     let truncated = try host.saveSessionTranscriptBounded(sessionId: sid, json: json)
                     return .success(truncated)
                 } catch {
@@ -1397,9 +1884,7 @@ public final class SessionStore {
         hiddenAutoApprovals.removeAll()
         for entry in pending {
             mutateAssistantTurn(turnId: entry.turnId) { model in
-                if !model.approvals.contains(where: { $0.approvalId == entry.row.approvalId }) {
-                    model.approvals.append(entry.row)
-                }
+                Self.insertRevealedApproval(entry.row, after: entry.afterBlock, into: &model)
             }
         }
         if !exited && sessionState != .cancelling {
@@ -1408,47 +1893,70 @@ public final class SessionStore {
         softScrollToBottomCounter += 1
     }
 
-    private var isEligibleForEnginePreferenceRestore: Bool {
-        overview.jobId == nil
-            && !isResumedSession
-            && !restoredHistory
-            && !userSelectedControlsInSession
-            && (overview.requestedModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    private static func insertRevealedApproval(
+        _ row: ApprovalRowModel, after anchor: String?, into model: inout AssistantTurnModel
+    ) {
+        guard model.approvalIndex(row.approvalId) == nil else { return }
+        if let anchor, let index = model.blocks.firstIndex(where: { $0.id == anchor }),
+           index == model.blocks.count - 1 {
+            model.appendBlock(.approval(row))
+        } else {
+            var index = anchor.flatMap { id in model.blocks.firstIndex { $0.id == id } }.map { $0 + 1 } ?? 0
+            while index < model.blocks.count, let existing = model.blocks[index].approval,
+                  existing.approvalId < row.approvalId {
+                index += 1
+            }
+            model.blocks.insert(.approval(row), at: index)
+        }
     }
 
-    private nonisolated static func isTurnBusyError(_ error: Error) -> Bool {
+    private var isEligibleForEnginePreferenceRestore: Bool {
+        overview.jobId == nil && !userSelectedControlsInSession
+    }
+
+    private enum RestoreDelay {
+        case busy
+        case notReady
+    }
+
+    private nonisolated static func restoreDelay(for error: Error) -> RestoreDelay? {
+        let message: String
         if let ffi = error as? AnulusFfiError {
             switch ffi {
-            case let .Operation(message), let .Invalid(message):
-                let lower = message.lowercased()
-                return lower.contains("turnbusy") || lower.contains("turn_busy") || lower.contains("turn is active")
-            default:
-                return false
+            case let .Operation(raw), let .Invalid(raw): message = raw
+            default: return nil
             }
+        } else {
+            message = error.localizedDescription
         }
-        let lower = error.localizedDescription.lowercased()
-        return lower.contains("turnbusy") || lower.contains("turn_busy")
+        let lower = message.lowercased()
+        if lower.contains("not ready") { return .notReady }
+        if lower.contains("turnbusy") || lower.contains("turn_busy") || lower.contains("turn is active") {
+            return .busy
+        }
+        return nil
     }
 
     public func maybeRestorePreferredControls() {
-        guard !exited,
+        guard !exited, !isTornDown,
               isEligibleForEnginePreferenceRestore,
               !appliedEnginePreferenceRestore,
               !restoringControlsInFlight,
+              controlSelectionTask == nil,
               let host else {
             return
         }
         guard !controls.models.isEmpty || !controls.thoughtLevels.isEmpty else {
             return
         }
-        guard let preference = controlPreferences.preference(for: overview.engine) else {
-            appliedEnginePreferenceRestore = true
-            pendingDeferredControlRestore = false
-            return
-        }
-
-        let savedModelID = preference.modelId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let savedThoughtID = preference.thoughtLevelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let engine = controlPreferences.preference(for: overview.engine)
+        let savedSession = controlPreferences.sessionPreference(for: sessionId)
+        let resumed = isResumedSession || restoredHistory
+        let requested = overview.requestedModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowEngineModel = !resumed && (requested?.isEmpty ?? true)
+        let savedModelID = savedSession?.modelId ?? (allowEngineModel ? engine?.modelId : nil)
+        let useEngineThought = resumed || allowEngineModel || requested == engine?.modelId
+        let savedThoughtID = savedSession?.thoughtLevelId ?? (useEngineThought ? engine?.thoughtLevelId : nil)
         let hasSavedThought = savedThoughtID.map { !$0.isEmpty } ?? false
         let waitingForThoughtCatalog = hasSavedThought && controls.thoughtLevels.isEmpty
 
@@ -1470,7 +1978,7 @@ public final class SessionStore {
         }()
 
         guard targetModelID != nil || targetThoughtID != nil else {
-            if waitingForThoughtCatalog {
+            if waitingForThoughtCatalog || (savedModelID != nil && controls.models.isEmpty) {
                 pendingDeferredControlRestore = true
             } else {
                 appliedEnginePreferenceRestore = true
@@ -1479,7 +1987,7 @@ public final class SessionStore {
             return
         }
 
-        if isBusy {
+        if isBusy || !isReady {
             pendingDeferredControlRestore = true
             return
         }
@@ -1489,57 +1997,62 @@ public final class SessionStore {
         turnFinishedDuringControlRestore = false
         let sid = sessionId
         controlRestoreTask = Task { [weak self] in
-            let outcome: (appliedAny: Bool, hitTurnBusy: Bool) = await Task.detached(priority: .utility) {
-                var appliedAny = false
-                var hitTurnBusy = false
+            let outcome: (appliedModel: Bool, appliedThought: Bool, delay: RestoreDelay?) =
+                await Task.detached(priority: .utility) {
+                var appliedModel = false
                 if let targetModelID {
                     do {
                         try host.setSessionModel(sessionId: sid, modelId: targetModelID)
-                        appliedAny = true
+                        appliedModel = true
                     } catch {
-                        if Self.isTurnBusyError(error) {
-                            hitTurnBusy = true
+                        if let delay = Self.restoreDelay(for: error) {
+                            return (false, false, delay)
                         }
                     }
                 }
-                if !hitTurnBusy, let targetThoughtID {
+                if !appliedModel, let targetThoughtID {
                     do {
                         try host.setSessionThoughtLevel(sessionId: sid, levelId: targetThoughtID)
-                        appliedAny = true
+                        return (false, true, nil)
                     } catch {
-                        if Self.isTurnBusyError(error) {
-                            hitTurnBusy = true
+                        if let delay = Self.restoreDelay(for: error) {
+                            return (false, false, delay)
                         }
                     }
                 }
-                return (appliedAny, hitTurnBusy)
+                return (appliedModel, false, nil)
             }.value
 
             guard let self, !Task.isCancelled else { return }
+            if outcome.appliedModel || outcome.appliedThought {
+                let fetched = await self.refreshControlsFromHost(triggerRestore: false)
+                guard !Task.isCancelled else { return }
+                if fetched == nil {
+                    if outcome.appliedModel { self.controls.currentModelId = targetModelID }
+                    if outcome.appliedThought { self.controls.currentThoughtLevelId = targetThoughtID }
+                }
+            }
             self.restoringControlsInFlight = false
             self.controlRestoreTask = nil
 
-            if outcome.hitTurnBusy {
-                let finishedMeanwhile = self.turnFinishedDuringControlRestore
-                self.turnFinishedDuringControlRestore = false
-                if !self.userSelectedControlsInSession {
-                    self.pendingDeferredControlRestore = true
-                    if finishedMeanwhile && !self.isBusy && !self.exited {
-                        self.maybeRestorePreferredControls()
-                    }
+            let finishedMeanwhile = self.turnFinishedDuringControlRestore
+            self.turnFinishedDuringControlRestore = false
+            if let delay = outcome.delay {
+                self.pendingDeferredControlRestore = true
+                if finishedMeanwhile {
+                    self.maybeRestorePreferredControls()
+                } else if delay == .notReady, !self.deferredReadyRetryUsed {
+                    self.deferredReadyRetryUsed = true
+                    try? await Task.sleep(for: .milliseconds(150))
+                    self.maybeRestorePreferredControls()
                 }
                 return
             }
-            self.turnFinishedDuringControlRestore = false
-            if outcome.appliedAny {
-                await self.refreshControlsFromHost(triggerRestore: false)
-                if let savedThoughtID, !savedThoughtID.isEmpty,
-                   !self.userSelectedControlsInSession,
-                   self.controls.thoughtLevels.contains(where: { $0.id == savedThoughtID }),
-                   self.controls.currentThoughtLevelId != savedThoughtID {
-                    self.maybeRestorePreferredControls()
-                    return
-                }
+            if outcome.appliedModel,
+               self.controls.currentModelId == targetModelID, let savedThoughtID,
+               self.controls.currentThoughtLevelId != savedThoughtID {
+                self.maybeRestorePreferredControls()
+                return
             }
             if waitingForThoughtCatalog && self.controls.thoughtLevels.isEmpty {
                 self.pendingDeferredControlRestore = true
@@ -1550,50 +2063,47 @@ public final class SessionStore {
         }
     }
 
-    private func refreshControlsFromHost(triggerRestore: Bool = true) async {
-        guard let host else { return }
+    @discardableResult
+    private func refreshControlsFromHost(triggerRestore: Bool = true) async -> SessionControlsInfo? {
+        guard let host else { return nil }
         let sid = sessionId
         let fetched: SessionControlsInfo? = await Task.detached(priority: .utility) {
             try? host.sessionControls(sessionId: sid)
         }.value
+        guard !Task.isCancelled, !exited else { return nil }
         if let fetched, self.controls != fetched {
             self.controls = fetched
         }
         if triggerRestore {
             maybeRestorePreferredControls()
         }
+        return fetched
     }
 
     public nonisolated static func formatToolOutput(
         content: [String],
         structuredContent: [String]
     ) -> String {
-        var parts: [String] = []
-        for raw in content {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                parts.append(trimmed)
-            }
-        }
-        let structured = formatStructuredContent(structuredContent)
-        if !structured.isEmpty {
-            parts.append(structured)
-        }
-        return parts.joined(separator: "\n")
+        var seen: Set<String> = []
+        return (content + formatStructuredContent(structuredContent))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+            .joined(separator: "\n")
     }
 
-    private nonisolated static func formatStructuredContent(_ items: [String]) -> String {
+    private nonisolated static func formatStructuredContent(_ items: [String]) -> [String] {
         var parts: [String] = []
         for raw in items {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             if let data = trimmed.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) {
+               let obj = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) {
                 if let str = obj as? String {
                     parts.append(str)
                 } else if let dict = obj as? [String: Any], let text = dict["text"] as? String {
                     parts.append(text)
-                } else if let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+                } else if JSONSerialization.isValidJSONObject(obj),
+                          let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
                           let prettyStr = String(data: pretty, encoding: .utf8) {
                     parts.append(prettyStr)
                 } else {
@@ -1603,6 +2113,6 @@ public final class SessionStore {
                 parts.append(trimmed)
             }
         }
-        return parts.joined(separator: "\n")
+        return parts
     }
 }

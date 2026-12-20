@@ -103,7 +103,7 @@ public struct GovernanceRowView: View {
 
 /// Cardless hairline-guided thinking and tool call trace group.
 public struct TraceGroupView: View {
-    let model: AssistantTurnModel
+    let group: TraceGroupModel
     let dark: Bool
     let increasedContrast: Bool
     let onToggleGroup: () -> Void
@@ -113,54 +113,60 @@ public struct TraceGroupView: View {
     @State private var headerHovered = false
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Button(action: onToggleGroup) {
-                HStack(spacing: 5) {
-                    Image(systemName: model.traceExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 10)
-                    Text(model.traceSummaryText)
-                        .font(.system(size: 12))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
-                        .fill(headerHovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .onHover { headerHovered = $0 }
+        if !group.showsGroupHeader, let step = group.steps.first {
+            stepRow(step)
+        } else {
+            VStack(alignment: .leading, spacing: 3) {
+                groupHeader
+                if group.expanded {
+                    HStack(alignment: .top, spacing: 10) {
+                        Rectangle()
+                            .fill(ChromePalette.guideLine(dark: dark, increasedContrast: increasedContrast))
+                            .frame(width: 1.5)
+                            .padding(.leading, 6)
 
-            if model.traceExpanded {
-                HStack(alignment: .top, spacing: 10) {
-                    Rectangle()
-                        .fill(ChromePalette.guideLine(dark: dark, increasedContrast: increasedContrast))
-                        .frame(width: 1.5)
-                        .padding(.leading, 6)
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(model.steps) { step in
-                            TraceStepRowView(
-                                step: step,
-                                dark: dark,
-                                increasedContrast: increasedContrast,
-                                onToggle: { onToggleStep(step.id) },
-                                onOpenLink: onOpenLink
-                            )
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(group.steps) { step in stepRow(step) }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var groupHeader: some View {
+        Button(action: onToggleGroup) {
+            HStack(spacing: 5) {
+                Image(systemName: group.expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 10)
+                Text(group.summaryText)
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+                    .fill(headerHovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { headerHovered = $0 }
+    }
+
+    private func stepRow(_ step: TraceStepModel) -> some View {
+        TraceStepRowView(
+            step: step, dark: dark, increasedContrast: increasedContrast,
+            onToggle: { onToggleStep(step.id) }, onOpenLink: onOpenLink
+        )
     }
 }
 
@@ -188,7 +194,7 @@ public enum ToolStatusLocalizer {
         switch trimmed.lowercased() {
         case "completed", "done", "succeeded", "success", "ok":
             return ToolStatusDisplay(label: L10n.string("status.completed"), tone: .neutral, rawStatus: trimmed)
-        case "in_progress", "running":
+        case "in_progress", "inprogress", "running", "working":
             return ToolStatusDisplay(label: L10n.string("status.running"), tone: .running, rawStatus: trimmed)
         case "pending":
             return ToolStatusDisplay(label: L10n.string("status.pending"), tone: .running, rawStatus: trimmed)
@@ -198,10 +204,197 @@ public enum ToolStatusLocalizer {
             return ToolStatusDisplay(label: L10n.string("approval.denied"), tone: .error, rawStatus: trimmed)
         case "aborted", "cancelled", "canceled":
             return ToolStatusDisplay(label: L10n.string("chat.turn.cancelled"), tone: .error, rawStatus: trimmed)
-        case "timeout", "timed_out":
+        case "timeout", "timed_out", "timedout":
             return ToolStatusDisplay(label: L10n.string("status.timed_out"), tone: .error, rawStatus: trimmed)
+        case "expired":
+            return ToolStatusDisplay(label: L10n.string("status.expired"), tone: .error, rawStatus: trimmed)
         default:
             return ToolStatusDisplay(label: trimmed, tone: .neutral, rawStatus: trimmed)
+        }
+    }
+}
+
+private struct SubagentCardView: View {
+    let card: SubagentCardModel
+    let dark: Bool
+    let increasedContrast: Bool
+    let onToggle: () -> Void
+    let onOpenLink: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(action: onToggle) {
+                HStack(spacing: 7) {
+                    Image(systemName: "person.2.fill")
+                        .foregroundStyle(.secondary)
+                    Text(card.title)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                    ForEach(typeLabels, id: \.self) { kind in
+                        Text(kind)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 5)
+                    if let status = card.status {
+                        let display = ToolStatusLocalizer.describe(status)
+                        Text(display.label)
+                            .foregroundStyle(statusColor(display.tone))
+                            .lineLimit(1)
+                            .help(display.rawStatus)
+                    }
+                    Image(systemName: card.tool.expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            if card.tool.expanded {
+                if let prompt = card.subagent.prompt, !prompt.isEmpty {
+                    detail(L10n.string("chat.subagent.task"), text: prompt)
+                }
+                if !card.tool.output.isEmpty {
+                    detail(L10n.string("chat.subagent.output"), text: card.tool.output)
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background {
+            RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius)
+                .strokeBorder(ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast),
+                              lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+        }
+    }
+
+    private var typeLabels: [String] {
+        var seen: Set<String> = [card.title]
+        return [card.subagent.agentType, card.subagent.action].compactMap { $0 }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    private func statusColor(_ tone: ToolStatusTone) -> Color {
+        switch tone {
+        case .neutral: .secondary
+        case .running: ChromePalette.amber(dark: dark)
+        case .error: ChromePalette.danger(dark: dark)
+        }
+    }
+
+    private func detail(_ label: String, text: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+            ScrollView(.vertical) {
+                LinkifiedTextView(
+                    text: text, font: .system(size: 11), foreground: .secondary,
+                    dark: dark, onOpenLink: onOpenLink
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 110)
+        }
+    }
+}
+
+struct PlanChecklistBar: View {
+    let plan: PlanChecklistModel
+    @Binding var expanded: Bool
+    let dark: Bool
+    let increasedContrast: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                    Image(systemName: "checklist")
+                    Text("\(plan.completedCount)/\(plan.entries.count)")
+                        .monospacedDigit()
+                        .accessibilityLabel(L10n.format(
+                            "chat.plan.progress", Int64(plan.completedCount), Int64(plan.entries.count)
+                        ))
+                    if let current = plan.currentStep {
+                        Text("·")
+                        Text(current.content)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 5)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("plan-checklist-toggle")
+
+            if expanded {
+                if let explanation = plan.explanation, !explanation.isEmpty {
+                    Text(explanation)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ViewThatFits(in: .vertical) {
+                    steps
+                        .fixedSize(horizontal: false, vertical: true)
+                    ScrollView { steps }
+                        .frame(height: 145)
+                }
+                .frame(maxHeight: 145)
+                .padding(.bottom, 6)
+            }
+        }
+        .font(.system(size: 11.5))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 9)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast))
+                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var steps: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(plan.entries.enumerated()), id: \.offset) { _, step in
+                let presentation = Self.stepPresentation(step.status)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: presentation.symbol)
+                        .foregroundStyle(stepColor(step.status))
+                        .frame(width: 13)
+                        .accessibilityLabel(presentation.label)
+                    Text(step.content)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    static func stepPresentation(_ status: PlanEntryStatusInfo) -> (symbol: String, label: String) {
+        switch status {
+        case .pending: ("circle", L10n.string("status.pending"))
+        case .inProgress: ("circle.lefthalf.filled", L10n.string("status.running"))
+        case .completed: ("checkmark.circle.fill", L10n.string("status.completed"))
+        case .skipped: ("minus.circle", L10n.string("status.skipped"))
+        case .failed: ("xmark.circle.fill", L10n.string("chat.turn.failed"))
+        }
+    }
+
+    private func stepColor(_ status: PlanEntryStatusInfo) -> Color {
+        switch status {
+        case .pending, .skipped: .secondary
+        case .inProgress: ChromePalette.amber(dark: dark)
+        case .completed: .green
+        case .failed: ChromePalette.danger(dark: dark)
         }
     }
 }
@@ -474,8 +667,9 @@ public struct AssistantTurnRowView: View {
     var baseDir: String?
     let dark: Bool
     let increasedContrast: Bool
-    let onToggleTraceGroup: () -> Void
-    let onToggleTraceStep: (String) -> Void
+    let onToggleTraceGroup: (UUID) -> Void
+    let onToggleTraceStep: (UUID, String) -> Void
+    let onToggleSubagent: (UUID) -> Void
     let onDecideApproval: (UInt64, ApprovalDecisionInput) -> Void
     let onOpenLink: (String) -> Void
     let onCopied: () -> Void
@@ -484,42 +678,38 @@ public struct AssistantTurnRowView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !model.steps.isEmpty {
-                TraceGroupView(
-                    model: model,
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    onToggleGroup: onToggleTraceGroup,
-                    onToggleStep: onToggleTraceStep,
-                    onOpenLink: onOpenLink
-                )
-            }
-
-            ForEach(model.approvals) { approval in
-                InlineApprovalRowView(
-                    item: approval,
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    onDecide: { decision in
-                        onDecideApproval(approval.approvalId, decision)
+            ForEach(model.blocks) { block in
+                switch block {
+                case let .traceGroup(group):
+                    TraceGroupView(
+                        group: group, dark: dark, increasedContrast: increasedContrast,
+                        onToggleGroup: { onToggleTraceGroup(group.id) },
+                        onToggleStep: { onToggleTraceStep(group.id, $0) }, onOpenLink: onOpenLink
+                    )
+                case let .subagent(card):
+                    SubagentCardView(
+                        card: card, dark: dark, increasedContrast: increasedContrast,
+                        onToggle: { onToggleSubagent(card.id) }, onOpenLink: onOpenLink
+                    )
+                case let .approval(approval):
+                    InlineApprovalRowView(
+                        item: approval, dark: dark, increasedContrast: increasedContrast,
+                        onDecide: { onDecideApproval(approval.approvalId, $0) }
+                    )
+                case let .text(segment):
+                    if !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        AssistantRichContentSlot(
+                            markdown: segment.text, dark: dark, increasedContrast: increasedContrast,
+                            baseDir: baseDir, isStreaming: model.isStreamingText(segment),
+                            onOpenLink: onOpenLink, onCopiedCode: onCopied
+                        )
                     }
-                )
+                }
             }
 
-            if !model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                AssistantRichContentSlot(
-                    markdown: model.text,
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    baseDir: baseDir,
-                    isStreaming: model.isStreaming,
-                    onOpenLink: onOpenLink,
-                    onCopiedCode: onCopied
-                )
-            }
-
+            let reply = model.text
             let meta = model.footerMeta(engineName: engineName, isReadOnlyVerify: isReadOnlyVerify)
-            if !meta.isEmpty || !model.text.isEmpty {
+            if !meta.isEmpty || !reply.isEmpty {
                 HStack(spacing: 6) {
                     if !meta.isEmpty {
                         Text(meta)
@@ -530,10 +720,10 @@ public struct AssistantTurnRowView: View {
                             .truncationMode(.tail)
                     }
                     Spacer(minLength: 6)
-                    if !model.text.isEmpty {
+                    if !reply.isEmpty {
                         Button {
                             NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(model.text, forType: .string)
+                            NSPasteboard.general.setString(reply, forType: .string)
                             copied = true
                             onCopied()
                             Task {

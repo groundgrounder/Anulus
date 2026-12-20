@@ -95,13 +95,22 @@ public struct CenterPaneView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if let session = store.activeSession, store.configLoadError == nil {
+                if let plan = session.planChecklist {
+                    @Bindable var session = session
+                    PlanChecklistBar(
+                        plan: plan, expanded: $session.planChecklistExpanded,
+                        dark: dark, increasedContrast: increasedContrast
+                    )
+                    .frame(maxWidth: ChromeMetrics.chatColumnMaxWidth)
+                    .padding(.horizontal, 26)
+                }
                 DockedComposerView(
                     session: session,
                     escapeRouter: escapeRouter,
                     dark: dark,
                     increasedContrast: increasedContrast
                 )
-                .id(session.sessionId)
+                .id(ObjectIdentifier(session))
             }
         }
         .background(canvasColor)
@@ -264,7 +273,7 @@ public struct CenterPaneView: View {
                 onOpenLink: { dest in Task { await store.openWorkspaceLink(dest) } },
                 onCopied: {}
             )
-            .id(session.sessionId)
+            .id(ObjectIdentifier(session))
         } else {
             emptyWorkspacePrompt
         }
@@ -372,20 +381,48 @@ public struct CenterPaneView: View {
 
 // MARK: - Scrollable Timeline Stream
 
-private struct SessionTimelineStreamView: View {
-    private struct ScrollMetrics: Equatable {
+struct TimelineBottomTracking {
+    struct Metrics: Equatable {
         let nearBottom: Bool
         let contentHeight: CGFloat
         let contentOffsetY: CGFloat
     }
 
+    private(set) var stickToBottom = true
+    private(set) var leftBottomDuringForceScroll = false
+
+    mutating func geometryChanged(from old: Metrics, to new: Metrics) -> Bool {
+        if new.nearBottom {
+            stickToBottom = true
+        } else if new.contentOffsetY < old.contentOffsetY - 1 {
+            if old.nearBottom { leftBottomDuringForceScroll = true }
+            stickToBottom = false
+        } else if stickToBottom, new.contentHeight > old.contentHeight + 1 {
+            return true
+        }
+        return false
+    }
+
+    mutating func beginForceScroll() {
+        leftBottomDuringForceScroll = false
+        stickToBottom = true
+    }
+
+    mutating func shouldRepeatForceScroll() -> Bool {
+        guard !leftBottomDuringForceScroll else { return false }
+        stickToBottom = true
+        return true
+    }
+}
+
+private struct SessionTimelineStreamView: View {
     @Bindable var session: SessionStore
     let dark: Bool
     let increasedContrast: Bool
     let onOpenLink: (String) -> Void
     let onCopied: () -> Void
 
-    @State private var stickToBottom = true
+    @State private var bottomTracking = TimelineBottomTracking()
     @State private var lastForcedScrollHandled: SessionScrollTriggerKey?
 
     var body: some View {
@@ -435,40 +472,32 @@ private struct SessionTimelineStreamView: View {
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollEdgeEffectStyle(.soft, for: .vertical)
-            .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
+            .onScrollGeometryChange(for: TimelineBottomTracking.Metrics.self) { geo in
                 let visibleBottom = geo.visibleRect.maxY
                 let viewportHeight = max(geo.visibleRect.height, geo.containerSize.height)
                 let nearBottom = geo.contentSize.height <= viewportHeight + 8
                     || visibleBottom >= geo.contentSize.height - 28
-                return ScrollMetrics(
+                return TimelineBottomTracking.Metrics(
                     nearBottom: nearBottom,
                     contentHeight: geo.contentSize.height.rounded(),
                     contentOffsetY: geo.contentOffset.y.rounded()
                 )
             } action: { old, new in
-                if stickToBottom,
-                   !new.nearBottom,
-                   new.contentHeight > old.contentHeight + 1,
-                   abs(new.contentOffsetY - old.contentOffsetY) <= 1 {
+                if bottomTracking.geometryChanged(from: old, to: new) {
                     proxy.scrollTo("anulus-timeline-bottom", anchor: .bottom)
-                    return
-                }
-                if stickToBottom != new.nearBottom {
-                    stickToBottom = new.nearBottom
                 }
             }
             .task(id: forceScrollKey) {
                 guard forceScrollKey.counter > 0 else { return }
                 lastForcedScrollHandled = forceScrollKey
-                stickToBottom = true
+                bottomTracking.beginForceScroll()
                 proxy.scrollTo("anulus-timeline-bottom", anchor: .bottom)
                 await Task.yield()
-                guard !Task.isCancelled else { return }
-                stickToBottom = true
+                guard !Task.isCancelled, bottomTracking.shouldRepeatForceScroll() else { return }
                 proxy.scrollTo("anulus-timeline-bottom", anchor: .bottom)
             }
             .onChange(of: session.softScrollToBottomCounter) { _, _ in
-                guard stickToBottom,
+                guard bottomTracking.stickToBottom,
                       forceScrollKey.counter == 0 || lastForcedScrollHandled == forceScrollKey else {
                     return
                 }
@@ -509,8 +538,11 @@ private struct SessionTimelineStreamView: View {
                 baseDir: session.overview.cwd,
                 dark: dark,
                 increasedContrast: increasedContrast,
-                onToggleTraceGroup: { session.toggleTraceGroup(turnItemId: model.id) },
-                onToggleTraceStep: { stepId in session.toggleTraceStep(turnItemId: model.id, stepId: stepId) },
+                onToggleTraceGroup: { session.toggleTraceGroup(turnItemId: model.id, groupId: $0) },
+                onToggleTraceStep: { groupId, stepId in
+                    session.toggleTraceStep(turnItemId: model.id, groupId: groupId, stepId: stepId)
+                },
+                onToggleSubagent: { session.toggleSubagent(turnItemId: model.id, cardId: $0) },
                 onDecideApproval: { approvalId, decision in
                     session.decideApproval(approvalId: approvalId, decision: decision)
                 },
@@ -965,7 +997,7 @@ private struct DockedComposerView: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-        .help(label)
+        .help(isStop ? L10n.string("action.stop_help") : label)
         .accessibilityLabel(label)
         .accessibilityIdentifier("composer-send-stop-button")
     }

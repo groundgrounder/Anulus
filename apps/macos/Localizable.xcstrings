@@ -97,6 +97,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "停止" } }
       }
     },
+    "action.stop_help": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Stop (⎋)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "停止（⎋）" } }
+      }
+    },
     "action.stop_session": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Terminate Session" } },
@@ -283,6 +289,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "模型" } }
       }
     },
+    "chat.plan.progress": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%lld of %lld completed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%2$lld 步已完成 %1$lld 步" } }
+      }
+    },
     "chat.queued.prefix": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Queued: " } },
@@ -319,6 +331,18 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在连接…" } }
       }
     },
+    "chat.subagent.output": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Result" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "结果" } }
+      }
+    },
+    "chat.subagent.task": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Task" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "任务" } }
+      }
+    },
     "chat.thought.label": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Thinking" } },
@@ -343,10 +367,10 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "已完成 %lld 步" } }
       }
     },
-    "chat.trace.running": {
+    "chat.trace.running_step": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Running…" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在执行…" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Running: %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在执行：%@" } }
       }
     },
     "chat.transcript.truncated": {
@@ -497,6 +521,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "This approval request expired. Trigger the operation again." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "该审批请求已过期，请重新触发所需操作。" } }
+      }
+    },
+    "error.codex_network": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Couldn’t reach the service. Check your network or proxy settings and retry." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法连接服务。请检查网络或代理设置后重试。" } }
       }
     },
     "error.dirty_worktree": {
@@ -1505,6 +1535,24 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "移除工作区" } }
       }
     },
+    "showcase.agent.output": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The previous messages load under the original session." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "原会话可以加载此前的消息" } }
+      }
+    },
+    "showcase.agent.prompt": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Check how a conversation is loaded after a reconnect." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "检查重新连接后如何加载会话记录" } }
+      }
+    },
+    "showcase.agent.role": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Session reviewer" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "会话核对" } }
+      }
+    },
     "showcase.doc.markdown": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "---\nstage: v0.3.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: Three-Pane Native\n---\n\n## Native Rendering Engine\n\n> [!TIP]\n> Both center timeline and inspector preview share one Core Text and Core Graphics pipeline.\n\n| Pane | Responsibility | Status |\n| :--- | :---: | ---: |\n| Left | Workspace tiers & batches | Ready |\n| Center | Frameless conversation | Active |\n| Right | Preview & source editor | Ready |\n\n```mermaid\nmindmap\n  root((Anulus UI))\n    Timeline\n      Rich Text\n      Callout\n    Inspector\n      Mermaid 22\n      Source Editor\n```\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```" } },
@@ -1547,16 +1595,58 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "## 接入结果\n\n本地总线已在 bus_transport.rs:12 完成并发回收，说明见 architecture-notes.md。\n\n> [!NOTE]\n> 中栏与右栏均直接由 `MarkdownEngineHandle` 原生排版渲染。\n\n| 检查项 | 目标 | 结果 |\n| :--- | :---: | ---: |\n| 本地总线 | `bus_transport.rs` | 通过 |\n| 图表渲染 | 22 类 Mermaid | 通过 |\n\n```mermaid\nflowchart LR\n    A[事件流] --> B{原生引擎}\n    B --> C[Core Text]\n    B --> D[Core Graphics]\n```\n\n```rust\npub fn connect(path: &Path) -> Result<UnixStream> {\n    UnixStream::connect(path)\n}\n```" } }
       }
     },
+    "showcase.l2.result": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The recovered session keeps its original messages. See [the session notes](architecture-notes.md)." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "恢复后仍可查看该会话此前的消息，详见[会话说明](architecture-notes.md)。" } }
+      }
+    },
     "showcase.l2.thought": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Verify local socket cleanup and window close gating before wiring the three-pane shell." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "先核对本地总线并发回收与窗口关闭判断，再接入三栏界面。" } }
       }
     },
+    "showcase.l2.update": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The socket closes cleanly. I’ll check that a restarted session keeps its conversation." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "套接字已正常关闭。接下来确认重启会话后仍能读取原对话。" } }
+      }
+    },
     "showcase.l2.user_prompt": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Review local socket recovery and summarize integration points for the native three-pane shell." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "核对本地总线并发回收边界，并列出原生三栏外壳的接入要点。" } }
+      }
+    },
+    "showcase.plan.fifth": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Check error handling" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "检查错误处理" } }
+      }
+    },
+    "showcase.plan.first": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Read the transport code" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "阅读传输代码" } }
+      }
+    },
+    "showcase.plan.fourth": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Run live tests" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行在线测试" } }
+      }
+    },
+    "showcase.plan.second": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Check session recovery" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "检查会话恢复" } }
+      }
+    },
+    "showcase.plan.third": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Run offline tests" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行离线测试" } }
       }
     },
     "showcase.queued.text": {
@@ -2141,6 +2231,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "已退出" } }
       }
     },
+    "status.expired": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Expired" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已过期" } }
+      }
+    },
     "status.needs_human": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Needs Sign-Off" } },
@@ -2181,6 +2277,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Session is running" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "会话运行中" } }
+      }
+    },
+    "status.skipped": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Skipped" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已跳过" } }
       }
     },
     "status.timed_out": {

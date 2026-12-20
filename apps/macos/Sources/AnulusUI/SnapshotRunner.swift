@@ -525,20 +525,30 @@ public enum SnapshotRunner {
                 .user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")),
                 .assistant(AssistantTurnModel(
                     turnId: 1,
-                    text: L10n.string("showcase.l2.assistant_reply"),
-                    steps: [
-                        .thought(.init(itemId: 1, text: L10n.string("showcase.l2.thought"), expanded: false)),
-                        .tool(.init(itemId: 2, title: "read_file bus_transport.rs", kind: "read", status: "completed", output: "L12: Ok(stream) => return Ok(stream),", expanded: false)),
-                        .tool(.init(itemId: 3, title: "./tools/test-macos.sh", kind: "command", status: "completed", output: "PASS", expanded: false)),
-                    ],
-                    traceExpanded: true,
-                    traceUserToggled: true,
-                    approvals: [
-                        ApprovalRowModel(
+                    blocks: [
+                        .traceGroup(.init(steps: [
+                            .thought(.init(itemId: 1, text: L10n.string("showcase.l2.thought"))),
+                            .tool(.init(itemId: 2, title: "read_file bus_transport.rs", kind: "read", status: "completed"))
+                        ], isActive: false)),
+                        .text(.init(itemId: 3, text: L10n.string("showcase.l2.update"))),
+                        .subagent(.init(tool: .init(
+                            itemId: 4, title: "spawn_agent", status: "completed",
+                            output: L10n.string("showcase.agent.output"), expanded: true
+                        ), subagent: .init(
+                            action: "spawn", role: L10n.string("showcase.agent.role"), agentType: "research",
+                            agentId: nil, prompt: L10n.string("showcase.agent.prompt"), agentStatus: nil
+                        ))),
+                        .traceGroup(.init(steps: [
+                            .tool(.init(itemId: 5, title: "./tools/test-macos.sh", kind: "command", status: "inProgress"))
+                        ])),
+                        .approval(ApprovalRowModel(
                             approvalId: 501,
                             title: "git status --short -- apps/macos",
                             offersAllowAlways: true
-                        ),
+                        )),
+                        .text(.init(itemId: 6, text: scene == .l2
+                            ? L10n.string("showcase.l2.result")
+                            : L10n.string("showcase.l2.assistant_reply"))),
                     ],
                     isStreaming: false,
                     status: .completed,
@@ -567,14 +577,13 @@ public enum SnapshotRunner {
                 ),
                 .assistant(AssistantTurnModel(
                     turnId: 1,
-                    text: L10n.string("showcase.verify.reply"),
-                    steps: [
-                        .tool(.init(itemId: 11, title: "cargo test --locked -p anulus-ffi", kind: "command", status: "completed", output: "ok. 11 passed; 0 failed", expanded: false)),
-                        .tool(.init(itemId: 12, title: "anulus_report_outcome(status=\"passed\")", kind: "mcp", status: "completed", output: "ok: true", expanded: false)),
+                    blocks: [
+                        .traceGroup(.init(steps: [
+                            .tool(.init(itemId: 11, title: "cargo test --locked -p anulus-ffi", kind: "command", status: "completed", output: "ok. 11 passed; 0 failed")),
+                            .tool(.init(itemId: 12, title: "anulus_report_outcome(status=\"passed\")", kind: "mcp", status: "completed", output: "ok: true")),
+                        ], isActive: false)),
+                        .text(.init(itemId: 13, text: L10n.string("showcase.verify.reply"))),
                     ],
-                    traceExpanded: true,
-                    traceUserToggled: true,
-                    approvals: [],
                     isStreaming: false,
                     status: .completed,
                     resolvedModel: "claude-sonnet-4",
@@ -642,6 +651,16 @@ public enum SnapshotRunner {
             _ = await store.inspector.checkForExternalChanges()
         case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .stats:
             store.selectSession("sess-l2")
+            if scene == .l2, let session = store.activeSession {
+                session.applyEvent(.planUpdated(turnId: 1, explanation: nil, entries: [
+                    .init(content: L10n.string("showcase.plan.first"), status: .completed),
+                    .init(content: L10n.string("showcase.plan.second"), status: .completed),
+                    .init(content: L10n.string("showcase.plan.third"), status: .inProgress),
+                    .init(content: L10n.string("showcase.plan.fourth"), status: .skipped),
+                    .init(content: L10n.string("showcase.plan.fifth"), status: .pending)
+                ]))
+                session.planChecklistExpanded = store.colorSchemePreference == .dark
+            }
             store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: false)
             await store.inspector.openFile(at: specFile, line: nil, preferredMode: .preview)
         }

@@ -13,61 +13,65 @@ public struct LocalizedSessionError: Equatable, Sendable {
 }
 
 public enum ErrorLocalizer {
-    public static func localizeProtocolError(code: String, detail: String? = nil) -> LocalizedSessionError {
+    public static func localizeProtocolError(
+        code: String, stage: String? = nil, detail: String? = nil
+    ) -> LocalizedSessionError {
         let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let base: LocalizedSessionError
-        switch normalized {
-        case "SpawnFailed":
+        switch (stage, normalized) {
+        case ("codex_network", _):
+            base = LocalizedSessionError(message: L10n.string("error.codex_network"), retryable: true)
+        case (_, "SpawnFailed"):
             base = LocalizedSessionError(
                 message: L10n.string("error.spawn_failed"),
                 retryable: true
             )
-        case "TransportClosed":
+        case (_, "TransportClosed"):
             base = LocalizedSessionError(
                 message: L10n.string("error.transport_closed"),
                 retryable: true
             )
-        case "Timeout":
+        case (_, "Timeout"):
             base = LocalizedSessionError(
                 message: L10n.string("error.timeout"),
                 retryable: true
             )
-        case "ResumeUnavailable":
+        case (_, "ResumeUnavailable"):
             base = LocalizedSessionError(
                 message: L10n.string("error.resume_unavailable"),
                 retryable: true
             )
-        case "TurnBusy":
+        case (_, "TurnBusy"):
             base = LocalizedSessionError(
                 message: L10n.string("error.turn_busy"),
                 retryable: false
             )
-        case "UnsupportedCapability":
+        case (_, "UnsupportedCapability"):
             base = LocalizedSessionError(
                 message: L10n.string("error.unsupported_capability"),
                 retryable: false
             )
-        case "ProtocolError", "InvalidFrame":
+        case (_, "ProtocolError"), (_, "InvalidFrame"):
             base = LocalizedSessionError(
                 message: L10n.string("error.protocol"),
                 retryable: true
             )
-        case "InvalidConfig":
+        case (_, "InvalidConfig"):
             base = LocalizedSessionError(
                 message: L10n.string("error.invalid_config"),
                 retryable: true
             )
-        case "InvalidInput":
+        case (_, "InvalidInput"):
             base = LocalizedSessionError(
                 message: L10n.string("error.invalid_input"),
                 retryable: false
             )
-        case "QueueFull":
+        case (_, "QueueFull"):
             base = LocalizedSessionError(
                 message: L10n.string("error.queue_full"),
                 retryable: false
             )
-        case "ApprovalExpired":
+        case (_, "ApprovalExpired"):
             base = LocalizedSessionError(
                 message: L10n.string("error.approval_expired"),
                 retryable: false
