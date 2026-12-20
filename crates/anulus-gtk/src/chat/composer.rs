@@ -5,6 +5,7 @@ use crate::{
 use anulus_core::{
     ProtocolPermissionMode,
     agent::{ModelOption, PermissionMode, SessionControls},
+    orchestrator::RuntimeOutputFilter,
 };
 use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita as adw;
@@ -13,6 +14,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -36,9 +38,16 @@ pub fn is_unmodified_escape(key: gdk::Key, mods: gdk::ModifierType) -> bool {
     !mods.intersects(block_mods)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmittedDraft {
+    pub payload: String,
+    pub raw: String,
+    pub edit_generation: u64,
+}
+
 #[derive(Clone)]
 pub struct ComposerCallbacks {
-    pub on_submit: Rc<dyn Fn(String)>,
+    pub on_submit: Rc<dyn Fn(SubmittedDraft)>,
     pub on_cancel: Rc<dyn Fn()>,
     pub on_escape: Rc<dyn Fn(gdk::Key, gdk::ModifierType) -> glib::Propagation>,
     pub on_select_model: Rc<dyn Fn(String)>,
@@ -50,7 +59,7 @@ pub struct ComposerCallbacks {
 impl ComposerCallbacks {
     pub fn basic(on_submit: Rc<dyn Fn(String)>, on_cancel: Rc<dyn Fn()>) -> Self {
         Self {
-            on_submit,
+            on_submit: Rc::new(move |draft: SubmittedDraft| on_submit(draft.payload)),
             on_cancel,
             on_escape: Rc::new(|_, _| glib::Propagation::Proceed),
             on_select_model: Rc::new(|_| {}),
@@ -88,10 +97,12 @@ pub struct ChatComposer {
     combined_popover_state: RefCell<Option<Rc<ModelPopoverState>>>,
     controls: RefCell<SessionControls>,
     fallback_model: RefCell<Option<String>>,
+    output_filter: RefCell<Option<Arc<RuntimeOutputFilter>>>,
     permission_mode: Cell<PermissionMode>,
     permission_locked: Cell<bool>,
     can_switch_permission_live: Cell<bool>,
     ime_preediting: Rc<Cell<bool>>,
+    edit_generation: Cell<u64>,
     ready: Cell<bool>,
     busy: Cell<bool>,
     enabled: Cell<bool>,
@@ -283,10 +294,12 @@ impl ChatComposer {
             combined_popover_state: RefCell::new(None),
             controls: RefCell::new(SessionControls::default()),
             fallback_model: RefCell::new(None),
+            output_filter: RefCell::new(None),
             permission_mode: Cell::new(PermissionMode::Interactive),
             permission_locked: Cell::new(false),
             can_switch_permission_live: Cell::new(true),
             ime_preediting: Rc::new(Cell::new(false)),
+            edit_generation: Cell::new(0),
             ready: Cell::new(false),
             busy: Cell::new(false),
             enabled: Cell::new(true),
@@ -316,7 +329,11 @@ impl ChatComposer {
         self.input_view.buffer().connect_changed(glib::clone!(
             #[weak(rename_to = this)]
             self,
-            move |_| this.sync_state()
+            move |_| {
+                this.edit_generation
+                    .set(this.edit_generation.get().wrapping_add(1));
+                this.sync_state();
+            }
         ));
 
         self.input_view.connect_preedit_changed(glib::clone!(
@@ -451,13 +468,26 @@ impl ChatComposer {
         self.focus();
     }
 
+    #[cfg(test)]
     pub fn restore_draft_if_empty(&self, draft: &str) -> bool {
-        if self.text().trim().is_empty() {
-            self.set_text_and_focus_end(draft);
-            true
-        } else {
-            false
+        self.restore_draft_if_unedited(draft, None)
+    }
+
+    pub fn restore_draft_if_unedited(
+        &self,
+        draft: &str,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        if !self.text().is_empty() || self.ime_preediting.get() {
+            return false;
         }
+        if let Some(expected) = expected_generation
+            && self.edit_generation.get() != expected
+        {
+            return false;
+        }
+        self.set_text_and_focus_end(draft);
+        true
     }
 
     pub fn submit_current(&self) -> bool {
@@ -471,8 +501,13 @@ impl ChatComposer {
         }
         let payload = trimmed.to_owned();
         self.input_view.buffer().set_text("");
+        let edit_generation = self.edit_generation.get();
         self.sync_state();
-        (self.callbacks.on_submit)(payload);
+        (self.callbacks.on_submit)(SubmittedDraft {
+            payload,
+            raw,
+            edit_generation,
+        });
         true
     }
 
@@ -543,6 +578,32 @@ impl ChatComposer {
             self.sync_state();
             self.sync_controls_ui();
         }
+    }
+
+    pub fn set_output_filter(self: &Rc<Self>, filter: Option<Arc<RuntimeOutputFilter>>) {
+        let changed = {
+            let mut slot = self.output_filter.borrow_mut();
+            let same = match (slot.as_ref(), filter.as_ref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if same {
+                false
+            } else {
+                *slot = filter;
+                true
+            }
+        };
+        if changed {
+            self.rebuild_model_thought_popovers();
+            self.sync_controls_ui();
+        }
+    }
+
+    pub fn refresh_controls_display(self: &Rc<Self>) {
+        self.rebuild_model_thought_popovers();
+        self.sync_controls_ui();
     }
 
     pub fn set_controls(self: &Rc<Self>, controls: &SessionControls, fallback_model: Option<&str>) {
@@ -647,6 +708,8 @@ impl ChatComposer {
     fn sync_controls_ui(&self) {
         let controls = self.controls.borrow();
         let fallback = self.fallback_model.borrow();
+        let filter = self.output_filter.borrow();
+        let filter = filter.as_deref();
         let narrow = self.narrow.get();
         let enabled = self.enabled.get();
         let ready = self.ready.get();
@@ -654,7 +717,7 @@ impl ChatComposer {
         let can_edit_controls = enabled && ready && !busy;
 
         // Model display text: confirmed current model -> fallback (session.model/requested_model) -> placeholder.
-        let model_display = resolve_current_model_display(&controls, fallback.as_deref());
+        let model_display = resolve_current_model_display(&controls, fallback.as_deref(), filter);
         let has_models = !controls.models.is_empty();
         self.model_label.set_text(&model_display);
         self.model_chevron.set_visible(has_models);
@@ -671,7 +734,7 @@ impl ChatComposer {
 
         // Thought level display text: native engine label; auto-hidden when engine offers none.
         let has_thoughts = !controls.thought_levels.is_empty();
-        let thought_display = resolve_current_thought_display(&controls);
+        let thought_display = resolve_current_thought_display(&controls, filter);
         self.thought_label.set_text(&thought_display);
         self.thought_btn.set_visible(!narrow && has_thoughts);
         self.thought_btn
@@ -731,7 +794,9 @@ impl ChatComposer {
 
     fn rebuild_model_thought_popovers(self: &Rc<Self>) {
         let controls = self.controls.borrow().clone();
-        let display_counts = count_model_display_names(&controls.models);
+        let filter = self.output_filter.borrow().clone();
+        let filter_ref = filter.as_deref();
+        let display_counts = count_model_display_names(&controls.models, filter_ref);
         let show_model_search = controls.models.len() >= MODEL_SEARCH_THRESHOLD;
 
         // 1. Model popover
@@ -742,6 +807,7 @@ impl ChatComposer {
             &model_box,
             &controls,
             &display_counts,
+            filter_ref,
             &self.model_popover,
             &self.callbacks.on_select_model,
         );
@@ -774,7 +840,7 @@ impl ChatComposer {
         thought_box.add_css_class("chat-pop-body");
         thought_box.append(&popover_section_title(Key::ChatThoughtSectionTitle));
         for opt in &controls.thought_levels {
-            let label = option_display(&opt.name, &opt.id);
+            let label = option_display(&opt.name, &opt.id, filter_ref);
             let selected = controls.current_thought_level_id.as_deref() == Some(opt.id.as_str());
             let item = build_popover_check_item(&label, None, selected);
             let id = opt.id.clone();
@@ -802,6 +868,7 @@ impl ChatComposer {
                 &combined_box,
                 &controls,
                 &display_counts,
+                filter_ref,
                 &self.combined_popover,
                 &self.callbacks.on_select_model,
             )
@@ -817,7 +884,7 @@ impl ChatComposer {
             }
             combined_box.append(&popover_section_title(Key::ChatThoughtSectionTitle));
             for opt in &controls.thought_levels {
-                let label = option_display(&opt.name, &opt.id);
+                let label = option_display(&opt.name, &opt.id, filter_ref);
                 let selected =
                     controls.current_thought_level_id.as_deref() == Some(opt.id.as_str());
                 let item = build_popover_check_item(&label, None, selected);
@@ -1073,11 +1140,14 @@ impl ModelPopoverState {
     }
 }
 
-fn count_model_display_names(models: &[ModelOption]) -> HashMap<String, usize> {
+fn count_model_display_names(
+    models: &[ModelOption],
+    filter: Option<&RuntimeOutputFilter>,
+) -> HashMap<String, usize> {
     let mut counts = HashMap::with_capacity(models.len());
     for opt in models {
         *counts
-            .entry(option_display(&opt.name, &opt.id))
+            .entry(option_display(&opt.name, &opt.id, filter))
             .or_insert(0) += 1;
     }
     counts
@@ -1122,20 +1192,22 @@ fn append_model_items(
     container: &gtk4::Box,
     controls: &SessionControls,
     display_counts: &HashMap<String, usize>,
+    filter: Option<&RuntimeOutputFilter>,
     popover: &gtk4::Popover,
     on_select_model: &Rc<dyn Fn(String)>,
 ) -> (Vec<ModelFilterEntry>, gtk4::Label) {
     let mut entries = Vec::with_capacity(controls.models.len());
     for opt in &controls.models {
-        let label = option_display(&opt.name, &opt.id);
+        let label = option_display(&opt.name, &opt.id, filter);
+        let safe_id = redact_display_text(&opt.id, filter);
         let tag = if display_counts.get(&label).copied().unwrap_or(0) >= 2 {
-            provider_prefix(&opt.id)
+            provider_prefix(&safe_id)
         } else {
             None
         };
         let selected = controls.current_model_id.as_deref() == Some(opt.id.as_str());
         let item = build_popover_check_item(&label, tag, selected);
-        item.set_tooltip_text(Some(&opt.id));
+        item.set_tooltip_text(Some(&safe_id));
         let id = opt.id.clone();
         let pop = popover.downgrade();
         let cb = on_select_model.clone();
@@ -1150,8 +1222,8 @@ fn append_model_items(
         container.append(&item);
         entries.push(ModelFilterEntry {
             button: item,
-            name_lower: opt.name.to_lowercase(),
-            id_lower: opt.id.to_lowercase(),
+            name_lower: label.to_lowercase(),
+            id_lower: safe_id.to_lowercase(),
             selected,
         });
     }
@@ -1307,18 +1379,27 @@ fn prepare_model_popover_on_show(popover: &gtk4::Popover, state: &Rc<ModelPopove
     });
 }
 
-fn option_display<'a>(name: &'a str, id: &'a str) -> String {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        id.to_owned()
+fn redact_display_text(value: &str, filter: Option<&RuntimeOutputFilter>) -> String {
+    let filtered = match filter {
+        Some(filter) => filter.text(value.to_owned()),
+        None => value.to_owned(),
+    };
+    crate::worker::sanitize_credentials_in_error(filtered)
+}
+
+fn option_display(name: &str, id: &str, filter: Option<&RuntimeOutputFilter>) -> String {
+    let safe_name = redact_display_text(name.trim(), filter);
+    if safe_name.trim().is_empty() {
+        redact_display_text(id, filter)
     } else {
-        trimmed.to_owned()
+        safe_name
     }
 }
 
 fn resolve_current_model_display(
     controls: &SessionControls,
     fallback_model: Option<&str>,
+    filter: Option<&RuntimeOutputFilter>,
 ) -> String {
     if let Some(current_id) = controls
         .current_model_id
@@ -1327,17 +1408,20 @@ fn resolve_current_model_display(
         .filter(|s| !s.is_empty())
     {
         if let Some(opt) = controls.models.iter().find(|m| m.id == current_id) {
-            return option_display(&opt.name, &opt.id);
+            return option_display(&opt.name, &opt.id, filter);
         }
-        return current_id.to_owned();
+        return redact_display_text(current_id, filter);
     }
     if let Some(model) = fallback_model.map(str::trim).filter(|s| !s.is_empty()) {
-        return model.to_owned();
+        return redact_display_text(model, filter);
     }
     text(Key::ChatModelPlaceholder).to_owned()
 }
 
-fn resolve_current_thought_display(controls: &SessionControls) -> String {
+fn resolve_current_thought_display(
+    controls: &SessionControls,
+    filter: Option<&RuntimeOutputFilter>,
+) -> String {
     if controls.thought_levels.is_empty() {
         return String::new();
     }
@@ -1348,14 +1432,14 @@ fn resolve_current_thought_display(controls: &SessionControls) -> String {
         .filter(|s| !s.is_empty())
     {
         if let Some(opt) = controls.thought_levels.iter().find(|l| l.id == current_id) {
-            return option_display(&opt.name, &opt.id);
+            return option_display(&opt.name, &opt.id, filter);
         }
-        return current_id.to_owned();
+        return redact_display_text(current_id, filter);
     }
     controls
         .thought_levels
         .first()
-        .map(|opt| option_display(&opt.name, &opt.id))
+        .map(|opt| option_display(&opt.name, &opt.id, filter))
         .unwrap_or_default()
 }
 

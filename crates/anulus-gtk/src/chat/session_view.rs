@@ -3,7 +3,7 @@ use super::{
         ApprovalDecisionCallback, AssistantTurnCard, GovernanceCard, OpenLocationCallback,
         UserBubble,
     },
-    composer::{ChatComposer, ComposerCallbacks, is_unmodified_escape},
+    composer::{ChatComposer, ComposerCallbacks, SubmittedDraft, is_unmodified_escape},
     errors::{LocalizedError, localize_host_error, localize_runtime_error},
     transcript::{self, TranscriptAssistant, TranscriptEntry},
 };
@@ -75,6 +75,13 @@ enum TimelineItem {
     LiveAssistant(TurnId),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LiveStreamState {
+    None,
+    Ready,
+    Exited,
+}
+
 pub struct ChatSessionView {
     pub widget: gtk4::Box,
     session_id: String,
@@ -116,6 +123,7 @@ pub struct ChatSessionView {
     queued_user_turns: RefCell<Vec<QueuedUserTurn>>,
     pending_inbox_count: Cell<usize>,
     session_state: Cell<SessionState>,
+    live_stream_state: Cell<LiveStreamState>,
     exited: Cell<bool>,
     abnormal_exit: Cell<bool>,
     had_retryable_error: Cell<bool>,
@@ -315,11 +323,11 @@ impl ChatSessionView {
         // Wire callbacks using late-bound weak self holder to prevent reference cycles.
         let self_holder: Rc<RefCell<Option<std::rc::Weak<Self>>>> = Rc::new(RefCell::new(None));
 
-        let on_submit: Rc<dyn Fn(String)> = {
+        let on_submit: Rc<dyn Fn(SubmittedDraft)> = {
             let holder = self_holder.clone();
-            Rc::new(move |payload| {
+            Rc::new(move |draft| {
                 if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.submit_turn(payload);
+                    view.submit_turn(draft);
                 }
             })
         };
@@ -390,6 +398,7 @@ impl ChatSessionView {
             on_select_thought,
             on_select_permission,
         });
+        composer.set_output_filter(worker.output_filter());
         widget.append(&composer.widget);
 
         let view = Rc::new(Self {
@@ -433,6 +442,7 @@ impl ChatSessionView {
             queued_user_turns: RefCell::new(Vec::new()),
             pending_inbox_count: Cell::new(0),
             session_state: Cell::new(SessionState::Starting),
+            live_stream_state: Cell::new(LiveStreamState::None),
             exited: Cell::new(false),
             abnormal_exit: Cell::new(false),
             had_retryable_error: Cell::new(false),
@@ -800,7 +810,12 @@ impl ChatSessionView {
         );
     }
 
-    fn apply_controls(&self, controls: SessionControls) {
+    fn apply_controls(&self, mut controls: SessionControls) {
+        let filter = self.worker.output_filter();
+        if let Some(filter) = filter.as_deref() {
+            crate::worker::scrub_controls(&mut controls, filter);
+        }
+        self.composer.set_output_filter(filter);
         if *self.controls.borrow() != controls {
             *self.controls.borrow_mut() = controls.clone();
         }
@@ -865,10 +880,12 @@ impl ChatSessionView {
                 identity,
                 capabilities,
             } => {
+                self.live_stream_state.set(LiveStreamState::Ready);
                 *self.engine_session_id.borrow_mut() = Some(identity.engine_session_id);
                 *self.capabilities.borrow_mut() = Some(capabilities);
+                self.composer.set_output_filter(self.worker.output_filter());
                 if let Some(model) = identity.model.session_confirmed {
-                    *self.fallback_model.borrow_mut() = Some(model.0);
+                    *self.fallback_model.borrow_mut() = Some(self.worker.redact_text(model.0));
                     let controls = self.controls.borrow().clone();
                     let fallback = self.fallback_model.borrow().clone();
                     self.composer.set_controls(&controls, fallback.as_deref());
@@ -881,6 +898,7 @@ impl ChatSessionView {
                     SessionState::Starting
                         | SessionState::Handshaking
                         | SessionState::Opening
+                        | SessionState::Closing
                         | SessionState::Exited
                 ) {
                     self.session_state.set(SessionState::Ready);
@@ -933,6 +951,7 @@ impl ChatSessionView {
                 self.session_state.set(SessionState::AwaitingApproval);
                 let card = self.ensure_turn_card(request.turn);
                 card.add_approval(&request);
+                self.mark_transcript_dirty();
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ApprovalResolved { id, disposition } => {
@@ -976,7 +995,8 @@ impl ChatSessionView {
                     effective_usage.as_ref(),
                 );
                 if let Some(model) = resolved_model {
-                    *self.fallback_model.borrow_mut() = Some(model.0);
+                    *self.fallback_model.borrow_mut() = Some(self.worker.redact_text(model.0));
+                    self.composer.set_output_filter(self.worker.output_filter());
                     let controls = self.controls.borrow().clone();
                     let fallback = self.fallback_model.borrow().clone();
                     self.composer.set_controls(&controls, fallback.as_deref());
@@ -997,6 +1017,7 @@ impl ChatSessionView {
                 self.show_runtime_error(&error);
             }
             AgentEvent::Exited(exit) => {
+                self.live_stream_state.set(LiveStreamState::Exited);
                 self.mark_exited(exit);
             }
         }
@@ -1212,6 +1233,17 @@ impl ChatSessionView {
     }
 
     pub fn sync_overview(self: &Rc<Self>, session: &SessionOverview) {
+        let overview_exited = session.protocol.exit.is_some()
+            || matches!(
+                session.protocol.state,
+                SessionState::Exited | SessionState::Closing
+            );
+        let live_state = self.live_stream_state.get();
+        if live_state == LiveStreamState::Ready && overview_exited {
+            self.refresh_exited_bar();
+            return;
+        }
+
         self.waiting_strip.set_visible(session.waiting_reply);
 
         if let Some(cap) = &session.protocol.capabilities
@@ -1233,8 +1265,14 @@ impl ChatSessionView {
             *self.fallback_model.borrow_mut() = fallback;
         }
 
-        if *self.controls.borrow() != session.protocol.controls {
-            *self.controls.borrow_mut() = session.protocol.controls.clone();
+        let filter = self.worker.output_filter();
+        self.composer.set_output_filter(filter.clone());
+        let mut next_controls = session.protocol.controls.clone();
+        if let Some(filter) = filter.as_deref() {
+            crate::worker::scrub_controls(&mut next_controls, filter);
+        }
+        if *self.controls.borrow() != next_controls {
+            *self.controls.borrow_mut() = next_controls;
         }
         let controls_snapshot = self.controls.borrow().clone();
         let fallback_snapshot = self.fallback_model.borrow().clone();
@@ -1251,6 +1289,12 @@ impl ChatSessionView {
             session.protocol.permission_locked,
             session.protocol.can_switch_permission_live,
         );
+
+        if self.exited.get() && !overview_exited && live_state != LiveStreamState::Exited {
+            self.exited.set(false);
+            self.abnormal_exit.set(false);
+            self.composer.set_enabled(true);
+        }
 
         let starting = matches!(
             session.protocol.state,
@@ -1387,10 +1431,14 @@ impl ChatSessionView {
         );
     }
 
-    fn submit_turn(self: &Rc<Self>, payload: String) {
+    fn submit_turn(self: &Rc<Self>, draft: SubmittedDraft) {
         self.sticky_bottom.set(true);
         let id = self.session_id.clone();
-        let draft = payload.clone();
+        let SubmittedDraft {
+            payload,
+            raw,
+            edit_generation,
+        } = draft;
         self.worker.call::<Outcome<()>>(
             move |state| {
                 state
@@ -1403,16 +1451,29 @@ impl ChatSessionView {
                 self,
                 move |result| {
                     if let Err(error) = result {
-                        this.handle_submit_rejected(&draft, &error);
+                        this.handle_submit_rejected_at(&raw, Some(edit_generation), &error);
                     }
                 }
             ),
         );
     }
 
+    #[cfg(test)]
     pub fn handle_submit_rejected(&self, draft: &str, error: &str) {
+        self.handle_submit_rejected_at(draft, None, error);
+    }
+
+    fn handle_submit_rejected_at(
+        &self,
+        draft: &str,
+        expected_generation: Option<u64>,
+        error: &str,
+    ) {
         self.show_host_error(error);
-        if !self.composer.restore_draft_if_empty(draft) {
+        if !self
+            .composer
+            .restore_draft_if_unedited(draft, expected_generation)
+        {
             (self.callbacks.on_toast)(text(Key::ChatDraftPreservedToast).to_owned());
         }
     }
@@ -1536,45 +1597,75 @@ impl ChatSessionView {
         self.error_banner.set_visible(true);
     }
 
-    fn persist_transcript(self: &Rc<Self>) {
+    pub fn has_dirty_transcript(&self) -> bool {
+        self.transcript_dirty.get()
+    }
+
+    pub fn transcript_save_payload(&self) -> Option<(String, u64, String)> {
         let entries = self.snapshot_transcript_entries();
         if entries.is_empty() {
-            return;
+            return None;
         }
-        let json = transcript::serialize_transcript(&entries);
-        let id = self.session_id.clone();
-        let save_version = self.transcript_version.get();
+        Some((
+            self.session_id.clone(),
+            self.transcript_version.get(),
+            transcript::serialize_transcript(&entries),
+        ))
+    }
+
+    pub fn mark_transcript_saved(&self, save_version: u64) {
+        if self.transcript_version.get() == save_version {
+            self.transcript_dirty.set(false);
+        }
+    }
+
+    pub fn handle_transcript_save_error(&self, detail: &str) {
+        self.transcript_dirty.set(true);
+        self.show_transcript_save_error(detail);
+    }
+
+    fn persist_transcript(self: &Rc<Self>) {
+        let Some((id, save_version, json)) = self.transcript_save_payload() else {
+            return;
+        };
         self.worker.call::<Outcome<Option<bool>>>(
             move |state| state.save_session_transcript_bounded(&id, &json),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |result| match result {
-                    Ok(Some(_truncated)) => {
-                        if this.transcript_version.get() == save_version {
-                            this.transcript_dirty.set(false);
-                        }
-                    }
+                    Ok(Some(_truncated)) => this.mark_transcript_saved(save_version),
                     Ok(None) => {}
-                    Err(error) => {
-                        this.transcript_dirty.set(true);
-                        this.show_transcript_save_error(&error);
-                    }
+                    Err(error) => this.handle_transcript_save_error(&error),
                 }
             ),
         );
     }
 
-    fn persist_transcript_on_teardown(&self) {
-        let entries = self.snapshot_transcript_entries();
-        if entries.is_empty() {
+    fn persist_transcript_on_teardown(self: &Rc<Self>) {
+        let Some((id, save_version, json)) = self.transcript_save_payload() else {
             return;
-        }
-        let json = transcript::serialize_transcript(&entries);
-        let id = self.session_id.clone();
-        self.worker.post(move |state| {
-            let _ = state.save_session_transcript_bounded(&id, &json);
-        });
+        };
+        let weak = Rc::downgrade(self);
+        let on_toast = self.callbacks.on_toast.clone();
+        self.worker.call::<Outcome<Option<bool>>>(
+            move |state| state.save_session_transcript_bounded(&id, &json),
+            move |result| match result {
+                Ok(Some(_truncated)) => {
+                    if let Some(this) = weak.upgrade() {
+                        this.mark_transcript_saved(save_version);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(this) = weak.upgrade() {
+                        this.handle_transcript_save_error(&error);
+                    } else {
+                        on_toast(text(Key::ChatTranscriptSaveError).to_owned());
+                    }
+                }
+            },
+        );
     }
 
     fn force_scroll_to_bottom(self: &Rc<Self>) {
@@ -1636,14 +1727,23 @@ impl ChatSessionView {
         }
     }
 
+    pub fn refresh_controls_display(&self) {
+        self.composer.set_output_filter(self.worker.output_filter());
+        self.composer.refresh_controls_display();
+    }
+
     pub fn focus_input(&self) {
         self.composer.focus();
     }
 
-    pub fn teardown(&self) {
+    pub fn teardown(self: &Rc<Self>) {
         if self.transcript_dirty.get() || !self.timeline.borrow().is_empty() {
             self.persist_transcript_on_teardown();
         }
+        self.teardown_resources();
+    }
+
+    pub fn teardown_resources(&self) {
         self.composer.popdown_all();
         if let Some(source) = self.poll_source.borrow_mut().take() {
             source.remove();

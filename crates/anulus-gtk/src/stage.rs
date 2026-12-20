@@ -56,7 +56,7 @@ impl SessionStage {
     }
 
     pub fn show_config_missing(&self, detail: &str) {
-        let safe_detail = crate::worker::sanitize_credentials_in_error(detail.to_owned());
+        let safe_detail = crate::worker::sanitize_config_error(detail.to_owned());
         self.empty.set_icon_name(Some("dialog-warning-symbolic"));
         self.empty.set_title(text(Key::ConfigErrorTitle));
         self.empty.set_description(Some(text(Key::ConfigMissing)));
@@ -64,10 +64,21 @@ impl SessionStage {
         self.stack.set_visible_child_name("welcome");
     }
 
+    #[cfg(test)]
+    pub fn empty_tooltip(&self) -> Option<String> {
+        self.empty.tooltip_text().map(|value| value.to_string())
+    }
+
     pub fn apply_theme(&self) {
         let dark = adw::StyleManager::default().is_dark();
         for view in self.sessions.borrow().values() {
             view.apply_theme(dark);
+        }
+    }
+
+    pub fn refresh_controls_display(&self) {
+        for view in self.sessions.borrow().values() {
+            view.refresh_controls_display();
         }
     }
 
@@ -111,10 +122,66 @@ impl SessionStage {
         }
     }
 
-    pub fn teardown(&self) {
+    pub fn flush_dirty_transcripts<F>(&self, worker: &Worker, on_done: F)
+    where
+        F: FnOnce(Vec<(String, String)>) + 'static,
+    {
+        let mut payloads = Vec::new();
+        let mut views = Vec::new();
         for view in self.sessions.borrow().values() {
-            view.teardown();
+            if view.has_dirty_transcript()
+                && let Some((id, version, json)) = view.transcript_save_payload()
+            {
+                payloads.push((id, version, json));
+                views.push(Rc::downgrade(view));
+            }
+        }
+        if payloads.is_empty() {
+            on_done(Vec::new());
+            return;
+        }
+        worker.call(
+            move |state| {
+                payloads
+                    .into_iter()
+                    .map(|(id, version, json)| {
+                        let result = state.save_session_transcript_bounded(&id, &json);
+                        (id, version, result)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            move |results| {
+                let mut failures = Vec::new();
+                for (weak, (id, version, result)) in views.into_iter().zip(results) {
+                    match result {
+                        Ok(Some(_truncated)) => {
+                            if let Some(view) = weak.upgrade() {
+                                view.mark_transcript_saved(version);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            if let Some(view) = weak.upgrade() {
+                                view.handle_transcript_save_error(&error);
+                            }
+                            failures.push((id, error));
+                        }
+                    }
+                }
+                on_done(failures);
+            },
+        );
+    }
+
+    pub fn teardown_after_flush(&self) {
+        for view in self.sessions.borrow().values() {
+            view.teardown_resources();
         }
         self.sessions.borrow_mut().clear();
+    }
+
+    #[cfg(test)]
+    pub fn test_session_view(&self, id: &str) -> Option<Rc<ChatSessionView>> {
+        self.sessions.borrow().get(id).cloned()
     }
 }

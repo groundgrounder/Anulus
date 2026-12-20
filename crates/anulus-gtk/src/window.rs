@@ -286,6 +286,12 @@ impl Window {
         if let Some(choices) = self.choices.borrow_mut().as_mut() {
             choices.engines = engines;
         }
+        self.stage.refresh_controls_display();
+    }
+
+    #[cfg(test)]
+    pub fn test_stage(&self) -> &SessionStage {
+        &self.stage
     }
 
     #[cfg(test)]
@@ -521,14 +527,61 @@ impl Window {
         ));
     }
 
-    fn shutdown(&self, app: &adw::Application) {
+    fn shutdown(self: &Rc<Self>, app: &adw::Application) {
+        self.stage.flush_dirty_transcripts(
+            &self.worker,
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[weak]
+                app,
+                move |failures| {
+                    if failures.is_empty() {
+                        this.finish_shutdown(&app);
+                        return;
+                    }
+                    if let Some((failed_id, _)) = failures.first() {
+                        this.stage.select_session(failed_id);
+                    }
+                    let dialog = adw::AlertDialog::new(
+                        Some(text(Key::CloseTitle)),
+                        Some(text(Key::CloseTranscriptSaveFailedMessage)),
+                    );
+                    dialog.add_response("cancel", text(Key::CancelBtn));
+                    dialog.add_response("quit", text(Key::QuitBtn));
+                    dialog.set_response_appearance("quit", adw::ResponseAppearance::Destructive);
+                    dialog.set_default_response(Some("cancel"));
+                    dialog.set_close_response("cancel");
+                    dialog.connect_response(
+                        None,
+                        glib::clone!(
+                            #[weak]
+                            this,
+                            #[weak]
+                            app,
+                            move |_, response| {
+                                if response == "quit" {
+                                    this.finish_shutdown(&app);
+                                } else {
+                                    this.closing.set(false);
+                                }
+                            }
+                        ),
+                    );
+                    dialog.present(Some(&this.widget));
+                }
+            ),
+        );
+    }
+
+    fn finish_shutdown(&self, app: &adw::Application) {
         self.history_request_gen
             .set(self.history_request_gen.get().wrapping_add(1));
         self.history_request_in_flight.set(false);
         self.deferred_tree_render.set(false);
         self.refresh_pending.set(false);
         self.dismiss_history_popover();
-        self.stage.teardown();
+        self.stage.teardown_after_flush();
         self.worker.call(
             |state| state.clear_host(),
             glib::clone!(

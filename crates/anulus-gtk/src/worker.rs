@@ -15,12 +15,25 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    thread,
+    thread::{self, ThreadId},
 };
 
 type Job = Box<dyn FnOnce(&mut Backend) + Send>;
 type PendingCallback = Box<dyn FnOnce(Box<dyn Any + Send>)>;
-type CompletedQueue = Arc<Mutex<VecDeque<(u64, Box<dyn Any + Send>)>>>;
+
+struct CompletedItem {
+    id: u64,
+    owner: ThreadId,
+    result: Box<dyn Any + Send>,
+}
+
+struct CompletedQueueState {
+    queue: VecDeque<CompletedItem>,
+    scheduled: Vec<(ThreadId, glib::MainContext)>,
+}
+
+type CompletedQueue = Arc<Mutex<CompletedQueueState>>;
+type SharedOutputFilter = Arc<Mutex<Option<Arc<RuntimeOutputFilter>>>>;
 pub type Outcome<T> = Result<T, String>;
 
 static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
@@ -34,6 +47,7 @@ thread_local! {
 pub struct Worker {
     jobs: mpsc::Sender<Job>,
     completed: CompletedQueue,
+    output_filter: SharedOutputFilter,
 }
 
 #[derive(Clone, Debug)]
@@ -88,8 +102,10 @@ pub struct Choices {
 impl Backend {
     pub fn start(&mut self, config_path: PathBuf, home: &Path) -> Outcome<Choices> {
         self.config_path = config_path;
-        let config = Config::load(&self.config_path, home)
-            .map_err(|error| sanitize_credentials_in_error(error.to_string()))?;
+        let config = Config::load(&self.config_path, home).map_err(|error| {
+            let raw_secrets = collect_raw_config_secrets(&self.config_path);
+            sanitize_config_error(redact_literal_secrets(error.to_string(), &raw_secrets))
+        })?;
         let config_secrets = collect_config_secrets(&config);
         let choices = Choices {
             profiles: config.profiles.keys().cloned().collect(),
@@ -382,6 +398,78 @@ fn collect_config_secrets(config: &Config) -> Vec<String> {
     values
 }
 
+fn collect_raw_config_secrets(path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    let mut in_env_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed.trim_matches(|ch| matches!(ch, '[' | ']')).trim();
+            in_env_section = header.ends_with(".protocol_env")
+                || header.ends_with(".env")
+                || header.contains(".protocol_env.")
+                || header.contains(".proxy.profiles.");
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = lhs
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|ch| matches!(ch, '"' | '\''));
+        if !in_env_section
+            && !is_sensitive_key_word(key)
+            && !key.starts_with("ANULUS_")
+            && key != "protocol_env"
+            && key != "env"
+        {
+            continue;
+        }
+        let rhs = rhs.trim();
+        let mut cursor = 0;
+        let bytes = rhs.as_bytes();
+        while cursor < bytes.len() {
+            if matches!(bytes[cursor], b'"' | b'\'') {
+                let len = value_end(&rhs[cursor..]);
+                let slice = &rhs[cursor..cursor + len];
+                let inner = slice
+                    .strip_prefix("\"\"\"")
+                    .and_then(|s| s.strip_suffix("\"\"\""))
+                    .or_else(|| slice.strip_prefix("'''").and_then(|s| s.strip_suffix("'''")))
+                    .unwrap_or_else(|| slice.trim_matches(|ch| matches!(ch, '"' | '\'')))
+                    .trim();
+                if inner.chars().take(6).count() == 6 {
+                    values.push(inner.to_owned());
+                }
+                cursor += len.max(1);
+            } else {
+                let ch = rhs[cursor..].chars().next().unwrap();
+                cursor += ch.len_utf8();
+            }
+        }
+        let first_len = value_end(rhs);
+        let first = rhs[..first_len]
+            .trim_matches(|ch| matches!(ch, '"' | '\''))
+            .trim();
+        if first.chars().take(6).count() == 6 {
+            values.push(first.to_owned());
+        }
+    }
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    values.dedup();
+    values
+}
+
 pub fn redact_literal_secrets(mut text: String, secrets: &[String]) -> String {
     for secret in secrets {
         if !secret.is_empty() && text.contains(secret.as_str()) {
@@ -396,6 +484,31 @@ pub fn sanitize_credentials_in_error(raw: String) -> String {
     let step2 = redact_anulus_env_assignments(&step1);
     let step3 = redact_bearer_tokens(&step2);
     redact_sensitive_kv(&step3)
+}
+
+pub fn sanitize_config_error(raw: String) -> String {
+    let sanitized = sanitize_credentials_in_error(raw);
+    let mut out = String::with_capacity(sanitized.len());
+    for segment in sanitized.split_inclusive('\n') {
+        let (line, newline) = segment
+            .strip_suffix('\n')
+            .map_or((segment, ""), |l| (l, "\n"));
+        let (line, cr) = line.strip_suffix('\r').map_or((line, ""), |l| (l, "\r"));
+        if let Some(bar_idx) = line.find('|') {
+            let gutter = line[..bar_idx].trim();
+            if !gutter.is_empty() && gutter.bytes().all(|b| b.is_ascii_digit()) {
+                out.push_str(&line[..=bar_idx]);
+                out.push_str(" [redacted]");
+                out.push_str(cr);
+                out.push_str(newline);
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str(cr);
+        out.push_str(newline);
+    }
+    out
 }
 
 fn redact_url_userinfo(input: &str) -> String {
@@ -433,14 +546,45 @@ fn redact_url_userinfo(input: &str) -> String {
 }
 
 fn value_end(rest: &str) -> usize {
+    if rest.starts_with("\"\"\"") {
+        let mut escaped = false;
+        let mut idx = 3;
+        let bytes = rest.as_bytes();
+        while idx < bytes.len() {
+            if escaped {
+                escaped = false;
+                idx += 1;
+                continue;
+            }
+            if bytes[idx] == b'\\' {
+                escaped = true;
+                idx += 1;
+                continue;
+            }
+            if rest[idx..].starts_with("\"\"\"") {
+                return idx + 3;
+            }
+            idx += rest[idx..].chars().next().unwrap().len_utf8();
+        }
+        return rest.len();
+    }
+    if let Some(after) = rest.strip_prefix("'''") {
+        if let Some(rel) = after.find("'''") {
+            return 3 + rel + 3;
+        }
+        return rest.len();
+    }
     if let Some(quote) = rest.chars().next().filter(|ch| matches!(ch, '"' | '\'')) {
         let mut escaped = false;
         for (idx, ch) in rest[quote.len_utf8()..].char_indices() {
+            if ch == '\n' || ch == '\r' {
+                return quote.len_utf8() + idx;
+            }
             if escaped {
                 escaped = false;
                 continue;
             }
-            if ch == '\\' {
+            if quote == '"' && ch == '\\' {
                 escaped = true;
                 continue;
             }
@@ -456,29 +600,70 @@ fn value_end(rest: &str) -> usize {
     .unwrap_or(rest.len())
 }
 
+fn is_assignment_line_prefix(input: &str, key_start: usize) -> bool {
+    let line_start = input[..key_start].rfind('\n').map_or(0, |pos| pos + 1);
+    let mut prefix = input[line_start..key_start].trim();
+    if let Some((gutter, rest)) = prefix.split_once('|') {
+        let gutter = gutter.trim();
+        if !gutter.is_empty() && gutter.bytes().all(|b| b.is_ascii_digit()) {
+            prefix = rest.trim();
+        }
+    }
+    let prefix = prefix.trim_end_matches(['"', '\'']);
+    prefix.is_empty()
+        || (prefix.ends_with('.')
+            && prefix.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'"' | b'\'')
+            }))
+}
+
 fn redact_anulus_env_assignments(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
-    while let Some(rel) = input[cursor..].find("ANULUS_") {
-        let start = cursor + rel;
+    let mut search = 0;
+    while let Some(rel) = input[search..].find("ANULUS_") {
+        let start = search + rel;
         let after_prefix = start + "ANULUS_".len();
         let name_len = input[after_prefix..]
             .bytes()
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
             .count();
-        let eq_pos = after_prefix + name_len;
-        if name_len > 0 && input[eq_pos..].starts_with('=') {
-            let val_start = eq_pos + 1;
-            let val_len = value_end(&input[val_start..]);
-            if val_len > 0 {
-                out.push_str(&input[cursor..val_start]);
+        let mut sep = after_prefix + name_len;
+        let key_token_start = if start > 0
+            && matches!(bytes[start - 1], b'"' | b'\'')
+            && sep < bytes.len()
+            && bytes[sep] == bytes[start - 1]
+        {
+            sep += 1;
+            start - 1
+        } else {
+            start
+        };
+        while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
+            sep += 1;
+        }
+        if name_len > 0 && sep < bytes.len() && bytes[sep] == b'=' {
+            sep += 1;
+            while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
+                sep += 1;
+            }
+            let val_len = if is_assignment_line_prefix(input, key_token_start) {
+                input[sep..]
+                    .find(['\n', '\r'])
+                    .unwrap_or(input.len() - sep)
+            } else {
+                value_end(&input[sep..])
+            };
+            if val_len > 0 && &input[sep..sep + val_len] != "[redacted]" {
+                out.push_str(&input[cursor..sep]);
                 out.push_str("[redacted]");
-                cursor = val_start + val_len;
+                cursor = sep + val_len;
+                search = cursor;
                 continue;
             }
         }
-        out.push_str(&input[cursor..after_prefix]);
-        cursor = after_prefix;
+        search = after_prefix;
     }
     out.push_str(&input[cursor..]);
     out
@@ -530,6 +715,8 @@ fn is_sensitive_key_word(word: &str) -> bool {
         "session-token",
         "auth_token",
         "auth-token",
+        "authorization",
+        "token",
         "password",
         "passwd",
         "secret",
@@ -543,10 +730,15 @@ fn is_sensitive_key_word(word: &str) -> bool {
             || lower.ends_with(&format!("_{pat}"))
             || lower.ends_with(&format!("-{pat}"))
     }) || lower.ends_with("_token")
+        || lower.ends_with("-token")
         || lower.ends_with("_secret")
+        || lower.ends_with("-secret")
         || lower.ends_with("_key")
+        || lower.ends_with("-key")
         || lower.ends_with("_pass")
+        || lower.ends_with("-pass")
         || lower.ends_with("_password")
+        || lower.ends_with("-password")
 }
 
 fn redact_sensitive_kv(input: &str) -> String {
@@ -565,15 +757,34 @@ fn redact_sensitive_kv(input: &str) -> String {
             let word = &input[word_start..i];
             if is_sensitive_key_word(word) {
                 let mut sep = i;
+                let key_token_start = if word_start > 0
+                    && matches!(bytes[word_start - 1], b'"' | b'\'')
+                    && sep < bytes.len()
+                    && bytes[sep] == bytes[word_start - 1]
+                {
+                    sep += 1;
+                    word_start - 1
+                } else {
+                    word_start
+                };
                 while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
                     sep += 1;
                 }
                 if sep < bytes.len() && matches!(bytes[sep], b'=' | b':') {
+                    let sep_char = bytes[sep];
                     sep += 1;
                     while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
                         sep += 1;
                     }
-                    let val_len = value_end(&input[sep..]);
+                    let val_len = if sep_char == b'='
+                        && is_assignment_line_prefix(input, key_token_start)
+                    {
+                        input[sep..]
+                            .find(['\n', '\r'])
+                            .unwrap_or(input.len() - sep)
+                    } else {
+                        value_end(&input[sep..])
+                    };
                     if val_len > 0 && &input[sep..sep + val_len] != "[redacted]" {
                         out.push_str(&input[cursor..sep]);
                         out.push_str("[redacted]");
@@ -786,15 +997,37 @@ pub fn resolve_data_dir(env: &LaunchEnv, is_test_build: bool) -> Outcome<Option<
     }
 }
 
-fn drain_completed(completed: &CompletedQueue) {
+fn drain_completed(
+    completed: &CompletedQueue,
+    context: &glib::MainContext,
+    expected_owner: ThreadId,
+) {
+    let current_thread = thread::current().id();
+    if current_thread != expected_owner {
+        let mut guard = completed.lock().unwrap();
+        guard
+            .scheduled
+            .retain(|(tid, ctx)| !(*tid == expected_owner && ctx == context));
+        return;
+    }
     loop {
-        let next = completed.lock().unwrap().pop_front();
-        let Some((id, result)) = next else {
+        let next = {
+            let mut guard = completed.lock().unwrap();
+            guard
+                .scheduled
+                .retain(|(tid, ctx)| !(*tid == current_thread && ctx == context));
+            guard
+                .queue
+                .iter()
+                .position(|item| item.owner == current_thread)
+                .and_then(|pos| guard.queue.remove(pos))
+        };
+        let Some(item) = next else {
             break;
         };
-        let callback = PENDING_CALLBACKS.with(|pending| pending.borrow_mut().remove(&id));
+        let callback = PENDING_CALLBACKS.with(|pending| pending.borrow_mut().remove(&item.id));
         if let Some(callback) = callback {
-            callback(result);
+            callback(item.result);
         }
     }
 }
@@ -802,7 +1035,12 @@ fn drain_completed(completed: &CompletedQueue) {
 impl Worker {
     pub fn new() -> Self {
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
-        let completed: CompletedQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let completed: CompletedQueue = Arc::new(Mutex::new(CompletedQueueState {
+            queue: VecDeque::new(),
+            scheduled: Vec::new(),
+        }));
+        let output_filter: SharedOutputFilter = Arc::new(Mutex::new(None));
+        let worker_filter = output_filter.clone();
         thread::Builder::new()
             .name("anulus-desktop".into())
             .spawn(move || {
@@ -812,12 +1050,27 @@ impl Worker {
                 };
                 for request in jobs_rx {
                     request(&mut state);
+                    let next_filter = state.host.as_ref().map(|host| host.runtime_output_filter());
+                    *worker_filter.lock().unwrap() = next_filter;
                 }
             })
             .expect("start desktop worker");
         Self {
             jobs: jobs_tx,
             completed,
+            output_filter,
+        }
+    }
+
+    pub fn output_filter(&self) -> Option<Arc<RuntimeOutputFilter>> {
+        self.output_filter.lock().unwrap().clone()
+    }
+
+    pub fn redact_text(&self, text: String) -> String {
+        if let Some(filter) = self.output_filter() {
+            filter.text(text)
+        } else {
+            text
         }
     }
 
@@ -831,6 +1084,7 @@ impl Worker {
         done: impl FnOnce(T) + 'static,
     ) {
         let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
+        let owner = thread::current().id();
         let context = glib::MainContext::ref_thread_default();
         let completed = self.completed.clone();
         PENDING_CALLBACKS.with(|pending| {
@@ -846,9 +1100,29 @@ impl Worker {
         });
         self.post(move |state| {
             let result: Box<dyn Any + Send> = Box::new(job(state));
-            completed.lock().unwrap().push_back((id, result));
-            let queue = completed.clone();
-            context.invoke(move || drain_completed(&queue));
+            let should_schedule = {
+                let mut guard = completed.lock().unwrap();
+                guard.queue.push_back(CompletedItem { id, owner, result });
+                if guard
+                    .scheduled
+                    .iter()
+                    .any(|(tid, ctx)| *tid == owner && ctx == &context)
+                {
+                    false
+                } else {
+                    guard.scheduled.push((owner, context.clone()));
+                    true
+                }
+            };
+            if should_schedule {
+                let queue = completed.clone();
+                let target_ctx = context.clone();
+                let source = glib::idle_source_new(None, glib::Priority::DEFAULT, move || {
+                    drain_completed(&queue, &target_ctx, owner);
+                    glib::ControlFlow::Break
+                });
+                source.attach(Some(&context));
+            }
         });
     }
 }

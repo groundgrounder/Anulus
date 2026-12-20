@@ -135,6 +135,7 @@ resources! {
     CloseMessage => "仍有运行中的任务。退出会中止正在进行的任务。",
     CloseUnsavedMessage => "文件有未保存的更改。可先保存再退出，或直接放弃更改。",
     CloseRunningUnsavedMessage => "仍有运行中的任务，且文件有未保存的更改。退出会中止正在进行的任务。",
+    CloseTranscriptSaveFailedMessage => "无法保存会话记录。可取消退出保留当前内容，或直接退出。",
     CloseSaveQuitBtn => "保存并退出",
     CloseDiscardQuitBtn => "放弃并退出",
     QuitBtn => "退出",
