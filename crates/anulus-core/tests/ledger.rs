@@ -621,7 +621,10 @@ fn plan_parse_repairs_bare_colons_preserving_line_numbers_and_rejects_broken_yam
         "tasks:\n  - id: T-01\n    meta: {ok: true\n",
         "tasks:\n  - id: T-01\n    outcome: 说明（{ok: true}）\nbroken: [\n",
     ] {
-        assert!(Plan::parse(broken).is_err(), "expected error for:\n{broken}");
+        assert!(
+            Plan::parse(broken).is_err(),
+            "expected error for:\n{broken}"
+        );
     }
 }
 
@@ -660,7 +663,11 @@ fn discover_plans_scans_two_levels_and_skips_symlinks_and_non_project_dirs() {
     }
     fs::write(external.path().join("plan.yaml"), "tasks: []\n").unwrap();
     symlink(external.path(), root.join("linked_dir")).unwrap();
-    symlink(external.path().join("plan.yaml"), root.join("gamma/plan.yaml")).ok();
+    symlink(
+        external.path().join("plan.yaml"),
+        root.join("gamma/plan.yaml"),
+    )
+    .ok();
     fs::create_dir_all(root.join("linked_file")).unwrap();
     symlink(
         external.path().join("plan.yaml"),
