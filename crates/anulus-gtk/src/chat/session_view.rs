@@ -873,15 +873,23 @@ impl ChatSessionView {
                     let fallback = self.fallback_model.borrow().clone();
                     self.composer.set_controls(&controls, fallback.as_deref());
                 }
-                if matches!(
+                if self.exited.replace(false) {
+                    self.abnormal_exit.set(false);
+                    self.session_state.set(SessionState::Ready);
+                } else if matches!(
                     self.session_state.get(),
-                    SessionState::Starting | SessionState::Handshaking | SessionState::Opening
+                    SessionState::Starting
+                        | SessionState::Handshaking
+                        | SessionState::Opening
+                        | SessionState::Exited
                 ) {
                     self.session_state.set(SessionState::Ready);
                 }
+                self.composer.set_enabled(true);
                 self.composer.set_ready(true);
                 self.welcome_label.set_text(text(Key::ChatWelcomeHint));
                 self.refresh_exited_bar();
+                self.refresh_queued_visibility();
                 self.refresh_controls_from_host();
                 self.maybe_load_acp_replay();
             }

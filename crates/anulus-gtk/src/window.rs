@@ -59,6 +59,7 @@ pub struct Window {
     tree_state: RefCell<String>,
     selecting: RefCell<Option<String>>,
     refreshing: Cell<bool>,
+    refresh_pending: Cell<bool>,
     closing: Cell<bool>,
     home: PathBuf,
 }
@@ -219,6 +220,7 @@ impl Window {
             tree_state: RefCell::new(String::new()),
             selecting: RefCell::new(None),
             refreshing: Cell::new(false),
+            refresh_pending: Cell::new(false),
             closing: Cell::new(false),
             home: options.home.clone(),
         });
@@ -469,6 +471,7 @@ impl Window {
             .set(self.history_request_gen.get().wrapping_add(1));
         self.history_request_in_flight.set(false);
         self.deferred_tree_render.set(false);
+        self.refresh_pending.set(false);
         self.dismiss_history_popover();
         self.stage.teardown();
         self.worker.call(
@@ -800,7 +803,11 @@ impl Window {
     }
 
     fn refresh(self: &Rc<Self>) {
-        if self.closing.get() || self.refreshing.replace(true) {
+        if self.closing.get() {
+            return;
+        }
+        if self.refreshing.replace(true) {
+            self.refresh_pending.set(true);
             return;
         }
         self.worker.call(
@@ -812,6 +819,9 @@ impl Window {
                     this.refreshing.set(false);
                     if let Ok(overview) = result {
                         this.render(overview);
+                    }
+                    if this.refresh_pending.replace(false) && !this.closing.get() {
+                        this.refresh();
                     }
                 }
             ),

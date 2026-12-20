@@ -4,22 +4,75 @@ use anulus_core::{
     orchestrator::{HostOptions, RuntimeOutputFilter},
 };
 use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
+    any::Any,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, VecDeque},
+    ffi::{OsStr, OsString},
+    os::unix::fs::PermissionsExt,
+    path::{Component, Path, PathBuf},
     sync::{
-        Arc,
-        mpsc::{self, TryRecvError},
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     thread,
-    time::Duration,
 };
 
 type Job = Box<dyn FnOnce(&mut Backend) + Send>;
+type PendingCallback = Box<dyn FnOnce(Box<dyn Any + Send>)>;
+type CompletedQueue = Arc<Mutex<VecDeque<(u64, Box<dyn Any + Send>)>>>;
 pub type Outcome<T> = Result<T, String>;
+
+static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static PENDING_CALLBACKS: RefCell<HashMap<u64, PendingCallback>> =
+        RefCell::new(HashMap::new());
+}
 
 #[derive(Clone)]
 pub struct Worker {
     jobs: mpsc::Sender<Job>,
+    completed: CompletedQueue,
+}
+
+#[derive(Clone, Debug)]
+pub struct LaunchEnv {
+    pub home: PathBuf,
+    pub cwd: PathBuf,
+    pub current_exe: PathBuf,
+    pub anulus_cli: Option<OsString>,
+    pub anulus_skills: Option<OsString>,
+    pub anulus_data_dir: Option<OsString>,
+    pub xdg_data_home: Option<OsString>,
+    pub xdg_data_dirs: Option<OsString>,
+    pub xdg_config_home: Option<OsString>,
+    pub path: Option<OsString>,
+    pub isolated_test: bool,
+}
+
+impl LaunchEnv {
+    pub fn from_system(home: &Path) -> Outcome<Self> {
+        let cwd = std::env::current_dir().map_err(problem)?;
+        let current_exe = std::env::current_exe().map_err(problem)?;
+        let xdg_data_dirs = std::env::var_os("XDG_DATA_DIRS")
+            .and_then(|value| nonblank_env(Some(value.as_os_str())))
+            .or_else(|| Some(OsString::from("/usr/local/share:/usr/share")));
+        Ok(Self {
+            home: home.to_path_buf(),
+            cwd,
+            current_exe,
+            anulus_cli: std::env::var_os("ANULUS_CLI"),
+            anulus_skills: std::env::var_os("ANULUS_SKILLS"),
+            anulus_data_dir: std::env::var_os("ANULUS_DATA_DIR"),
+            xdg_data_home: std::env::var_os("XDG_DATA_HOME"),
+            xdg_data_dirs,
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
+            path: std::env::var_os("PATH"),
+            isolated_test: std::env::var_os("ANULUS_GTK_ISOLATED_TEST").as_deref()
+                == Some(OsStr::new("1")),
+        })
+    }
 }
 
 pub struct Backend {
@@ -42,24 +95,10 @@ impl Backend {
             profiles: config.profiles.keys().cloned().collect(),
             engines: config.engines.keys().cloned().collect(),
         };
-        let local_path = |var, default: &str| -> Outcome<PathBuf> {
-            if let Some(explicit) = std::env::var_os(var) {
-                return std::path::absolute(explicit).map_err(problem);
-            }
-            let current = std::env::current_exe().map_err(problem)?;
-            let sibling = current.with_file_name(default);
-            if default == "anulus"
-                && !sibling.is_file()
-                && let Some(found) = glib::find_program_in_path(default)
-            {
-                return Ok(found);
-            }
-            if default == "anulus" {
-                Ok(sibling)
-            } else {
-                std::path::absolute(default).map_err(problem)
-            }
-        };
+        let launch_env = LaunchEnv::from_system(home)?;
+        let cli_path = resolve_cli_path(&launch_env)?;
+        let skills_path = resolve_skills_path(&launch_env)?;
+        let data_dir = resolve_data_dir(&launch_env, cfg!(test))?;
         let hostname = glib::host_name();
         let host_id: String = hostname
             .chars()
@@ -71,32 +110,7 @@ impl Backend {
                 }
             })
             .collect();
-        let options = HostOptions::new(
-            host_id,
-            local_path("ANULUS_CLI", "anulus")?,
-            local_path("ANULUS_SKILLS", "workflow/skills")?,
-        );
-        let data_dir = if std::env::var_os("ANULUS_GTK_ISOLATED_TEST").as_deref()
-            == Some("1".as_ref())
-        {
-            std::env::var_os("ANULUS_DATA_DIR")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("XDG_DATA_HOME").map(|path| PathBuf::from(path).join("anulus"))
-                })
-        } else if cfg!(test) {
-            None
-        } else {
-            Some(
-                std::env::var_os("ANULUS_DATA_DIR")
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("XDG_DATA_HOME")
-                            .map(|path| PathBuf::from(path).join("anulus"))
-                    })
-                    .unwrap_or_else(|| home.join(".local/share/anulus")),
-            )
-        };
+        let options = HostOptions::new(host_id, cli_path, skills_path);
         let options = if let Some(dir) = data_dir {
             options.with_data_dir(dir)
         } else {
@@ -578,9 +592,217 @@ fn redact_sensitive_kv(input: &str) -> String {
     out
 }
 
+fn nonblank_env(value: Option<&OsStr>) -> Option<OsString> {
+    let raw = value?;
+    if let Some(text) = raw.to_str() {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| OsString::from(trimmed))
+    } else {
+        (!raw.is_empty()).then(|| raw.to_os_string())
+    }
+}
+
+fn normalize_absolute_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    normalized.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+pub fn expand_and_absolutize(raw: &OsStr, home: &Path, cwd: &Path) -> Outcome<PathBuf> {
+    if let Some(text) = raw.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("path must not be empty".to_owned());
+        }
+        if trimmed == "~" {
+            return Ok(normalize_absolute_path(home));
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return Ok(normalize_absolute_path(
+                &home.join(rest.trim_start_matches('/')),
+            ));
+        }
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        Ok(normalize_absolute_path(path))
+    } else {
+        Ok(normalize_absolute_path(&cwd.join(path)))
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+fn find_executable_in_path(name: &OsStr, path_env: Option<&OsStr>, home: &Path, cwd: &Path) -> Option<PathBuf> {
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        let Some(clean_dir) = nonblank_env(Some(dir.as_os_str())) else {
+            continue;
+        };
+        let Ok(base) = expand_and_absolutize(&clean_dir, home, cwd) else {
+            continue;
+        };
+        let candidate = base.join(name);
+        if is_executable_file(&candidate) {
+            return Some(normalize_absolute_path(&candidate));
+        }
+    }
+    None
+}
+
+pub fn resolve_cli_path(env: &LaunchEnv) -> Outcome<PathBuf> {
+    if let Some(explicit) = nonblank_env(env.anulus_cli.as_deref()) {
+        let is_bare = explicit
+            .to_str()
+            .is_some_and(|text| !text.contains('/') && !text.starts_with('~'));
+        if is_bare
+            && let Some(found) =
+                find_executable_in_path(&explicit, env.path.as_deref(), &env.home, &env.cwd)
+        {
+            return Ok(found);
+        }
+        let resolved = expand_and_absolutize(&explicit, &env.home, &env.cwd)?;
+        if resolved.is_dir() {
+            return Err("ANULUS_CLI points to a directory, expected an executable file".to_owned());
+        }
+        return Ok(resolved);
+    }
+
+    let sibling = normalize_absolute_path(&env.current_exe.with_file_name("anulus"));
+    if is_executable_file(&sibling) {
+        return Ok(sibling);
+    }
+    if let Ok(canon_exe) = env.current_exe.canonicalize() {
+        let canon_sibling = normalize_absolute_path(&canon_exe.with_file_name("anulus"));
+        if is_executable_file(&canon_sibling) {
+            return Ok(canon_sibling);
+        }
+    }
+    if let Some(found) =
+        find_executable_in_path(OsStr::new("anulus"), env.path.as_deref(), &env.home, &env.cwd)
+    {
+        return Ok(found);
+    }
+    if sibling.is_dir() {
+        return Err("default anulus CLI path resolves to a directory".to_owned());
+    }
+    Ok(sibling)
+}
+
+fn is_skills_tree(path: &Path) -> bool {
+    path.is_dir() && path.join("level2-core/SKILL.md").is_file()
+}
+
+pub fn resolve_skills_path(env: &LaunchEnv) -> Outcome<PathBuf> {
+    if let Some(explicit) = nonblank_env(env.anulus_skills.as_deref()) {
+        return expand_and_absolutize(&explicit, &env.home, &env.cwd);
+    }
+
+    let mut candidates = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        let normalized = normalize_absolute_path(&candidate);
+        if !candidates.contains(&normalized) {
+            candidates.push(normalized);
+        }
+    };
+
+    // 1. Executable install tree: <exe_dir>/../share/anulus/skills
+    if let Some(exe_dir) = env.current_exe.parent() {
+        push_unique(exe_dir.join("../share/anulus/skills"));
+    }
+    let canon_exe = env.current_exe.canonicalize().ok();
+    if let Some(exe_dir) = canon_exe.as_deref().and_then(Path::parent) {
+        push_unique(exe_dir.join("../share/anulus/skills"));
+    }
+
+    // 2. XDG_DATA_DIRS entries: <dir>/anulus/skills
+    if let Some(data_dirs) = nonblank_env(env.xdg_data_dirs.as_deref()) {
+        for dir in std::env::split_paths(&data_dirs) {
+            if let Some(clean) = nonblank_env(Some(dir.as_os_str()))
+                && let Ok(base) = expand_and_absolutize(&clean, &env.home, &env.cwd)
+            {
+                push_unique(base.join("anulus/skills"));
+            }
+        }
+    }
+
+    // 3. XDG_CONFIG_HOME/anulus/skills (default ~/.config/anulus/skills)
+    let config_home = nonblank_env(env.xdg_config_home.as_deref())
+        .and_then(|value| expand_and_absolutize(&value, &env.home, &env.cwd).ok())
+        .unwrap_or_else(|| normalize_absolute_path(&env.home.join(".config")));
+    push_unique(config_home.join("anulus/skills"));
+
+    // 4. Source ancestor directories: <ancestor>/workflow/skills
+    for ancestor in env.cwd.ancestors() {
+        push_unique(ancestor.join("workflow/skills"));
+    }
+    if let Some(exe_dir) = canon_exe.as_deref().and_then(Path::parent) {
+        for ancestor in exe_dir.ancestors() {
+            push_unique(ancestor.join("workflow/skills"));
+        }
+    }
+
+    if let Some(found) = candidates.iter().find(|path| is_skills_tree(path)) {
+        return Ok(found.canonicalize().unwrap_or_else(|_| found.clone()));
+    }
+    if let Some(found) = candidates.iter().find(|path| path.is_dir()) {
+        return Ok(found.canonicalize().unwrap_or_else(|_| found.clone()));
+    }
+    Ok(normalize_absolute_path(&env.cwd.join("workflow/skills")))
+}
+
+pub fn resolve_data_dir(env: &LaunchEnv, is_test_build: bool) -> Outcome<Option<PathBuf>> {
+    if let Some(explicit) = nonblank_env(env.anulus_data_dir.as_deref()) {
+        return Ok(Some(expand_and_absolutize(&explicit, &env.home, &env.cwd)?));
+    }
+    let xdg_data = nonblank_env(env.xdg_data_home.as_deref())
+        .map(|value| expand_and_absolutize(&value, &env.home, &env.cwd).map(|p| p.join("anulus")))
+        .transpose()?;
+    if env.isolated_test {
+        Ok(xdg_data)
+    } else if is_test_build {
+        Ok(None)
+    } else {
+        Ok(Some(xdg_data.unwrap_or_else(|| {
+            normalize_absolute_path(&env.home.join(".local/share/anulus"))
+        })))
+    }
+}
+
+fn drain_completed(completed: &CompletedQueue) {
+    loop {
+        let next = completed.lock().unwrap().pop_front();
+        let Some((id, result)) = next else {
+            break;
+        };
+        let callback = PENDING_CALLBACKS.with(|pending| pending.borrow_mut().remove(&id));
+        if let Some(callback) = callback {
+            callback(result);
+        }
+    }
+}
+
 impl Worker {
     pub fn new() -> Self {
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+        let completed: CompletedQueue = Arc::new(Mutex::new(VecDeque::new()));
         thread::Builder::new()
             .name("anulus-desktop".into())
             .spawn(move || {
@@ -593,7 +815,10 @@ impl Worker {
                 }
             })
             .expect("start desktop worker");
-        Self { jobs: jobs_tx }
+        Self {
+            jobs: jobs_tx,
+            completed,
+        }
     }
 
     pub fn post(&self, job: impl FnOnce(&mut Backend) + Send + 'static) {
@@ -605,20 +830,25 @@ impl Worker {
         job: impl FnOnce(&mut Backend) -> T + Send + 'static,
         done: impl FnOnce(T) + 'static,
     ) {
-        let (send, receive) = mpsc::sync_channel(1);
-        self.post(move |state| {
-            let _ = send.send(job(state));
+        let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
+        let context = glib::MainContext::ref_thread_default();
+        let completed = self.completed.clone();
+        PENDING_CALLBACKS.with(|pending| {
+            pending.borrow_mut().insert(
+                id,
+                Box::new(move |value| {
+                    let result = *value
+                        .downcast::<T>()
+                        .expect("worker callback result type matches");
+                    done(result);
+                }),
+            );
         });
-        let mut done = Some(done);
-        glib::timeout_add_local(Duration::from_millis(12), move || {
-            match receive.try_recv() {
-                Ok(result) => {
-                    done.take().expect("callback called once")(result);
-                    glib::ControlFlow::Break
-                }
-                Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(TryRecvError::Disconnected) => glib::ControlFlow::Break,
-            }
+        self.post(move |state| {
+            let result: Box<dyn Any + Send> = Box::new(job(state));
+            completed.lock().unwrap().push_back((id, result));
+            let queue = completed.clone();
+            context.invoke(move || drain_completed(&queue));
         });
     }
 }
