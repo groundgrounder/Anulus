@@ -72,9 +72,13 @@ pub fn location(value: &str, cwd: &Path, home: &Path) -> Option<Location> {
         return None;
     }
     let (value, anchor) = value
-        .split_once("#L")
-        .map_or((value, None), |(file, line)| {
-            (file, line.parse::<usize>().ok().filter(|line| *line > 0))
+        .split_once('#')
+        .map_or((value, None), |(file, fragment)| {
+            let line = fragment
+                .strip_prefix('L')
+                .and_then(|line| line.parse::<usize>().ok())
+                .filter(|line| *line > 0);
+            (file, line)
         });
     let path = if let Some(uri) = value.strip_prefix("file://") {
         let uri = if uri.starts_with('/') {
@@ -89,7 +93,11 @@ pub fn location(value: &str, cwd: &Path, home: &Path) -> Option<Location> {
         if value.contains("://") {
             return None;
         }
-        value.to_owned()
+        if value.contains("%23") {
+            value.replace("%23", "#")
+        } else {
+            value.to_owned()
+        }
     };
     let split_number = |value: &str| {
         value.rsplit_once(':').and_then(|(body, digits)| {

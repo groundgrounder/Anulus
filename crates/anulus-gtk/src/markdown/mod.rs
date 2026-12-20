@@ -275,7 +275,15 @@ pub fn mount_prepared(
                         kind: "missing".into(),
                     })
                 });
-                let card = DiagramCard::new(data, initial, dark, diagram_width, engine.clone());
+                let card = DiagramCard::new(
+                    data,
+                    initial,
+                    dark,
+                    diagram_width,
+                    engine.clone(),
+                    base_dir.clone(),
+                    callbacks.clone(),
+                );
                 card.widget.set_vexpand(false);
                 root.append(&card.widget);
                 diagrams.push(card);
@@ -766,7 +774,10 @@ fn paragraph_to_pango_markup(
 
 pub fn resolve_link_target(destination: &str, base_dir: Option<&Path>) -> Option<LinkTarget> {
     let trimmed = destination.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.chars().any(char::is_control)
+    {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -779,33 +790,11 @@ pub fn resolve_link_target(destination: &str, base_dir: Option<&Path>) -> Option
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| base.to_path_buf());
-    if let Some(location) = location::location(trimmed, base, &home) {
-        return Some(LinkTarget::LocalPath {
-            path: location.path,
-            line: location.line,
-            col: location.col,
-        });
-    }
-
-    let (raw_path, fragment) = trimmed
-        .split_once('#')
-        .map_or((trimmed, None), |(p, f)| (p, Some(f)));
-    if raw_path.is_empty() {
-        return None;
-    }
-    let line = fragment
-        .and_then(|frag| frag.strip_prefix('L').or_else(|| frag.strip_prefix('l')))
-        .and_then(|digits| digits.parse::<usize>().ok());
-    let candidate = Path::new(raw_path);
-    let path = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        base.join(candidate)
-    };
+    let location = location::location(trimmed, base, &home)?;
     Some(LinkTarget::LocalPath {
-        path,
-        line,
-        col: None,
+        path: location.path,
+        line: location.line,
+        col: location.col,
     })
 }
 

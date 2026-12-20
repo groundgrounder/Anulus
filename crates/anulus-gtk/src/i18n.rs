@@ -71,6 +71,7 @@ resources! {
     CodePlainLabel => "纯文本",
     DiagramCollapseTooltip => "折叠子分支",
     DiagramExpandTooltip => "展开子分支",
+    DiagramOpenLinkTooltip => "打开链接",
     DiagramSyntaxError => "图表语法有误。请检查图表源码。",
     DiagramUnsupportedError => "暂不支持此图表类型。请查看源码。",
     DiagramRenderError => "无法绘制图表。请检查图表源码。",

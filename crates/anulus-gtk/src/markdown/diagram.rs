@@ -1,4 +1,5 @@
 use super::{
+    MarkdownCallbacks,
     code_card::CodeBlockCard,
     install_vertical_scroll_passthrough,
     parser::{CodeBlockData, DiagramBlockData},
@@ -6,22 +7,56 @@ use super::{
 };
 use crate::i18n::{Key, text};
 use anulus_diagram::{
-    Color, DiagramEngine, DiagramError, EdgeLine, Marker, Point, Primitive, Rect, Scene, Shape,
-    TextSpan, Theme,
+    Color, DiagramEngine, DiagramError, EdgeLine, HitRegion, Marker, Point, Primitive, Rect, Scene,
+    Shape, TextSpan, Theme,
 };
 use gtk4::{cairo, gdk, gio, glib, graphene, pango, prelude::*, subclass::prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
 };
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiagramHit {
+    pub node_id: String,
+    pub rect: Rect,
+    pub can_collapse: bool,
+    pub collapsed: bool,
+    pub link_target: Option<String>,
+    pub link_heading: Option<String>,
+}
+
+impl DiagramHit {
+    fn from_region(hit: &HitRegion) -> Self {
+        Self {
+            node_id: hit.node_id.clone(),
+            rect: hit.rect,
+            can_collapse: hit.can_collapse,
+            collapsed: hit.collapsed,
+            link_target: hit.link_target.clone(),
+            link_heading: hit.link_heading.clone(),
+        }
+    }
+
+    pub fn has_link(&self) -> bool {
+        self.link_target
+            .as_deref()
+            .is_some_and(|target| !target.trim().is_empty())
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.can_collapse || self.has_link()
+    }
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct DiagramHighlight {
-    rect: Rect,
-    fill: Color,
-    border: Color,
-    border_width: f64,
+pub(crate) struct DiagramHighlight {
+    pub(crate) rect: Rect,
+    pub(crate) fill: Color,
+    pub(crate) border: Color,
+    pub(crate) border_width: f64,
 }
 
 mod imp {
@@ -47,9 +82,21 @@ mod imp {
             let scene = self.scene.borrow();
             let size = match (orientation, scene.as_ref()) {
                 (gtk4::Orientation::Horizontal, Some(scene)) => {
-                    scene.width.ceil().max(120.0) as i32
+                    let width = if scene.width.is_finite() {
+                        scene.width
+                    } else {
+                        0.0
+                    };
+                    width.ceil().max(120.0) as i32
                 }
-                (gtk4::Orientation::Vertical, Some(scene)) => scene.height.ceil().max(48.0) as i32,
+                (gtk4::Orientation::Vertical, Some(scene)) => {
+                    let height = if scene.height.is_finite() {
+                        scene.height
+                    } else {
+                        0.0
+                    };
+                    height.ceil().max(48.0) as i32
+                }
                 (gtk4::Orientation::Horizontal, None) => 120,
                 (gtk4::Orientation::Vertical, None) => 48,
                 _ => 48,
@@ -63,8 +110,18 @@ mod imp {
                 return;
             };
             let widget = self.obj();
-            let w = (widget.width() as f32).max(scene.width as f32).max(1.0);
-            let h = (widget.height() as f32).max(scene.height as f32).max(1.0);
+            let scene_w = if scene.width.is_finite() {
+                scene.width as f32
+            } else {
+                0.0
+            };
+            let scene_h = if scene.height.is_finite() {
+                scene.height as f32
+            } else {
+                0.0
+            };
+            let w = (widget.width() as f32).max(scene_w).max(1.0);
+            let h = (widget.height() as f32).max(scene_h).max(1.0);
             let bounds = graphene::Rect::new(0.0, 0.0, w, h);
 
             {
@@ -109,15 +166,10 @@ impl DiagramCanvas {
         self.imp().scene.borrow().is_some()
     }
 
-    pub fn hit_test_at(&self, x: f64, y: f64) -> Option<(String, Rect, bool, bool)> {
+    pub fn hit_test_at(&self, x: f64, y: f64) -> Option<DiagramHit> {
         let scene = self.imp().scene.borrow();
         let hit = scene.as_ref()?.hit_test(Point { x, y })?;
-        Some((
-            hit.node_id.clone(),
-            hit.rect,
-            hit.can_collapse,
-            hit.collapsed,
-        ))
+        Some(DiagramHit::from_region(hit))
     }
 }
 
@@ -129,6 +181,8 @@ pub struct DiagramCard {
     fallback_code: CodeBlockCard,
     data: DiagramBlockData,
     engine: Option<Arc<DiagramEngine>>,
+    base_dir: Option<PathBuf>,
+    callbacks: MarkdownCallbacks,
     collapsed: Rc<RefCell<Vec<String>>>,
     dark: Rc<Cell<bool>>,
     width: Rc<Cell<f64>>,
@@ -142,6 +196,8 @@ impl DiagramCard {
         dark: bool,
         content_width: f64,
         engine: Option<Arc<DiagramEngine>>,
+        base_dir: Option<PathBuf>,
+        callbacks: MarkdownCallbacks,
     ) -> Rc<Self> {
         let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         widget.add_css_class("markdown-diagram-card");
@@ -202,6 +258,8 @@ impl DiagramCard {
             fallback_code,
             data,
             engine,
+            base_dir,
+            callbacks,
             collapsed: Rc::new(RefCell::new(Vec::new())),
             dark: Rc::new(Cell::new(dark)),
             width: Rc::new(Cell::new(content_width.max(120.0))),
@@ -237,32 +295,61 @@ impl DiagramCard {
         }
     }
 
+    fn update_hover(&self, x: f64, y: f64) {
+        if let Some(hit) = self.canvas.hit_test_at(x, y)
+            && hit.is_interactive()
+        {
+            let palette = MarkdownPalette::for_theme(self.dark.get());
+            self.canvas.set_highlight(Some(DiagramHighlight {
+                rect: hit.rect,
+                fill: palette.diagram_hover_fill,
+                border: palette.diagram_hover_border,
+                border_width: 1.5,
+            }));
+            self.canvas.set_cursor_from_name(Some("pointer"));
+            let tip = if hit.can_collapse {
+                if hit.collapsed {
+                    text(Key::DiagramExpandTooltip)
+                } else {
+                    text(Key::DiagramCollapseTooltip)
+                }
+            } else {
+                text(Key::DiagramOpenLinkTooltip)
+            };
+            self.canvas.set_tooltip_text(Some(tip));
+        } else {
+            self.canvas.set_highlight(None);
+            self.canvas.set_cursor(None);
+            self.canvas.set_tooltip_text(None);
+        }
+    }
+
+    fn handle_click(self: &Rc<Self>, x: f64, y: f64) {
+        let Some(hit) = self.canvas.hit_test_at(x, y) else {
+            return;
+        };
+        if hit.can_collapse {
+            {
+                let mut collapsed = self.collapsed.borrow_mut();
+                if let Some(pos) = collapsed.iter().position(|item| item == &hit.node_id) {
+                    collapsed.remove(pos);
+                } else {
+                    collapsed.push(hit.node_id);
+                }
+            }
+            self.rerender_async();
+        } else if let Some(destination) = resolve_diagram_link(&hit, self.base_dir.as_deref()) {
+            super::dispatch_link(&destination, self.base_dir.as_deref(), &self.callbacks);
+        }
+    }
+
     fn bind_interactions(self: &Rc<Self>) {
         let motion = gtk4::EventControllerMotion::new();
         motion.connect_motion(glib::clone!(
             #[weak(rename_to = this)]
             self,
             move |_, x, y| {
-                if let Some((_id, rect, true, collapsed)) = this.canvas.hit_test_at(x, y) {
-                    let palette = MarkdownPalette::for_theme(this.dark.get());
-                    this.canvas.set_highlight(Some(DiagramHighlight {
-                        rect,
-                        fill: palette.diagram_hover_fill,
-                        border: palette.diagram_hover_border,
-                        border_width: 1.5,
-                    }));
-                    this.canvas.set_cursor_from_name(Some("pointer"));
-                    let tip = if collapsed {
-                        text(Key::DiagramExpandTooltip)
-                    } else {
-                        text(Key::DiagramCollapseTooltip)
-                    };
-                    this.canvas.set_tooltip_text(Some(tip));
-                } else {
-                    this.canvas.set_highlight(None);
-                    this.canvas.set_cursor(None);
-                    this.canvas.set_tooltip_text(None);
-                }
+                this.update_hover(x, y);
             }
         ));
         motion.connect_leave(glib::clone!(
@@ -281,17 +368,7 @@ impl DiagramCard {
             #[weak(rename_to = this)]
             self,
             move |_, _n, x, y| {
-                if let Some((node_id, _rect, true, _collapsed)) = this.canvas.hit_test_at(x, y) {
-                    {
-                        let mut collapsed = this.collapsed.borrow_mut();
-                        if let Some(pos) = collapsed.iter().position(|item| item == &node_id) {
-                            collapsed.remove(pos);
-                        } else {
-                            collapsed.push(node_id);
-                        }
-                    }
-                    this.rerender_async();
-                }
+                this.handle_click(x, y);
             }
         ));
         self.canvas.add_controller(click);
@@ -364,7 +441,80 @@ pub fn error_message(error: &DiagramError) -> &'static str {
     }
 }
 
-fn draw_scene_geometry(cr: &cairo::Context, scene: &Scene, highlight: Option<&DiagramHighlight>) {
+fn resolve_diagram_link(hit: &DiagramHit, base_dir: Option<&Path>) -> Option<String> {
+    let target = hit.link_target.as_deref()?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let heading = hit
+        .link_heading
+        .as_deref()
+        .map(str::trim)
+        .filter(|heading| !heading.is_empty());
+    let resolved_target = resolve_wikilink_target(target, base_dir);
+    match heading {
+        Some(heading) => Some(format!("{resolved_target}#{heading}")),
+        None => Some(resolved_target),
+    }
+}
+
+fn resolve_wikilink_target(target: &str, base_dir: Option<&Path>) -> String {
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("file://")
+    {
+        return target.to_owned();
+    }
+    let candidate = Path::new(target);
+    if candidate.extension().is_some() {
+        return target.to_owned();
+    }
+    if let Some(base) = base_dir {
+        let exact = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            base.join(candidate)
+        };
+        if exact.exists() {
+            return target.to_owned();
+        }
+        let with_md = format!("{target}.md");
+        let md_path = if candidate.is_absolute() {
+            PathBuf::from(&with_md)
+        } else {
+            base.join(&with_md)
+        };
+        if md_path.exists() {
+            return with_md;
+        }
+    }
+    target.to_owned()
+}
+
+fn rect_valid(rect: Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
+}
+
+fn point_valid(point: Point) -> bool {
+    point.x.is_finite() && point.y.is_finite()
+}
+
+fn color_valid(color: Color) -> bool {
+    color.r.is_finite() && color.g.is_finite() && color.b.is_finite() && color.a.is_finite()
+}
+
+pub(crate) fn draw_scene_geometry(
+    cr: &cairo::Context,
+    scene: &Scene,
+    highlight: Option<&DiagramHighlight>,
+) {
     for primitive in &scene.primitives {
         match primitive {
             Primitive::RoundedRect {
@@ -372,6 +522,9 @@ fn draw_scene_geometry(cr: &cairo::Context, scene: &Scene, highlight: Option<&Di
                 radius,
                 color,
             } => {
+                if !rect_valid(*rect) || !radius.is_finite() || !color_valid(*color) {
+                    continue;
+                }
                 set_color(cr, *color);
                 draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, *radius);
                 let _ = cr.fill();
@@ -382,6 +535,14 @@ fn draw_scene_geometry(cr: &cairo::Context, scene: &Scene, highlight: Option<&Di
                 width,
                 color,
             } => {
+                if !point_valid(*from)
+                    || !point_valid(*to)
+                    || !width.is_finite()
+                    || *width <= 0.0
+                    || !color_valid(*color)
+                {
+                    continue;
+                }
                 set_color(cr, *color);
                 cr.set_line_width(*width);
                 cr.set_dash(&[], 0.0);
@@ -398,40 +559,65 @@ fn draw_scene_geometry(cr: &cairo::Context, scene: &Scene, highlight: Option<&Di
                 stroke,
                 stroke_width,
             } => {
+                if !color_valid(*fill)
+                    || !color_valid(*stroke)
+                    || !stroke_width.is_finite()
+                    || *stroke_width < 0.0
+                {
+                    continue;
+                }
                 cr.set_dash(&[], 0.0);
                 cr.set_line_width(*stroke_width);
                 if outline.len() == 2 {
-                    set_color(cr, *stroke);
-                    cr.move_to(outline[0].x, outline[0].y);
-                    cr.line_to(outline[1].x, outline[1].y);
-                    let _ = cr.stroke();
-                } else {
-                    if outline.is_empty() && matches!(shape, Shape::Rectangle | Shape::Rounded) {
-                        let radius = (rect.height / 2.0).min(10.0);
-                        draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, radius);
-                    } else if outline.is_empty() && *shape == Shape::Stadium {
-                        let radius = rect.width.min(rect.height) / 2.0;
-                        draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, radius);
-                    } else if !outline.is_empty() {
-                        polygon_path(cr, outline, true);
-                    } else {
-                        draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 6.0);
-                    }
-                    if fill.a > 0.0 {
-                        set_color(cr, *fill);
-                        let _ = cr.fill_preserve();
-                    }
-                    if stroke.a > 0.0 && *stroke_width > 0.0 {
+                    if point_valid(outline[0])
+                        && point_valid(outline[1])
+                        && stroke.a > 0.0
+                        && *stroke_width > 0.0
+                    {
                         set_color(cr, *stroke);
+                        cr.move_to(outline[0].x, outline[0].y);
+                        cr.line_to(outline[1].x, outline[1].y);
                         let _ = cr.stroke();
+                    }
+                } else {
+                    let drew_outline = if !outline.is_empty() {
+                        if outline.iter().all(|point| point_valid(*point)) {
+                            polygon_path(cr, outline, true);
+                            true
+                        } else {
+                            false
+                        }
+                    } else if rect_valid(*rect) {
+                        if matches!(shape, Shape::Rectangle | Shape::Rounded) {
+                            let radius = (rect.height / 2.0).min(10.0);
+                            draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, radius);
+                        } else if *shape == Shape::Stadium {
+                            let radius = rect.width.min(rect.height) / 2.0;
+                            draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, radius);
+                        } else {
+                            draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 6.0);
+                        }
+                        true
                     } else {
-                        cr.new_path();
+                        false
+                    };
+                    if drew_outline {
+                        if fill.a > 0.0 {
+                            set_color(cr, *fill);
+                            let _ = cr.fill_preserve();
+                        }
+                        if stroke.a > 0.0 && *stroke_width > 0.0 {
+                            set_color(cr, *stroke);
+                            let _ = cr.stroke();
+                        } else {
+                            cr.new_path();
+                        }
                     }
                 }
                 if !details.is_empty() && stroke.a > 0.0 && *stroke_width > 0.0 {
                     set_color(cr, *stroke);
                     for poly in details {
-                        if poly.len() >= 2 {
+                        if poly.len() >= 2 && poly.iter().all(|point| point_valid(*point)) {
                             polygon_path(cr, poly, false);
                             let _ = cr.stroke();
                         }
@@ -439,6 +625,9 @@ fn draw_scene_geometry(cr: &cairo::Context, scene: &Scene, highlight: Option<&Di
                 }
             }
             Primitive::LabelBackground { rect, color, .. } => {
+                if !rect_valid(*rect) || !color_valid(*color) {
+                    continue;
+                }
                 set_color(cr, *color);
                 draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 4.0);
                 let _ = cr.fill();
@@ -453,7 +642,13 @@ fn draw_scene_geometry(cr: &cairo::Context, scene: &Scene, highlight: Option<&Di
                 width,
                 ..
             } => {
-                if points.len() < 2 {
+                if points.len() < 2
+                    || !width.is_finite()
+                    || *width <= 0.0
+                    || !corner_radius.is_finite()
+                    || !color_valid(*color)
+                    || !points.iter().all(|point| point_valid(*point))
+                {
                     continue;
                 }
                 set_color(cr, *color);
@@ -475,18 +670,33 @@ fn draw_scene_geometry(cr: &cairo::Context, scene: &Scene, highlight: Option<&Di
         }
     }
 
-    if let Some(hl) = highlight {
+    if let Some(hl) = highlight
+        && rect_valid(hl.rect)
+        && hl.border_width.is_finite()
+        && hl.border_width >= 0.0
+        && color_valid(hl.fill)
+        && color_valid(hl.border)
+    {
         set_color(cr, hl.fill);
         draw_rounded_rect(cr, hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height, 7.0);
         let _ = cr.fill_preserve();
-        set_color(cr, hl.border);
-        cr.set_line_width(hl.border_width);
-        let _ = cr.stroke();
+        if hl.border_width > 0.0 {
+            set_color(cr, hl.border);
+            cr.set_line_width(hl.border_width);
+            let _ = cr.stroke();
+        } else {
+            cr.new_path();
+        }
     }
 }
 
 fn draw_scene_text(widget: &DiagramCanvas, snapshot: &gtk4::Snapshot, span: &TextSpan) {
-    if span.text.is_empty() {
+    if span.text.is_empty()
+        || !point_valid(span.baseline)
+        || !span.font_size.is_finite()
+        || span.font_size <= 0.0
+        || !color_valid(span.color)
+    {
         return;
     }
     let layout = widget.create_pango_layout(Some(&span.text));
@@ -503,6 +713,9 @@ fn draw_scene_text(widget: &DiagramCanvas, snapshot: &gtk4::Snapshot, span: &Tex
 
     let baseline_px = f64::from(layout.baseline()) / f64::from(pango::SCALE);
     let top_y = span.baseline.y - baseline_px;
+    if !top_y.is_finite() {
+        return;
+    }
     let color = gdk::RGBA::new(
         span.color.r as f32,
         span.color.g as f32,
@@ -531,7 +744,24 @@ fn set_color(cr: &cairo::Context, color: Color) {
     cr.set_source_rgba(color.r, color.g, color.b, color.a);
 }
 
-fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+pub(crate) fn draw_rounded_rect(
+    cr: &cairo::Context,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+) {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || !radius.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return;
+    }
     let r = radius.clamp(0.0, (w / 2.0).min(h / 2.0));
     let pi = std::f64::consts::PI;
     cr.new_sub_path();
@@ -559,6 +789,11 @@ fn rounded_polyline_path(cr: &cairo::Context, points: &[Point], radius: f64) {
     let Some(first) = points.first() else {
         return;
     };
+    let radius = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
     cr.move_to(first.x, first.y);
     if points.len() > 2 {
         for i in 1..(points.len() - 1) {
@@ -568,7 +803,13 @@ fn rounded_polyline_path(cr: &cairo::Context, points: &[Point], radius: f64) {
             let incoming = (b.x - a.x).hypot(b.y - a.y);
             let outgoing = (c.x - b.x).hypot(c.y - b.y);
             let r = radius.min(incoming / 2.0).min(outgoing / 2.0);
-            if r > 0.001 && incoming > 0.0 && outgoing > 0.0 {
+            if r.is_finite()
+                && r > 0.001
+                && incoming.is_finite()
+                && outgoing.is_finite()
+                && incoming > 0.0
+                && outgoing > 0.0
+            {
                 let p1x = b.x + (a.x - b.x) * r / incoming;
                 let p1y = b.y + (a.y - b.y) * r / incoming;
                 let p2x = b.x + (c.x - b.x) * r / outgoing;
@@ -598,8 +839,11 @@ fn draw_marker(cr: &cairo::Context, kind: Marker, points: &[Point], at_start: bo
     } else {
         (points[points.len() - 1], points[points.len() - 2])
     };
+    if !point_valid(tip) || !point_valid(next) {
+        return;
+    }
     let len = (tip.x - next.x).hypot(tip.y - next.y);
-    if len <= 0.001 {
+    if !len.is_finite() || len <= 0.001 {
         return;
     }
     let ux = (tip.x - next.x) / len;
