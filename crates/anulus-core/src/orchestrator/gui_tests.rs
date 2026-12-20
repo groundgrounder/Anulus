@@ -134,10 +134,12 @@ level2 = "area"
 program = "python3"
 protocol = "acp"
 protocol_args = ["-u", {script:?}]
+enforce_landlock = false
 [engines.review]
 program = "python3"
 protocol = "acp"
 protocol_args = ["-u", {script:?}]
+enforce_landlock = false
 default_family = "review"
 
 [profiles]

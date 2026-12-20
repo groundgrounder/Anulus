@@ -369,14 +369,20 @@ def turn_desktop(text):
     elif text.startswith("[ANULUS START]"):
         say(f"已启动 {role} 作业。")
         log_desktop_turn({"text": text, "kind": "start"})
+        if env.get("ANULUS_JOB_ID") and role in {"L2_HANDOFF", "L3", "VERIFY"}:
+            return
     elif text.startswith("[ANULUS OUTCOME]") or text.startswith("[ANULUS BATCH OUTCOME]"):
         if CRED_DIR:
             (Path(CRED_DIR) / "receipt").write_text(text, encoding="utf-8")
         say("已收到任务回执，请查阅结果。")
         log_desktop_turn({"text": text, "kind": "receipt"})
+        if env.get("ANULUS_JOB_ID") and role in {"L2_HANDOFF", "L3", "VERIFY"}:
+            return
     elif text.startswith("[ANULUS CLARIFICATION]"):
         say("收到补充说明，继续处理。")
         log_desktop_turn({"text": text, "kind": "clarification"})
+        if env.get("ANULUS_JOB_ID") and role in {"L2_HANDOFF", "L3", "VERIFY"}:
+            return
     else:
         if text == "FG-PING" and CRED_DIR:
             (Path(CRED_DIR) / "fg-alive").write_text(env["ANULUS_SESSION_ID"], encoding="utf-8")
