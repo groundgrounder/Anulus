@@ -144,6 +144,50 @@ func collectAppKitViews<View: NSView>(
 }
 
 @MainActor
+func collectAccessibilityIdentifiers(in root: NSView?) -> Set<String> {
+    guard let root else { return [] }
+    root.layoutSubtreeIfNeeded()
+    root.window?.displayIfNeeded()
+    var ids: Set<String> = []
+    var visited: Set<ObjectIdentifier> = []
+    let idSelector = #selector(NSAccessibilityProtocol.accessibilityIdentifier)
+    let childrenSelector = #selector(NSAccessibilityProtocol.accessibilityChildren)
+    let navChildrenSelector = #selector(NSAccessibilityProtocol.accessibilityChildrenInNavigationOrder)
+
+    func visit(_ object: AnyObject) {
+        let key = ObjectIdentifier(object)
+        guard visited.insert(key).inserted else { return }
+        if object.responds(to: idSelector),
+           let id = object.perform(idSelector)?.takeUnretainedValue() as? String,
+           !id.isEmpty {
+            ids.insert(id)
+        }
+        if object.responds(to: childrenSelector),
+           let children = object.perform(childrenSelector)?.takeUnretainedValue() as? [AnyObject] {
+            for child in children {
+                visit(child)
+            }
+        }
+        if object.responds(to: navChildrenSelector),
+           let children = object.perform(navChildrenSelector)?.takeUnretainedValue() as? [AnyObject] {
+            for child in children {
+                visit(child)
+            }
+        }
+        if let view = object as? NSView {
+            let id = view.accessibilityIdentifier()
+            if !id.isEmpty { ids.insert(id) }
+            for sub in view.subviews {
+                visit(sub)
+            }
+        }
+    }
+
+    visit(root)
+    return ids
+}
+
+@MainActor
 func findViewByClassName(containing needle: String, in root: NSView?) -> NSView? {
     guard let root else { return nil }
     if NSStringFromClass(type(of: root)).contains(needle) {

@@ -20,6 +20,7 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case shellIncreasedContrast = "shell-increased-contrast"
     case shellNarrow = "shell-narrow"
     case shellInactive = "shell-inactive"
+    case fileTreeMarkdown = "filetree-markdown"
 }
 
 /// Parsed command-line and environment startup options.

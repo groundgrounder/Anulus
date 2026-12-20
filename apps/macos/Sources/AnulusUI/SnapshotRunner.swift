@@ -52,6 +52,21 @@ public enum SnapshotRunner {
             try await captureShowcaseStats(to: outputPath, colorScheme: store.preferredSwiftUIColorScheme)
             return
         }
+        if store.launchOptions.inspectScene == .settings || store.launchOptions.inspectScene == .settingsWorkspaces {
+            window.orderOut(nil)
+            let tab: SettingsTab = store.launchOptions.inspectScene == .settingsWorkspaces ? .workspaces : .general
+            let seeded = makeShowcaseSettingsStore(tab: tab)
+            store.openSettingsWindow(seeded: seeded)
+            defer { store.closeSettingsWindow() }
+            try await Task.sleep(for: .milliseconds(650))
+            guard let settingsWindow = store.settingsWindow else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            settingsWindow.makeFirstResponder(nil)
+            try await Task.sleep(for: .milliseconds(150))
+            try await captureWindowComposite(window: settingsWindow, to: outputPath)
+            return
+        }
         if let explicitSize = store.launchOptions.windowSize {
             window.setContentSize(explicitSize)
         } else if store.launchOptions.inspectScene == .shellNarrow {
@@ -74,16 +89,10 @@ public enum SnapshotRunner {
                 store.loadingHistory = false
                 store.historyWorkspaceId = "workspace-app"
                 try await Task.sleep(for: .milliseconds(450))
-            case .settings:
-                store.openSettingsSheet(seeded: makeShowcaseSettingsStore(tab: .routing))
-                try await Task.sleep(for: .milliseconds(550))
-            case .settingsWorkspaces:
-                store.openSettingsSheet(seeded: makeShowcaseSettingsStore(tab: .workspaces))
-                try await Task.sleep(for: .milliseconds(550))
             case .shellScrolled:
                 scrollAllPanesForPocketBlur(in: window)
                 try await Task.sleep(for: .milliseconds(350))
-            case .l2, .verify, .editorConflict, .stats, .shellIncreasedContrast, .shellNarrow, .shellInactive:
+            case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .stats, .shellIncreasedContrast, .shellNarrow, .shellInactive, .fileTreeMarkdown:
                 break
             }
         }
@@ -274,12 +283,39 @@ public enum SnapshotRunner {
             : baseMarkdown
         try? specContent.write(to: specFile, atomically: true, encoding: .utf8)
 
-        // Add additional realistic workspace entries so directory browsing & narrow captures exercise
-        // folders (accent), documents (secondary), selection states, and right-aligned file sizes.
+        // Add realistic multi-level workspace entries so NSOutlineView directory tree captures exercise
+        // nested lazy expansion, accent folders, neutral documents, and right-aligned file sizes.
         let subDocs = wsApp.appending(path: "docs", directoryHint: .isDirectory)
+        let subDocsArch = subDocs.appending(path: "architecture", directoryHint: .isDirectory)
         let subModules = wsApp.appending(path: "modules", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: subDocs, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: subModules, withIntermediateDirectories: true)
+        let subModulesUI = subModules.appending(path: "inspector", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: subDocsArch, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: subModulesUI, withIntermediateDirectories: true)
+        try? "# Rendering Pipeline\n\nNative Core Text layout.\n".write(
+            to: subDocsArch.appending(path: "rendering.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try? "# Protocol Notes\n\nJSON-RPC framing.\n".write(
+            to: subDocsArch.appending(path: "protocol.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try? "# Changelog\n\n- Native outline file tree\n".write(
+            to: subDocs.appending(path: "changelog.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try? String(repeating: "struct FileNode {}\n", count: 85).write(
+            to: subModulesUI.appending(path: "outline_tree.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try? String(repeating: "enum Palette {}\n", count: 52).write(
+            to: subModulesUI.appending(path: "syntax_palette.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
         try? "export const version = \"0.3.0\";\n".write(
             to: wsApp.appending(path: "release-notes.md"),
             atomically: true,
@@ -331,7 +367,13 @@ public enum SnapshotRunner {
             .write(to: wsVerifyWorktree.appending(path: "Cargo.toml"), atomically: true, encoding: .utf8)
 
         let models: [ModelOptionInfo] = [
-            ModelOptionInfo(id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
+            ModelOptionInfo(
+                id: "anthropic/claude-sonnet-4",
+                name: scene == .shellNarrow ? "Claude Sonnet 4.5 Extended" : "Claude Sonnet 4",
+                description: nil,
+                thoughtLevels: [],
+                defaultThoughtLevelId: nil
+            ),
             ModelOptionInfo(id: "openrouter/claude-sonnet-4", name: "Claude Sonnet 4", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
             ModelOptionInfo(id: "openai/gpt-5.4", name: "GPT-5.4", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
             ModelOptionInfo(id: "google/gemini-2.5-pro", name: "Gemini 2.5 Pro", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
@@ -345,7 +387,7 @@ public enum SnapshotRunner {
             models: models,
             thoughtLevels: thoughts,
             currentModelId: "anthropic/claude-sonnet-4",
-            currentThoughtLevelId: "medium",
+            currentThoughtLevelId: scene == .shellNarrow ? "high" : "medium",
             modelConfigId: "model",
             thoughtLevelConfigId: "thought_level"
         )
@@ -416,10 +458,10 @@ public enum SnapshotRunner {
             waitingReply: false,
             protocol: ProtocolSessionOverviewInfo(
                 protocol: .acp,
-                state: scene == .modelPopover ? .ready : .running,
+                state: (scene == .modelPopover || scene == .fileTreeMarkdown || scene == .shellNarrow) ? .ready : .running,
                 pendingApprovals: [],
-                pendingInboxCount: 1,
-                queuedUserTurns: [
+                pendingInboxCount: (scene == .fileTreeMarkdown || scene == .shellNarrow) ? 0 : 1,
+                queuedUserTurns: (scene == .fileTreeMarkdown || scene == .shellNarrow) ? [] : [
                     QueuedUserTurnInfo(id: 101, text: L10n.string("showcase.queued.text"))
                 ],
                 permissionMode: .interactive,
@@ -427,7 +469,7 @@ public enum SnapshotRunner {
                 permissionLocked: false,
                 canSwitchPermissionLive: true,
                 controls: richControls,
-                activeTurn: scene == .modelPopover ? nil : 2,
+                activeTurn: (scene == .modelPopover || scene == .fileTreeMarkdown || scene == .shellNarrow) ? nil : 2,
                 capabilities: CapabilitiesInfo(
                     loadSession: true,
                     resumeSession: true,
@@ -700,56 +742,82 @@ public enum SnapshotRunner {
         store.expandedBatches.insert("sess-l2::batch-verify-01")
 
         if let l2Store = store.sessionStores["sess-l2"] {
-            var timeline: [ChatTimelineItem] = [
-                .governance(
-                    id: UUID(),
-                    origin: .receipt,
-                    text: "[ANULUS OUTCOME] job=job-01 role=VERIFY task=CORE-01 brief=v3 status=passed | \(L10n.string("showcase.gov.summary"))",
-                    expanded: false
-                ),
-                .user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")),
-                .assistant(AssistantTurnModel(
-                    turnId: 1,
-                    blocks: [
-                        .traceGroup(.init(steps: [
-                            .thought(.init(itemId: 1, text: L10n.string("showcase.l2.thought"))),
-                            .tool(.init(itemId: 2, title: "read_file bus_transport.rs", kind: "read", status: "completed"))
-                        ], isActive: false)),
-                        .text(.init(itemId: 3, text: L10n.string("showcase.l2.update"))),
-                        .subagent(.init(tool: .init(
-                            itemId: 4, title: "spawn_agent", status: "completed",
-                            output: L10n.string("showcase.agent.output"), expanded: true
-                        ), subagent: .init(
-                            action: "spawn", role: L10n.string("showcase.agent.role"), agentType: "research",
-                            agentId: nil, prompt: L10n.string("showcase.agent.prompt"), agentStatus: nil
-                        ))),
-                        .traceGroup(.init(steps: [
-                            .tool(.init(itemId: 5, title: "./tools/test-macos.sh", kind: "command", status: "inProgress"))
-                        ])),
-                        .approval(ApprovalRowModel(
-                            approvalId: 501,
-                            title: "git status --short -- apps/macos",
-                            offersAllowAlways: true
-                        )),
-                        .text(.init(itemId: 6, text: scene == .l2
-                            ? L10n.string("showcase.l2.result")
-                            : L10n.string("showcase.l2.assistant_reply"))),
-                    ],
-                    isStreaming: false,
-                    status: .completed,
-                    resolvedModel: "gpt-5.4",
-                    usage: TurnUsageInfo(
-                        input: 1420,
-                        output: 386,
-                        cacheRead: nil,
-                        cacheWrite: nil,
-                        reasoning: nil,
-                        total: 1806,
-                        cost: nil,
-                        scope: .turn
-                    )
-                )),
-            ]
+            var timeline: [ChatTimelineItem]
+            if scene == .fileTreeMarkdown {
+                timeline = [
+                    .user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")),
+                    .assistant(AssistantTurnModel(
+                        turnId: 1,
+                        blocks: [
+                            .text(.init(itemId: 1, text: L10n.string("showcase.l2.assistant_reply"))),
+                        ],
+                        isStreaming: false,
+                        status: .completed,
+                        resolvedModel: "claude-sonnet-4",
+                        usage: TurnUsageInfo(
+                            input: 1420,
+                            output: 386,
+                            cacheRead: nil,
+                            cacheWrite: nil,
+                            reasoning: nil,
+                            total: 1806,
+                            cost: nil,
+                            scope: .turn
+                        )
+                    )),
+                ]
+            } else {
+                timeline = [
+                    .governance(
+                        id: UUID(),
+                        origin: .receipt,
+                        text: "[ANULUS OUTCOME] job=job-01 role=VERIFY task=CORE-01 brief=v3 status=passed | \(L10n.string("showcase.gov.summary"))",
+                        expanded: false
+                    ),
+                    .user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")),
+                    .assistant(AssistantTurnModel(
+                        turnId: 1,
+                        blocks: [
+                            .traceGroup(.init(steps: [
+                                .thought(.init(itemId: 1, text: L10n.string("showcase.l2.thought"))),
+                                .tool(.init(itemId: 2, title: "read_file bus_transport.rs", kind: "read", status: "completed"))
+                            ], isActive: false)),
+                            .text(.init(itemId: 3, text: L10n.string("showcase.l2.update"))),
+                            .subagent(.init(tool: .init(
+                                itemId: 4, title: "spawn_agent", status: "completed",
+                                output: L10n.string("showcase.agent.output"), expanded: true
+                            ), subagent: .init(
+                                action: "spawn", role: L10n.string("showcase.agent.role"), agentType: "research",
+                                agentId: nil, prompt: L10n.string("showcase.agent.prompt"), agentStatus: nil
+                            ))),
+                            .traceGroup(.init(steps: [
+                                .tool(.init(itemId: 5, title: "./tools/test-macos.sh", kind: "command", status: "inProgress"))
+                            ])),
+                            .approval(ApprovalRowModel(
+                                approvalId: 501,
+                                title: "git status --short -- apps/macos",
+                                offersAllowAlways: true
+                            )),
+                            .text(.init(itemId: 6, text: scene == .l2
+                                ? L10n.string("showcase.l2.result")
+                                : L10n.string("showcase.l2.assistant_reply"))),
+                        ],
+                        isStreaming: false,
+                        status: .completed,
+                        resolvedModel: "gpt-5.4",
+                        usage: TurnUsageInfo(
+                            input: 1420,
+                            output: 386,
+                            cacheRead: nil,
+                            cacheWrite: nil,
+                            reasoning: nil,
+                            total: 1806,
+                            cost: nil,
+                            scope: .turn
+                        )
+                    )),
+                ]
+            }
             if scene == .shellScrolled {
                 for extraTurn in 2...4 {
                     timeline.append(.user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")))
@@ -844,6 +912,24 @@ public enum SnapshotRunner {
         case .shellNarrow:
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: true)
+            store.inspector.expandDirectoryForShowcase(subDocs)
+        case .fileTreeMarkdown:
+            store.selectSession("sess-l2")
+            if let session = store.activeSession {
+                session.applyEvent(.planUpdated(turnId: 1, explanation: nil, entries: [
+                    .init(content: L10n.string("showcase.plan.first"), status: .completed),
+                    .init(content: L10n.string("showcase.plan.second"), status: .completed),
+                    .init(content: L10n.string("showcase.plan.third"), status: .inProgress),
+                    .init(content: L10n.string("showcase.plan.fourth"), status: .skipped),
+                    .init(content: L10n.string("showcase.plan.fifth"), status: .pending),
+                ]))
+                session.planChecklistExpanded = true
+            }
+            store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: true)
+            store.inspector.expandDirectoryForShowcase(subDocs)
+            store.inspector.expandDirectoryForShowcase(subDocsArch)
+            store.inspector.expandDirectoryForShowcase(subModules)
+            store.inspector.expandDirectoryForShowcase(subModulesUI)
         case .shellScrolled, .shellInactive:
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: false)

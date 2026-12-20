@@ -125,6 +125,10 @@ struct WindowPolicyAndLayoutTests {
             LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=shell-inactive"], environment: [:], homeDir: home).inspectScene
                 == .shellInactive
         )
+        #expect(
+            LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=filetree-markdown"], environment: [:], homeDir: home).inspectScene
+                == .fileTreeMarkdown
+        )
     }
 
     @Test("LoginShellEnvironment parses sentinel block ignoring noisy shell output")

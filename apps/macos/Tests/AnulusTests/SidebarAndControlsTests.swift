@@ -777,7 +777,6 @@ struct SidebarAndControlsTests {
         #expect(app.historyWorkspaceId == nil)
         let oldSelection = try #require(app.activeSession)
         oldSelection.modelPopoverPresented = true
-        oldSelection.permissionPopoverPresented = true
         app.selectSession(verifier.sessionId)
         #expect(!oldSelection.anyPopoverPresented)
         #expect(app.activeSession?.isReadOnly == true)
@@ -1205,6 +1204,299 @@ struct SidebarAndControlsTests {
         #expect(!mapped.retryable)
         #expect(mapped.message == L10n.string("error.session_already_running"))
         store.shutdown()
+    }
+
+    @Test("A2: Right-pane Plan B NSOutlineView file tree, symlink-cycle protection, single-pass NSMenu actions, and source sub-bar cleanup")
+    func a2WorkspaceFileTreeOutlineAndContextMenu() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-tree-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let wsA = tempRoot.appending(path: "ws-alpha", directoryHint: .isDirectory)
+        let wsB = tempRoot.appending(path: "ws-beta", directoryHint: .isDirectory)
+        let nestedDir = wsA.appending(path: "src/ui", directoryHint: .isDirectory)
+        let spacedDir = wsA.appending(path: "docs/my guide", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: spacedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wsA.appending(path: ".git"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wsA.appending(path: "target"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wsA.appending(path: ".build"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wsB.appending(path: "pkg"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let swiftFile = nestedDir.appending(path: "Theme.swift")
+        let spacedFile = spacedDir.appending(path: "Read Me.md")
+        let dsStore = wsA.appending(path: ".DS_Store")
+        let betaFile = wsB.appending(path: "pkg/app.rs")
+        try "struct Theme {}\n".write(to: swiftFile, atomically: true, encoding: .utf8)
+        try "# Guide\n".write(to: spacedFile, atomically: true, encoding: .utf8)
+        try "ignored".write(to: dsStore, atomically: true, encoding: .utf8)
+        try "fn main() {}\n".write(to: betaFile, atomically: true, encoding: .utf8)
+
+        // Create a symlink cycle pointing back to the workspace root inside src/.
+        let cycleLink = wsA.appending(path: "src/loop-root")
+        try FileManager.default.createSymbolicLink(at: cycleLink, withDestinationURL: wsA)
+
+        // Create a temp external-editor script capturing the opened file path.
+        let editorLog = tempRoot.appending(path: "external-open.log")
+        let editorScript = tempRoot.appending(path: "fake-editor.sh")
+        try "#!/bin/sh\nprintf '%s' \"$1\" > \"\(editorLog.path)\"\n".write(
+            to: editorScript, atomically: true, encoding: .utf8
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: editorScript.path)
+
+        let app = AppStore()
+        defer { app.shutdown() }
+        let overview = HostOverviewInfo(
+            workspaces: [
+                WorkspaceOverviewInfo(id: "ws-alpha", path: wsA.path, role: .l2Interactive, parent: nil),
+                WorkspaceOverviewInfo(id: "ws-beta", path: wsB.path, role: .l3, parent: "ws-alpha"),
+            ],
+            tasks: [],
+            sessions: [makeSession(id: "s-tree", role: .l2Interactive, workspace: "ws-alpha", state: .ready)],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        )
+        app.applyOverview(overview)
+        app.inspector.browseWorkspace(path: wsA.path, displayName: "ws-alpha", switchToFiles: true)
+
+        var revealedURLs: [URL] = []
+        let rightPane = RightPaneView(
+            inspector: app.inspector,
+            canInsertPathIntoComposer: app.activeSession?.exited == false,
+            onExternalOpen: {},
+            onExternalOpenURL: { url in
+                _ = app.inspector.openEntryExternally(at: url, externalEditor: [editorScript.path])
+            },
+            onInsertPath: { url in
+                app.insertFilePathIntoActiveComposer(url)
+            },
+            onCopyRelativePath: { url in
+                app.copyRelativePathToPasteboard(url)
+            },
+            onRevealInFinder: { url in
+                revealedURLs.append(url)
+            }
+        )
+        let window = mountTestWindow(rightPane, size: NSSize(width: 380, height: 640))
+        defer { window.close() }
+        await pumpTestWindow(window)
+
+        let scroll = try #require(findAppKitView(WorkspaceFileTreeScrollView.self, in: window.contentView))
+        let outline = try #require(findAppKitView(WorkspaceFileOutlineView.self, in: window.contentView))
+        let coordinator = try #require(outline.delegate as? WorkspaceFileTreeView.Coordinator)
+
+        #expect(scroll.automaticallyAdjustsContentInsets)
+        #expect(outline.rowHeight == ChromeMetrics.sidebarRowHeight)
+        #expect(outline.rowHeight == 30)
+
+        // Skipped noise entries (.git, .DS_Store, target, .build) must not appear at root.
+        let rootNames = coordinator.roots.map(\.entry.name)
+        #expect(rootNames == ["docs", "src"])
+        #expect(!rootNames.contains(".git"))
+        #expect(!rootNames.contains(".DS_Store"))
+        #expect(!rootNames.contains("target"))
+        #expect(!rootNames.contains(".build"))
+
+        // Lazy expansion of multi-level directories + symlink cycle blocking.
+        let srcNode = try #require(coordinator.roots.first { $0.entry.name == "src" })
+        #expect(!srcNode.childrenLoaded)
+        outline.expandItem(srcNode)
+        await pumpTestWindow(window)
+        #expect(srcNode.childrenLoaded)
+        #expect(app.inspector.expandedDirectoryPaths.contains(srcNode.entry.url.standardizedFileURL.path))
+
+        let loopNode = try #require(srcNode.children.first { $0.entry.name == "loop-root" })
+        #expect(loopNode.isSymlinkCycle)
+        #expect(!loopNode.isExpandableDirectory)
+        #expect(!coordinator.outlineView(outline, isItemExpandable: loopNode))
+
+        let uiNode = try #require(srcNode.children.first { $0.entry.name == "ui" })
+        #expect(uiNode.isExpandableDirectory)
+        outline.expandItem(uiNode)
+        await pumpTestWindow(window)
+
+        let themeNode = try #require(uiNode.children.first { $0.entry.name == "Theme.swift" })
+        let themeRow = outline.row(forItem: themeNode)
+        #expect(themeRow >= 0)
+
+        // Single-pass native NSMenu on a file row with SF Symbols, 2 separators, and all 5 actions.
+        let fileMenu = try #require(coordinator.contextMenu(forRow: themeRow, in: outline))
+        let separators = fileMenu.items.filter(\.isSeparatorItem)
+        let actionItems = fileMenu.items.filter { !$0.isSeparatorItem }
+        #expect(separators.count == 2)
+        #expect(actionItems.count == 5)
+        for item in actionItems {
+            #expect(item.image != nil)
+        }
+
+        // Trigger Insert Path into Composer (verify exact parity with ComposerPasteboard.filePaths).
+        let uniquePB = NSPasteboard.withUniqueName()
+        defer { uniquePB.releaseGlobally() }
+        uniquePB.writeObjects([spacedFile as NSURL])
+        #expect(
+            FileInspectorStore.formatPathForComposer(spacedFile.path)
+                == ComposerPasteboard.filePaths(uniquePB)
+        )
+        let insertItem = try #require(actionItems.first { $0.identifier?.rawValue == "tree-menu-insert-path" })
+        _ = insertItem.target?.perform(insertItem.action, with: insertItem)
+        #expect(app.activeSession?.composerText == FileInspectorStore.formatPathForComposer(themeNode.entry.url.path))
+
+        // Trigger Copy Relative Path and verify system pasteboard.
+        let copyItem = try #require(actionItems.first { $0.identifier?.rawValue == "tree-menu-copy-relative-path" })
+        _ = copyItem.target?.perform(copyItem.action, with: copyItem)
+        #expect(NSPasteboard.general.string(forType: .string) == "src/ui/Theme.swift")
+
+        // Trigger Open Externally (launches temp editor script with file path).
+        let externalItem = try #require(actionItems.first { $0.identifier?.rawValue == "tree-menu-open-external" })
+        _ = externalItem.target?.perform(externalItem.action, with: externalItem)
+        try await waitUntilCondition(timeout: .seconds(3)) {
+            FileManager.default.fileExists(atPath: editorLog.path)
+        }
+        let openedPath = try String(contentsOf: editorLog, encoding: .utf8)
+        #expect(URL(fileURLWithPath: openedPath).resolvingSymlinksInPath() == swiftFile.resolvingSymlinksInPath())
+
+        // Trigger Reveal in Finder handler.
+        let revealItem = try #require(actionItems.first { $0.identifier?.rawValue == "tree-menu-reveal-in-finder" })
+        _ = revealItem.target?.perform(revealItem.action, with: revealItem)
+        #expect(revealedURLs.map { $0.resolvingSymlinksInPath().path } == [swiftFile.resolvingSymlinksInPath().path])
+
+        // Single-pass NSMenu on a folder toggles expansion cleanly.
+        let srcRow = outline.row(forItem: srcNode)
+        let folderMenu = try #require(coordinator.contextMenu(forRow: srcRow, in: outline))
+        let toggleFolderItem = try #require(folderMenu.items.first { $0.identifier?.rawValue == "tree-menu-toggle-folder" })
+        #expect(toggleFolderItem.title == L10n.string("inspector.menu.collapse_folder"))
+        _ = toggleFolderItem.target?.perform(toggleFolderItem.action, with: toggleFolderItem)
+        await pumpTestWindow(window)
+        #expect(!outline.isItemExpanded(srcNode))
+
+        // Re-expand, switch workspace, and verify expanded state resets for the new workspace.
+        outline.expandItem(srcNode)
+        await pumpTestWindow(window)
+        #expect(!app.inspector.expandedDirectoryPaths.isEmpty)
+        app.inspector.browseWorkspace(path: wsB.path, displayName: "ws-beta", switchToFiles: true)
+        await pumpTestWindow(window)
+        #expect(app.inspector.expandedDirectoryPaths.isEmpty)
+        #expect(coordinator.roots.map(\.entry.name) == ["pkg"])
+
+        // Switch back to ws-alpha, open source mode, dirty the file, and verify duplicate
+        // inspector-dirty-indicator is gone while the sub-bar Save button remains present and enabled.
+        app.inspector.browseWorkspace(path: wsA.path, displayName: "ws-alpha", switchToFiles: false)
+        await app.inspector.openFile(at: swiftFile, line: 1, preferredMode: .source)
+        app.inspector.draftText = "struct Theme { let updated = true }\n"
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+
+        #expect(app.inspector.isDirty)
+        #expect(app.inspector.canSave)
+        let ids = collectAccessibilityIdentifiers(in: window.contentView)
+        #expect(!ids.contains("inspector-dirty-indicator"))
+        #expect(ids.contains("inspector-source-editor"))
+
+        let rightPaneSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appending(path: "Sources/AnulusUI/RightPaneView.swift")
+        let rightPaneSource = try String(contentsOf: rightPaneSourceURL, encoding: .utf8)
+        #expect(!rightPaneSource.contains("inspector-dirty-indicator"))
+        #expect(rightPaneSource.contains("inspector-save-button"))
+
+        await app.inspector.saveCurrentDocument()
+        #expect(!app.inspector.isDirty)
+        #expect(try String(contentsOf: swiftFile, encoding: .utf8) == "struct Theme { let updated = true }\n")
+    }
+
+    @Test("A3: Narrow 960pt composer control guard and locked/live permission menu protections")
+    func a3NarrowComposerGuardAndLockedPermissionProtection() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let narrowMetrics = ComposerControlLayout.resolve(availableWidth: 360)
+        #expect(narrowMetrics.compactPermissionButton)
+        #expect(narrowMetrics.maxModelButtonWidth >= 120 && narrowMetrics.maxModelButtonWidth <= 320)
+
+        let wideMetrics = ComposerControlLayout.resolve(availableWidth: 640)
+        #expect(!wideMetrics.compactPermissionButton)
+        #expect(wideMetrics.maxModelButtonWidth == 320)
+
+        // Mount full shell at 960x620 with both sidebars open and a long model name.
+        let suite = "anulus.narrow-composer.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let app = AppStore(
+            launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp"),
+            userDefaults: defaults
+        )
+        defer { app.shutdown() }
+        app.isLoading = false
+        app.leftSidebarVisible = true
+        app.rightInspectorVisible = true
+        let controls = SessionControlsInfo(
+            models: [
+                ModelOptionInfo(
+                    id: "claude-sonnet-4-5-extended",
+                    name: "Claude Sonnet 4.5 Extended",
+                    description: nil,
+                    thoughtLevels: [],
+                    defaultThoughtLevelId: nil
+                ),
+            ],
+            thoughtLevels: [
+                ThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+            ],
+            currentModelId: "claude-sonnet-4-5-extended",
+            currentThoughtLevelId: "high",
+            modelConfigId: "model",
+            thoughtLevelConfigId: "thought_level"
+        )
+        var sessionOverview = makeSession(
+            id: "s-narrow", role: .l2Interactive, workspace: "ws-narrow", state: .ready
+        )
+        sessionOverview.protocol.controls = controls
+        let overview = HostOverviewInfo(
+            workspaces: [WorkspaceOverviewInfo(id: "ws-narrow", path: "/tmp", role: .l2Interactive, parent: nil)],
+            tasks: [],
+            sessions: [sessionOverview],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        )
+        app.applyOverview(overview)
+
+        let window = mountTestWindow(MainShellView(store: app, usesInlineSheets: false), size: NSSize(width: 960, height: 620))
+        defer { window.close() }
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+        let split = try #require(findSplitShellController(in: window))
+        let centerView = split.centerHostingController.view
+        let effectiveCenterW = centerView.frame.width - centerView.safeAreaInsets.left - centerView.safeAreaInsets.right
+        #expect(effectiveCenterW >= ChromeMetrics.centerMinWidth - 2)
+        let resolvedForCenter = ComposerControlLayout.resolve(availableWidth: effectiveCenterW - 52)
+        #expect(resolvedForCenter.compactPermissionButton)
+        #expect(resolvedForCenter.maxModelButtonWidth < effectiveCenterW)
+
+        // Locked permission mode (e.g., VERIFY read-only) rejects switches.
+        var lockedOverview = makeSession(id: "s-locked", role: .verify, workspace: "ws-narrow", state: .ready)
+        lockedOverview.protocol.permissionLocked = true
+        lockedOverview.protocol.permissionMode = .interactive
+        let lockedSession = SessionStore(overview: lockedOverview, host: nil)
+        lockedSession.selectPermissionMode(.autoApprove)
+        #expect(lockedSession.permissionMode == .interactive)
+
+        // Non-live-switchable auto-approve session refuses switching back to interactive.
+        var oneWayOverview = makeSession(id: "s-oneway", role: .l3, workspace: "ws-narrow", state: .ready)
+        oneWayOverview.protocol.permissionMode = .autoApprove
+        oneWayOverview.protocol.canSwitchPermissionLive = false
+        let oneWaySession = SessionStore(overview: oneWayOverview, host: nil)
+        oneWaySession.selectPermissionMode(.interactive)
+        #expect(oneWaySession.permissionMode == .autoApprove)
     }
 
 }

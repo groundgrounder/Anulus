@@ -1475,6 +1475,285 @@ struct DesktopPolishAndWorkspacesTests {
         try? host.killSession(sessionId: sid)
         await appStore.shutdown().value
     }
+
+    @Test("A4: retrySession restores persisted thought_level strictly before subsequent submitTurn")
+    func a4RetrySessionRestoresThoughtLevelStrictlyBeforeSubmitTurn() async throws {
+        for resumable in [true, false] {
+            let suite = "anulus.retry-thought-order.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let host = RetryOrderingStubHost(resumable: resumable)
+            let app = AppStore(
+                launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp"),
+                userDefaults: defaults
+            )
+            // Persist user's explicit model + xhigh thought level before the session exited.
+            app.controlPreferences.saveSessionPreference(
+                PersistedEngineControls(modelId: "m-pro", thoughtLevelId: "xhigh"),
+                for: "sess-old"
+            )
+            app.controlPreferences.saveThoughtLevel("xhigh", modelId: "m-pro", for: "sample")
+
+            let exited = SessionOverviewInfo(
+                sessionId: "sess-old",
+                label: "Manual L2",
+                title: "Manual L2",
+                briefVersion: nil,
+                role: .l2Interactive,
+                workspace: "ws-alpha",
+                cwd: "/tmp/ws",
+                engine: "sample",
+                model: "m-pro",
+                requestedModel: "m-pro",
+                jobId: nil,
+                taskId: nil,
+                governanceWorkspace: nil,
+                parentSessionId: nil,
+                parentJobId: nil,
+                handoffOrigin: nil,
+                batchId: nil,
+                waitingReply: false,
+                protocol: ProtocolSessionOverviewInfo(
+                    protocol: .acp,
+                    state: .exited,
+                    pendingApprovals: [],
+                    pendingInboxCount: 0,
+                    queuedUserTurns: [],
+                    permissionMode: .interactive,
+                    accessMode: .write,
+                    permissionLocked: false,
+                    canSwitchPermissionLive: true,
+                    controls: host.defaultControls,
+                    activeTurn: nil,
+                    capabilities: CapabilitiesInfo(
+                        loadSession: resumable,
+                        resumeSession: resumable,
+                        closeSession: true,
+                        mcpStdio: true,
+                        mcpHttp: false,
+                        mcpSse: false,
+                        interactiveApproval: true,
+                        readOnly: true
+                    ),
+                    engineSessionId: resumable ? "ext-retry-1" : nil,
+                    exit: SessionExitInfo(exitCode: 1, signal: nil)
+                )
+            )
+            let initialOverview = HostOverviewInfo(
+                workspaces: [WorkspaceOverviewInfo(id: "ws-alpha", path: "/tmp/ws", role: .l2Interactive, parent: nil)],
+                tasks: [],
+                sessions: [exited],
+                pendingDispatches: [],
+                batches: [],
+                locks: [],
+                undeliveredReceipts: [],
+                diagnostics: [:]
+            )
+            host.setOverview(initialOverview)
+            app.attachOpenedHost(
+                host,
+                choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]),
+                initialOverview: initialOverview
+            )
+            defer { app.shutdown() }
+
+            let oldStore = try #require(app.sessionStores["sess-old"])
+            oldStore.triggerRetry()
+
+            let expectedNextId = resumable ? "sess-old" : "sess-reopened"
+            try await waitForCondition(timeout: .seconds(5)) {
+                guard app.activeSessionId == expectedNextId,
+                      let next = app.activeSession,
+                      !next.exited,
+                      next !== oldStore else {
+                    return false
+                }
+                return true
+            }
+
+            // User immediately submits a turn right as the restarted session becomes ready,
+            // while setSessionThoughtLevel is still in-flight (delayed ~60ms on stub host).
+            let restarted = try #require(app.activeSession)
+            restarted.composerText = "Continue task with xhigh reasoning"
+            #expect(restarted.submitComposerPrompt())
+
+            try await waitForCondition(timeout: .seconds(5)) {
+                host.callLog.contains("submitTurn:\(expectedNextId):Continue task with xhigh reasoning")
+            }
+
+            let log = host.callLog
+            let thoughtIdx = try #require(log.firstIndex(of: "setThought:\(expectedNextId):xhigh"))
+            let submitIdx = try #require(log.firstIndex(of: "submitTurn:\(expectedNextId):Continue task with xhigh reasoning"))
+            #expect(thoughtIdx < submitIdx, "Expected setSessionThoughtLevel before submitTurn, got: \(log)")
+            #expect(restarted.controls.currentThoughtLevelId == "xhigh")
+        }
+    }
+}
+
+private final class RetryOrderingStubHost: BaseStubHostHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private let resumable: Bool
+    private var overviewValue = AppStore.emptyOverview
+    private var controlsBySession: [String: SessionControlsInfo] = [:]
+    private var events: [String] = []
+
+    let defaultControls = SessionControlsInfo(
+        models: [
+            ModelOptionInfo(id: "m-std", name: "Standard", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
+            ModelOptionInfo(id: "m-pro", name: "Pro", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
+        ],
+        thoughtLevels: [
+            ThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+            ThoughtLevelOptionInfo(id: "xhigh", name: "Extra High", description: nil),
+        ],
+        currentModelId: "m-pro",
+        currentThoughtLevelId: "high",
+        modelConfigId: "model",
+        thoughtLevelConfigId: "thought_level"
+    )
+
+    init(resumable: Bool) {
+        self.resumable = resumable
+        super.init()
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        fatalError("Use init(resumable:) for this stub")
+    }
+
+    var callLog: [String] { lock.withLock { events } }
+
+    func setOverview(_ overview: HostOverviewInfo) {
+        lock.withLock { overviewValue = overview }
+    }
+
+    override func overview() throws -> HostOverviewInfo {
+        lock.withLock { overviewValue }
+    }
+
+    override func listSessionHistory(workspace: String?) throws -> [SessionHistoryEntryInfo] {
+        guard resumable else { return [] }
+        return [
+            SessionHistoryEntryInfo(
+                format: 1,
+                sessionId: "sess-old",
+                workspace: "ws-alpha",
+                role: .l2Interactive,
+                engine: "sample",
+                adapter: .acp,
+                externalSessionId: "ext-retry-1",
+                label: "Manual L2",
+                title: "Manual L2",
+                model: "m-pro",
+                createdAtMs: 1_000,
+                updatedAtMs: 2_000,
+                status: .exited,
+                hasTranscript: false
+            ),
+        ]
+    }
+
+    override func sessionProtocol(sessionId: String) throws -> ProtocolSessionOverviewInfo? {
+        lock.withLock {
+            overviewValue.sessions.first { $0.sessionId == sessionId }?.protocol
+        }
+    }
+
+    override func resumeHistorySession(historySessionId: String, request: SessionRequestInput) throws -> String {
+        lock.withLock {
+            events.append("resume:\(historySessionId)")
+            let ready = makeReadySession(id: historySessionId, controls: defaultControls)
+            controlsBySession[historySessionId] = defaultControls
+            overviewValue.sessions = [ready]
+            return historySessionId
+        }
+    }
+
+    override func openSession(request: SessionRequestInput) throws -> String {
+        lock.withLock {
+            let newId = "sess-reopened"
+            events.append("open:\(newId)")
+            let ready = makeReadySession(id: newId, controls: defaultControls)
+            controlsBySession[newId] = defaultControls
+            overviewValue.sessions = [ready]
+            return newId
+        }
+    }
+
+    override func sessionControls(sessionId: String) throws -> SessionControlsInfo? {
+        lock.withLock { controlsBySession[sessionId] ?? defaultControls }
+    }
+
+    override func setSessionModel(sessionId: String, modelId: String) throws {
+        Thread.sleep(forTimeInterval: 0.03)
+        lock.withLock {
+            events.append("setModel:\(sessionId):\(modelId)")
+            var ctrl = controlsBySession[sessionId] ?? defaultControls
+            ctrl.currentModelId = modelId
+            controlsBySession[sessionId] = ctrl
+        }
+    }
+
+    override func setSessionThoughtLevel(sessionId: String, levelId: String) throws {
+        // Deliberately slower than instant user submission to expose race regressions.
+        Thread.sleep(forTimeInterval: 0.06)
+        lock.withLock {
+            events.append("setThought:\(sessionId):\(levelId)")
+            var ctrl = controlsBySession[sessionId] ?? defaultControls
+            ctrl.currentThoughtLevelId = levelId
+            controlsBySession[sessionId] = ctrl
+        }
+    }
+
+    override func submitTurn(sessionId: String, text: String) throws {
+        lock.withLock {
+            events.append("submitTurn:\(sessionId):\(text)")
+        }
+    }
+
+    override func subscribeSessionEvents(sessionId: String) throws -> SessionEventStream {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+
+    private func makeReadySession(id: String, controls: SessionControlsInfo) -> SessionOverviewInfo {
+        SessionOverviewInfo(
+            sessionId: id,
+            label: "Manual L2",
+            title: "Manual L2",
+            briefVersion: nil,
+            role: .l2Interactive,
+            workspace: "ws-alpha",
+            cwd: "/tmp/ws",
+            engine: "sample",
+            model: "m-pro",
+            requestedModel: "m-pro",
+            jobId: nil,
+            taskId: nil,
+            governanceWorkspace: nil,
+            parentSessionId: nil,
+            parentJobId: nil,
+            handoffOrigin: nil,
+            batchId: nil,
+            waitingReply: false,
+            protocol: ProtocolSessionOverviewInfo(
+                protocol: .acp,
+                state: .ready,
+                pendingApprovals: [],
+                pendingInboxCount: 0,
+                queuedUserTurns: [],
+                permissionMode: .interactive,
+                accessMode: .write,
+                permissionLocked: false,
+                canSwitchPermissionLive: true,
+                controls: controls,
+                activeTurn: nil,
+                capabilities: nil,
+                engineSessionId: resumable ? "ext-retry-1" : nil,
+                exit: nil
+            )
+        )
+    }
 }
 
 @MainActor

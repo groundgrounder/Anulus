@@ -1575,8 +1575,9 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(app.sessionStores["a"]?.composerText == "message")
     }
 
-    @Test("A slow settings save cannot close a later panel and native dismissal retains its store")
+    @Test("Independent settings window coexists with stats sheet and a slow save cannot close a replacement settings store")
     func nativePanelSwitchAndLateSettingsSave() async throws {
+        TestWindowSupport.ensureBackgroundHost()
         let gate = BackgroundCallGate()
         defer { gate.release() }
         let host = SettingsSaveStubHost(gate: gate)
@@ -1592,52 +1593,239 @@ struct MarkdownEditorSettingsStatsTests {
         app.openStatsSheet(seeded: stats)
         _ = try await waitForNativeSheet(in: window)
         let statsID = try #require(app.activeSheet?.id)
+
+        // Opening Settings presents an independent non-modal NSWindow without closing Stats sheet.
         let settings = SettingsStore(host: host)
         app.openSettingsSheet(seeded: settings)
-        #expect(app.activeSheet == nil)
-        #expect(app.dismissingSheet?.id == statsID)
+        let settingsWin = try #require(app.settingsWindow)
+        #expect(settingsWin !== window)
+        #expect(window.attachedSheet != nil)
+        #expect(app.activeSheet?.id == statsID)
         #expect(stats.errorMessage == "Retained")
-        try await waitUntilAsync(timeout: .seconds(8)) {
-            window.contentView?.layoutSubtreeIfNeeded()
-            window.layoutIfNeeded()
-            return app.dismissingSheet == nil && app.activeSheet?.id != nil
-        }
-        _ = try await waitForNativeSheet(in: window)
-        guard case let .settings(current, _) = app.activeSheet?.content else {
-            Issue.record("The settings sheet did not replace statistics")
-            return
-        }
-        #expect(current === settings)
-        #expect(app.dismissingSheet == nil)
-        let settingsID = try #require(app.activeSheet?.id)
-        app.openSettingsSheet()
-        #expect(app.activeSheet?.id == settingsID)
+        #expect(app.activeSettingsStore === settings)
+
+        // Repeating openSettingsWindow reuses the exact same NSWindow instance.
+        app.openSettingsWindow()
+        #expect(app.settingsWindow === settingsWin)
+        #expect(app.activeSettingsStore === settings)
 
         let save = Task {
             guard let result = await settings.save() else { return }
             app.applySavedSettings(choices: result.choices, externalEditor: result.externalEditor, from: settings)
         }
         try await waitUntilAsync(timeout: .seconds(8)) { gate.hasStarted }
-        app.dismissSheet(id: settingsID)
-        #expect(app.dismissingSheet?.id == settingsID)
+        app.closeSettingsWindow()
         #expect(settings.isSaving)
+
         let replacement = SettingsStore(host: host)
-        app.openSettingsSheet(seeded: replacement)
-        try await waitUntilAsync(timeout: .seconds(8)) {
-            window.contentView?.layoutSubtreeIfNeeded()
-            window.layoutIfNeeded()
-            guard case let .settings(current, _) = app.activeSheet?.content else { return false }
-            return current === replacement
-        }
-        _ = try await waitForNativeSheet(in: window)
-        let replacementID = try #require(app.activeSheet?.id)
+        app.openSettingsWindow(seeded: replacement)
+        #expect(app.settingsWindow === settingsWin)
+        #expect(app.activeSettingsStore === replacement)
+
         gate.release()
         await save.value
-        #expect(app.activeSheet?.id == replacementID)
+        #expect(app.activeSettingsStore === replacement)
+        #expect(app.settingsWindow?.isVisible == true)
         #expect(app.choices.profiles == ["updated"])
         #expect(app.globalErrorBanner == nil)
         #expect(await settings.save() == nil)
         #expect(NSApplication.shared.activationPolicy() == .prohibited)
+    }
+
+    @Test("A3: OKLCH 3-state syntax contrast, 4.5pt inline code pills, 4.5pt editor line spacing, PlanChecklistBar success tint, and clarified Stats column")
+    func a3OklchInlinePillsCodeSpacingPlanSuccessAndStatsLabels() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        defer { L10n.resetConfigurationForTesting() }
+
+        // 1. OKLCH 3-state palette maintains readable WCAG contrast on Light / Dark / Increased Contrast.
+        let lightCanvas = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        let darkCanvas = NSColor(srgbRed: 0.125, green: 0.129, blue: 0.141, alpha: 1)
+        let lightPalette = MarkdownVisualPalette.forTheme(dark: false, increasedContrast: false)
+        let lightHC = MarkdownVisualPalette.forTheme(dark: false, increasedContrast: true)
+        let darkPalette = MarkdownVisualPalette.forTheme(dark: true, increasedContrast: false)
+        let darkHC = MarkdownVisualPalette.forTheme(dark: true, increasedContrast: true)
+
+        for token in [SyntaxTokenKind.keyword, .string, .number, .heading] {
+            #expect(ColorMath.contrastRatio(foreground: lightPalette.nsColor(for: token), over: lightCanvas) >= 4.5)
+            #expect(ColorMath.contrastRatio(foreground: lightHC.nsColor(for: token), over: lightCanvas) >= 7.0)
+            #expect(ColorMath.contrastRatio(foreground: darkPalette.nsColor(for: token), over: darkCanvas) >= 5.5)
+            #expect(ColorMath.contrastRatio(foreground: darkHC.nsColor(for: token), over: darkCanvas) >= 7.5)
+        }
+        #expect(ColorMath.contrastRatio(foreground: lightPalette.inlineCodeText, over: lightPalette.inlineCodeBackground) >= 6.0)
+        #expect(ColorMath.contrastRatio(foreground: darkPalette.inlineCodeText, over: darkPalette.inlineCodeBackground) >= 7.0)
+
+        // 2. Core Text inline code uses custom pill attribute (no sharp TextKit backgroundColor) and 4.5pt radius.
+        let md = "Run `cargo test --workspace` and inspect `Theme.swift`."
+        let doc = await MarkdownRenderPipeline.shared.prepare(
+            source: md, mmd: false, dark: false, contentWidth: 480, compact: true, baseDir: nil
+        )
+        guard case let .richText(block) = doc.blocks.first else {
+            Issue.record("Expected richText block")
+            return
+        }
+        let slice = try #require(RichTextAttributedBuilder.slices(from: block).first)
+        let attributed = RichTextAttributedBuilder.attributedString(
+            for: slice, compact: true, dark: false, increasedContrast: false
+        )
+        var pillRangeCount = 0
+        var hasSharpBgOnPill = false
+        attributed.enumerateAttribute(
+            .anulusInlineCodePill,
+            in: NSRange(location: 0, length: attributed.length),
+            options: []
+        ) { value, range, _ in
+            if (value as? Bool) == true {
+                pillRangeCount += 1
+                if attributed.attribute(.backgroundColor, at: range.location, effectiveRange: nil) != nil {
+                    hasSharpBgOnPill = true
+                }
+            }
+        }
+        #expect(pillRangeCount == 2)
+        #expect(!hasSharpBgOnPill)
+        #expect(RichInlinePillLayoutManager.inlineCodeCornerRadius == 4.5)
+
+        let storage = NSTextStorage(attributedString: attributed)
+        let lm = RichInlinePillLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 480, height: 400))
+        lm.addTextContainer(container)
+        storage.addLayoutManager(lm)
+        lm.ensureLayout(for: container)
+        let glyphRange = lm.glyphRange(for: container)
+        let rects = lm.inlineCodePillRects(forGlyphRange: glyphRange, at: NSPoint(x: 3, y: 1.5))
+        #expect(rects.count == 2)
+        #expect(rects.allSatisfy { $0.width > 20 && $0.height >= 12 })
+
+        // 3. SourceEditorTextView applies 4.5pt code line spacing across default, typing, and storage styles.
+        #expect(ChromeMetrics.codeLineSpacing == 4.5)
+        let sampleCode = "fn alpha() {\n    let x = 42;\n}\n"
+        var bindingText = sampleCode
+        let editorView = SourceEditorTextView(
+            text: Binding(get: { bindingText }, set: { bindingText = $0 }),
+            language: "rust",
+            highlightedLine: nil,
+            documentLoadToken: UUID(),
+            scrollRequestCounter: 0,
+            dark: false,
+            increasedContrast: false,
+            onSave: {}
+        )
+        let editorWin = mountTestWindow(editorView, size: NSSize(width: 520, height: 320))
+        defer { editorWin.close() }
+        await pumpTestWindow(editorWin)
+        let tv = try #require(findAppKitView(SourceEditorNSTextView.self, in: editorWin.contentView))
+        #expect(tv.defaultParagraphStyle?.lineSpacing == 4.5)
+        let typingPara = tv.typingAttributes[.paragraphStyle] as? NSParagraphStyle
+        #expect(typingPara?.lineSpacing == 4.5)
+        let storagePara = tv.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        #expect(storagePara?.lineSpacing == 4.5)
+
+        // 4. PlanChecklistBar completed step uses ChromePalette.success in both light and dark.
+        #expect(PlanChecklistBar.stepColor(.completed, dark: false) == ChromePalette.success(dark: false))
+        #expect(PlanChecklistBar.stepColor(.completed, dark: true) == ChromePalette.success(dark: true))
+
+        // 5. Stats breakdown rework column clarifies verifier (VERIFY) role vs L3 attribution in both languages.
+        L10n.configure(language: "zh-Hans")
+        #expect(L10n.string("stats.metric.rework_rate") == "验收打回率")
+        let zhTooltip = L10n.string("stats.metric.verify_rework_tooltip")
+        #expect(zhTooltip.contains("VERIFY"))
+        #expect(zhTooltip.contains("L3"))
+
+        L10n.configure(language: "en")
+        #expect(L10n.string("stats.metric.rework_rate") == "Verify Rework")
+        let enTooltip = L10n.string("stats.metric.verify_rework_tooltip")
+        #expect(enTooltip.contains("VERIFY"))
+        #expect(enTooltip.contains("L3"))
+    }
+
+    @Test("A4: Independent non-modal Settings window, zero focus ring, and external config.toml detection")
+    func a4IndependentSettingsWindowAndExternalConfigDetection() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let fixture = try SettingsAndStatsHostFixture()
+        let options = LaunchOptions(
+            configPath: fixture.config.path,
+            dataDir: fixture.dataDir.path,
+            homeDir: fixture.root.path
+        )
+        let app = AppStore(launchOptions: options)
+        let openCount = Mutex<Int>(0)
+        app.hostOpener = { _, _ in
+            openCount.withLock { $0 += 1 }
+            let handle = try fixture.open()
+            let choices = try handle.choices()
+            let overview = try handle.overview()
+            let editor = (try? handle.runtimeSettings())?.externalEditor
+            return (handle, choices, overview, editor)
+        }
+        await app.start()
+        defer { app.shutdown() }
+        #expect(openCount.withLock { $0 } == 1)
+
+        let mainWindow = mountTestWindow(MainShellView(store: app, usesInlineSheets: false))
+        defer { mainWindow.close() }
+        await pumpTestWindow(mainWindow)
+
+        // Open independent Settings window (not a sheet attached to mainWindow).
+        await app.openSettingsWindowAndPrepare()
+        let settingsWindow = try #require(app.settingsWindow)
+        #expect(settingsWindow !== mainWindow)
+        #expect(mainWindow.attachedSheet == nil)
+        #expect(settingsWindow.level == InspectionWindowPolicy.backgroundWindowLevel)
+        #expect(NSApplication.shared.activationPolicy() == .prohibited)
+        await pumpTestWindow(settingsWindow)
+        // ChromeFocusGuard ensures General tab has zero focus ring on open.
+        #expect(!(settingsWindow.firstResponder is NSButton))
+        let initialStore = try #require(app.activeSettingsStore)
+        #expect(initialStore.confirmBeforeDispatch == false)
+        #expect(initialStore.externalEditorText == "zed --wait")
+        #expect(!initialStore.externalConfigChanged)
+
+        // Re-opening Settings focuses and reuses the same NSWindow.
+        await app.openSettingsWindowAndPrepare()
+        #expect(app.settingsWindow === settingsWindow)
+
+        // Case 1: External edit to config.toml with 0 active sessions silently reloads host & refreshes Settings.
+        app.closeSettingsWindow()
+        let updatedToml1 = try String(contentsOf: fixture.config, encoding: .utf8)
+            .replacingOccurrences(of: "confirm_before_dispatch = false", with: "confirm_before_dispatch = true")
+            .replacingOccurrences(of: #"external_editor = ["zed", "--wait"]"#, with: #"external_editor = ["code", "--wait"]"#)
+        try Data(updatedToml1.utf8).write(to: fixture.config, options: .atomic)
+
+        await app.openSettingsWindowAndPrepare()
+        #expect(openCount.withLock { $0 } == 2)
+        let reloadedStore = try #require(app.activeSettingsStore)
+        #expect(reloadedStore.confirmBeforeDispatch == true)
+        #expect(reloadedStore.externalEditorText == "code --wait")
+        #expect(!reloadedStore.externalConfigChanged)
+
+        // Case 2: External edit to config.toml while an active session exists preserves session & shows amber banner.
+        app.closeSettingsWindow()
+        var activeOverview = app.overview
+        activeOverview.sessions = [
+            makeSampleSession(
+                id: "live-session-1",
+                role: .l2Interactive,
+                workspace: SettingsAndStatsHostFixture.workspaceAlpha,
+                state: .running
+            ),
+        ]
+        app.applyOverview(activeOverview)
+        #expect(await app.hasActiveSessionsForConfigReload())
+
+        let updatedToml2 = updatedToml1
+            .replacingOccurrences(of: #"external_editor = ["code", "--wait"]"#, with: #"external_editor = ["hx"]"#)
+        try Data(updatedToml2.utf8).write(to: fixture.config, options: .atomic)
+
+        await app.openSettingsWindowAndPrepare()
+        // Host was NOT silently restarted and active session stays untouched.
+        #expect(openCount.withLock { $0 } == 2)
+        #expect(app.overview.sessions.contains { $0.sessionId == "live-session-1" })
+        let warnedStore = try #require(app.activeSettingsStore)
+        #expect(warnedStore.externalConfigChanged == true)
+        #expect(warnedStore.externalEditorText == "code --wait")
     }
 
     private func makeSampleSession(
@@ -1823,7 +2011,7 @@ private final class StatsReloadStubHost: BaseStubHostHandle, @unchecked Sendable
     }
 }
 
-private final class SettingsAndStatsHostFixture {
+private final class SettingsAndStatsHostFixture: @unchecked Sendable {
     static let engineSecret = "fixture-settings-secret-6612"
     static let proxySecret = "fixture-proxy-secret-8844"
     static let workspaceAlpha = "ws-alpha"
