@@ -841,6 +841,44 @@ struct SidebarAndControlsTests {
         #expect(host.saveTranscriptCallCount == 2)
     }
 
+    @Test("A4: Sidebar metrics, semantic document/folder icon tones, and icon-free footer buttons")
+    func a4SidebarRowMetricsSemanticIconsAndTextOnlyFooter() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        #expect((30...32).contains(ChromeMetrics.sidebarRowHeight))
+        #expect((8...10).contains(ChromeMetrics.sidebarRowHorizontalPadding))
+        #expect(ChromeMetrics.rowRadius == 8)
+        #expect((26...28).contains(ChromeMetrics.inlineActionButtonSize))
+        #expect(ChromeMetrics.inlineActionIconSize == 14)
+
+        // Folders retain accent tint; documents use neutral secondary (lifting to primary on selection/hover).
+        #expect(ChromePalette.fileIconTone(isDirectory: true, selected: false, hovered: false) == .accent)
+        #expect(ChromePalette.fileIconTone(isDirectory: true, selected: true, hovered: false) == .accent)
+        #expect(ChromePalette.fileIconTone(isDirectory: false, selected: false, hovered: false) == .secondary)
+        #expect(ChromePalette.fileIconTone(isDirectory: false, selected: true, hovered: false) == .primary)
+        #expect(ChromePalette.fileIconTone(isDirectory: false, selected: false, hovered: true) == .primary)
+
+        let app = AppStore()
+        defer { app.shutdown() }
+        app.isLoading = false
+        let window = mountTestWindow(SidebarView(store: app), size: NSSize(width: 270, height: 640))
+        defer { window.close() }
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+
+        let statsButton = findAppKitView(NSView.self, in: window.contentView) {
+            $0.accessibilityIdentifier() == "sidebar-stats-button"
+        }
+        let settingsButton = findAppKitView(NSView.self, in: window.contentView) {
+            $0.accessibilityIdentifier() == "sidebar-settings-button"
+        }
+        if let statsButton {
+            #expect(collectAppKitViews(NSImageView.self, in: statsButton).isEmpty)
+        }
+        if let settingsButton {
+            #expect(collectAppKitViews(NSImageView.self, in: settingsButton).isEmpty)
+        }
+    }
+
     @Test("Sidebar unifies all three tiers flatly and preserves workspace session collapse across polling")
     func sidebarUnifiedTiersAndSessionCollapsePersistence() throws {
         let overview = HostOverviewInfo(

@@ -33,15 +33,38 @@ public enum SnapshotRunner {
         }
 
         store.applyAppearanceToApplication()
+        if store.launchOptions.inspectScene == .shellIncreasedContrast {
+            store.inspectIncreasedContrastOverride = true
+            store.inspectReduceTransparencyOverride = false
+            window.appearance = NSAppearance(
+                named: store.colorSchemePreference == .dark
+                    ? .accessibilityHighContrastDarkAqua
+                    : .accessibilityHighContrastAqua
+            )
+        } else {
+            store.inspectIncreasedContrastOverride = false
+            store.inspectReduceTransparencyOverride = false
+        }
+        store.inspectForceInactiveToolbar = (store.launchOptions.inspectScene == .shellInactive)
+
         if store.launchOptions.inspectScene == .stats {
             window.orderOut(nil)
             try await captureShowcaseStats(to: outputPath, colorScheme: store.preferredSwiftUIColorScheme)
             return
         }
+        if let explicitSize = store.launchOptions.windowSize {
+            window.setContentSize(explicitSize)
+        } else if store.launchOptions.inspectScene == .shellNarrow {
+            window.setContentSize(NSSize(width: ChromeMetrics.minWindowWidth, height: ChromeMetrics.minWindowHeight))
+        } else {
+            window.setContentSize(NSSize(width: 1360, height: 840))
+        }
+        window.makeFirstResponder(nil)
         InspectionWindowPolicy.present(window)
         try await Task.sleep(for: .milliseconds(950))
+        window.makeFirstResponder(nil)
 
-        // If a popover or sheet scene was requested, open it after the window layout settles.
+        // If a popover, sheet, or scrolled scene was requested, apply it after layout settles.
         if let scene = store.launchOptions.inspectScene {
             switch scene {
             case .modelPopover:
@@ -57,12 +80,74 @@ public enum SnapshotRunner {
             case .settingsWorkspaces:
                 store.openSettingsSheet(seeded: makeShowcaseSettingsStore(tab: .workspaces))
                 try await Task.sleep(for: .milliseconds(550))
-            case .l2, .verify, .editorConflict, .stats:
+            case .shellScrolled:
+                scrollAllPanesForPocketBlur(in: window)
+                try await Task.sleep(for: .milliseconds(350))
+            case .l2, .verify, .editorConflict, .stats, .shellIncreasedContrast, .shellNarrow, .shellInactive:
                 break
             }
         }
 
         try await captureWindowComposite(window: window, to: outputPath)
+    }
+
+    private static func scrollAllPanesForPocketBlur(in window: NSWindow) {
+        guard let splitView = findFirstView(of: NSSplitView.self, in: window.contentView) else {
+            return
+        }
+        let offsets: [CGFloat] = [130, 180, 150]
+        for (index, paneView) in splitView.arrangedSubviews.prefix(3).enumerated() {
+            guard let scrollView = findPrimaryScrollView(in: paneView) else { continue }
+            scrollToVisibleOffset(scrollView, downBy: offsets[index])
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+    }
+
+    private static func findFirstView<T: NSView>(of type: T.Type, in root: NSView?) -> T? {
+        guard let root else { return nil }
+        if let match = root as? T { return match }
+        for child in root.subviews {
+            if let match = findFirstView(of: type, in: child) { return match }
+        }
+        return nil
+    }
+
+    private static func findPrimaryScrollView(in root: NSView?) -> NSScrollView? {
+        guard let root else { return nil }
+        var candidates: [NSScrollView] = []
+        func collect(_ node: NSView) {
+            if let sv = node as? NSScrollView {
+                candidates.append(sv)
+            }
+            for child in node.subviews {
+                collect(child)
+            }
+        }
+        collect(root)
+        return candidates.max { lhs, rhs in
+            (lhs.bounds.width * lhs.bounds.height) < (rhs.bounds.width * rhs.bounds.height)
+        }
+    }
+
+    private static func scrollToVisibleOffset(_ scrollView: NSScrollView, downBy offset: CGFloat) {
+        guard let documentView = scrollView.documentView else { return }
+        let docBounds = documentView.bounds
+        let clipBounds = scrollView.contentView.bounds
+        let insets = scrollView.contentInsets
+        guard docBounds.height > clipBounds.height + 20 else { return }
+        let targetY: CGFloat
+        if documentView.isFlipped {
+            let minY = -insets.top
+            let maxY = max(minY, docBounds.maxY - clipBounds.height + insets.bottom)
+            targetY = min(maxY, minY + offset)
+        } else {
+            let topY = docBounds.maxY - clipBounds.height + insets.top
+            let minY = docBounds.minY - insets.bottom
+            targetY = max(minY, topY - offset)
+        }
+        scrollView.contentView.scroll(to: NSPoint(x: clipBounds.origin.x, y: targetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
     private static func captureShowcaseStats(to outputPath: String, colorScheme: ColorScheme?) async throws {
@@ -183,8 +268,33 @@ public enum SnapshotRunner {
         try? FileManager.default.createDirectory(at: wsVerifyWorktree, withIntermediateDirectories: true)
 
         let specFile = wsApp.appending(path: "architecture-notes.md")
-        let specContent = L10n.string("showcase.doc.markdown")
+        let baseMarkdown = L10n.string("showcase.doc.markdown")
+        let specContent = scene == .shellScrolled
+            ? ([baseMarkdown, baseMarkdown, baseMarkdown].joined(separator: "\n\n---\n\n"))
+            : baseMarkdown
         try? specContent.write(to: specFile, atomically: true, encoding: .utf8)
+
+        // Add additional realistic workspace entries so directory browsing & narrow captures exercise
+        // folders (accent), documents (secondary), selection states, and right-aligned file sizes.
+        let subDocs = wsApp.appending(path: "docs", directoryHint: .isDirectory)
+        let subModules = wsApp.appending(path: "modules", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: subDocs, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: subModules, withIntermediateDirectories: true)
+        try? "export const version = \"0.3.0\";\n".write(
+            to: wsApp.appending(path: "release-notes.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try? String(repeating: "key = \"value\"\n", count: 90).write(
+            to: wsApp.appending(path: "workspace-config.toml"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try? String(repeating: "fn check() -> bool { true }\n", count: 140).write(
+            to: wsApp.appending(path: "transport_layer.rs"),
+            atomically: true,
+            encoding: .utf8
+        )
 
         let busFile = wsCheckout.appending(path: "bus_transport.rs")
         let busContent = (1...24).map { idx -> String in
@@ -481,12 +591,63 @@ public enum SnapshotRunner {
             )
         )
 
+        var extraWorkspaces: [WorkspaceOverviewInfo] = []
+        var extraSessions: [SessionOverviewInfo] = []
+        if scene == .shellScrolled {
+            // Seed additional workspaces/sessions so the left sidebar overflows vertically
+            // and clearly demonstrates native NSScrollPocket blur when scrolled.
+            for idx in 1...6 {
+                let wsId = "workspace-app/module-\(idx)"
+                extraWorkspaces.append(
+                    WorkspaceOverviewInfo(id: wsId, path: wsCheckout.path, role: .l3, parent: "workspace-app")
+                )
+                extraSessions.append(
+                    SessionOverviewInfo(
+                        sessionId: "sess-extra-\(idx)",
+                        label: nil,
+                        title: nil,
+                        briefVersion: "v1",
+                        role: .l3,
+                        workspace: wsId,
+                        cwd: wsCheckout.path,
+                        engine: idx.isMultiple(of: 2) ? "claude" : "codex",
+                        model: "gpt-5.4",
+                        requestedModel: nil,
+                        jobId: "job-extra-\(idx)",
+                        taskId: "MOD-0\(idx)",
+                        governanceWorkspace: "workspace-app",
+                        parentSessionId: "sess-l2",
+                        parentJobId: nil,
+                        handoffOrigin: nil,
+                        batchId: nil,
+                        waitingReply: false,
+                        protocol: ProtocolSessionOverviewInfo(
+                            protocol: .codex,
+                            state: idx == 1 ? .running : .ready,
+                            pendingApprovals: [],
+                            pendingInboxCount: 0,
+                            queuedUserTurns: [],
+                            permissionMode: .interactive,
+                            accessMode: .write,
+                            permissionLocked: false,
+                            canSwitchPermissionLive: true,
+                            controls: emptyControls,
+                            activeTurn: nil,
+                            capabilities: nil,
+                            engineSessionId: "ext-extra-\(idx)",
+                            exit: nil
+                        )
+                    )
+                )
+            }
+        }
+
         let overview = HostOverviewInfo(
             workspaces: [
                 WorkspaceOverviewInfo(id: "global", path: baseDir.path, role: .l1, parent: nil),
                 WorkspaceOverviewInfo(id: "workspace-app", path: wsApp.path, role: .l2Interactive, parent: "global"),
                 WorkspaceOverviewInfo(id: "workspace-app/checkout", path: wsCheckout.path, role: .l3, parent: "workspace-app"),
-            ],
+            ] + extraWorkspaces,
             tasks: [
                 TaskOverviewInfo(
                     workspace: "workspace-app",
@@ -507,7 +668,7 @@ public enum SnapshotRunner {
                     planLine: 4
                 ),
             ],
-            sessions: [l1Overview, l2Overview, l3Dispatched, verifyOne, verifyTwo, l3Manual],
+            sessions: [l1Overview, l2Overview, l3Dispatched, verifyOne, verifyTwo, l3Manual] + extraSessions,
             pendingDispatches: [
                 PendingDispatchInfo(
                     jobId: "job-pending-01",
@@ -539,7 +700,7 @@ public enum SnapshotRunner {
         store.expandedBatches.insert("sess-l2::batch-verify-01")
 
         if let l2Store = store.sessionStores["sess-l2"] {
-            l2Store.timeline = [
+            var timeline: [ChatTimelineItem] = [
                 .governance(
                     id: UUID(),
                     origin: .receipt,
@@ -589,6 +750,23 @@ public enum SnapshotRunner {
                     )
                 )),
             ]
+            if scene == .shellScrolled {
+                for extraTurn in 2...4 {
+                    timeline.append(.user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")))
+                    timeline.append(.assistant(AssistantTurnModel(
+                        turnId: UInt64(extraTurn),
+                        blocks: [
+                            .text(.init(itemId: UInt64(extraTurn * 10), text: L10n.string("showcase.l2.result"))),
+                            .text(.init(itemId: UInt64(extraTurn * 10 + 1), text: L10n.string("showcase.l2.assistant_reply"))),
+                        ],
+                        isStreaming: false,
+                        status: .completed,
+                        resolvedModel: "gpt-5.4",
+                        usage: nil
+                    )))
+                }
+            }
+            l2Store.timeline = timeline
         }
 
         if let verifyStore = store.sessionStores["sess-verify-1"] {
@@ -657,6 +835,19 @@ public enum SnapshotRunner {
         case .verify:
             store.inspector.mode = .files
             store.selectSession("sess-verify-1")
+        case .shellIncreasedContrast:
+            store.selectSession("sess-l2")
+            store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: true)
+            // Keep a document selected in the list so the 1pt high-contrast selection stroke is visible
+            // alongside folder (accent) and document (secondary) icons.
+            await store.inspector.openFile(at: specFile, line: nil, preferredMode: .files)
+        case .shellNarrow:
+            store.selectSession("sess-l2")
+            store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: true)
+        case .shellScrolled, .shellInactive:
+            store.selectSession("sess-l2")
+            store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: false)
+            await store.inspector.openFile(at: specFile, line: nil, preferredMode: .preview)
         case .editorConflict:
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsCheckout.path, displayName: "workspace-app/checkout", switchToFiles: false)

@@ -83,16 +83,78 @@ final class NonIntrusiveTestWindow: NSWindow {
 
 
 @MainActor
-func mountTestWindow<Content: View>(_ content: Content) -> NonIntrusiveTestWindow {
-    let frame = NSRect(x: 0, y: 0, width: 1150, height: 720)
+func mountTestWindow<Content: View>(
+    _ content: Content,
+    size: NSSize = NSSize(width: 1150, height: 720)
+) -> NonIntrusiveTestWindow {
+    let frame = NSRect(origin: .zero, size: size)
     let window = NonIntrusiveTestWindow(
-        contentRect: frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
+        contentRect: frame,
+        styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+        backing: .buffered,
+        defer: false
     )
     let hostingView = NSHostingView(rootView: content)
     hostingView.frame = frame
     window.contentView = hostingView
     TestWindowSupport.present(window)
     return window
+}
+
+@MainActor
+func findSplitShellController(in window: NSWindow) -> NativeSplitShellController? {
+    func search(_ view: NSView?) -> NativeSplitShellController? {
+        guard let view else { return nil }
+        if let split = view as? TrackingSplitView,
+           let controller = split.delegate as? NativeSplitShellController {
+            return controller
+        }
+        var responder = view.nextResponder
+        while let current = responder {
+            if let controller = current as? NativeSplitShellController {
+                return controller
+            }
+            responder = current.nextResponder
+        }
+        for child in view.subviews {
+            if let found = search(child) {
+                return found
+            }
+        }
+        return nil
+    }
+    return search(window.contentView)
+}
+
+@MainActor
+func collectAppKitViews<View: NSView>(
+    _ type: View.Type,
+    in root: NSView?,
+    matching predicate: (View) -> Bool = { _ in true }
+) -> [View] {
+    guard let root else { return [] }
+    var results: [View] = []
+    if let view = root as? View, predicate(view) {
+        results.append(view)
+    }
+    for child in root.subviews {
+        results.append(contentsOf: collectAppKitViews(type, in: child, matching: predicate))
+    }
+    return results
+}
+
+@MainActor
+func findViewByClassName(containing needle: String, in root: NSView?) -> NSView? {
+    guard let root else { return nil }
+    if NSStringFromClass(type(of: root)).contains(needle) {
+        return root
+    }
+    for child in root.subviews {
+        if let found = findViewByClassName(containing: needle, in: child) {
+            return found
+        }
+    }
+    return nil
 }
 
 @MainActor

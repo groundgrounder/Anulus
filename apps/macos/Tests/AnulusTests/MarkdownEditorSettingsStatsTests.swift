@@ -143,75 +143,175 @@ struct MarkdownEditorSettingsStatsTests {
         appStore.selectSession("sess-main")
         appStore.rightInspectorVisible = true
 
-        let window = NonIntrusiveTestWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 780),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        defer { window.close() }
-        let hostingView = NSHostingView(rootView: MainShellView(store: appStore))
-        hostingView.frame = NSRect(x: 0, y: 0, width: 1280, height: 780)
-        window.contentView = hostingView
-        TestWindowSupport.present(window)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-toolbar-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let sampleFile = tempDir.appending(path: "notes.md")
+        try "# Notes\n\nBody.\n".write(to: sampleFile, atomically: true, encoding: .utf8)
 
-        func countVisualEffectViews(in root: NSView?) -> Int {
-            guard let root else { return 0 }
-            var total = (root is NSVisualEffectView) ? 1 : 0
-            for child in root.subviews {
-                total += countVisualEffectViews(in: child)
-            }
-            return total
+        let window = mountTestWindow(MainShellView(store: appStore), size: NSSize(width: 1280, height: 780))
+        defer { window.close() }
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+
+        let splitController = try #require(findSplitShellController(in: window))
+        let toolbar = try #require(window.toolbar)
+        #expect(toolbar.delegate === splitController.toolbarController)
+        #expect(window.titlebarAppearsTransparent == false)
+        #expect(window.titlebarSeparatorStyle == .none)
+        #expect(window.toolbarStyle == .unified)
+
+        // Native titlebar background view remains visible so NSScrollPocket soft blur stays active.
+        if let titlebarBg = findViewByClassName(containing: "NSTitlebarBackgroundView", in: window.contentView?.superview) {
+            #expect(!titlebarBg.isHidden)
         }
 
-        hostingView.layoutSubtreeIfNeeded()
-        window.layoutIfNeeded()
-        try await Task.sleep(for: .milliseconds(80))
-        hostingView.layoutSubtreeIfNeeded()
+        // Permanent sidebar and inspector tracking separators stay mounted across all state changes.
+        func assertPermanentTrackingSeparators() throws {
+            let sidebarSep = try #require(toolbar.items.first { $0.itemIdentifier == .sidebarTrackingSeparator } as? NSTrackingSeparatorToolbarItem)
+            let inspectorSep = try #require(toolbar.items.first { $0.itemIdentifier == .inspectorTrackingSeparator } as? NSTrackingSeparatorToolbarItem)
+            #expect(sidebarSep.dividerIndex == 0)
+            #expect(inspectorSep.dividerIndex == 1)
+        }
+        try assertPermanentTrackingSeparators()
 
-        // Expanded state: both left sidebar and right inspector panes are mounted (2 edge backdrops),
-        // sidebar.right lives in the right inspector, and center top-right stays clean (no stop button).
-        #expect(countVisualEffectViews(in: window.contentView) >= 2)
-        let expandedSymmetry = TopBarSymmetryLayout.resolve(
-            leftSidebarVisible: appStore.leftSidebarVisible,
-            rightInspectorVisible: appStore.rightInspectorVisible,
-            isChildSession: appStore.activeSessionOverview?.parentSessionId != nil
-        )
-        #expect(!expandedSymmetry.showsCenterStopSessionButton)
-        #expect(expandedSymmetry.showsRightCollapseInInspector)
-        #expect(!expandedSymmetry.showsRightExpandInCenter)
-        #expect(!expandedSymmetry.showsReturnParentInCenter)
+        // Zero legacy NSVisualEffectView backdrops inside our three hosted pane views.
+        for paneRoot in [
+            splitController.sidebarHostingController.view,
+            splitController.centerHostingController.view,
+            splitController.inspectorHostingController.view,
+        ] {
+            #expect(collectAppKitViews(NSVisualEffectView.self, in: paneRoot).isEmpty)
+        }
 
-        // Collapse right inspector: right pane unmounts (1 edge backdrop), sidebar.right moves to center top-right.
+        // All standalone toolbar action buttons use bordered 36x36pt toolbar bezel and refuse first responder.
+        let actionIDs: [NSToolbarItem.Identifier] = [
+            NativeShellToolbarController.ItemID.sidebarToggle,
+            NativeShellToolbarController.ItemID.returnParent,
+            NativeShellToolbarController.ItemID.inspectorBack,
+            NativeShellToolbarController.ItemID.inspectorModeToggle,
+            NativeShellToolbarController.ItemID.inspectorExternalOpen,
+            NativeShellToolbarController.ItemID.inspectorToggle,
+        ]
+        for id in actionIDs {
+            let item = try #require(toolbar.items.first { $0.itemIdentifier == id })
+            #expect(item.isBordered)
+            let button = try #require(item.view as? NSButton)
+            #expect(button.bezelStyle == .toolbar)
+            #expect(button.isBordered)
+            #expect(button.refusesFirstResponder)
+            #expect(!button.acceptsFirstResponder)
+            #expect(button.image?.isTemplate == true)
+        }
+
+        // Center toolbar never exposes a stop-session button.
+        #expect(!toolbar.items.contains { $0.view?.accessibilityIdentifier() == "topbar-stop-session" })
+        let returnItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.returnParent })
+        #expect(returnItem.isHidden)
+
+        // Browse (.files) mode hides workspace title and file actions in the right inspector toolbar.
+        appStore.inspector.browseWorkspace(path: tempDir.path, displayName: "dev", switchToFiles: true)
+        await pumpTestWindow(window)
+        #expect(appStore.inspector.toolbarDocumentTitle == nil)
+        let fileTitleItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.inspectorFileTitle })
+        let modeToggleItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.inspectorModeToggle })
+        let externalOpenItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.inspectorExternalOpen })
+        let inspectorToggleItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.inspectorToggle })
+        #expect(fileTitleItem.isHidden)
+        #expect(modeToggleItem.isHidden)
+        #expect(externalOpenItem.isHidden)
+        #expect(!inspectorToggleItem.isHidden)
+
+        // Open file mode places edit/preview on inspector left and separates external open on inspector right.
+        await appStore.inspector.openFile(at: sampleFile, line: nil, preferredMode: .preview)
+        await pumpTestWindow(window)
+        #expect(appStore.inspector.toolbarDocumentTitle == "notes.md")
+        #expect(!modeToggleItem.isHidden)
+        #expect(!externalOpenItem.isHidden)
+        #expect(!fileTitleItem.isHidden)
+        let itemIDs = toolbar.items.map(\.itemIdentifier)
+        let inspectorSepIndex = try #require(itemIDs.firstIndex(of: .inspectorTrackingSeparator))
+        let modeIndex = try #require(itemIDs.firstIndex(of: NativeShellToolbarController.ItemID.inspectorModeToggle))
+        let externalIndex = try #require(itemIDs.firstIndex(of: NativeShellToolbarController.ItemID.inspectorExternalOpen))
+        let inspectorToggleIndex = try #require(itemIDs.firstIndex(of: NativeShellToolbarController.ItemID.inspectorToggle))
+        let inspectorFlexIndex = try #require(itemIDs.lastIndex(of: .flexibleSpace))
+        #expect(modeIndex > inspectorSepIndex && modeIndex < inspectorFlexIndex)
+        #expect(externalIndex > inspectorFlexIndex && externalIndex < inspectorToggleIndex)
+        // Separate platters: external open and mode toggle are distinct toolbar items with .space separating trailing platters.
+        #expect(modeToggleItem !== externalOpenItem)
+        #expect(itemIDs[externalIndex + 1] == .space)
+
+        // Collapse right inspector: tracking separators remain permanent, file controls hide, sidebar.right stays visible.
         appStore.rightInspectorVisible = false
-        hostingView.layoutSubtreeIfNeeded()
-        window.layoutIfNeeded()
-        try await Task.sleep(for: .milliseconds(80))
-        hostingView.layoutSubtreeIfNeeded()
+        await pumpTestWindow(window)
+        try assertPermanentTrackingSeparators()
+        #expect(splitController.inspectorItem.isCollapsed)
+        #expect(modeToggleItem.isHidden)
+        #expect(externalOpenItem.isHidden)
+        #expect(!inspectorToggleItem.isHidden)
 
-        #expect(countVisualEffectViews(in: window.contentView) == 1)
-        let collapsedSymmetry = TopBarSymmetryLayout.resolve(
-            leftSidebarVisible: appStore.leftSidebarVisible,
-            rightInspectorVisible: appStore.rightInspectorVisible,
-            isChildSession: appStore.activeSessionOverview?.parentSessionId != nil
-        )
-        #expect(!collapsedSymmetry.showsCenterStopSessionButton)
-        #expect(!collapsedSymmetry.showsRightCollapseInInspector)
-        #expect(collapsedSymmetry.showsRightExpandInCenter)
+        // Focus guard invariant across activation, session switch, and pane toggles.
+        let focusGuard = ChromeFocusGuard(window: window, mode: .mainWindow)
+        #expect(!focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
 
-        // Exercise a host refresh before switching sessions, independent of the polling interval.
-        await appStore.refreshOverview()
-
-        // Selecting a child session surfaces only the return-to-parent button in center top-right (still no stop button).
+        // Selecting a child session surfaces only return-to-parent in center toolbar (still no stop button).
+        appStore.rightInspectorVisible = true
         appStore.selectSession("sess-child")
-        let childSymmetry = TopBarSymmetryLayout.resolve(
-            leftSidebarVisible: appStore.leftSidebarVisible,
-            rightInspectorVisible: true,
-            isChildSession: appStore.activeSessionOverview?.parentSessionId != nil
-        )
-        #expect(childSymmetry.showsReturnParentInCenter)
-        #expect(!childSymmetry.showsCenterStopSessionButton)
-        #expect(childSymmetry.showsRightCollapseInInspector)
+        await pumpTestWindow(window)
+        #expect(!returnItem.isHidden)
+        #expect(!focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
+
+        // Uniform inactive-window dimming (with bitmap pixel falsification: removing dimming fails this check).
+        let centerTitleView = try #require(splitController.toolbarController.centerTitleHostingView)
+        func meanInkAlpha(of view: NSView) -> Double {
+            view.layoutSubtreeIfNeeded()
+            let bounds = view.bounds
+            guard bounds.width >= 4, bounds.height >= 4,
+                  let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else {
+                return 0
+            }
+            view.cacheDisplay(in: bounds, to: rep)
+            var sum: Double = 0
+            var count = 0
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        let a = Double(c.alphaComponent)
+                        if a > 0.02 {
+                            sum += a
+                            count += 1
+                        }
+                    }
+                }
+            }
+            return count > 0 ? (sum / Double(count)) : 0
+        }
+
+        window.simulatesKeyWindow = true
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        await pumpTestWindow(window)
+        #expect(splitController.toolbarController.activityState.isWindowActive)
+        let activeAlpha = meanInkAlpha(of: centerTitleView)
+
+        window.simulatesKeyWindow = false
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        await pumpTestWindow(window)
+        #expect(!splitController.toolbarController.activityState.isWindowActive)
+        let inactiveAlpha = meanInkAlpha(of: centerTitleView)
+
+        #expect(activeAlpha > 0.20)
+        #expect(inactiveAlpha > 0.04)
+        #expect(inactiveAlpha < activeAlpha * 0.65)
+
+        window.simulatesKeyWindow = true
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        await pumpTestWindow(window)
+        let restoredAlpha = meanInkAlpha(of: centerTitleView)
+        #expect(restoredAlpha >= activeAlpha * 0.90)
+
+        // Exercise a host refresh before triggering sidebar context menu termination.
+        await appStore.refreshOverview()
 
         // Triggering sidebar context menu termination calls host.killSession(sessionId:).
         appStore.killSession("sess-main")

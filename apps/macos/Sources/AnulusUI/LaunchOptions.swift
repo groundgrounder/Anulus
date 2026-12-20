@@ -16,6 +16,10 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case settings
     case settingsWorkspaces = "settings-workspaces"
     case stats
+    case shellScrolled = "shell-scrolled"
+    case shellIncreasedContrast = "shell-increased-contrast"
+    case shellNarrow = "shell-narrow"
+    case shellInactive = "shell-inactive"
 }
 
 /// Parsed command-line and environment startup options.
