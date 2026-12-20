@@ -409,6 +409,22 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+fn build_timeouts(config: &Config) -> anulus_agent::Timeouts {
+    let mut timeouts = anulus_agent::Timeouts::default();
+    if let Some(seconds) = config.first_response_timeout_sec {
+        timeouts.first_response = Duration::from_secs(seconds);
+    }
+    if let Some(seconds) = config.turn_idle_timeout_sec {
+        timeouts.turn_idle = Duration::from_secs(seconds);
+    } else if timeouts.first_response > timeouts.turn_idle {
+        timeouts.turn_idle = timeouts.first_response;
+    }
+    if let Some(seconds) = config.turn_timeout_sec {
+        timeouts.turn = Some(Duration::from_secs(seconds));
+    }
+    timeouts
+}
+
 pub struct AnulusHost {
     bus: Option<Bus>,
     state: Arc<Mutex<State>>,
@@ -463,13 +479,7 @@ impl AnulusHost {
         output_filter.remember_config(&config);
         output_filter.remember_environment(std::env::vars_os());
         output_filter.remember_environment(options.inherited_proxy_env.clone());
-        let mut timeouts = anulus_agent::Timeouts::default();
-        if let Some(seconds) = config.turn_idle_timeout_sec {
-            timeouts.turn_idle = Duration::from_secs(seconds);
-        }
-        if let Some(seconds) = config.turn_timeout_sec {
-            timeouts.turn = Some(Duration::from_secs(seconds));
-        }
+        let timeouts = build_timeouts(&config);
         let state = Arc::new(Mutex::new(State {
             config,
             output_filter,
@@ -2606,5 +2616,38 @@ general = [{{ engine = "example" }}]
                 external_sibling_wt.to_str().unwrap(),
             ])
             .output();
+    }
+
+    #[test]
+    fn build_timeouts_wires_first_response_and_raises_default_idle() {
+        let root = tempfile::tempdir().unwrap();
+        let parse = |extra: &str| {
+            Config::parse(
+                &format!("{extra}{}", crate::config::EXAMPLE_TOML),
+                root.path(),
+                root.path(),
+            )
+            .unwrap()
+        };
+
+        let defaults = build_timeouts(&parse(""));
+        assert_eq!(defaults.first_response, Duration::from_secs(300));
+        assert_eq!(defaults.turn_idle, Duration::from_secs(600));
+        assert_eq!(defaults.turn, None);
+
+        let short_first = build_timeouts(&parse("first_response_timeout_sec = 120\n"));
+        assert_eq!(short_first.first_response, Duration::from_secs(120));
+        assert_eq!(short_first.turn_idle, Duration::from_secs(600));
+
+        let raised_idle = build_timeouts(&parse("first_response_timeout_sec = 900\n"));
+        assert_eq!(raised_idle.first_response, Duration::from_secs(900));
+        assert_eq!(raised_idle.turn_idle, Duration::from_secs(900));
+
+        let explicit_idle = build_timeouts(&parse(
+            "first_response_timeout_sec = 900\nturn_idle_timeout_sec = 120\nturn_timeout_sec = 1800\n",
+        ));
+        assert_eq!(explicit_idle.first_response, Duration::from_secs(900));
+        assert_eq!(explicit_idle.turn_idle, Duration::from_secs(120));
+        assert_eq!(explicit_idle.turn, Some(Duration::from_secs(1800)));
     }
 }

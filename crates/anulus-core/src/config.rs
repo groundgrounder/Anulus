@@ -78,6 +78,7 @@ pub struct Config {
     pub interactive_retry_limit: u32,
     pub handoff_retry_limit: u32,
     pub trial_min_samples: usize,
+    pub first_response_timeout_sec: Option<u64>,
     pub turn_idle_timeout_sec: Option<u64>,
     pub turn_timeout_sec: Option<u64>,
     pub paths: PathTemplates,
@@ -103,6 +104,7 @@ struct RawConfig {
     interactive_retry_limit: u32,
     handoff_retry_limit: u32,
     trial_min_samples: usize,
+    first_response_timeout_sec: Option<u64>,
     turn_idle_timeout_sec: Option<u64>,
     turn_timeout_sec: Option<u64>,
     paths: PathTemplates,
@@ -126,6 +128,7 @@ impl Default for RawConfig {
             interactive_retry_limit: 20,
             handoff_retry_limit: 2,
             trial_min_samples: 5,
+            first_response_timeout_sec: None,
             turn_idle_timeout_sec: None,
             turn_timeout_sec: None,
             paths: PathTemplates::default(),
@@ -494,6 +497,7 @@ impl Config {
     pub fn parse(source: &str, base_dir: &Path, home_dir: &Path) -> Result<Self, ConfigError> {
         let raw: RawConfig = toml::from_str(source)?;
         for (name, value) in [
+            ("first_response_timeout_sec", raw.first_response_timeout_sec),
             ("turn_idle_timeout_sec", raw.turn_idle_timeout_sec),
             ("turn_timeout_sec", raw.turn_timeout_sec),
         ] {
@@ -580,6 +584,7 @@ impl Config {
             interactive_retry_limit: raw.interactive_retry_limit,
             handoff_retry_limit: raw.handoff_retry_limit,
             trial_min_samples: raw.trial_min_samples,
+            first_response_timeout_sec: raw.first_response_timeout_sec,
             turn_idle_timeout_sec: raw.turn_idle_timeout_sec,
             turn_timeout_sec: raw.turn_timeout_sec,
             paths: raw.paths,

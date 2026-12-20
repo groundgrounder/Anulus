@@ -1061,7 +1061,7 @@ impl Worker {
             } else if !active.heard
                 && now.duration_since(active.begun) >= self.timeouts.first_response
             {
-                return Err(timeout("first_response"));
+                "first_response"
             } else {
                 return Ok(());
             }

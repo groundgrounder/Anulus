@@ -9,15 +9,28 @@ fn parses_optional_positive_turn_timeouts() {
     let root = tempfile::tempdir().unwrap();
     let parse = |source: &str| Config::parse(source, root.path(), root.path());
     let defaults = parse(EXAMPLE_TOML).unwrap();
+    assert_eq!(defaults.first_response_timeout_sec, None);
     assert_eq!(defaults.turn_idle_timeout_sec, None);
     assert_eq!(defaults.turn_timeout_sec, None);
-    let source = format!("turn_idle_timeout_sec = 45\nturn_timeout_sec = 1800\n{EXAMPLE_TOML}");
+    let source = format!(
+        "first_response_timeout_sec = 420\nturn_idle_timeout_sec = 45\nturn_timeout_sec = 1800\n{EXAMPLE_TOML}"
+    );
     let configured = parse(&source).unwrap();
+    assert_eq!(configured.first_response_timeout_sec, Some(420));
     assert_eq!(configured.turn_idle_timeout_sec, Some(45));
     assert_eq!(configured.turn_timeout_sec, Some(1800));
-    for key in ["turn_idle_timeout_sec", "turn_timeout_sec"] {
+    for key in [
+        "first_response_timeout_sec",
+        "turn_idle_timeout_sec",
+        "turn_timeout_sec",
+    ] {
         let source = format!("{key} = 0\n{EXAMPLE_TOML}");
-        assert!(parse(&source).unwrap_err().to_string().contains(key));
+        assert!(
+            parse(&source)
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("{key} must be greater than 0"))
+        );
     }
 }
 

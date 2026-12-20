@@ -465,6 +465,7 @@ fn silent_handshake_and_first_turn_frame_expire_by_manual_clock() {
         (ErrorCode::Timeout, "initialize")
     );
 
+    assert_eq!(Timeouts::default().first_response, Duration::from_secs(300));
     let (engine, peer) = mock(ACP);
     let clock = ManualClock::new();
     let session = self::runtime([engine])
@@ -473,18 +474,25 @@ fn silent_handshake_and_first_turn_frame_expire_by_manual_clock() {
         .unwrap();
     peer.init(Adapter::Acp, "session/new");
     ready(&session);
-    started(&session, "no response");
+    let turn = started(&session, "no response");
     peer.call("session/prompt");
-    clock.advance();
-    assert!(matches!(
-        next(&session),
-        AgentEvent::TurnFinished {
-            status: TurnStatus::Failed,
-            ..
-        }
-    ));
-    assert!(matches!(next(&session), AgentEvent::Error(error)
-        if error.code == ErrorCode::Timeout && error.stage == "first_response"));
+    clock.advance_by(299);
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(30))
+            .is_err()
+    );
+    clock.advance_by(1);
+    peer.call("session/cancel");
+    clock.advance_by(4);
+    assert!(
+        session
+            .events()
+            .recv_timeout(Duration::from_millis(30))
+            .is_err()
+    );
+    clock.advance_by(1);
+    expect_turn_timeout(&session, turn, "first_response");
     assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
 }
 
@@ -1084,6 +1092,68 @@ fn codex_timeout_grace_starts_before_the_turn_id_is_available() {
     );
     clock.advance_by(1);
     expect_turn_timeout(&session, turn, "turn");
+    assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
+}
+
+#[test]
+fn acp_first_response_timeout_cancels_gracefully_and_keeps_session_ready() {
+    let (engine, peer) = mock(ACP);
+    let clock = ManualClock::new();
+    assert_eq!(Timeouts::default().first_response, Duration::from_secs(300));
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .start(config(Adapter::Acp))
+        .unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    let first = started(&session, "slow cold start");
+    let first_prompt = peer.call("session/prompt");
+    clock.advance_by(300);
+    peer.call("session/cancel");
+    clock.advance_by(1);
+    peer.acp_finish(&first_prompt, "cancelled", None);
+    expect_turn_timeout(&session, first, "first_response");
+    assert_eq!(session.state(), SessionState::Ready);
+
+    let second = started(&session, "follow up on same session");
+    let second_prompt = peer.call("session/prompt");
+    activity(&session, &peer);
+    peer.acp_finish(&second_prompt, "end_turn", None);
+    finished(&session, second, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn codex_first_response_timeout_grace_starts_before_turn_id() {
+    let (engine, peer) = mock(Handshake::Codex);
+    let clock = ManualClock::new();
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .with_timeouts(Timeouts {
+            first_response: Duration::from_secs(10),
+            cancel: Duration::from_secs(5),
+            ..Timeouts::default()
+        })
+        .start(config(Adapter::Codex))
+        .unwrap();
+    peer.init(Adapter::Codex, "thread/start");
+    ready(&session);
+    let turn = started(&session, "wait for delayed first response");
+    let prompt = peer.call("turn/start");
+    clock.advance_by(10);
+    let deadline = Instant::now() + WAIT;
+    while session.state() != SessionState::Cancelling {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    clock.advance_by(4);
+    peer.codex_ack(&prompt, "delayed-first");
+    assert_eq!(
+        peer.call("turn/interrupt")["params"]["turnId"],
+        "delayed-first"
+    );
+    clock.advance_by(1);
+    expect_turn_timeout(&session, turn, "first_response");
     assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
 }
 

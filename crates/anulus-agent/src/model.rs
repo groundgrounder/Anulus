@@ -517,7 +517,7 @@ impl Default for Timeouts {
         Self {
             handshake: Duration::from_secs(15),
             opening: Duration::from_secs(45),
-            first_response: Duration::from_secs(60),
+            first_response: Duration::from_secs(300),
             turn: None,
             turn_idle: Duration::from_secs(600),
             approval: None,
