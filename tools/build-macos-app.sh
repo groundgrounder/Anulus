@@ -66,7 +66,7 @@ else
 fi
 
 app_dir="${app_dir:A}"
-if [[ "$app_dir" != *.app ]]; then
+if [[ "$app_dir" != *.app || "${app_dir:t}" == ".app" ]]; then
   echo "Refusing unsafe output directory: $app_dir" >&2
   exit 2
 fi

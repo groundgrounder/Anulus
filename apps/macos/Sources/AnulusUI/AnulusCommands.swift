@@ -206,7 +206,11 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             previous.delegate = originalWindowDelegate
         }
         mainWindow = window
-        originalWindowDelegate = window.delegate
+        if window.delegate !== self {
+            originalWindowDelegate = window.delegate
+        } else {
+            originalWindowDelegate = nil
+        }
         window.delegate = self
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
