@@ -349,7 +349,7 @@ fn imported_shard_is_read_in_place_and_cache_rate_uses_only_reported_inputs() {
         ..Usage::default()
     });
     append_event(&realtime, &row).unwrap();
-    append_event(&imported, &row).unwrap();
+    let imported_row = serde_json::to_string(&row).unwrap();
     row.event_id = "zero-cache".into();
     row.ts = timestamp("2026-05-12T10:00:01Z");
     row.usage = Some(Usage {
@@ -365,8 +365,9 @@ fn imported_shard_is_read_in_place_and_cache_rate_uses_only_reported_inputs() {
         input_tokens: Some(10_000),
         ..Usage::default()
     });
-    append_event(&imported, &row).unwrap();
-    let original = fs::read(&imported).unwrap();
+    let archive_row = serde_json::to_string(&row).unwrap();
+    let original = format!("{imported_row}\n{archive_row}\n");
+    fs::write(&imported, &original).unwrap();
     let mut permissions = fs::metadata(&imported).unwrap().permissions();
     permissions.set_readonly(true);
     fs::set_permissions(&imported, permissions).unwrap();
@@ -400,7 +401,7 @@ fn imported_shard_is_read_in_place_and_cache_rate_uses_only_reported_inputs() {
     });
     assert_eq!(archive.total_runs, 1);
     assert_eq!(archive.cache_hit_rate, None);
-    assert_eq!(fs::read(&imported).unwrap(), original);
+    assert_eq!(fs::read_to_string(&imported).unwrap(), original);
 
     row.usage = Some(Usage {
         cache_read_tokens: Some(0),
