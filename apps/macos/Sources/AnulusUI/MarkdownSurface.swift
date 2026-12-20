@@ -277,8 +277,14 @@ public struct MarkdownSurfaceView: View {
         )
     }
 
+    // The open segment displays live text without reparsing unfinished fences.
+    // Sealing it changes the task identity even if the source has not changed.
+    var preparationKey: MarkdownCacheKey? {
+        isStreaming ? nil : requestKey
+    }
+
     public var body: some View {
-        let active = pipeline.cachedSync(
+        let active = isStreaming ? nil : pipeline.cachedSync(
             source: source,
             mmd: mmd,
             dark: dark,
@@ -318,7 +324,8 @@ public struct MarkdownSurfaceView: View {
                 measuredWidth = newWidth
             }
         }
-        .task(id: requestKey) {
+        .task(id: preparationKey) {
+            guard preparationKey != nil else { return }
             if let cached = pipeline.cachedSync(
                 source: source,
                 mmd: mmd,
@@ -329,10 +336,6 @@ public struct MarkdownSurfaceView: View {
             ) {
                 prepared = cached
                 return
-            }
-            if isStreaming && prepared != nil {
-                try? await Task.sleep(for: .milliseconds(55))
-                guard !Task.isCancelled else { return }
             }
             let result = await pipeline.prepare(
                 source: source,

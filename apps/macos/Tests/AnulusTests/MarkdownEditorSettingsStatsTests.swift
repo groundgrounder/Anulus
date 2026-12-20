@@ -9,6 +9,34 @@ import Testing
 @Suite("Topbar Symmetry, Markdown/Mermaid Engine, Editor Conflict, Settings & Stats")
 @MainActor
 struct MarkdownEditorSettingsStatsTests {
+    @Test("Open Markdown segments defer parsing until sealed and link ranges expose their destinations")
+    func streamingMarkdownAndLinkTooltips() async throws {
+        let source = "Notes\n\n```mermaid\nflowchart LR\n A --> B"
+        let live = MarkdownSurfaceView(
+            source: source, dark: false, increasedContrast: false, compact: true,
+            isStreaming: true, onOpenLink: { _ in }, onCopiedCode: {}
+        )
+        let sealed = MarkdownSurfaceView(
+            source: source, dark: false, increasedContrast: false, compact: true,
+            isStreaming: false, onOpenLink: { _ in }, onCopiedCode: {}
+        )
+        #expect(live.preparationKey == nil)
+        #expect(sealed.preparationKey != nil)
+        let slice = RichParagraphSlice(
+            text: "A HTML B Web", spans: [], links: [
+                .init(start: 2, end: 6, destination: "doc.html", target: .localPath(path: "docs/doc.html", line: 4, col: nil)),
+                .init(start: 9, end: 12, destination: "https://example.com", target: .externalUri(uri: "https://example.com"))
+            ], indentLevel: 0, headingLevel: nil, isQuote: false, isListItem: false
+        )
+        let attributed = RichTextAttributedBuilder.attributedString(
+            for: slice, compact: true, dark: false, increasedContrast: false
+        )
+        #expect(attributed.attribute(.toolTip, at: 0, effectiveRange: nil) == nil)
+        #expect(attributed.attribute(.toolTip, at: 2, effectiveRange: nil) as? String == "docs/doc.html:4")
+        #expect(attributed.attribute(.toolTip, at: 9, effectiveRange: nil) as? String == "https://example.com")
+        #expect(RichTextAttributedBuilder.resolveClickAction(for: slice.links[0]) == .localDestination("docs/doc.html:4"))
+    }
+
     // MARK: - 1. V1-ui Topbar Mirror Symmetry & Context Menu Termination
 
     @Test("Topbar mirrors sidebar.right across panes, never shows center stop button, and sidebar context menu terminates active sessions")

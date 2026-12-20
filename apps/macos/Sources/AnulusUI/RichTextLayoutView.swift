@@ -346,6 +346,12 @@ public enum RichTextAttributedBuilder {
             }
             if let url = URL(string: "\(linkScheme)://idx/\(index)") {
                 attributed.addAttribute(.link, value: url, range: range)
+                let tooltip: String
+                switch resolveClickAction(for: link) {
+                case let .externalURL(target): tooltip = target.absoluteString
+                case let .localDestination(path): tooltip = path
+                }
+                attributed.addAttribute(.toolTip, value: tooltip, range: range)
                 attributed.addAttribute(.foregroundColor, value: palette.linkText, range: range)
                 attributed.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
                 attributed.addAttribute(
