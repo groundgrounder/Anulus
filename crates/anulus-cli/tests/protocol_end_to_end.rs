@@ -328,6 +328,52 @@ fn undelivered_verify_batch_receipt_is_recovered_and_acknowledged_in_scope() {
     );
 }
 
+#[test]
+fn single_outcome_is_retained_and_l1_receives_first_turn_context() {
+    let fixture = Fixture::with_history(true);
+    let result = fixture.dispatch("SINGLE", json!({"auto_verify": false}));
+    assert_eq!(result["ok"], true, "{result}");
+    let child = id(&result, "session_id");
+    let job = id(&result, "job_id");
+    wait(|| fixture.has_text(&child, "STARTED").then_some(()));
+    fixture.host().kill_session(&fixture.parent).unwrap();
+    fixture.state(&fixture.parent, SessionState::Exited);
+    fs::write(
+        fixture
+            .root()
+            .join(format!("evidence/SINGLE-v1/release-{job}")),
+        "",
+    )
+    .unwrap();
+    let receipt = wait(|| {
+        fixture
+            .host()
+            .overview_status()
+            .unwrap()
+            .undelivered_receipts
+            .into_iter()
+            .next()
+    });
+    assert_eq!(receipt.batch_id, None);
+    assert_eq!(receipt.role, Role::L3);
+    assert_eq!(receipt.task_id, "SINGLE");
+    assert_eq!(receipt.status, "delivered");
+
+    let l1 = fixture
+        .host()
+        .open_session(SessionRequest::new(Role::L1, "root", "general"))
+        .unwrap();
+    fixture.state(&l1, SessionState::Ready);
+    fixture
+        .host()
+        .submit_turn(&l1, "inspect host context".into())
+        .unwrap();
+    wait(|| fixture.has_text(&l1, "HOST CONTEXT").then_some(()));
+    assert!(fixture.has_text(&l1, "Role: L1"));
+    assert!(fixture.has_text(&l1, "anulus_status"));
+    assert!(!fixture.has_text(&l1, "anulus_ack_receipt"));
+}
+
 impl Fixture {
     fn new() -> Self {
         Self::with_history(false)

@@ -294,6 +294,50 @@ struct AnulusCoreSmokeTests {
     }
 
     @Test
+    func exposesRedactedUndeliveredReceiptAndDismissesIt() throws {
+        let fixture = try HostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+        let receipt = [
+            "receipt_id": "receipt-apple",
+            "workspace": HostFixture.workspace,
+            "caller_session_id": "session-apple",
+            "job_id": "job-apple",
+            "batch_id": NSNull(),
+            "role": "L3",
+            "task_id": "TASK-APPLE",
+            "brief_version": "v1",
+            "status": "delivered",
+            "reason_code": "spec_gap",
+            "engine": HostFixture.engineValue,
+            "model": "offline-model",
+            "report_path": "/tmp/apple-receipt.md",
+            "artifact_version": "artifact-apple",
+            "execution_cwd": "/tmp/apple-workspace",
+            "summary": "summary \(HostFixture.engineValue)",
+            "envelope": "envelope \(HostFixture.engineValue)",
+            "created_at": "2026-12-20T00:00:00Z",
+        ] as [String: Any]
+        let data = try JSONSerialization.data(withJSONObject: [receipt])
+        try data.write(to: fixture.root.appending(path: "data/undelivered_receipts.json"))
+
+        let overview = try host.overview()
+        let pending = try #require(overview.undeliveredReceipts.first)
+        #expect(pending.receiptId == "receipt-apple")
+        #expect(pending.role == .l3)
+        #expect(pending.reasonCode == "spec_gap")
+        #expect(pending.summary == "summary [redacted]")
+        #expect(pending.envelope == "envelope [redacted]")
+        #expect(!String(describing: pending).contains(HostFixture.engineValue))
+
+        try host.dismissUndeliveredReceipt(receiptId: pending.receiptId)
+        #expect(try host.overview().undeliveredReceipts.isEmpty)
+        #expect(throws: AnulusFfiError.self) {
+            try host.dismissUndeliveredReceipt(receiptId: "receipt-unknown")
+        }
+    }
+
+    @Test
     func filtersStatisticsAndScrubsBriefVersionThroughSwiftBinding() throws {
         let fixture = try HostFixture()
         let hiddenVersion = "v123456789"

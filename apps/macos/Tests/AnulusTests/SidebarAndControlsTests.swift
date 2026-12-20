@@ -959,6 +959,53 @@ struct SidebarAndControlsTests {
         await hostStore.shutdown().value
     }
 
+    @Test("Undelivered receipts render, open their report, and can be dismissed")
+    func undeliveredReceiptNoticeActions() async throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appending(path: "anulus-receipt-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let report = temp.appending(path: "receipt.md")
+        try Data("# receipt\n".utf8).write(to: report)
+        let receipt = UndeliveredReceiptInfo(
+            receiptId: "receipt-ui", workspace: "domain", callerSessionId: "session-ui",
+            jobId: "job-ui", batchId: nil, role: .l3, taskId: "TASK-UI", briefVersion: "v1",
+            status: "delivered", reasonCode: "spec_gap", engine: "sample", model: nil,
+            reportPath: report.path, artifactVersion: "artifact-ui", executionCwd: temp.path,
+            summary: "Needs review", envelope: "[ANULUS OUTCOME]", createdAt: "2026-12-20T00:00:00Z"
+        )
+        let overview = HostOverviewInfo(
+            workspaces: [WorkspaceOverviewInfo(id: "domain", path: temp.path, role: .l2Interactive, parent: nil)],
+            tasks: [], sessions: [], pendingDispatches: [], batches: [], locks: [],
+            undeliveredReceipts: [receipt], diagnostics: [:]
+        )
+        let store = AppStore()
+        store.applyOverview(overview)
+        #expect(store.overview.undeliveredReceipts.map(\.receiptId) == ["receipt-ui"])
+
+        await store.openReceiptReport(receipt)
+        #expect(store.rightInspectorVisible)
+        #expect(store.inspector.document?.url.standardizedFileURL == report.standardizedFileURL)
+
+        store.dismissReceipt(receipt.receiptId)
+        #expect(store.overview.undeliveredReceipts.isEmpty)
+        let stub = StubTestHostHandle()
+        stub.setOverview(overview)
+        let hostStore = AppStore()
+        hostStore.attachOpenedHost(
+            stub,
+            choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]),
+            initialOverview: overview
+        )
+        hostStore.dismissReceipt(receipt.receiptId)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while stub.dismissedReceiptIds.isEmpty && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(stub.dismissedReceiptIds == [receipt.receiptId])
+        await hostStore.shutdown().value
+    }
+
     @Test("Clicking a sidebar task opens plan.yaml at target line, falls back cleanly, and guards unsaved edits")
     func openTaskInInspectorJumpsAndGuardsUnsavedDraft() async throws {
         L10n.configure(language: "zh-Hans")
@@ -1146,6 +1193,7 @@ private final class StubTestHostHandle: BaseStubHostHandle, @unchecked Sendable 
     private var submitHandler: (@Sendable (String, String) throws -> Void)?
     private var _saveTranscriptCallCount: Int = 0
     private var _recordedHumanEvents: [String] = []
+    private var _dismissedReceiptIds: [String] = []
 
     override init() {
         super.init()
@@ -1161,6 +1209,10 @@ private final class StubTestHostHandle: BaseStubHostHandle, @unchecked Sendable 
 
     var recordedHumanEvents: [String] {
         lock.withLock { _recordedHumanEvents }
+    }
+
+    var dismissedReceiptIds: [String] {
+        lock.withLock { _dismissedReceiptIds }
     }
 
     func resetSaveCount() {
@@ -1187,6 +1239,10 @@ private final class StubTestHostHandle: BaseStubHostHandle, @unchecked Sendable 
 
     override func setSessionThoughtLevel(sessionId: String, levelId: String) throws {
         lock.withLock { thoughtLevels.append(levelId) }
+    }
+
+    override func dismissUndeliveredReceipt(receiptId: String) throws {
+        lock.withLock { _dismissedReceiptIds.append(receiptId) }
     }
 
     private var proxyEnvironment: [String: String] = [:]

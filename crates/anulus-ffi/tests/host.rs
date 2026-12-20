@@ -134,6 +134,60 @@ fn eventually(mut predicate: impl FnMut() -> bool) {
     }
 }
 
+#[test]
+fn ffi_overview_exposes_redacted_receipts_and_dismisses_them() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let receipt_path = fixture.root.join("data/undelivered_receipts.json");
+    fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    fs::write(
+        &receipt_path,
+        serde_json::json!([{
+            "receipt_id": "receipt-ffi",
+            "workspace": WORKSPACE,
+            "caller_session_id": "session-ffi",
+            "job_id": "job-ffi",
+            "batch_id": null,
+            "role": "L3",
+            "task_id": "TASK-FFI",
+            "brief_version": "v1",
+            "status": "delivered",
+            "reason_code": "spec_gap",
+            "engine": ENGINE_VALUE,
+            "model": "offline-model",
+            "report_path": "/tmp/receipt-report.md",
+            "artifact_version": "artifact-ffi",
+            "execution_cwd": "/tmp/ffi-workspace",
+            "summary": format!("summary {ENGINE_VALUE}"),
+            "envelope": format!("envelope {ENGINE_VALUE}"),
+            "created_at": "2026-12-20T00:00:00Z"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let overview = host.overview().unwrap();
+    let receipt = overview
+        .undelivered_receipts
+        .iter()
+        .find(|receipt| receipt.receipt_id == "receipt-ffi")
+        .unwrap();
+    assert_eq!(receipt.role, RoleInfo::L3);
+    assert_eq!(receipt.reason_code, "spec_gap");
+    assert_eq!(receipt.summary, "summary [redacted]");
+    assert_eq!(receipt.envelope, "envelope [redacted]");
+    assert!(!format!("{receipt:?}").contains(ENGINE_VALUE));
+
+    host.dismiss_undelivered_receipt("receipt-ffi".into())
+        .unwrap();
+    assert!(host.overview().unwrap().undelivered_receipts.is_empty());
+    assert!(
+        host.dismiss_undelivered_receipt("receipt-unknown".into())
+            .is_err()
+    );
+    host.close_host();
+}
+
 fn wait_state(host: &AnulusHostHandle, session: &str, state: SessionStateInfo) {
     eventually(|| {
         host.session_protocol(session.into())
