@@ -558,8 +558,9 @@ fn paths_syntax_and_external_editing() {
         .collect();
     assert_eq!(escaped_strings, vec!["'\\n'", "'\\u{41}'", "\"ok\""]);
 
-    assert_eq!(sidebar::batch_caption(1, 2), "并行批次 1/2");
-    assert!(!sidebar::batch_caption(1, 2).contains("  "));
+    assert_eq!(sidebar::batch_title("DEMO", false), "并行执行 · DEMO");
+    assert_eq!(sidebar::batch_title("DEMO", true), "独立验收 · DEMO");
+    assert!(!sidebar::batch_title("DEMO", false).contains("  "));
 
     let session_base = anulus_core::SessionOverview {
         session_id: "sess_1".into(),
@@ -638,7 +639,12 @@ fn paths_syntax_and_external_editing() {
     let mut l3_task = unlabeled.clone();
     l3_task.role = anulus_core::Role::L3;
     l3_task.task_id = Some("TASK-1".into());
+    l3_task.brief_version = Some("v2".into());
     assert!(window::can_sign_off(&l3_task));
+    assert_eq!(
+        sidebar::session_display_name(&l3_task, true),
+        "TASK-1 · custom-cli (v2)"
+    );
 
     let mut verify_task = unlabeled.clone();
     verify_task.role = anulus_core::Role::Verify;
@@ -647,9 +653,21 @@ fn paths_syntax_and_external_editing() {
     assert_eq!(
         window::header_title(&verify_task),
         (
-            "独立验收 · TASK-1".to_owned(),
+            "独立验收 · TASK-1 · custom-cli".to_owned(),
             "area · 独立验收 · custom-cli · model-v1".to_owned()
         )
+    );
+    verify_task.brief_version = Some("1".into());
+    assert_eq!(
+        sidebar::session_display_name(&verify_task, true),
+        "独立验收 · TASK-1 · custom-cli (v1)"
+    );
+
+    let mut titled_manual = unlabeled.clone();
+    titled_manual.title = Some("整理架构清单".into());
+    assert_eq!(
+        sidebar::session_display_name(&titled_manual, false),
+        "整理架构清单"
     );
 
     let mut handoff = unlabeled;
@@ -2896,11 +2914,13 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
                 kind: Some("read".into()),
                 status: Some("completed".into()),
                 output: Some("ok".into()),
+                subagent: None,
             }],
             approvals: vec![TranscriptApproval {
                 title: "git status".into(),
                 disposition: ApprovalDisposition::Allowed,
             }],
+            blocks: Vec::new(),
             status: TurnStatus::Completed,
             model: Some("confirmed-v1".into()),
             usage: None,
@@ -2956,6 +2976,7 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
                 thoughts: vec![],
                 tools: vec![],
                 approvals: vec![],
+                blocks: vec![],
                 status: TurnStatus::Completed,
                 model: Some("sample-v2".into()),
                 usage: None,
@@ -7370,9 +7391,16 @@ general = [{ engine = "primary" }]
         std::fs::create_dir_all(&close_transcript).unwrap();
         window.test_stage().open_session_view(
             &window.worker,
-            "sess-close-fail",
-            ws.clone(),
-            home.clone(),
+            chat::ChatSessionInit {
+                session_id: "sess-close-fail".into(),
+                engine: "primary".into(),
+                cwd: ws.clone(),
+                home: home.clone(),
+                job_id: None,
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: window.ui_prefs.clone(),
+            },
             chat::ChatSessionCallbacks::noop(),
         );
         window.test_stage().select_session("sess-close-fail");
@@ -7741,4 +7769,1523 @@ fn plain_chat_path_preserves_hash_filenames_while_markdown_links_strip_heading_a
             col: None,
         })
     );
+}
+
+
+fn has_css_class_in_subtree(root: &gtk4::Widget, class_name: &str) -> bool {
+    if root.has_css_class(class_name) {
+        return true;
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if has_css_class_in_subtree(&widget, class_name) {
+            return true;
+        }
+        child = widget.next_sibling();
+    }
+    false
+}
+
+fn collect_expanders_in_widget(root: &gtk4::Widget, out: &mut Vec<gtk4::Expander>) {
+    if let Ok(expander) = root.clone().downcast::<gtk4::Expander>() {
+        out.push(expander);
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        collect_expanders_in_widget(&widget, out);
+        child = widget.next_sibling();
+    }
+}
+
+fn collect_combo_rows_in_widget(root: &gtk4::Widget, out: &mut Vec<libadwaita::ComboRow>) {
+    if let Ok(row) = root.clone().downcast::<libadwaita::ComboRow>() {
+        out.push(row);
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        collect_combo_rows_in_widget(&widget, out);
+        child = widget.next_sibling();
+    }
+}
+
+#[test]
+fn xvfb_flat_sidebar_l3_routing_batches_collapse_governance_notices_and_history_dedup() {
+    use anulus_core::{
+        AccessMode, BatchOverview, HistorySessionStatus, HostOverview, HostSessionEvent,
+        ProtocolKind, ProtocolSessionOverview, ReasonCode, Role, SessionHistoryEntry,
+        SessionOverview, TaskOverview, TurnOrigin, UndeliveredReceipt, WorkspaceOverview,
+        agent::{
+            AgentEvent, ItemId, PermissionMode, SessionControls, SessionState, TurnId, TurnStatus,
+        },
+        guardrails::BriefVersion,
+        ledger::{DerivedTaskState, TaskStatus},
+    };
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        let l3_dir = root.join("l3");
+        let reports_dir = l2_dir.join("reports");
+        for folder in [&home, &l1_dir, &l2_dir, &l3_dir, &reports_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let plan_file = l2_dir.join("plan.yaml");
+        std::fs::write(
+            &plan_file,
+            "tasks:\n  - id: WAIT-1\n    title: 待执行项\n  - id: SIGN-1\n    title: 人工签收项\n",
+        )
+        .unwrap();
+        let report_file = reports_dir.join("TASK-R-v1.md");
+        std::fs::write(&report_file, "# 交付报告\n\n结果通过。\n").unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[[level3]]
+id = "studio/repo"
+path = "l3"
+level2 = "studio"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestFlatSidebar")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        let make_protocol = |state: SessionState, access: AccessMode| ProtocolSessionOverview {
+            protocol: ProtocolKind::Acp,
+            state,
+            pending_approvals: Vec::new(),
+            pending_inbox_count: 0,
+            queued_user_turns: Vec::new(),
+            permission_mode: PermissionMode::Interactive,
+            access_mode: access,
+            permission_locked: access == AccessMode::ReadOnly,
+            can_switch_permission_live: true,
+            controls: SessionControls::default(),
+            active_turn: None,
+            capabilities: None,
+            engine_session_id: None,
+            exit: None,
+        };
+
+        let overview = HostOverview {
+            workspaces: vec![
+                WorkspaceOverview {
+                    id: "daily".into(),
+                    path: l1_dir.clone(),
+                    role: Role::L1,
+                    parent: None,
+                },
+                WorkspaceOverview {
+                    id: "studio".into(),
+                    path: l2_dir.clone(),
+                    role: Role::L2Interactive,
+                    parent: None,
+                },
+                WorkspaceOverview {
+                    id: "studio/repo".into(),
+                    path: l3_dir.clone(),
+                    role: Role::L3,
+                    parent: Some("studio".into()),
+                },
+            ],
+            tasks: vec![
+                TaskOverview {
+                    workspace: "studio".into(),
+                    task_id: "WAIT-1".into(),
+                    title: "待执行项".into(),
+                    derived: DerivedTaskState {
+                        status: TaskStatus::Pending,
+                        current_brief_version: None,
+                        next_brief_version: Some("v1".parse::<BriefVersion>().unwrap()),
+                        pending_verify_version: None,
+                        awaiting_approval: false,
+                    },
+                    project: None,
+                    plan_path: Some("plan.yaml".into()),
+                    plan_line: Some(2),
+                },
+                TaskOverview {
+                    workspace: "studio".into(),
+                    task_id: "SIGN-1".into(),
+                    title: "人工签收项".into(),
+                    derived: DerivedTaskState {
+                        status: TaskStatus::NeedsHuman,
+                        current_brief_version: None,
+                        next_brief_version: Some("v1".parse::<BriefVersion>().unwrap()),
+                        pending_verify_version: None,
+                        awaiting_approval: false,
+                    },
+                    project: Some("demo".into()),
+                    plan_path: Some("plan.yaml".into()),
+                    plan_line: Some(4),
+                },
+            ],
+            sessions: vec![
+                SessionOverview {
+                    session_id: "sess-l2".into(),
+                    label: None,
+                    title: Some("架构评审".into()),
+                    brief_version: None,
+                    role: Role::L2Interactive,
+                    workspace: "studio".into(),
+                    cwd: l2_dir.clone(),
+                    engine: "primary".into(),
+                    model: None,
+                    requested_model: None,
+                    job_id: None,
+                    task_id: None,
+                    governance_workspace: None,
+                    parent_session_id: None,
+                    parent_job_id: None,
+                    handoff_origin: None,
+                    batch_id: None,
+                    waiting_reply: false,
+                    protocol: make_protocol(SessionState::Ready, AccessMode::Write),
+                },
+                SessionOverview {
+                    session_id: "sess-l3-solo".into(),
+                    label: None,
+                    title: None,
+                    brief_version: Some("v2".into()),
+                    role: Role::L3,
+                    workspace: "studio/repo".into(),
+                    cwd: l3_dir.clone(),
+                    engine: "primary".into(),
+                    model: None,
+                    requested_model: None,
+                    job_id: Some("job-solo".into()),
+                    task_id: Some("TASK-SOLO".into()),
+                    governance_workspace: Some("studio".into()),
+                    parent_session_id: Some("sess-l2".into()),
+                    parent_job_id: None,
+                    handoff_origin: None,
+                    batch_id: None,
+                    waiting_reply: false,
+                    protocol: make_protocol(SessionState::Running, AccessMode::Write),
+                },
+                SessionOverview {
+                    session_id: "sess-verify-1".into(),
+                    label: None,
+                    title: None,
+                    brief_version: Some("1".into()),
+                    role: Role::Verify,
+                    workspace: "studio/repo".into(),
+                    cwd: l3_dir.clone(),
+                    engine: "primary".into(),
+                    model: None,
+                    requested_model: None,
+                    job_id: Some("job-v1".into()),
+                    task_id: Some("TASK-BATCH".into()),
+                    governance_workspace: Some("studio".into()),
+                    parent_session_id: Some("sess-l2".into()),
+                    parent_job_id: None,
+                    handoff_origin: None,
+                    batch_id: Some("batch-v".into()),
+                    waiting_reply: false,
+                    protocol: make_protocol(SessionState::Ready, AccessMode::ReadOnly),
+                },
+                SessionOverview {
+                    session_id: "sess-verify-2".into(),
+                    label: None,
+                    title: None,
+                    brief_version: Some("1".into()),
+                    role: Role::Verify,
+                    workspace: "studio/repo".into(),
+                    cwd: l3_dir.clone(),
+                    engine: "secondary".into(),
+                    model: None,
+                    requested_model: None,
+                    job_id: Some("job-v2".into()),
+                    task_id: Some("TASK-BATCH".into()),
+                    governance_workspace: Some("studio".into()),
+                    parent_session_id: Some("sess-l2".into()),
+                    parent_job_id: None,
+                    handoff_origin: None,
+                    batch_id: Some("batch-v".into()),
+                    waiting_reply: false,
+                    protocol: make_protocol(SessionState::Running, AccessMode::ReadOnly),
+                },
+            ],
+            pending_dispatches: Vec::new(),
+            batches: vec![BatchOverview {
+                batch_id: "batch-v".into(),
+                parent_session_id: "sess-l2".into(),
+                workspace: "studio".into(),
+                task_id: "TASK-BATCH".into(),
+                completed: 1,
+                total: 2,
+            }],
+            locks: Vec::new(),
+            undelivered_receipts: vec![UndeliveredReceipt {
+                receipt_id: "rcpt-1".into(),
+                workspace: "studio".into(),
+                caller_session_id: "sess-l2".into(),
+                job_id: "job-r".into(),
+                batch_id: None,
+                role: Role::L3,
+                task_id: "TASK-R".into(),
+                brief_version: Some("v1".parse::<BriefVersion>().unwrap()),
+                status: "delivered".into(),
+                reason_code: ReasonCode::Ok,
+                engine: "primary".into(),
+                model: None,
+                report_path: Some(report_file.clone()),
+                artifact_version: Some("rev-1".into()),
+                execution_cwd: l3_dir.clone(),
+                summary: "报告已就绪".into(),
+                envelope: "[ANULUS OUTCOME]".into(),
+                created_at: "2026-12-21T00:00:00+00:00".parse().unwrap(),
+            }],
+            diagnostics: std::collections::BTreeMap::new(),
+        };
+
+        window.test_render_overview(overview.clone());
+        pump_gtk_for(std::time::Duration::from_millis(40));
+
+        // 1. Flat sidebar: no legacy `.task-group` or L2 nested `.child-sessions-group`.
+        assert!(!has_css_class_in_subtree(
+            window.tree.upcast_ref(),
+            "task-group"
+        ));
+        assert!(!has_css_class_in_subtree(
+            window.tree.upcast_ref(),
+            "child-sessions-group"
+        ));
+
+        let mut labels = Vec::new();
+        collect_labels_in_widget(window.tree.upcast_ref(), &mut labels);
+        let texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(texts.iter().any(|t| t == "架构评审"), "manual title missing: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "TASK-SOLO · primary (v2)"),
+            "L3 session display name missing: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "独立验收 · TASK-BATCH"),
+            "L3 parallel verify batch title missing: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "1/2"), "batch progress missing: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "未送达回执 · TASK-R"),
+            "undelivered receipt strip missing: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "人工签收项"),
+            "NeedsHuman sign-off strip missing: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "待执行项"),
+            "non-NeedsHuman task should not appear in flat sidebar: {texts:?}"
+        );
+
+        let mut expanders = Vec::new();
+        collect_expanders_in_widget(window.tree.upcast_ref(), &mut expanders);
+        assert_eq!(expanders.len(), 1, "expected 1 L3 batch expander");
+        assert!(!expanders[0].is_expanded());
+        expanders[0].set_expanded(true);
+        let mut batch_labels = Vec::new();
+        collect_labels_in_widget(expanders[0].upcast_ref(), &mut batch_labels);
+        let batch_texts: Vec<String> = batch_labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(
+            batch_texts
+                .iter()
+                .any(|t| t == "独立验收 · TASK-BATCH · primary (v1)"),
+            "verify batch member 1 missing: {batch_texts:?}"
+        );
+
+        // 2. Workspace collapse/expand hides and restores sessions.
+        window.toggle_workspace_collapsed("studio/repo");
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        let mut collapsed_labels = Vec::new();
+        collect_labels_in_widget(window.tree.upcast_ref(), &mut collapsed_labels);
+        assert!(
+            !collapsed_labels
+                .iter()
+                .any(|l| l.text() == "TASK-SOLO · primary (v2)"),
+            "collapsing L3 workspace must hide its sessions"
+        );
+        window.toggle_workspace_collapsed("studio/repo");
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        let mut expanded_labels = Vec::new();
+        collect_labels_in_widget(window.tree.upcast_ref(), &mut expanded_labels);
+        assert!(
+            expanded_labels
+                .iter()
+                .any(|l| l.text() == "TASK-SOLO · primary (v2)"),
+            "expanding L3 workspace must restore its sessions"
+        );
+
+        // 3. Undelivered receipt strip: click "查看报告" opens report file in right pane.
+        let mut buttons = Vec::new();
+        collect_buttons_in_widget(window.tree.upcast_ref(), &mut buttons);
+        let view_report_btn = buttons
+            .iter()
+            .find(|btn| btn.label().as_deref() == Some(i18n::text(i18n::Key::ReceiptViewReportBtn)))
+            .expect("ReceiptViewReportBtn button");
+        view_report_btn.emit_clicked();
+        let expected_report = report_file.canonicalize().unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_editor().test_document_path().as_deref() == Some(expected_report.as_path())
+        });
+
+        // 4. NeedsHuman strip: click "查看计划" opens plan.yaml and moves cursor to plan_line (line 4).
+        let view_plan_btn = buttons
+            .iter()
+            .find(|btn| btn.label().as_deref() == Some(i18n::text(i18n::Key::TaskViewPlanBtn)))
+            .expect("TaskViewPlanBtn button");
+        view_plan_btn.emit_clicked();
+        let expected_plan = plan_file.canonicalize().unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_editor().test_document_path().as_deref() == Some(expected_plan.as_path())
+        });
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert_eq!(window.test_editor().test_cursor_line(), 4);
+
+        // 5. History entry for a live running session switches directly without relaunching.
+        let running_entry = SessionHistoryEntry {
+            format: 1,
+            session_id: "sess-l2".into(),
+            workspace: "studio".into(),
+            role: Role::L2Interactive,
+            engine: "primary".into(),
+            adapter: ProtocolKind::Acp,
+            external_session_id: None,
+            label: None,
+            title: "架构评审".into(),
+            model: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_001_000,
+            status: HistorySessionStatus::Running,
+            has_transcript: false,
+        };
+        window.test_activate_history_entry(running_entry);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert_eq!(window.active.borrow().as_deref(), Some("sess-l2"));
+
+        // 6. Overlapping saved transcript + initial ring events must NOT duplicate messages on click.
+        let dedup_view = chat::ChatSessionView::new(
+            &window.worker,
+            "sess-dedup".into(),
+            l2_dir.clone(),
+            home.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        let saved_json = chat::transcript::serialize_transcript(&[
+            chat::transcript::TranscriptEntry::User {
+                text: "只出现一次的问题".into(),
+            },
+            chat::transcript::TranscriptEntry::Assistant(Box::new(
+                chat::transcript::TranscriptAssistant {
+                    text: "只出现一次的回复".into(),
+                    thoughts: vec![],
+                    tools: vec![],
+                    approvals: vec![],
+                    blocks: vec![],
+                    status: TurnStatus::Completed,
+                    model: Some("m1".into()),
+                    usage: None,
+                },
+            )),
+        ]);
+        assert!(dedup_view.restore_from_transcript_json(&saved_json));
+        assert_eq!(dedup_view.user_bubble_count(), 1);
+        assert_eq!(dedup_view.restored_card_count(), 1);
+
+        dedup_view.apply_initial_events(vec![
+            HostSessionEvent::TurnSubmitted {
+                turn: TurnId(1),
+                text: "只出现一次的问题".into(),
+                origin: TurnOrigin::User,
+            },
+            HostSessionEvent::Agent(AgentEvent::TextDelta {
+                turn: TurnId(1),
+                item: ItemId(1),
+                text: "只出现一次的回复".into(),
+            }),
+            HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                turn: TurnId(1),
+                status: TurnStatus::Completed,
+                usage: None,
+                resolved_model: Some(anulus_core::agent::ModelId("m1".into())),
+            }),
+        ]);
+        assert_eq!(dedup_view.user_bubble_count(), 1);
+        assert_eq!(dedup_view.restored_card_count(), 1);
+        assert!(dedup_view.turn_card(TurnId(1)).is_none());
+        dedup_view.teardown();
+
+        let cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_undelivered_receipt_dismiss_persists_through_host() {
+    use anulus_core::{ReasonCode, Role, UndeliveredReceipt, guardrails::BriefVersion};
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        let data_dir = root.join("data");
+        for folder in [&home, &l1_dir, &l2_dir, &data_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let receipt = UndeliveredReceipt {
+            receipt_id: "rcpt-persist-1".into(),
+            workspace: "studio".into(),
+            caller_session_id: "sess-gone".into(),
+            job_id: "job-gone".into(),
+            batch_id: None,
+            role: Role::L3,
+            task_id: "TASK-DISMISS".into(),
+            brief_version: Some("v1".parse::<BriefVersion>().unwrap()),
+            status: "delivered".into(),
+            reason_code: ReasonCode::Ok,
+            engine: "primary".into(),
+            model: None,
+            report_path: None,
+            artifact_version: None,
+            execution_cwd: l2_dir.clone(),
+            summary: "待消单回执".into(),
+            envelope: "[ANULUS OUTCOME]".into(),
+            created_at: "2026-12-21T00:00:00+00:00".parse().unwrap(),
+        };
+        std::fs::write(
+            data_dir.join("undelivered_receipts.json"),
+            serde_json::to_vec(&vec![receipt]).unwrap(),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestDismissReceipt")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        // Re-bind worker host with explicit data_dir containing our seeded undelivered receipt.
+        let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                anulus_core::orchestrator::HostOptions::new(
+                    "test-host",
+                    std::path::PathBuf::from("/usr/bin/false"),
+                    root.to_path_buf(),
+                )
+                .with_data_dir(data_dir.clone()),
+            )
+            .unwrap(),
+        );
+        let ready = Rc::new(Cell::new(false));
+        window.worker.call(
+            move |state| {
+                state.host = Some(host);
+            },
+            {
+                let ready = ready.clone();
+                move |()| ready.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            ready.get()
+        });
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window
+                .test_overview()
+                .is_some_and(|ov| ov.undelivered_receipts.len() == 1)
+        });
+
+        let mut buttons = Vec::new();
+        collect_buttons_in_widget(window.tree.upcast_ref(), &mut buttons);
+        let dismiss_btn = buttons
+            .iter()
+            .find(|btn| btn.label().as_deref() == Some(i18n::text(i18n::Key::ReceiptDismissBtn)))
+            .expect("ReceiptDismissBtn");
+        dismiss_btn.emit_clicked();
+
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window
+                .test_overview()
+                .is_some_and(|ov| ov.undelivered_receipts.is_empty())
+        });
+        let stored: Vec<UndeliveredReceipt> = serde_json::from_slice(
+            &std::fs::read(data_dir.join("undelivered_receipts.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(stored.is_empty());
+
+        let cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_new_session_deprofiled_and_per_engine_control_preferences() {
+    use anulus_core::{
+        AccessMode, ProtocolKind, ProtocolSessionOverview, Role, SessionOverview,
+        WorkspaceOverview,
+        agent::{PermissionMode, SessionState},
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use libadwaita::prelude::*;
+    use std::{cell::Cell, os::unix::fs::PermissionsExt};
+
+    // 1. UiPrefsStore resolves XDG_DATA_HOME/anulus/ui-prefs.json with atomic 0o600 permissions.
+    let dir = tempfile::tempdir().unwrap();
+    let xdg_data = dir.path().join("xdg-data");
+    let launch_env = worker::LaunchEnv {
+        home: dir.path().join("home"),
+        cwd: dir.path().to_path_buf(),
+        current_exe: dir.path().join("anulus-gtk"),
+        anulus_cli: None,
+        anulus_skills: None,
+        anulus_data_dir: None,
+        xdg_data_home: Some(xdg_data.as_os_str().to_os_string()),
+        xdg_data_dirs: None,
+        xdg_config_home: None,
+        path: None,
+        isolated_test: true,
+    };
+    let prefs_path = prefs::resolve_ui_prefs_path(&launch_env, true).unwrap();
+    assert_eq!(prefs_path, xdg_data.join("anulus").join("ui-prefs.json"));
+
+    let store = prefs::UiPrefsStore::open_path(Some(prefs_path.clone()));
+    assert_eq!(store.path(), Some(prefs_path.as_path()));
+    store.set_last_manual_engine("beta");
+    store.save_engine_model("acp-mock", "sample-pro", Some("high"), false);
+    let file_mode = std::fs::metadata(&prefs_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(file_mode, 0o600, "ui-prefs.json must have 0o600 permissions");
+    let reloaded = prefs::UiPrefsStore::open_path(Some(prefs_path.clone()));
+    assert_eq!(reloaded.last_manual_engine().as_deref(), Some("beta"));
+    let engine_pref = reloaded.engine_controls("acp-mock").unwrap();
+    assert_eq!(engine_pref.model_id.as_deref(), Some("sample-pro"));
+    assert_eq!(engine_pref.thought_level_id.as_deref(), Some("high"));
+
+    run_on_test_gtk(move || {
+        install_test_css_once();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        let reports_dir = l2_dir.join("reports");
+        for folder in [&home, &l1_dir, &l2_dir, &reports_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mock = repo_root.join("crates/anulus-cli/tests/fixtures/mock_protocol_engine.py");
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.acp-mock]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {mock:?}, "acp", "desktop", "--cred-dir", {reports_dir:?}, "--model", "sample-v2"]
+
+[engines.beta]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{{ engine = "acp-mock" }}]
+code = [{{ engine = "beta" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestNewSessionPrefs")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        // 2. De-profiled New Session dialog: no Profile ComboRow, direct engine list, remembers last engine.
+        window.ui_prefs.set_last_manual_engine("beta");
+        let ws = WorkspaceOverview {
+            id: "studio".into(),
+            path: l2_dir.clone(),
+            role: Role::L2Interactive,
+            parent: None,
+        };
+        let dialog = window
+            .test_build_new_session_dialog(ws)
+            .expect("new session dialog");
+        let mut combos = Vec::new();
+        collect_combo_rows_in_widget(dialog.child().unwrap().upcast_ref(), &mut combos);
+        let titles: Vec<String> = combos.iter().map(|c| c.title().to_string()).collect();
+        assert!(
+            !titles.iter().any(|t| t == "画像"),
+            "New Session dialog must not contain Profile selector: {titles:?}"
+        );
+        let engine_combo = combos
+            .iter()
+            .find(|c| c.title() == i18n::text(i18n::Key::EngineLabel))
+            .expect("EngineLabel ComboRow");
+        let model = engine_combo
+            .model()
+            .unwrap()
+            .downcast::<gtk4::StringList>()
+            .unwrap();
+        let items: Vec<String> = (0..model.n_items())
+            .filter_map(|i| model.string(i).map(|s| s.to_string()))
+            .collect();
+        assert_eq!(items, vec!["acp-mock", "beta"]);
+        assert_eq!(
+            engine_combo.selected(),
+            1,
+            "last manually selected engine 'beta' must be preselected"
+        );
+
+        // 3. Per-engine control preference auto-restores for manual sessions and NEVER overrides dispatched jobs.
+        let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "prefs-test-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                ),
+            )
+            .unwrap(),
+        );
+        let mut req1 = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req1.stack_override.push(StackCandidate {
+            engine: "acp-mock".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid1 = host.open_session(req1).unwrap();
+        let mut req2 = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req2.stack_override.push(StackCandidate {
+            engine: "acp-mock".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid2 = host.open_session(req2).unwrap();
+        let mut req3 = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req3.stack_override.push(StackCandidate {
+            engine: "acp-mock".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid3 = host.open_session(req3).unwrap();
+
+        let worker = worker::Worker::new();
+        let attached = Rc::new(Cell::new(false));
+        worker.call(
+            {
+                let host = host.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let isolated_prefs = Rc::new(prefs::UiPrefsStore::open_path(Some(
+            root.join("isolated-ui-prefs.json"),
+        )));
+
+        // First manual session: user picks sample-pro + high -> persisted to isolated-ui-prefs.json (0o600).
+        let view1 = chat::ChatSessionView::new_with_init(
+            &worker,
+            chat::ChatSessionInit {
+                session_id: sid1.clone(),
+                engine: "acp-mock".into(),
+                cwd: l2_dir.clone(),
+                home: home.clone(),
+                job_id: None,
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: isolated_prefs.clone(),
+            },
+            chat::ChatSessionCallbacks::noop(),
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            view1.test_session_state() == SessionState::Ready
+                && view1.composer().model_label_text() == "sample-v2"
+        });
+        view1.select_model("sample-pro".into());
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            view1.composer().model_label_text() == "sample-pro"
+        });
+        view1.select_thought_level("high".into());
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            view1.composer().thought_label_text() == "high"
+        });
+        let saved = isolated_prefs.engine_controls("acp-mock").unwrap();
+        assert_eq!(saved.model_id.as_deref(), Some("sample-pro"));
+        assert_eq!(saved.thought_level_id.as_deref(), Some("high"));
+        let mode = std::fs::metadata(root.join("isolated-ui-prefs.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Second manual session on same engine: automatically restores sample-pro + high on Ready!
+        let view2 = chat::ChatSessionView::new_with_init(
+            &worker,
+            chat::ChatSessionInit {
+                session_id: sid2.clone(),
+                engine: "acp-mock".into(),
+                cwd: l2_dir.clone(),
+                home: home.clone(),
+                job_id: None,
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: isolated_prefs.clone(),
+            },
+            chat::ChatSessionCallbacks::noop(),
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            view2.composer().model_label_text() == "sample-pro"
+                && view2.composer().thought_label_text() == "high"
+        });
+
+        // Dispatched job session (job_id.is_some()) MUST NOT have its model/thought overwritten!
+        let view3 = chat::ChatSessionView::new_with_init(
+            &worker,
+            chat::ChatSessionInit {
+                session_id: sid3.clone(),
+                engine: "acp-mock".into(),
+                cwd: l2_dir.clone(),
+                home: home.clone(),
+                job_id: Some("job-dispatched-1".into()),
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: isolated_prefs.clone(),
+            },
+            chat::ChatSessionCallbacks::noop(),
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            view3.test_session_state() == SessionState::Ready
+                && view3.composer().model_label_text() == "sample-v2"
+        });
+        // Sync overview confirming job_id and pump to ensure no delayed restore fires.
+        view3.sync_overview(&SessionOverview {
+            session_id: sid3.clone(),
+            label: None,
+            title: None,
+            brief_version: Some("v1".into()),
+            role: Role::L3,
+            workspace: "studio".into(),
+            cwd: l2_dir.clone(),
+            engine: "acp-mock".into(),
+            model: Some("sample-v2".into()),
+            requested_model: None,
+            job_id: Some("job-dispatched-1".into()),
+            task_id: Some("TASK-1".into()),
+            governance_workspace: Some("studio".into()),
+            parent_session_id: Some(sid1.clone()),
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state: SessionState::Ready,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::Interactive,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: host.session_controls(&sid3).unwrap_or_default(),
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: None,
+                exit: None,
+            },
+        });
+        pump_gtk_for(std::time::Duration::from_millis(160));
+        assert_eq!(view3.composer().model_label_text(), "sample-v2");
+        assert_eq!(view3.composer().thought_label_text(), "medium");
+
+        view1.teardown();
+        view2.teardown();
+        view3.teardown();
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        let win_cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let win_cleared = win_cleared.clone();
+            move |()| win_cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get() && win_cleared.get()
+        });
+        drop(host);
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_interleaved_turn_blocks_plan_checklist_subagent_and_v1_transcript() {
+    use anulus_core::{
+        HostSessionEvent,
+        agent::{
+            AgentEvent, ApprovalDisposition, ApprovalId, ApprovalOption, ApprovalOptionKind,
+            ApprovalRequest, ItemId, PlanEntry, PlanEntryStatus, ReplayedEntry, ReplayedEntryKind,
+            StructuredContent, SubagentInfo, ToolUpdate, TurnId, TurnStatus,
+        },
+    };
+    use chat::{
+        cards::{ToolStatusTone, localize_tool_status},
+        transcript::{
+            TranscriptBlock, TranscriptEntry, deserialize_transcript, serialize_transcript,
+            transcript_is_truncated,
+        },
+    };
+
+    // 1. ToolStatusLocalizer coverage.
+    assert_eq!(localize_tool_status("completed").label, "已完成");
+    assert_eq!(localize_tool_status("in_progress").tone, ToolStatusTone::Running);
+    assert_eq!(localize_tool_status("pending").label, "待执行");
+    assert_eq!(localize_tool_status("failed").tone, ToolStatusTone::Error);
+    assert_eq!(localize_tool_status("declined").label, "已拒绝");
+    assert_eq!(localize_tool_status("cancelled").label, "已停止");
+    assert_eq!(localize_tool_status("timeout").label, "已超时");
+    assert_eq!(localize_tool_status("expired").label, "已过期");
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+
+        // 2. Interleaved sequence: Thought -> Tool -> Text(item1) -> Subagent -> Approval(AllowAlways only) -> Text(item2).
+        let card = chat::cards::AssistantTurnCard::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            560.0,
+            Rc::new(|_| {}),
+            Rc::new(|_, _| {}),
+        );
+
+        card.append_thought(ItemId(1), "先梳理依赖关系");
+        let trace = card.trace_group().expect("initial trace group");
+        assert_eq!(trace.step_count(), 1);
+        assert!(
+            !trace.shows_group_header(),
+            "single-step TraceGroup must omit redundant group header"
+        );
+
+        card.upsert_tool(&ToolUpdate {
+            turn: TurnId(1),
+            item: ItemId(2),
+            kind: Some("command".into()),
+            title: Some("cargo test --workspace".into()),
+            status: Some("in_progress".into()),
+            structured_content: Vec::new(),
+            content: vec!["running...".into()],
+            subagent: None,
+        });
+        assert_eq!(trace.step_count(), 2);
+        assert!(trace.shows_group_header());
+        assert!(trace.is_expanded());
+        assert!(
+            trace.summary_text().contains("正在执行：cargo test --workspace"),
+            "active multi-step TraceGroup should display latest step: {}",
+            trace.summary_text()
+        );
+
+        // First text segment auto-collapses the preceding multi-step TraceGroup!
+        card.append_text_item(ItemId(10), "第一段结论。");
+        assert!(!trace.is_expanded());
+        assert_eq!(trace.summary_text(), "已完成 2 步");
+
+        // Subagent tool update renders standalone SubagentCard (not inside TraceGroup).
+        card.upsert_tool(&ToolUpdate {
+            turn: TurnId(1),
+            item: ItemId(3),
+            kind: Some("other".into()),
+            title: Some("invoke_subagent".into()),
+            status: Some("completed".into()),
+            structured_content: vec![StructuredContent("\"review ok\"".into())],
+            content: Vec::new(),
+            subagent: Some(SubagentInfo {
+                action: "invoke_subagent".into(),
+                role: Some("Code Reviewer".into()),
+                agent_type: Some("research".into()),
+                agent_id: Some("sub-1".into()),
+                prompt: Some("检查边界条件".into()),
+                agent_status: Some("completed".into()),
+            }),
+        });
+        let subagents = card.subagent_cards();
+        assert_eq!(subagents.len(), 1);
+        assert_eq!(subagents[0].title_text(), "Code Reviewer");
+        assert_eq!(subagents[0].status_text(), "已完成");
+        assert_eq!(subagents[0].prompt_text(), "检查边界条件");
+        assert_eq!(subagents[0].output_text(), "review ok");
+        assert!(!subagents[0].is_expanded());
+        subagents[0].toggle_button().emit_clicked();
+        assert!(subagents[0].is_expanded());
+
+        // Approval offering AllowAlways + RejectOnce only (no AllowOnce) + Expired resolution.
+        card.add_approval(&ApprovalRequest {
+            id: ApprovalId(44),
+            turn: TurnId(1),
+            item: None,
+            title: Some("apply patch".into()),
+            options: vec![
+                ApprovalOption {
+                    kind: ApprovalOptionKind::AllowAlways,
+                    label: "Always".into(),
+                },
+                ApprovalOption {
+                    kind: ApprovalOptionKind::RejectOnce,
+                    label: "Deny".into(),
+                },
+            ],
+        });
+        let appr = card.approval_row(ApprovalId(44)).expect("approval row");
+        assert!(!appr.offers_allow_once());
+        assert!(appr.offers_allow_always());
+        assert_eq!(appr.buttons().len(), 2);
+        assert!(card.resolve_approval(ApprovalId(44), ApprovalDisposition::Expired));
+        assert!(appr.label_text().contains("已过期"));
+
+        // Second text segment with distinct ItemId stays separated from ItemId(10).
+        card.append_text_item(ItemId(20), "第二段结论。");
+        assert_eq!(
+            card.block_kinds(),
+            vec!["trace", "text", "subagent", "approval", "text"]
+        );
+        let segs = card.text_segments();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].text(), "第一段结论。");
+        assert_eq!(segs[1].text(), "第二段结论。");
+
+        card.finalize(TurnStatus::Completed, Some("model-x"), None);
+
+        // 3. Respect manual toggle on TraceGroup (user expands/toggles -> TextDelta/finalize must NOT collapse).
+        let manual_card = chat::cards::AssistantTurnCard::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            560.0,
+            Rc::new(|_| {}),
+            Rc::new(|_, _| {}),
+        );
+        manual_card.append_thought(ItemId(1), "思考一");
+        manual_card.upsert_tool(&ToolUpdate {
+            turn: TurnId(2),
+            item: ItemId(2),
+            kind: Some("command".into()),
+            title: Some("ls".into()),
+            status: Some("completed".into()),
+            structured_content: Vec::new(),
+            content: Vec::new(),
+            subagent: None,
+        });
+        let manual_trace = manual_card.trace_groups()[0].clone();
+        // User collapses then re-expands manually -> user_toggled == true, expanded == true.
+        manual_trace.toggle_button().emit_clicked();
+        assert!(!manual_trace.is_expanded());
+        manual_trace.toggle_button().emit_clicked();
+        assert!(manual_trace.is_expanded());
+        manual_card.append_text_item(ItemId(30), "正文到达后保持手动展开");
+        manual_card.finalize(TurnStatus::Completed, None, None);
+        assert!(
+            manual_trace.is_expanded(),
+            "manual TraceGroup toggle must be respected on text arrival and finalize"
+        );
+        manual_card.teardown();
+
+        // 4. Transcript v1 compatibility: interleaved round-trip preserves exact block order & subagent,
+        //    legacy flat JSON loads cleanly, and truncated: true shows top notice banner.
+        let snap = card.snapshot();
+        let encoded = serialize_transcript(&[TranscriptEntry::Assistant(Box::new(snap))]);
+        let decoded = deserialize_transcript(&encoded);
+        assert_eq!(decoded.len(), 1);
+        let TranscriptEntry::Assistant(restored_item) = &decoded[0] else {
+            panic!("expected assistant transcript entry");
+        };
+        assert_eq!(restored_item.blocks.len(), 6);
+        assert!(matches!(restored_item.blocks[0], TranscriptBlock::Thought { .. }));
+        assert!(matches!(
+            &restored_item.blocks[1],
+            TranscriptBlock::Tool(tool) if tool.subagent.is_none()
+        ));
+        assert!(matches!(
+            &restored_item.blocks[2],
+            TranscriptBlock::Text { text, .. } if text == "第一段结论。"
+        ));
+        assert!(matches!(
+            &restored_item.blocks[3],
+            TranscriptBlock::Tool(tool) if tool.subagent.is_some()
+        ));
+        assert!(matches!(restored_item.blocks[4], TranscriptBlock::Approval(_)));
+        assert!(matches!(
+            &restored_item.blocks[5],
+            TranscriptBlock::Text { text, .. } if text == "第二段结论。"
+        ));
+        let replayed_card = chat::cards::AssistantTurnCard::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            560.0,
+            Rc::new(|_| {}),
+            Rc::new(|_, _| {}),
+        );
+        replayed_card.populate_from_transcript(restored_item);
+        assert_eq!(
+            replayed_card.block_kinds(),
+            vec!["trace", "text", "subagent", "approval", "text"]
+        );
+        replayed_card.teardown();
+        card.teardown();
+
+        let legacy_flat_truncated = r#"{
+            "version": 1,
+            "truncated": true,
+            "entries": [
+                {
+                    "kind": "assistant",
+                    "text": "旧版平铺正文",
+                    "thoughts": ["旧版思考"],
+                    "tools": [{"title": "old_tool", "kind": "command", "status": "completed", "output": "ok"}],
+                    "approvals": [{"title": "old_cmd", "disposition": "allowed"}],
+                    "status": "completed"
+                }
+            ]
+        }"#;
+        assert!(transcript_is_truncated(legacy_flat_truncated));
+        let legacy_entries = deserialize_transcript(legacy_flat_truncated);
+        assert_eq!(legacy_entries.len(), 1);
+
+        // 5. ChatSessionView: PlanUpdated checklist bar (with redaction & empty hide), truncated banner,
+        //    and ReplayedEntry.subagent rendering.
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-plan-subagent".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        assert!(!view.truncated_strip_visible());
+        assert!(view.restore_from_transcript_json(legacy_flat_truncated));
+        assert!(view.truncated_strip_visible());
+
+        assert!(!view.plan_bar().is_visible());
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::PlanUpdated {
+            turn: TurnId(5),
+            explanation: Some("验证令牌 Authorization: Bearer secret-plan-token".into()),
+            entries: vec![
+                PlanEntry {
+                    content: "步骤一：完成检查".into(),
+                    status: PlanEntryStatus::Completed,
+                },
+                PlanEntry {
+                    content: "步骤二：核对 api_key=sk-supersecret123".into(),
+                    status: PlanEntryStatus::InProgress,
+                },
+                PlanEntry {
+                    content: "步骤三：跳过旧项".into(),
+                    status: PlanEntryStatus::Skipped,
+                },
+            ],
+        }));
+        assert!(view.plan_bar().is_visible());
+        assert_eq!(view.plan_bar().count_text(), "1/3");
+        assert_eq!(view.plan_bar().step_count(), 3);
+        assert!(!view.plan_bar().explanation_text().contains("secret-plan-token"));
+        assert!(
+            view.plan_bar()
+                .step_texts()
+                .iter()
+                .all(|text| !text.contains("sk-supersecret123"))
+        );
+        assert!(view.plan_bar().current_step_text().contains("步骤二"));
+        assert!(!view.plan_bar().is_expanded());
+        view.plan_bar().toggle_button().emit_clicked();
+        assert!(view.plan_bar().is_expanded());
+
+        // Empty plan hides bar.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::PlanUpdated {
+            turn: TurnId(5),
+            explanation: None,
+            entries: Vec::new(),
+        }));
+        assert!(!view.plan_bar().is_visible());
+
+        // Live ToolUpdate.subagent redacts credentials before displaying.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ToolUpdated(
+            ToolUpdate {
+                turn: TurnId(6),
+                item: ItemId(99),
+                kind: Some("other".into()),
+                title: Some("invoke_subagent".into()),
+                status: Some("running".into()),
+                structured_content: Vec::new(),
+                content: vec!["Bearer subagent-leak-token".into()],
+                subagent: Some(SubagentInfo {
+                    action: "invoke_subagent".into(),
+                    role: Some("Explorer".into()),
+                    agent_type: Some("research".into()),
+                    agent_id: None,
+                    prompt: Some("inspect password=my-secret-pass".into()),
+                    agent_status: Some("running".into()),
+                }),
+            },
+        )));
+        let live_card = view.turn_card(TurnId(6)).expect("live turn card");
+        let live_sub = live_card.subagent_cards();
+        assert_eq!(live_sub.len(), 1);
+        assert!(!live_sub[0].prompt_text().contains("my-secret-pass"));
+        assert!(!live_sub[0].output_text().contains("subagent-leak-token"));
+        view.teardown();
+
+        // ReplayedEntry.subagent renders standalone SubagentCard on replay.
+        let replay_view = chat::ChatSessionView::new(
+            &worker,
+            "sess-replay-sub".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        assert!(replay_view.apply_acp_replay(&[
+            ReplayedEntry {
+                kind: ReplayedEntryKind::Tool,
+                id: "sub-replay-1".into(),
+                text: None,
+                tool_kind: Some("other".into()),
+                title: Some("invoke_subagent".into()),
+                status: Some("completed".into()),
+                content: vec!["replay result".into()],
+                subagent: Some(SubagentInfo {
+                    action: "invoke_subagent".into(),
+                    role: Some("Verifier".into()),
+                    agent_type: Some("research".into()),
+                    agent_id: Some("agent-7".into()),
+                    prompt: Some("verify token=secret-replay-val".into()),
+                    agent_status: Some("completed".into()),
+                }),
+            },
+        ]));
+        let restored = replay_view.restored_cards();
+        assert_eq!(restored.len(), 1);
+        let replayed_subs = restored[0].subagent_cards();
+        assert_eq!(replayed_subs.len(), 1);
+        assert_eq!(replayed_subs[0].title_text(), "Verifier");
+        assert!(!replayed_subs[0].prompt_text().contains("secret-replay-val"));
+        replay_view.teardown();
+    });
+}
+
+#[test]
+fn xvfb_sticky_bottom_error_detail_dispatched_retry_guard_and_clipboard_paste() {
+    use anulus_core::{
+        HostSessionEvent,
+        agent::{AgentEvent, ErrorCode, ExitOutcome, RuntimeError},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. TimelineBottomTracking state machine: growth & collapse keep sticky, scroll-up disengages, bottom/force re-engages.
+    let mut tracker = chat::session_view::TimelineBottomTracking::default();
+    assert!(tracker.is_sticky());
+    tracker.on_programmatic_scroll(600.0, 1000.0);
+    // Streaming grows upper from 1000 -> 1400 while val stays 600: must remain sticky!
+    tracker.on_value_changed(600.0, 400.0, 1400.0);
+    assert!(tracker.is_sticky());
+    tracker.on_programmatic_scroll(1000.0, 1400.0);
+    // Collapsing a TraceGroup shrinks upper from 1400 -> 1100 and clamps val to 700 (700 + 400 == 1100): must remain sticky!
+    tracker.on_value_changed(700.0, 400.0, 1100.0);
+    assert!(tracker.is_sticky());
+    // User actively scrolls upward from 700 -> 200 away from bottom: disengages sticky!
+    tracker.on_value_changed(200.0, 400.0, 1100.0);
+    assert!(!tracker.is_sticky());
+    // User scrolls back to bottom: re-engages sticky!
+    tracker.on_value_changed(700.0, 400.0, 1100.0);
+    assert!(tracker.is_sticky());
+    tracker.on_value_changed(100.0, 400.0, 1100.0);
+    assert!(!tracker.is_sticky());
+    tracker.on_force_bottom();
+    assert!(tracker.is_sticky());
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+
+        // 2. Inline sanitized detail in error banner + tooltip + dispatched subsession retry guard.
+        let dispatched_view = chat::ChatSessionView::new_with_init(
+            &worker,
+            chat::ChatSessionInit {
+                session_id: "sess-job-child".into(),
+                engine: "primary".into(),
+                cwd: dir.path().to_path_buf(),
+                home: dir.path().to_path_buf(),
+                job_id: Some("job-99".into()),
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: Rc::new(prefs::UiPrefsStore::in_memory()),
+            },
+            chat::ChatSessionCallbacks::noop(),
+        );
+        let detailed_err = RuntimeError::new(ErrorCode::TransportClosed, "turn")
+            .with_detail("Upstream 429 quota exceeded: Bearer sk-secret-token-xyz");
+        dispatched_view.apply_event(HostSessionEvent::Agent(AgentEvent::Error(detailed_err)));
+        assert!(dispatched_view.error_banner_visible());
+        let banner_text = dispatched_view.error_banner_text();
+        assert!(
+            banner_text.contains("Upstream 429 quota exceeded"),
+            "error banner should surface compact inline detail: {banner_text}"
+        );
+        assert!(
+            !banner_text.contains("sk-secret-token-xyz"),
+            "error banner leaked credential: {banner_text}"
+        );
+        assert!(
+            dispatched_view
+                .error_banner_tooltip()
+                .is_some_and(|tip| tip.contains("Upstream 429") && !tip.contains("sk-secret-token-xyz"))
+        );
+        // Dispatched job sessions MUST NOT expose Retry Connect in error banner or exited bar!
+        assert!(!dispatched_view.retry_banner_button().is_visible());
+        dispatched_view.apply_event(HostSessionEvent::Agent(AgentEvent::Exited(ExitOutcome {
+            code: Some(1),
+            signal: None,
+            requested: false,
+            group_reaped: true,
+        })));
+        assert!(dispatched_view.exited_bar_visible());
+        assert!(!dispatched_view.retry_exited_button().is_visible());
+        assert!(!dispatched_view.resume_button_visible());
+        dispatched_view.teardown();
+
+        // Manual session abnormal exit retains Retry Connect.
+        let manual_view = chat::ChatSessionView::new(
+            &worker,
+            "sess-manual-exit".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        manual_view.apply_event(HostSessionEvent::Agent(AgentEvent::Exited(ExitOutcome {
+            code: Some(1),
+            signal: None,
+            requested: false,
+            group_reaped: true,
+        })));
+        assert!(manual_view.exited_bar_visible());
+        assert!(manual_view.retry_exited_button().is_visible());
+        manual_view.teardown();
+
+        // 3. ChatComposer clipboard paste: FileList, Texture (0o600 PNG), and plain text passthrough.
+        let composer = chat::composer::ChatComposer::new(chat::composer::ComposerCallbacks::basic(
+            Rc::new(|_| {}),
+            Rc::new(|| {}),
+        ));
+        let win = gtk4::Window::builder()
+            .default_width(600)
+            .default_height(200)
+            .child(&composer.widget)
+            .build();
+        win.present();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        // 3a. Texture saved to private temp dir (0o700 dir, 0o600 PNG file) & path quoted into composer.
+        let pixels = glib::Bytes::from_owned(vec![255u8; 4 * 2 * 2]);
+        let texture = gtk4::gdk::MemoryTexture::new(
+            2,
+            2,
+            gtk4::gdk::MemoryFormat::R8g8b8a8,
+            &pixels,
+            8,
+        );
+        let pasted_path = composer
+            .insert_pasted_texture(texture.upcast_ref(), dir.path())
+            .expect("save pasted texture");
+        assert!(pasted_path.is_file());
+        let file_mode = std::fs::metadata(&pasted_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "pasted PNG must be 0o600");
+        let parent_mode = std::fs::metadata(pasted_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o700, "pasted image dir must be 0o700");
+        assert!(composer.text().contains(pasted_path.to_str().unwrap()));
+
+        // 3b. Clipboard FileList paste inserts shell-quoted path.
+        composer.input_view.buffer().set_text("");
+        let clipboard = composer.input_view.clipboard();
+        let files =
+            gtk4::gdk::FileList::from_array(&[gio::File::for_path("/tmp/clip ' file.md")]);
+        clipboard.set(&files);
+        assert!(composer.paste_from_clipboard(&clipboard));
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            !composer.text().is_empty()
+        });
+        assert_eq!(
+            shell_words::split(&composer.text()).unwrap(),
+            ["/tmp/clip ' file.md"]
+        );
+
+        // 3c. Plain text clipboard returns false so native GTK paste handles text without regression.
+        clipboard.set_text("普通粘贴文本");
+        assert!(!composer.paste_from_clipboard(&clipboard));
+
+        win.close();
+    });
 }

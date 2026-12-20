@@ -364,9 +364,11 @@ class Desktop:
         env["HOME"] = str(root / "home")
         env["TMPDIR"] = str(root / "runtime")
         env["ANULUS_DATA_DIR"] = str(root / "data")
+        env["XDG_DATA_HOME"] = str(root / "xdg-data")
         (root / "home").mkdir(exist_ok=True)
         (root / "runtime").mkdir(exist_ok=True)
         (root / "data").mkdir(exist_ok=True)
+        (root / "xdg-data").mkdir(exist_ok=True)
         env["ANULUS_CLI"] = str(self.cli)
         env["ANULUS_SKILLS"] = str(REPO / "workflow/skills")
         mock_script = root / "mock_protocol_engine.py"
@@ -556,8 +558,8 @@ class Desktop:
 
 
 def install_default_editor(root):
-    desktop_files = Path(os.environ["XDG_DATA_HOME"]) / "applications"
-    desktop_files.mkdir(exist_ok=True)
+    desktop_files = root / "xdg-data" / "applications"
+    desktop_files.mkdir(parents=True, exist_ok=True)
     desktop = desktop_files / "anulus-test-editor.desktop"
     desktop.write_text(
         "[Desktop Entry]\nType=Application\nName=Offline editor\n"
@@ -715,18 +717,18 @@ def assert_chat_code_card_unclipped(path, scheme):
     )
 
 
-def open_named_l2(desktop, add_x, add_y, label, expected_workspace, engine_steps=0, perm_steps=0):
+def open_named_l2(desktop, add_x, add_y, label, expected_workspace, engine_index=None, perm_steps=0):
     before = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L2_INTERACTIVE")}
     desktop.click(add_x, add_y)
-    desktop.click(640, 298)
+    desktop.click(640, 325)
     desktop.type(label)
-    if engine_steps:
-        desktop.click(740, 406)
-        desktop.key(*(["Down"] * engine_steps), "Return")
+    if engine_index is not None:
+        desktop.click(740, 379)
+        desktop.key(*(["Up"] * 6), *(["Down"] * engine_index), "Return")
     if perm_steps:
-        desktop.click(740, 568)
+        desktop.click(740, 541)
         desktop.key(*(["Down"] * perm_steps), "Return")
-    desktop.click(835, 200)
+    desktop.click(835, 227)
     info = wait(
         lambda: next(
             (row for row in desktop.creds("L2_INTERACTIVE")
@@ -825,7 +827,7 @@ def run_handoff(desktop, scheme):
     )
     assert declined["ok"] and declined["status"] == "awaiting_approval", declined
     desktop.pause()
-    click(104, 112)
+    click(104, 130)
     wait(
         lambda: any(
             row["job_id"] == declined["job_id"] and row["status"] == "complete"
@@ -842,7 +844,7 @@ def run_handoff(desktop, scheme):
     )
     assert pending["ok"] and pending["status"] == "awaiting_approval", pending
     desktop.pause()
-    click(49, 112)
+    click(49, 130)
     handoff = wait(lambda: next(desktop.creds("L2_HANDOFF"), None), "L2_HANDOFF did not start")
     wait(lambda: desktop.ready(handoff), "L2_HANDOFF did not become ready")
 
@@ -862,14 +864,14 @@ def run_handoff(desktop, scheme):
     )
     assert l3["ok"] and l3["status"] == "awaiting_approval", l3
     desktop.pause()
-    click(49, 112)
+    click(49, 130)
     l3_cred = wait(lambda: next(desktop.creds("L3"), None), "handoff child L3 did not start")
     l3_ready = wait(lambda: desktop.ready(l3_cred), "handoff child L3 did not become ready")
     assert "target-repo-handoff-" in l3_ready["cwd"], l3_ready
 
-    # 4. Click outbound handoff shortcut under origin -> switches to L2_HANDOFF (target cwd).
+    # 4. Flat sidebar places L2_HANDOFF directly under target (below target-fg) -> click to switch.
     desktop.pause()
-    click(110, 280)
+    click(110, 352)
     desktop.pause()
     click(1020, 140)
     click(1130, 26)
@@ -899,18 +901,17 @@ def run_handoff(desktop, scheme):
     print(f"{scheme}: structured handoff confirmation, target fg preserved, shortcut jump and return", flush=True)
 
 
-def launch_override(desktop, role, force, engine, expected, label=None):
+def launch_override(desktop, role, force, engine_index, expected, label=None):
     before = {info["ANULUS_SESSION_ID"] for info in desktop.creds(role)}
     desktop.click(250, 108)
     if label:
-        desktop.click(640, 298)
+        desktop.click(640, 325)
         desktop.type(label)
-    if engine:
-        desktop.click(740, 406)
-        desktop.key(*(["Down"] * engine), "Return")
-    desktop.click(740, 514)
+    desktop.click(740, 379)
+    desktop.key(*(["Up"] * 6), *(["Down"] * engine_index), "Return")
+    desktop.click(740, 487)
     desktop.key(*(["Down"] * force), "Return")
-    desktop.click(835, 200)
+    desktop.click(835, 227)
     child = wait(
         lambda: next((info for info in desktop.creds(role)
                       if info["ANULUS_SESSION_ID"] not in before), None),
@@ -930,7 +931,7 @@ def run_chat_v2(root, scheme, output):
         click, key = desktop.click, desktop.key
 
         # 1. Create L2 session with Permission = AutoApprove (option index 2 in New Session dialog).
-        session = open_named_l2(desktop, 250, 252, "controls-l2", "studio", perm_steps=2)
+        session = open_named_l2(desktop, 250, 192, "controls-l2", "studio", perm_steps=2)
         row = desktop.session_row(session)
         assert row and row["protocol"]["permission_mode"] == "auto_approve", row
         assert row["protocol"]["access_mode"] == "write", row
@@ -1055,24 +1056,30 @@ def run_chat_v2(root, scheme, output):
     finally:
         desktop.close()
 
-    # Verify transcript.json persisted across shutdown.
+    # Verify transcript.json and per-engine ui-prefs.json persisted across shutdown.
     saved_sid = session["ANULUS_SESSION_ID"]
     old_bus = session["ANULUS_BUS_ADDR"]
     transcript_path = root / "data/sessions" / saved_sid / "transcript.json"
     assert transcript_path.is_file(), f"transcript.json missing at {transcript_path}"
     assert "QUEUED_ONE" in transcript_path.read_text(encoding="utf-8")
+    prefs_path = root / "xdg-data/anulus/ui-prefs.json"
+    assert prefs_path.is_file(), f"ui-prefs.json missing at {prefs_path}"
+    prefs_data = json.loads(prefs_path.read_text(encoding="utf-8"))
+    assert prefs_data.get("last_manual_engine") == "acp-mock", prefs_data
+    assert prefs_data.get("engines", {}).get("acp-mock", {}).get("model_id") == "sample-pro", prefs_data
+    assert prefs_data.get("engines", {}).get("acp-mock", {}).get("thought_level_id") == "high", prefs_data
 
     # 6. Restart app with same ANULUS_DATA_DIR -> open left-sidebar History Popover -> resume same session_id in-place!
     restarted = Desktop(root, scheme, output, reuse_root=True)
     try:
         click, key = restarted.click, restarted.key
         # Click history icon button beside `studio` workspace row.
-        click(218, 252)
+        click(218, 192)
         time.sleep(0.45)
         if scheme == "light":
             restarted.capture("chat-history-popover-light.png", include_popups=True)
-        # Click first history entry inside bottom Popover (below y=268, centered around x=218, y=322).
-        click(218, 322)
+        # Click first history entry inside bottom Popover (below y=208, centered around x=218, y=262).
+        click(218, 262)
         resumed = wait(
             lambda: next(
                 (row for row in restarted.creds(session=saved_sid)
@@ -1084,8 +1091,10 @@ def run_chat_v2(root, scheme, output):
         wait(lambda: restarted.ready(resumed), "resumed history session did not become ready")
         wait(
             lambda: (r := restarted.session_row(resumed, session_id=saved_sid))
-            and r["protocol"]["state"] == "ready",
-            "resumed history session did not reach Ready",
+            and r["protocol"]["state"] == "ready"
+            and r["protocol"]["controls"]["current_model_id"] == "sample-pro"
+            and r["protocol"]["controls"]["current_thought_level_id"] == "high",
+            "resumed history session did not reach Ready and restore per-engine model/thought preferences",
         )
         restarted.send_chat("AFTER_RESTART")
         wait(
@@ -1095,20 +1104,23 @@ def run_chat_v2(root, scheme, output):
 
         # 7. Connection failure humanized error banner + Retry recovery (light mode).
         if scheme == "light":
-            # Open new session on `studio` choosing `flaky-mock` (3rd engine: acp-mock=1, codex-mock=2, flaky-mock=3).
+            # Open new session on `studio` choosing `flaky-mock` (index 2: acp-mock=0, codex-mock=1, flaky-mock=2).
             before_ids = {info["ANULUS_SESSION_ID"] for info in restarted.creds("L2_INTERACTIVE")}
-            click(250, 252)
-            click(640, 298)
+            click(250, 192)
+            click(640, 325)
             restarted.type("retry-l2")
-            click(740, 406)
-            key("Down", "Down", "Down", "Return")
-            click(835, 200)
+            click(740, 379)
+            key("Up", "Up", "Up", "Up", "Down", "Down", "Return")
+            click(835, 227)
             wait(lambda: (root / "flaky.once").exists(), "flaky-mock did not execute its fail-once attempt")
             time.sleep(0.8)
             restarted.capture("chat-error-retry-light.png")
-            # Click '重试连接' button inside error banner (right side of top error banner, x~848, y~72).
-            for rx in (848, 862, 834):
-                click(rx, 72)
+            # Click '重试连接' button inside error banner (right side of top error banner, x~848, y~78).
+            for ry in (78, 72, 84):
+                for rx in (848, 862, 834):
+                    click(rx, ry)
+                    if any(info["ANULUS_SESSION_ID"] not in before_ids for info in restarted.creds("L2_INTERACTIVE")):
+                        break
                 if any(info["ANULUS_SESSION_ID"] not in before_ids for info in restarted.creds("L2_INTERACTIVE")):
                     break
             recovered = wait(
@@ -1145,12 +1157,12 @@ def run(desktop, scheme):
         desktop.capture("welcome-light.png")
 
     # 1. Create named L2 session.
-    click(250, 252)
-    click(640, 298)
+    click(250, 192)
+    click(640, 325)
     desktop.type("custom-l2")
     if scheme == "light":
         desktop.capture("new-session.png")
-    click(835, 200)
+    click(835, 227)
     parent = wait(lambda: next(desktop.creds("L2_INTERACTIVE"), None), "session did not open")
     process = wait(lambda: desktop.ready(parent), "session did not become ready")
     assert process["proxy"] is None
@@ -1292,12 +1304,12 @@ def run(desktop, scheme):
     )
     print(f"{scheme}: composer Stop cancels active turn and keeps session alive", flush=True)
 
-    # 7. L2 -> L3 dispatch confirmation, parallel batch 1/2, automatic receipt, gap_blocked, L2 <-> L3 jump.
+    # 7. L2 -> L3 dispatch confirmation, parallel batch 1/2 under L3 workspace, automatic receipt, gap_blocked, L2 <-> L3 jump.
     first = desktop.dispatch(parent, "a")
     second = desktop.dispatch(parent, "b")
     desktop.pause()
-    click(49, 112)
-    click(49, 112)
+    click(49, 130)
+    click(49, 130)
     a = wait(lambda: next(desktop.creds(session=first["session_id"]), None), "first dispatch not approved")
     b = wait(lambda: next(desktop.creds(session=second["session_id"]), None), "second dispatch not approved")
     wait(lambda: desktop.ready(a) and desktop.ready(b), "dispatched sessions did not start")
@@ -1323,8 +1335,8 @@ def run(desktop, scheme):
     )
     assert gap["ok"], gap
     desktop.pause()
-    click(65, 326)  # Expand batch 1/2 in sidebar.
-    click(110, 360)  # Select child b (live gap_blocked child in batch).
+    click(65, 362)  # Expand parallel batch 1/2 under L3 workspace `studio/sample`.
+    click(110, 430)  # Select child b (live gap_blocked child in batch).
     desktop.pause()
     click(1020, 74)  # Open src.rs inside checkout/b.
     click(1130, 26)
@@ -1370,14 +1382,14 @@ def run(desktop, scheme):
         assert settings["engines"]["acp-mock"]["default_family"] == "sample"
         print("light: dual-page settings, discovered CLI add, and joint atomic save passed", flush=True)
 
-        # Verify hot-refreshed New Session dialog immediately offers newly added `omp` (4th engine) without restart!
+        # Verify hot-refreshed New Session dialog immediately offers newly added `omp` (index 3) without restart!
         before_omp = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L1")}
         click(250, 108)
-        click(640, 298)
+        click(640, 325)
         desktop.type("hot-omp")
-        click(740, 406)
-        key("Down", "Down", "Down", "Down", "Return")
-        click(835, 200)
+        click(740, 379)
+        key("Up", "Up", "Up", "Up", "Down", "Down", "Down", "Return")
+        click(835, 227)
         omp_sess = wait(
             lambda: next(
                 (row for row in desktop.creds("L1") if row["ANULUS_SESSION_ID"] not in before_omp),
@@ -1416,8 +1428,8 @@ def run(desktop, scheme):
         print("light: statistics family drill-down and JSON, CSV, Markdown exports", flush=True)
         key("Escape")
 
-        launch_override(desktop, "L1", force=1, engine=0, expected="http://127.0.0.1:9", label="proxy-on")
-        launch_override(desktop, "L1", force=2, engine=1, expected=None, label="proxy-off")
+        launch_override(desktop, "L1", force=1, engine_index=0, expected="http://127.0.0.1:9", label="proxy-on")
+        launch_override(desktop, "L1", force=2, engine_index=1, expected=None, label="proxy-off")
         print("light: follow rules, force proxy on, force proxy off", flush=True)
 
         hot = desktop.rpc(
@@ -1483,11 +1495,11 @@ def run_settings_only(desktop, scheme):
         assert settings["engines"]["acp-mock"]["default_family"] == "sample"
         before_omp = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L1")}
         click(250, 108)
-        click(640, 298)
+        click(640, 325)
         desktop.type("hot-omp")
-        click(740, 406)
-        key("Down", "Down", "Down", "Down", "Return")
-        click(835, 200)
+        click(740, 379)
+        key("Up", "Up", "Up", "Up", "Down", "Down", "Down", "Return")
+        click(835, 227)
         omp_sess = wait(
             lambda: next(
                 (row for row in desktop.creds("L1") if row["ANULUS_SESSION_ID"] not in before_omp),
