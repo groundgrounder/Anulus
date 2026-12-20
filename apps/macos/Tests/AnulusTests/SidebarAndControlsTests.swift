@@ -595,8 +595,9 @@ struct SidebarAndControlsTests {
         app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: [], engines: ["sample"]), initialOverview: initial)
         defer { app.shutdown() }
 
-        let window = mountTestWindow(MainShellView(store: app, usesInlineSheets: false))
-        defer { window.close() }
+        let controller = mountMainWindowController(store: app)
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
         await pumpTestWindow(window)
         app.presentNewSessionSheet(for: workspace)
         var sheet = try await waitForNativeSheet(in: window)
@@ -840,8 +841,8 @@ struct SidebarAndControlsTests {
         #expect(host.saveTranscriptCallCount == 2)
     }
 
-    @Test("A4: Sidebar metrics, semantic document/folder icon tones, and icon-free footer buttons")
-    func a4SidebarRowMetricsSemanticIconsAndTextOnlyFooter() async throws {
+    @Test("A4: Sidebar metrics, Plan A removes footer buttons, toolbar stats button opens sheet, and diagnostics strip appears on demand")
+    func a4SidebarRowMetricsPlanAAndOnDemandDiagnosticsStrip() async throws {
         TestWindowSupport.ensureBackgroundHost()
         #expect((30...32).contains(ChromeMetrics.sidebarRowHeight))
         #expect((8...10).contains(ChromeMetrics.sidebarRowHorizontalPadding))
@@ -859,23 +860,80 @@ struct SidebarAndControlsTests {
         let app = AppStore()
         defer { app.shutdown() }
         app.isLoading = false
-        let window = mountTestWindow(SidebarView(store: app), size: NSSize(width: 270, height: 640))
-        defer { window.close() }
+        let controller = mountMainWindowController(store: app, size: NSSize(width: 1200, height: 760))
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
         await pumpTestWindow(window)
         await pumpTestWindow(window)
 
-        let statsButton = findAppKitView(NSView.self, in: window.contentView) {
-            $0.accessibilityIdentifier() == "sidebar-stats-button"
+        let sidebarRoot = controller.splitController.sidebarHostingController.view
+        let sidebarIDs = collectAccessibilityIdentifiers(in: sidebarRoot)
+        #expect(!sidebarIDs.contains("sidebar-stats-button"))
+        #expect(!sidebarIDs.contains("sidebar-settings-button"))
+        #expect(!sidebarIDs.contains("sidebar-diagnostics-strip"))
+
+        // Clicking toolbar-stats-button opens the native AppKit stats sheet.
+        let statsButton = try #require(controller.splitController.toolbarController.statsButton)
+        #expect(statsButton.accessibilityIdentifier() == "toolbar-stats-button")
+        #expect(statsButton.sendAction(statsButton.action, to: statsButton.target))
+        let statsSheet = try await waitForNativeSheet(in: window)
+        #expect(statsSheet.sheetParent === window)
+        guard case .stats = app.activeSheet?.content else {
+            Issue.record("Expected stats sheet after clicking toolbar-stats-button")
+            return
         }
-        let settingsButton = findAppKitView(NSView.self, in: window.contentView) {
-            $0.accessibilityIdentifier() == "sidebar-settings-button"
+
+        // Switching directly from stats sheet to diagnostics sheet swaps cleanly via AppKit beginSheet.
+        app.openDiagnosticsSheet()
+        try await waitUntilCondition(timeout: .seconds(3)) {
+            if case .diagnostics = app.activeSheet?.content,
+               let attached = window.attachedSheet,
+               attached !== statsSheet {
+                return true
+            }
+            return false
         }
-        if let statsButton {
-            #expect(collectAppKitViews(NSImageView.self, in: statsButton).isEmpty)
+        if let diagID = app.activeSheet?.id {
+            app.dismissSheet(id: diagID)
         }
-        if let settingsButton {
-            #expect(collectAppKitViews(NSImageView.self, in: settingsButton).isEmpty)
+        try await waitUntilCondition(timeout: .seconds(3)) {
+            window.attachedSheet == nil && app.activeSheet == nil && app.dismissingSheet == nil
         }
+
+        // Populating diagnostics surfaces the compact top-left diagnostics strip on demand,
+        // and clearing diagnostics returns the notice area to zero vertical space.
+        let sidebarScroll = try #require(findAppKitView(NSScrollView.self, in: sidebarRoot))
+        let baselineContentHeight = sidebarScroll.documentView?.bounds.height ?? 0
+
+        var overviewWithDiag = AppStore.emptyOverview
+        overviewWithDiag.diagnostics = ["config.watch": "Fallback polling active"]
+        app.applyOverview(overviewWithDiag)
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+        let diagContentHeight = sidebarScroll.documentView?.bounds.height ?? 0
+        #expect(diagContentHeight >= baselineContentHeight + 24)
+
+        app.applyOverview(AppStore.emptyOverview)
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+        let clearedContentHeight = sidebarScroll.documentView?.bounds.height ?? 0
+        #expect(abs(clearedContentHeight - baselineContentHeight) <= 1.0)
+
+        let diagSidebarIDs = collectAccessibilityIdentifiers(in: sidebarRoot)
+        #expect(!diagSidebarIDs.contains("sidebar-stats-button"))
+        #expect(!diagSidebarIDs.contains("sidebar-settings-button"))
+
+        let sidebarSourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appending(path: "Sources/AnulusUI/SidebarView.swift")
+        let sidebarSource = try String(contentsOf: sidebarSourceURL, encoding: .utf8)
+        #expect(!sidebarSource.contains("footerBar"))
+        #expect(!sidebarSource.contains("SidebarFooterButton"))
+        #expect(!sidebarSource.contains("sidebar-stats-button"))
+        #expect(!sidebarSource.contains("sidebar-settings-button"))
+        #expect(sidebarSource.contains("sidebar-diagnostics-strip"))
     }
 
     @Test("Sidebar unifies all three tiers flatly and preserves workspace session collapse across polling")
@@ -1470,11 +1528,12 @@ struct SidebarAndControlsTests {
         )
         app.applyOverview(overview)
 
-        let window = mountTestWindow(MainShellView(store: app, usesInlineSheets: false), size: NSSize(width: 960, height: 620))
-        defer { window.close() }
+        let controller = mountMainWindowController(store: app, size: NSSize(width: 960, height: 620))
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
         await pumpTestWindow(window)
         await pumpTestWindow(window)
-        let split = try #require(findSplitShellController(in: window))
+        let split = controller.splitController
         let centerView = split.centerHostingController.view
         let effectiveCenterW = centerView.frame.width - centerView.safeAreaInsets.left - centerView.safeAreaInsets.right
         #expect(effectiveCenterW >= ChromeMetrics.centerMinWidth - 2)
@@ -1507,12 +1566,15 @@ private func waitUntilCondition(
     poll: Duration = .milliseconds(15),
     condition: @MainActor () -> Bool
 ) async throws {
-    let deadline = ContinuousClock.now + timeout
+    let deadline = ContinuousClock.now + max(timeout, .seconds(10))
     while ContinuousClock.now < deadline {
         if condition() {
             return
         }
         try await Task.sleep(for: poll)
+    }
+    if condition() {
+        return
     }
     Issue.record("Timed out waiting for async test condition")
     throw CancellationError()

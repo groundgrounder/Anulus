@@ -126,6 +126,10 @@ struct WindowPolicyAndLayoutTests {
                 == .shellInactive
         )
         #expect(
+            LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=shell-diagnostics"], environment: [:], homeDir: home).inspectScene
+                == .shellDiagnostics
+        )
+        #expect(
             LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=filetree-markdown"], environment: [:], homeDir: home).inspectScene
                 == .fileTreeMarkdown
         )
@@ -182,7 +186,7 @@ struct WindowPolicyAndLayoutTests {
         #expect(narrow.leftWidth + narrow.centerWidth + narrow.rightWidth + 2 <= 960.5)
     }
 
-    @Test("A2: Native NSSplitViewController owns 3 panes, zero visual-effect backdrops, safe drag persistence, narrow 960pt fit, and reduce-transparency fallbacks")
+    @Test("A2-A4: Pure AppKit MainWindowController owns MainSplitViewController, non-full-height detail, exact divider hit-test, toolbar stats & title inset, and narrow 960pt fit")
     func nativeSplitShellLifecycleAndInvariants() async throws {
         TestWindowSupport.ensureBackgroundHost()
         let suite = "anulus.split-shell.test.\(UUID().uuidString)"
@@ -194,7 +198,9 @@ struct WindowPolicyAndLayoutTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let sampleDoc = tempDir.appending(path: "architecture-overview-document.md")
-        try "# Overview\n\nBody paragraph.\n".write(to: sampleDoc, atomically: true, encoding: .utf8)
+        try (1...60).map { "Line \($0): Architecture overview detail paragraph for scroll pocket verification." }
+            .joined(separator: "\n\n")
+            .write(to: sampleDoc, atomically: true, encoding: .utf8)
 
         let app = AppStore(
             launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp"),
@@ -205,10 +211,26 @@ struct WindowPolicyAndLayoutTests {
         app.inspector.browseWorkspace(path: tempDir.path, displayName: "workspace-app", switchToFiles: false)
         await app.inspector.openFile(at: sampleDoc, line: nil, preferredMode: .preview)
 
-        let window = mountTestWindow(MainShellView(store: app), size: NSSize(width: 1360, height: 840))
-        defer { window.close() }
+        let windowController = mountMainWindowController(store: app, size: NSSize(width: 1360, height: 840))
+        let window = try #require(windowController.window)
+        defer { windowController.teardown() }
         await pumpTestWindow(window)
         await pumpTestWindow(window)
+
+        // Pure AppKit ownership: window.contentViewController IS MainSplitViewController and window.delegate IS MainWindowController.
+        #expect(window.contentViewController is MainSplitViewController)
+        #expect(window.contentViewController === windowController.splitController)
+        #expect(window.delegate === windowController)
+        #expect(window.titlebarAppearsTransparent == false)
+        #expect(window.titlebarSeparatorStyle == .none)
+        #expect(window.toolbarStyle == .unified)
+        #expect(window.styleMask.contains(.fullSizeContentView))
+
+        // Unified toolbar height compensation keeps effective minSize anchored at 960x620.
+        windowController.updateMinimumFrameSize()
+        #expect(window.minSize.width == ChromeMetrics.minWindowWidth)
+        #expect(window.minSize.height <= ChromeMetrics.minWindowHeight)
+        #expect(window.minSize.height >= ChromeMetrics.minWindowHeight - 80)
 
         let splitController = try #require(findSplitShellController(in: window))
         #expect(splitController.splitViewItems.count == 3)
@@ -216,14 +238,16 @@ struct WindowPolicyAndLayoutTests {
         #expect(splitController.sidebarItem.minimumThickness == 200)
         #expect(splitController.sidebarItem.maximumThickness == 480)
         #expect(splitController.sidebarItem.canCollapse)
+        #expect(!splitController.sidebarItem.canCollapseFromWindowResize)
         #expect(splitController.sidebarItem.allowsFullHeightLayout)
         #expect(splitController.sidebarItem.automaticallyAdjustsSafeAreaInsets)
         #expect(splitController.sidebarItem.titlebarSeparatorStyle == .none)
 
+        // Center detail pane MUST keep allowsFullHeightLayout == false so native NSScrollPocket stays active without hover.
         #expect(splitController.centerItem.minimumThickness == 440)
         #expect(!splitController.centerItem.canCollapse)
         #expect(splitController.centerItem.holdingPriority == .defaultLow)
-        #expect(splitController.centerItem.allowsFullHeightLayout)
+        #expect(!splitController.centerItem.allowsFullHeightLayout)
         #expect(splitController.centerItem.automaticallyAdjustsSafeAreaInsets)
         #expect(splitController.centerItem.titlebarSeparatorStyle == .none)
 
@@ -231,17 +255,75 @@ struct WindowPolicyAndLayoutTests {
         #expect(splitController.inspectorItem.minimumThickness == 240)
         #expect(splitController.inspectorItem.maximumThickness == 520)
         #expect(splitController.inspectorItem.canCollapse)
+        #expect(!splitController.inspectorItem.canCollapseFromWindowResize)
         #expect(splitController.inspectorItem.allowsFullHeightLayout)
         #expect(splitController.inspectorItem.automaticallyAdjustsSafeAreaInsets)
         #expect(splitController.inspectorItem.titlebarSeparatorStyle == .none)
 
-        // All 3 embedded NSHostingControllers must disable SwiftUI constraint publishing.
+        // All 3 embedded NSHostingControllers and both toolbar title hosting views disable SwiftUI constraint publishing.
         #expect(splitController.sidebarHostingController.sizingOptions == [])
         #expect(splitController.centerHostingController.sizingOptions == [])
         #expect(splitController.inspectorHostingController.sizingOptions == [])
 
-        // Zero legacy NSVisualEffectView backdrops, zero SoftTopScrim, zero bare zero-radius NSGlassEffectView
-        // inside any of our three hosted pane views (AppKit's private split-view chrome owns all system glass).
+        let centerTitleContainer = try #require(splitController.toolbarController.centerTitleContainer)
+        let inspectorTitleContainer = try #require(splitController.toolbarController.inspectorFileTitleContainer)
+        #expect(centerTitleContainer.hostingView.sizingOptions == [])
+        #expect(inspectorTitleContainer.hostingView.sizingOptions == [])
+        #expect(splitController.toolbarController.centerTitleItem?.isBordered == false)
+        #expect(splitController.toolbarController.centerTitleItem?.isNavigational == false)
+        #expect(splitController.toolbarController.inspectorFileTitleItem?.isBordered == false)
+        #expect(splitController.toolbarController.inspectorFileTitleItem?.isNavigational == false)
+
+        // Center toolbar title keeps left alignment with >= 12pt clearance (14-16pt target) from the left divider.
+        let initialSidebarMaxX = splitController.splitView.arrangedSubviews[0].convert(
+            splitController.splitView.arrangedSubviews[0].bounds, to: nil
+        ).maxX
+        let centerTitleRect = centerTitleContainer.hostingView.convert(
+            centerTitleContainer.hostingView.bounds, to: nil
+        )
+        let titleLeadingGap = centerTitleRect.minX - initialSidebarMaxX
+        #expect(titleLeadingGap >= 12 && titleLeadingGap <= 18, "Expected center title left inset within 14–16pt target (>= 12pt), measured \(titleLeadingGap)pt")
+
+        // Native titlebar background & scroll pocket remain active without hover.
+        if let titlebarBg = findViewByClassName(containing: "NSTitlebarBackgroundView", in: window.contentView?.superview) {
+            #expect(!titlebarBg.isHidden)
+        }
+        let scrollPockets = collectAppKitViews(NSView.self, in: window.contentView?.superview) { view in
+            NSStringFromClass(type(of: view)).contains("NSScrollPocket")
+        }
+        #expect(!scrollPockets.isEmpty)
+        #expect(scrollPockets.contains { !$0.isHidden })
+
+        // Cold start keeps first responder outside toolbar/titlebar.
+        #expect(!windowController.focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
+
+        // TrackingSplitView right divider hit-test tracks inspector minX even when full-height inspector overlays detail.
+        let splitView = splitController.trackingSplitView
+        let inspectorEdgeInSplit = splitView.arrangedSubviews[2].frame.minX
+        #expect(splitView.dividerIndex(at: NSPoint(x: inspectorEdgeInSplit, y: splitView.bounds.midY)) == 1)
+
+        // Explicit synthetic overlay check: detail view spans full width [0, 1200], inspector overlays [900, 1200].
+        let overlaySplit = TrackingSplitView(frame: NSRect(x: 0, y: 0, width: 1200, height: 700))
+        let overlayVC = NSSplitViewController()
+        overlaySplit.isVertical = true
+        overlaySplit.dividerStyle = .thin
+        overlayVC.splitView = overlaySplit
+        let vcLeft = NSViewController(); vcLeft.view = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 700))
+        let vcCenter = NSViewController(); vcCenter.view = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 700))
+        let vcRight = NSViewController(); vcRight.view = NSView(frame: NSRect(x: 900, y: 0, width: 300, height: 700))
+        overlayVC.addSplitViewItem(NSSplitViewItem(sidebarWithViewController: vcLeft))
+        overlayVC.addSplitViewItem(NSSplitViewItem(viewController: vcCenter))
+        overlayVC.addSplitViewItem(NSSplitViewItem(inspectorWithViewController: vcRight))
+        _ = overlayVC.view
+        overlaySplit.layoutSubtreeIfNeeded()
+        #expect(overlaySplit.arrangedSubviews.count == 3)
+        overlaySplit.arrangedSubviews[0].frame = NSRect(x: 0, y: 0, width: 240, height: 700)
+        overlaySplit.arrangedSubviews[1].frame = NSRect(x: 0, y: 0, width: 1200, height: 700)
+        overlaySplit.arrangedSubviews[2].frame = NSRect(x: 900, y: 0, width: 300, height: 700)
+        #expect(overlaySplit.dividerIndex(at: NSPoint(x: 900, y: 350)) == 1)
+        #expect(overlaySplit.dividerIndex(at: NSPoint(x: 1050, y: 350)) == nil)
+
+        // Zero legacy NSVisualEffectView backdrops and zero bare zero-radius NSGlassEffectView inside hosted panes.
         let hostedPaneRoots = [
             splitController.sidebarHostingController.view,
             splitController.centerHostingController.view,
@@ -256,7 +338,7 @@ struct WindowPolicyAndLayoutTests {
             #expect(bareZeroRadiusGlass.isEmpty)
         }
 
-        // Non-drag resize notifications (even if a stale .leftMouseUp occurs) must never corrupt widths to minThickness.
+        // Non-drag resize notifications must never corrupt widths to minThickness.
         #expect(!splitController.isInteractiveDragInFlight)
         let initialSavedLeft = app.leftSidebarWidth
         let initialSavedRight = app.rightInspectorWidth
@@ -271,10 +353,10 @@ struct WindowPolicyAndLayoutTests {
         splitController.splitView.setPosition(324, ofDividerAt: 0)
         splitController.splitView.setPosition(1360 - 412 - splitController.splitView.dividerThickness, ofDividerAt: 1)
         await pumpTestWindow(window)
-        // Updating SwiftUI state while a drag is in flight must not snap back divider positions.
         app.activeSessionId = nil
         await pumpTestWindow(window)
         splitController.endSimulatedInteractiveDrag()
+        await pumpTestWindow(window)
 
         #expect(abs(app.leftSidebarWidth - 324) <= 2)
         #expect(abs(app.rightInspectorWidth - 412) <= 2)
@@ -289,77 +371,97 @@ struct WindowPolicyAndLayoutTests {
         #expect(abs(restartedStore.leftSidebarWidth - app.leftSidebarWidth) <= 0.5)
         #expect(abs(restartedStore.rightInspectorWidth - app.rightInspectorWidth) <= 0.5)
 
-        // Continuous minWidth <-> maxWidth stepping + collapse/expand: zero seam-jumping and >= 8pt seam clearance.
+        // Continuous minWidth <-> maxWidth stepping + toolbar stats button clearance at 200pt minimum left width.
         let leftSteps: [CGFloat] = [200, 260, 360, 480, 310, 200]
         let rightSteps: [CGFloat] = [240, 280, 380, 520, 320, 240]
+        let statsButton = try #require(splitController.toolbarController.statsButton)
+        let sidebarToggleButton = try #require(splitController.toolbarController.sidebarToggleButton)
         for (l, r) in zip(leftSteps, rightSteps) {
             let maxLeft = min(l, 1360 - ChromeMetrics.centerMinWidth - r - 2)
             splitController.splitView.setPosition(max(200, maxLeft), ofDividerAt: 0)
             splitController.splitView.setPosition(1360 - r - splitController.splitView.dividerThickness, ofDividerAt: 1)
             await pumpTestWindow(window)
 
-            let sidebarMaxX = splitController.sidebarHostingController.view.convert(
-                splitController.sidebarHostingController.view.bounds, to: nil
+            let sidebarMaxX = splitController.splitView.arrangedSubviews[0].convert(
+                splitController.splitView.arrangedSubviews[0].bounds, to: nil
             ).maxX
-            let inspectorMinX = splitController.inspectorHostingController.view.convert(
-                splitController.inspectorHostingController.view.bounds, to: nil
+            let inspectorMinX = splitController.splitView.arrangedSubviews[2].convert(
+                splitController.splitView.arrangedSubviews[2].bounds, to: nil
             ).minX
+            let statsRect = statsButton.convert(statsButton.bounds, to: nil)
+            let toggleRect = sidebarToggleButton.convert(sidebarToggleButton.bounds, to: nil)
+            if statsRect.width > 0 && toggleRect.width > 0 {
+                #expect(statsRect.minX >= toggleRect.maxX - 1)
+                #expect(sidebarMaxX - statsRect.maxX >= ChromeMetrics.toolbarMinSeamClearance - 1)
+                if let zoomButton = window.standardWindowButton(.zoomButton) {
+                    let zoomRect = zoomButton.convert(zoomButton.bounds, to: nil)
+                    #expect(toggleRect.minX - zoomRect.maxX >= ChromeMetrics.toolbarMinSeamClearance - 1)
+                }
+            }
             if let centerTitleView = splitController.toolbarController.centerTitleHostingView,
                let superview = centerTitleView.superview, !superview.isHidden {
                 let rect = centerTitleView.convert(centerTitleView.bounds, to: nil)
                 if rect.width > 0 {
-                    #expect(rect.minX >= sidebarMaxX - 1)
+                    #expect(rect.minX >= sidebarMaxX + 12)
                     #expect(rect.maxX <= inspectorMinX + 1)
                 }
             }
             if let fileTitleView = splitController.toolbarController.inspectorFileTitleHostingView,
-               let item = window.toolbar?.items.first(where: { $0.itemIdentifier == NativeShellToolbarController.ItemID.inspectorFileTitle }),
+               let item = window.toolbar?.items.first(where: { $0.itemIdentifier == MainToolbarController.ItemID.inspectorFileTitle }),
                !item.isHidden {
                 let rect = fileTitleView.convert(fileTitleView.bounds, to: nil)
                 #expect(rect.minX >= inspectorMinX + ChromeMetrics.toolbarMinSeamClearance - 1)
             }
         }
 
-        // Bidirectional collapse/reopen cycles stay synchronized without dropping tracking separators.
+        // Bidirectional collapse/reopen cycles stay synchronized, keep stats visible, and never trap toolbar focus.
         for _ in 0..<2 {
             app.leftSidebarVisible = false
             app.rightInspectorVisible = false
             await pumpTestWindow(window)
             #expect(splitController.sidebarItem.isCollapsed)
             #expect(splitController.inspectorItem.isCollapsed)
+            #expect(splitController.toolbarController.statsItem?.isHidden == false)
+            #expect(!windowController.focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
 
             app.leftSidebarVisible = true
             app.rightInspectorVisible = true
             await pumpTestWindow(window)
             #expect(!splitController.sidebarItem.isCollapsed)
             #expect(!splitController.inspectorItem.isCollapsed)
+            #expect(!windowController.focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
         }
 
-        // Narrow 960x620 window converges sidebars dynamically with zero horizontal clipping.
+        // Narrow 960x620 window with 200pt left sidebar converges dynamically with zero horizontal clipping.
         let narrowApp = AppStore(
             launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp"),
             userDefaults: defaults
         )
         defer { narrowApp.shutdown() }
         narrowApp.isLoading = false
-        let narrowWindow = mountTestWindow(MainShellView(store: narrowApp), size: NSSize(width: 960, height: 620))
-        defer { narrowWindow.close() }
+        narrowApp.leftSidebarWidth = ChromeMetrics.leftMinWidth
+        let narrowController = mountMainWindowController(
+            store: narrowApp,
+            size: NSSize(width: ChromeMetrics.minWindowWidth, height: ChromeMetrics.minWindowHeight)
+        )
+        let narrowWindow = try #require(narrowController.window)
+        defer { narrowController.teardown() }
         await pumpTestWindow(narrowWindow)
         await pumpTestWindow(narrowWindow)
 
-        let narrowSplit = try #require(findSplitShellController(in: narrowWindow))
+        let narrowSplit = narrowController.splitController
         let splitW = narrowSplit.splitView.bounds.width
-        let narrowLeftW = narrowSplit.sidebarHostingController.view.frame.width
-        let narrowCenterFrame = narrowSplit.centerHostingController.view.frame
-        let narrowCenterSafeLeft = narrowSplit.centerHostingController.view.safeAreaInsets.left
-        let narrowCenterSafeRight = narrowSplit.centerHostingController.view.safeAreaInsets.right
-        let narrowRightW = narrowSplit.inspectorHostingController.view.frame.width
-        let effectiveCenterW = narrowCenterFrame.width - narrowCenterSafeLeft - narrowCenterSafeRight
-        let sidebarWindowFrame = narrowSplit.sidebarHostingController.view.convert(
-            narrowSplit.sidebarHostingController.view.bounds, to: nil
+        let narrowLeftW = narrowSplit.splitView.arrangedSubviews[0].frame.width
+        let narrowCenterView = narrowSplit.centerHostingController.view
+        let effectiveCenterW = narrowCenterView.frame.width
+            - narrowCenterView.safeAreaInsets.left
+            - narrowCenterView.safeAreaInsets.right
+        let narrowRightW = narrowSplit.splitView.arrangedSubviews[2].frame.width
+        let sidebarWindowFrame = narrowSplit.splitView.arrangedSubviews[0].convert(
+            narrowSplit.splitView.arrangedSubviews[0].bounds, to: nil
         )
-        let inspectorWindowFrame = narrowSplit.inspectorHostingController.view.convert(
-            narrowSplit.inspectorHostingController.view.bounds, to: nil
+        let inspectorWindowFrame = narrowSplit.splitView.arrangedSubviews[2].convert(
+            narrowSplit.splitView.arrangedSubviews[2].bounds, to: nil
         )
         #expect(splitW <= 961)
         #expect(narrowLeftW >= ChromeMetrics.leftMinWidth - 1)
@@ -368,6 +470,13 @@ struct WindowPolicyAndLayoutTests {
         #expect(sidebarWindowFrame.minX >= -1)
         #expect(inspectorWindowFrame.maxX <= splitW + 1)
         #expect(narrowLeftW + narrowRightW <= splitW - ChromeMetrics.centerMinWidth + 2)
+
+        if let narrowStatsBtn = narrowSplit.toolbarController.statsButton {
+            let narrowStatsRect = narrowStatsBtn.convert(narrowStatsBtn.bounds, to: nil)
+            if narrowStatsRect.width > 0 {
+                #expect(sidebarWindowFrame.maxX - narrowStatsRect.maxX >= ChromeMetrics.toolbarMinSeamClearance - 1)
+            }
+        }
 
         // Increased Contrast and accessibilityReduceTransparency both resolve to opaque 1pt fallbacks.
         for (contrast, reduce) in [(true, false), (false, true), (true, true)] {
@@ -716,21 +825,23 @@ struct WindowPolicyAndLayoutTests {
         await app.shutdown().value
     }
 
-    @Test("Window delegate forwards AppKit callbacks after installing close protection")
-    func windowDelegateForwardsOriginalCallbacks() async throws {
-        let window = mountTestWindow(EmptyView())
-        defer { window.close() }
-        let original = ResizeTrackingDelegate()
-        window.delegate = original
-        let delegate = AnulusAppDelegate()
-        delegate.registerMainWindow(window)
-        delegate.registerMainWindow(window)
-        #expect(window.delegate === delegate)
-        let selector = #selector(NSWindowDelegate.windowWillResize(_:to:))
-        #expect(window.delegate?.responds(to: selector) == true)
-        let result = window.delegate?.windowWillResize?(window, to: NSSize(width: 1090, height: 700))
-        #expect(result == NSSize(width: 1200, height: 740))
-        #expect(original.resizeCount > 0)
+    @Test("MainWindowController directly owns NSWindowDelegate and hides to menu bar without delegate hijacking")
+    func mainWindowControllerDirectDelegateWithoutHijacking() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let app = AppStore()
+        defer { app.shutdown() }
+        let statusBar = StatusBarController(allowSystemStatusItem: false, applyActivationPolicy: { _ in })
+        let delegate = AnulusAppDelegate(statusBarController: statusBar)
+        delegate.bindStore(app)
+        let controller = try #require(delegate.ensureMainWindowController())
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
+
+        #expect(window.delegate === controller)
+        #expect(!(delegate as AnyObject is NSWindowDelegate))
+        #expect(!controller.windowShouldClose(window))
+        #expect(statusBar.state.isHiddenToMenuBar)
+        #expect(statusBar.state.activationPolicy == .accessory)
     }
 }
 
@@ -771,15 +882,5 @@ private final class LifecycleStubHost: BaseStubHostHandle, @unchecked Sendable {
             closed += 1
             mainThread = Thread.isMainThread
         }
-    }
-}
-
-@MainActor
-private final class ResizeTrackingDelegate: NSObject, NSWindowDelegate {
-    private(set) var resizeCount = 0
-
-    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-        resizeCount += 1
-        return NSSize(width: 1200, height: 740)
     }
 }

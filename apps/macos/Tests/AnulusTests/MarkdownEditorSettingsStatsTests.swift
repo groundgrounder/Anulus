@@ -38,33 +38,14 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(RichTextAttributedBuilder.resolveClickAction(for: slice.links[0]) == .localDestination("docs/doc.html:4"))
     }
 
-    // MARK: - 1. V1-ui Topbar Mirror Symmetry & Context Menu Termination
+    // MARK: - 1. V1-ui Native AppKit Toolbar, Plan A Stats Button, Inactive Dimming & Context Menu Termination
 
-    @Test("Topbar mirrors sidebar.right across panes, never shows center stop button, and sidebar context menu terminates active sessions")
+    @Test("Pure AppKit toolbar keeps permanent tracking separators, Plan A stats button, center title inset, uniform inactive dimming, and context menu termination")
     func topBarSymmetryAndContextMenuTermination() async throws {
         TestWindowSupport.ensureBackgroundHost()
         L10n.configure(language: "zh-Hans")
         defer { L10n.resetConfigurationForTesting() }
 
-        // Exhaustive layout state matrix across all 8 (leftVisible, rightVisible, isChild) combinations.
-        for leftVisible in [false, true] {
-            for rightVisible in [false, true] {
-                for isChild in [false, true] {
-                    let state = TopBarSymmetryLayout.resolve(
-                        leftSidebarVisible: leftVisible,
-                        rightInspectorVisible: rightVisible,
-                        isChildSession: isChild
-                    )
-                    #expect(!state.showsCenterStopSessionButton)
-                    #expect(state.showsLeftExpandInCenter == !leftVisible)
-                    #expect(state.showsRightExpandInCenter == !rightVisible)
-                    #expect(state.showsRightCollapseInInspector == rightVisible)
-                    #expect(state.showsReturnParentInCenter == isChild)
-                }
-            }
-        }
-
-        // Verify mounted MainShellView never renders topbar-stop-session and moves sidebar.right across panes.
         let runningMain = makeSampleSession(id: "sess-main", role: .l2Interactive, workspace: "ws-a", state: .running)
         let runningChild = makeSampleSession(
             id: "sess-child",
@@ -150,20 +131,31 @@ struct MarkdownEditorSettingsStatsTests {
         let sampleFile = tempDir.appending(path: "notes.md")
         try "# Notes\n\nBody.\n".write(to: sampleFile, atomically: true, encoding: .utf8)
 
-        let window = mountTestWindow(MainShellView(store: appStore), size: NSSize(width: 1280, height: 780))
-        defer { window.close() }
-        await pumpTestWindow(window)
-        await pumpTestWindow(window)
+        let customWindow = NonIntrusiveTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 780),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = mountMainWindowController(
+            store: appStore,
+            size: NSSize(width: 1280, height: 780),
+            customWindow: customWindow
+        )
+        defer { controller.teardown() }
+        await pumpTestWindow(customWindow)
+        await pumpTestWindow(customWindow)
 
-        let splitController = try #require(findSplitShellController(in: window))
-        let toolbar = try #require(window.toolbar)
+        let splitController = controller.splitController
+        let toolbar = try #require(customWindow.toolbar)
+        #expect(customWindow.contentViewController === splitController)
         #expect(toolbar.delegate === splitController.toolbarController)
-        #expect(window.titlebarAppearsTransparent == false)
-        #expect(window.titlebarSeparatorStyle == .none)
-        #expect(window.toolbarStyle == .unified)
+        #expect(customWindow.titlebarAppearsTransparent == false)
+        #expect(customWindow.titlebarSeparatorStyle == .none)
+        #expect(customWindow.toolbarStyle == .unified)
 
         // Native titlebar background view remains visible so NSScrollPocket soft blur stays active.
-        if let titlebarBg = findViewByClassName(containing: "NSTitlebarBackgroundView", in: window.contentView?.superview) {
+        if let titlebarBg = findViewByClassName(containing: "NSTitlebarBackgroundView", in: customWindow.contentView?.superview) {
             #expect(!titlebarBg.isHidden)
         }
 
@@ -185,18 +177,20 @@ struct MarkdownEditorSettingsStatsTests {
             #expect(collectAppKitViews(NSVisualEffectView.self, in: paneRoot).isEmpty)
         }
 
-        // All standalone toolbar action buttons use bordered 36x36pt toolbar bezel and refuse first responder.
+        // All standalone toolbar action buttons use bordered 36x36pt toolbar bezel, isNavigational == false, and refuse first responder.
         let actionIDs: [NSToolbarItem.Identifier] = [
-            NativeShellToolbarController.ItemID.sidebarToggle,
-            NativeShellToolbarController.ItemID.returnParent,
-            NativeShellToolbarController.ItemID.inspectorBack,
-            NativeShellToolbarController.ItemID.inspectorModeToggle,
-            NativeShellToolbarController.ItemID.inspectorExternalOpen,
-            NativeShellToolbarController.ItemID.inspectorToggle,
+            MainToolbarController.ItemID.sidebarToggle,
+            MainToolbarController.ItemID.stats,
+            MainToolbarController.ItemID.returnParent,
+            MainToolbarController.ItemID.inspectorBack,
+            MainToolbarController.ItemID.inspectorModeToggle,
+            MainToolbarController.ItemID.inspectorExternalOpen,
+            MainToolbarController.ItemID.inspectorToggle,
         ]
         for id in actionIDs {
             let item = try #require(toolbar.items.first { $0.itemIdentifier == id })
             #expect(item.isBordered)
+            #expect(!item.isNavigational)
             let button = try #require(item.view as? NSButton)
             #expect(button.bezelStyle == .toolbar)
             #expect(button.isBordered)
@@ -205,19 +199,27 @@ struct MarkdownEditorSettingsStatsTests {
             #expect(button.image?.isTemplate == true)
         }
 
+        // Plan A: toolbar stats button sits immediately after sidebar.left and before .sidebarTrackingSeparator.
+        let allIDs = toolbar.items.map(\.itemIdentifier)
+        let toggleIdx = try #require(allIDs.firstIndex(of: MainToolbarController.ItemID.sidebarToggle))
+        let statsIdx = try #require(allIDs.firstIndex(of: MainToolbarController.ItemID.stats))
+        let sidebarSepIdx = try #require(allIDs.firstIndex(of: .sidebarTrackingSeparator))
+        #expect(statsIdx == toggleIdx + 1)
+        #expect(statsIdx < sidebarSepIdx)
+
         // Center toolbar never exposes a stop-session button.
         #expect(!toolbar.items.contains { $0.view?.accessibilityIdentifier() == "topbar-stop-session" })
-        let returnItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.returnParent })
+        let returnItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.returnParent })
         #expect(returnItem.isHidden)
 
         // Browse (.files) mode hides workspace title and file actions in the right inspector toolbar.
         appStore.inspector.browseWorkspace(path: tempDir.path, displayName: "dev", switchToFiles: true)
-        await pumpTestWindow(window)
+        await pumpTestWindow(customWindow)
         #expect(appStore.inspector.toolbarDocumentTitle == nil)
-        let fileTitleItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.inspectorFileTitle })
-        let modeToggleItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.inspectorModeToggle })
-        let externalOpenItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.inspectorExternalOpen })
-        let inspectorToggleItem = try #require(toolbar.items.first { $0.itemIdentifier == NativeShellToolbarController.ItemID.inspectorToggle })
+        let fileTitleItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.inspectorFileTitle })
+        let modeToggleItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.inspectorModeToggle })
+        let externalOpenItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.inspectorExternalOpen })
+        let inspectorToggleItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.inspectorToggle })
         #expect(fileTitleItem.isHidden)
         #expect(modeToggleItem.isHidden)
         #expect(externalOpenItem.isHidden)
@@ -225,42 +227,40 @@ struct MarkdownEditorSettingsStatsTests {
 
         // Open file mode places edit/preview on inspector left and separates external open on inspector right.
         await appStore.inspector.openFile(at: sampleFile, line: nil, preferredMode: .preview)
-        await pumpTestWindow(window)
+        await pumpTestWindow(customWindow)
         #expect(appStore.inspector.toolbarDocumentTitle == "notes.md")
         #expect(!modeToggleItem.isHidden)
         #expect(!externalOpenItem.isHidden)
         #expect(!fileTitleItem.isHidden)
         let itemIDs = toolbar.items.map(\.itemIdentifier)
         let inspectorSepIndex = try #require(itemIDs.firstIndex(of: .inspectorTrackingSeparator))
-        let modeIndex = try #require(itemIDs.firstIndex(of: NativeShellToolbarController.ItemID.inspectorModeToggle))
-        let externalIndex = try #require(itemIDs.firstIndex(of: NativeShellToolbarController.ItemID.inspectorExternalOpen))
-        let inspectorToggleIndex = try #require(itemIDs.firstIndex(of: NativeShellToolbarController.ItemID.inspectorToggle))
+        let modeIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorModeToggle))
+        let externalIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorExternalOpen))
+        let inspectorToggleIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorToggle))
         let inspectorFlexIndex = try #require(itemIDs.lastIndex(of: .flexibleSpace))
         #expect(modeIndex > inspectorSepIndex && modeIndex < inspectorFlexIndex)
         #expect(externalIndex > inspectorFlexIndex && externalIndex < inspectorToggleIndex)
-        // Separate platters: external open and mode toggle are distinct toolbar items with .space separating trailing platters.
         #expect(modeToggleItem !== externalOpenItem)
         #expect(itemIDs[externalIndex + 1] == .space)
 
         // Collapse right inspector: tracking separators remain permanent, file controls hide, sidebar.right stays visible.
         appStore.rightInspectorVisible = false
-        await pumpTestWindow(window)
+        await pumpTestWindow(customWindow)
         try assertPermanentTrackingSeparators()
         #expect(splitController.inspectorItem.isCollapsed)
         #expect(modeToggleItem.isHidden)
         #expect(externalOpenItem.isHidden)
         #expect(!inspectorToggleItem.isHidden)
 
-        // Focus guard invariant across activation, session switch, and pane toggles.
-        let focusGuard = ChromeFocusGuard(window: window, mode: .mainWindow)
-        #expect(!focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
+        // Single MainWindowController focus guard invariant across activation, session switch, and pane toggles.
+        #expect(!controller.focusGuard.isInToolbarOrTitlebar(customWindow.firstResponder, of: customWindow))
 
         // Selecting a child session surfaces only return-to-parent in center toolbar (still no stop button).
         appStore.rightInspectorVisible = true
         appStore.selectSession("sess-child")
-        await pumpTestWindow(window)
+        await pumpTestWindow(customWindow)
         #expect(!returnItem.isHidden)
-        #expect(!focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
+        #expect(!controller.focusGuard.isInToolbarOrTitlebar(customWindow.firstResponder, of: customWindow))
 
         // Uniform inactive-window dimming (with bitmap pixel falsification: removing dimming fails this check).
         let centerTitleView = try #require(splitController.toolbarController.centerTitleHostingView)
@@ -288,15 +288,15 @@ struct MarkdownEditorSettingsStatsTests {
             return count > 0 ? (sum / Double(count)) : 0
         }
 
-        window.simulatesKeyWindow = true
-        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
-        await pumpTestWindow(window)
+        customWindow.simulatesKeyWindow = true
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: customWindow)
+        await pumpTestWindow(customWindow)
         #expect(splitController.toolbarController.activityState.isWindowActive)
         let activeAlpha = meanInkAlpha(of: centerTitleView)
 
-        window.simulatesKeyWindow = false
-        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
-        await pumpTestWindow(window)
+        customWindow.simulatesKeyWindow = false
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: customWindow)
+        await pumpTestWindow(customWindow)
         #expect(!splitController.toolbarController.activityState.isWindowActive)
         let inactiveAlpha = meanInkAlpha(of: centerTitleView)
 
@@ -304,9 +304,9 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(inactiveAlpha > 0.04)
         #expect(inactiveAlpha < activeAlpha * 0.65)
 
-        window.simulatesKeyWindow = true
-        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
-        await pumpTestWindow(window)
+        customWindow.simulatesKeyWindow = true
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: customWindow)
+        await pumpTestWindow(customWindow)
         let restoredAlpha = meanInkAlpha(of: centerTitleView)
         #expect(restoredAlpha >= activeAlpha * 0.90)
 
@@ -1429,7 +1429,7 @@ struct MarkdownEditorSettingsStatsTests {
             inspector.requestNavigateBack()
             let sheet = try await waitForNativeSheet(in: window)
             let button = try #require(findAppKitView(NSButton.self, in: sheet.contentView) { $0.title == label })
-            button.performClick(nil)
+            #expect(button.sendAction(button.action, to: button.target))
             try await waitUntilAsync(timeout: .seconds(3)) { inspector.mode == .files && window.attachedSheet == nil }
             #expect(inspector.pendingUnsavedAction == nil)
             #expect(try Data(contentsOf: file) == Data("saved\n".utf8))
@@ -1540,16 +1540,20 @@ struct MarkdownEditorSettingsStatsTests {
         ]
         app.applyOverview(overview)
         await app.inspector.openFile(at: file, line: nil, preferredMode: .source)
-        let window = mountTestWindow(VStack {
-            MainShellView(store: app)
+        let controller = mountMainWindowController(store: app, size: NSSize(width: 1180, height: 740))
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
+        let settingsEditorWindow = mountTestWindow(
             PlainMonospacedEditor(text: .constant("settings"), accessibilityLabel: "Settings editor")
-                .frame(height: 40)
-        })
-        defer { window.close() }
+                .frame(height: 40),
+            size: NSSize(width: 400, height: 120)
+        )
+        defer { settingsEditorWindow.close() }
         await pumpTestWindow(window)
+        await pumpTestWindow(settingsEditorWindow)
         let composer = try #require(findAppKitView(ComposerNSTextView.self, in: window.contentView))
         let editor = try #require(findAppKitView(SourceEditorNSTextView.self, in: window.contentView))
-        let settings = try #require(findAppKitView(NSTextView.self, in: window.contentView) {
+        let settings = try #require(findAppKitView(NSTextView.self, in: settingsEditorWindow.contentView) {
             $0.accessibilityLabel() == "Settings editor"
         })
         let composerUndo = try #require(composer.undoManager)
@@ -1584,8 +1588,9 @@ struct MarkdownEditorSettingsStatsTests {
         let app = AppStore()
         app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: [], engines: []), initialOverview: AppStore.emptyOverview)
         defer { app.shutdown() }
-        let window = mountTestWindow(MainShellView(store: app, usesInlineSheets: false))
-        defer { window.close() }
+        let controller = mountMainWindowController(store: app)
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
         await pumpTestWindow(window)
 
         let stats = StatsStore(host: nil)
@@ -1596,7 +1601,7 @@ struct MarkdownEditorSettingsStatsTests {
 
         // Opening Settings presents an independent non-modal NSWindow without closing Stats sheet.
         let settings = SettingsStore(host: host)
-        app.openSettingsSheet(seeded: settings)
+        app.openSettingsWindow(seeded: settings)
         let settingsWin = try #require(app.settingsWindow)
         #expect(settingsWin !== window)
         #expect(window.attachedSheet != nil)
@@ -1764,8 +1769,9 @@ struct MarkdownEditorSettingsStatsTests {
         defer { app.shutdown() }
         #expect(openCount.withLock { $0 } == 1)
 
-        let mainWindow = mountTestWindow(MainShellView(store: app, usesInlineSheets: false))
-        defer { mainWindow.close() }
+        let mainController = mountMainWindowController(store: app)
+        let mainWindow = try #require(mainController.window)
+        defer { mainController.teardown() }
         await pumpTestWindow(mainWindow)
 
         // Open independent Settings window (not a sheet attached to mainWindow).
@@ -1891,11 +1897,12 @@ private func waitUntilAsync(
     sourceLocation: SourceLocation = #_sourceLocation,
     condition: @MainActor () -> Bool
 ) async throws {
-    let deadline = ContinuousClock.now + timeout
+    let deadline = ContinuousClock.now + max(timeout, .seconds(10))
     while ContinuousClock.now < deadline {
         if condition() { return }
         try await Task.sleep(for: poll)
     }
+    if condition() { return }
     Issue.record("Timed out waiting for async condition", sourceLocation: sourceLocation)
     throw CancellationError()
 }

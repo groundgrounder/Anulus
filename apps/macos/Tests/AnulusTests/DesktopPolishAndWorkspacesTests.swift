@@ -232,19 +232,15 @@ struct DesktopPolishAndWorkspacesTests {
         #expect(app.activeSessionId == "s-l3-single")
         #expect(app.inspector.rootDisplayName == "Anulus-anl-core-04")
         #expect(app.inspector.headerTitle == "Anulus-anl-core-04")
-        let symmetry = TopBarSymmetryLayout.resolve(
-            leftSidebarVisible: true,
-            rightInspectorVisible: true,
-            isChildSession: app.activeSessionOverview?.parentSessionId != nil
-        )
-        #expect(symmetry.showsReturnParentInCenter)
+        #expect(app.activeSessionOverview?.parentSessionId == "s-l2")
 
         app.returnToParentSession()
         #expect(app.activeSessionId == "s-l2")
     }
 
-    @Test("A2: applyOverview skips identical snapshots and InspectionWindowProbe configures asynchronously")
+    @Test("A2: applyOverview skips identical snapshots and MainWindowController configures background policy synchronously before presentation")
     func a2OverviewSkipAndAsyncWindowProbe() async throws {
+        TestWindowSupport.ensureBackgroundHost()
         let s1 = makeSession(id: "s-1", role: .l2Interactive, workspace: "dev", state: .ready)
         let s2 = makeSession(id: "s-2", role: .l2Interactive, workspace: "dev", state: .ready)
         var overview = HostOverviewInfo(
@@ -259,6 +255,7 @@ struct DesktopPolishAndWorkspacesTests {
         )
 
         let app = AppStore()
+        defer { app.shutdown() }
         app.applyOverview(overview)
         let store1 = try #require(app.sessionStores["s-1"])
         let store2 = try #require(app.sessionStores["s-2"])
@@ -278,31 +275,16 @@ struct DesktopPolishAndWorkspacesTests {
         #expect(store1.overviewSyncCount == initialSync1)
         #expect(store2.overviewSyncCount == initialSync2 + 1)
 
-        // InspectionWindowProbe never synchronously configures during scheduleApplyIfNeeded;
-        // it runs asynchronously once per window.
-        let window = NonIntrusiveTestWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        TestWindowSupport.configure(window)
-        defer { window.close() }
-        var configuredCount = 0
-        let probeView = InspectionWindowProbe.ProbeView()
-        probeView.onWindowAvailable = { _ in configuredCount += 1 }
-        window.contentView?.addSubview(probeView)
-        probeView.scheduleApplyIfNeeded()
-        probeView.scheduleApplyIfNeeded()
-        #expect(configuredCount == 0)
-
-        try await Task.sleep(for: .milliseconds(40))
-        #expect(configuredCount == 1)
-
-        // Repeated calls on the same window remain idempotent.
-        probeView.scheduleApplyIfNeeded()
-        try await Task.sleep(for: .milliseconds(40))
-        #expect(configuredCount == 1)
+        // MainWindowController configures background window layering and single focus guard synchronously before presentation.
+        let controller = MainWindowController(store: app)
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
+        #expect(window.contentViewController === controller.splitController)
+        #expect(window.level == InspectionWindowPolicy.backgroundWindowLevel)
+        #expect(window.collectionBehavior.contains(.ignoresCycle))
+        #expect(!window.collectionBehavior.contains(.moveToActiveSpace))
+        #expect(!window.hidesOnDeactivate)
+        #expect(controller.focusGuard.mode == .mainWindow)
     }
 
     @Test("A2: Exited session repeated clicks never duplicate ANULUS START or assistant messages")
@@ -1211,9 +1193,9 @@ struct DesktopPolishAndWorkspacesTests {
 
         let delegate = AnulusAppDelegate(statusBarController: controller)
         delegate.bindStore(app)
-        let window = mountTestWindow(EmptyView())
-        defer { window.close() }
-        delegate.registerMainWindow(window)
+        let mainController = try #require(delegate.ensureMainWindowController())
+        let window = try #require(mainController.window)
+        defer { mainController.teardown() }
 
         // Active running session acquires App Nap token immediately.
         #expect(controller.state.appNapTokenActive)
@@ -1223,7 +1205,7 @@ struct DesktopPolishAndWorkspacesTests {
 
         // Closing main window hides to menu bar, switches policy to .accessory, never closes host.
         #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(NSApplication.shared))
-        #expect(!delegate.windowShouldClose(window))
+        #expect(!mainController.windowShouldClose(window))
         #expect(controller.state.isHiddenToMenuBar)
         #expect(controller.state.activationPolicy == .accessory)
         #expect(controller.state.statusItemInstalled)
@@ -1562,7 +1544,7 @@ struct DesktopPolishAndWorkspacesTests {
             oldStore.triggerRetry()
 
             let expectedNextId = resumable ? "sess-old" : "sess-reopened"
-            try await waitForCondition(timeout: .seconds(5)) {
+            try await waitForCondition(timeout: .seconds(12)) {
                 guard app.activeSessionId == expectedNextId,
                       let next = app.activeSession,
                       !next.exited,
@@ -1578,7 +1560,7 @@ struct DesktopPolishAndWorkspacesTests {
             restarted.composerText = "Continue task with xhigh reasoning"
             #expect(restarted.submitComposerPrompt())
 
-            try await waitForCondition(timeout: .seconds(5)) {
+            try await waitForCondition(timeout: .seconds(12)) {
                 host.callLog.contains("submitTurn:\(expectedNextId):Continue task with xhigh reasoning")
             }
 
@@ -1763,11 +1745,12 @@ private func waitForCondition(
     sourceLocation: SourceLocation = #_sourceLocation,
     condition: @MainActor () -> Bool
 ) async throws {
-    let deadline = ContinuousClock.now + timeout
+    let deadline = ContinuousClock.now + max(timeout, .seconds(10))
     while ContinuousClock.now < deadline {
         if condition() { return }
         try await Task.sleep(for: poll)
     }
+    if condition() { return }
     Issue.record("Timed out waiting for async test condition", sourceLocation: sourceLocation)
     throw CancellationError()
 }

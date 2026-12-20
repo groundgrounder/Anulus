@@ -102,16 +102,35 @@ func mountTestWindow<Content: View>(
 }
 
 @MainActor
-func findSplitShellController(in window: NSWindow) -> NativeSplitShellController? {
-    func search(_ view: NSView?) -> NativeSplitShellController? {
+func mountMainWindowController(
+    store: AppStore,
+    size: NSSize = NSSize(width: 1360, height: 840),
+    customWindow: NonIntrusiveTestWindow? = nil
+) -> MainWindowController {
+    TestWindowSupport.ensureBackgroundHost()
+    let controller = MainWindowController(
+        store: store,
+        initialSize: size,
+        window: customWindow
+    )
+    controller.present()
+    return controller
+}
+
+@MainActor
+func findSplitShellController(in window: NSWindow) -> MainSplitViewController? {
+    if let controller = window.contentViewController as? MainSplitViewController {
+        return controller
+    }
+    func search(_ view: NSView?) -> MainSplitViewController? {
         guard let view else { return nil }
         if let split = view as? TrackingSplitView,
-           let controller = split.delegate as? NativeSplitShellController {
+           let controller = split.delegate as? MainSplitViewController {
             return controller
         }
         var responder = view.nextResponder
         while let current = responder {
-            if let controller = current as? NativeSplitShellController {
+            if let controller = current as? MainSplitViewController {
                 return controller
             }
             responder = current.nextResponder
