@@ -406,6 +406,15 @@ public enum StatsAnalytics {
         }
     }
 
+    public nonisolated static func roleKind(for run: StatsRunInfo) -> StatsRoleKind {
+        if (run.latestEvent == .failed || run.latestEvent == .aborted),
+           let profile = run.profile?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           profile.hasPrefix("verify") {
+            return .verify
+        }
+        return roleKind(for: run.latestEvent)
+    }
+
     public nonisolated static func median(_ values: [Double]) -> Double? {
         let valid = values.filter(\.isFinite).sorted()
         guard !valid.isEmpty else { return nil }
@@ -419,12 +428,18 @@ public enum StatsAnalytics {
     // MARK: - 1. Overview: Token Composition, Role Share, Verification Outcomes
 
     public nonisolated static func tokenComposition(from totals: StatsTokenTotalsInfo) -> [StatsTokenCompositionSlice] {
+        let input = max(0, Double(totals.input) ?? 0)
+        let cacheRead = max(0, Double(totals.cacheRead) ?? 0)
+        let cacheWrite = max(0, Double(totals.cacheWrite) ?? 0)
+        let totalOutput = max(0, Double(totals.output) ?? 0)
+        let reasoning = max(0, Double(totals.reasoning) ?? 0)
+        let textOutput = max(0, totalOutput - reasoning)
         let values: [(StatsTokenKind, Double)] = [
-            (.input, max(0, Double(totals.input) ?? 0)),
-            (.cacheRead, max(0, Double(totals.cacheRead) ?? 0)),
-            (.cacheWrite, max(0, Double(totals.cacheWrite) ?? 0)),
-            (.output, max(0, Double(totals.output) ?? 0)),
-            (.reasoning, max(0, Double(totals.reasoning) ?? 0)),
+            (.input, input),
+            (.cacheRead, cacheRead),
+            (.cacheWrite, cacheWrite),
+            (.output, textOutput),
+            (.reasoning, reasoning),
         ]
         let sum = values.reduce(0.0) { $0 + $1.1 }
         return values.map { kind, amount in
@@ -440,7 +455,7 @@ public enum StatsAnalytics {
         var counts: [StatsRoleKind: Int] = [:]
         var tokenSums: [StatsRoleKind: Double] = [:]
         for run in runs {
-            let role = roleKind(for: run.latestEvent)
+            let role = roleKind(for: run)
             counts[role, default: 0] += 1
             tokenSums[role, default: 0] += runTokens(run)
         }
@@ -669,7 +684,10 @@ public enum StatsAnalytics {
 
         var l3RunsByKey: [FamilyModelKey: [StatsRunInfo]] = [:]
         for run in report.runs {
-            guard roleKind(for: run.latestEvent) == .l3 else { continue }
+            // `EventKind::Delivered` is uniquely emitted by `Role::L3` (aligned with
+            // `crates/anulus-core/src/stats.rs`), preventing failed/aborted VERIFY runs
+            // from leaking into L3 efficiency metrics when `StatsRunInfo` carries no role.
+            guard run.latestEvent == .delivered else { continue }
             let key = FamilyModelKey(
                 family: run.modelFamily ?? "unknown",
                 model: run.model

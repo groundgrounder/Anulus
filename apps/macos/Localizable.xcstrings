@@ -3097,8 +3097,8 @@
     },
     "stats.token.output": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Output" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输出" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Text Output" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正文输出" } }
       }
     },
     "stats.token.reasoning": {
