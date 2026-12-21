@@ -18626,7 +18626,19 @@ fn anl_lnx_04_stats_analytics_token_roles_outcomes_and_dst_trends() {
 
     // 3. DST spring-forward (23h day: 2026-03-08 in America/New_York) & fall-back (25h day: 2026-11-01).
     #[allow(deprecated)]
-    let ny_tz = glib::TimeZone::new(Some("America/New_York"));
+    let ny_tz = {
+        let iana = glib::TimeZone::new(Some("America/New_York"));
+        if iana.abbreviation(0) == "UTC" {
+            // Minimal sandboxes without zoneinfo fall back to UTC for IANA names;
+            // GLib's built-in POSIX rule encodes the exact same US Eastern DST transitions.
+            glib::TimeZone::new(Some("EST5EDT,M3.2.0/2,M11.1.0/2"))
+        } else {
+            iana
+        }
+    };
+    let winter_off = ny_tz.offset(ny_tz.find_interval(glib::TimeType::Universal, 1_767_268_800));
+    let summer_off = ny_tz.offset(ny_tz.find_interval(glib::TimeType::Universal, 1_782_907_200));
+    assert_eq!((winter_off, summer_off), (-18_000, -14_400));
     let spring_runs = vec![
         make_run(
             "SP1",
