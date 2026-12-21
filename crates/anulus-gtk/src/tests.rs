@@ -11317,9 +11317,10 @@ fn stats_dashboard_formatting_time_window_and_recent_runs_ordering() {
     };
     use stats::{
         StatsTimeRange, cached_tokens, cost_per_million, first_pass_rate, format_compact_tokens,
-        format_duration_f64, format_duration_u64, format_percent, format_usd, recent_runs_sorted,
-        total_cost_usd, total_tokens,
+        format_duration_f64, format_duration_u64, format_percent, format_usd, total_cost_usd,
+        total_tokens,
     };
+    use stats_analytics::{StatsRunStatusFilter, filtered_runs};
 
     // Time window start timestamps
     let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
@@ -11410,21 +11411,20 @@ fn stats_dashboard_formatting_time_window_and_recent_runs_ordering() {
         make_run("NEW", "2026-12-20T00:00:00Z"),
         make_run("MID", "2026-12-10T00:00:00Z"),
     ];
-    let sorted = recent_runs_sorted(&runs, 2);
+    let sorted = filtered_runs(&runs, StatsRunStatusFilter::All, "");
     assert_eq!(
         sorted
             .iter()
             .map(|r| r.task_id.as_str())
             .collect::<Vec<_>>(),
-        vec!["NEW", "MID"]
+        vec!["NEW", "MID", "OLD"]
     );
 }
 
 #[test]
 fn xvfb_stats_dashboard_time_window_filters_kpis_breakdowns_and_export() {
     use anulus_core::ledger::Timestamp;
-    use libadwaita::prelude::AdwDialogExt;
-    use stats::{BreakdownTab, ExportFormat, StatsTestHandle, StatsTimeRange};
+    use stats::{BreakdownTab, ExportFormat, StatsSection, StatsTestHandle, StatsTimeRange};
     use std::{cell::Cell, fs};
 
     run_on_test_gtk(|| {
@@ -11565,7 +11565,6 @@ general = [{{ engine = "eng-a" }}]
             .timestamp();
         let notices = Rc::new(RefCell::new(Vec::<Key>::new()));
         let handle = StatsTestHandle::open_with_clock(
-            &win,
             worker.clone(),
             vec!["daily".into(), "studio".into()],
             now_secs,
@@ -11600,20 +11599,32 @@ general = [{{ engine = "eng-a" }}]
                 .any(|t| t.contains(text(Key::StatsCacheHitLabel))),
             "cache hit rate badge missing: {label_texts:?}"
         );
-        assert!(
-            label_texts.iter().any(|t| t == text(Key::TrialLabel)),
-            "is_trial badge missing on expanded family: {label_texts:?}"
-        );
-        assert!(
-            labels.iter().any(|l| {
-                l.tooltip_text().as_deref() == Some(text(Key::StatsVerifyReworkTooltip))
-            }),
-            "validator-scope tooltip missing on breakdown rework column"
-        );
         // Secret scrubbed everywhere in UI labels!
         assert!(
             !label_texts.iter().any(|t| t.contains(secret)),
             "secret leaked into stats UI!"
+        );
+        // Switch to Usage module to verify trial badge, breakdown columns, and validator tooltip!
+        ctrl.select_section(StatsSection::Usage);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        let mut usage_labels = Vec::new();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut usage_labels);
+        let usage_texts: Vec<String> = usage_labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(
+            usage_texts.iter().any(|t| t == text(Key::TrialLabel)),
+            "is_trial badge missing on expanded family: {usage_texts:?}"
+        );
+        assert!(
+            usage_labels.iter().any(|l| {
+                l.tooltip_text().as_deref() == Some(text(Key::StatsVerifyReworkTooltip))
+            }),
+            "validator-scope tooltip missing on breakdown rework column"
+        );
+        assert!(
+            usage_texts
+                .iter()
+                .any(|t| t == text(Key::StatsUnitCostColumn)),
+            "unit cost column missing in breakdown table: {usage_texts:?}"
         );
 
         // 2. Time window switching: 30d -> 5 runs, 15d -> 4 runs, 7d -> 2 runs, back to All -> 6 runs.
@@ -11692,8 +11703,8 @@ general = [{{ engine = "eng-a" }}]
         assert_eq!(ctrl.export_error_text(), text(Key::StatsExportError));
 
         drop(ctrl);
-        if let Some(dialog) = handle.dialog() {
-            dialog.force_close();
+        if let Some(stats_win) = handle.window() {
+            stats_win.close();
         }
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(20));
@@ -11964,7 +11975,7 @@ fn i18n_locale_env_precedence_cli_parsing_and_raii_guard() {
 fn xvfb_bilingual_ui_renders_without_cross_language_leakage() {
     use anulus_core::{Config, HostOverview, Role, WorkspaceOverview, ledger::Timestamp};
     use i18n::{Locale, LocaleGuard};
-    use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt};
+    use libadwaita::prelude::AdwApplicationWindowExt;
     use settings::SettingsTestHandle;
     use stats::StatsTestHandle;
     use std::{cell::Cell, fs};
@@ -12127,7 +12138,6 @@ general = [{ engine = "acp" }]
 
             // Stats dashboard in English
             let st_handle = StatsTestHandle::open_with_clock(
-                &win,
                 worker.clone(),
                 vec!["daily".into()],
                 now_secs,
@@ -12140,7 +12150,7 @@ general = [{ engine = "acp" }]
                     .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
             });
             let mut st_texts = Vec::new();
-            collect_visible_labels(st_handle.dialog().unwrap().upcast_ref(), &mut st_texts);
+            collect_visible_labels(st_handle.window().unwrap().upcast_ref(), &mut st_texts);
             assert!(st_texts.iter().any(|t| t == "All Time"), "{st_texts:?}");
             assert!(
                 st_texts.iter().any(|t| t == "First-Pass Rate"),
@@ -12150,8 +12160,8 @@ general = [{ engine = "acp" }]
                 !st_texts.iter().any(|t| has_cjk(t)),
                 "CJK leaked in EN Stats: {st_texts:?}"
             );
-            if let Some(d) = st_handle.dialog() {
-                d.force_close();
+            if let Some(w) = st_handle.window() {
+                w.close();
             }
             wait_until(|| {
                 pump_gtk_for(std::time::Duration::from_millis(16));
@@ -12230,7 +12240,6 @@ general = [{ engine = "acp" }]
             });
 
             let st_handle = StatsTestHandle::open_with_clock(
-                &win,
                 worker.clone(),
                 vec!["daily".into()],
                 now_secs,
@@ -12243,11 +12252,11 @@ general = [{ engine = "acp" }]
                     .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
             });
             let mut st_texts = Vec::new();
-            collect_visible_labels(st_handle.dialog().unwrap().upcast_ref(), &mut st_texts);
+            collect_visible_labels(st_handle.window().unwrap().upcast_ref(), &mut st_texts);
             assert!(st_texts.iter().any(|t| t == "全部"), "{st_texts:?}");
-            assert!(st_texts.iter().any(|t| t == "首次通过率"), "{st_texts:?}");
-            if let Some(d) = st_handle.dialog() {
-                d.force_close();
+            assert!(st_texts.iter().any(|t| t == "一次通过率"), "{st_texts:?}");
+            if let Some(w) = st_handle.window() {
+                w.close();
             }
             wait_until(|| {
                 pump_gtk_for(std::time::Duration::from_millis(16));
@@ -16426,7 +16435,7 @@ fn anl_lnx_03b_shell_subtraction_reveal_button_and_stats_auto_passed() {
     };
     use gtk4::{gio, prelude::*};
     use i18n::{Key, Locale, LocaleGuard, text};
-    use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt};
+    use libadwaita::prelude::AdwApplicationWindowExt;
     use stats::StatsTestHandle;
     use std::{cell::Cell, fs, rc::Rc, sync::Arc, time::Duration};
 
@@ -16761,11 +16770,12 @@ general = [{ engine = "primary" }]
                 .default_height(700)
                 .build();
             s_win.present();
-            let st_handle = StatsTestHandle::open_with_clock(
-                &s_win,
+            let st_handle = StatsTestHandle::open_with_options(
                 stats_worker.clone(),
                 vec!["daily".into()],
+                stats::StatsSection::Runs,
                 now_secs,
+                None,
                 |_| {},
             );
             wait_until(|| {
@@ -16774,13 +16784,13 @@ general = [{ engine = "primary" }]
                     .controller()
                     .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
             });
-            let dialog = st_handle.dialog().unwrap();
+            let stats_win = st_handle.window().unwrap();
             let mut labels = Vec::new();
-            collect_labels_in_widget(dialog.upcast_ref(), &mut labels);
+            collect_labels_in_widget(stats_win.upcast_ref(), &mut labels);
             let nh_label = labels
                 .iter()
                 .find(|l| l.text() == expected_label)
-                .unwrap_or_else(|| panic!("missing '{expected_label}' label in stats dialog"));
+                .unwrap_or_else(|| panic!("missing '{expected_label}' label in stats window"));
             assert!(
                 nh_label.has_css_class("stats-rate-ok"),
                 "Auto-passed label must carry green stats-rate-ok class"
@@ -16793,7 +16803,7 @@ general = [{ engine = "primary" }]
                 parent_tip.as_deref(),
                 Some(text(Key::StatsEventNeedsHumanTooltip))
             );
-            dialog.force_close();
+            stats_win.close();
             wait_until(|| {
                 pump_gtk_for(Duration::from_millis(16));
                 st_handle.controller().is_none()
@@ -18379,5 +18389,1243 @@ general = [{{ engine = "acp-mock" }}]
         drop(host);
         win.destroy();
         pump_gtk_for(Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_04_stats_analytics_token_roles_outcomes_and_dst_trends() {
+    use anulus_core::{
+        EventKind, ReasonCode,
+        guardrails::BriefVersion,
+        ledger::{Timestamp, Usage},
+        stats::{Run, TokenTotals},
+    };
+    use stats::total_tokens;
+    use stats_analytics::{
+        LocalDate, StatsOutcomeKind, StatsRoleKind, StatsRunStatusFilter, StatsTimePeriod,
+        StatsTokenKind, StatsTrendGranularity, filtered_runs, host_distribution, outcome_breakdown,
+        rhythm_summary, role_breakdown, token_composition, usage_trend,
+    };
+
+    let make_run = |id: &str,
+                    ts: &str,
+                    event: EventKind,
+                    reason: Option<ReasonCode>,
+                    host: &str,
+                    ws: &str,
+                    profile: Option<&str>,
+                    model: Option<&str>,
+                    duration_sec: Option<u64>,
+                    usage: Option<Usage>,
+                    summary: Option<&str>| Run {
+        workspace: ws.into(),
+        host: host.into(),
+        task_id: id.into(),
+        job_id: Some(format!("job-{id}")),
+        brief_version: Some("v1".parse::<BriefVersion>().unwrap()),
+        event_id: format!("evt-{id}"),
+        ts: Timestamp::parse_from_rfc3339(ts).unwrap(),
+        latest_event: event,
+        engine: Some("acp-mock".into()),
+        model: model.map(str::to_owned),
+        model_family: Some("fam-a".into()),
+        profile: profile.map(str::to_owned),
+        duration_sec,
+        reason_code: reason,
+        usage,
+        summary: summary.map(str::to_owned),
+    };
+
+    // 1. Token 5-slice composition: standard reasoning <= output matches total_tokens exactly.
+    let totals = TokenTotals {
+        input: 1_200,
+        cache_read: 800,
+        cache_write: 150,
+        output: 500,
+        reasoning: 120,
+    };
+    let slices = token_composition(&totals);
+    assert_eq!(slices.len(), 5);
+    assert_eq!(slices[0].kind, StatsTokenKind::Input);
+    assert_eq!(slices[0].tokens, 1_200);
+    assert_eq!(slices[1].kind, StatsTokenKind::CacheRead);
+    assert_eq!(slices[1].tokens, 800);
+    assert_eq!(slices[2].kind, StatsTokenKind::CacheWrite);
+    assert_eq!(slices[2].tokens, 150);
+    assert_eq!(slices[3].kind, StatsTokenKind::Output);
+    assert_eq!(slices[3].tokens, 380); // 500 - 120 (non-reasoning text output)
+    assert_eq!(slices[4].kind, StatsTokenKind::Reasoning);
+    assert_eq!(slices[4].tokens, 120);
+    let slice_sum: u128 = slices.iter().map(|s| s.tokens).sum();
+    assert_eq!(slice_sum, total_tokens(&totals));
+
+    // Edge case: reasoning > output clamps text_output to 0 without underflow.
+    let over_reasoning = TokenTotals {
+        input: 100,
+        cache_read: 0,
+        cache_write: 0,
+        output: 40,
+        reasoning: 90,
+    };
+    let over_slices = token_composition(&over_reasoning);
+    assert_eq!(over_slices[3].tokens, 0);
+    assert_eq!(over_slices[4].tokens, 90);
+
+    // Edge case: all-zero totals -> 0 shares, no NaN.
+    let zero_slices = token_composition(&TokenTotals::default());
+    assert!(zero_slices.iter().all(|s| s.tokens == 0 && s.share == 0.0));
+
+    // 2. Role breakdown & outcome breakdown.
+    let role_runs = vec![
+        make_run(
+            "R1",
+            "2026-03-07T15:00:00Z",
+            EventKind::Delivered,
+            None,
+            "host-a",
+            "daily",
+            Some("code"),
+            Some("m-a"),
+            Some(30),
+            Some(Usage {
+                input_tokens: Some(400),
+                output_tokens: Some(100),
+                ..Usage::default()
+            }),
+            Some("delivered ok"),
+        ),
+        make_run(
+            "R2",
+            "2026-03-07T16:00:00Z",
+            EventKind::VerifyPassed,
+            None,
+            "host-a",
+            "daily",
+            Some("verify_cross"),
+            Some("m-b"),
+            Some(12),
+            Some(Usage {
+                input_tokens: Some(200),
+                output_tokens: Some(50),
+                ..Usage::default()
+            }),
+            None,
+        ),
+        make_run(
+            "R3",
+            "2026-03-07T17:00:00Z",
+            EventKind::Failed,
+            Some(ReasonCode::EnvIssue),
+            "host-b",
+            "studio",
+            Some("  Verify_Strict "),
+            Some("m-b"),
+            Some(5),
+            Some(Usage {
+                input_tokens: Some(100),
+                output_tokens: Some(50),
+                ..Usage::default()
+            }),
+            None,
+        ),
+        make_run(
+            "R4",
+            "2026-03-07T18:00:00Z",
+            EventKind::HandoffDelivered,
+            None,
+            "host-b",
+            "studio",
+            Some("general"),
+            Some("m-c"),
+            Some(20),
+            Some(Usage {
+                input_tokens: Some(80),
+                output_tokens: Some(20),
+                ..Usage::default()
+            }),
+            None,
+        ),
+        make_run(
+            "R5",
+            "2026-03-07T19:00:00Z",
+            EventKind::VerifyRework,
+            Some(ReasonCode::TechBug),
+            "host-a",
+            "daily",
+            Some("verify"),
+            Some("m-b"),
+            Some(18),
+            None,
+            None,
+        ),
+        make_run(
+            "R6",
+            "2026-03-07T20:00:00Z",
+            EventKind::VerifyRework,
+            Some(ReasonCode::SpecGap),
+            "host-a",
+            "daily",
+            Some("verify"),
+            Some("m-b"),
+            Some(15),
+            None,
+            None,
+        ),
+        make_run(
+            "R7",
+            "2026-03-07T21:00:00Z",
+            EventKind::GapBlocked,
+            Some(ReasonCode::WhitelistGap),
+            "host-a",
+            "daily",
+            Some("code"),
+            Some("m-a"),
+            Some(10),
+            None,
+            None,
+        ),
+        make_run(
+            "R8",
+            "2026-03-07T22:00:00Z",
+            EventKind::NeedsHuman,
+            Some(ReasonCode::HumanGate),
+            "host-a",
+            "daily",
+            Some("verify"),
+            Some("m-b"),
+            Some(14),
+            None,
+            None,
+        ),
+    ];
+    let roles = role_breakdown(&role_runs);
+    let l3 = roles.iter().find(|r| r.role == StatsRoleKind::L3).unwrap();
+    let verify = roles
+        .iter()
+        .find(|r| r.role == StatsRoleKind::Verify)
+        .unwrap();
+    let handoff = roles
+        .iter()
+        .find(|r| r.role == StatsRoleKind::Handoff)
+        .unwrap();
+    assert_eq!(l3.run_count, 2); // R1 (Delivered), R7 (GapBlocked)
+    assert_eq!(verify.run_count, 5); // R2, R3 (Failed with verify* profile), R5, R6, R8
+    assert_eq!(handoff.run_count, 1); // R4
+    assert_eq!(l3.tokens, 500);
+    assert_eq!(verify.tokens, 400);
+    assert_eq!(handoff.tokens, 100);
+    assert!((l3.token_share - 0.5).abs() < 1e-9);
+
+    let outcomes = outcome_breakdown(&role_runs);
+    let count_of = |k: StatsOutcomeKind| outcomes.iter().find(|o| o.kind == k).unwrap().count;
+    assert_eq!(count_of(StatsOutcomeKind::Passed), 2); // R2 + R8 (NeedsHuman)
+    assert_eq!(count_of(StatsOutcomeKind::TechRework), 1); // R5
+    assert_eq!(count_of(StatsOutcomeKind::SpecRework), 1); // R6
+    assert_eq!(count_of(StatsOutcomeKind::GapBlocked), 1); // R7
+    assert_eq!(count_of(StatsOutcomeKind::BlockedOrFailed), 1); // R3
+
+    // 3. DST spring-forward (23h day: 2026-03-08 in America/New_York) & fall-back (25h day: 2026-11-01).
+    #[allow(deprecated)]
+    let ny_tz = glib::TimeZone::new(Some("America/New_York"));
+    let spring_runs = vec![
+        make_run(
+            "SP1",
+            "2026-03-07T15:00:00Z",
+            EventKind::Delivered,
+            None,
+            "ny",
+            "daily",
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        ),
+        make_run(
+            "SP2",
+            "2026-03-08T15:00:00Z",
+            EventKind::Delivered,
+            None,
+            "ny",
+            "daily",
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        ),
+        make_run(
+            "SP3",
+            "2026-03-09T15:00:00Z",
+            EventKind::Delivered,
+            None,
+            "ny",
+            "daily",
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        ),
+    ];
+    let spring_trend = usage_trend(&spring_runs, &ny_tz);
+    assert_eq!(spring_trend.granularity, StatsTrendGranularity::Day);
+    let spring_dates: Vec<LocalDate> = spring_trend.points.iter().map(|p| p.bucket_date).collect();
+    assert_eq!(
+        spring_dates,
+        vec![
+            LocalDate::new(2026, 3, 7),
+            LocalDate::new(2026, 3, 8),
+            LocalDate::new(2026, 3, 9),
+        ]
+    );
+    let spring_rhythm = rhythm_summary(&spring_runs, &ny_tz);
+    assert_eq!(spring_rhythm.active_days, 3);
+    assert_eq!(spring_rhythm.longest_streak_days, 3);
+    assert_eq!(
+        spring_rhythm.peak_day.as_ref().map(|p| p.date_key.as_str()),
+        Some("2026-03-09")
+    );
+
+    let fall_runs = vec![
+        make_run(
+            "FA1",
+            "2026-10-31T23:30:00Z",
+            EventKind::Delivered,
+            None,
+            "ny",
+            "daily",
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        ), // 19:30 EDT Oct 31 (night)
+        make_run(
+            "FA2",
+            "2026-11-01T05:30:00Z",
+            EventKind::Delivered,
+            None,
+            "ny",
+            "daily",
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        ), // 01:30 EDT Nov 1 (night)
+        make_run(
+            "FA3",
+            "2026-11-01T06:30:00Z",
+            EventKind::Delivered,
+            None,
+            "ny",
+            "daily",
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        ), // 01:30 EST Nov 1 (night)
+        make_run(
+            "FA4",
+            "2026-11-02T17:00:00Z",
+            EventKind::Delivered,
+            None,
+            "ny",
+            "daily",
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        ), // 12:00 EST Nov 2 (afternoon)
+    ];
+    let fall_trend = usage_trend(&fall_runs, &ny_tz);
+    assert_eq!(fall_trend.granularity, StatsTrendGranularity::Day);
+    assert_eq!(fall_trend.points.len(), 3);
+    assert_eq!(
+        fall_trend.points[0].bucket_date,
+        LocalDate::new(2026, 10, 31)
+    );
+    assert_eq!(
+        fall_trend.points[1].bucket_date,
+        LocalDate::new(2026, 11, 1)
+    );
+    assert_eq!(fall_trend.points[1].run_count, 2); // Both 01:30 runs merged into Nov 1!
+    assert_eq!(
+        fall_trend.points[2].bucket_date,
+        LocalDate::new(2026, 11, 2)
+    );
+
+    let fall_rhythm = rhythm_summary(&fall_runs, &ny_tz);
+    assert_eq!(fall_rhythm.active_days, 3);
+    assert_eq!(fall_rhythm.longest_streak_days, 3);
+    assert_eq!(fall_rhythm.night_run_count, 3);
+    assert_eq!(fall_rhythm.night_share, Some(0.75));
+    assert_eq!(
+        fall_rhythm
+            .peak_day
+            .as_ref()
+            .map(|p| (p.date_key.as_str(), p.run_count)),
+        Some(("2026-11-01", 2))
+    );
+    let period_count = |p: StatsTimePeriod| {
+        fall_rhythm
+            .periods
+            .iter()
+            .find(|b| b.period == p)
+            .unwrap()
+            .run_count
+    };
+    assert_eq!(period_count(StatsTimePeriod::LateNight), 2);
+    assert_eq!(period_count(StatsTimePeriod::Evening), 1);
+    assert_eq!(period_count(StatsTimePeriod::Afternoon), 1);
+    assert_eq!(period_count(StatsTimePeriod::Morning), 0);
+
+    // 4. Span > 45 days switches automatically to Monday-aligned weekly buckets; span == 45 stays daily.
+    let utc = glib::TimeZone::utc();
+    let span45 = vec![
+        make_run(
+            "D0",
+            "2026-01-01T12:00:00Z",
+            EventKind::Delivered,
+            None,
+            "h1",
+            "daily",
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        make_run(
+            "D45",
+            "2026-02-15T12:00:00Z",
+            EventKind::Delivered,
+            None,
+            "h1",
+            "daily",
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    ];
+    let t45 = usage_trend(&span45, &utc);
+    assert_eq!(t45.granularity, StatsTrendGranularity::Day);
+    assert_eq!(t45.points.len(), 46);
+
+    let span46 = vec![
+        make_run(
+            "W0",
+            "2026-01-01T12:00:00Z",
+            EventKind::Delivered,
+            None,
+            "h1",
+            "daily",
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        make_run(
+            "W46",
+            "2026-02-16T12:00:00Z",
+            EventKind::Delivered,
+            None,
+            "h1",
+            "daily",
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    ];
+    let t46 = usage_trend(&span46, &utc);
+    assert_eq!(t46.granularity, StatsTrendGranularity::Week);
+    assert!(
+        t46.points
+            .iter()
+            .all(|p| p.bucket_date.weekday_index() == 0)
+    );
+    assert!(t46.points.len() >= 7);
+
+    // 5. Multi-host distribution sorting (run_count desc, host asc).
+    let host_runs = vec![
+        make_run(
+            "H1",
+            "2026-04-01T10:00:00Z",
+            EventKind::Delivered,
+            None,
+            "zeta",
+            "daily",
+            None,
+            None,
+            Some(40),
+            None,
+            None,
+        ),
+        make_run(
+            "H2",
+            "2026-04-01T11:00:00Z",
+            EventKind::Delivered,
+            None,
+            "alpha",
+            "daily",
+            None,
+            None,
+            Some(20),
+            None,
+            None,
+        ),
+        make_run(
+            "H3",
+            "2026-04-01T12:00:00Z",
+            EventKind::Delivered,
+            None,
+            "beta",
+            "daily",
+            None,
+            None,
+            Some(30),
+            None,
+            None,
+        ),
+        make_run(
+            "H4",
+            "2026-04-01T13:00:00Z",
+            EventKind::Delivered,
+            None,
+            "beta",
+            "daily",
+            None,
+            None,
+            Some(50),
+            None,
+            None,
+        ),
+    ];
+    let hosts = host_distribution(&host_runs);
+    let host_names: Vec<&str> = hosts.iter().map(|h| h.host.as_str()).collect();
+    assert_eq!(host_names, vec!["beta", "alpha", "zeta"]);
+    assert_eq!(hosts[0].median_duration_sec, Some(40.0));
+
+    // 6. Runs filtering removes 30-item cap and supports status + case-insensitive keyword search.
+    let mut many_runs = Vec::new();
+    for i in 0..35usize {
+        let day = 1 + (i % 28);
+        let ts = format!("2026-05-{day:02}T10:{:02}:00Z", i % 60);
+        let event = match i % 5 {
+            0 => EventKind::Delivered,
+            1 => EventKind::VerifyRework,
+            2 => EventKind::GapBlocked,
+            3 => EventKind::Failed,
+            _ => EventKind::NeedsHuman,
+        };
+        many_runs.push(make_run(
+            &format!("TASK-{i:02}"),
+            &ts,
+            event,
+            None,
+            if i == 17 { "needle-host" } else { "std-host" },
+            "daily",
+            Some("code"),
+            Some("model-x"),
+            Some(15),
+            None,
+            if i == 23 {
+                Some("Special Keyword Summary")
+            } else {
+                None
+            },
+        ));
+    }
+    assert_eq!(
+        filtered_runs(&many_runs, StatsRunStatusFilter::All, "").len(),
+        35
+    );
+    assert_eq!(
+        filtered_runs(&many_runs, StatsRunStatusFilter::Passed, "").len(),
+        14
+    );
+    assert_eq!(
+        filtered_runs(&many_runs, StatsRunStatusFilter::Rework, "").len(),
+        7
+    );
+    assert_eq!(
+        filtered_runs(&many_runs, StatsRunStatusFilter::Blocked, "").len(),
+        7
+    );
+    assert_eq!(
+        filtered_runs(&many_runs, StatsRunStatusFilter::Failed, "").len(),
+        7
+    );
+    assert_eq!(
+        filtered_runs(&many_runs, StatsRunStatusFilter::All, "NEEDLE-HOST")
+            .iter()
+            .map(|r| r.task_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["TASK-17"]
+    );
+    assert_eq!(
+        filtered_runs(&many_runs, StatsRunStatusFilter::All, "keyword summary")
+            .iter()
+            .map(|r| r.task_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["TASK-23"]
+    );
+
+    // 7. Empty boundary checks.
+    assert!(usage_trend(&[], &utc).points.is_empty());
+    let empty_rhythm = rhythm_summary(&[], &utc);
+    assert_eq!(empty_rhythm.active_days, 0);
+    assert_eq!(empty_rhythm.longest_streak_days, 0);
+    assert_eq!(empty_rhythm.peak_day, None);
+    assert_eq!(empty_rhythm.night_share, None);
+    assert!(host_distribution(&[]).is_empty());
+}
+
+#[test]
+fn anl_lnx_04_stats_analytics_quality_l3_and_cross_family_isolation() {
+    use anulus_core::{
+        EventKind, ReasonCode, StatsReport,
+        ledger::{Timestamp, Usage},
+        stats::{AttributedQuality, FamilyStats, Metrics, ModelStats, Run},
+    };
+    use stats_analytics::{StatsEfficiencyQuadrant, efficiency_matrix, quality_summary};
+
+    let make_run = |id: &str,
+                    event: EventKind,
+                    family: &str,
+                    model: &str,
+                    profile: &str,
+                    duration: u64,
+                    cache_read: Option<u64>,
+                    cost: Option<f64>| Run {
+        workspace: "daily".into(),
+        host: "h1".into(),
+        task_id: id.into(),
+        job_id: Some(format!("j-{id}")),
+        brief_version: None,
+        event_id: format!("e-{id}"),
+        ts: Timestamp::parse_from_rfc3339("2026-06-01T12:00:00Z").unwrap(),
+        latest_event: event,
+        engine: Some("acp".into()),
+        model: Some(model.into()),
+        model_family: Some(family.into()),
+        profile: Some(profile.into()),
+        duration_sec: Some(duration),
+        reason_code: None,
+        usage: Some(Usage {
+            input_tokens: Some(500_000),
+            cache_read_tokens: cache_read,
+            output_tokens: Some(500_000),
+            cost_usd: cost,
+            ..Usage::default()
+        }),
+        summary: None,
+    };
+
+    let report = StatsReport {
+        overall: Metrics {
+            total_runs: 6,
+            deliveries: 3,
+            verify_passed: 3,
+            verify_rework: 1,
+            rework_rate: Some(0.25),
+            tech_bug_rework_rate: Some(0.25),
+            ..Metrics::default()
+        },
+        by_model_family: vec![
+            FamilyStats {
+                name: "alpha".into(),
+                metrics: Metrics::default(),
+                models: vec![ModelStats {
+                    name: Some("shared-model".into()),
+                    is_trial: true,
+                    metrics: Metrics::default(),
+                }],
+            },
+            FamilyStats {
+                name: "beta".into(),
+                metrics: Metrics::default(),
+                models: vec![ModelStats {
+                    name: Some("shared-model".into()),
+                    is_trial: false,
+                    metrics: Metrics::default(),
+                }],
+            },
+        ],
+        by_model: vec![ModelStats {
+            name: Some("shared-model".into()),
+            is_trial: false,
+            metrics: Metrics::default(),
+        }],
+        by_engine: Vec::new(),
+        by_profile: Vec::new(),
+        by_workspace: Vec::new(),
+        runs: vec![
+            make_run(
+                "L1",
+                EventKind::Delivered,
+                "alpha",
+                "shared-model",
+                "code",
+                20,
+                Some(1_000_000),
+                Some(4.0),
+            ),
+            make_run(
+                "L2",
+                EventKind::Delivered,
+                "beta",
+                "shared-model",
+                "code",
+                120,
+                Some(0),
+                Some(10.0),
+            ),
+            make_run(
+                "VF1",
+                EventKind::Failed,
+                "alpha",
+                "shared-model",
+                "general",
+                9999,
+                Some(0),
+                Some(500.0),
+            ),
+            make_run(
+                "VF2",
+                EventKind::Aborted,
+                "alpha",
+                "shared-model",
+                "verify_cross",
+                8888,
+                Some(0),
+                Some(400.0),
+            ),
+            make_run(
+                "G1",
+                EventKind::GapBlocked,
+                "alpha",
+                "shared-model",
+                "code",
+                15,
+                None,
+                None,
+            ),
+            Run {
+                reason_code: Some(ReasonCode::TechBug),
+                ..make_run(
+                    "VR1",
+                    EventKind::VerifyRework,
+                    "beta",
+                    "shared-model",
+                    "verify",
+                    10,
+                    None,
+                    None,
+                )
+            },
+        ],
+        l3_attributed_quality: vec![
+            AttributedQuality {
+                model_family: "alpha".into(),
+                model: Some("shared-model".into()),
+                verify_passed: 2,
+                verify_rework: 0,
+                tech_bug: 0,
+                rework_rate: 0.0,
+                tech_bug_rework_rate: 0.0,
+            },
+            AttributedQuality {
+                model_family: "beta".into(),
+                model: Some("shared-model".into()),
+                verify_passed: 1,
+                verify_rework: 1,
+                tech_bug: 1,
+                rework_rate: 0.5,
+                tech_bug_rework_rate: 0.5,
+            },
+        ],
+    };
+
+    let q = quality_summary(&report);
+    assert_eq!(q.delivered_count, 2);
+    assert_eq!(q.gap_blocked_count, 1);
+    assert!((q.brief_first_start_rate.unwrap() - (2.0 / 3.0)).abs() < 1e-9);
+    assert_eq!(q.verify_intercept_rate, Some(0.25));
+    assert_eq!(q.tech_bug_rework_rate, Some(0.25));
+    assert_eq!(q.tech_bug_count, 1);
+    assert_eq!(q.spec_rework_count, 0);
+
+    let matrix = efficiency_matrix(&report);
+    assert_eq!(matrix.points.len(), 2);
+    let alpha = matrix
+        .points
+        .iter()
+        .find(|p| p.model_family == "alpha")
+        .unwrap();
+    let beta = matrix
+        .points
+        .iter()
+        .find(|p| p.model_family == "beta")
+        .unwrap();
+
+    assert_eq!(alpha.median_duration_sec, Some(20.0));
+    assert!((alpha.cache_hit_rate.unwrap() - (1_000_000.0 / 1_500_000.0)).abs() < 1e-9);
+    assert!((alpha.cost_per_million_usd.unwrap() - 2.0).abs() < 1e-9);
+    assert!(alpha.is_trial);
+
+    assert_eq!(beta.median_duration_sec, Some(120.0));
+    assert_eq!(beta.cache_hit_rate, Some(0.0));
+    assert!((beta.cost_per_million_usd.unwrap() - 10.0).abs() < 1e-9);
+    assert!(!beta.is_trial);
+
+    assert_eq!(matrix.median_duration_reference, Some(70.0));
+    assert_eq!(matrix.median_first_pass_reference, Some(0.75));
+    assert_eq!(
+        matrix.quadrant(alpha),
+        Some(StatsEfficiencyQuadrant::FastReliable)
+    );
+    assert_eq!(
+        matrix.quadrant(beta),
+        Some(StatsEfficiencyQuadrant::SlowRisky)
+    );
+}
+
+#[test]
+fn anl_lnx_04_xvfb_stats_window_nonmodal_singleton_shortcuts_theme_and_parent_close() {
+    use gtk4::{gdk, gio, prelude::*};
+    use libadwaita::prelude::AdwApplicationWindowExt;
+    use stats::{StatsSection, shortcut_section};
+
+    let ctrl_alt = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+    assert_eq!(
+        shortcut_section(gdk::Key::_1, ctrl_alt),
+        Some(StatsSection::Overview)
+    );
+    assert_eq!(
+        shortcut_section(gdk::Key::_2, ctrl_alt),
+        Some(StatsSection::Usage)
+    );
+    assert_eq!(
+        shortcut_section(gdk::Key::_3, ctrl_alt),
+        Some(StatsSection::Quality)
+    );
+    assert_eq!(
+        shortcut_section(gdk::Key::_4, ctrl_alt),
+        Some(StatsSection::Rhythm)
+    );
+    assert_eq!(
+        shortcut_section(gdk::Key::_5, ctrl_alt),
+        Some(StatsSection::Runs)
+    );
+    assert_eq!(
+        shortcut_section(gdk::Key::KP_3, ctrl_alt),
+        Some(StatsSection::Quality)
+    );
+    assert_eq!(
+        shortcut_section(gdk::Key::_1, gdk::ModifierType::CONTROL_MASK),
+        None
+    );
+    assert_eq!(
+        shortcut_section(gdk::Key::_1, ctrl_alt | gdk::ModifierType::SUPER_MASK),
+        None
+    );
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1 = root.join("l1");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&l1).unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestStatsWin04")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::ForceLight,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        // 1. Independent non-modal adw::Window (1040x720 default, 840x560 min).
+        window.open_stats_section(StatsSection::Overview);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window
+                .test_stats_controller()
+                .is_some_and(|c| !c.is_loading())
+        });
+        let win1 = window.test_stats_window().unwrap();
+        let ctrl1 = window.test_stats_controller().unwrap();
+        assert!(!win1.is_modal(), "stats window must be non-modal");
+        assert!(win1.is_resizable(), "stats window must be resizable");
+        assert_eq!(win1.default_width(), 1040);
+        assert_eq!(win1.default_height(), 720);
+        assert_eq!(win1.size_request(), (840, 560));
+        assert_eq!(ctrl1.active_section(), StatsSection::Overview);
+        assert!(window.widget.visible_dialog().is_none());
+
+        // 2. Repeated open reuses window, switches target section, and refreshes.
+        window.open_stats_section(StatsSection::Quality);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window
+                .test_stats_controller()
+                .is_some_and(|c| !c.is_loading())
+        });
+        let win2 = window.test_stats_window().unwrap();
+        assert_eq!(win1, win2, "repeated open_stats_section must reuse window");
+        assert_eq!(ctrl1.active_section(), StatsSection::Quality);
+
+        // 3. Key controllers installed on both main window and stats window.
+        let has_key_ctrl = |w: &gtk4::Widget| {
+            let ctrls = w.observe_controllers();
+            (0..ctrls.n_items()).any(|i| {
+                ctrls
+                    .item(i)
+                    .and_then(|o| o.downcast::<gtk4::EventControllerKey>().ok())
+                    .is_some()
+            })
+        };
+        assert!(has_key_ctrl(window.widget.upcast_ref()));
+        assert!(has_key_ctrl(win1.upcast_ref()));
+
+        // 4. Light/dark switch triggers chart redraw cleanly with zero crash.
+        let sm = libadwaita::StyleManager::default();
+        sm.set_color_scheme(libadwaita::ColorScheme::ForceDark);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        sm.set_color_scheme(libadwaita::ColorScheme::ForceLight);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        // 5. Closing stats window clears weak reference cleanly.
+        drop(ctrl1);
+        drop(win2);
+        win1.close();
+        drop(win1);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_stats_window().is_none()
+        });
+
+        // 6. Reopen stats window, then close main window -> stats window closed cleanly (no orphan).
+        window.open_stats_section(StatsSection::Rhythm);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_stats_window().is_some()
+        });
+        let win3 = window.test_stats_window().unwrap();
+        let weak_win3 = win3.downgrade();
+        drop(win3);
+        window.widget.close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_stats_window().is_none() && weak_win3.upgrade().is_none()
+        });
+        drop(window);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_04_xvfb_five_modules_charts_filters_and_runs_interactions() {
+    use anulus_core::ledger::Timestamp;
+    use stats::{BreakdownTab, StatsSection, StatsTestHandle};
+    use stats_analytics::{StatsRunStatusFilter, StatsTrendMetric};
+    use std::{cell::Cell, fs};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+
+        let secret = "SECRET_RUN_SUMMARY_776655";
+        let mut events = Vec::new();
+        for i in 0..17usize {
+            let day = 1 + i;
+            let hour = if i % 3 == 0 { 22 } else { 10 };
+            let host = if i % 2 == 0 {
+                "workstation-a"
+            } else {
+                "laptop-b"
+            };
+            let model = if i % 2 == 0 {
+                "model-fast"
+            } else {
+                "model-deep"
+            };
+            let family = if i % 2 == 0 { "alpha" } else { "beta" };
+            let jid = format!("job-l3-{i}");
+            events.push(serde_json::json!({
+                "ts": format!("2026-12-{day:02}T{hour:02}:15:00Z"),
+                "event_id": format!("ev-l3-{i}"),
+                "host": host,
+                "task_id": format!("ANL-{i:02}"),
+                "job_id": jid,
+                "brief_version": "v1",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "eng-a",
+                "model": model,
+                "model_family": family,
+                "profile": "code",
+                "duration_sec": if i % 2 == 0 { 25 } else { 95 },
+                "usage": {
+                    "input_tokens": 10000,
+                    "cache_read_tokens": 5000,
+                    "cache_write_tokens": 1000,
+                    "output_tokens": 3000,
+                    "reasoning_tokens": 600,
+                    "cost_usd": 0.08,
+                    "cost_estimated": i % 2 == 1
+                },
+                "summary": format!("Delivered task {i} token {secret}")
+            }));
+            events.push(serde_json::json!({
+                "ts": format!("2026-12-{day:02}T{hour:02}:30:00Z"),
+                "event_id": format!("ev-vf-{i}"),
+                "host": host,
+                "task_id": format!("ANL-{i:02}"),
+                "job_id": format!("job-vf-{i}"),
+                "parent_job_id": format!("job-l3-{i}"),
+                "brief_version": "v1",
+                "event": if i % 4 == 0 { "verify_rework" } else { "verify_passed" },
+                "role": "VERIFY",
+                "reason_code": if i % 4 == 0 { "tech_bug" } else { "ok" },
+                "engine": "eng-b",
+                "model": "verify-model",
+                "model_family": "gamma",
+                "profile": "verify_cross",
+                "duration_sec": 14,
+                "usage": {"input_tokens": 2000, "output_tokens": 400, "cost_usd": 0.01}
+            }));
+        }
+        fs::write(
+            home.join("root/runs/all.jsonl"),
+            events.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "home/root"
+
+[engines.eng-a]
+program = "/bin/sh"
+protocol = "acp"
+[engines.eng-a.protocol_env]
+API_SECRET = "{secret}"
+
+[engines.eng-b]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+code = [{{ engine = "eng-a" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let handle = StatsTestHandle::open_with_options(
+            worker.clone(),
+            vec!["daily".into()],
+            StatsSection::Overview,
+            now_secs,
+            Some(glib::TimeZone::utc()),
+            |_| {},
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+        });
+
+        let ctrl = handle.controller().unwrap();
+        // Module 1: Overview (3 charts: Donut, Role HorizontalBar, Outcome SegmentedBar)
+        assert_eq!(ctrl.chart_count(), 3);
+        let mut labels = Vec::new();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(texts.iter().any(|t| t == text(Key::StatsTextOutputLabel)));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == text(Key::StatsTokenCompositionTitle))
+        );
+
+        // Module 2: Usage (2 charts: Trend VerticalBar + Breakdown HorizontalBar)
+        ctrl.select_section(StatsSection::Usage);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert_eq!(ctrl.chart_count(), 2);
+        ctrl.set_trend_metric(StatsTrendMetric::Cost);
+        pump_gtk_for(std::time::Duration::from_millis(15));
+        assert_eq!(ctrl.chart_count(), 2);
+        for tab in BreakdownTab::ALL {
+            ctrl.set_breakdown_tab(tab);
+            pump_gtk_for(std::time::Duration::from_millis(10));
+        }
+
+        // Module 3: Quality (2 charts: StackedHorizontalBar + QuadrantScatter)
+        ctrl.select_section(StatsSection::Quality);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert_eq!(ctrl.chart_count(), 2);
+        labels.clear();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let q_texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(
+            q_texts
+                .iter()
+                .any(|t| t == text(Key::StatsKpiBriefFirstStart))
+        );
+        assert!(
+            q_texts
+                .iter()
+                .any(|t| t == text(Key::StatsKpiVerifyIntercept))
+        );
+        assert!(
+            q_texts
+                .iter()
+                .any(|t| t == text(Key::StatsEfficiencyMatrixTitle))
+        );
+
+        // Module 4: Rhythm (2 charts: Hourly + Weekday; plus period & host tables)
+        ctrl.select_section(StatsSection::Rhythm);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert_eq!(ctrl.chart_count(), 2);
+        labels.clear();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let r_texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(
+            r_texts
+                .iter()
+                .any(|t| t == text(Key::StatsHourlyActivityTitle))
+        );
+        assert!(
+            r_texts
+                .iter()
+                .any(|t| t == text(Key::StatsWeekdayActivityTitle))
+        );
+        assert!(r_texts.iter().any(|t| t == "workstation-a"));
+        assert!(r_texts.iter().any(|t| t == "laptop-b"));
+
+        // Module 5: Runs (all 34 runs present -> no 30-row cap; status filter + search + row expand)
+        ctrl.select_section(StatsSection::Runs);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        labels.clear();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        assert!(
+            labels.iter().any(|l| l.text().contains("34")),
+            "expected 34 runs badge (no 30-row cap)"
+        );
+
+        ctrl.set_runs_status_filter(StatsRunStatusFilter::Rework);
+        pump_gtk_for(std::time::Duration::from_millis(15));
+        labels.clear();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        assert!(labels.iter().any(|l| l.text().contains('5')));
+
+        ctrl.set_runs_status_filter(StatsRunStatusFilter::All);
+        ctrl.set_runs_search_text("ANL-00");
+        pump_gtk_for(std::time::Duration::from_millis(15));
+        ctrl.toggle_run_expanded("ev-l3-0");
+        pump_gtk_for(std::time::Duration::from_millis(15));
+        assert!(ctrl.expanded_run_ids().contains("ev-l3-0"));
+        labels.clear();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let run_texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(
+            run_texts.iter().any(|t| t.contains("Delivered task 0")),
+            "expanded summary missing: {run_texts:?}"
+        );
+        assert!(
+            !run_texts.iter().any(|t| t.contains(secret)),
+            "secret leaked in expanded run summary!"
+        );
+
+        drop(ctrl);
+        if let Some(w) = handle.window() {
+            w.close();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle.controller().is_none()
+        });
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
     });
 }

@@ -46,12 +46,12 @@ def check_x11():
     assert Path(os.environ["XDG_RUNTIME_DIR"]).is_dir()
 
 
-def event(task, event_name, job, clock, role="L3", **fields):
-    recent_day = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+def event(task, event_name, job, clock, role="L3", days_ago=1, hour=9, minute=0, host="workstation-a", **fields):
+    target_day = (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y-%m-%d")
     return {
-        "ts": f"{recent_day}T00:00:{clock:02}Z",
+        "ts": f"{target_day}T{hour:02}:{minute:02}:{clock % 60:02}Z",
         "event_id": f"demo-{clock}",
-        "host": "fixture",
+        "host": host,
         "task_id": task,
         "job_id": job,
         "event": event_name,
@@ -201,18 +201,96 @@ def prepare(root):
             encoding="utf-8",
         )
     stats = [
-        event("SAMPLE", "delivered", "delivery", 1, engine="acp-mock", model="sample-v2",
-              model_family="sample", profile="general", duration_sec=24,
-              usage={"input_tokens": 84210, "cache_read_tokens": 42105,
-                     "output_tokens": 22249, "reasoning_tokens": 3200, "cost_usd": 0.004}),
-        event("SAMPLE", "verify_rework", "verify", 2, role="VERIFY", parent_job_id="delivery",
+        # Day -6 (morning, workstation-a, sample-v2 delivered + verify_passed)
+        event("BUILD", "delivered", "j-build", 1, days_ago=6, hour=9, minute=10, host="workstation-a",
+              brief_version="v1", engine="acp-mock", model="sample-v2", model_family="sample",
+              profile="code", duration_sec=34,
+              usage={"input_tokens": 52000, "cache_read_tokens": 38000, "cache_write_tokens": 6000,
+                     "output_tokens": 14000, "reasoning_tokens": 3600, "cost_usd": 0.14},
+              summary="Implemented initial stats analytics module"),
+        event("BUILD", "verify_passed", "j-build-v", 2, role="VERIFY", parent_job_id="j-build",
+              days_ago=6, hour=9, minute=35, host="workstation-a", brief_version="v1",
               engine="codex-mock", model="review-v1", model_family="review", profile="verify_cross",
-              reason_code="tech_bug", duration_sec=13),
-        event("DOC", "delivered", "doc", 3, engine="acp-mock", model="sample-v1",
-              model_family="sample", profile="general", duration_sec=48),
-        event("REVIEW", "needs_human", "review-v", 4, role="VERIFY", engine="codex-mock",
-              model="review-v1", model_family="review", profile="verify_cross",
-              reason_code="human_gate", duration_sec=9),
+              reason_code="ok", duration_sec=16,
+              usage={"input_tokens": 12000, "cache_read_tokens": 4000, "output_tokens": 2200,
+                     "cost_usd": 0.03}),
+        # Day -5 (afternoon, laptop-b, sample-v1 delivered + verify_passed)
+        event("CHART", "delivered", "j-chart", 3, days_ago=5, hour=14, minute=20, host="laptop-b",
+              brief_version="v1", engine="acp-mock", model="sample-v1", model_family="sample",
+              profile="code", duration_sec=62,
+              usage={"input_tokens": 64000, "cache_read_tokens": 28000, "cache_write_tokens": 8000,
+                     "output_tokens": 19000, "reasoning_tokens": 4500, "cost_usd": 0.18, "cost_estimated": True},
+              summary="Built native Cairo donut and scatter plot canvases"),
+        event("CHART", "verify_passed", "j-chart-v", 4, role="VERIFY", parent_job_id="j-chart",
+              days_ago=5, hour=14, minute=45, host="laptop-b", brief_version="v1",
+              engine="codex-mock", model="review-v1", model_family="review", profile="verify_cross",
+              reason_code="ok", duration_sec=19,
+              usage={"input_tokens": 11000, "output_tokens": 1900, "cost_usd": 0.025}),
+        # Day -4 (night 21:00, workstation-a, fast-v1 delivered + verify_passed)
+        event("LINT", "delivered", "j-lint", 5, days_ago=4, hour=21, minute=15, host="workstation-a",
+              brief_version="v1", engine="acp-mock", model="fast-v1", model_family="fast",
+              profile="fast", duration_sec=18,
+              usage={"input_tokens": 24000, "cache_read_tokens": 18000, "cache_write_tokens": 2500,
+                     "output_tokens": 6500, "reasoning_tokens": 1200, "cost_usd": 0.04},
+              summary="Verified bilingual glossary and single-point labels"),
+        event("LINT", "verify_passed", "j-lint-v", 6, role="VERIFY", parent_job_id="j-lint",
+              days_ago=4, hour=21, minute=30, host="workstation-a", brief_version="v1",
+              engine="codex-mock", model="review-v1", model_family="review", profile="verify_cross",
+              reason_code="ok", duration_sec=11,
+              usage={"input_tokens": 8000, "output_tokens": 1400, "cost_usd": 0.015}),
+        # Day -3 (late night 01:00, laptop-b, gap_blocked + handoff_delivered)
+        event("SYNC", "gap_blocked", "j-sync", 7, days_ago=3, hour=1, minute=10, host="laptop-b",
+              brief_version="v1", engine="acp-mock", model="sample-v1", model_family="sample",
+              profile="general", reason_code="spec_gap", duration_sec=12,
+              usage={"input_tokens": 14000, "output_tokens": 2600, "cost_usd": 0.02},
+              summary="Paused waiting for target timezone clarification"),
+        event("HAND", "handoff_delivered", "j-hand", 8, role="L2_HANDOFF", days_ago=3, hour=15, minute=40,
+              host="workstation-a", brief_version="v1", engine="codex-mock", model="review-v1",
+              model_family="review", profile="general", reason_code="ok", duration_sec=28,
+              usage={"input_tokens": 18000, "cache_read_tokens": 9000, "output_tokens": 4100,
+                     "cost_usd": 0.05},
+              summary="Cross-workspace handoff completed cleanly"),
+        # Day -2 (evening 20:00, workstation-a, sample-v1 spec rework + failed env issue)
+        event("DOC", "delivered", "doc", 9, days_ago=2, hour=20, minute=5, host="workstation-a",
+              brief_version="v1", engine="acp-mock", model="sample-v1", model_family="sample",
+              profile="general", duration_sec=48,
+              usage={"input_tokens": 36000, "cache_read_tokens": 16000, "cache_write_tokens": 3500,
+                     "output_tokens": 9800, "reasoning_tokens": 2100, "cost_usd": 0.09},
+              summary="Drafted bilingual usage documentation"),
+        event("DOC", "verify_rework", "doc-v", 10, role="VERIFY", parent_job_id="doc",
+              days_ago=2, hour=20, minute=25, host="workstation-a", brief_version="v1",
+              engine="codex-mock", model="review-v1", model_family="review", profile="verify_cross",
+              reason_code="spec_gap", duration_sec=14,
+              usage={"input_tokens": 9500, "output_tokens": 1800, "cost_usd": 0.02}),
+        event("PROBE", "failed", "j-probe", 11, days_ago=2, hour=22, minute=5, host="laptop-b",
+              brief_version="v1", engine="acp-mock", model="fast-v1", model_family="fast",
+              profile="fast", reason_code="env_issue", duration_sec=8,
+              usage={"input_tokens": 4200, "output_tokens": 600, "cost_usd": 0.006},
+              summary="Transient network timeout during probe"),
+        # Day -1 (multiple runs -> peak day, including SAMPLE tech_bug rework and REVIEW needs_human)
+        event("SAMPLE", "delivered", "delivery", 12, days_ago=1, hour=10, minute=15, host="workstation-a",
+              brief_version="v1", engine="acp-mock", model="sample-v2", model_family="sample",
+              profile="general", duration_sec=24,
+              usage={"input_tokens": 84210, "cache_read_tokens": 42105, "cache_write_tokens": 9200,
+                     "output_tokens": 22249, "reasoning_tokens": 5200, "cost_usd": 0.21},
+              summary="Delivered sample-v2 patch for verification"),
+        event("SAMPLE", "verify_rework", "verify", 13, role="VERIFY", parent_job_id="delivery",
+              days_ago=1, hour=10, minute=35, host="workstation-a", brief_version="v1",
+              engine="codex-mock", model="review-v1", model_family="review", profile="verify_cross",
+              reason_code="tech_bug", duration_sec=13,
+              usage={"input_tokens": 10500, "output_tokens": 2100, "cost_usd": 0.022}),
+        event("AUDIT", "delivered", "j-audit", 14, days_ago=1, hour=16, minute=10, host="laptop-b",
+              brief_version="v1", engine="acp-mock", model="sample-v2", model_family="sample",
+              profile="code", duration_sec=28,
+              usage={"input_tokens": 44000, "cache_read_tokens": 31000, "cache_write_tokens": 4500,
+                     "output_tokens": 11200, "reasoning_tokens": 2800, "cost_usd": 0.11},
+              summary="Completed DST boundary audit across timezones"),
+        event("REVIEW", "needs_human", "review-v", 15, role="VERIFY", parent_job_id="j-audit",
+              days_ago=1, hour=16, minute=30, host="laptop-b", brief_version="v1",
+              engine="codex-mock", model="review-v1", model_family="review", profile="verify_cross",
+              reason_code="human_gate", duration_sec=9,
+              usage={"input_tokens": 7500, "output_tokens": 1300, "cost_usd": 0.014},
+              summary="Automated checks passed; ready for desktop inspection"),
     ]
     (root / "root/runs/fixture.jsonl").write_text(
         "".join(json.dumps(row) + "\n" for row in stats), encoding="utf-8"
@@ -789,6 +867,40 @@ class Desktop:
         subprocess.run(["xdotool", "windowfocus", "--sync", self.wid], check=False, capture_output=True)
         self.pause()
 
+    def stats_windows(self):
+        result = subprocess.run(
+            [
+                "xdotool", "search", "--all", "--pid", str(self.proc.pid),
+                "--onlyvisible", "--name", "^(统计|Statistics)$",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return [w for w in result.stdout.split() if w != self.wid]
+        if self.proc.poll() is not None:
+            self.log.seek(0)
+            raise RuntimeError(self.log.read().decode())
+        return []
+
+    def wait_stats_window(self):
+        wid = wait(
+            lambda: (wins := self.stats_windows()) and wins[0],
+            "independent statistics window did not map",
+        )
+        subprocess.run(["xdotool", "windowfocus", "--sync", wid], check=False, capture_output=True)
+        self.pause()
+        return wid
+
+    def wait_stats_closed(self):
+        wait(
+            lambda: not self.stats_windows(),
+            "independent statistics window did not close",
+        )
+        subprocess.run(["xdotool", "windowfocus", "--sync", self.wid], check=False, capture_output=True)
+        self.pause()
+
     @staticmethod
     def pause():
         time.sleep(0.35)
@@ -857,6 +969,9 @@ class Desktop:
 
     def capture_settings(self, swid, filename, include_popups=False):
         return self.capture_window(swid, filename, expected_size="880x640", include_popups=include_popups)
+
+    def capture_stats(self, stwid, filename, include_popups=False):
+        return self.capture_window(stwid, filename, expected_size="1040x720", include_popups=include_popups)
 
     def pixel(self, x, y):
         with tempfile.NamedTemporaryFile(suffix=".png") as shot:
@@ -1887,14 +2002,25 @@ def run(desktop, scheme):
         assert launched_args.startswith("--mode=acp"), repr(launched_args)
         print("light: hot-refreshed New Session launched newly added omp engine without restart", flush=True)
 
-        # New Time-Window Stats Dashboard: capture light, toggle family expansion, export JSON/CSV/MD
+        # Independent Five-Module Statistics Window: capture all 5 modules in light,
+        # exercise family drill-down, runs search/expand, 3-format export, and shortcuts.
         click(118, 775)
-        time.sleep(0.6)
-        desktop.capture("stats-light.png")
-        click(300, 465)  # Expand `sample` family row
-        time.sleep(0.3)
-        for x, suffix in [(890, "json"), (955, "csv"), (1035, "md")]:
-            click(x, 132)
+        stwid = desktop.wait_stats_window()
+        assert len(desktop.stats_windows()) == 1, desktop.stats_windows()
+        time.sleep(0.5)
+        desktop.capture_stats(stwid, "stats-overview-light.png")
+
+        # Switch to Usage via Ctrl+Alt+2, capture, toggle family expansion, export JSON/CSV/MD
+        key("ctrl+alt+2")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-usage-light.png")
+        desktop.click_in(stwid, 300, 560)  # Toggle model family row
+        time.sleep(0.25)
+        for item_y, suffix in [(120, "json"), (150, "csv"), (180, "md")]:
+            desktop.click_in(stwid, 990, 70)  # Open Export popover
+            time.sleep(0.25)
+            desktop.click_in(stwid, 960, item_y)  # Pick JSON / CSV / Markdown
+            time.sleep(0.45)
             destination = desktop.root / f"report.{suffix}"
             key("ctrl+a")
             desktop.type(destination.name)
@@ -1903,12 +2029,42 @@ def run(desktop, scheme):
                 lambda: destination.exists() and destination.stat().st_size > 0,
                 f"{suffix} was not exported",
             )
+            subprocess.run(["xdotool", "windowfocus", "--sync", stwid], check=False, capture_output=True)
+            time.sleep(0.2)
         data = json.loads((desktop.root / "report.json").read_text())
-        assert data["l3_attributed_quality"][0]["tech_bug"] == 1
+        assert any(q["tech_bug"] == 1 for q in data["l3_attributed_quality"]), data["l3_attributed_quality"]
         assert len(list(csv.reader((desktop.root / "report.csv").open()))) > 4
         assert "sample-v2" in (desktop.root / "report.md").read_text()
-        print("light: time-window statistics family drill-down and JSON, CSV, Markdown exports", flush=True)
+
+        # Switch to Quality (Ctrl+Alt+3), Rhythm (Ctrl+Alt+4), Runs (Ctrl+Alt+5)
+        key("ctrl+alt+3")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-quality-light.png")
+
+        key("ctrl+alt+4")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-rhythm-light.png")
+
+        key("ctrl+alt+5")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-runs-light.png")
+        # Search AUDIT and expand row to verify scrubbed summary display
+        desktop.click_in(stwid, 640, 126)  # Focus Runs search entry
+        desktop.type("AUDIT")
+        time.sleep(0.25)
+        desktop.click_in(stwid, 460, 212)  # Expand filtered AUDIT row
+        time.sleep(0.25)
+        desktop.capture_stats(stwid, "stats-runs-search-light.png")
+
+        # Close via Escape, then verify main window Ctrl+Alt+3 shortcut opens directly on Quality
         key("Escape")
+        desktop.wait_stats_closed()
+        key("ctrl+alt+3")
+        stwid2 = desktop.wait_stats_window()
+        assert len(desktop.stats_windows()) == 1, desktop.stats_windows()
+        key("ctrl+w")
+        desktop.wait_stats_closed()
+        print("light: independent 5-module statistics dashboard, charts, runs search, shortcuts, and exports passed", flush=True)
 
         launch_override(desktop, "L1", force=1, engine_index=0, expected="http://127.0.0.1:9", label="proxy-on")
         launch_override(desktop, "L1", force=2, engine_index=1, expected=None, label="proxy-off")
@@ -1944,11 +2100,15 @@ def run(desktop, scheme):
         desktop.click_in(swid, 756, 614)  # Cancel
         desktop.wait_settings_closed()
         click(118, 775)
-        time.sleep(0.6)
-        desktop.capture("stats-dark.png")
+        stwid = desktop.wait_stats_window()
+        time.sleep(0.5)
+        desktop.capture_stats(stwid, "stats-overview-dark.png")
+        key("ctrl+alt+3")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-quality-dark.png")
         key("Escape")
-        time.sleep(0.25)
-        print("dark: independent 4-tab settings and time-window stats dashboard captured cleanly", flush=True)
+        desktop.wait_stats_closed()
+        print("dark: independent 4-tab settings and 5-module stats dashboard captured cleanly", flush=True)
 
     # 9. Active-session close protection and clean teardown.
     click(1252, 26)
@@ -2058,10 +2218,28 @@ def run_settings_only(desktop, scheme):
         desktop.click_in(swid, 756, 614)
         desktop.wait_settings_closed()
     click(118, 775)
-    time.sleep(0.6)
-    desktop.capture(f"stats-{scheme}.png")
+    stwid = desktop.wait_stats_window()
+    time.sleep(0.5)
+    desktop.capture_stats(stwid, f"stats-overview-{scheme}.png")
+    if scheme == "light":
+        key("ctrl+alt+2")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-usage-light.png")
+        key("ctrl+alt+3")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-quality-light.png")
+        key("ctrl+alt+4")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-rhythm-light.png")
+        key("ctrl+alt+5")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-runs-light.png")
+    else:
+        key("ctrl+alt+3")
+        time.sleep(0.35)
+        desktop.capture_stats(stwid, "stats-quality-dark.png")
     key("Escape")
-    time.sleep(0.25)
+    desktop.wait_stats_closed()
     click(1252, 26)
     wait(lambda: desktop.proc.poll() is not None, "settings-only window did not exit cleanly")
     assert desktop.proc.returncode == 0
@@ -2094,10 +2272,14 @@ def run_english(desktop, scheme):
     desktop.wait_settings_closed()
 
     click(118, 775)
-    time.sleep(0.6)
-    desktop.capture(f"english-stats-{scheme}.png")
-    key("Escape")
-    time.sleep(0.25)
+    stwid = desktop.wait_stats_window()
+    time.sleep(0.5)
+    desktop.capture_stats(stwid, f"english-stats-overview-{scheme}.png")
+    key("ctrl+alt+3")
+    time.sleep(0.35)
+    desktop.capture_stats(stwid, f"english-stats-quality-{scheme}.png")
+    key("ctrl+w")
+    desktop.wait_stats_closed()
 
     click(1252, 26)
     wait(lambda: desktop.proc.poll() is not None, "english-mode window did not exit cleanly")
@@ -2113,10 +2295,45 @@ def main():
     parser.add_argument("--preview-only", action="store_true")
     parser.add_argument("--chat-v2-only", action="store_true")
     parser.add_argument("--settings-only", action="store_true")
+    parser.add_argument("--stats-only", action="store_true")
     parser.add_argument("--english-only", action="store_true")
     args = parser.parse_args()
     check_x11()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.stats_only:
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                desktop = Desktop(Path(root), scheme, args.output)
+                try:
+                    desktop.click(118, 775)
+                    stwid = desktop.wait_stats_window()
+                    time.sleep(0.5)
+                    desktop.capture_stats(stwid, f"stats-overview-{scheme}.png")
+                    if scheme == "light":
+                        desktop.key("ctrl+alt+2")
+                        time.sleep(0.35)
+                        desktop.capture_stats(stwid, "stats-usage-light.png")
+                        desktop.key("ctrl+alt+3")
+                        time.sleep(0.35)
+                        desktop.capture_stats(stwid, "stats-quality-light.png")
+                        desktop.key("ctrl+alt+4")
+                        time.sleep(0.35)
+                        desktop.capture_stats(stwid, "stats-rhythm-light.png")
+                        desktop.key("ctrl+alt+5")
+                        time.sleep(0.35)
+                        desktop.capture_stats(stwid, "stats-runs-light.png")
+                    else:
+                        desktop.key("ctrl+alt+3")
+                        time.sleep(0.35)
+                        desktop.capture_stats(stwid, "stats-quality-dark.png")
+                    desktop.key("Escape")
+                    desktop.wait_stats_closed()
+                    desktop.click(1252, 26)
+                    wait(lambda: desktop.proc.poll() is not None, "stats-only window did not exit")
+                    assert desktop.proc.returncode == 0
+                finally:
+                    desktop.close()
+        return
     if args.english_only:
         for scheme in ("light", "dark"):
             with tempfile.TemporaryDirectory() as root:
