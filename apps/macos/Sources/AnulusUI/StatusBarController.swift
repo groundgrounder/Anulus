@@ -54,9 +54,11 @@ public final class StatusBarController: NSObject {
     public let menu: NSMenu
     public let statusSummaryItem: NSMenuItem
     public let showWindowItem: NSMenuItem
+    public let openStatsItem: NSMenuItem
     public let quitItem: NSMenuItem
 
     public var onShowWindow: (() -> Void)?
+    public var onOpenStats: (() -> Void)?
     public var onRequestQuit: (() -> Void)?
 
     private let appNapManager: any AppNapActivityManaging
@@ -89,6 +91,11 @@ public final class StatusBarController: NSObject {
             action: #selector(handleShowWindow(_:)),
             keyEquivalent: ""
         )
+        self.openStatsItem = NSMenuItem(
+            title: L10n.string("stats.title"),
+            action: #selector(handleOpenStats(_:)),
+            keyEquivalent: ""
+        )
         self.quitItem = NSMenuItem(
             title: L10n.string("action.quit"),
             action: #selector(handleQuit(_:)),
@@ -102,12 +109,16 @@ public final class StatusBarController: NSObject {
         statusSummaryItem.isEnabled = false
         showWindowItem.target = self
         showWindowItem.isEnabled = true
+        openStatsItem.target = self
+        openStatsItem.isEnabled = true
         quitItem.target = self
         quitItem.isEnabled = true
 
         menu.addItem(statusSummaryItem)
         menu.addItem(.separator())
         menu.addItem(showWindowItem)
+        menu.addItem(openStatsItem)
+        menu.addItem(.separator())
         menu.addItem(quitItem)
     }
 
@@ -176,6 +187,10 @@ public final class StatusBarController: NSObject {
 
     @objc public func handleShowWindow(_ sender: Any?) {
         onShowWindow?()
+    }
+
+    @objc public func handleOpenStats(_ sender: Any?) {
+        onOpenStats?()
     }
 
     @objc public func handleQuit(_ sender: Any?) {

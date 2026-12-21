@@ -3,14 +3,14 @@ import AppKit
 import SwiftUI
 
 /// Owns the native non-modal independent Run Statistics `NSWindow` for an `AppStore`.
-/// Reuses and focuses a single resizable window across repeated Window-menu / `⌥⌘0` invocations,
-/// triggers a fresh reload on refocus for live stores, honors `InspectionWindowPolicy` so
-/// background tests and captures never steal focus, and pairs `ChromeFocusGuard(mode: .settings)`
-/// so opening the window never leaves a focus ring on header controls.
+/// Reuses and focuses a single resizable window across repeated Statistics-menu / `⌥⌘1`–`⌥⌘5` invocations,
+/// switches the active dashboard section when requested, triggers a fresh reload on refocus for live stores,
+/// honors `InspectionWindowPolicy` so background tests and captures never steal focus, and pairs
+/// `ChromeFocusGuard(mode: .settings)` so opening the window never leaves a focus ring on header controls.
 @MainActor
 public final class StatsWindowController: NSObject, NSWindowDelegate {
-    public nonisolated static let defaultSize = NSSize(width: 940, height: 700)
-    public nonisolated static let minimumSize = NSSize(width: 760, height: 540)
+    public nonisolated static let defaultSize = NSSize(width: 1040, height: 720)
+    public nonisolated static let minimumSize = NSSize(width: 840, height: 560)
 
     public private(set) var window: NSWindow?
     public private(set) var activeStore: StatsStore?
@@ -94,13 +94,17 @@ public final class StatsWindowController: NSObject, NSWindowDelegate {
         focusGuard?.sweepIfNeeded()
     }
 
-    /// Brings an already-open Statistics window to focus and optionally triggers a refresh.
+    /// Brings an already-open Statistics window to focus, optionally switches section, and optionally triggers a refresh.
     public func focusExistingWindow(
+        section: StatsSection? = nil,
         colorScheme: AppColorSchemePreference,
         increasedContrastOverride: Bool? = nil,
         reduceTransparencyOverride: Bool? = nil,
         triggerReload: Bool = true
     ) {
+        if let section {
+            activeStore?.selectedSection = section
+        }
         let appearanceChanged = colorSchemePreference != colorScheme
             || (increasedContrastOverride != nil && increasedContrastOverride != self.increasedContrastOverride)
             || (reduceTransparencyOverride != nil && reduceTransparencyOverride != self.reduceTransparencyOverride)

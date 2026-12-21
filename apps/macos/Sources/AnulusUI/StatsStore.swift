@@ -1,6 +1,40 @@
 import AnulusCore
 import Foundation
 
+public enum StatsSection: String, CaseIterable, Identifiable, Sendable {
+    case overview
+    case usage
+    case quality
+    case rhythm
+    case runs
+
+    public var id: String { rawValue }
+}
+
+public enum StatsRunStatusFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case passed
+    case rework
+    case blocked
+    case failed
+
+    public var id: String { rawValue }
+}
+
+public enum StatsTrendMetric: String, CaseIterable, Identifiable, Sendable {
+    case tokens
+    case cost
+
+    public var id: String { rawValue }
+}
+
+public enum StatsCostSource: Equatable, Sendable {
+    case none
+    case actual
+    case estimated
+    case mixed
+}
+
 public enum StatsBreakdownTab: String, CaseIterable, Identifiable, Sendable {
     case modelFamily
     case model
@@ -113,10 +147,24 @@ public enum StatsFormatter {
         return cost.actualUsd + cost.estimatedUsd
     }
 
+    public nonisolated static func costSource(_ cost: StatsCostTotalsInfo) -> StatsCostSource {
+        switch (cost.actualSamples > 0, cost.estimatedSamples > 0) {
+        case (false, false): return .none
+        case (true, false): return .actual
+        case (false, true): return .estimated
+        case (true, true): return .mixed
+        }
+    }
+
     static func costPerMillion(cost: Double?, tokens: Double) -> Double? {
         guard let cost, cost.isFinite, cost > 0, tokens.isFinite, tokens > 0 else { return nil }
         let rate = cost / (tokens / 1_000_000)
         return rate.isFinite ? rate : nil
+    }
+
+    public static func formatUnitCost(_ rate: Double?) -> String {
+        guard let rate, rate.isFinite, rate > 0 else { return L10n.string("stats.unavailable") }
+        return L10n.format("stats.cost.per_million_value", formatUSD(rate))
     }
 
     static func firstPassRate(passed: UInt64, rework: UInt64) -> Double? {
@@ -197,8 +245,13 @@ public final class StatsStore {
     private(set) var reportTimeRange: StatsTimeRange = .all
     public var availableWorkspaces: [String] = []
     public var availableHosts: [String] = []
+    public var selectedSection: StatsSection = .overview
     public var activeBreakdownTab: StatsBreakdownTab = .modelFamily
+    public var trendMetric: StatsTrendMetric = .tokens
+    public var runsStatusFilter: StatsRunStatusFilter = .all
+    public var runsSearchText: String = ""
     public var expandedFamilies: Set<String> = []
+    public var expandedRunEventIds: Set<String> = []
 
     private var didChooseInitialFamily = false
     private let host: (any AnulusHostHandleProtocol)?
@@ -298,6 +351,14 @@ public final class StatsStore {
             expandedFamilies.remove(name)
         } else {
             expandedFamilies.insert(name)
+        }
+    }
+
+    public func toggleRunExpanded(_ eventId: String) {
+        if expandedRunEventIds.contains(eventId) {
+            expandedRunEventIds.remove(eventId)
+        } else {
+            expandedRunEventIds.insert(eventId)
         }
     }
 

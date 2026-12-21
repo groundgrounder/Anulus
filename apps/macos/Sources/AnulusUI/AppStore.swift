@@ -1265,9 +1265,12 @@ public final class AppStore {
         }
     }
 
-    /// Opens (or focuses and refreshes) the native non-modal independent Run Statistics window.
-    public func openStatsWindow(seeded: StatsStore? = nil) {
+    /// Opens (or focuses, switches section, and refreshes) the native non-modal independent Run Statistics window.
+    public func openStatsWindow(section: StatsSection? = nil, seeded: StatsStore? = nil) {
         if let seeded {
+            if let section {
+                seeded.selectedSection = section
+            }
             statsWindowController.present(
                 store: seeded,
                 autoLoad: false,
@@ -1279,6 +1282,7 @@ public final class AppStore {
         }
         if statsWindowController.isVisible {
             statsWindowController.focusExistingWindow(
+                section: section,
                 colorScheme: colorSchemePreference,
                 increasedContrastOverride: inspectIncreasedContrastOverride,
                 reduceTransparencyOverride: inspectReduceTransparencyOverride,
@@ -1287,6 +1291,9 @@ public final class AppStore {
             return
         }
         let statsStore = StatsStore(host: host, knownWorkspaces: overview.workspaces.map(\.id))
+        if let section {
+            statsStore.selectedSection = section
+        }
         statsWindowController.present(
             store: statsStore,
             autoLoad: true,

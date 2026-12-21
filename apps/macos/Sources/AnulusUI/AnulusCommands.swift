@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Single source of truth for macOS menu bar commands and standard keyboard shortcuts.
-/// Covers all six standard macOS menu groups: App, File, Edit, View, Window, Help.
+/// Covers App, File, Edit, View, Statistics, Window, and Help menu groups.
 public struct AnulusCommands: Commands {
     @Bindable var store: AppStore
     let onRequestQuit: () -> Void
@@ -99,12 +99,32 @@ public struct AnulusCommands: Commands {
             }
         }
 
-        // 5. Window Menu (Run Statistics Opt+Cmd+0 + standard macOS Window items)
-        CommandGroup(before: .windowList) {
-            Button(L10n.string("stats.title")) {
-                store.openStatsWindow()
+        // 5. Statistics Menu (independent top-level menu between View and Window)
+        CommandMenu(L10n.string("menu.stats")) {
+            Button(L10n.string("stats.nav.overview")) {
+                store.openStatsWindow(section: .overview)
             }
-            .keyboardShortcut("0", modifiers: [.option, .command])
+            .keyboardShortcut("1", modifiers: [.option, .command])
+
+            Button(L10n.string("stats.nav.usage")) {
+                store.openStatsWindow(section: .usage)
+            }
+            .keyboardShortcut("2", modifiers: [.option, .command])
+
+            Button(L10n.string("stats.nav.quality")) {
+                store.openStatsWindow(section: .quality)
+            }
+            .keyboardShortcut("3", modifiers: [.option, .command])
+
+            Button(L10n.string("stats.nav.rhythm")) {
+                store.openStatsWindow(section: .rhythm)
+            }
+            .keyboardShortcut("4", modifiers: [.option, .command])
+
+            Button(L10n.string("stats.nav.runs")) {
+                store.openStatsWindow(section: .runs)
+            }
+            .keyboardShortcut("5", modifiers: [.option, .command])
         }
 
         // 6. Help Menu
@@ -177,6 +197,9 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate {
     private func configureStatusBarCallbacks() {
         statusBarController.onShowWindow = { [weak self] in
             self?.restoreMainWindow()
+        }
+        statusBarController.onOpenStats = { [weak self] in
+            self?.openStatsWindow()
         }
         statusBarController.onRequestQuit = { [weak self] in
             self?.requestQuit()
@@ -278,6 +301,11 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate {
         let controller = ensureMainWindowController()
         statusBarController.restoreMainWindow(controller?.window)
         controller?.sweepFocusGuardIfNeeded()
+    }
+
+    public func openStatsWindow(section: StatsSection? = nil) {
+        store?.openStatsWindow(section: section)
+        InspectionWindowPolicy.present(store?.statsWindow, ignoringOtherApps: true)
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
