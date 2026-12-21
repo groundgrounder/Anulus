@@ -1142,15 +1142,19 @@ impl Editor {
 
     pub fn open(self: &Rc<Self>, location: Location) {
         let normalized = normalize_path(&location.path);
-        let same_document = self
-            .document
-            .borrow()
-            .as_ref()
-            .and_then(|doc| (doc.path == normalized).then_some(doc.is_text()));
-        if let Some(is_text) = same_document
-            && (!is_svg_path(&normalized) || location.line.is_some() == is_text)
-        {
-            self.bump();
+        let same_document = self.document.borrow().as_ref().and_then(|doc| {
+            if doc.path != normalized {
+                return None;
+            }
+            let is_text = doc.is_text();
+            let matching_svg_mode = if location.line.is_some() {
+                is_text
+            } else {
+                matches!(doc.content, DocumentContent::Image { .. })
+            };
+            (!is_svg_path(&normalized) || matching_svg_mode).then_some(is_text)
+        });
+        if let Some(is_text) = same_document {
             if is_text && location.line.is_some() {
                 self.set_view_mode(ViewMode::Source);
             }
@@ -2287,6 +2291,12 @@ mod anl_lnx_07_tests {
         assert_eq!(editor.buffer.cursor_position(), 0);
         assert!(editor.save.is_visible());
         open(&svg, None, "image");
+        let mut padded_svg = svg_source.to_owned();
+        padded_svg.extend(std::iter::repeat_n(' ', LIMIT as usize));
+        let large_svg = root.join("large.svg");
+        fs::write(&large_svg, padded_svg).unwrap();
+        open(&large_svg, Some(1), "nontext");
+        open(&large_svg, None, "image");
         editor.list_button.emit_clicked();
         assert_eq!(editor.stack.visible_child_name().as_deref(), Some("tree"));
 
