@@ -535,6 +535,7 @@ pub fn open_section(window: &Rc<Window>, section: StatsSection) {
         move || window.clear_stats_window()
     ));
     let handle = present_window(
+        window.widget.application(),
         window.worker.clone(),
         known_workspaces,
         section,
@@ -594,7 +595,9 @@ pub struct StatsController {
     loading: Cell<bool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn present_window(
+    application: Option<gtk4::Application>,
     worker: Worker,
     known_workspaces: Vec<String>,
     initial_section: StatsSection,
@@ -609,6 +612,9 @@ fn present_window(
         .default_height(720)
         .resizable(true)
         .build();
+    if let Some(app) = application {
+        stats_win.set_application(Some(&app));
+    }
     stats_win.set_size_request(840, 560);
     stats_win.add_css_class("stats-window");
 
@@ -3668,6 +3674,7 @@ impl StatsTestHandle {
         on_notice: impl Fn(Key) + 'static,
     ) -> Self {
         let handle = present_window(
+            None,
             worker,
             known_workspaces,
             section,

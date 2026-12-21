@@ -635,6 +635,11 @@ resources! {
     SettingsCatalogSaveFirstHint => ("请先保存工具设置，再探测可用模型。", "Save this tool before probing available models."),
     SettingsCatalogProbeError => ("无法探测可用模型。请检查启动命令后重试。", "Could not probe available models. Check the command and try again."),
     SettingsFooterHint => ("修改后点击保存立即生效", "Click Save to apply changes immediately"),
+    TrayStatusIdle => ("空闲", "Idle"),
+    TrayStatusRunningSuffix => ("个会话运行中", "active sessions"),
+    TrayShowWindowMenu => ("显示窗口", "Show Window"),
+    TrayOpenStatsMenu => ("运行统计", "Statistics"),
+    TraySleepInhibitReason => ("Anulus 有活跃会话运行中", "Anulus active background sessions"),
 }
 
 pub fn role(role: anulus_core::Role) -> &'static str {

@@ -119,6 +119,7 @@ pub fn open(window: &Rc<Window>) {
                             }
                         ));
                         if let Some((_, weak_win)) = present_window(
+                            window.widget.application(),
                             &window.widget,
                             worker,
                             home,
@@ -229,6 +230,7 @@ struct ConfiguredRowWidgets {
 
 #[allow(clippy::too_many_arguments)]
 fn present_window(
+    application: Option<gtk4::Application>,
     parent: &impl IsA<gtk4::Widget>,
     worker: Worker,
     home: PathBuf,
@@ -249,6 +251,9 @@ fn present_window(
         .default_height(640)
         .resizable(true)
         .build();
+    if let Some(app) = application {
+        settings_win.set_application(Some(&app));
+    }
     settings_win.set_size_request(720, 520);
     settings_win.add_css_class("settings-window");
 
@@ -3847,6 +3852,7 @@ impl SettingsTestHandle {
             fingerprint,
         };
         let (controller, window) = present_window(
+            None,
             parent,
             worker,
             home,

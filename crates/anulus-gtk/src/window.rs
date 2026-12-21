@@ -7,6 +7,7 @@ use crate::{
     prefs::UiPrefsStore,
     sidebar,
     stage::SessionStage,
+    tray::{GtkSleepInhibitor, SleepInhibitor, TrayCallbacks, TrayController},
     views,
     worker::{Choices, Outcome, Worker, sanitize_credentials_in_error},
 };
@@ -18,7 +19,7 @@ use anulus_core::{
     orchestrator::{HostError, SessionRequest},
     routing::StackCandidate,
 };
-use gtk4::{gdk, glib, pango, prelude::*};
+use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -30,6 +31,41 @@ use std::{
 
 const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub(crate) fn should_hide_on_close(isolated_test: bool, tray_host_available: bool) -> bool {
+    !isolated_test && tray_host_available
+}
+
+pub(crate) fn active_running_session_count(overview: &HostOverview) -> usize {
+    let busy = overview
+        .sessions
+        .iter()
+        .filter(|session| {
+            let proto = &session.protocol;
+            if proto.exit.is_some() || proto.state == SessionState::Exited {
+                return false;
+            }
+            match proto.state {
+                SessionState::Starting
+                | SessionState::Handshaking
+                | SessionState::Opening
+                | SessionState::Running
+                | SessionState::AwaitingApproval
+                | SessionState::Cancelling => true,
+                SessionState::Ready | SessionState::Closing | SessionState::Exited => {
+                    !proto.queued_user_turns.is_empty() || proto.pending_inbox_count > 0
+                }
+            }
+        })
+        .count();
+    if busy > 0 {
+        return busy;
+    }
+    if !overview.pending_dispatches.is_empty() || !overview.locks.is_empty() {
+        return 1;
+    }
+    0
+}
 
 #[derive(Clone)]
 struct SessionLaunchMeta {
@@ -168,6 +204,16 @@ pub struct Window {
     refresh_pending: Cell<bool>,
     refresh_source: RefCell<Option<glib::SourceId>>,
     closing: Cell<bool>,
+    single_instance: bool,
+    isolated_test: bool,
+    allow_hide_in_test: Cell<bool>,
+    tray_host_available: Cell<bool>,
+    hidden_to_tray: Cell<bool>,
+    hold_guard: RefCell<Option<gio::ApplicationHoldGuard>>,
+    tray: RefCell<Option<Rc<TrayController>>>,
+    sleep_inhibitor: RefCell<Box<dyn SleepInhibitor>>,
+    sleep_inhibit_active: Cell<bool>,
+    active_running_count: Cell<usize>,
     home: PathBuf,
 }
 
@@ -288,6 +334,12 @@ impl Window {
         right.set_content(Some(&middle_pane));
 
         let ui_prefs = Rc::new(UiPrefsStore::open_for_home(&options.home));
+        let single_instance = !app.flags().contains(gio::ApplicationFlags::NON_UNIQUE);
+        let isolated_test = std::env::var("ANULUS_GTK_ISOLATED_TEST").as_deref() == Ok("1");
+        let allow_hide_in_test =
+            std::env::var("ANULUS_GTK_TEST_ALLOW_HIDE_ON_CLOSE").as_deref() == Ok("1");
+        let sleep_inhibitor: Box<dyn SleepInhibitor> =
+            Box::new(GtkSleepInhibitor::new(app, &widget));
 
         let window = Rc::new(Self {
             widget,
@@ -325,6 +377,16 @@ impl Window {
             refresh_pending: Cell::new(false),
             refresh_source: RefCell::new(None),
             closing: Cell::new(false),
+            single_instance,
+            isolated_test,
+            allow_hide_in_test: Cell::new(allow_hide_in_test),
+            tray_host_available: Cell::new(false),
+            hidden_to_tray: Cell::new(false),
+            hold_guard: RefCell::new(None),
+            tray: RefCell::new(None),
+            sleep_inhibitor: RefCell::new(sleep_inhibitor),
+            sleep_inhibit_active: Cell::new(false),
+            active_running_count: Cell::new(0),
             home: options.home.clone(),
         });
         window.editor.set_callbacks(EditorCallbacks {
@@ -372,6 +434,11 @@ impl Window {
             #[weak]
             window,
             move |_| {
+                window.release_sleep_inhibit();
+                if let Some(tray) = window.tray.borrow_mut().take() {
+                    tray.teardown();
+                }
+                window.hold_guard.borrow_mut().take();
                 window.close_settings_window();
                 window.close_stats_window();
                 window.dismiss_session_context_popover();
@@ -427,6 +494,93 @@ impl Window {
 
     pub fn present(&self) {
         self.widget.present();
+    }
+
+    pub fn restore_from_background(&self) {
+        self.hidden_to_tray.set(false);
+        self.widget.set_visible(true);
+        self.widget.present();
+        self.hold_guard.borrow_mut().take();
+    }
+
+    pub fn hide_to_tray(&self, app: &adw::Application) {
+        if self.closing.get() {
+            return;
+        }
+        if self.hold_guard.borrow().is_none() {
+            *self.hold_guard.borrow_mut() = Some(app.hold());
+        }
+        self.hidden_to_tray.set(true);
+        self.widget.set_visible(false);
+    }
+
+    fn handle_tray_host_availability(&self, available: bool) {
+        self.tray_host_available.set(available);
+        if !available && self.hidden_to_tray.get() && !self.single_instance && !self.closing.get() {
+            self.restore_from_background();
+        }
+    }
+
+    fn update_running_activity(&self, count: usize) {
+        let prev = self.active_running_count.replace(count);
+        if !self.closing.get() {
+            if count > 0 && !self.sleep_inhibit_active.get() {
+                self.sleep_inhibit_active.set(true);
+                self.sleep_inhibitor
+                    .borrow_mut()
+                    .acquire(text(Key::TraySleepInhibitReason));
+            } else if count == 0 && self.sleep_inhibit_active.get() {
+                self.sleep_inhibit_active.set(false);
+                self.sleep_inhibitor.borrow_mut().release();
+            }
+        }
+        if prev != count
+            && let Some(tray) = self.tray.borrow().as_ref()
+        {
+            tray.update_running_count(count);
+        }
+    }
+
+    fn release_sleep_inhibit(&self) {
+        if self.sleep_inhibit_active.replace(false) {
+            self.sleep_inhibitor.borrow_mut().release();
+        }
+    }
+
+    fn build_tray_callbacks(self: &Rc<Self>, app: &adw::Application) -> TrayCallbacks {
+        let app_weak = app.downgrade();
+        TrayCallbacks {
+            on_show_window: Rc::new(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    this.restore_from_background();
+                }
+            )),
+            on_open_stats: Rc::new(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    this.open_stats_section(crate::stats::StatsSection::Overview);
+                }
+            )),
+            on_request_quit: Rc::new(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    if let Some(app) = app_weak.upgrade() {
+                        this.request_quit(&app);
+                    }
+                }
+            )),
+            on_host_availability_changed: Rc::new(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |available| {
+                    this.handle_tray_host_availability(available);
+                }
+            )),
+        }
     }
 
     pub fn existing_settings_window(&self) -> Option<adw::Window> {
@@ -689,6 +843,62 @@ impl Window {
         self.show_session_context_menu(anchor, session_id, 12.0, 12.0);
     }
 
+    #[cfg(test)]
+    pub fn test_set_allow_hide_on_close(&self, allow: bool) {
+        self.allow_hide_in_test.set(allow);
+    }
+
+    #[cfg(test)]
+    pub fn test_set_tray_host_available(&self, available: bool) {
+        self.handle_tray_host_availability(available);
+    }
+
+    #[cfg(test)]
+    pub fn test_tray_host_available(&self) -> bool {
+        self.tray_host_available.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_is_hidden_to_tray(&self) -> bool {
+        self.hidden_to_tray.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_has_hold_guard(&self) -> bool {
+        self.hold_guard.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn test_replace_tray(&self, tray: Rc<TrayController>) {
+        if let Some(old) = self.tray.borrow_mut().take() {
+            old.teardown();
+        }
+        tray.update_running_count(self.active_running_count.get());
+        *self.tray.borrow_mut() = Some(tray);
+    }
+
+    #[cfg(test)]
+    pub fn test_tray_callbacks(self: &Rc<Self>, app: &adw::Application) -> TrayCallbacks {
+        self.build_tray_callbacks(app)
+    }
+
+    #[cfg(test)]
+    pub fn test_set_sleep_inhibitor(&self, inhibitor: Box<dyn SleepInhibitor>) {
+        self.release_sleep_inhibit();
+        *self.sleep_inhibitor.borrow_mut() = inhibitor;
+    }
+
+    #[cfg(test)]
+    pub fn test_sleep_inhibit_active(&self) -> bool {
+        self.sleep_inhibit_active.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_shutdown(self: &Rc<Self>, app: &adw::Application) {
+        self.closing.set(true);
+        self.finish_shutdown(app);
+    }
+
     pub fn toggle_workspace_collapsed(self: &Rc<Self>, workspace_id: &str) {
         let mut collapsed = self.collapsed_workspaces.borrow_mut();
         if !collapsed.remove(workspace_id) {
@@ -765,6 +975,22 @@ impl Window {
     }
 
     fn attach(self: &Rc<Self>, app: &adw::Application) {
+        let quit_action = gio::SimpleAction::new("quit", None);
+        quit_action.connect_activate(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[weak]
+            app,
+            move |_, _| {
+                this.request_quit(&app);
+            }
+        ));
+        app.add_action(&quit_action);
+        app.set_accels_for_action("app.quit", &["<Primary>q"]);
+
+        let tray = TrayController::start_on_session_bus(self.build_tray_callbacks(app));
+        *self.tray.borrow_mut() = Some(tray);
+
         let stats_keys = gtk4::EventControllerKey::new();
         stats_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         stats_keys.connect_key_pressed(glib::clone!(
@@ -820,106 +1046,119 @@ impl Window {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_| {
-                if !this.closing.replace(true) {
-                    this.worker.call(
-                        |state| {
-                            state
-                                .host
-                                .as_ref()
-                                .is_some_and(|host| host.has_running_work())
-                        },
-                        glib::clone!(
-                            #[weak]
-                            this,
-                            #[weak]
-                            app,
-                            move |active| {
-                                let dirty = this.editor.is_dirty();
-                                if dirty {
-                                    let body = if active {
-                                        Key::CloseRunningUnsavedMessage
-                                    } else {
-                                        Key::CloseUnsavedMessage
-                                    };
-                                    let dialog = adw::AlertDialog::new(
-                                        Some(text(Key::CloseTitle)),
-                                        Some(text(body)),
-                                    );
-                                    dialog.add_response("cancel", text(Key::CancelBtn));
-                                    dialog.add_response("discard", text(Key::CloseDiscardQuitBtn));
-                                    dialog.add_response("save", text(Key::CloseSaveQuitBtn));
-                                    dialog.set_response_appearance(
-                                        "discard",
-                                        adw::ResponseAppearance::Destructive,
-                                    );
-                                    dialog.set_response_appearance(
-                                        "save",
-                                        adw::ResponseAppearance::Suggested,
-                                    );
-                                    dialog.set_default_response(Some("cancel"));
-                                    dialog.set_close_response("cancel");
-                                    dialog.connect_response(
-                                        None,
-                                        glib::clone!(
+                let effective_isolated = this.isolated_test && !this.allow_hide_in_test.get();
+                if !this.closing.get()
+                    && should_hide_on_close(effective_isolated, this.tray_host_available.get())
+                {
+                    this.hide_to_tray(&app);
+                    return glib::Propagation::Stop;
+                }
+                this.request_quit(&app);
+                glib::Propagation::Stop
+            }
+        ));
+    }
+
+    pub fn request_quit(self: &Rc<Self>, app: &adw::Application) {
+        if self.closing.replace(true) {
+            return;
+        }
+        self.worker.call(
+            |state| {
+                state
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| host.has_running_work())
+            },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[weak]
+                app,
+                move |active| {
+                    let dirty = this.editor.is_dirty();
+                    if dirty {
+                        if !this.widget.is_visible() || this.hidden_to_tray.get() {
+                            this.restore_from_background();
+                        }
+                        let body = if active {
+                            Key::CloseRunningUnsavedMessage
+                        } else {
+                            Key::CloseUnsavedMessage
+                        };
+                        let dialog =
+                            adw::AlertDialog::new(Some(text(Key::CloseTitle)), Some(text(body)));
+                        dialog.add_response("cancel", text(Key::CancelBtn));
+                        dialog.add_response("discard", text(Key::CloseDiscardQuitBtn));
+                        dialog.add_response("save", text(Key::CloseSaveQuitBtn));
+                        dialog.set_response_appearance(
+                            "discard",
+                            adw::ResponseAppearance::Destructive,
+                        );
+                        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+                        dialog.set_default_response(Some("cancel"));
+                        dialog.set_close_response("cancel");
+                        dialog.connect_response(
+                            None,
+                            glib::clone!(
+                                #[weak]
+                                this,
+                                #[weak]
+                                app,
+                                move |_, response| match response {
+                                    "discard" => this.shutdown(&app),
+                                    "save" => {
+                                        this.editor.save_with_callback(glib::clone!(
                                             #[weak]
                                             this,
                                             #[weak]
                                             app,
-                                            move |_, response| match response {
-                                                "discard" => this.shutdown(&app),
-                                                "save" => {
-                                                    this.editor.save_with_callback(glib::clone!(
-                                                        #[weak]
-                                                        this,
-                                                        #[weak]
-                                                        app,
-                                                        move |saved| {
-                                                            if saved {
-                                                                this.shutdown(&app);
-                                                            } else {
-                                                                this.closing.set(false);
-                                                            }
-                                                        }
-                                                    ));
-                                                }
-                                                _ => this.closing.set(false),
-                                            }
-                                        ),
-                                    );
-                                    dialog.present(Some(&this.widget));
-                                } else if active {
-                                    let dialog = question(
-                                        &this.widget,
-                                        Key::CloseTitle,
-                                        Key::CloseMessage,
-                                        Key::QuitBtn,
-                                    );
-                                    dialog.connect_response(
-                                        None,
-                                        glib::clone!(
-                                            #[weak]
-                                            this,
-                                            #[weak]
-                                            app,
-                                            move |_, response| {
-                                                if response == "accept" {
+                                            move |saved| {
+                                                if saved {
                                                     this.shutdown(&app);
                                                 } else {
                                                     this.closing.set(false);
                                                 }
                                             }
-                                        ),
-                                    );
-                                } else {
-                                    this.shutdown(&app);
+                                        ));
+                                    }
+                                    _ => this.closing.set(false),
                                 }
-                            }
-                        ),
-                    );
+                            ),
+                        );
+                        dialog.present(Some(&this.widget));
+                    } else if active {
+                        if !this.widget.is_visible() || this.hidden_to_tray.get() {
+                            this.restore_from_background();
+                        }
+                        let dialog = question(
+                            &this.widget,
+                            Key::CloseTitle,
+                            Key::CloseMessage,
+                            Key::QuitBtn,
+                        );
+                        dialog.connect_response(
+                            None,
+                            glib::clone!(
+                                #[weak]
+                                this,
+                                #[weak]
+                                app,
+                                move |_, response| {
+                                    if response == "accept" {
+                                        this.shutdown(&app);
+                                    } else {
+                                        this.closing.set(false);
+                                    }
+                                }
+                            ),
+                        );
+                    } else {
+                        this.shutdown(&app);
+                    }
                 }
-                glib::Propagation::Stop
-            }
-        ));
+            ),
+        );
     }
 
     fn shutdown(self: &Rc<Self>, app: &adw::Application) {
@@ -934,6 +1173,9 @@ impl Window {
                     if failures.is_empty() {
                         this.finish_shutdown(&app);
                         return;
+                    }
+                    if !this.widget.is_visible() || this.hidden_to_tray.get() {
+                        this.restore_from_background();
                     }
                     if let Some((failed_id, _)) = failures.first() {
                         this.stage.select_session(failed_id);
@@ -969,10 +1211,16 @@ impl Window {
         );
     }
 
-    fn finish_shutdown(&self, app: &adw::Application) {
+    fn finish_shutdown(self: &Rc<Self>, app: &adw::Application) {
         if let Some(source) = self.refresh_source.borrow_mut().take() {
             source.remove();
         }
+        self.release_sleep_inhibit();
+        if let Some(tray) = self.tray.borrow_mut().take() {
+            tray.teardown();
+        }
+        self.tray_host_available.set(false);
+        self.hidden_to_tray.set(false);
         self.history_request_gen
             .set(self.history_request_gen.get().wrapping_add(1));
         self.history_request_in_flight.set(false);
@@ -987,9 +1235,14 @@ impl Window {
         self.worker.call(
             |state| state.clear_host(),
             glib::clone!(
+                #[weak(rename_to = this)]
+                self,
                 #[weak]
                 app,
-                move |()| app.quit()
+                move |()| {
+                    this.hold_guard.borrow_mut().take();
+                    app.quit();
+                }
             ),
         );
     }
@@ -1461,7 +1714,9 @@ impl Window {
             .borrow_mut()
             .retain(|id| surviving_ids.contains(id) || restarting.contains(id));
 
+        let running_count = active_running_session_count(&overview);
         *self.overview.borrow_mut() = Some(overview);
+        self.update_running_activity(running_count);
         let request = self.selecting.borrow().clone();
         if let Some(id) = request
             && self.overview.borrow().as_ref().is_some_and(|overview| {
@@ -2369,6 +2624,11 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        self.release_sleep_inhibit();
+        if let Some(tray) = self.tray.borrow_mut().take() {
+            tray.teardown();
+        }
+        self.hold_guard.borrow_mut().take();
         self.close_settings_window();
         self.close_stats_window();
     }
