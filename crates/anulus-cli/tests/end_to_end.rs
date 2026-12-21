@@ -811,6 +811,7 @@ fn brief_gate_accepts_bilingual_initial_and_rework_and_base_only_verify() {
         assert!(prepared.ends_with(initial));
         fixture.key(&l3, "DELIVER");
         fixture.wait_for(&fixture.l2, "status=delivered");
+        fixture.wait_ready(&fixture.l2);
 
         fs::write(
             prompts.join("verify.md"),
@@ -823,6 +824,7 @@ fn brief_gate_accepts_bilingual_initial_and_rework_and_base_only_verify() {
         ));
         fixture.key(&verify, "PASS");
         fixture.wait_for(&fixture.l2, "status=passed");
+        fixture.wait_ready(&fixture.l2);
 
         let rework = prompts.join("TASK-v2.md");
         let dispatch_rework = || {

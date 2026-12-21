@@ -896,6 +896,20 @@ pub(super) struct CatalogRecorder {
     pub store: Arc<EngineCatalogStore>,
 }
 
+#[cfg(test)]
+struct AppendGate {
+    entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+impl AppendGate {
+    fn wait(&self) {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self.release.lock().unwrap().recv();
+    }
+}
+
 pub(super) struct InteractiveTurnRecorder {
     ledger_path: PathBuf,
     workspace_root: PathBuf,
@@ -905,6 +919,8 @@ pub(super) struct InteractiveTurnRecorder {
     role: Role,
     engine: String,
     family_rules: Vec<crate::routing::FamilyRule>,
+    #[cfg(test)]
+    append_gate: Option<Arc<AppendGate>>,
 }
 
 impl InteractiveTurnRecorder {
@@ -921,6 +937,8 @@ impl InteractiveTurnRecorder {
             role: launch.role,
             engine: launch.stack.engine.clone(),
             family_rules: state.config.family_rules.clone(),
+            #[cfg(test)]
+            append_gate: None,
         })
     }
 
@@ -947,6 +965,10 @@ impl InteractiveTurnRecorder {
     }
 
     fn append(&self, event: &Event) {
+        #[cfg(test)]
+        if let Some(gate) = &self.append_gate {
+            gate.wait();
+        }
         // The workspace or ledger may have changed since the session opened.
         if resolve_under(&self.workspace_root, &self.ledger_path)
             .is_ok_and(|path| path == self.ledger_path)
@@ -1471,6 +1493,7 @@ fn drain_handle_events(
         let mut view = view_mutex.lock().unwrap();
         let mut catalog_update: Option<(SessionControls, Arc<RuntimeOutputFilter>)> = None;
         let mut interactive_event = None;
+        let mut finished_turn: Option<TurnStatus> = None;
         if let HostSessionEvent::Agent(event) = &event {
             match event {
                 AgentEvent::Ready {
@@ -1573,14 +1596,7 @@ fn drain_handle_events(
                     resolved_model,
                 } => {
                     view.flush_delta();
-                    view.completed_turns = view.completed_turns.saturating_add(1);
-                    view.last_turn_status = Some(*status);
-                    if !view.closing {
-                        view.state = handle.state();
-                    }
                     let finished = active.take();
-                    view.active = false;
-                    view.active_turn = None;
                     if let Some(model) = resolved_model {
                         view.observed.model = Some(model.0.clone());
                     }
@@ -1601,6 +1617,7 @@ fn drain_handle_events(
                                 recorder.event(&view, delta, accounting.started.elapsed());
                         }
                     }
+                    finished_turn = Some(*status);
                 }
                 _ => {}
             }
@@ -1616,6 +1633,17 @@ fn drain_handle_events(
             drop(view);
             recorder.append(&event);
             view = view_mutex.lock().unwrap();
+        }
+        if let Some(status) = finished_turn {
+            // Publish Ready only after the interactive turn is durably appended
+            // and its ledger cache entry is invalidated.
+            view.completed_turns = view.completed_turns.saturating_add(1);
+            view.last_turn_status = Some(status);
+            if !view.closing {
+                view.state = handle.state();
+            }
+            view.active = false;
+            view.active_turn = None;
         }
         view.publish(event);
     }
@@ -1649,10 +1677,15 @@ fn run_session(
             let mut view = view.lock().unwrap();
             if !view.closing {
                 let state = handle.state();
-                if state == SessionState::Ready {
-                    view.ever_ready = true;
+                // The runtime flips to Ready just before emitting TurnFinished.
+                // A turn still active here has not had its interactive ledger
+                // append drained yet, so do not expose Ready ahead of it.
+                if !(active.is_some() && state == SessionState::Ready) {
+                    if state == SessionState::Ready {
+                        view.ever_ready = true;
+                    }
+                    view.state = state;
                 }
-                view.state = state;
             }
         }
         while let Some(control) = command.take().or_else(|| commands.try_recv().ok()) {
@@ -2441,8 +2474,8 @@ mod tests {
         dormant_session_with_runtime(Arc::new(AgentRuntime::new()))
     }
 
-    fn dormant_session_with_runtime(runtime: Arc<AgentRuntime>) -> ProtocolSession {
-        let launch = ProtocolLaunch {
+    fn dormant_launch() -> ProtocolLaunch {
+        ProtocolLaunch {
             kind: ProtocolKind::Acp,
             config: SessionConfig {
                 adapter: Adapter::Acp,
@@ -2471,8 +2504,129 @@ mod tests {
             error_filter: RuntimeOutputFilter::default(),
             path_env: None,
             job_temp_id: None,
+        }
+    }
+
+    fn dormant_session_with_runtime(runtime: Arc<AgentRuntime>) -> ProtocolSession {
+        ProtocolSession::spawn(runtime, dormant_launch(), None, None, None, Arc::default()).unwrap()
+    }
+
+    #[test]
+    fn ready_is_published_only_after_interactive_turn_is_persisted() {
+        use anulus_agent::{Timeouts, Transport, TransportEvent};
+
+        struct CompletePrompt(Vec<Vec<u8>>);
+
+        impl Transport for CompletePrompt {
+            fn send(&mut self, frame: Vec<u8>) -> anulus_agent::RuntimeResult<()> {
+                let request: Value = serde_json::from_slice(&frame).unwrap();
+                let result = match request["method"].as_str() {
+                    Some("initialize") => json!({"protocolVersion":1}),
+                    Some("session/new") => json!({"sessionId":"fixture"}),
+                    Some("session/prompt") => json!({
+                        "stopReason":"end_turn",
+                        "usage":{"inputTokens":7,"outputTokens":3,"totalTokens":10}
+                    }),
+                    other => panic!("unexpected method {other:?}"),
+                };
+                self.0.push(
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                    )
+                    .into_bytes(),
+                );
+                Ok(())
+            }
+
+            fn receive(
+                &mut self,
+                wait: Duration,
+            ) -> anulus_agent::RuntimeResult<Option<TransportEvent>> {
+                if self.0.is_empty() {
+                    thread::sleep(wait);
+                }
+                Ok(self.0.pop().map(TransportEvent::Bytes))
+            }
+
+            fn shutdown(&mut self, _: &Timeouts) -> anulus_agent::RuntimeResult<ExitOutcome> {
+                Ok(ExitOutcome {
+                    group_reaped: true,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let ledger_path = root.join("runs/host.jsonl");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(AppendGate {
+            entered: std::sync::Mutex::new(entered_tx),
+            release: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = InteractiveTurnRecorder {
+            ledger_path: ledger_path.clone(),
+            workspace_root: root,
+            ledger_cache: Arc::new(Mutex::new(status::LedgerCache::default())),
+            host: "test-host".into(),
+            session_id: "gate-session".into(),
+            role: Role::L2Interactive,
+            engine: "mock".into(),
+            family_rules: Vec::new(),
+            append_gate: Some(gate),
         };
-        ProtocolSession::spawn(runtime, launch, None, None, None, Arc::default()).unwrap()
+        let runtime = Arc::new(AgentRuntime::with_transport_factory(|_: &SessionConfig| {
+            Ok(Box::new(CompletePrompt(Vec::new())) as Box<dyn Transport>)
+        }));
+        let mut session = ProtocolSession::spawn(
+            runtime,
+            dormant_launch(),
+            None,
+            None,
+            Some(recorder),
+            Arc::default(),
+        )
+        .unwrap();
+        let (_, event_rx) = session.subscribe();
+        session
+            .enqueue("interactive gate".into(), TurnOrigin::User)
+            .unwrap();
+        session.activate();
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let blocked = session.overview();
+        assert_ne!(blocked.state, SessionState::Ready);
+        assert!(blocked.active_turn.is_some());
+        assert!(
+            !fs::read_to_string(&ledger_path)
+                .unwrap_or_default()
+                .contains("interactive_turn")
+        );
+
+        release_tx.send(()).unwrap();
+        loop {
+            if let HostSessionEvent::Agent(AgentEvent::TurnFinished { .. }) =
+                event_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                break;
+            }
+        }
+        let finished = session.overview();
+        assert_eq!(finished.state, SessionState::Ready);
+        assert_eq!(finished.active_turn, None);
+        let raw = fs::read_to_string(&ledger_path).unwrap();
+        assert_eq!(
+            raw.lines()
+                .filter(|line| {
+                    serde_json::from_str::<Event>(line).unwrap().event == EventKind::InteractiveTurn
+                })
+                .count(),
+            1
+        );
+        session.close(true);
+        session.join();
     }
 
     #[test]
