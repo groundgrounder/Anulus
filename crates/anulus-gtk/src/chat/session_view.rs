@@ -125,9 +125,7 @@ impl TimelineBottomTracking {
         if Self::is_at_bottom(val, page, upper) {
             self.stick_to_bottom = true;
             self.anchor_value = val;
-        } else if !self.stick_to_bottom {
-            self.anchor_value = val;
-        } else if val > self.anchor_value {
+        } else if !self.stick_to_bottom || val > self.anchor_value {
             self.anchor_value = val;
         } else if val < self.anchor_value - 1.0 {
             // Only disengage sticky-bottom when cumulative upward scrolling away from

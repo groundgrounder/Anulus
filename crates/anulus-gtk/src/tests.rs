@@ -9326,3 +9326,1104 @@ fn xvfb_sticky_bottom_error_detail_dispatched_retry_guard_and_clipboard_paste() 
         win.close();
     });
 }
+
+#[test]
+fn xvfb_truncated_transcript_dedup_merges_offset_backlog_without_duplicates() {
+    use anulus_core::{
+        HostSessionEvent, TurnOrigin,
+        agent::{
+            AgentEvent, ApprovalDisposition, ApprovalId, ApprovalOption, ApprovalOptionKind,
+            ApprovalRequest, ItemId, ModelId, PlanEntry, PlanEntryStatus, TurnId, TurnStatus,
+        },
+    };
+    use chat::transcript::{TranscriptEntry, deserialize_transcript};
+
+    let make_truncated_t2_json = || {
+        serde_json::json!({
+            "version": 1,
+            "truncated": true,
+            "entries": [
+                { "kind": "user", "text": "问题 T2" },
+                {
+                    "kind": "assistant",
+                    "text": "回答 T2",
+                    "thoughts": [],
+                    "tools": [],
+                    "approvals": [{ "title": "cmd-t2", "disposition": "allowed" }],
+                    "status": "completed",
+                    "model": "m1"
+                }
+            ]
+        })
+        .to_string()
+    };
+
+    let make_t1_t2_events = || {
+        vec![
+            HostSessionEvent::TurnSubmitted {
+                turn: TurnId(1),
+                text: "问题 T1".into(),
+                origin: TurnOrigin::User,
+            },
+            HostSessionEvent::Agent(AgentEvent::TurnStarted { turn: TurnId(1) }),
+            HostSessionEvent::Agent(AgentEvent::PlanUpdated {
+                turn: TurnId(1),
+                explanation: Some("已裁剪回合的旧步骤".into()),
+                entries: vec![PlanEntry {
+                    content: "旧计划步骤".into(),
+                    status: PlanEntryStatus::Completed,
+                }],
+            }),
+            HostSessionEvent::Agent(AgentEvent::ApprovalRequested(ApprovalRequest {
+                id: ApprovalId(101),
+                turn: TurnId(1),
+                item: None,
+                title: Some("cmd-t1".into()),
+                options: vec![ApprovalOption {
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow".into(),
+                }],
+            })),
+            HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+                id: ApprovalId(101),
+                disposition: ApprovalDisposition::Allowed,
+            }),
+            HostSessionEvent::Agent(AgentEvent::TextDelta {
+                turn: TurnId(1),
+                item: ItemId(1),
+                text: "回答 T1".into(),
+            }),
+            HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                turn: TurnId(1),
+                status: TurnStatus::Completed,
+                usage: None,
+                resolved_model: Some(ModelId("m1".into())),
+            }),
+            HostSessionEvent::TurnSubmitted {
+                turn: TurnId(2),
+                text: "问题 T2".into(),
+                origin: TurnOrigin::User,
+            },
+            HostSessionEvent::Agent(AgentEvent::TurnStarted { turn: TurnId(2) }),
+            HostSessionEvent::Agent(AgentEvent::ApprovalRequested(ApprovalRequest {
+                id: ApprovalId(102),
+                turn: TurnId(2),
+                item: None,
+                title: Some("cmd-t2".into()),
+                options: vec![ApprovalOption {
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow".into(),
+                }],
+            })),
+            HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+                id: ApprovalId(102),
+                disposition: ApprovalDisposition::Allowed,
+            }),
+            HostSessionEvent::Agent(AgentEvent::TextDelta {
+                turn: TurnId(2),
+                item: ItemId(2),
+                text: "回答 T2".into(),
+            }),
+            HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                turn: TurnId(2),
+                status: TurnStatus::Completed,
+                usage: None,
+                resolved_model: Some(ModelId("m1".into())),
+            }),
+        ]
+    };
+
+    run_on_test_gtk(move || {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = worker::Worker::new();
+
+        // 1. Truncated [T2] merged with backlog [T1, T2]: T2 strictly once, T1 never appended.
+        let view_t1_t2 = chat::ChatSessionView::new(
+            &worker,
+            "sess-trunc-t1-t2".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        assert!(view_t1_t2.restore_from_transcript_json(&make_truncated_t2_json()));
+        assert!(view_t1_t2.truncated_strip_visible());
+        view_t1_t2.apply_initial_events(make_t1_t2_events());
+
+        assert_eq!(view_t1_t2.user_bubble_count(), 1);
+        assert_eq!(view_t1_t2.restored_card_count(), 1);
+        assert!(view_t1_t2.turn_card(TurnId(1)).is_none());
+        assert!(view_t1_t2.turn_card(TurnId(2)).is_none());
+        assert!(!view_t1_t2.plan_bar().is_visible());
+
+        let snap_12 = deserialize_transcript(&view_t1_t2.transcript_json_snapshot());
+        assert_eq!(snap_12.len(), 2, "expected strictly [User(T2), Assistant(T2)]: {snap_12:?}");
+        assert!(matches!(&snap_12[0], TranscriptEntry::User { text } if text == "问题 T2"));
+        assert!(
+            matches!(&snap_12[1], TranscriptEntry::Assistant(a) if a.text == "回答 T2"),
+            "unexpected assistant entry: {:?}",
+            snap_12[1]
+        );
+        view_t1_t2.teardown();
+
+        // 2. Truncated [T2] merged with backlog [T1, T2, T3]: T1 skipped, T2 once, T3 once after T2.
+        let view_t1_t2_t3 = chat::ChatSessionView::new(
+            &worker,
+            "sess-trunc-t1-t2-t3".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        assert!(view_t1_t2_t3.restore_from_transcript_json(&make_truncated_t2_json()));
+        let mut events_123 = make_t1_t2_events();
+        events_123.extend([
+            HostSessionEvent::TurnSubmitted {
+                turn: TurnId(3),
+                text: "问题 T3".into(),
+                origin: TurnOrigin::User,
+            },
+            HostSessionEvent::Agent(AgentEvent::TurnStarted { turn: TurnId(3) }),
+            HostSessionEvent::Agent(AgentEvent::TextDelta {
+                turn: TurnId(3),
+                item: ItemId(3),
+                text: "回答 T3".into(),
+            }),
+            HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                turn: TurnId(3),
+                status: TurnStatus::Completed,
+                usage: None,
+                resolved_model: Some(ModelId("m1".into())),
+            }),
+        ]);
+        view_t1_t2_t3.apply_initial_events(events_123);
+
+        assert_eq!(view_t1_t2_t3.user_bubble_count(), 2);
+        assert_eq!(view_t1_t2_t3.restored_card_count(), 1);
+        assert!(view_t1_t2_t3.turn_card(TurnId(1)).is_none());
+        assert!(view_t1_t2_t3.turn_card(TurnId(2)).is_none());
+        assert!(view_t1_t2_t3.turn_card(TurnId(3)).is_some());
+
+        let snap_123 = deserialize_transcript(&view_t1_t2_t3.transcript_json_snapshot());
+        assert_eq!(
+            snap_123.len(),
+            4,
+            "expected strictly [User(T2), Assistant(T2), User(T3), Assistant(T3)]: {snap_123:?}"
+        );
+        assert!(matches!(&snap_123[0], TranscriptEntry::User { text } if text == "问题 T2"));
+        assert!(matches!(&snap_123[1], TranscriptEntry::Assistant(a) if a.text == "回答 T2"));
+        assert!(matches!(&snap_123[2], TranscriptEntry::User { text } if text == "问题 T3"));
+        assert!(matches!(&snap_123[3], TranscriptEntry::Assistant(a) if a.text == "回答 T3"));
+        view_t1_t2_t3.teardown();
+
+        // 3. Repeated prompt text aligns against the latest offset in backlog so T2 is not duplicated.
+        let view_repeat = chat::ChatSessionView::new(
+            &worker,
+            "sess-trunc-repeat".into(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        let repeat_json = serde_json::json!({
+            "version": 1,
+            "truncated": true,
+            "entries": [
+                { "kind": "user", "text": "重复提问" },
+                {
+                    "kind": "assistant",
+                    "text": "第二次回复",
+                    "thoughts": [],
+                    "tools": [],
+                    "approvals": [],
+                    "status": "completed"
+                }
+            ]
+        })
+        .to_string();
+        assert!(view_repeat.restore_from_transcript_json(&repeat_json));
+        view_repeat.apply_initial_events(vec![
+            HostSessionEvent::TurnSubmitted {
+                turn: TurnId(1),
+                text: "重复提问".into(),
+                origin: TurnOrigin::User,
+            },
+            HostSessionEvent::Agent(AgentEvent::TextDelta {
+                turn: TurnId(1),
+                item: ItemId(1),
+                text: "第一次回复".into(),
+            }),
+            HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                turn: TurnId(1),
+                status: TurnStatus::Completed,
+                usage: None,
+                resolved_model: None,
+            }),
+            HostSessionEvent::TurnSubmitted {
+                turn: TurnId(2),
+                text: "重复提问".into(),
+                origin: TurnOrigin::User,
+            },
+            HostSessionEvent::Agent(AgentEvent::TextDelta {
+                turn: TurnId(2),
+                item: ItemId(2),
+                text: "第二次回复".into(),
+            }),
+            HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                turn: TurnId(2),
+                status: TurnStatus::Completed,
+                usage: None,
+                resolved_model: None,
+            }),
+        ]);
+        assert_eq!(view_repeat.user_bubble_count(), 1);
+        assert_eq!(view_repeat.restored_card_count(), 1);
+        assert!(view_repeat.turn_card(TurnId(1)).is_none());
+        assert!(view_repeat.turn_card(TurnId(2)).is_none());
+        view_repeat.teardown();
+    });
+}
+
+#[test]
+fn xvfb_resumed_history_session_preserves_explicit_model_over_engine_prefs() {
+    use anulus_core::{
+        AccessMode, HistorySessionStatus, ProtocolKind, ProtocolSessionOverview, Role,
+        SessionOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use std::cell::Cell;
+
+    // Verify helper preserves active selected model > observed model > requested model.
+    let mut overview_sample = SessionOverview {
+        session_id: "sess-model-helper".into(),
+        label: None,
+        title: None,
+        brief_version: None,
+        role: Role::L2Interactive,
+        workspace: "studio".into(),
+        cwd: PathBuf::from("/tmp"),
+        engine: "acp-history-mock".into(),
+        model: Some("observed-m".into()),
+        requested_model: Some("requested-m".into()),
+        job_id: None,
+        task_id: None,
+        governance_workspace: None,
+        parent_session_id: None,
+        parent_job_id: None,
+        handoff_origin: None,
+        batch_id: None,
+        waiting_reply: false,
+        protocol: ProtocolSessionOverview {
+            protocol: ProtocolKind::Acp,
+            state: SessionState::Ready,
+            pending_approvals: Vec::new(),
+            pending_inbox_count: 0,
+            queued_user_turns: Vec::new(),
+            permission_mode: PermissionMode::Interactive,
+            access_mode: AccessMode::Write,
+            permission_locked: false,
+            can_switch_permission_live: true,
+            controls: SessionControls {
+                current_model_id: Some("live-selected-m".into()),
+                ..SessionControls::default()
+            },
+            active_turn: None,
+            capabilities: None,
+            engine_session_id: None,
+            exit: None,
+        },
+    };
+    assert_eq!(
+        window::resolve_session_model_override(&overview_sample).as_deref(),
+        Some("live-selected-m")
+    );
+    overview_sample.protocol.controls.current_model_id = None;
+    assert_eq!(
+        window::resolve_session_model_override(&overview_sample).as_deref(),
+        Some("observed-m")
+    );
+    overview_sample.model = None;
+    assert_eq!(
+        window::resolve_session_model_override(&overview_sample).as_deref(),
+        Some("requested-m")
+    );
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        let data_dir = root.join("data");
+        for folder in [&home, &l1_dir, &l2_dir, &data_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+
+        // Pure /bin/sh ACP mock supporting session/load.
+        // Intentionally starts `session/load` on `sample-pro` so only an explicit
+        // `model_override` passed by `activate_history_entry` switches it back to `sample-v2`.
+        let mock_sh = root.join("mock-acp-history.sh");
+        std::fs::write(
+            &mock_sh,
+            r#"#!/bin/sh
+model="sample-v2"
+thought="medium"
+while IFS= read -r line; do
+  rest=${line#*\"id\":}
+  id=${rest%%,*}
+  id=${id%%\}*}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      model="sample-v2"
+      thought="medium"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sh-hist-1","models":{"currentModelId":"%s"},"configOptions":[{"id":"model","category":"model","currentValue":"%s","options":[{"value":"sample-v2","name":"sample-v2"},{"value":"sample-pro","name":"sample-pro"}]},{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{"value":"low","name":"low"},{"value":"medium","name":"medium"},{"value":"high","name":"high"}]}]}}\n' "$id" "$model" "$model" "$thought"
+      ;;
+    *\"method\":\"session/load\"*)
+      model="sample-pro"
+      thought="medium"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"models":{"currentModelId":"%s"},"configOptions":[{"id":"model","category":"model","currentValue":"%s","options":[{"value":"sample-v2","name":"sample-v2"},{"value":"sample-pro","name":"sample-pro"}]},{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{"value":"low","name":"low"},{"value":"medium","name":"medium"},{"value":"high","name":"high"}]}]}}\n' "$id" "$model" "$model" "$thought"
+      ;;
+    *\"method\":\"session/set_config_option\"*)
+      case "$line" in
+        *\"sample-pro\"*) model="sample-pro" ;;
+        *\"sample-v2\"*) model="sample-v2" ;;
+      esac
+      case "$line" in
+        *\"high\"*) thought="high" ;;
+        *\"low\"*) thought="low" ;;
+        *\"medium\"*) thought="medium" ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"%s","options":[{"value":"sample-v2","name":"sample-v2"},{"value":"sample-pro","name":"sample-pro"}]},{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{"value":"low","name":"low"},{"value":"medium","name":"medium"},{"value":"high","name":"high"}]}]}}\n' "$id" "$model" "$thought"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.acp-history-mock]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_sh:?}]
+
+[profiles]
+general = [{{ engine = "acp-history-mock" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        // Pre-seed isolated ui-prefs.json remembering `sample-pro / high` for `acp-history-mock`.
+        let prefs_path = root.join("isolated-ui-prefs.json");
+        let isolated_prefs = Rc::new(prefs::UiPrefsStore::open_path(Some(prefs_path.clone())));
+        isolated_prefs.save_engine_model("acp-history-mock", "sample-pro", Some("high"), false);
+
+        // Phase 1: Launch manual session with explicit model `sample-v2`, persist history, then stop host.
+        let cfg1 = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host1 = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg1,
+                HostOptions::new(
+                    "history-model-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                )
+                .with_data_dir(data_dir.clone()),
+            )
+            .unwrap(),
+        );
+        let mut explicit_req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        explicit_req.model_override = Some("sample-v2".into());
+        explicit_req.stack_override.push(StackCandidate {
+            engine: "acp-history-mock".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let saved_sid = host1.open_session(explicit_req).unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            host1.overview_status().ok().is_some_and(|ov| {
+                ov.sessions.iter().any(|s| {
+                    s.session_id == saved_sid
+                        && s.protocol.state == SessionState::Ready
+                        && s.model.as_deref() == Some("sample-v2")
+                })
+            })
+        });
+        host1.kill_session(&saved_sid).unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            host1
+                .list_session_history(Some("studio"))
+                .ok()
+                .is_some_and(|entries| {
+                    entries.into_iter().any(|entry| {
+                        entry.session_id == saved_sid
+                            && entry.status != HistorySessionStatus::Running
+                            && entry.model.as_deref() == Some("sample-v2")
+                            && entry.external_session_id.as_deref() == Some("sh-hist-1")
+                    })
+                })
+        });
+        drop(host1);
+
+        // Phase 2: Simulate restart with fresh host + Window carrying seeded engine prefs `sample-pro / high`.
+        let cfg2 = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host2 = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg2,
+                HostOptions::new(
+                    "history-model-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                )
+                .with_data_dir(data_dir.clone()),
+            )
+            .unwrap(),
+        );
+        let history_entry = host2
+            .list_session_history(Some("studio"))
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.session_id == saved_sid)
+            .expect("persisted history entry after restart");
+        assert_eq!(history_entry.model.as_deref(), Some("sample-v2"));
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestHistoryModelPreserve")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+        window
+            .ui_prefs
+            .save_engine_model("acp-history-mock", "sample-pro", Some("high"), false);
+
+        let attached_win = Rc::new(Cell::new(false));
+        window.worker.call(
+            {
+                let host = host2.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached_win = attached_win.clone();
+                move |()| attached_win.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached_win.get()
+        });
+
+        window.test_activate_history_entry(history_entry);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            window
+                .test_stage()
+                .test_session_view(&saved_sid)
+                .is_some_and(|v| v.test_session_state() == SessionState::Ready)
+                && host2
+                    .session_controls(&saved_sid)
+                    .is_some_and(|c| !c.models.is_empty())
+        });
+        // Pump long enough for any post-Ready control restore round-trip to settle.
+        pump_gtk_for(std::time::Duration::from_millis(240));
+
+        let resumed_view = window
+            .test_stage()
+            .test_session_view(&saved_sid)
+            .expect("resumed session view");
+        assert_eq!(
+            resumed_view.composer().model_label_text(),
+            "sample-v2",
+            "resumed history session must preserve its explicit model sample-v2"
+        );
+        assert_eq!(
+            host2
+                .session_controls(&saved_sid)
+                .and_then(|c| c.current_model_id)
+                .as_deref(),
+            Some("sample-v2"),
+            "host controls must stay on sample-v2 instead of being overwritten by sample-pro"
+        );
+
+        // Phase 3: Fresh manual session WITHOUT explicit model on same engine still restores `sample-pro / high`.
+        let reloaded_prefs = Rc::new(prefs::UiPrefsStore::open_path(Some(prefs_path)));
+        let mut fresh_req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        fresh_req.stack_override.push(StackCandidate {
+            engine: "acp-history-mock".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let fresh_sid = host2.open_session(fresh_req).unwrap();
+
+        let worker = worker::Worker::new();
+        let attached = Rc::new(Cell::new(false));
+        worker.call(
+            {
+                let host = host2.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let fresh_view = chat::ChatSessionView::new_with_init(
+            &worker,
+            chat::ChatSessionInit {
+                session_id: fresh_sid.clone(),
+                engine: "acp-history-mock".into(),
+                cwd: l2_dir.clone(),
+                home: home.clone(),
+                job_id: None,
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: reloaded_prefs.clone(),
+            },
+            chat::ChatSessionCallbacks::noop(),
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            fresh_view.composer().model_label_text() == "sample-pro"
+                && fresh_view.composer().thought_label_text() == "high"
+        });
+
+        // Also verify a resumed view without explicit requested_model still guards against engine model override.
+        let mut legacy_req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        legacy_req.stack_override.push(StackCandidate {
+            engine: "acp-history-mock".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let legacy_sid = host2.open_session(legacy_req).unwrap();
+        let legacy_resumed_view = chat::ChatSessionView::new_with_init(
+            &worker,
+            chat::ChatSessionInit {
+                session_id: legacy_sid.clone(),
+                engine: "acp-history-mock".into(),
+                cwd: l2_dir,
+                home,
+                job_id: None,
+                requested_model: None,
+                is_resumed: true,
+                ui_prefs: reloaded_prefs,
+            },
+            chat::ChatSessionCallbacks::noop(),
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            legacy_resumed_view.test_session_state() == SessionState::Ready
+                && legacy_resumed_view.composer().model_label_text() == "sample-v2"
+        });
+        pump_gtk_for(std::time::Duration::from_millis(220));
+        assert_eq!(
+            legacy_resumed_view.composer().model_label_text(),
+            "sample-v2",
+            "is_resumed view must not have its own model overwritten by engine default preference"
+        );
+
+        fresh_view.teardown();
+        legacy_resumed_view.teardown();
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        let win_cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let win_cleared = win_cleared.clone();
+            move |()| win_cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get() && win_cleared.get()
+        });
+        drop(host2);
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_acp_replay_redacts_subagent_and_content_credentials_consistently() {
+    use anulus_core::{
+        Role,
+        agent::{ReplayedEntry, ReplayedEntryKind, SubagentInfo},
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        let data_dir = root.join("data");
+        for folder in [&home, &l1_dir, &l2_dir, &data_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "sleep 30"]
+protocol_env = { KNOWN_ENGINE_SECRET = "cfg-known-literal-secret-9988" }
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "replay-redact-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                )
+                .with_data_dir(data_dir.clone()),
+            )
+            .unwrap(),
+        );
+        let mut req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req.stack_override.push(StackCandidate {
+            engine: "primary".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid = host.open_session(req).unwrap();
+
+        let worker = worker::Worker::new();
+        let attached = Rc::new(Cell::new(false));
+        worker.call(
+            {
+                let host = host.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+        assert!(
+            worker.output_filter().is_some(),
+            "worker must bind a real RuntimeOutputFilter from AnulusHost"
+        );
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            sid.clone(),
+            l2_dir,
+            home,
+            chat::ChatSessionCallbacks::noop(),
+        );
+
+        let bearer_tok = "synthetic-bearer-tok-7f39a1";
+        let api_key_tok = "sk-synthetic-apikey-8821c4";
+        let url_secret = "synthetic-url-pass-5519";
+        let known_literal = "cfg-known-literal-secret-9988";
+
+        let replayed = vec![
+            ReplayedEntry {
+                kind: ReplayedEntryKind::Tool,
+                id: "sub-replay-cred-1".into(),
+                text: None,
+                tool_kind: Some("other".into()),
+                title: Some(format!("invoke_subagent api_key={api_key_tok}")),
+                status: Some("completed".into()),
+                content: vec![format!(
+                    "Authorization: Bearer {bearer_tok}; api_key={api_key_tok}; endpoint https://svc:{url_secret}@example.com/hook; known {known_literal}"
+                )],
+                subagent: Some(SubagentInfo {
+                    action: "invoke_subagent".into(),
+                    role: Some("Security Reviewer".into()),
+                    agent_type: Some("research".into()),
+                    agent_id: Some("agent-sec-1".into()),
+                    prompt: Some(format!(
+                        "check Authorization: Bearer {bearer_tok} and {known_literal}"
+                    )),
+                    agent_status: Some("completed".into()),
+                }),
+            },
+            ReplayedEntry {
+                kind: ReplayedEntryKind::AgentMessage,
+                id: "msg-replay-plain-1".into(),
+                text: Some("## 结论\n\n普通正文与 [文档链接](https://example.com/docs) 应保持原样。".into()),
+                tool_kind: None,
+                title: None,
+                status: None,
+                content: Vec::new(),
+                subagent: None,
+            },
+        ];
+
+        assert!(view.apply_acp_replay(&replayed));
+
+        let restored = view.restored_cards();
+        assert_eq!(restored.len(), 1);
+        let subagents = restored[0].subagent_cards();
+        assert_eq!(subagents.len(), 1);
+
+        let prompt_rendered = subagents[0].prompt_text();
+        let output_rendered = subagents[0].output_text();
+        for leaked in [bearer_tok, api_key_tok, url_secret, known_literal] {
+            assert!(
+                !prompt_rendered.contains(leaked),
+                "SubagentCard prompt leaked `{leaked}`: {prompt_rendered}"
+            );
+            assert!(
+                !output_rendered.contains(leaked),
+                "SubagentCard output leaked `{leaked}`: {output_rendered}"
+            );
+        }
+        assert!(prompt_rendered.contains("[redacted]"), "{prompt_rendered}");
+        assert!(output_rendered.contains("[redacted]"), "{output_rendered}");
+        assert!(!prompt_rendered.contains("[redacted]]"), "{prompt_rendered}");
+        assert!(!output_rendered.contains("[redacted]]"), "{output_rendered}");
+
+        let snapshot_json = view.transcript_json_snapshot();
+        for leaked in [bearer_tok, api_key_tok, url_secret, known_literal] {
+            assert!(
+                !snapshot_json.contains(leaked),
+                "transcript snapshot leaked `{leaked}`: {snapshot_json}"
+            );
+        }
+        assert!(snapshot_json.contains("[redacted]"), "{snapshot_json}");
+        assert!(snapshot_json.contains("## 结论"), "{snapshot_json}");
+        assert!(
+            snapshot_json.contains("https://example.com/docs"),
+            "{snapshot_json}"
+        );
+
+        let transcript_file = data_dir.join("sessions").join(&sid).join("transcript.json");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            transcript_file.is_file()
+        });
+        let persisted = std::fs::read_to_string(&transcript_file).unwrap();
+        for leaked in [bearer_tok, api_key_tok, url_secret, known_literal] {
+            assert!(
+                !persisted.contains(leaked),
+                "persisted transcript.json leaked `{leaked}`: {persisted}"
+            );
+        }
+        assert!(persisted.contains("[redacted]"), "{persisted}");
+
+        view.teardown();
+        let _ = host.kill_session(&sid);
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+    });
+}
+
+#[test]
+fn timeline_bottom_tracking_disengages_on_cumulative_subpixel_scroll_up() {
+    let mut tracker = chat::session_view::TimelineBottomTracking::default();
+    let page = 400.0;
+    let upper = 1000.0;
+    tracker.on_programmatic_scroll(600.0, upper);
+    assert!(tracker.is_sticky());
+
+    // Smooth touchpad upward scroll: 100 x 0.5 px steps (total 50 px away from bottom).
+    let mut val = 600.0;
+    for step in 1..=100 {
+        val -= 0.5;
+        tracker.on_value_changed(val, page, upper);
+        let distance_from_bottom = upper - (val + page);
+        if distance_from_bottom <= 32.0 {
+            assert!(
+                tracker.is_sticky(),
+                "step {step} ({distance_from_bottom}px) within threshold should remain sticky"
+            );
+        } else if distance_from_bottom >= 33.5 {
+            assert!(
+                !tracker.is_sticky(),
+                "step {step} ({distance_from_bottom}px) beyond 32px threshold must disengage sticky"
+            );
+        }
+    }
+    assert!(
+        !tracker.is_sticky(),
+        "after 50px cumulative 0.5px upward scroll, sticky-bottom must be disengaged"
+    );
+
+    // Scrolling back to bottom re-engages sticky.
+    tracker.on_value_changed(600.0, page, upper);
+    assert!(tracker.is_sticky());
+
+    // Content growth while val stays constant keeps sticky.
+    tracker.on_value_changed(600.0, page, 1400.0);
+    assert!(tracker.is_sticky());
+    tracker.on_programmatic_scroll(1000.0, 1400.0);
+
+    // Collapsing card shrinks upper and clamps val downward without falsely breaking sticky.
+    tracker.on_value_changed(700.0, page, 1100.0);
+    assert!(tracker.is_sticky());
+
+    // Force-bottom after scrolling away stays sticky even if layout fires at old val before idle scroll.
+    tracker.on_value_changed(200.0, page, 1100.0);
+    assert!(!tracker.is_sticky());
+    tracker.on_force_bottom();
+    assert!(tracker.is_sticky());
+    tracker.on_value_changed(200.0, page, 1200.0);
+    assert!(tracker.is_sticky());
+}
+
+#[test]
+fn xvfb_streaming_markdown_updates_visibly_inside_unclosed_code_fence() {
+    use anulus_core::agent::{ItemId, TurnStatus};
+    use std::time::{Duration, Instant};
+
+    // Pure helper unit assertions covering backticks, tildes, lengths, and diagram downgrade.
+    assert_eq!(
+        chat::cards::streaming_markdown_source("说明\n\n```rust\nlet x = 1;\n"),
+        "说明\n\n```rust\nlet x = 1;\n```"
+    );
+    assert_eq!(
+        chat::cards::streaming_markdown_source("~~~~python\nprint(1)"),
+        "~~~~python\nprint(1)\n~~~~"
+    );
+    assert_eq!(
+        chat::cards::streaming_markdown_source("````md\n```rust\na\n```\n"),
+        "````md\n```rust\na\n```\n````"
+    );
+    for diagram_lang in ["mermaid", "dot", "graphviz", "d2", "plantuml"] {
+        let input = format!("图表：\n\n```{diagram_lang}\nA -> B\n");
+        let preview = chat::cards::streaming_markdown_source(&input);
+        assert_eq!(preview, "图表：\n\n```\nA -> B\n```");
+    }
+    let closed_mermaid = "图表：\n\n```mermaid\nflowchart LR\n  A --> B\n```\n";
+    assert_eq!(
+        chat::cards::streaming_markdown_source(closed_mermaid),
+        closed_mermaid
+    );
+
+    fn collect_visible_mounted_label_texts(root: &gtk4::Widget, out: &mut Vec<String>) {
+        if !root.is_visible() {
+            return;
+        }
+        if let Some(label) = root.downcast_ref::<gtk4::Label>() {
+            out.push(label.text().to_string());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            collect_visible_mounted_label_texts(&widget, out);
+            child = widget.next_sibling();
+        }
+    }
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let card = chat::cards::AssistantTurnCard::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            560.0,
+            Rc::new(|_| {}),
+            Rc::new(|_, _| {}),
+        );
+        let win = gtk4::Window::builder()
+            .default_width(640)
+            .default_height(480)
+            .child(&card.widget)
+            .build();
+        win.present();
+        pump_gtk_for(Duration::from_millis(20));
+
+        // 1. Stream opening paragraph and wait for first MarkdownSurface mount (which detaches stream_label).
+        card.append_text_item(ItemId(1), "第一段说明内容。");
+        let start_mount = Instant::now();
+        while start_mount.elapsed() < Duration::from_millis(600) {
+            pump_gtk_for(Duration::from_millis(20));
+            if card.surface().is_some() {
+                break;
+            }
+        }
+        assert!(card.surface().is_some(), "initial MarkdownSurface did not mount");
+        assert!(
+            card.stream_label().parent().is_none(),
+            "stream_label is detached once MarkdownSurface mounts"
+        );
+
+        // 2. Append unclosed Rust code fence into the same segment; visible mounted tree MUST show `let x = 1;` within 500 ms.
+        card.append_text_item(ItemId(1), "\n\n```rust\nlet x = 1;\n");
+        let stream_start = Instant::now();
+        let mut saw_x = false;
+        while stream_start.elapsed() <= Duration::from_millis(500) {
+            pump_gtk_for(Duration::from_millis(20));
+            let mut texts = Vec::new();
+            collect_visible_mounted_label_texts(card.widget.upcast_ref(), &mut texts);
+            if texts.iter().any(|t| t.contains("let x = 1;")) {
+                saw_x = true;
+                break;
+            }
+        }
+        assert!(
+            saw_x,
+            "unclosed code fence line `let x = 1;` must visibly render within 500 ms after MarkdownSurface mount"
+        );
+        assert_eq!(card.surface().unwrap().code_cards().len(), 1);
+
+        // 3. Append closing lines + fence and finalize: full code renders with no stray closing fence artifact.
+        card.append_text_item(ItemId(1), "let y = 2;\n```\n");
+        card.finalize(TurnStatus::Completed, None, None);
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            let mut texts = Vec::new();
+            collect_visible_mounted_label_texts(card.widget.upcast_ref(), &mut texts);
+            texts.iter().any(|t| t.contains("let y = 2;"))
+        });
+        let final_surface = card.surface().expect("finalized surface");
+        assert_eq!(final_surface.code_cards().len(), 1);
+        let code_text = final_surface.code_cards()[0].code_label().text().to_string();
+        assert!(code_text.contains("let x = 1;"), "{code_text}");
+        assert!(code_text.contains("let y = 2;"), "{code_text}");
+        assert!(
+            !code_text.contains("```"),
+            "finalized code block must not contain stray fence markers: {code_text}"
+        );
+
+        // 4. Unclosed mermaid fence degrades cleanly to plain code card while streaming, then renders DiagramCard on finalize.
+        let diagram_card = chat::cards::AssistantTurnCard::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            560.0,
+            Rc::new(|_| {}),
+            Rc::new(|_, _| {}),
+        );
+        win.set_child(Some(&diagram_card.widget));
+        diagram_card.append_text_item(ItemId(2), "流程说明。");
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            diagram_card.surface().is_some()
+        });
+        diagram_card.append_text_item(ItemId(2), "\n\n```mermaid\nflowchart LR\n  A[起] --> B[止]\n");
+        let diag_start = Instant::now();
+        let mut saw_mermaid_code = false;
+        while diag_start.elapsed() <= Duration::from_millis(500) {
+            pump_gtk_for(Duration::from_millis(20));
+            let mut texts = Vec::new();
+            collect_visible_mounted_label_texts(diagram_card.widget.upcast_ref(), &mut texts);
+            if texts.iter().any(|t| t.contains("A[起] --> B[止]")) {
+                saw_mermaid_code = true;
+                break;
+            }
+        }
+        assert!(
+            saw_mermaid_code,
+            "unclosed mermaid fence must stream visibly as plain code block within 500 ms"
+        );
+        let mid_surface = diagram_card.surface().unwrap();
+        assert!(
+            mid_surface.diagrams().is_empty(),
+            "unclosed mermaid fence must not render a broken DiagramCard while streaming"
+        );
+        assert_eq!(mid_surface.code_cards().len(), 1);
+
+        diagram_card.append_text_item(ItemId(2), "```\n");
+        diagram_card.finalize(TurnStatus::Completed, None, None);
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            diagram_card
+                .surface()
+                .is_some_and(|s| s.diagrams().len() == 1)
+        });
+        let done_surface = diagram_card.surface().unwrap();
+        assert_eq!(done_surface.diagrams().len(), 1);
+        assert!(done_surface.code_cards().is_empty());
+
+        diagram_card.teardown();
+        card.teardown();
+        win.close();
+    });
+}
