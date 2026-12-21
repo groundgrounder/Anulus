@@ -14,7 +14,7 @@ struct AcpOption {
     choices: Vec<ThoughtLevelOption>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
     Model,
     ThoughtLevel,
@@ -59,6 +59,20 @@ fn acp_option(value: &Value) -> AcpOption {
 
 impl AcpControls {
     pub(crate) fn read(&mut self, value: &Value) {
+        self.read_inner(value, None);
+    }
+
+    pub(crate) fn read_for_control(
+        &mut self,
+        value: &Value,
+        control: Control,
+        config_id: &str,
+    ) -> bool {
+        self.read_inner(value, Some((control, config_id)))
+    }
+
+    fn read_inner(&mut self, value: &Value, hint: Option<(Control, &str)>) -> bool {
+        let mut updated_hint_current = false;
         if let Some(models) = value["models"]["availableModels"].as_array() {
             self.legacy_models = models
                 .iter()
@@ -74,41 +88,62 @@ impl AcpControls {
                 })
                 .collect();
         }
-        if let Some(model) =
+        let has_legacy_current = if let Some(model) =
             string(&value["models"]["currentModelId"]).or_else(|| string(&value["currentModelId"]))
         {
             self.legacy_current_model = Some(model);
-        }
+            if matches!(hint, Some((Control::Model, _)))
+                && self
+                    .model
+                    .as_ref()
+                    .and_then(|entry| entry.current.as_ref())
+                    .is_none()
+            {
+                updated_hint_current = true;
+            }
+            true
+        } else {
+            false
+        };
         if let Some(config) = value["configOptions"].as_array() {
             let mut full_model = false;
             let mut has_thought_level = false;
+            let mut updated_model_current = false;
             for option in config {
                 let id = option["id"].as_str();
                 let known = |entry: &Option<AcpOption>| {
                     id.is_some() && entry.as_ref().and_then(|entry| entry.id.as_deref()) == id
                 };
+                let matches_hint = |control: Control| {
+                    matches!(
+                        hint,
+                        Some((target_control, hint_id))
+                            if target_control == control && id == Some(hint_id)
+                    )
+                };
                 let full = option["options"].is_array();
-                let target = match option["category"].as_str() {
-                    Some("model") => {
-                        full_model |= full;
-                        &mut self.model
-                    }
-                    Some("thought_level") => {
-                        has_thought_level = true;
-                        &mut self.thought_level
-                    }
-                    None if known(&self.model) => {
-                        full_model |= full;
-                        &mut self.model
-                    }
-                    None if known(&self.thought_level) => {
-                        has_thought_level = true;
-                        &mut self.thought_level
+                let matched_control = match option["category"].as_str() {
+                    Some("model") => Control::Model,
+                    Some("thought_level") => Control::ThoughtLevel,
+                    None if known(&self.model) || matches_hint(Control::Model) => Control::Model,
+                    None if known(&self.thought_level) || matches_hint(Control::ThoughtLevel) => {
+                        Control::ThoughtLevel
                     }
                     _ => continue,
                 };
+                let target = match matched_control {
+                    Control::Model => {
+                        full_model |= full;
+                        &mut self.model
+                    }
+                    Control::ThoughtLevel => {
+                        has_thought_level = true;
+                        &mut self.thought_level
+                    }
+                };
                 let mut patch = acp_option(option);
-                if patch.current.is_none() && known(target) {
+                let has_patch_current = patch.current.is_some();
+                if !has_patch_current && known(target) {
                     patch.current = target.as_ref().and_then(|entry| entry.current.clone());
                 }
                 if full || target.is_none() {
@@ -117,11 +152,27 @@ impl AcpControls {
                     current.id = patch.id.or(current.id.take());
                     current.current = patch.current.or(current.current.take());
                 }
+                if has_patch_current {
+                    if matched_control == Control::Model {
+                        updated_model_current = true;
+                    }
+                    if matches!(hint, Some((target_control, _)) if target_control == matched_control)
+                    {
+                        updated_hint_current = true;
+                    }
+                }
+            }
+            if updated_model_current
+                && !has_legacy_current
+                && matches!(hint, Some((Control::Model, _)))
+            {
+                self.legacy_current_model = None;
             }
             if full_model && !has_thought_level {
                 self.thought_level = None;
             }
         }
+        updated_hint_current
     }
 
     pub(crate) fn is_notification(params: &Value) -> bool {
@@ -137,6 +188,25 @@ impl AcpControls {
         }
         self.read(&params["update"]);
         true
+    }
+
+    pub(crate) fn notification_for_control(
+        &mut self,
+        params: &Value,
+        control: Control,
+        config_id: Option<&str>,
+    ) -> Option<bool> {
+        if !Self::is_notification(params) {
+            return None;
+        }
+        let updated = match config_id {
+            Some(config_id) => self.read_for_control(&params["update"], control, config_id),
+            None => {
+                self.read(&params["update"]);
+                false
+            }
+        };
+        Some(updated)
     }
 
     pub(crate) fn set_current(&mut self, control: Control, config_id: &str, value: String) {

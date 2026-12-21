@@ -521,10 +521,7 @@ impl Worker {
                 None,
                 false,
             )? {
-                Ok(result) => {
-                    self.acp_controls.read(&result);
-                    return Ok(());
-                }
+                Ok(_) => return Ok(()),
                 Err(error) if error.code == -32601 => {}
                 Err(error) => {
                     return Err(error.at(ErrorCode::ProtocolError, "session/set_config_option"));
@@ -540,20 +537,15 @@ impl Worker {
                 None,
                 true,
             )? {
-                Ok(result) => {
-                    self.acp_controls.read(&result);
-                    return Ok(());
+                Ok(_) => return Ok(()),
+                Err(error) if matches!(error.code, -32601 | -32602) => {
+                    return Err(RuntimeError::new(
+                        ErrorCode::UnsupportedCapability,
+                        "acp_model",
+                    ));
                 }
                 Err(error) => {
-                    let runtime_error =
-                        error.at(ErrorCode::ProtocolError, "session/set_config_option");
-                    if is_acp_model_unsupported(&runtime_error) {
-                        return Err(RuntimeError::new(
-                            ErrorCode::UnsupportedCapability,
-                            "acp_model",
-                        ));
-                    }
-                    return Err(runtime_error);
+                    return Err(error.at(ErrorCode::ProtocolError, "session/set_config_option"));
                 }
             }
         }
@@ -656,10 +648,8 @@ impl Worker {
         let Ok((method, params)) = self.acp_controls.request(control, self.session(), level) else {
             return Ok(());
         };
-        let result = self
-            .acp_control_response(method, params, self.timeouts.opening, control, None, false)?
+        self.acp_control_response(method, params, self.timeouts.opening, control, None, false)?
             .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
-        self.acp_controls.read(&result);
         Ok(())
     }
 
@@ -676,40 +666,33 @@ impl Worker {
         let requested = params["value"].as_str().map(str::to_owned);
         let id = self.request(method, params)?;
         let mut notified = false;
-        let expected_category = match control {
-            Control::Model => "model",
-            Control::ThoughtLevel => "thought_level",
-        };
         let mode = commands.map_or(WaitMode::Open, WaitMode::Control);
         let result = self.wait_response(id, timeout, method, mode, |worker, name, params| {
-            if worker.acp_controls_notification(name, params)
-                && let Some(config_id) = &config_id
-            {
-                let update = &params["update"];
-                notified |= update["configOptions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|option| {
-                        (option["id"] == config_id.as_str()
-                            || option["category"] == expected_category)
-                            && option["currentValue"].is_string()
-                    })
-                    || (matches!(control, Control::Model)
-                        && (update["currentModelId"].is_string()
-                            || update["models"]["currentModelId"].is_string()));
+            if let Some(updated) = worker.acp_controls_notification_for_control(
+                name,
+                params,
+                control,
+                config_id.as_deref(),
+            ) {
+                notified |= updated;
             }
         });
-        if !notified
-            && let Ok(Ok(response)) = &result
-            && !response["configOptions"].is_array()
-            && let (Some(config_id), Some(requested)) = (config_id, requested)
+        if let Ok(Ok(response)) = &result
+            && let Some(config_id) = config_id.as_deref()
         {
-            if probe_model {
-                self.acp_controls.set_probed_model(&config_id, requested);
-            } else {
-                self.acp_controls
-                    .set_current(control, &config_id, requested);
+            let response_updated = self
+                .acp_controls
+                .read_for_control(response, control, config_id);
+            if !notified
+                && !response_updated
+                && !response["configOptions"].is_array()
+                && let Some(requested) = requested
+            {
+                if probe_model {
+                    self.acp_controls.set_probed_model(config_id, requested);
+                } else {
+                    self.acp_controls.set_current(control, config_id, requested);
+                }
             }
         }
         if self.state() != SessionState::Opening
@@ -859,7 +842,11 @@ impl Worker {
                         };
                         error.at(kind, method)
                     })?;
-                self.apply_acp_control(method, &result);
+                if method == "session/set_model" {
+                    self.apply_acp_control(method, &result);
+                } else {
+                    self.publish_controls(self.acp_controls.controls());
+                }
             }
             Adapter::Codex => {
                 let mut controls = self.controls.clone();
@@ -927,6 +914,27 @@ impl Worker {
             self.publish_controls(self.acp_controls.controls());
         }
         applied
+    }
+
+    fn acp_controls_notification_for_control(
+        &mut self,
+        method: &str,
+        params: &Value,
+        control: Control,
+        config_id: Option<&str>,
+    ) -> Option<bool> {
+        if method != "session/update"
+            || self.protocol.session_of(params) != Some(self.session().0.as_str())
+        {
+            return None;
+        }
+        let updated = self
+            .acp_controls
+            .notification_for_control(params, control, config_id)?;
+        if self.state() != SessionState::Opening {
+            self.publish_controls(self.acp_controls.controls());
+        }
+        Some(updated)
     }
 
     fn submit(&mut self, input: TurnInput) -> RuntimeResult<TurnId> {
@@ -1868,21 +1876,6 @@ fn closed(stage: &'static str) -> RuntimeError {
 }
 fn expired() -> RuntimeError {
     RuntimeError::new(ErrorCode::ApprovalExpired, "decision")
-}
-
-fn is_acp_model_unsupported(error: &RuntimeError) -> bool {
-    if matches!(error.protocol_code, Some(-32601 | -32602)) {
-        return true;
-    }
-    let Some(detail) = error.detail.as_deref() else {
-        return false;
-    };
-    let lower = detail.to_ascii_lowercase();
-    lower.contains("unsupported")
-        || lower.contains("not supported")
-        || lower.contains("not implemented")
-        || lower.contains("unknown config")
-        || lower.contains("method not found")
 }
 
 fn option(choices: &[Choice], kind: ApprovalOptionKind) -> RuntimeResult<&Choice> {

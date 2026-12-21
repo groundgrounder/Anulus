@@ -3406,15 +3406,36 @@ fn acp_opening_waits_for_trailing_config_option_update_and_applies_model_and_tho
 
 #[test]
 fn acp_opening_probes_set_config_option_after_grace_and_enters_ready() {
-    for (opening_current_model, return_options, notify_model, expected_model) in [
+    for (opening_current_model, return_options, notify_option, expected_model) in [
         (None, true, None, "probed-model"),
         (None, false, None, "probed-model"),
         (Some("default-model"), false, None, "probed-model"),
         (
             Some("default-model"),
             false,
-            Some("notified-model"),
+            Some(json!({"id":"model","category":"model","currentValue":"notified-model"})),
             "notified-model",
+        ),
+        (
+            Some("default-model"),
+            false,
+            Some(json!({
+                "id":"model","name":"Model","type":"select","currentValue":"notified-model",
+                "options":[{"value":"notified-model","name":"Notified"}]
+            })),
+            "notified-model",
+        ),
+        (
+            Some("default-model"),
+            false,
+            Some(json!({"id":"model","currentValue":"notified-model"})),
+            "notified-model",
+        ),
+        (
+            Some("default-model"),
+            false,
+            Some(json!({"id":"model","category":"mode","currentValue":"code"})),
+            "probed-model",
         ),
     ] {
         let (engine, peer) = mock(Handshake::Silent);
@@ -3448,12 +3469,10 @@ fn acp_opening_probes_set_config_option_after_grace_and_enters_ready() {
             probe["params"],
             json!({"sessionId":"acp-engine","configId":"model","value":"probed-model"})
         );
-        if let Some(notified) = notify_model {
+        if let Some(option) = notify_option {
             peer.update(
                 "acp-engine",
-                json!({"sessionUpdate":"config_option_update","configOptions":[
-                    {"id":"model","category":"model","currentValue":notified}
-                ]}),
+                json!({"sessionUpdate":"config_option_update","configOptions":[option]}),
             );
         }
         if return_options {
@@ -3516,8 +3535,14 @@ fn acp_opening_probe_maps_unsupported_errors_and_preserves_other_protocol_errors
         (
             -32000,
             "Unknown configId: model",
-            ErrorCode::UnsupportedCapability,
-            "acp_model",
+            ErrorCode::ProtocolError,
+            "session/set_config_option",
+        ),
+        (
+            -32000,
+            "Invalid configuration value: model is not supported for your account",
+            ErrorCode::ProtocolError,
+            "session/set_config_option",
         ),
         (
             -32000,
