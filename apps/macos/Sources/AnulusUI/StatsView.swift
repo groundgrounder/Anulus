@@ -237,6 +237,7 @@ public struct StatsView: View {
     @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
     @Bindable var model: StatsStore
     let autoLoad: Bool
+    @State private var detailWidth: CGFloat = 0
 
     public init(
         model: StatsStore,
@@ -276,6 +277,16 @@ public struct StatsView: View {
             : Color.black.opacity(reinforced ? 0.045 : 0.022)
     }
 
+    private var isCompactOverview: Bool {
+        detailWidth > 0 && detailWidth < 760
+    }
+
+    private var tokenDonutSize: CGFloat {
+        guard detailWidth > 0 else { return 148 }
+        let t = min(max((detailWidth - 680) / (840 - 680), 0), 1)
+        return (104 + (148 - 104) * t).rounded()
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             if let exportErr = model.exportErrorMessage {
@@ -287,6 +298,11 @@ public struct StatsView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            if abs(width - detailWidth) >= 0.5 {
+                detailWidth = width
+            }
+        }
         .task {
             if autoLoad {
                 await model.reload()
@@ -425,7 +441,11 @@ public struct StatsView: View {
         let cost = StatsFormatter.totalCost(metrics.cost)
         let fourthItem: StatsKpiItem
         if let cost {
-            let unitCost = StatsFormatter.costPerMillion(cost: cost, tokens: totalTokens)
+            let unitCost: Double? = {
+                guard cost.isFinite, cost >= 0, totalTokens.isFinite, totalTokens > 0 else { return nil }
+                let rate = cost / (totalTokens / 1_000_000)
+                return rate.isFinite ? rate : nil
+            }()
             let costDetail: String = {
                 if let unitCost {
                     return L10n.format(
@@ -585,11 +605,13 @@ public struct StatsView: View {
         let nonZero = slices.filter { $0.tokens > 0 }
         let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
         let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
+        let compact = isCompactOverview
+        let donutSize = tokenDonutSize
         return chartCard(title: L10n.string("stats.section.token_composition")) {
             if nonZero.isEmpty {
                 emptyChartPlaceholder
             } else {
-                HStack(alignment: .center, spacing: 14) {
+                HStack(alignment: .center, spacing: compact ? 10 : 14) {
                     Chart(nonZero) { slice in
                         SectorMark(
                             angle: .value(
@@ -603,31 +625,36 @@ public struct StatsView: View {
                         .foregroundStyle(slice.kind.color(dark: dark))
                     }
                     .chartLegend(.hidden)
-                    .frame(width: 118, height: 118)
+                    .frame(width: donutSize, height: donutSize)
 
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(slices) { slice in
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(slice.kind.color(dark: dark))
-                                    .frame(width: 7, height: 7)
-                                Text(slice.kind.title)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                            HStack(spacing: 0) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(slice.kind.color(dark: dark))
+                                        .frame(width: 7, height: 7)
+                                    Text(slice.kind.title)
+                                        .font(.system(size: compact ? 11 : 11.5))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .layoutPriority(1)
+                                }
                                 Spacer(minLength: 4)
-                                Text(StatsFormatter.compactTokens(slice.tokens))
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .monospacedDigit()
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                Text(StatsFormatter.formatPercent(slice.share))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .frame(width: 40, alignment: .trailing)
+                                HStack(spacing: compact ? 4 : 6) {
+                                    Text(StatsFormatter.compactTokens(slice.tokens))
+                                        .font(.system(size: compact ? 11 : 11.5, weight: .medium))
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Text(StatsFormatter.formatPercent(slice.share))
+                                        .font(.system(size: compact ? 10.5 : 11))
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .frame(width: compact ? 36 : 40, alignment: .trailing)
+                                }
                             }
                         }
                     }
@@ -640,17 +667,24 @@ public struct StatsView: View {
 
     private func roleShareCard(_ slices: [StatsRoleSlice]) -> some View {
         let totalRuns = slices.reduce(0) { $0 + $1.runCount }
+        let compact = isCompactOverview
+        let runColumnWidth: CGFloat = compact ? 68 : 86
+        let tokenColumnWidth: CGFloat = compact ? 78 : 94
+        let columnGap: CGFloat = compact ? 6 : 8
+        let percentWidth: CGFloat = compact ? 36 : 40
         return chartCard(title: L10n.string("stats.section.role_share")) {
             if totalRuns == 0 {
                 emptyChartPlaceholder
             } else {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 0) {
                         Spacer(minLength: 0)
-                        Text(L10n.string("stats.column.run_share"))
-                            .frame(width: 88, alignment: .trailing)
-                        Text(L10n.string("stats.column.token_share"))
-                            .frame(width: 94, alignment: .trailing)
+                        HStack(spacing: columnGap) {
+                            Text(L10n.string("stats.column.run_share"))
+                                .frame(width: runColumnWidth, alignment: .trailing)
+                            Text(L10n.string("stats.column.token_share"))
+                                .frame(width: tokenColumnWidth, alignment: .trailing)
+                        }
                     }
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -659,47 +693,52 @@ public struct StatsView: View {
                     VStack(alignment: .leading, spacing: 13) {
                         ForEach(slices) { slice in
                             VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(slice.role.color(dark: dark))
-                                        .frame(width: 7, height: 7)
-                                    Text(slice.role.title)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
+                                HStack(spacing: 0) {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(slice.role.color(dark: dark))
+                                            .frame(width: 7, height: 7)
+                                        Text(slice.role.title)
+                                            .font(.system(size: compact ? 11 : 11.5, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                            .layoutPriority(1)
+                                    }
                                     Spacer(minLength: 4)
-                                    HStack(spacing: 4) {
-                                        Text(StatsFormatter.groupedInteger(UInt64(slice.runCount)))
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(.primary)
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                        Text(StatsFormatter.formatPercent(slice.runShare))
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                            .frame(width: 40, alignment: .trailing)
+                                    HStack(spacing: columnGap) {
+                                        HStack(spacing: 3) {
+                                            Text(StatsFormatter.groupedInteger(UInt64(slice.runCount)))
+                                                .font(.system(size: compact ? 11 : 11.5, weight: .medium))
+                                                .foregroundStyle(.primary)
+                                                .monospacedDigit()
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                            Text(StatsFormatter.formatPercent(slice.runShare))
+                                                .font(.system(size: compact ? 10.5 : 11))
+                                                .foregroundStyle(.secondary)
+                                                .monospacedDigit()
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .frame(width: percentWidth, alignment: .trailing)
+                                        }
+                                        .frame(width: runColumnWidth, alignment: .trailing)
+                                        HStack(spacing: 3) {
+                                            Text(StatsFormatter.compactTokens(slice.tokens))
+                                                .font(.system(size: compact ? 11 : 11.5, weight: .medium))
+                                                .foregroundStyle(.primary)
+                                                .monospacedDigit()
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                            Text(StatsFormatter.formatPercent(slice.tokenShare))
+                                                .font(.system(size: compact ? 10.5 : 11))
+                                                .foregroundStyle(.secondary)
+                                                .monospacedDigit()
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .frame(width: percentWidth, alignment: .trailing)
+                                        }
+                                        .frame(width: tokenColumnWidth, alignment: .trailing)
                                     }
-                                    .frame(width: 88, alignment: .trailing)
-                                    HStack(spacing: 4) {
-                                        Text(StatsFormatter.compactTokens(slice.tokens))
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(.primary)
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                        Text(StatsFormatter.formatPercent(slice.tokenShare))
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                            .frame(width: 40, alignment: .trailing)
-                                    }
-                                    .frame(width: 94, alignment: .trailing)
                                 }
 
                                 ProgressView(value: min(max(slice.runShare, 0), 1))

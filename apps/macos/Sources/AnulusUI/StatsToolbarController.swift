@@ -146,6 +146,12 @@ final class ToolbarSegmentedControl: NSSegmentedControl {
     override var acceptsFirstResponder: Bool { false }
     private var widthConstraint: NSLayoutConstraint?
 
+    /// Per-segment horizontal padding for macOS toolbar capsule segments so text never truncates.
+    nonisolated static let regularSegmentPadding: CGFloat = 22
+    nonisolated static let compactSegmentPadding: CGFloat = 18
+    nonisolated static let minimumSafeSegmentPadding: CGFloat = 15
+    nonisolated static let outerChromePadding: CGFloat = 4
+
     init(
         labels: [String],
         initialWidth: CGFloat,
@@ -158,7 +164,7 @@ final class ToolbarSegmentedControl: NSSegmentedControl {
         segmentCount = labels.count
         trackingMode = .selectOne
         segmentStyle = .automatic
-        segmentDistribution = .fillProportionally
+        segmentDistribution = .fit
         controlSize = .regular
         font = NSFont.systemFont(ofSize: 12, weight: .regular)
         refusesFirstResponder = true
@@ -187,24 +193,101 @@ final class ToolbarSegmentedControl: NSSegmentedControl {
         }
     }
 
-    func updateWidth(_ width: CGFloat, compact: Bool = false) {
+    static func measuredTextWidth(_ text: String, font: NSFont) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+    /// Computes and applies per-segment widths based on real font metrics so every segment
+    /// renders its full label without ellipsis, returning the resulting total control width.
+    @discardableResult
+    func fitSegmentsToLabels(compact: Bool, maxTotalWidth: CGFloat? = nil) -> CGFloat {
         let targetFont = NSFont.systemFont(ofSize: compact ? 11.0 : 12.0, weight: .regular)
         if font != targetFont {
             font = targetFont
         }
-        let clamped = width.rounded(.down)
-        if abs(clamped - (widthConstraint?.constant ?? -1)) >= 1 {
-            widthConstraint?.constant = clamped
+        let basePadding = compact ? Self.compactSegmentPadding : Self.regularSegmentPadding
+        var textWidths: [CGFloat] = []
+        textWidths.reserveCapacity(segmentCount)
+        for idx in 0..<segmentCount {
+            let text = label(forSegment: idx) ?? ""
+            textWidths.append(Self.measuredTextWidth(text, font: targetFont))
+        }
+        var segmentWidths = textWidths.map { $0 + basePadding }
+        var total = segmentWidths.reduce(0, +) + Self.outerChromePadding
+
+        // Measure natural auto-fit width on macOS first; if it fits inside maxTotalWidth, use it
+        // so segments have native Liquid Glass breathing room. Otherwise proportionally scale
+        // per-segment padding down to the safe minimum while keeping all toolbar items visible.
+        for idx in 0..<segmentCount {
+            setWidth(0, forSegment: idx)
+        }
+        let naturalFittingWidth = ceil(fittingSize.width)
+
+        let resolvedWidth: CGFloat
+        if let maxTotalWidth, max(total, naturalFittingWidth) > maxTotalWidth, segmentCount > 0 {
+            let minWidths = textWidths.map { $0 + Self.minimumSafeSegmentPadding }
+            let minTotal = minWidths.reduce(0, +) + Self.outerChromePadding
+            if maxTotalWidth <= minTotal {
+                segmentWidths = minWidths
+                total = minTotal
+            } else {
+                let targetSum = maxTotalWidth - Self.outerChromePadding
+                let textSum = textWidths.reduce(0, +)
+                let perSegPad = floor(max(Self.minimumSafeSegmentPadding, (targetSum - textSum) / CGFloat(segmentCount)))
+                segmentWidths = textWidths.map { $0 + perSegPad }
+                total = segmentWidths.reduce(0, +) + Self.outerChromePadding
+            }
+            // Give the two end segments balanced inner inset against the Liquid Glass outer capsule
+            // while keeping the exact total width budget intact.
+            if segmentWidths.count >= 2 {
+                segmentDistribution = .fillProportionally
+                for idx in 0..<segmentCount {
+                    setWidth(0, forSegment: idx)
+                }
+            } else {
+                for (idx, segW) in segmentWidths.enumerated() {
+                    setWidth(segW, forSegment: idx)
+                }
+            }
+            resolvedWidth = ceil(min(total, maxTotalWidth))
+        } else {
+            segmentDistribution = .fit
+            let targetWidth = max(total, naturalFittingWidth)
+            let extraPerSeg = segmentCount > 0
+                ? floor(max(targetWidth - total, 0) / CGFloat(segmentCount))
+                : 0
+            segmentWidths = segmentWidths.map { $0 + extraPerSeg }
+            for (idx, segW) in segmentWidths.enumerated() {
+                setWidth(segW, forSegment: idx)
+            }
+            resolvedWidth = ceil(targetWidth)
+        }
+
+        if abs(resolvedWidth - (widthConstraint?.constant ?? -1)) >= 0.5 {
+            widthConstraint?.constant = resolvedWidth
             invalidateIntrinsicContentSize()
         }
+        return resolvedWidth
     }
 }
 
-/// Native toolbar pop-up button refusing first responder and truncating long option titles cleanly.
+/// Native toolbar pop-up button refusing first responder and truncating long option titles cleanly
+/// on a single line without wrapping.
 @MainActor
 final class ToolbarPopUpButton: NSPopUpButton {
     override var acceptsFirstResponder: Bool { false }
     private var widthConstraint: NSLayoutConstraint?
+
+    /// Horizontal chrome budget (leading/trailing bezel inset + pull-up/down indicator arrows).
+    nonisolated static let regularChromePadding: CGFloat = 36
+    nonisolated static let compactChromePadding: CGFloat = 34
+
+    private static let singleLineParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        style.alignment = .natural
+        return style
+    }()
 
     init(
         initialWidth: CGFloat,
@@ -218,6 +301,8 @@ final class ToolbarPopUpButton: NSPopUpButton {
         isBordered = true
         controlSize = .regular
         font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        lineBreakMode = .byTruncatingTail
+        usesSingleLineMode = true
         refusesFirstResponder = true
         focusRingType = .none
         autoenablesItems = false
@@ -241,13 +326,39 @@ final class ToolbarPopUpButton: NSPopUpButton {
         fatalError("init(coder:) is unavailable")
     }
 
+    static func requiredSingleLineWidth(for title: String, font: NSFont, compact: Bool) -> CGFloat {
+        let textWidth = ceil((title as NSString).size(withAttributes: [.font: font]).width)
+        return textWidth + (compact ? compactChromePadding : regularChromePadding)
+    }
+
+    func makeSingleLineMenuItem(title: String, representedObject: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.representedObject = representedObject
+        applySingleLineTitle(to: item, font: font ?? NSFont.systemFont(ofSize: 12, weight: .regular))
+        return item
+    }
+
+    private func applySingleLineTitle(to item: NSMenuItem, font: NSFont) {
+        item.attributedTitle = NSAttributedString(
+            string: item.title,
+            attributes: [
+                .font: font,
+                .paragraphStyle: Self.singleLineParagraphStyle,
+            ]
+        )
+    }
+
     func updateWidth(_ width: CGFloat, compact: Bool = false) {
         let targetFont = NSFont.systemFont(ofSize: compact ? 11.0 : 12.0, weight: .regular)
-        if font != targetFont {
+        let fontChanged = font != targetFont
+        if fontChanged {
             font = targetFont
+            for item in itemArray {
+                applySingleLineTitle(to: item, font: targetFont)
+            }
         }
-        let clamped = width.rounded(.down)
-        if abs(clamped - (widthConstraint?.constant ?? -1)) >= 1 {
+        let clamped = ceil(width)
+        if abs(clamped - (widthConstraint?.constant ?? -1)) >= 0.5 {
             widthConstraint?.constant = clamped
             invalidateIntrinsicContentSize()
         }
@@ -311,18 +422,67 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
         if window.toolbar !== toolbar {
             window.toolbar = toolbar
         }
-        updateAdaptiveWidths(forWindowWidth: window.frame.width)
         syncItems()
     }
 
     public func updateAdaptiveWidths(forWindowWidth windowWidth: CGFloat) {
         let width = windowWidth > 0 ? windowWidth : StatsWindowController.defaultSize.width
-        let t = min(max((width - StatsWindowController.minimumSize.width) / 100.0, 0), 1)
         let compact = width < 920
-        let segW = 212 + (236 - 212) * t
-        let wsW = 92 + (118 - 92) * t
-        let hostW = 76 + (100 - 76) * t
-        (timeRangeControl as? ToolbarSegmentedControl)?.updateWidth(segW, compact: compact)
+        let targetFont = NSFont.systemFont(ofSize: compact ? 11.0 : 12.0, weight: .regular)
+        let detailWidth = max(width - StatsSplitViewController.sidebarWidth, 500)
+
+        let titleText = attachedWindow?.title.isEmpty == false
+            ? (attachedWindow?.title ?? StatsSection.overview.title)
+            : StatsSection.overview.title
+        let titleFont = NSFont.titleBarFont(ofSize: 0)
+        let measuredTitleW = ceil((titleText as NSString).size(withAttributes: [.font: titleFont]).width)
+        // macOS unified toolbars with `.sidebarTrackingSeparator` reserve at least ~166 pt for
+        // `NSToolbarTitleView`, plus ~126 pt for refresh, export menu, and Liquid Glass spacing.
+        let titleReserve = max(measuredTitleW + 34, 166)
+        let fixedTrailingReserve: CGFloat = 126
+        let controlsBudget = max(detailWidth - titleReserve - fixedTrailingReserve, 360)
+
+        let allWsLabel = L10n.string("stats.filter.all_workspaces")
+        let allHostLabel = L10n.string("stats.filter.all_hosts")
+        let defaultWsW = ToolbarPopUpButton.requiredSingleLineWidth(for: allWsLabel, font: targetFont, compact: compact)
+        let defaultHostW = ToolbarPopUpButton.requiredSingleLineWidth(for: allHostLabel, font: targetFont, compact: compact)
+        let minWsW = compact ? defaultWsW : max(defaultWsW, 118)
+        let minHostW = compact ? defaultHostW : max(defaultHostW, 100)
+
+        let maxSegBudget = max(controlsBudget - minWsW - minHostW, 120)
+        let segW = (timeRangeControl as? ToolbarSegmentedControl)?.fitSegmentsToLabels(
+            compact: compact,
+            maxTotalWidth: maxSegBudget
+        ) ?? 236
+
+        let selectedWsTitle = workspacePopUp?.selectedItem?.title ?? allWsLabel
+        let selectedHostTitle = hostPopUp?.selectedItem?.title ?? allHostLabel
+        let desiredWsW = min(
+            max(minWsW, ToolbarPopUpButton.requiredSingleLineWidth(for: selectedWsTitle, font: targetFont, compact: compact)),
+            compact ? 148 : 176
+        )
+        let desiredHostW = min(
+            max(minHostW, ToolbarPopUpButton.requiredSingleLineWidth(for: selectedHostTitle, font: targetFont, compact: compact)),
+            compact ? 124 : 148
+        )
+
+        var wsW = minWsW
+        var hostW = minHostW
+        let surplus = max(controlsBudget - segW - minWsW - minHostW, 0)
+        let wsExtraNeed = max(desiredWsW - minWsW, 0)
+        let hostExtraNeed = max(desiredHostW - minHostW, 0)
+        let totalExtraNeed = wsExtraNeed + hostExtraNeed
+        if surplus > 0 && totalExtraNeed > 0 {
+            if totalExtraNeed <= surplus {
+                wsW += wsExtraNeed
+                hostW += hostExtraNeed
+            } else {
+                let wsShare = floor(surplus * (wsExtraNeed / totalExtraNeed))
+                wsW += wsShare
+                hostW += surplus - wsShare
+            }
+        }
+
         (workspacePopUp as? ToolbarPopUpButton)?.updateWidth(wsW, compact: compact)
         (hostPopUp as? ToolbarPopUpButton)?.updateWidth(hostW, compact: compact)
     }
@@ -498,13 +658,13 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
     // MARK: - Synchronization
 
     public func syncItems() {
-        if let attachedWindow {
-            updateAdaptiveWidths(forWindowWidth: attachedWindow.frame.width)
-        }
         syncTimeRange()
         syncWorkspaceFilter()
         syncHostFilter()
         syncActionButtons()
+        if let attachedWindow {
+            updateAdaptiveWidths(forWindowWidth: attachedWindow.frame.width)
+        }
     }
 
     private func syncTimeRange() {
@@ -543,13 +703,20 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
             lastWorkspaceOptions = options
             lastWorkspaceAllLabel = allLabel
             popup.removeAllItems()
-            let allItem = NSMenuItem(title: allLabel, action: nil, keyEquivalent: "")
-            allItem.representedObject = ""
-            popup.menu?.addItem(allItem)
-            for ws in options {
-                let item = NSMenuItem(title: ws, action: nil, keyEquivalent: "")
-                item.representedObject = ws
-                popup.menu?.addItem(item)
+            if let toolbarPopUp = popup as? ToolbarPopUpButton {
+                popup.menu?.addItem(toolbarPopUp.makeSingleLineMenuItem(title: allLabel, representedObject: ""))
+                for ws in options {
+                    popup.menu?.addItem(toolbarPopUp.makeSingleLineMenuItem(title: ws, representedObject: ws))
+                }
+            } else {
+                let allItem = NSMenuItem(title: allLabel, action: nil, keyEquivalent: "")
+                allItem.representedObject = ""
+                popup.menu?.addItem(allItem)
+                for ws in options {
+                    let item = NSMenuItem(title: ws, action: nil, keyEquivalent: "")
+                    item.representedObject = ws
+                    popup.menu?.addItem(item)
+                }
             }
         }
         let targetValue = state.store?.selectedWorkspace ?? ""
@@ -575,13 +742,20 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
             lastHostOptions = options
             lastHostAllLabel = allLabel
             popup.removeAllItems()
-            let allItem = NSMenuItem(title: allLabel, action: nil, keyEquivalent: "")
-            allItem.representedObject = ""
-            popup.menu?.addItem(allItem)
-            for host in options {
-                let item = NSMenuItem(title: host, action: nil, keyEquivalent: "")
-                item.representedObject = host
-                popup.menu?.addItem(item)
+            if let toolbarPopUp = popup as? ToolbarPopUpButton {
+                popup.menu?.addItem(toolbarPopUp.makeSingleLineMenuItem(title: allLabel, representedObject: ""))
+                for host in options {
+                    popup.menu?.addItem(toolbarPopUp.makeSingleLineMenuItem(title: host, representedObject: host))
+                }
+            } else {
+                let allItem = NSMenuItem(title: allLabel, action: nil, keyEquivalent: "")
+                allItem.representedObject = ""
+                popup.menu?.addItem(allItem)
+                for host in options {
+                    let item = NSMenuItem(title: host, action: nil, keyEquivalent: "")
+                    item.representedObject = host
+                    popup.menu?.addItem(item)
+                }
             }
         }
         let targetValue = state.store?.selectedHost ?? ""

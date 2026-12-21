@@ -2030,32 +2030,38 @@ struct MarkdownEditorSettingsStatsTests {
         }
         #expect(exportedFormats == [.json, .csv, .markdown])
 
-        // 5. Minimum window size (840x560) keeps every detail toolbar control inside detail bounds with zero overlap or seam overflow in both zh-Hans and en labels.
-        let localeChecks: [(name: String, title: String, segments: [String])] = [
-            ("zh-Hans", StatsSection.overview.title, StatsTimeRange.allCases.map(\.title)),
-            ("en", "Overview", ["7 Days", "15 Days", "30 Days", "All Time"]),
-        ]
-        for check in localeChecks {
-            store.selectedSection = .overview
-            window.title = check.title
-            for (idx, segTitle) in check.segments.enumerated() {
-                timeRangeControl.setLabel(segTitle, forSegment: idx)
-            }
+        // 5. Minimum window size (840x560) keeps every detail toolbar control inside detail bounds
+        // with zero overlap, zero overflow, zero segment truncation, and single-line pop-up labels
+        // under real `L10n.configure(language:)` environments ("zh-Hans" and "en").
+        // Keep the temporary `"en"` switch strictly synchronous on `@MainActor` (no `await` while
+        // global `L10n` is `"en"`) so concurrent `@MainActor` suites never observe a flipped locale.
+        store.selectedWorkspace = nil
+        store.selectedHost = nil
+        store.selectedSection = .overview
+        window.setContentSize(StatsWindowController.minimumSize)
+        await pumpTestWindow(window)
+        for lang in ["zh-Hans", "en"] {
+            L10n.configure(language: lang)
+            defer { L10n.configure(language: "zh-Hans") }
+            store.selectedWorkspace = nil
+            store.selectedHost = nil
+            window.title = StatsSection.overview.title
             window.setContentSize(StatsWindowController.minimumSize)
-            toolbarCtrl.updateAdaptiveWidths(forWindowWidth: window.frame.width)
-            await pumpTestWindow(window)
-            await pumpTestWindow(window)
+            toolbarCtrl.syncItems()
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
 
             let sidebarMaxX = split.splitView.arrangedSubviews[0].convert(
                 split.splitView.arrangedSubviews[0].bounds, to: nil
             ).maxX
             let windowMaxX = window.frame.width
             let visibleIDs = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier) ?? [])
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.timeRange), "timeRange overflowed in \(check.name)")
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.workspaceFilter), "workspaceFilter overflowed in \(check.name)")
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.hostFilter), "hostFilter overflowed in \(check.name)")
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.refresh), "refresh overflowed in \(check.name)")
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.exportMenu), "exportMenu overflowed in \(check.name)")
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.timeRange), "timeRange overflowed in \(lang)")
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.workspaceFilter), "workspaceFilter overflowed in \(lang)")
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.hostFilter), "hostFilter overflowed in \(lang)")
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.refresh), "refresh overflowed in \(lang)")
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.exportMenu), "exportMenu overflowed in \(lang)")
+
             let controls: [(String, NSView)] = [
                 ("timeRange", timeRangeControl),
                 ("workspace", workspacePopUp),
@@ -2063,22 +2069,87 @@ struct MarkdownEditorSettingsStatsTests {
                 ("refresh", refreshButton),
             ]
             let rects: [(String, NSRect)] = controls.map { name, view in
-                #expect(view.window === window, "\(name) detached/overflowed from window in \(check.name)")
+                #expect(view.window === window, "\(name) detached/overflowed from window in \(lang)")
                 return (name, view.convert(view.bounds, to: nil))
             }
             for (name, rect) in rects {
-                #expect(rect.width > 0 && rect.height > 0, "Zero-size toolbar control \(name) in \(check.name)")
-                #expect(rect.minX >= sidebarMaxX - 1, "\(name) crosses sidebar seam in \(check.name): minX=\(rect.minX) sidebarMaxX=\(sidebarMaxX)")
-                #expect(rect.maxX <= windowMaxX + 1, "\(name) overflows window width in \(check.name): maxX=\(rect.maxX) winW=\(windowMaxX)")
+                #expect(rect.width > 0 && rect.height > 0, "Zero-size toolbar control \(name) in \(lang)")
+                #expect(rect.minX >= sidebarMaxX - 1, "\(name) crosses sidebar seam in \(lang): minX=\(rect.minX) sidebarMaxX=\(sidebarMaxX)")
+                #expect(rect.maxX <= windowMaxX + 1, "\(name) overflows window width in \(lang): maxX=\(rect.maxX) winW=\(windowMaxX)")
             }
             for idx in 1..<rects.count {
                 let prev = rects[idx - 1]
                 let curr = rects[idx]
                 #expect(
                     prev.1.maxX <= curr.1.minX + 1,
-                    "Toolbar overlap in \(check.name) between \(prev.0) (\(prev.1.maxX)) and \(curr.0) (\(curr.1.minX))"
+                    "Toolbar overlap in \(lang) between \(prev.0) (\(prev.1.maxX)) and \(curr.0) (\(curr.1.minX))"
                 )
             }
+
+            // Assert real font-metric non-truncation for every time-range segment.
+            let segFont = try #require(timeRangeControl.font)
+            let expectedLabels = StatsTimeRange.allCases.map(\.title)
+            let measuredSegTextWidths = expectedLabels.enumerated().map { idx, expected in
+                #expect(timeRangeControl.label(forSegment: idx) == expected, "Segment \(idx) mismatch in \(lang)")
+                return ceil((expected as NSString).size(withAttributes: [.font: segFont]).width)
+            }
+            let segFrameWidth = timeRangeControl.frame.width
+            let totalMeasuredText = measuredSegTextWidths.reduce(0, +)
+            // Every segment needs its full text width plus at least 14 pt Liquid Glass capsule inset.
+            #expect(
+                segFrameWidth >= totalMeasuredText + CGFloat(expectedLabels.count) * 14,
+                "timeRange too narrow for zero-truncation segments in \(lang): frameW=\(segFrameWidth) textSum=\(totalMeasuredText)"
+            )
+            let extraPerSegment = (segFrameWidth - totalMeasuredText) / CGFloat(expectedLabels.count)
+            for (idx, textW) in measuredSegTextWidths.enumerated() {
+                let explicitW = timeRangeControl.width(forSegment: idx)
+                let effectiveW = explicitW > 0 ? explicitW : (textW + extraPerSegment)
+                #expect(
+                    effectiveW >= textW + 14,
+                    "Segment \(idx) ('\(expectedLabels[idx])') truncated in \(lang): effectiveW=\(effectiveW) textW=\(textW)"
+                )
+            }
+
+            // Assert single-line non-wrapping capacity for default workspace & host pop-up labels.
+            let wsDefault = L10n.string("stats.filter.all_workspaces")
+            let hostDefault = L10n.string("stats.filter.all_hosts")
+            let wsFont = try #require(workspacePopUp.font)
+            let hostFont = try #require(hostPopUp.font)
+            let wsTextW = ceil((wsDefault as NSString).size(withAttributes: [.font: wsFont]).width)
+            let hostTextW = ceil((hostDefault as NSString).size(withAttributes: [.font: hostFont]).width)
+            #expect(workspacePopUp.titleOfSelectedItem == wsDefault)
+            #expect(hostPopUp.titleOfSelectedItem == hostDefault)
+            #expect(
+                workspacePopUp.frame.width >= wsTextW + 32,
+                "workspacePopUp too narrow for single-line '\(wsDefault)' in \(lang): frameW=\(workspacePopUp.frame.width) textW=\(wsTextW)"
+            )
+            #expect(
+                hostPopUp.frame.width >= hostTextW + 32,
+                "hostPopUp too narrow for single-line '\(hostDefault)' in \(lang): frameW=\(hostPopUp.frame.width) textW=\(hostTextW)"
+            )
+            for (name, popup) in [("workspace", workspacePopUp), ("host", hostPopUp)] {
+                #expect(popup.usesSingleLineMode, "\(name) must enforce usesSingleLineMode in \(lang)")
+                #expect(popup.lineBreakMode == .byTruncatingTail, "\(name) must tail-truncate in \(lang)")
+                let popupCell = try #require(popup.cell as? NSPopUpButtonCell)
+                #expect(!popupCell.wraps && popupCell.usesSingleLineMode && popupCell.lineBreakMode == .byTruncatingTail)
+                let attrTitle = try #require(popup.selectedItem?.attributedTitle)
+                let para = attrTitle.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+                #expect(para?.lineBreakMode == .byTruncatingTail, "\(name) menu item must carry single-line tail-truncating paragraphStyle in \(lang)")
+            }
+
+            // Selecting an arbitrarily long custom workspace name at 840x560 must stay single-line
+            // with tail truncation and never overflow toolbar items.
+            let longWorkspace = "extremely-long-custom-workspace-name-for-narrow-toolbar-truncation"
+            store.selectedWorkspace = longWorkspace
+            toolbarCtrl.syncItems()
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            let visibleWithLongWs = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier) ?? [])
+            #expect(visibleWithLongWs.contains(StatsToolbarController.ItemID.exportMenu), "exportMenu overflowed with long workspace in \(lang)")
+            #expect(workspacePopUp.selectedItem?.title == longWorkspace)
+            let longAttr = try #require(workspacePopUp.selectedItem?.attributedTitle)
+            let longPara = longAttr.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+            #expect(longPara?.lineBreakMode == .byTruncatingTail)
         }
     }
 
@@ -2155,6 +2226,62 @@ struct MarkdownEditorSettingsStatsTests {
         L10n.configure(language: "zh-Hans")
         #expect(noCostEn[3].title == "Median Duration")
         #expect(noCostEn[3].detail.hasPrefix("P90 "))
+
+        // When actualSamples > 0 with $0 actual cost and positive tokens, 4th slot reports $0
+        // and unit cost "$0/M" alongside median duration (while keeping StatsFormatter.costPerMillion intact).
+        let zeroPaidMetrics = StatsMetricsInfo(
+            totalRuns: 1,
+            deliveries: 1,
+            verifyPassed: 1,
+            verifyRework: 0,
+            reworkRate: 0,
+            techBugReworkRate: 0,
+            reasonCodes: [:],
+            failures: 0,
+            envIssues: 0,
+            meanDurationSec: 145,
+            medianDurationSec: 145,
+            p90DurationSec: 290,
+            tokens: tokens,
+            cacheHitRate: 0.8,
+            cost: StatsCostTotalsInfo(actualUsd: 0, estimatedUsd: 0, actualSamples: 1, estimatedSamples: 0)
+        )
+        let zeroPaidZh = StatsView.overviewKpiItems(for: zeroPaidMetrics)
+        #expect(zeroPaidZh[3].title == "等效费用")
+        #expect(zeroPaidZh[3].value == "$0")
+        #expect(zeroPaidZh[3].detail == "均 $0/M · 中位 2m 25s")
+
+        L10n.configure(language: "en")
+        let zeroPaidEn = StatsView.overviewKpiItems(for: zeroPaidMetrics)
+        L10n.configure(language: "zh-Hans")
+        #expect(zeroPaidEn[3].title == "Equivalent Cost")
+        #expect(zeroPaidEn[3].value == "$0")
+        #expect(zeroPaidEn[3].detail == "Avg $0/M · Median 2m 25s")
+
+        // When actualSamples > 0 with $0 actual cost and zero tokens, safely falls back to duration detail.
+        let zeroTokens = StatsTokenTotalsInfo(input: "0", output: "0", cacheRead: "0", cacheWrite: "0", reasoning: "0")
+        let zeroTokenPaidMetrics = StatsMetricsInfo(
+            totalRuns: 1,
+            deliveries: 1,
+            verifyPassed: 1,
+            verifyRework: 0,
+            reworkRate: 0,
+            techBugReworkRate: 0,
+            reasonCodes: [:],
+            failures: 0,
+            envIssues: 0,
+            meanDurationSec: 145,
+            medianDurationSec: 145,
+            p90DurationSec: 290,
+            tokens: zeroTokens,
+            cacheHitRate: nil,
+            cost: StatsCostTotalsInfo(actualUsd: 0, estimatedUsd: 0, actualSamples: 1, estimatedSamples: 0)
+        )
+        let zeroTokenPaidZh = StatsView.overviewKpiItems(for: zeroTokenPaidMetrics)
+        #expect(zeroTokenPaidZh[3].title == "等效费用")
+        #expect(zeroTokenPaidZh[3].value == "$0")
+        #expect(zeroTokenPaidZh[3].detail == "中位 2m 25s · P90 4m 50s")
+        #expect(StatsFormatter.costPerMillion(cost: 0, tokens: 1_000_000) == nil)
 
         // Quality KPI threshold tones: First-Start >= 85% green / < 85% amber; Tech Rework < 15% green / >= 15% amber; nil -> secondary.
         let healthyQuality = StatsQualitySummary(
