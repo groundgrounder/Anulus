@@ -131,11 +131,6 @@ public struct StatsView: View {
 
     private var headerBar: some View {
         HStack(spacing: 10) {
-            Text(L10n.string("stats.title"))
-                .font(.headline)
-                .fixedSize()
-                .accessibilityAddTraits(.isHeader)
-
             Picker(L10n.string("stats.range.label"), selection: $model.selectedTimeRange) {
                 ForEach(StatsTimeRange.allCases, id: \.self) { range in
                     Text(range.title).tag(range)
@@ -145,7 +140,6 @@ public struct StatsView: View {
             .pickerStyle(.segmented)
             .controlSize(.small)
             .fixedSize(horizontal: true, vertical: false)
-            .padding(.leading, 4)
 
             Spacer(minLength: 8)
 
