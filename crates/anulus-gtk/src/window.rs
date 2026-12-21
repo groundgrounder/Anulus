@@ -1768,6 +1768,7 @@ impl Window {
                 dialog.close();
                 this.worker.call::<Outcome<String>>(
                     move |state| {
+                        state.refresh_inherited_proxy_env()?;
                         state
                             .host()?
                             .open_session(request)

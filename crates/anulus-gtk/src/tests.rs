@@ -5182,10 +5182,7 @@ HTTPS_PROXY = "{proxy_url}"
     )
     .with_data_dir(data_dir);
     let host = std::sync::Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
-    let backend = worker::Backend {
-        host: Some(host.clone()),
-        config_path: config_path.clone(),
-    };
+    let backend = worker::Backend::with_host(Some(host.clone()), config_path.clone());
 
     let leak_payload = format!("token={secret_v1} via {proxy_url}");
     let filter = host.runtime_output_filter();
@@ -6187,10 +6184,7 @@ general = [{ engine = "primary" }]
         let host = std::sync::Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
 
         // 1. Over-limit (>8 MiB) transcript succeeds through save_session_transcript_bounded with truncation.
-        let backend_direct = worker::Backend {
-            host: Some(host.clone()),
-            config_path: config_path.clone(),
-        };
+        let backend_direct = worker::Backend::with_host(Some(host.clone()), config_path.clone());
         let huge_payload = "x".repeat(9 * 1024 * 1024);
         let huge_json = serde_json::json!({
             "version": 1,
@@ -7286,10 +7280,7 @@ protocol = "acp"
         )
         .unwrap();
 
-        let mut backend = worker::Backend {
-            host: None,
-            config_path: std::path::PathBuf::new(),
-        };
+        let mut backend = worker::Backend::empty();
         let err_double = backend
             .start(bad_double, &home)
             .err()

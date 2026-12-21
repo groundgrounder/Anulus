@@ -11,6 +11,7 @@ mod sidebar;
 mod stage;
 mod stats;
 mod syntax;
+mod sys_env;
 mod views;
 mod window;
 mod worker;

@@ -1789,7 +1789,7 @@ impl SettingsController {
 
     pub(crate) fn rescan_discovered(self: &Rc<Self>) {
         self.worker.call::<Vec<DiscoveredProtocolAgent>>(
-            |_| anulus_core::discover_protocol_agents(None),
+            |state| anulus_core::discover_protocol_agents(state.resolved_path_env()),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -2083,7 +2083,7 @@ impl SettingsController {
         self.probe_label.set_text(text(Key::SettingsProbeChecking));
 
         self.worker.call::<CommandProbe>(
-            move |_| probe_command_in_path(&command, None),
+            move |state| probe_command_in_path(&command, state.resolved_path_env()),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,

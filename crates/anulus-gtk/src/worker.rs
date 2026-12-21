@@ -121,6 +121,10 @@ impl LaunchEnv {
 pub struct Backend {
     pub host: Option<Arc<AnulusHost>>,
     pub config_path: PathBuf,
+    home: PathBuf,
+    xdg_config_home: Option<OsString>,
+    resolved_path_env: Option<OsString>,
+    login_proxy_env: BTreeMap<String, String>,
 }
 
 pub struct Choices {
@@ -129,6 +133,26 @@ pub struct Choices {
 }
 
 impl Backend {
+    pub fn empty() -> Self {
+        Self {
+            host: None,
+            config_path: PathBuf::new(),
+            home: PathBuf::new(),
+            xdg_config_home: None,
+            resolved_path_env: None,
+            login_proxy_env: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_host(host: Option<Arc<AnulusHost>>, config_path: PathBuf) -> Self {
+        Self {
+            host,
+            config_path,
+            ..Self::empty()
+        }
+    }
+
     pub fn start(&mut self, config_path: PathBuf, home: &Path) -> Outcome<Choices> {
         self.config_path = config_path;
         let config = Config::load(&self.config_path, home).map_err(|error| {
@@ -140,7 +164,13 @@ impl Backend {
             profiles: config.profiles.keys().cloned().collect(),
             engines: config.engines.keys().cloned().collect(),
         };
-        let launch_env = LaunchEnv::from_system(home)?;
+        let mut launch_env = LaunchEnv::from_system(home)?;
+        let login_env = crate::sys_env::cached_login_env(launch_env.isolated_test);
+        let merged_path =
+            crate::sys_env::merge_path_env(launch_env.path.as_deref(), login_env.path.as_deref());
+        if let Some(path) = merged_path.as_ref() {
+            launch_env.path = Some(path.clone());
+        }
         let cli_path = resolve_cli_path(&launch_env)?;
         let skills_path = resolve_skills_path(&launch_env)?;
         let data_dir = resolve_data_dir(&launch_env, cfg!(test))?;
@@ -155,7 +185,22 @@ impl Backend {
                 }
             })
             .collect();
-        let options = HostOptions::new(host_id, cli_path, skills_path);
+        let initial_proxies: BTreeMap<OsString, OsString> =
+            crate::sys_env::resolve_live_inherited_proxy_env(
+                home,
+                launch_env.xdg_config_home.as_deref(),
+                &login_env.proxy_env,
+            )
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect();
+        let options = HostOptions::new(host_id, cli_path, skills_path)
+            .with_inherited_proxy_env(initial_proxies);
+        let options = if let Some(path) = merged_path.clone() {
+            options.with_path_env(path)
+        } else {
+            options
+        };
         let options = if let Some(dir) = data_dir {
             options.with_data_dir(dir)
         } else {
@@ -167,8 +212,38 @@ impl Backend {
                 &config_secrets,
             ))
         })?);
+        self.home = home.to_path_buf();
+        self.xdg_config_home = launch_env.xdg_config_home;
+        self.resolved_path_env = merged_path;
+        self.login_proxy_env = login_env.proxy_env;
         self.host = Some(host);
         Ok(choices)
+    }
+
+    pub fn resolved_path_env(&self) -> Option<&OsStr> {
+        self.resolved_path_env.as_deref()
+    }
+
+    pub fn refresh_inherited_proxy_env(&self) -> Outcome<()> {
+        let host = self.host()?;
+        let home = if self.home.as_os_str().is_empty() {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+        } else {
+            self.home.clone()
+        };
+        let xdg_config_home = self
+            .xdg_config_home
+            .clone()
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"));
+        let proxies = crate::sys_env::resolve_live_inherited_proxy_env(
+            &home,
+            xdg_config_home.as_deref(),
+            &self.login_proxy_env,
+        );
+        host.set_inherited_proxy_env(proxies)
+            .map_err(|error| self.error(error))
     }
 
     pub fn clear_host(&mut self) {
@@ -1313,10 +1388,7 @@ impl Worker {
         thread::Builder::new()
             .name("anulus-desktop".into())
             .spawn(move || {
-                let mut state = Backend {
-                    host: None,
-                    config_path: PathBuf::new(),
-                };
+                let mut state = Backend::empty();
                 for request in jobs_rx {
                     request(&mut state);
                     let next_filter = state.host.as_ref().map(|host| host.runtime_output_filter());
