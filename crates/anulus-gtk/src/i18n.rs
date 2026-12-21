@@ -583,24 +583,24 @@ resources! {
     SettingsRouteExecutionHint => ("默认选用首位有效候选；留空时使用工具默认值。", "Uses the first valid candidate. Leave fields blank to use tool defaults."),
     SettingsRouteVerificationHint => ("按顺序选择首个与执行模型不同家族的候选；留空时使用工具默认值。", "Selects the first candidate from a different model family in order. Leave fields blank to use tool defaults."),
     SettingsRouteDescFast => (
-        "1–4 文件小改动、文案配置、定向返工与轻量杂务",
-        "Small localized tasks (1-4 files, copy/config tweaks, targeted reworks, quick chores)"
+        "边界清晰的局部小改（1–4 文件）、文案配置调整与定向小返工",
+        "Small scoped changes: localized edits (1-4 files), copy/config tweaks, and targeted reworks"
     ),
     SettingsRouteDescGeneral => (
-        "多模态核查、非代码或跨领域事务、跨区交接与兜底",
-        "Multimodal checks, non-code/cross-domain tasks, handoffs, and system fallback"
+        "日常默认主力：常规开发、UI/多模态任务、跨领域事务与兜底",
+        "Default everyday route: routine development, UI/multimodal tasks, cross-domain work, and fallback"
     ),
     SettingsRouteDescCode => (
-        "跨文件功能实现、模块重构、复杂调试与完整测试回归",
-        "Multi-file feature implementation, refactoring, complex debugging, and full test suites"
+        "高难度代码实现：复杂跨模块开发、重度重构、疑难调试与完整回归",
+        "Complex code implementation: multi-module features, heavy refactoring, hard debugging, and full regressions"
     ),
     SettingsRouteDescWriting => (
         "长文起草、方案文档、编辑与文风润色",
         "Long-form drafting, documentation, editing, and prose polish"
     ),
     SettingsRouteDescAnalysis => (
-        "架构设计、根因定位、只读审计与深度分析（不用于常规写代码）",
-        "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)"
+        "高难度只读分析与审计：复杂架构设计与疑难根因定位（不用于写代码）",
+        "Deep read-only analysis and auditing: complex architecture and hard root-cause diagnosis (not for coding)"
     ),
     SettingsRouteDescVerify => (
         "独立异构只读验收",

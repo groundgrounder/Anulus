@@ -61,14 +61,14 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 | `profile` | 默认适用场景 |
 |---|---|
-| `fast` | 局部小改动（1–4 文件、文案/配置调整、定向小返工、轻量杂务） |
-| `general` | 多模态核查、非代码/跨领域事务、跨区 Handoff 与系统兜底 |
-| `code` | 跨文件功能实现、模块重构、复杂调试与完整测试回归 |
+| `fast` | 边界清晰的局部小改（1–4 文件）、文案配置调整与定向小返工 |
+| `general` | 日常默认主力：常规开发、UI/多模态任务、跨领域事务与兜底 |
+| `code` | 高难度代码实现：复杂跨模块开发、重度重构、疑难调试与完整回归 |
 | `writing` | 长文起草、方案文档、编辑与文风润色 |
-| `analysis` | 架构设计、根因定位、只读审计与深度分析（不用于常规写代码） |
+| `analysis` | 高难度只读分析与审计：复杂架构设计与疑难根因定位（不用于写代码） |
 | `verify` | 独立异构只读验收 |
 
-默认选型边界遵循“能用轻档不用重档”：范围清晰的局部小改动与明确差距的小返工且本机配置了 `fast` 时优先派 `fast`；跨文件工程实现与完整测试回归用 `code`；`analysis` 仅用于架构、根因定位、只读审计与深度分析，不用于常规写代码；`general` 归位多模态核查、非代码/跨领域事务、跨区 Handoff 与未归类兜底。实际派发仍以 `anulus_status` 返回的本机 `available_stacks` 与 `profile_descriptions` 为准。
+默认选型遵循“日常主力 + 轻活下放 + 难活升级”：`general` 作为日常默认主力（含常规开发、UI/多模态任务、跨领域事务与兜底）；边界清晰的局部小改（1–4 文件）与定向小返工优先下放 `fast`；高难度跨模块开发、重度重构、疑难调试与完整回归升级 `code`；高难度架构设计、疑难根因定位与深度只读审计升级 `analysis`（不用于写代码）；长文起草、方案文档与文风润色走 `writing`。实际派发仍以 `anulus_status` 返回的本机 `available_stacks` 与 `profile_descriptions` 为准。
 
 宿主先查找同名配置。执行画像兼容 `fast` ↔ `cheap`、`general` ↔ `default`、`code` ↔ `code_strict`，以及 `analysis` ↔ `deep` ↔ `hardcore`。三种分析名称缺配时依次尝试另外两种名称、`general` 与 `default`。其他已知执行画像缺配时尝试 `general`，再尝试 `default`。L2 依据 `anulus_status` 返回的 `available_stacks` 与 `profile_descriptions` 选路。
 

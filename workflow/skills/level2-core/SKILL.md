@@ -39,13 +39,13 @@ MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压�
 - **视觉与视听定调**：涉及视觉风格、交互骨架或成片路线调整时，由 L2 结合改动幅度与既有定调判断是否需要先出轻量样张或短片段请用户确认；不偏离既有定调且可逆的常规调整可直接签发任务书推进。
 
 **派发三级**（标准与严格任务一律派独立 `L3`，二级不代为实现）：
-- 优先按 `anulus_status` 返回的 `available_stacks` 与 `profile_descriptions` 选用执行路由（`profile`）与验收路由（`verify_profile`）。仅 `general` 与 `verify` 是协议级必选兜底路由。用户可自由增删改 `fast`、`code`、`writing`、`analysis` 与自定义路由。`analysis`（架构设计、根因定位、只读审计与深度分析，不用于常规写代码）保留 `deep` / `hardcore` 兼容别名。本地 `config.toml` 的 `[profile_descriptions]` 可覆盖已知路由默认说明或补充自定义路由用途。需要指定工具、模型或思考强度时可传 `stack_override`。
+- 优先按 `anulus_status` 返回的 `available_stacks` 与 `profile_descriptions` 选用执行路由（`profile`）与验收路由（`verify_profile`）。仅 `general` 与 `verify` 是协议级必选兜底路由。用户可自由增删改 `fast`、`code`、`writing`、`analysis` 与自定义路由。`analysis`（高难度只读分析与审计：复杂架构设计与疑难根因定位，不用于写代码）保留 `deep` / `hardcore` 兼容别名。本地 `config.toml` 的 `[profile_descriptions]` 可覆盖已知路由默认说明或补充自定义路由用途。需要指定工具、模型或思考强度时可传 `stack_override`。
 - **选型优先级**（以 `anulus_status` 实际返回的 `available_stacks` 与 `profile_descriptions` 为准；用户已删改或自定义说明的路由按本机配置执行）：
-  - 遵循“能用轻档不用重档”：范围清晰、改动集中（如 1–4 文件、局部修补/样式/文案/配置、明确差距的小返工、机械整理）且本机配置了 `fast` 时**优先派 `fast`**；
-  - 跨文件功能开发、模块重构、复杂调试与完整测试回归 → 派 `code`；
-  - 架构设计、复杂根因定位、只读全仓审计与跨模块深度研判 → 才派 `analysis`（**不用于常规写代码**）；
-  - 长文起草、方案文档与润色 → 派 `writing`；
-  - 多模态/视觉核查、非代码/跨领域事务、跨区 Handoff 与未归类兜底 → 派 `general`。
+  - 默认以 `general` 为日常主力（常规开发、UI/多模态任务、跨领域事务与兜底）；
+  - 遵循“轻活下放、难活升级”：边界清晰的局部小改（1–4 文件）与定向小返工且本机配置了 `fast` 时**优先下放 `fast`**；
+  - 高难度跨模块开发、重度重构、疑难调试与完整回归 → 升级 `code`；
+  - 高难度架构设计、疑难根因定位与深度只读审计 → 升级 `analysis`（**不用于写代码**）；
+  - 长文起草、方案文档与文风润色 → 派 `writing`。
 - 验收默认使用 `verify`（也可按 `profile_descriptions` 选用自定义 `verify_*` 验收路由）。旧执行名称 `cheap`、`default`、`code_strict`、`hardcore` 和旧验收名称 `verify_cross`、`verify_standard`、`verify_strict` 继续兼容。分档、选型差异与回退规则见[协议](../../protocol.md)。
 - **单发**：调用 `anulus_dispatch`（代码/正文类任务开启 `auto_verify=true`，交付后由宿主自动衔接 `VERIFY` 并在验收完一次性唤醒 L2）。
 - **并行复数派发**（如双盲全量测试、多视角审计或独立模块并行实现）：为同组任务分配共享 `batch_id`；只读任务设 `access_mode="read_only"`（共享读锁同目录并行），写入任务为每路分配独立 `git worktree` 或目录；需综合对照时设 `notify_mode="on_batch_complete"` 等待整批齐活后一次性唤醒。

@@ -3727,19 +3727,19 @@ struct MarkdownEditorSettingsStatsTests {
         defer { L10n.resetConfigurationForTesting() }
 
         let expectedZh: [String: String] = [
-            "fast": "1–4 文件小改动、文案配置、定向返工与轻量杂务",
-            "general": "多模态核查、非代码或跨领域事务、跨区交接与兜底",
-            "code": "跨文件功能实现、模块重构、复杂调试与完整测试回归",
+            "fast": "边界清晰的局部小改（1–4 文件）、文案配置调整与定向小返工",
+            "general": "日常默认主力：常规开发、UI/多模态任务、跨领域事务与兜底",
+            "code": "高难度代码实现：复杂跨模块开发、重度重构、疑难调试与完整回归",
             "writing": "长文起草、方案文档、编辑与文风润色",
-            "analysis": "架构设计、根因定位、只读审计与深度分析（不用于常规写代码）",
+            "analysis": "高难度只读分析与审计：复杂架构设计与疑难根因定位（不用于写代码）",
             "verify": "独立异构只读验收",
         ]
         let expectedEn: [String: String] = [
-            "fast": "Small localized tasks (1-4 files, copy/config tweaks, targeted reworks, quick chores)",
-            "general": "Multimodal checks, non-code/cross-domain tasks, handoffs, and system fallback",
-            "code": "Multi-file feature implementation, refactoring, complex debugging, and full test suites",
+            "fast": "Small scoped changes: localized edits (1-4 files), copy/config tweaks, and targeted reworks",
+            "general": "Default everyday route: routine development, UI/multimodal tasks, cross-domain work, and fallback",
+            "code": "Complex code implementation: multi-module features, heavy refactoring, hard debugging, and full regressions",
             "writing": "Long-form drafting, documentation, editing, and prose polish",
-            "analysis": "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)",
+            "analysis": "Deep read-only analysis and auditing: complex architecture and hard root-cause diagnosis (not for coding)",
             "verify": "Independent heterogeneous read-only verification",
         ]
         for (id, text) in expectedZh {

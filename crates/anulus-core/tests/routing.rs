@@ -364,15 +364,15 @@ fn builtin_and_effective_profile_descriptions_resolve_defaults_and_overrides() {
     for (id, expected) in [
         (
             "fast",
-            "Small localized tasks (1-4 files, copy/config tweaks, targeted reworks, quick chores)",
+            "Small scoped changes: localized edits (1-4 files), copy/config tweaks, and targeted reworks",
         ),
         (
             "general",
-            "Multimodal checks, non-code/cross-domain tasks, handoffs, and system fallback",
+            "Default everyday route: routine development, UI/multimodal tasks, cross-domain work, and fallback",
         ),
         (
             "code",
-            "Multi-file feature implementation, refactoring, complex debugging, and full test suites",
+            "Complex code implementation: multi-module features, heavy refactoring, hard debugging, and full regressions",
         ),
         (
             "writing",
@@ -380,11 +380,11 @@ fn builtin_and_effective_profile_descriptions_resolve_defaults_and_overrides() {
         ),
         (
             "analysis",
-            "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)",
+            "Deep read-only analysis and auditing: complex architecture and hard root-cause diagnosis (not for coding)",
         ),
         (
             "deep",
-            "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)",
+            "Deep read-only analysis and auditing: complex architecture and hard root-cause diagnosis (not for coding)",
         ),
         ("verify", "Independent heterogeneous read-only verification"),
     ] {

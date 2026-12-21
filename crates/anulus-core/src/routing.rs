@@ -23,17 +23,17 @@ pub type ProfileDescriptions = BTreeMap<String, String>;
 pub fn default_profile_description(profile: &str) -> Option<&'static str> {
     match profile {
         "fast" => Some(
-            "Small localized tasks (1-4 files, copy/config tweaks, targeted reworks, quick chores)",
+            "Small scoped changes: localized edits (1-4 files), copy/config tweaks, and targeted reworks",
         ),
-        "general" => {
-            Some("Multimodal checks, non-code/cross-domain tasks, handoffs, and system fallback")
-        }
+        "general" => Some(
+            "Default everyday route: routine development, UI/multimodal tasks, cross-domain work, and fallback",
+        ),
         "code" => Some(
-            "Multi-file feature implementation, refactoring, complex debugging, and full test suites",
+            "Complex code implementation: multi-module features, heavy refactoring, hard debugging, and full regressions",
         ),
         "writing" => Some("Long-form drafting, documentation, editing, and prose polish"),
         "analysis" | "deep" => Some(
-            "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)",
+            "Deep read-only analysis and auditing: complex architecture and hard root-cause diagnosis (not for coding)",
         ),
         VERIFY_PROFILE => Some("Independent heterogeneous read-only verification"),
         _ => None,

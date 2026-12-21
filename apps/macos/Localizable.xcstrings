@@ -1435,26 +1435,26 @@
     },
     "settings.route.desc.analysis": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "架构设计、根因定位、只读审计与深度分析（不用于常规写代码）" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Deep read-only analysis and auditing: complex architecture and hard root-cause diagnosis (not for coding)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "高难度只读分析与审计：复杂架构设计与疑难根因定位（不用于写代码）" } }
       }
     },
     "settings.route.desc.code": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Multi-file feature implementation, refactoring, complex debugging, and full test suites" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跨文件功能实现、模块重构、复杂调试与完整测试回归" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Complex code implementation: multi-module features, heavy refactoring, hard debugging, and full regressions" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "高难度代码实现：复杂跨模块开发、重度重构、疑难调试与完整回归" } }
       }
     },
     "settings.route.desc.fast": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Small localized tasks (1-4 files, copy/config tweaks, targeted reworks, quick chores)" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "1–4 文件小改动、文案配置、定向返工与轻量杂务" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Small scoped changes: localized edits (1-4 files), copy/config tweaks, and targeted reworks" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "边界清晰的局部小改（1–4 文件）、文案配置调整与定向小返工" } }
       }
     },
     "settings.route.desc.general": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Multimodal checks, non-code/cross-domain tasks, handoffs, and system fallback" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "多模态核查、非代码或跨领域事务、跨区交接与兜底" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Default everyday route: routine development, UI/multimodal tasks, cross-domain work, and fallback" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "日常默认主力：常规开发、UI/多模态任务、跨领域事务与兜底" } }
       }
     },
     "settings.route.desc.verify": {
