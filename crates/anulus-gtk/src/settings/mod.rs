@@ -2731,7 +2731,7 @@ impl SettingsController {
             profiles.push(RouteProfileDraft {
                 key,
                 name,
-                is_builtin: false,
+                is_required: false,
                 candidates,
                 custom_description: String::new(),
             });
@@ -2747,7 +2747,7 @@ impl SettingsController {
             let Some(pos) = profiles.iter().position(|p| p.key == key) else {
                 return;
             };
-            if profiles[pos].is_builtin {
+            if profiles[pos].is_required {
                 return;
             }
             let section = profiles[pos].section();
@@ -2947,11 +2947,12 @@ impl SettingsController {
         selection_hint.add_css_class("settings-route-selection-hint");
         selection_hint.set_xalign(0.0);
         selection_hint.set_wrap(true);
+        let description_entry_ref = Rc::new(RefCell::new(None::<gtk4::Entry>));
 
         // Header bar
         let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         head.set_valign(gtk4::Align::Center);
-        if profile.is_builtin {
+        if profile.is_required {
             let name_lbl = gtk4::Label::new(Some(&profile.name));
             name_lbl.add_css_class("title-3");
             name_lbl.add_css_class("settings-route-title");
@@ -2966,6 +2967,7 @@ impl SettingsController {
                 .build();
             id_entry.add_css_class("settings-mono-input");
             let hint_ref = selection_hint.downgrade();
+            let description_entry_ref_for_name = description_entry_ref.clone();
             id_entry.connect_changed(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -2980,6 +2982,16 @@ impl SettingsController {
                     }
                     if let Some(lbl) = hint_ref.upgrade() {
                         lbl.set_text(text(next_section.selection_hint_key()));
+                    }
+                    if let Some(desc_entry) = description_entry_ref_for_name.borrow().as_ref() {
+                        let placeholder = this
+                            .profiles
+                            .borrow()
+                            .iter()
+                            .find(|profile| profile.key == profile_key)
+                            .and_then(RouteProfileDraft::default_description)
+                            .unwrap_or_else(|| text(Key::SettingsRouteDescriptionPlaceholder));
+                        desc_entry.set_placeholder_text(Some(placeholder));
                     }
                     this.rebuild_routing_lists();
                     this.clear_footer_error();
@@ -3016,7 +3028,7 @@ impl SettingsController {
         head.append(&add_cand_btn);
         self.route_detail_box.append(&head);
 
-        if !profile.is_builtin {
+        if !profile.is_required {
             let hint = gtk4::Label::new(Some(text(Key::SettingsRouteCustomHint)));
             hint.add_css_class("dim-label");
             hint.add_css_class("caption");
@@ -3034,13 +3046,14 @@ impl SettingsController {
         desc_label.add_css_class("settings-route-desc-label");
         desc_label.set_valign(gtk4::Align::Center);
         let desc_placeholder = profile
-            .builtin_description()
+            .default_description()
             .unwrap_or_else(|| text(Key::SettingsRouteDescriptionPlaceholder));
         let desc_entry = gtk4::Entry::builder()
             .text(&profile.custom_description)
             .placeholder_text(desc_placeholder)
             .hexpand(true)
             .build();
+        *description_entry_ref.borrow_mut() = Some(desc_entry.clone());
         desc_entry.add_css_class("settings-route-desc-entry");
         desc_entry.update_property(&[gtk4::accessible::Property::Label(text(
             Key::SettingsRouteDescriptionLabel,

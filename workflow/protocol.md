@@ -4,6 +4,8 @@
 
 ## 1. 双通道与双面分工
 
+派发子作业使用宿主提供的专属 `$TMPDIR`。一次性文件、复现沙盒与只读临时 `CARGO_TARGET_DIR` 放在此目录。结单前将需留存证据写入 `ANULUS_EVIDENCE_DIR` 并清理本次创建的临时路径；`gap_blocked` 挂起期间可留存缓存供恢复。不得删除其他作业或宿主创建的 `/tmp/` 路径，包括 `anulus-bus-*` 与 `anulus-pasted-images/`。宿主在子进程退出且作业进入终态后回收派发目录。
+
 ### 两种运行模式
 
 - **宿主模式**。通过 `Anulus.app` 或 `anulus run <config.toml> --workspace <id>` 启动本机交互会话。两种入口共用角色、派发、审批、验收和回执协议。终端以 `y` 或 `n` 回答审批，`/status` 查看作业、锁与未送达回执，`/cancel` 取消当前回合，`/dismiss <receipt_id>` 标记本区回执已处理，`/quit`、`/exit` 或 EOF 关闭宿主及其会话。`--resume <session_id>` 恢复同一数据目录中的会话。
@@ -55,7 +57,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 本地 `config.toml` 的 `[profiles]` 将语义画像映射到有序候选链 `{ engine, model?, model_family?, thought_level? }`。留空 `model` 会跟随引擎默认模型，也可用 `model_override` 临时指定模型 ID。`model_family` 可显式指定，也可按前缀规则或引擎默认值推断。`thought_level` 可选，使用引擎的思考强度 ID。
 
-可选顶层表 `[profile_descriptions]` 为路由提供单行用途说明（`<profile> = "说明"`，首尾裁剪、严禁换行且不超过 280 字符；空串忽略，全空时不写出该表）。非叶角色调用 `anulus_status` 时，宿主返回经脱敏的 `profile_descriptions`：已配置路由优先输出自定义说明，未自定义时回落内置 6 档默认说明；字段同步纳入状态帧预算裁剪保护。
+可选顶层表 `[profile_descriptions]` 为路由提供单行用途说明（`<profile> = "说明"`，首尾裁剪、严禁换行且不超过 280 字符；空串忽略，全空时不写出该表）。仅 `general`（默认执行）与 `verify`（默认验收）是协议级必选兜底路由。`fast`、`code`、`writing`、`analysis` 与自定义路由可由用户自由增删改。非叶角色调用 `anulus_status` 时，宿主返回经脱敏的 `profile_descriptions`：已配置路由优先输出自定义说明，未自定义时回落已知路由的默认说明；未配置说明仅保留 `general` 与 `verify`；字段同步纳入状态帧预算裁剪保护。
 
 | `profile` | 默认适用场景 |
 |---|---|
@@ -63,10 +65,10 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 | `general` | 常规开发、交互调试、多模态与实机核验 |
 | `code` | 代码实现、调试重构与自动化测试 |
 | `writing` | 创作、长文编辑与文风打磨 |
-| `deep` | 架构设计、并发与跨模块重构、疑难排查 |
+| `analysis` | 架构设计、复杂根因定位、只读审计与跨模块研判 |
 | `verify` | 独立异构只读验收 |
 
-宿主先查找同名配置。执行画像兼容 `fast` ↔ `cheap`、`general` ↔ `default`、`code` ↔ `code_strict` 和 `deep` ↔ `hardcore`。内置执行画像及旧名缺配时尝试 `general`，再尝试 `default`。
+宿主先查找同名配置。执行画像兼容 `fast` ↔ `cheap`、`general` ↔ `default`、`code` ↔ `code_strict`，以及 `analysis` ↔ `deep` ↔ `hardcore`。三种分析名称缺配时依次尝试另外两种名称、`general` 与 `default`。其他已知执行画像缺配时尝试 `general`，再尝试 `default`。L2 依据 `anulus_status` 返回的 `available_stacks` 与 `profile_descriptions` 选路。
 
 验收默认用 `verify`。严格任务配置了 `verify_strict` 时沿用该档，标准任务配置了 `verify_standard` 时沿用该档。`verify` 缺配时依次查找 `verify_cross` 和 `verify_standard`。`verify_cross` 缺配时查找 `verify`，`verify_standard` 和 `verify_strict` 缺配时依次查找 `verify` 和 `verify_cross`。
 

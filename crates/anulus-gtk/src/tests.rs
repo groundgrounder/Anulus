@@ -11060,7 +11060,7 @@ fn settings_4tab_model_workspaces_routing_and_error_classification() {
         ExecutionWorkspaceConfigEntry, ProtocolKind, ProtocolPermissionMode, WorkspaceConfigEntry,
         WorkspacesConfig,
         config::EngineConfig,
-        routing::{BUILTIN_PROFILES, Profiles},
+        routing::{Profiles, REQUIRED_PROFILES},
     };
     use settings::model::{
         EngineDraft, RouteCandidateDraft, RouteProfileDraft, RoutingSection, SettingsSubmission,
@@ -11200,10 +11200,10 @@ fn settings_4tab_model_workspaces_routing_and_error_classification() {
         &engines,
         &mut seq,
     );
-    assert_eq!(route_drafts.len(), BUILTIN_PROFILES.len() + 1);
-    for (idx, builtin) in BUILTIN_PROFILES.iter().enumerate() {
-        assert_eq!(route_drafts[idx].name, *builtin);
-        assert!(route_drafts[idx].is_builtin);
+    assert_eq!(route_drafts.len(), REQUIRED_PROFILES.len() + 1);
+    for (idx, required) in REQUIRED_PROFILES.iter().enumerate() {
+        assert_eq!(route_drafts[idx].name, *required);
+        assert!(route_drafts[idx].is_required);
     }
     assert_eq!(
         route_drafts.last().unwrap().section(),
@@ -11234,7 +11234,7 @@ fn settings_4tab_model_workspaces_routing_and_error_classification() {
     route_drafts.push(RouteProfileDraft {
         key: 999,
         name: "empty_custom".into(),
-        is_builtin: false,
+        is_required: false,
         candidates: Vec::new(),
         custom_description: String::new(),
     });
@@ -15684,7 +15684,9 @@ fn anl_lnx_03b_routing_descriptions_catalog_lookup_and_svg_gradient() {
         EngineCatalogEntry, EventKind,
         agent::{ModelOption, ThoughtLevelOption},
         orchestrator::RuntimeOutputFilter,
-        routing::{BUILTIN_PROFILES, MAX_PROFILE_DESCRIPTION_CHARS, ProfileDescriptions, Profiles},
+        routing::{
+            MAX_PROFILE_DESCRIPTION_CHARS, ProfileDescriptions, Profiles, REQUIRED_PROFILES,
+        },
     };
     use i18n::{Key, Locale, LocaleGuard, text};
     use settings::model::{
@@ -15703,6 +15705,24 @@ fn anl_lnx_03b_routing_descriptions_catalog_lookup_and_svg_gradient() {
     )];
     let mut raw_profiles = Profiles::new();
     raw_profiles.insert(
+        "fast".into(),
+        vec![anulus_core::StackCandidate {
+            engine: "alpha".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        }],
+    );
+    raw_profiles.insert(
+        "code".into(),
+        vec![anulus_core::StackCandidate {
+            engine: "alpha".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        }],
+    );
+    raw_profiles.insert(
         "general".into(),
         vec![anulus_core::StackCandidate {
             engine: "alpha".into(),
@@ -15716,7 +15736,7 @@ fn anl_lnx_03b_routing_descriptions_catalog_lookup_and_svg_gradient() {
 
     let mut drafts =
         RouteProfileDraft::from_profiles(&raw_profiles, &custom_descs, &engines, &mut seq);
-    assert_eq!(drafts.len(), BUILTIN_PROFILES.len());
+    assert_eq!(drafts.len(), REQUIRED_PROFILES.len() + 2);
     {
         let _zh = LocaleGuard::enter(Locale::ZhHans);
         let fast = drafts.iter().find(|p| p.name == "fast").unwrap();

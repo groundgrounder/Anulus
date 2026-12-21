@@ -437,6 +437,7 @@ pub struct AnulusHost {
 
 impl AnulusHost {
     pub fn new(config: Config, options: HostOptions) -> Result<Self> {
+        structured::sweep_orphan_job_temp_dirs(&std::env::temp_dir());
         crate::config::validate_inherited_proxy_env(&options.inherited_proxy_env)
             .map_err(|error| HostError::invalid(error.to_string()))?;
         if !identifier(&options.host)

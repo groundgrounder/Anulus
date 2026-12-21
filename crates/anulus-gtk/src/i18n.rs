@@ -582,7 +582,7 @@ resources! {
     SettingsRouteDescGeneral => ("通用任务", "General tasks"),
     SettingsRouteDescCode => ("代码工程", "Code and engineering"),
     SettingsRouteDescWriting => ("文稿编辑", "Writing and editing"),
-    SettingsRouteDescDeep => ("深度分析", "Analysis and architecture"),
+    SettingsRouteDescAnalysis => ("深度分析", "Architecture, root-cause diagnosis, and auditing"),
     SettingsRouteDescVerify => ("独立验收", "Independent verification"),
     SettingsRouteIdError => ("档位标识仅允许字母、数字、点、下划线或连字符。", "Profile ID may only use letters, digits, dots, underscores, or hyphens."),
     SettingsRouteDuplicateError => ("存在重复的档位标识，请使用唯一名称。", "Duplicate profile ID. Use a unique name."),

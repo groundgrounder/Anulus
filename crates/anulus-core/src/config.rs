@@ -18,7 +18,7 @@ use crate::{
         expand_home, identifier, resolve_absolute, resolve_artifact, resolve_under, workspace_id,
     },
     routing::{
-        BUILTIN_PROFILES, FamilyRule, MAX_PROFILE_DESCRIPTION_CHARS, ProfileDescriptions, Profiles,
+        FamilyRule, MAX_PROFILE_DESCRIPTION_CHARS, ProfileDescriptions, Profiles, REQUIRED_PROFILES,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -836,7 +836,7 @@ impl Config {
                     merged.retain(|key, value| {
                         !value.trim().is_empty()
                             && (final_profiles.contains_key(key)
-                                || BUILTIN_PROFILES.contains(&key.as_str()))
+                                || REQUIRED_PROFILES.contains(&key.as_str()))
                     });
                     if merged.is_empty() {
                         document.remove("profile_descriptions");

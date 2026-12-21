@@ -646,7 +646,6 @@ custom_plain = [{{ engine = "engine-a" }}]
 [profile_descriptions]
 verify = "Custom verify using {secret}"
 verify_light = "Fast checks for small scoped edits"
-deep = "Custom unconfigured built-in description"
 orphan_custom = "Should not leak when profile is absent"
 "#
         );
@@ -714,10 +713,7 @@ orphan_custom = "Should not leak when profile is absent"
                 descriptions.get("verify_light").and_then(Value::as_str),
                 Some("Fast checks for small scoped edits")
             );
-            assert_eq!(
-                descriptions.get("deep").and_then(Value::as_str),
-                Some("Custom unconfigured built-in description")
-            );
+            assert_eq!(descriptions.get("deep").and_then(Value::as_str), None);
             assert!(!descriptions.contains_key("custom_plain"));
             assert!(!descriptions.contains_key("orphan_custom"));
             assert!(!response.to_string().contains(secret));

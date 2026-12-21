@@ -6,8 +6,8 @@ use anulus_core::{
     agent::{ModelOption, ThoughtLevelOption},
     config::{EngineConfig, ProxyConfig, is_valid_engine_id},
     routing::{
-        BUILTIN_PROFILES, MAX_PROFILE_DESCRIPTION_CHARS, ProfileDescriptions, Profiles,
-        VERIFY_PROFILE,
+        MAX_PROFILE_DESCRIPTION_CHARS, ProfileDescriptions, Profiles, RECOMMENDED_PROFILES,
+        REQUIRED_PROFILES, VERIFY_PROFILE,
     },
 };
 use std::{
@@ -798,7 +798,7 @@ pub struct RouteCandidateDraft {
 pub struct RouteProfileDraft {
     pub key: u64,
     pub name: String,
-    pub is_builtin: bool,
+    pub is_required: bool,
     pub candidates: Vec<RouteCandidateDraft>,
     pub custom_description: String,
 }
@@ -814,13 +814,13 @@ impl RouteProfileDraft {
             "general" => Some(Key::SettingsRouteDescGeneral),
             "code" => Some(Key::SettingsRouteDescCode),
             "writing" => Some(Key::SettingsRouteDescWriting),
-            "deep" => Some(Key::SettingsRouteDescDeep),
+            "analysis" | "deep" => Some(Key::SettingsRouteDescAnalysis),
             VERIFY_PROFILE => Some(Key::SettingsRouteDescVerify),
             _ => None,
         }
     }
 
-    pub fn builtin_description(&self) -> Option<&'static str> {
+    pub fn default_description(&self) -> Option<&'static str> {
         self.description_key().map(text)
     }
 
@@ -829,7 +829,7 @@ impl RouteProfileDraft {
         if !trimmed.is_empty() {
             Some(trimmed.to_owned())
         } else {
-            self.builtin_description().map(str::to_owned)
+            self.default_description().map(str::to_owned)
         }
     }
 
@@ -878,7 +878,7 @@ impl RouteProfileDraft {
             .iter()
             .map(|draft| (draft.id.as_str(), draft.key))
             .collect();
-        let mut make_profile = |name: String, candidates: &[StackCandidate], is_builtin: bool| {
+        let mut make_profile = |name: String, candidates: &[StackCandidate], is_required: bool| {
             let mapped = candidates
                 .iter()
                 .map(|candidate| {
@@ -897,21 +897,42 @@ impl RouteProfileDraft {
             Self {
                 key: alloc(),
                 name,
-                is_builtin,
+                is_required,
                 candidates: mapped,
                 custom_description,
             }
         };
 
         let mut out = Vec::new();
-        for builtin in BUILTIN_PROFILES {
-            let candidates = profiles.get(builtin).map(Vec::as_slice).unwrap_or(&[]);
-            out.push(make_profile(builtin.to_owned(), candidates, true));
+        for required in REQUIRED_PROFILES {
+            let candidates = profiles.get(required).map(Vec::as_slice).unwrap_or(&[]);
+            out.push(make_profile(required.to_owned(), candidates, true));
         }
         for (name, candidates) in profiles {
-            if !BUILTIN_PROFILES.contains(&name.as_str()) {
+            if !REQUIRED_PROFILES.contains(&name.as_str()) {
                 out.push(make_profile(name.clone(), candidates, false));
             }
+        }
+        out[REQUIRED_PROFILES.len()..].sort_by_key(|profile| {
+            RECOMMENDED_PROFILES
+                .iter()
+                .position(|recommended| *recommended == profile.name)
+                .map_or((1, profile.name.clone()), |position| {
+                    (0, format!("{position:02}"))
+                })
+        });
+        let verification_start = out
+            .iter()
+            .position(|profile| profile.section() == RoutingSection::Verification);
+        if let Some(verification_start) = verification_start {
+            out[verification_start..].sort_by_key(|profile| {
+                RECOMMENDED_PROFILES
+                    .iter()
+                    .position(|recommended| *recommended == profile.name)
+                    .map_or((1, profile.name.clone()), |position| {
+                        (0, format!("{position:02}"))
+                    })
+            });
         }
         out
     }
@@ -1271,7 +1292,7 @@ impl SettingsSubmission {
             if let Some(description) = validated_desc {
                 profile_descriptions.insert(id.to_owned(), description);
             }
-            if profile.is_builtin && profile.candidates.is_empty() {
+            if profile.is_required && profile.candidates.is_empty() {
                 continue;
             }
             if profile.candidates.is_empty() {

@@ -2,9 +2,9 @@ use anulus_core::{
     Config, ProfileDescriptions, StackCandidate,
     config::EXAMPLE_TOML,
     routing::{
-        BUILTIN_PROFILES, FamilyRule, Profiles, RoutingError, classify_model_family,
-        default_profile_description, effective_profile_descriptions, select_l3_candidate,
-        select_verify_candidate,
+        FamilyRule, Profiles, RECOMMENDED_PROFILES, REQUIRED_PROFILES, RoutingError,
+        classify_model_family, default_profile_description, effective_profile_descriptions,
+        select_l3_candidate, select_verify_candidate,
     },
 };
 
@@ -97,9 +97,10 @@ fn locked_tracking_and_model_override_argv() {
         rpc_model.protocol_launch_spec(&cfg, false).unwrap().args,
         ["app-server", "--stdio"]
     );
+    assert_eq!(REQUIRED_PROFILES, ["general", "verify"]);
     assert_eq!(
-        BUILTIN_PROFILES,
-        ["fast", "general", "code", "writing", "deep", "verify"]
+        RECOMMENDED_PROFILES,
+        ["fast", "general", "code", "writing", "analysis", "verify"]
     );
     let custom_src = EXAMPLE_TOML.replace(
         "[profiles]",
@@ -128,6 +129,8 @@ fn aliases_preserve_exact_matches_and_fall_back_in_order() {
         ("fast", "cheap"),
         ("general", "default"),
         ("code", "code_strict"),
+        ("analysis", "deep"),
+        ("analysis", "hardcore"),
         ("deep", "hardcore"),
     ];
     for (canonical, old) in execution_pairs {
@@ -372,12 +375,16 @@ fn builtin_and_effective_profile_descriptions_resolve_defaults_and_overrides() {
         ),
         ("writing", "Long-form drafting, editing, and prose polish"),
         (
+            "analysis",
+            "Architecture design, root-cause diagnosis, auditing, and cross-module analysis",
+        ),
+        (
             "deep",
-            "Complex architecture, concurrency, and cross-module work",
+            "Architecture design, root-cause diagnosis, auditing, and cross-module analysis",
         ),
         ("verify", "Independent heterogeneous read-only verification"),
     ] {
-        assert!(BUILTIN_PROFILES.contains(&id));
+        assert!(RECOMMENDED_PROFILES.contains(&id) || id == "deep");
         assert_eq!(default_profile_description(id), Some(expected));
     }
     assert_eq!(default_profile_description("verify_light"), None);
@@ -393,7 +400,7 @@ fn builtin_and_effective_profile_descriptions_resolve_defaults_and_overrides() {
     let mut custom = ProfileDescriptions::new();
     custom.insert("code".into(), "Backend Rust implementation".into());
     custom.insert("verify_light".into(), "Fast scoped verification".into());
-    custom.insert("deep".into(), "Unconfigured built-in override".into());
+    custom.insert("verify".into(), "Unconfigured required override".into());
     custom.insert("orphan".into(), "Ignored orphan".into());
 
     let effective = effective_profile_descriptions(&profiles, &custom);
@@ -410,9 +417,10 @@ fn builtin_and_effective_profile_descriptions_resolve_defaults_and_overrides() {
         Some("Fast scoped verification")
     );
     assert_eq!(
-        effective.get("deep").map(String::as_str),
-        Some("Unconfigured built-in override")
+        effective.get("verify").map(String::as_str),
+        Some("Unconfigured required override")
     );
+    assert!(!effective.contains_key("deep"));
     assert!(!effective.contains_key("undescribed_custom"));
     assert!(!effective.contains_key("orphan"));
 }

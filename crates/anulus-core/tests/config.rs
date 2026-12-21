@@ -672,13 +672,7 @@ code = "{exact_280}"
             .map(String::as_str),
         Some("Updated general")
     );
-    assert_eq!(
-        reloaded
-            .profile_descriptions
-            .get("deep")
-            .map(String::as_str),
-        Some("External deep note")
-    );
+    assert_eq!(reloaded.profile_descriptions.get("deep"), None);
     assert!(!reloaded.profile_descriptions.contains_key("custom_route"));
     assert!(!reloaded.profile_descriptions.contains_key("verify"));
 

@@ -7,7 +7,7 @@ description: 独立验收工位核心流程（Anulus Workflow v2）：归入三�
 
 独立验收工位（`ANULUS_ROLE=VERIFY`，归入三级验收工位）由宿主在代码/正文类 L3 交付后自动衔接拉起，默认按用户本地 `config.toml` 配置的**性价比优先 + 自动避开 L3 同家族降级链**选型（支持标准/严格分档），在洁净上下文中客观判定交付是否达标、落盘验收记录并在结单后由宿主一次性唤醒 L2；回执契约见 [protocol.md](../../protocol.md)。
 
-**硬边界**：对目标代码/正文仓库**严格只读**（绝不顺手改代码修 bug）；仅允许运行检查/测试/抓图并写入 `ANULUS_VERIFY_REPORT_PATH` 与 `ANULUS_EVIDENCE_DIR`（临时产物留 `/tmp/`）；严禁调用 `anulus_dispatch` 或 `anulus_handoff`。
+**硬边界**：对目标代码/正文仓库**严格只读**（绝不顺手改代码修 bug）；仅允许运行检查/测试/抓图并写入 `ANULUS_VERIFY_REPORT_PATH` 与 `ANULUS_EVIDENCE_DIR`。一次性临时文件、复现沙盒与只读临时 `CARGO_TARGET_DIR` 统一放 `$TMPDIR`，由宿主在派发作业终态且子进程退出后自动回收。结单前确认需留证文件已归入 `ANULUS_EVIDENCE_DIR` 并清理自己创建的临时路径；`gap_blocked` 挂起期间可保留当前缓存。严禁删除其他作业或宿主创建的 `/tmp/` 路径，包括 `anulus-bus-*` 与 `anulus-pasted-images/`；严禁调用 `anulus_dispatch` 或 `anulus_handoff`。
 
 宿主模式可从 `Anulus.app` 或 `anulus run` 发起。原交互会话关闭时，宿主保留未送达回执供交互 L2 审阅处理。纯终端验收仍需独立核验并写验收记录，可按 [协议](../../protocol.md) 用 `anulus record` 记入已核实的结果。
 

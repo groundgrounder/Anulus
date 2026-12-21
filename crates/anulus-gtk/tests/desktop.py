@@ -351,6 +351,7 @@ default_family = "sample"
 
 [profiles]
 general = [{{engine = "acp-mock"}}]
+code = [{{engine = "acp-mock"}}]
 verify_cross = [{{engine = "codex-mock"}}]
 
 [proxy]
@@ -2133,14 +2134,20 @@ def run(desktop, scheme):
         # Routing tab: select `general` for custom description, then `verify_cross` for model + thought quick-pick
         desktop.click_in(swid, 88, 186)
         time.sleep(0.3)
-        desktop.click_in(swid, 280, 195)  # Select `general`
+        desktop.click_in(swid, 280, 130)  # Select `general`
         time.sleep(0.25)
-        desktop.click_in(swid, 660, 118)  # Purpose description input
+        desktop.click_in(swid, 660, 130)  # Purpose description input
         desktop.type("Daily dev route")
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-light.png")
 
-        desktop.click_in(swid, 280, 530)  # Select `verify_cross` (Verification section)
+        desktop.click_in(swid, 280, 185)  # Select optional `code` route
+        time.sleep(0.2)
+        desktop.capture_settings(swid, "settings-routing-optional-selected.png")
+        desktop.click_in(swid, 740, 82)  # Delete optional route
+        time.sleep(0.2)
+
+        desktop.click_in(swid, 280, 300)  # Select `verify_cross` (Verification section)
         time.sleep(0.25)
         desktop.click_in(swid, 618, 242)  # Open Model quick-pick popover
         time.sleep(0.3)
@@ -2168,6 +2175,9 @@ def run(desktop, scheme):
         assert settings["engines"]["omp"]["protocol"] == "acp"
         assert settings["engines"]["acp-mock"]["default_family"] == "sample"
         assert settings.get("profile_descriptions", {}).get("general") == "Daily dev route", settings
+        assert "code" not in settings["profiles"], settings["profiles"]
+        assert "general" in settings["profiles"] and "verify" not in settings["profiles"], settings["profiles"]
+        assert "verify_cross" in settings["profiles"], settings["profiles"]
         verify_cand = settings["profiles"]["verify_cross"][0]
         assert verify_cand.get("model") == "review-pro", settings["profiles"]["verify_cross"]
         assert verify_cand.get("thought_level") == "xhigh", settings["profiles"]["verify_cross"]
@@ -2245,7 +2255,7 @@ def run(desktop, scheme):
         desktop.capture_settings(swid, "settings-engines-detail-dark.png")
         desktop.click_in(swid, 88, 186)
         time.sleep(0.3)
-        desktop.click_in(swid, 280, 195)
+        desktop.click_in(swid, 280, 130)
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-dark.png")
         desktop.click_in(swid, 756, 614)  # Cancel
@@ -2304,13 +2314,18 @@ def run_settings_only(desktop, scheme):
         time.sleep(0.35)
         desktop.click_in(swid, 88, 186)
         time.sleep(0.3)
-        desktop.click_in(swid, 280, 195)
+        desktop.click_in(swid, 280, 130)
         time.sleep(0.25)
-        desktop.click_in(swid, 660, 118)
+        desktop.click_in(swid, 660, 130)
         desktop.type("Daily dev route")
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-light.png")
-        desktop.click_in(swid, 280, 530)  # Select `verify_cross`
+        desktop.click_in(swid, 280, 185)
+        time.sleep(0.2)
+        desktop.capture_settings(swid, "settings-routing-optional-selected.png")
+        desktop.click_in(swid, 740, 82)
+        time.sleep(0.2)
+        desktop.click_in(swid, 280, 300)  # Select `verify_cross`
         time.sleep(0.25)
         desktop.click_in(swid, 618, 242)  # Open Model quick-pick popover
         time.sleep(0.3)
@@ -2335,6 +2350,8 @@ def run_settings_only(desktop, scheme):
         assert settings["engines"]["omp"]["program"] == "omp"
         assert settings["engines"]["acp-mock"]["default_family"] == "sample"
         assert settings.get("profile_descriptions", {}).get("general") == "Daily dev route", settings
+        assert "code" not in settings["profiles"], settings["profiles"]
+        assert "general" in settings["profiles"] and "verify" not in settings["profiles"], settings["profiles"]
         verify_cand = settings["profiles"]["verify_cross"][0]
         assert verify_cand.get("model") == "review-pro", settings["profiles"]["verify_cross"]
         assert verify_cand.get("thought_level") == "xhigh", settings["profiles"]["verify_cross"]
@@ -2364,7 +2381,7 @@ def run_settings_only(desktop, scheme):
     else:
         desktop.click_in(swid, 88, 186)
         time.sleep(0.3)
-        desktop.click_in(swid, 280, 195)
+        desktop.click_in(swid, 280, 130)
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-dark.png")
         desktop.click_in(swid, 756, 614)

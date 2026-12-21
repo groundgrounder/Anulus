@@ -6,8 +6,15 @@ use std::collections::BTreeMap;
 
 pub const UNKNOWN_FAMILY: &str = "unknown";
 pub const VERIFY_PROFILE: &str = "verify";
-pub const BUILTIN_PROFILES: [&str; 6] =
-    ["fast", "general", "code", "writing", "deep", VERIFY_PROFILE];
+pub const REQUIRED_PROFILES: [&str; 2] = ["general", VERIFY_PROFILE];
+pub const RECOMMENDED_PROFILES: [&str; 6] = [
+    "fast",
+    "general",
+    "code",
+    "writing",
+    "analysis",
+    VERIFY_PROFILE,
+];
 pub const MAX_PROFILE_DESCRIPTION_CHARS: usize = 280;
 
 pub type Profiles = BTreeMap<String, Vec<StackCandidate>>;
@@ -19,7 +26,9 @@ pub fn default_profile_description(profile: &str) -> Option<&'static str> {
         "general" => Some("Routine development, interactive debugging, and multimodal checks"),
         "code" => Some("Implementation, debugging, refactoring, and automated testing"),
         "writing" => Some("Long-form drafting, editing, and prose polish"),
-        "deep" => Some("Complex architecture, concurrency, and cross-module work"),
+        "analysis" | "deep" => {
+            Some("Architecture design, root-cause diagnosis, auditing, and cross-module analysis")
+        }
         VERIFY_PROFILE => Some("Independent heterogeneous read-only verification"),
         _ => None,
     }
@@ -27,7 +36,7 @@ pub fn default_profile_description(profile: &str) -> Option<&'static str> {
 
 /// Resolve effective route descriptions for `anulus_status`:
 /// configured routes prefer custom overrides and fall back to built-in defaults;
-/// custom descriptions explicitly attached to unconfigured built-in routes are also surfaced.
+/// custom descriptions attached to the required fallback routes are also surfaced.
 pub fn effective_profile_descriptions(
     profiles: &Profiles,
     custom: &ProfileDescriptions,
@@ -47,7 +56,7 @@ pub fn effective_profile_descriptions(
     for (id, value) in custom {
         let trimmed = value.trim();
         if !trimmed.is_empty()
-            && BUILTIN_PROFILES.contains(&id.as_str())
+            && REQUIRED_PROFILES.contains(&id.as_str())
             && !resolved.contains_key(id)
         {
             resolved.insert(id.clone(), trimmed.to_owned());
@@ -234,8 +243,9 @@ pub(crate) fn configured_chain<'a>(
         (false, "cheap") => &["fast", "general", "default"],
         (false, "code") => &["code_strict", "general", "default"],
         (false, "code_strict") => &["code", "general", "default"],
-        (false, "deep") => &["hardcore", "general", "default"],
-        (false, "hardcore") => &["deep", "general", "default"],
+        (false, "analysis") => &["deep", "hardcore", "general", "default"],
+        (false, "deep") => &["analysis", "hardcore", "general", "default"],
+        (false, "hardcore") => &["analysis", "deep", "general", "default"],
         (false, "writing") => &["general", "default"],
         (false, "general") => &["default"],
         (false, "default") => &["general"],

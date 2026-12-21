@@ -13,6 +13,7 @@ use anulus_agent::{
 use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString},
+    fs::File,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
 };
@@ -22,6 +23,43 @@ const HISTORY_LIMIT: usize = 4096;
 const INBOX_LIMIT: usize = 256;
 const MAX_PROMPT_BYTES: usize = 128 * 1024;
 const WORKER_POLL: Duration = Duration::from_millis(5);
+
+pub(super) fn sweep_orphan_job_temp_dirs(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("anulus-job-")
+            || !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir())
+        {
+            continue;
+        }
+        let lock_path = path.join(".anulus-job.lock");
+        match fs::OpenOptions::new().write(true).open(&lock_path) {
+            Ok(lock) => match lock.try_lock() {
+                Ok(()) => {
+                    let _ = fs::remove_dir_all(&path);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(_) => {}
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let old_enough = fs::symlink_metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
+                    .is_ok_and(|age| age > Duration::from_secs(60));
+                if old_enough {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SessionExit {
@@ -92,6 +130,7 @@ pub(super) struct ProtocolLaunch {
     pub secret_token: Option<String>,
     error_filter: RuntimeOutputFilter,
     path_env: Option<OsString>,
+    job_temp_id: Option<String>,
 }
 
 impl ProtocolLaunch {
@@ -167,6 +206,7 @@ impl ProtocolLaunch {
             permission_mode,
             clear_never_approval,
             writable_roots,
+            launch.job.map(|job| job.id.clone()),
         )
     }
 
@@ -207,6 +247,7 @@ impl ProtocolLaunch {
             PermissionMode::Interactive,
             true,
             Vec::new(),
+            None,
         )
     }
 
@@ -228,6 +269,7 @@ impl ProtocolLaunch {
         permission_mode: PermissionMode,
         clear_never_approval: bool,
         writable_roots: Vec<PathBuf>,
+        job_temp_id: Option<String>,
     ) -> Result<Self> {
         let engine = &state.config.engines[engine_id];
         let kind = state.config.effective_protocol(engine_id);
@@ -340,10 +382,11 @@ impl ProtocolLaunch {
             secret_token,
             error_filter,
             path_env: state.options.path_env.clone(),
+            job_temp_id,
         })
     }
 
-    fn prepare(&mut self) -> std::io::Result<Option<tempfile::TempDir>> {
+    fn prepare(&mut self) -> std::io::Result<Option<SessionScratchGuard>> {
         if let Some(projects) = self
             .config
             .codex_extra_config
@@ -357,16 +400,42 @@ impl ProtocolLaunch {
                 json!({"trust_level":"trusted"}),
             );
         }
-        if self.home_mode != HomeMode::Isolated
+        if self.job_temp_id.is_none()
+            && self.home_mode != HomeMode::Isolated
             && !self.isolate_omp
             && self.read_only_launcher.is_none()
         {
             return Ok(None);
         }
+        let prefix = self.job_temp_id.as_deref().map_or_else(
+            || "anulus-engine-".to_owned(),
+            |job_id| {
+                let safe_id: String = job_id
+                    .chars()
+                    .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+                    .take(64)
+                    .collect();
+                format!("anulus-job-{safe_id}-")
+            },
+        );
         let directory = tempfile::Builder::new()
-            .prefix("anulus-engine-")
+            .prefix(&prefix)
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?;
+        let mut lock = None;
+        if self.job_temp_id.is_some() {
+            let lock_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.path().join(".anulus-job.lock"))?;
+            lock_file.try_lock()?;
+            lock = Some(lock_file);
+            let tmp = directory.path().join("tmp");
+            fs::create_dir(&tmp)?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
+            self.config.env.insert("TMPDIR".into(), Some(tmp.into()));
+        }
         if self.home_mode == HomeMode::Isolated {
             for (key, _) in std::env::vars_os() {
                 let bytes = key.as_encoded_bytes();
@@ -377,7 +446,14 @@ impl ProtocolLaunch {
                     self.config.env.entry(key).or_insert(None);
                 }
             }
-            let home = directory.path().join("home");
+            let isolated_root = if self.job_temp_id.is_some() {
+                let root = directory.path().join("anulus-engine-session");
+                fs::create_dir(&root)?;
+                root
+            } else {
+                directory.path().to_owned()
+            };
+            let home = isolated_root.join("home");
             for (key, path) in [
                 ("HOME", home.clone()),
                 ("CODEX_HOME", home.join(".codex")),
@@ -385,8 +461,8 @@ impl ProtocolLaunch {
                 ("XDG_CACHE_HOME", home.join(".cache")),
                 ("XDG_DATA_HOME", home.join(".local/share")),
                 ("XDG_STATE_HOME", home.join(".local/state")),
-                ("XDG_RUNTIME_DIR", directory.path().join("run")),
-                ("TMPDIR", directory.path().join("tmp")),
+                ("XDG_RUNTIME_DIR", isolated_root.join("run")),
+                ("TMPDIR", isolated_root.join("tmp")),
             ] {
                 fs::create_dir_all(&path)?;
                 if key == "XDG_RUNTIME_DIR" {
@@ -395,6 +471,9 @@ impl ProtocolLaunch {
                 self.config
                     .env
                     .insert(key.into(), Some(path.into_os_string()));
+            }
+            if self.job_temp_id.is_some() {
+                fs::set_permissions(isolated_root.join("tmp"), fs::Permissions::from_mode(0o700))?;
             }
         }
         if self.isolate_omp {
@@ -434,7 +513,24 @@ impl ProtocolLaunch {
             self.config.command = launcher.clone();
             self.config.args = argv;
         }
-        Ok(Some(directory))
+        Ok(Some(SessionScratchGuard {
+            directory: Some(directory),
+            lock,
+        }))
+    }
+}
+
+struct SessionScratchGuard {
+    directory: Option<tempfile::TempDir>,
+    lock: Option<File>,
+}
+
+impl Drop for SessionScratchGuard {
+    fn drop(&mut self) {
+        if let Some(directory) = self.directory.take() {
+            let _ = directory.close();
+        }
+        drop(self.lock.take());
     }
 }
 
@@ -1800,6 +1896,63 @@ impl UsageAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphan_job_temp_sweep_respects_locks_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let orphan = root.path().join("anulus-job-orphan");
+        fs::create_dir(&orphan).unwrap();
+        fs::write(orphan.join("payload"), "temporary").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(orphan.join(".anulus-job.lock"))
+            .unwrap();
+        let active = root.path().join("anulus-job-active");
+        fs::create_dir(&active).unwrap();
+        let active_lock = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(active.join(".anulus-job.lock"))
+            .unwrap();
+        active_lock.try_lock().unwrap();
+        let unrelated = root.path().join("anulus-bus-still-here");
+        fs::create_dir(&unrelated).unwrap();
+        let link = root.path().join("anulus-job-link");
+        symlink(&active, &link).unwrap();
+
+        sweep_orphan_job_temp_dirs(root.path());
+
+        assert!(!orphan.exists());
+        assert!(active.exists());
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn launched_job_temp_dir_is_kept_until_guard_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("anulus-job-test-")
+            .tempdir_in(root.path())
+            .unwrap();
+        let path = directory.path().to_owned();
+        let lock_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path.join(".anulus-job.lock"))
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        let guard = SessionScratchGuard {
+            directory: Some(directory),
+            lock: Some(lock_file),
+        };
+        assert!(path.exists());
+        drop(guard);
+        assert!(!path.exists());
+    }
     use anulus_agent::ReportedCost;
 
     fn usage(scope: UsageScope, input: u64) -> TurnUsage {
@@ -2026,6 +2179,7 @@ mod tests {
             secret_token: None,
             error_filter: RuntimeOutputFilter::default(),
             path_env: None,
+            job_temp_id: None,
         };
         ProtocolSession::spawn(runtime, launch, None, None, Arc::default()).unwrap()
     }
