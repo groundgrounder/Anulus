@@ -107,7 +107,7 @@ pub struct EngineSessionId(pub String);
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ModelId(pub String);
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelOption {
     pub id: String,
     pub name: String,
@@ -116,14 +116,14 @@ pub struct ModelOption {
     pub default_thought_level_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThoughtLevelOption {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SessionControls {
     pub models: Vec<ModelOption>,
     pub thought_levels: Vec<ThoughtLevelOption>,

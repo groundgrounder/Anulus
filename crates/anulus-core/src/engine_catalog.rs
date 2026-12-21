@@ -1,0 +1,231 @@
+//! Local persistent cache for engine-reported models and thought levels.
+
+use crate::orchestrator::{HostError, RuntimeOutputFilter};
+use anulus_agent::{ModelOption, SessionControls, ThoughtLevelOption};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{ErrorKind, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
+};
+
+type Result<T> = std::result::Result<T, HostError>;
+
+const CATALOG_FILENAME: &str = "engine_catalog.json";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EngineCatalogEntry {
+    pub engine: String,
+    pub models: Vec<ModelOption>,
+    pub thought_levels: Vec<ThoughtLevelOption>,
+    pub updated_at_ms: i64,
+}
+
+/// Thread-safe cache storing engine model/thought catalogs with atomic `0o600` persistence.
+pub struct EngineCatalogStore {
+    path: Option<PathBuf>,
+    entries: Mutex<BTreeMap<String, EngineCatalogEntry>>,
+}
+
+impl EngineCatalogStore {
+    /// Open a catalog store under `data_dir`, or operate purely in memory when `None`.
+    ///
+    /// Missing or unparseable catalog files never fail startup; the store falls back
+    /// to an empty map and allows subsequent writes to recover the file.
+    pub fn open(data_dir: Option<&Path>) -> Self {
+        let path = data_dir.map(|dir| dir.join(CATALOG_FILENAME));
+        let entries = path.as_deref().map(load_catalog).unwrap_or_default();
+        Self {
+            path,
+            entries: Mutex::new(entries),
+        }
+    }
+
+    /// Return all cached entries sorted lexicographically by engine ID, scrubbed via `filter`.
+    pub fn list(&self, filter: &RuntimeOutputFilter) -> Vec<EngineCatalogEntry> {
+        self.entries
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .map(|mut entry| {
+                scrub_entry(&mut entry, filter);
+                entry
+            })
+            .collect()
+    }
+
+    /// Record a session's controls for `engine` if `controls.models` is non-empty.
+    ///
+    /// Empty model lists return `Ok(None)` without modifying existing cache entries.
+    pub fn record(
+        &self,
+        engine: &str,
+        controls: &SessionControls,
+        filter: &RuntimeOutputFilter,
+    ) -> Result<Option<EngineCatalogEntry>> {
+        if controls.models.is_empty() {
+            return Ok(None);
+        }
+        let models = controls
+            .models
+            .iter()
+            .map(|model| scrub_model(model, filter))
+            .collect();
+        let thought_levels = controls
+            .thought_levels
+            .iter()
+            .map(|level| scrub_thought_level(level, filter))
+            .collect();
+        self.record_scrubbed(engine, models, thought_levels)
+    }
+
+    /// Passive update for normal sessions: skips disk I/O when the scrubbed
+    /// models and thought levels match the currently cached entry.
+    pub fn record_if_changed(
+        &self,
+        engine: &str,
+        controls: &SessionControls,
+        filter: &RuntimeOutputFilter,
+    ) -> Result<Option<EngineCatalogEntry>> {
+        if controls.models.is_empty() {
+            return Ok(None);
+        }
+        let models: Vec<_> = controls
+            .models
+            .iter()
+            .map(|model| scrub_model(model, filter))
+            .collect();
+        let thought_levels: Vec<_> = controls
+            .thought_levels
+            .iter()
+            .map(|level| scrub_thought_level(level, filter))
+            .collect();
+        {
+            let entries = self.entries.lock().unwrap();
+            if let Some(existing) = entries.get(engine)
+                && existing.models == models
+                && existing.thought_levels == thought_levels
+            {
+                return Ok(None);
+            }
+        }
+        self.record_scrubbed(engine, models, thought_levels)
+    }
+
+    fn record_scrubbed(
+        &self,
+        engine: &str,
+        models: Vec<ModelOption>,
+        thought_levels: Vec<ThoughtLevelOption>,
+    ) -> Result<Option<EngineCatalogEntry>> {
+        if engine.trim().is_empty() {
+            return Err(HostError::invalid("engine id must not be blank"));
+        }
+        let entry = EngineCatalogEntry {
+            engine: engine.to_owned(),
+            models,
+            thought_levels,
+            updated_at_ms: DateTime::<Utc>::from(SystemTime::now()).timestamp_millis(),
+        };
+        if let Some(path) = &self.path {
+            let directory = path.parent().expect("catalog storage directory");
+            fs::create_dir_all(directory).map_err(HostError::operation)?;
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .open(path.with_extension("lock"))
+                .map_err(HostError::operation)?;
+            lock.lock().map_err(HostError::operation)?;
+            let mut merged = load_catalog(path);
+            merged.insert(entry.engine.clone(), entry.clone());
+            write_atomic(path, directory, &merged)?;
+            *self.entries.lock().unwrap() = merged;
+        } else {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(entry.engine.clone(), entry.clone());
+        }
+        Ok(Some(entry))
+    }
+}
+
+fn load_catalog(path: &Path) -> BTreeMap<String, EngineCatalogEntry> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return BTreeMap::new(),
+        Err(_) => return BTreeMap::new(),
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn write_atomic(
+    path: &Path,
+    directory: &Path,
+    entries: &BTreeMap<String, EngineCatalogEntry>,
+) -> Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(HostError::operation)?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(HostError::operation)?;
+    serde_json::to_writer(&mut staged, entries).map_err(HostError::operation)?;
+    staged.write_all(b"\n").map_err(HostError::operation)?;
+    staged.as_file().sync_all().map_err(HostError::operation)?;
+    staged
+        .persist(path)
+        .map_err(|error| HostError::operation(error.error))?;
+    Ok(())
+}
+
+fn scrub_thought_level(
+    level: &ThoughtLevelOption,
+    filter: &RuntimeOutputFilter,
+) -> ThoughtLevelOption {
+    ThoughtLevelOption {
+        id: filter.text(level.id.clone()),
+        name: filter.text(level.name.clone()),
+        description: level
+            .description
+            .as_ref()
+            .map(|text| filter.text(text.clone())),
+    }
+}
+
+fn scrub_model(model: &ModelOption, filter: &RuntimeOutputFilter) -> ModelOption {
+    ModelOption {
+        id: filter.text(model.id.clone()),
+        name: filter.text(model.name.clone()),
+        description: model
+            .description
+            .as_ref()
+            .map(|text| filter.text(text.clone())),
+        thought_levels: model
+            .thought_levels
+            .iter()
+            .map(|level| scrub_thought_level(level, filter))
+            .collect(),
+        default_thought_level_id: model
+            .default_thought_level_id
+            .as_ref()
+            .map(|text| filter.text(text.clone())),
+    }
+}
+
+fn scrub_entry(entry: &mut EngineCatalogEntry, filter: &RuntimeOutputFilter) {
+    for model in &mut entry.models {
+        *model = scrub_model(model, filter);
+    }
+    for level in &mut entry.thought_levels {
+        *level = scrub_thought_level(level, filter);
+    }
+}

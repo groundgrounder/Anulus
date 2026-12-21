@@ -4,6 +4,7 @@
 
 pub mod bus;
 pub mod config;
+pub mod engine_catalog;
 pub mod engines;
 pub mod guardrails;
 pub mod ledger;
@@ -19,6 +20,7 @@ pub use config::{
     ProtocolPermissionMode, RuntimeSettings, WorkspaceConfigEntry, WorkspacesConfig,
     discover_protocol_agents,
 };
+pub use engine_catalog::{EngineCatalogEntry, EngineCatalogStore};
 pub use engines::EngineAdapter;
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
 pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
