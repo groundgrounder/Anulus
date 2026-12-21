@@ -12223,11 +12223,13 @@ NoProxyFor=intranet.test,LOCALHOST,127.0.0.1,.corp.test
         vec!["intranet.test", "LOCALHOST", "127.0.0.1", ".corp.test"]
     );
 
-    let kde_reversed = sys_env::parse_kioslaverc_proxy(
-        "[Proxy Settings]\nProxyType=1\nReversedException=true\nhttpProxy=127.0.0.1 18080\nNoProxyFor=only.example\n",
-    )
-    .unwrap();
-    assert!(kde_reversed.ignore_hosts.is_empty());
+    assert!(
+        sys_env::parse_kioslaverc_proxy(
+            "[Proxy Settings]\nProxyType=1\nReversedException=true\nhttpProxy=127.0.0.1 18080\nNoProxyFor=only.example\n",
+        )
+        .is_none(),
+        "KDE ReversedException=true must not invert routing into a global proxy"
+    );
 
     // 3. Precedence: Desktop > Process > Login + NO_PROXY dedup + loopback protection + dirty filtering.
     let desktop_partial = sys_env::DesktopProxyConfig {
@@ -13736,5 +13738,1366 @@ general = [{{ engine = "acp-serial" }}]
             cleared.get()
         });
         drop(host);
+    });
+}
+
+#[test]
+fn sys_env_relocatable_gsettings_truncated_sentinel_and_kde_reversed_exception() {
+    use std::{collections::BTreeMap, process::Command};
+
+    // 1. R3-2: Truncated login shell frames missing LOGIN_ENV_END must be discarded completely.
+    let truncated_only = "__ANULUS_LOGIN_ENV_BEGIN__\0PATH=/opt/trunc/bin\0HTTP_PROXY=http://127.0.0.1:18080\0";
+    assert_eq!(
+        sys_env::parse_login_env_output(truncated_only),
+        sys_env::LoginEnvSnapshot::default(),
+        "truncated frame without LOGIN_ENV_END must return default empty snapshot"
+    );
+    let trailing_truncated = "\
+__ANULUS_LOGIN_ENV_BEGIN__\0PATH=/opt/old/bin\0__ANULUS_LOGIN_ENV_END__
+__ANULUS_LOGIN_ENV_BEGIN__\0PATH=/opt/cut/bin\0HTTP_PROXY=http://127.0.0.1:18081\0";
+    assert_eq!(
+        sys_env::parse_login_env_output(trailing_truncated),
+        sys_env::LoginEnvSnapshot::default(),
+        "latest begin marker without matching end marker must be rejected"
+    );
+
+    // 2. R3-3: KDE kioslaverc ReversedException=true (or 1) must return None to preserve routing semantics.
+    for reversed_flag in ["true", "True", "1"] {
+        let cfg = format!(
+            "[Proxy Settings]\nProxyType=1\nReversedException={reversed_flag}\nhttpProxy=http://127.0.0.1 18080\nhttpsProxy=https://127.0.0.1 18081\nNoProxyFor=only-proxy.example\n"
+        );
+        assert!(
+            sys_env::parse_kioslaverc_proxy(&cfg).is_none(),
+            "ReversedException={reversed_flag} must return None instead of global proxy"
+        );
+    }
+    let normal_kde = sys_env::parse_kioslaverc_proxy(
+        "[Proxy Settings]\nProxyType=1\nReversedException=false\nhttpProxy=http://127.0.0.1 18080\nNoProxyFor=bypass.example\n",
+    )
+    .expect("ReversedException=false keeps standard manual proxy");
+    assert_eq!(normal_kde.http.as_deref(), Some("http://127.0.0.1:18080"));
+    assert_eq!(normal_kde.ignore_hosts, vec!["bypass.example"]);
+
+    // Verify fallback precedence when desktop proxy is rejected due to ReversedException=true.
+    let mut process_env = BTreeMap::new();
+    process_env.insert("HTTP_PROXY".into(), "http://127.0.0.1:19001".into());
+    let resolved = sys_env::resolve_proxy_env(None, &process_env, &BTreeMap::new());
+    assert_eq!(
+        resolved.get("HTTP_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:19001")
+    );
+
+    // 3. R3-1: Relocatable GSettings schemas (missing `path`) must never trigger GLib SIGABRT.
+    let compiler_available = Command::new("glib-compile-schemas")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if compiler_available {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 3a. Relocatable root schema (`org.gnome.system.proxy` without `path` attribute).
+        let reloc_root_dir = dir.path().join("reloc-root");
+        std::fs::create_dir_all(&reloc_root_dir).unwrap();
+        std::fs::write(
+            reloc_root_dir.join("org.gnome.system.proxy.gschema.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.system.proxy">
+    <key name="mode" type="s">
+      <default>'manual'</default>
+    </key>
+    <key name="ignore-hosts" type="as">
+      <default>['localhost']</default>
+    </key>
+  </schema>
+</schemalist>
+"#,
+        )
+        .unwrap();
+        let compile_root = Command::new("glib-compile-schemas")
+            .arg(&reloc_root_dir)
+            .output()
+            .expect("invoke glib-compile-schemas on relocatable root schema");
+        assert!(
+            compile_root.status.success(),
+            "glib-compile-schemas failed: {}",
+            String::from_utf8_lossy(&compile_root.stderr)
+        );
+        let reloc_source =
+            gio::SettingsSchemaSource::from_directory(&reloc_root_dir, None, false)
+                .expect("load compiled relocatable root schema source");
+        let looked_up = reloc_source
+            .lookup("org.gnome.system.proxy", true)
+            .expect("relocatable schema present in source");
+        assert!(
+            looked_up.path().is_none(),
+            "test schema must be relocatable (no fixed path)"
+        );
+        assert!(
+            sys_env::read_gnome_gsettings_proxy_from_source(&reloc_source).is_none(),
+            "relocatable root schema must return None without crashing"
+        );
+
+        // 3b. Fixed-path root (`mode = 'manual'`) with a relocatable `http` child and a fixed-path `https` child.
+        let mixed_dir = dir.path().join("mixed-children");
+        std::fs::create_dir_all(&mixed_dir).unwrap();
+        std::fs::write(
+            mixed_dir.join("org.gnome.system.proxy.gschema.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.system.proxy" path="/org/gnome/system/proxy/">
+    <key name="mode" type="s">
+      <default>'manual'</default>
+    </key>
+    <key name="ignore-hosts" type="as">
+      <default>['*.corp.test']</default>
+    </key>
+  </schema>
+  <schema id="org.gnome.system.proxy.http">
+    <key name="host" type="s">
+      <default>'127.0.0.1'</default>
+    </key>
+    <key name="port" type="i">
+      <default>18080</default>
+    </key>
+  </schema>
+  <schema id="org.gnome.system.proxy.https" path="/org/gnome/system/proxy/https/">
+    <key name="host" type="s">
+      <default>'127.0.0.1'</default>
+    </key>
+    <key name="port" type="i">
+      <default>18081</default>
+    </key>
+  </schema>
+</schemalist>
+"#,
+        )
+        .unwrap();
+        let compile_mixed = Command::new("glib-compile-schemas")
+            .arg(&mixed_dir)
+            .output()
+            .expect("invoke glib-compile-schemas on mixed schemas");
+        assert!(
+            compile_mixed.status.success(),
+            "glib-compile-schemas failed: {}",
+            String::from_utf8_lossy(&compile_mixed.stderr)
+        );
+        let mixed_source = gio::SettingsSchemaSource::from_directory(&mixed_dir, None, false)
+            .expect("load compiled mixed schema source");
+        assert!(
+            mixed_source
+                .lookup("org.gnome.system.proxy.http", true)
+                .expect("relocatable http child")
+                .path()
+                .is_none()
+        );
+        let parsed = sys_env::read_gnome_gsettings_proxy_from_source_with_memory_backend(&mixed_source)
+            .expect("fixed-path root must succeed while skipping relocatable child");
+        assert!(
+            parsed.http.is_none(),
+            "relocatable http child schema must be skipped safely"
+        );
+        assert_eq!(parsed.https.as_deref(), Some("http://127.0.0.1:18081"));
+        assert_eq!(parsed.ignore_hosts, vec!["*.corp.test"]);
+    }
+}
+
+#[test]
+fn xvfb_retry_with_known_external_id_never_creates_duplicate_session() {
+    use anulus_core::{
+        Role,
+        agent::{EngineSessionId, SessionState},
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt, AlertDialogExt};
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        let data_dir = root.join("data");
+        for folder in [&home, &l1_dir, &l2_dir, &data_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+
+        let mock_no_resume = root.join("mock-acp-no-resume.sh");
+        std::fs::write(
+            &mock_no_resume,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  rest=${line#*\"id\":}
+  id=${rest%%,*}
+  id=${id%%\}*}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ext-no-resume-1","models":{"currentModelId":"m1"}}}\n' "$id"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+
+        let mock_resumable = root.join("mock-acp-resumable.sh");
+        std::fs::write(
+            &mock_resumable,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  rest=${line#*\"id\":}
+  id=${rest%%,*}
+  id=${id%%\}*}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ext-mem-only-1","models":{"currentModelId":"m1"}}}\n' "$id"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+
+        let mock_fail_first = root.join("mock-acp-fail-first.sh");
+        let fail_first_flag = root.join("fail-first.flag");
+        std::fs::write(&fail_first_flag, "1").unwrap();
+        std::fs::write(
+            &mock_fail_first,
+            format!(
+                r#"#!/bin/sh
+if [ -f {fail_first_flag:?} ]; then
+  rm -f {fail_first_flag:?}
+  exit 1
+fi
+while IFS= read -r line; do
+  rest=${{line#*\"id\":}}
+  id=${{rest%%,*}}
+  id=${{id%%\}}*}}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ext-reopened-1","models":{{"currentModelId":"m1"}}}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.acp-no-resume]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_no_resume:?}]
+
+[engines.acp-resumable]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_resumable:?}]
+
+[engines.acp-fail-first]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_fail_first:?}]
+
+[profiles]
+general = [{{ engine = "acp-no-resume" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        // Case 1 (R2-1a): Session has external ID in memory & history, but engine declares
+        // load_session=false && resume_session=false -> retry MUST NOT open a duplicate session.
+        let cfg1 = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host_with_history = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg1,
+                HostOptions::new(
+                    "r2-1a-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                )
+                .with_data_dir(data_dir),
+            )
+            .unwrap(),
+        );
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestR2NoDuplicate")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+        let attached = Rc::new(Cell::new(false));
+        window.worker.call(
+            {
+                let host = host_with_history.clone();
+                move |state| state.host = Some(host)
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let mut req1 = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req1.stack_override.push(StackCandidate {
+            engine: "acp-no-resume".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid_no_resume = host_with_history.open_session(req1).unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            host_with_history
+                .session_protocol(&sid_no_resume)
+                .is_some_and(|p| p.state == SessionState::Ready && p.engine_session_id.is_some())
+        });
+        let ov_no_resume = host_with_history
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.session_id == sid_no_resume)
+            .unwrap();
+        assert!(
+            ov_no_resume
+                .protocol
+                .capabilities
+                .as_ref()
+                .is_some_and(|cap| !cap.load_session && !cap.resume_session)
+        );
+        window.test_retry_session(
+            &ov_no_resume,
+            chat::RetryTarget {
+                session_id: sid_no_resume.clone(),
+                external_id: Some(EngineSessionId("ext-no-resume-1".into())),
+                can_resume: false,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_is_restarting(&sid_no_resume) && window.widget.visible_dialog().is_some()
+        });
+        let alert1 = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("resume unavailable alert dialog");
+        assert_eq!(
+            alert1.heading().as_deref(),
+            Some(i18n::text(i18n::Key::ChatErrResumeUnavailable))
+        );
+        alert1.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            window.widget.visible_dialog().is_none()
+        });
+        let sessions_1a = host_with_history.overview_status().unwrap().sessions;
+        assert_eq!(
+            sessions_1a.len(),
+            1,
+            "known external ID with unsupported resume capability must create zero new sessions"
+        );
+        assert_eq!(sessions_1a[0].session_id, sid_no_resume);
+
+        // Positive control: a session that NEVER obtained an external_session_id (failed before Ready)
+        // is still allowed to reopen via open_session.
+        let mut req_fail = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req_fail.stack_override.push(StackCandidate {
+            engine: "acp-fail-first".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid_never_ready = host_with_history.open_session(req_fail).unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            host_with_history
+                .session_protocol(&sid_never_ready)
+                .is_some_and(|p| p.state == SessionState::Exited || p.exit.is_some())
+        });
+        let ov_never_ready = host_with_history
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.session_id == sid_never_ready)
+            .unwrap();
+        assert!(ov_never_ready.protocol.engine_session_id.is_none());
+        window.test_retry_session(
+            &ov_never_ready,
+            chat::RetryTarget {
+                session_id: sid_never_ready.clone(),
+                external_id: None,
+                can_resume: false,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            !window.test_is_restarting(&sid_never_ready)
+                && host_with_history.overview_status().unwrap().sessions.iter().any(|s| {
+                    s.engine == "acp-fail-first"
+                        && s.session_id != sid_never_ready
+                        && s.protocol.state == SessionState::Ready
+                })
+        });
+
+        // Case 2 (R2-1b): Engine supports resume & session has external ID in memory, but host has
+        // NO history store (list_session_history returns empty) -> retry MUST NOT open duplicate session.
+        let cfg2 = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host_no_history = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg2,
+                HostOptions::new(
+                    "r2-1b-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                ),
+            )
+            .unwrap(),
+        );
+        let attached2 = Rc::new(Cell::new(false));
+        window.worker.call(
+            {
+                let host = host_no_history.clone();
+                move |state| state.host = Some(host)
+            },
+            {
+                let attached2 = attached2.clone();
+                move |()| attached2.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached2.get()
+        });
+
+        let mut req2 = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req2.stack_override.push(StackCandidate {
+            engine: "acp-resumable".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid_no_hist = host_no_history.open_session(req2).unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            host_no_history
+                .session_protocol(&sid_no_hist)
+                .is_some_and(|p| p.state == SessionState::Ready && p.engine_session_id.is_some())
+        });
+        assert!(
+            host_no_history
+                .list_session_history(Some("studio"))
+                .unwrap()
+                .is_empty()
+        );
+        let ov_no_hist = host_no_history
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.session_id == sid_no_hist)
+            .unwrap();
+        window.test_retry_session(
+            &ov_no_hist,
+            chat::RetryTarget {
+                session_id: sid_no_hist.clone(),
+                external_id: Some(EngineSessionId("ext-mem-only-1".into())),
+                can_resume: true,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_is_restarting(&sid_no_hist) && window.widget.visible_dialog().is_some()
+        });
+        let alert2 = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("history unavailable alert dialog");
+        assert_eq!(
+            alert2.heading().as_deref(),
+            Some(i18n::text(i18n::Key::ChatErrResumeUnavailable))
+        );
+        alert2.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            window.widget.visible_dialog().is_none()
+        });
+        let sessions_1b = host_no_history.overview_status().unwrap().sessions;
+        assert_eq!(
+            sessions_1b.len(),
+            1,
+            "known memory external ID with empty history must create zero new sessions"
+        );
+        assert_eq!(sessions_1b[0].session_id, sid_no_hist);
+
+        // Also test when RetryTarget.external_id is None but session.protocol.engine_session_id is Some.
+        assert!(ov_no_hist.protocol.engine_session_id.is_some());
+        window.test_retry_session(
+            &ov_no_hist,
+            chat::RetryTarget {
+                session_id: sid_no_hist.clone(),
+                external_id: None,
+                can_resume: true,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_is_restarting(&sid_no_hist) && window.widget.visible_dialog().is_some()
+        });
+        let alert2b = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("protocol external ID history unavailable alert dialog");
+        assert_eq!(
+            alert2b.heading().as_deref(),
+            Some(i18n::text(i18n::Key::ChatErrResumeUnavailable))
+        );
+        alert2b.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            window.widget.visible_dialog().is_none()
+        });
+        let sessions_1b_proto = host_no_history.overview_status().unwrap().sessions;
+        assert_eq!(
+            sessions_1b_proto.len(),
+            1,
+            "protocol.engine_session_id with empty history must create zero new sessions"
+        );
+        assert_eq!(sessions_1b_proto[0].session_id, sid_no_hist);
+
+        let cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host_no_history);
+        drop(host_with_history);
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_dirty_transcript_save_failure_aborts_resume_and_preserves_view() {
+    use anulus_core::{
+        HostSessionEvent, Role, TurnOrigin,
+        agent::{AgentEvent, EngineSessionId, ItemId, SessionState, TurnId},
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt, AlertDialogExt};
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        let data_dir = root.join("data");
+        for folder in [&home, &l1_dir, &l2_dir, &data_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let spawn_log = root.join("spawns.log");
+        let load_seen_file = root.join("load-seen.txt");
+        let sessions_root = data_dir.join("sessions");
+        let mock_sh = root.join("mock-acp-flush.sh");
+        std::fs::write(
+            &mock_sh,
+            format!(
+                r#"#!/bin/sh
+echo "spawn" >> {spawn_log:?}
+while IFS= read -r line; do
+  rest=${{line#*\"id\":}}
+  id=${{rest%%,*}}
+  id=${{id%%\}}*}}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ext-flush-1","models":{{"currentModelId":"m1"}}}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/load\"*)
+      cat {sessions_root:?}/*/transcript.json > {load_seen_file:?} 2>/dev/null || true
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"models":{{"currentModelId":"m1"}}}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.acp-flush]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_sh:?}]
+
+[profiles]
+general = [{{ engine = "acp-flush" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "flush-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                )
+                .with_data_dir(data_dir.clone()),
+            )
+            .unwrap(),
+        );
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestFlushAbort")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+        let attached = Rc::new(Cell::new(false));
+        window.worker.call(
+            {
+                let host = host.clone();
+                move |state| state.host = Some(host)
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let mut req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req.stack_override.push(StackCandidate {
+            engine: "acp-flush".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid = host.open_session(req).unwrap();
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some_and(|ov| {
+                ov.sessions
+                    .iter()
+                    .any(|s| s.session_id == sid && s.protocol.state == SessionState::Ready)
+            })
+        });
+        window.select(&sid);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window
+                .test_stage()
+                .test_session_view(&sid)
+                .is_some_and(|v| v.test_session_state() == SessionState::Ready)
+        });
+
+        let old_view = window.test_stage().test_session_view(&sid).unwrap();
+        old_view.apply_event(HostSessionEvent::TurnSubmitted {
+            turn: TurnId(1),
+            text: "initial saved prompt".into(),
+            origin: TurnOrigin::User,
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !old_view.test_transcript_dirty()
+        });
+
+        // Replace transcript.json with a directory so saving the next dirty fragment fails.
+        let transcript_path = data_dir.join("sessions").join(&sid).join("transcript.json");
+        let _ = std::fs::remove_file(&transcript_path);
+        std::fs::create_dir_all(&transcript_path).unwrap();
+
+        old_view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+            turn: TurnId(1),
+            item: ItemId(1),
+            text: "UNSAVED_DIRTY_FRAGMENT".into(),
+        }));
+        assert!(old_view.test_transcript_dirty());
+        let spawns_before = std::fs::read_to_string(&spawn_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(spawns_before, 1);
+
+        let live_ov = host
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.session_id == sid)
+            .unwrap();
+        window.test_retry_session(
+            &live_ov,
+            chat::RetryTarget {
+                session_id: sid.clone(),
+                external_id: Some(EngineSessionId("ext-flush-1".into())),
+                can_resume: true,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_is_restarting(&sid) && window.widget.visible_dialog().is_some()
+        });
+
+        // Verify resume aborted, old view stayed mounted & dirty with error banner, and zero new engine spawned.
+        let retained_view = window
+            .test_stage()
+            .test_session_view(&sid)
+            .expect("old view must remain mounted after transcript save failure");
+        assert!(
+            Rc::ptr_eq(&old_view, &retained_view),
+            "must preserve the exact same old ChatSessionView instance"
+        );
+        assert!(
+            retained_view.test_transcript_dirty(),
+            "dirty flag must stay set after save failure"
+        );
+        assert!(retained_view.error_banner_visible());
+        assert_eq!(
+            retained_view.error_banner_text(),
+            i18n::text(i18n::Key::ChatTranscriptSaveError)
+        );
+        let save_err_dialog = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("transcript save error dialog");
+        assert_eq!(
+            save_err_dialog.heading().as_deref(),
+            Some(i18n::text(i18n::Key::ChatTranscriptSaveError))
+        );
+        save_err_dialog.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            window.widget.visible_dialog().is_none()
+        });
+        let spawns_after_abort = std::fs::read_to_string(&spawn_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            spawns_after_abort, 1,
+            "failed transcript save must prevent launching a new engine process"
+        );
+
+        // Now clear the blocking directory and retry again: flush succeeds BEFORE new engine handles session/load.
+        std::fs::remove_dir_all(&transcript_path).unwrap();
+        window.test_retry_session(
+            &live_ov,
+            chat::RetryTarget {
+                session_id: sid.clone(),
+                external_id: Some(EngineSessionId("ext-flush-1".into())),
+                can_resume: true,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            !window.test_is_restarting(&sid)
+                && std::fs::read_to_string(&spawn_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+                    == 2
+                && window
+                    .test_stage()
+                    .test_session_view(&sid)
+                    .is_some_and(|v| {
+                        !Rc::ptr_eq(&old_view, &v) && v.test_session_state() == SessionState::Ready
+                    })
+        });
+        let seen_by_new_engine = std::fs::read_to_string(&load_seen_file).unwrap_or_default();
+        assert!(
+            seen_by_new_engine.contains("UNSAVED_DIRTY_FRAGMENT"),
+            "flushed transcript must be on disk before new engine responds to session/load: {seen_by_new_engine}"
+        );
+        assert_eq!(host.overview_status().unwrap().sessions.len(), 1);
+        assert_eq!(host.overview_status().unwrap().sessions[0].session_id, sid);
+
+        let cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_auto_approve_hidden_overview_preserves_non_awaiting_state() {
+    use anulus_core::{
+        AccessMode, HostSessionEvent, ProtocolKind, ProtocolSessionOverview, Role, SessionOverview,
+        agent::{
+            AgentEvent, ApprovalDisposition, ApprovalId, ApprovalOption, ApprovalOptionKind,
+            ApprovalRequest, PermissionMode, SessionControls, SessionState, TurnId,
+        },
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let worker = worker::Worker::new();
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-auto-overview".into(),
+            ws.clone(),
+            ws.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+
+        let make_overview = |state: SessionState, pending_approvals: Vec<u64>| SessionOverview {
+            session_id: "sess-auto-overview".into(),
+            label: None,
+            title: None,
+            brief_version: None,
+            role: Role::L2Interactive,
+            workspace: "studio".into(),
+            cwd: ws.clone(),
+            engine: "acp-mock".into(),
+            model: Some("m1".into()),
+            requested_model: None,
+            job_id: None,
+            task_id: None,
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state,
+                pending_approvals,
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::AutoApprove,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: SessionControls::default(),
+                active_turn: Some(1),
+                capabilities: None,
+                engine_session_id: None,
+                exit: None,
+            },
+        };
+
+        view.sync_overview(&make_overview(SessionState::Ready, Vec::new()));
+        assert_eq!(view.test_permission_mode(), PermissionMode::AutoApprove);
+
+        // 1. Active turn + hidden AllowOnce -> overview AwaitingApproval must keep Running (never AwaitingApproval).
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnStarted {
+            turn: TurnId(1),
+        }));
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalRequested(
+            ApprovalRequest {
+                id: ApprovalId(201),
+                turn: TurnId(1),
+                item: None,
+                title: Some("auto-approved command".into()),
+                options: vec![ApprovalOption {
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow once".into(),
+                }],
+            },
+        )));
+        assert_eq!(view.test_session_state(), SessionState::Running);
+        view.sync_overview(&make_overview(SessionState::AwaitingApproval, vec![201]));
+        assert_eq!(
+            view.test_session_state(),
+            SessionState::Running,
+            "overview snapshot for hidden AutoApprove request must not overwrite Running with AwaitingApproval"
+        );
+        assert!(
+            view.turn_card(TurnId(1))
+                .unwrap()
+                .approval_row(ApprovalId(201))
+                .is_none()
+        );
+
+        // 2. If an unhidden approval ID is also present in overview pending_approvals, AwaitingApproval is respected.
+        view.sync_overview(&make_overview(SessionState::AwaitingApproval, vec![201, 202]));
+        assert_eq!(view.test_session_state(), SessionState::AwaitingApproval);
+
+        // 3. Resolving the hidden approval with Allowed corrects stale AwaitingApproval when no visible pending approvals exist.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+            id: ApprovalId(201),
+            disposition: ApprovalDisposition::Allowed,
+        }));
+        assert_eq!(
+            view.test_session_state(),
+            SessionState::Running,
+            "hidden ApprovalResolved(Allowed) must restore Running when no visible approvals remain"
+        );
+
+        // 4. Without an active turn, overview AwaitingApproval for a hidden approval maps back to Ready.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnFinished {
+            turn: TurnId(1),
+            status: anulus_core::agent::TurnStatus::Completed,
+            usage: None,
+            resolved_model: None,
+        }));
+        assert_eq!(view.test_session_state(), SessionState::Ready);
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalRequested(
+            ApprovalRequest {
+                id: ApprovalId(203),
+                turn: TurnId(2),
+                item: None,
+                title: Some("idle auto-approved".into()),
+                options: vec![ApprovalOption {
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow once".into(),
+                }],
+            },
+        )));
+        view.sync_overview(&make_overview(SessionState::AwaitingApproval, vec![203]));
+        assert_eq!(
+            view.test_session_state(),
+            SessionState::Ready,
+            "overview snapshot for hidden approval without active turn must map to Ready"
+        );
+
+        view.teardown();
+    });
+}
+
+#[test]
+fn xvfb_ready_queued_submit_cancelled_by_escape_and_stop_button() {
+    use anulus_core::{
+        ProtocolPermissionMode, Role,
+        agent::SessionState,
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use gtk4::gdk;
+    use std::cell::Cell;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        for folder in [&home, &l1_dir, &l2_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let prompt_log = root.join("prompts.log");
+        let mock_sh = root.join("mock-acp-cancel-queued.sh");
+        std::fs::write(
+            &mock_sh,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  rest=${{line#*\"id\":}}
+  id=${{rest%%,*}}
+  id=${{id%%\}}*}}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":false}}}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ext-qcancel-1","models":{{"currentModelId":"m1"}}}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/prompt\"*)
+      echo "prompt" >> {prompt_log:?}
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.acp-qcancel]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_sh:?}]
+
+[profiles]
+general = [{{ engine = "acp-qcancel" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host = Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "qcancel-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                ),
+            )
+            .unwrap(),
+        );
+        let worker = worker::Worker::new();
+        let attached = Rc::new(Cell::new(false));
+        worker.call(
+            {
+                let host = host.clone();
+                move |state| state.host = Some(host)
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let mut req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req.stack_override.push(StackCandidate {
+            engine: "acp-qcancel".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid = host.open_session(req).unwrap();
+
+        let toasts = Rc::new(RefCell::new(Vec::<String>::new()));
+        let mut cbs = chat::ChatSessionCallbacks::noop();
+        cbs.on_toast = Rc::new({
+            let toasts = toasts.clone();
+            move |msg| toasts.borrow_mut().push(msg)
+        });
+        let view = chat::ChatSessionView::new_with_init(
+            &worker,
+            chat::ChatSessionInit {
+                session_id: sid.clone(),
+                engine: "acp-qcancel".into(),
+                cwd: l2_dir,
+                home,
+                job_id: None,
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: Rc::new(prefs::UiPrefsStore::in_memory()),
+            },
+            cbs,
+        );
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestReadyQueueCancel")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let win = libadwaita::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(820)
+            .default_height(600)
+            .content(&view.widget)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            view.test_session_state() == SessionState::Ready
+        });
+
+        let block_worker = |w: &worker::Worker| -> Arc<(Mutex<bool>, Condvar)> {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_w = gate.clone();
+            let entered_w = entered.clone();
+            w.post(move |_| {
+                {
+                    let mut e = entered_w.0.lock().unwrap();
+                    *e = true;
+                    entered_w.1.notify_all();
+                }
+                let mut open = gate_w.0.lock().unwrap();
+                while !*open {
+                    open = gate_w.1.wait(open).unwrap();
+                }
+            });
+            let mut e = entered.0.lock().unwrap();
+            while !*e {
+                e = entered.1.wait(e).unwrap();
+            }
+            gate
+        };
+
+        // 1. Block permission RPC while Ready, enqueue draft, verify busy + overview resilience, cancel via Esc.
+        let gate1 = block_worker(&worker);
+        view.select_permission_mode(ProtocolPermissionMode::AutoApprove);
+        assert!(view.test_permission_in_flight());
+        view.composer()
+            .set_text_and_focus_end("queued draft via escape");
+        assert!(view.composer().submit_current());
+        assert_eq!(view.test_session_state(), SessionState::Ready);
+        assert_eq!(view.test_pending_submit_count(), 1);
+        assert!(view.can_cancel_with_escape());
+        assert!(
+            view.composer().is_busy(),
+            "composer must enter busy/stop state while local pending_submits is non-empty"
+        );
+        assert!(view.composer().send_stop_btn.is_sensitive());
+
+        // An intermediate Ready overview refresh must NOT clear the Stop button state while queued.
+        let ready_ov = host
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.session_id == sid)
+            .unwrap();
+        view.sync_overview(&ready_ov);
+        assert!(view.composer().is_busy());
+
+        assert_eq!(
+            view.handle_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
+            glib::Propagation::Stop
+        );
+        assert_eq!(view.test_pending_submit_count(), 0);
+        assert!(!view.composer().is_busy());
+        assert_eq!(view.composer().text(), "queued draft via escape");
+        assert!(
+            !view.error_banner_visible(),
+            "cancelling local queued submit in Ready must not show error banner or call idle cancel_turn"
+        );
+        {
+            let mut open = gate1.0.lock().unwrap();
+            *open = true;
+            gate1.1.notify_all();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !view.test_permission_in_flight()
+        });
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(!view.error_banner_visible());
+        assert!(
+            std::fs::read_to_string(&prompt_log)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+            "cancelled queued draft must never reach engine session/prompt"
+        );
+
+        // 2. Block permission RPC while Ready, enqueue draft, cancel via Stop button click.
+        let gate2 = block_worker(&worker);
+        view.select_permission_mode(ProtocolPermissionMode::Interactive);
+        assert!(view.test_permission_in_flight());
+        view.composer()
+            .set_text_and_focus_end("queued draft via stop button");
+        assert!(view.composer().submit_current());
+        assert_eq!(view.test_pending_submit_count(), 1);
+        assert!(view.composer().is_busy());
+
+        view.composer().send_stop_btn.emit_clicked();
+        assert_eq!(view.test_pending_submit_count(), 0);
+        assert!(!view.composer().is_busy());
+        assert_eq!(view.composer().text(), "queued draft via stop button");
+        assert!(!view.error_banner_visible());
+        {
+            let mut open = gate2.0.lock().unwrap();
+            *open = true;
+            gate2.1.notify_all();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !view.test_permission_in_flight()
+        });
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(!view.error_banner_visible());
+        assert!(
+            std::fs::read_to_string(&prompt_log)
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        );
+
+        // 3. User begins typing a newer draft while first draft is queued -> Esc preserves new draft + emits toast.
+        let gate3 = block_worker(&worker);
+        view.select_permission_mode(ProtocolPermissionMode::AutoApprove);
+        view.composer().set_text_and_focus_end("older queued draft");
+        assert!(view.composer().submit_current());
+        view.composer().set_text_and_focus_end("newer edited draft");
+        assert_eq!(
+            view.handle_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
+            glib::Propagation::Stop
+        );
+        assert_eq!(view.test_pending_submit_count(), 0);
+        assert!(!view.composer().is_busy());
+        assert_eq!(view.composer().text(), "newer edited draft");
+        assert_eq!(
+            toasts.borrow().last().map(String::as_str),
+            Some(i18n::text(i18n::Key::ChatDraftPreservedToast))
+        );
+        assert!(!view.error_banner_visible());
+        {
+            let mut open = gate3.0.lock().unwrap();
+            *open = true;
+            gate3.1.notify_all();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !view.test_permission_in_flight()
+        });
+
+        view.teardown();
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        win.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
     });
 }
