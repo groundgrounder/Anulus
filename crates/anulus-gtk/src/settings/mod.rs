@@ -719,8 +719,9 @@ fn present_dialog(
     }
 
     // Periodic external config.toml change detection while open
+    let mut poll_source = None;
     if !controller.config_path.as_os_str().is_empty() {
-        glib::timeout_add_local(
+        poll_source = Some(glib::timeout_add_local(
             Duration::from_millis(800),
             glib::clone!(
                 #[weak]
@@ -732,7 +733,7 @@ fn present_dialog(
                     glib::ControlFlow::Continue
                 }
             ),
-        );
+        ));
         if let Some(win) = parent
             .root()
             .and_then(|root| root.downcast::<gtk4::Window>().ok())
@@ -754,7 +755,11 @@ fn present_dialog(
 
     // Own the single strong Rc<SettingsController> here and release it immediately when closed.
     let owner = RefCell::new(Some(controller));
+    let poll_slot = RefCell::new(poll_source);
     dialog.connect_closed(move |_| {
+        if let Some(source) = poll_slot.borrow_mut().take() {
+            source.remove();
+        }
         let _ = owner.borrow_mut().take();
     });
 

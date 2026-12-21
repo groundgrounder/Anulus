@@ -22,12 +22,13 @@
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" name ];
         cargoTestFlags = [ "-p" name ];
+      } // extra // {
         meta = {
           license = pkgs.lib.licenses.agpl3Only;
           platforms = [ system ];
           mainProgram = binary;
-        };
-      } // extra);
+        } // (extra.meta or {});
+      });
     in {
       devShells.${system}.default = pkgs.mkShell {
         nativeBuildInputs = with pkgs; [
@@ -51,6 +52,7 @@
           '';
         };
         anulus-gtk = package "anulus-gtk" "anulus-gtk" {
+          meta.priority = 6;
           nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 makeShellWrapper ];
           buildInputs = desktop;
           nativeCheckInputs = with pkgs; [ xvfb xvfb-run dbus git ];

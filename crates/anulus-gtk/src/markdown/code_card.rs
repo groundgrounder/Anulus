@@ -4,7 +4,7 @@ use crate::{
     syntax::{self, Token},
 };
 use gtk4::{gdk, glib, prelude::*};
-use std::{fmt::Write, time::Duration};
+use std::{cell::RefCell, fmt::Write, rc::Rc, time::Duration};
 
 pub struct CodeBlockCard {
     pub widget: gtk4::Box,
@@ -41,21 +41,36 @@ impl CodeBlockCard {
         copy_btn.set_tooltip_text(Some(text(Key::CopyCodeBtn)));
         copy_btn.update_property(&[gtk4::accessible::Property::Label(text(Key::CopyCodeBtn))]);
         let code_for_copy = data.code.clone();
-        copy_btn.connect_clicked(move |button| {
-            if let Some(display) = gdk::Display::default() {
-                display.clipboard().set_text(&code_for_copy);
-            }
-            button.add_css_class("copied");
-            button.set_icon_name("object-select-symbolic");
-            button.set_tooltip_text(Some(text(Key::CopiedMessage)));
-            let weak = button.downgrade();
-            glib::timeout_add_local_once(Duration::from_millis(1600), move || {
-                if let Some(btn) = weak.upgrade() {
-                    btn.remove_css_class("copied");
-                    btn.set_icon_name("edit-copy-symbolic");
-                    btn.set_tooltip_text(Some(text(Key::CopyCodeBtn)));
+        let reset_source: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        {
+            let reset_source = reset_source.clone();
+            copy_btn.connect_clicked(move |button| {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&code_for_copy);
                 }
+                button.add_css_class("copied");
+                button.set_icon_name("object-select-symbolic");
+                button.set_tooltip_text(Some(text(Key::CopiedMessage)));
+                if let Some(old) = reset_source.borrow_mut().take() {
+                    old.remove();
+                }
+                let weak = button.downgrade();
+                let reset_slot = reset_source.clone();
+                let source = glib::timeout_add_local_once(Duration::from_millis(1600), move || {
+                    reset_slot.borrow_mut().take();
+                    if let Some(btn) = weak.upgrade() {
+                        btn.remove_css_class("copied");
+                        btn.set_icon_name("edit-copy-symbolic");
+                        btn.set_tooltip_text(Some(text(Key::CopyCodeBtn)));
+                    }
+                });
+                *reset_source.borrow_mut() = Some(source);
             });
+        }
+        copy_btn.connect_destroy(move |_| {
+            if let Some(source) = reset_source.borrow_mut().take() {
+                source.remove();
+            }
         });
         header.append(&copy_btn);
         widget.append(&header);

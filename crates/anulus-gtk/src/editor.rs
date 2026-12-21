@@ -93,6 +93,7 @@ pub struct Editor {
     tree_revision: Cell<u64>,
     watching: Cell<bool>,
     applying: Cell<bool>,
+    poll_source: RefCell<Option<glib::SourceId>>,
 }
 
 impl Editor {
@@ -260,6 +261,7 @@ impl Editor {
             tree_revision: Cell::new(0),
             watching: Cell::new(false),
             applying: Cell::new(false),
+            poll_source: RefCell::new(None),
         });
         editor.controls(false, false);
         editor.listing.append(&centered_message(Key::SelectFile));
@@ -404,7 +406,7 @@ impl Editor {
             }
         ));
         self.widget.add_controller(keys);
-        glib::timeout_add_local(
+        let source = glib::timeout_add_local(
             Duration::from_millis(650),
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -417,6 +419,16 @@ impl Editor {
                 }
             ),
         );
+        *self.poll_source.borrow_mut() = Some(source);
+        self.widget.connect_destroy(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if let Some(source) = this.poll_source.borrow_mut().take() {
+                    source.remove();
+                }
+            }
+        ));
     }
 
     pub fn set_callbacks(&self, callbacks: EditorCallbacks) {

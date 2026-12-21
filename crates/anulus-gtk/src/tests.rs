@@ -20,6 +20,12 @@ fn isolated(
 
 static DEFAULT_MAIN_CONTEXT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn lock_default_main_context() -> std::sync::MutexGuard<'static, ()> {
+    DEFAULT_MAIN_CONTEXT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
     match isolated(
         std::env::var_os("WAYLAND_DISPLAY").is_some(),
@@ -43,15 +49,11 @@ fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
         let (tx, rx) = std::sync::mpsc::channel::<GtkJob>();
         std::thread::spawn(move || {
             {
-                let _init_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let _init_guard = lock_default_main_context();
                 libadwaita::init().expect("initialize private X11 GTK session");
             }
             while let Ok(job) = rx.recv() {
-                let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let _ctx_guard = lock_default_main_context();
                 job();
                 let ctx = glib::MainContext::default();
                 while ctx.pending() {
@@ -6331,9 +6333,7 @@ general = [{ engine = "primary" }]
 fn worker_call_delivers_fifo_callbacks_when_main_context_unheld() {
     use std::sync::{Arc, Condvar, Mutex};
 
-    let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _ctx_guard = lock_default_main_context();
     let ctx = glib::MainContext::default();
     assert!(
         !ctx.is_owner(),
@@ -6428,9 +6428,7 @@ fn wait_worker_barrier(worker: &worker::Worker) {
 
 #[test]
 fn worker_call_delivers_fifo_immediately_after_brief_cross_thread_iteration() {
-    let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _ctx_guard = lock_default_main_context();
     let ctx = glib::MainContext::default();
     assert!(
         !ctx.is_owner(),
@@ -6496,9 +6494,7 @@ fn worker_call_delivers_fifo_immediately_after_brief_cross_thread_iteration() {
 
 #[test]
 fn worker_call_avoids_spin_on_cross_thread_drain_and_delivers_after_backoff() {
-    let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _ctx_guard = lock_default_main_context();
     let ctx = glib::MainContext::default();
     assert!(!ctx.is_owner());
 
@@ -6618,9 +6614,7 @@ fn worker_call_cleans_up_without_leak_or_panic_when_caller_thread_exits() {
         }
     }
 
-    let _ctx_guard = DEFAULT_MAIN_CONTEXT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _ctx_guard = lock_default_main_context();
     let ctx = glib::MainContext::default();
     assert!(!ctx.is_owner());
 
