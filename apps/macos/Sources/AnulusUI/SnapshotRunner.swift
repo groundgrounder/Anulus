@@ -75,7 +75,16 @@ public enum SnapshotRunner {
         if let settingsTab = settingsTabForScene(store.launchOptions.inspectScene) {
             window.orderOut(nil)
             let expandCatalog = store.launchOptions.inspectScene == .settingsTools
-            let seeded = makeShowcaseSettingsStore(tab: settingsTab, expandCatalog: expandCatalog)
+            let selectedProfileName: String? = switch store.launchOptions.inspectScene {
+            case .settingsRoutingVerify: "verify_light"
+            case .settingsRouting: "code"
+            default: nil
+            }
+            let seeded = makeShowcaseSettingsStore(
+                tab: settingsTab,
+                expandCatalog: expandCatalog,
+                selectedProfileName: selectedProfileName
+            )
             store.openSettingsWindow(seeded: seeded)
             defer { store.closeSettingsWindow() }
             try await Task.sleep(for: .milliseconds(650))
@@ -114,7 +123,7 @@ public enum SnapshotRunner {
             case .shellScrolled:
                 scrollAllPanesForPocketBlur(in: window)
                 try await Task.sleep(for: .milliseconds(350))
-            case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .stats, .shellBrowse, .shellIncreasedContrast, .shellNarrow, .shellInactive, .shellDiagnostics, .fileTreeMarkdown:
+            case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .settingsRoutingVerify, .stats, .shellBrowse, .shellIncreasedContrast, .shellNarrow, .shellInactive, .shellDiagnostics, .fileTreeMarkdown:
                 break
             }
         }
@@ -127,7 +136,7 @@ public enum SnapshotRunner {
         case .settings: return .general
         case .settingsWorkspaces: return .workspaces
         case .settingsTools: return .tools
-        case .settingsRouting: return .routing
+        case .settingsRouting, .settingsRoutingVerify: return .routing
         default: return nil
         }
     }
@@ -972,7 +981,7 @@ public enum SnapshotRunner {
             )
             try? externalEdit.write(to: busFile, atomically: true, encoding: .utf8)
             _ = await store.inspector.checkForExternalChanges()
-        case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .stats:
+        case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .settingsRoutingVerify, .stats:
             store.selectSession("sess-l2")
             if scene == .l2, let session = store.activeSession {
                 session.applyEvent(.planUpdated(turnId: 1, explanation: nil, entries: [
@@ -990,7 +999,11 @@ public enum SnapshotRunner {
         return baseDir
     }
 
-    private static func makeShowcaseSettingsStore(tab: SettingsTab, expandCatalog: Bool = false) -> SettingsStore {
+    private static func makeShowcaseSettingsStore(
+        tab: SettingsTab,
+        expandCatalog: Bool = false,
+        selectedProfileName: String? = nil
+    ) -> SettingsStore {
         let store = SettingsStore(host: nil, pathEnv: nil)
         let settings = RuntimeSettingsInfo(
             confirmBeforeDispatch: true,
@@ -1087,13 +1100,17 @@ public enum SnapshotRunner {
             engine: "codex", model: nil, modelFamily: nil, thoughtLevel: nil
         )
         let profiles: [ProfileConfigEntryInfo] = [
-            .init(id: "fast", candidates: [defaultCandidate]),
-            .init(id: "general", candidates: [defaultCandidate, writingCandidate]),
-            .init(id: "code", candidates: [codeCandidate, writingCandidate, defaultCandidate]),
-            .init(id: "writing", candidates: [writingCandidate]),
-            .init(id: "deep", candidates: [codeCandidate, writingCandidate]),
-            .init(id: "verify", candidates: [writingCandidate, codeCandidate]),
-            .init(id: "verify_cross", candidates: [writingCandidate]),
+            .init(id: "fast", candidates: [defaultCandidate], description: nil),
+            .init(id: "general", candidates: [defaultCandidate, writingCandidate], description: nil),
+            .init(id: "code", candidates: [codeCandidate, writingCandidate, defaultCandidate], description: nil),
+            .init(id: "writing", candidates: [writingCandidate], description: nil),
+            .init(id: "deep", candidates: [codeCandidate, writingCandidate], description: nil),
+            .init(id: "verify", candidates: [writingCandidate, codeCandidate], description: nil),
+            .init(
+                id: "verify_light",
+                candidates: [writingCandidate, defaultCandidate],
+                description: L10n.string("showcase.route.verify_light_desc")
+            ),
         ]
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let codexThoughts: [ThoughtLevelOptionInfo] = [
@@ -1166,7 +1183,8 @@ public enum SnapshotRunner {
             engineCatalog: engineCatalog,
             expandedCatalogEngines: expandCatalog ? ["codex"] : []
         )
-        store.selectedProfileId = store.profiles.first { $0.name == "code" }?.id
+        let targetProfile = selectedProfileName ?? "code"
+        store.selectedProfileId = store.profiles.first { $0.name == targetProfile }?.id
         return store
     }
 

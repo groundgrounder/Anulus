@@ -270,6 +270,13 @@ enum RoutingSection: CaseIterable {
         }
     }
 
+    var selectionHint: String {
+        switch self {
+        case .execution: L10n.string("settings.route.execution_hint")
+        case .verification: L10n.string("settings.route.verification_hint")
+        }
+    }
+
     static func section(for name: String) -> Self {
         let id = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return id == "verify" || id.hasPrefix("verify_") ? .verification : .execution
@@ -304,15 +311,17 @@ struct RouteCandidateDraft: Identifiable {
 
 struct RouteProfileDraft: Identifiable {
     static let builtInIDs = ["fast", "general", "code", "writing", "deep", "verify"]
+    static let maxDescriptionLength = 280
 
     let id = UUID()
     var name: String
     let isBuiltIn: Bool
     var candidates: [RouteCandidateDraft]
+    var customDescription: String = ""
 
     var section: RoutingSection { RoutingSection.section(for: name) }
 
-    var description: String? {
+    var builtInDescription: String? {
         switch name {
         case "fast": L10n.string("settings.route.desc.fast")
         case "general": L10n.string("settings.route.desc.general")
@@ -322,6 +331,34 @@ struct RouteProfileDraft: Identifiable {
         case "verify": L10n.string("settings.route.desc.verify")
         default: nil
         }
+    }
+
+    var displayDescription: String? {
+        let trimmed = customDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? builtInDescription : trimmed
+    }
+
+    var descriptionValidationError: String? {
+        do {
+            _ = try validatedDescription()
+            return nil
+        } catch let error as SettingsLocalValidationError {
+            return error.localizedMessage
+        } catch {
+            return nil
+        }
+    }
+
+    func validatedDescription() throws -> String? {
+        if customDescription.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\0" }) {
+            throw SettingsLocalValidationError.invalidRouteDescription
+        }
+        let trimmed = customDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard trimmed.unicodeScalars.count <= Self.maxDescriptionLength else {
+            throw SettingsLocalValidationError.invalidRouteDescription
+        }
+        return trimmed
     }
 }
 
@@ -342,6 +379,7 @@ public enum SettingsLocalValidationError: Error, Equatable, Sendable {
     case emptyRoute
     case invalidRouteTool
     case invalidRouteCandidate
+    case invalidRouteDescription
 
     public var localizedMessage: String {
         switch self {
@@ -375,6 +413,8 @@ public enum SettingsLocalValidationError: Error, Equatable, Sendable {
             return L10n.string("settings.error.profile_ref")
         case .invalidRouteCandidate:
             return L10n.string("settings.error.route_candidate")
+        case .invalidRouteDescription:
+            return L10n.string("settings.error.route_description")
         }
     }
 }
@@ -577,6 +617,9 @@ public enum SettingsValidation {
         }
         if lower.contains("codex_sandbox") || lower.contains("codex_approval_policy") {
             return L10n.string("settings.error.save_failed")
+        }
+        if lower.contains("profile_descriptions") || lower.contains("profile description") {
+            return L10n.string("settings.error.route_description")
         }
         if lower.contains("profile") || lower.contains("unknown engine") {
             return L10n.string("settings.error.profile_ref")
@@ -810,17 +853,33 @@ public final class SettingsStore {
         catalogErrorByEngine = [:]
         selectedDraftId = drafts.first?.id
         let engineIDs = Dictionary(uniqueKeysWithValues: drafts.map { ($0.engineId, $0.id) })
-        func makeProfile(_ name: String, candidates: [ProfileCandidateConfigInfo], isBuiltIn: Bool) -> RouteProfileDraft {
-            RouteProfileDraft(name: name, isBuiltIn: isBuiltIn, candidates: candidates.map {
-                RouteCandidateDraft(toolId: engineIDs[$0.engine], model: $0.model ?? "",
-                                    thoughtLevel: $0.thoughtLevel ?? "", modelFamily: $0.modelFamily)
-            })
+        func makeProfile(
+            _ name: String,
+            candidates: [ProfileCandidateConfigInfo],
+            description: String?,
+            isBuiltIn: Bool
+        ) -> RouteProfileDraft {
+            RouteProfileDraft(
+                name: name,
+                isBuiltIn: isBuiltIn,
+                candidates: candidates.map {
+                    RouteCandidateDraft(toolId: engineIDs[$0.engine], model: $0.model ?? "",
+                                        thoughtLevel: $0.thoughtLevel ?? "", modelFamily: $0.modelFamily)
+                },
+                customDescription: description ?? ""
+            )
         }
         let builtIns = RouteProfileDraft.builtInIDs
         self.profiles = builtIns.map { name in
-            makeProfile(name, candidates: profiles.first(where: { $0.id == name })?.candidates ?? [], isBuiltIn: true)
+            let existing = profiles.first(where: { $0.id == name })
+            return makeProfile(
+                name,
+                candidates: existing?.candidates ?? [],
+                description: existing?.description,
+                isBuiltIn: true
+            )
         } + profiles.filter { !builtIns.contains($0.id) }.map {
-            makeProfile($0.id, candidates: $0.candidates, isBuiltIn: false)
+            makeProfile($0.id, candidates: $0.candidates, description: $0.description, isBuiltIn: false)
         }
         selectedProfileId = self.profiles.first?.id
         errorMessage = nil
@@ -1380,13 +1439,17 @@ public final class SettingsStore {
                 let id = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard SettingsValidation.isValidEngineId(id) else { throw SettingsLocalValidationError.invalidRouteID }
                 guard seenRouteIds.insert(id).inserted else { throw SettingsLocalValidationError.duplicateRouteID }
+                let validatedDescription = try profile.validatedDescription()
                 // An absent built-in leaves the host's existing alias and fallback rules in effect.
-                if profile.isBuiltIn && profile.candidates.isEmpty { continue }
+                if profile.isBuiltIn && profile.candidates.isEmpty {
+                    guard validatedDescription == nil else { throw SettingsLocalValidationError.emptyRoute }
+                    continue
+                }
                 guard !profile.candidates.isEmpty else { throw SettingsLocalValidationError.emptyRoute }
                 let candidates = try profile.candidates.map { candidate in
                     try candidate.validatedConfig(engine: candidate.toolId.flatMap { enginesByDraftID[$0] })
                 }
-                routeEntries.append(.init(id: id, candidates: candidates))
+                routeEntries.append(.init(id: id, candidates: candidates, description: validatedDescription))
             } catch {
                 activeTab = .routing
                 selectedProfileId = profile.id

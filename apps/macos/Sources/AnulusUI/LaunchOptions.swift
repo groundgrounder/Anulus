@@ -17,6 +17,7 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case settingsWorkspaces = "settings-workspaces"
     case settingsTools = "settings-tools"
     case settingsRouting = "settings-routing"
+    case settingsRoutingVerify = "settings-routing-verify"
     case stats
     case shellBrowse = "shell-browse"
     case shellScrolled = "shell-scrolled"

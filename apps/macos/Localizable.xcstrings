@@ -1223,6 +1223,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "请检查画像候选的模型标识和思考强度设置。" } }
       }
     },
+    "settings.error.route_description": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Route description must be a single line up to 280 characters." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "用途说明需为单行文本，且不超过 280 个字符。" } }
+      }
+    },
     "settings.error.route_duplicate": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Choose a unique profile ID." } },
@@ -1421,10 +1427,28 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "文稿编辑" } }
       }
     },
+    "settings.route.description_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Description" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "用途说明" } }
+      }
+    },
+    "settings.route.description_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Optional hint for choosing this route" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "供二级按场景选型参考（可选）" } }
+      }
+    },
     "settings.route.execution": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Execution Routes" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "执行路由" } }
+      }
+    },
+    "settings.route.execution_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Uses the first valid candidate. Empty fields use the tool’s defaults." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "默认选用首位有效候选；留空时使用工具默认值。" } }
       }
     },
     "settings.route.move_down": {
@@ -1443,12 +1467,6 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "No cache yet; probe in Tools" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂无缓存，可在工具页探测" } }
-      }
-    },
-    "settings.route.order_hint": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Candidates are tried in order. Empty fields use the tool’s defaults." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "按顺序尝试候选。留空时使用工具默认值。" } }
       }
     },
     "settings.route.pick_model": {
@@ -1497,6 +1515,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Verification Routes" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "验收路由" } }
+      }
+    },
+    "settings.route.verification_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Selects the first candidate from a different model family in order. Empty fields use the tool’s defaults." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "按顺序选择首个与执行模型不同家族的候选；留空时使用工具默认值。" } }
       }
     },
     "settings.saving": {
@@ -1977,6 +2001,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Capture a dark-mode verification screenshot once complete." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "完成后补充深色模式下的界面截图用于核对。" } }
+      }
+    },
+    "showcase.route.verify_light_desc": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Fast heterogeneous checks for small scoped changes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "小范围改动的轻量快速异构验收" } }
       }
     },
     "showcase.session.l1": {

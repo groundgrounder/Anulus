@@ -640,7 +640,7 @@ public struct SettingsView: View {
                         .font(.system(size: 12, weight: selected ? .semibold : .medium, design: .monospaced))
                         .foregroundStyle(selected ? Color.accentColor : .primary)
                         .lineLimit(1)
-                    if let description = profile.description {
+                    if let description = profile.displayDescription {
                         Text(description)
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
@@ -687,6 +687,39 @@ public struct SettingsView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(L10n.string("settings.route.description_label"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    TextField(
+                        "",
+                        text: Binding(
+                            get: { profile.customDescription.wrappedValue },
+                            set: { newValue in
+                                let singleLine = newValue
+                                    .replacingOccurrences(of: "\r\n", with: " ")
+                                    .replacingOccurrences(of: "\n", with: " ")
+                                    .replacingOccurrences(of: "\r", with: " ")
+                                profile.customDescription.wrappedValue = singleLine
+                                model.errorMessage = nil
+                            }
+                        ),
+                        prompt: Text(current.builtInDescription ?? L10n.string("settings.route.description_placeholder"))
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+                    .accessibilityLabel(L10n.string("settings.route.description_label"))
+                    .accessibilityIdentifier("settings-route-description")
+                }
+                if let descError = current.descriptionValidationError {
+                    Text(descError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(ChromePalette.danger(dark: dark))
+                }
+            }
             if current.candidates.isEmpty {
                 Text(L10n.string("settings.route.unconfigured"))
                     .font(.system(size: 12))
@@ -717,9 +750,14 @@ public struct SettingsView: View {
                 )
                 .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
             }
-            Text(L10n.string("settings.route.order_hint"))
+            Text(current.section.selectionHint)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+                .accessibilityIdentifier(
+                    current.section == .verification
+                        ? "settings-route-verification-hint"
+                        : "settings-route-execution-hint"
+                )
         }
         .padding(.vertical, 2)
     }

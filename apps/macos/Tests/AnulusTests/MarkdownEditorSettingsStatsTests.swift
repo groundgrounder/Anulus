@@ -1996,7 +1996,8 @@ struct MarkdownEditorSettingsStatsTests {
                     candidates: [
                         ProfileCandidateConfigInfo(engine: "codex", model: "gpt-5.4", modelFamily: "gpt", thoughtLevel: "high"),
                         ProfileCandidateConfigInfo(engine: "claude", model: nil, modelFamily: nil, thoughtLevel: nil),
-                    ]
+                    ],
+                    description: nil
                 ),
             ]
         )
@@ -2148,6 +2149,154 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(settingsViewSource.contains("settings-tool-catalog-probe"))
         #expect(settingsViewSource.contains("route-model-picker-"))
         #expect(settingsViewSource.contains("route-thought-picker-"))
+    }
+
+    @Test("Routing tab supports optional route descriptions, validation, built-in fallback, and distinct execution vs verification hints")
+    func routingDescriptionsRoundTripValidationAndSectionHints() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        #expect(
+            LaunchOptions.parse(
+                arguments: ["Anulus", "--inspect-scene=settings-routing-verify"],
+                environment: [:],
+                homeDir: "/tmp"
+            ).inspectScene == .settingsRoutingVerify
+        )
+
+        let fixture = try SettingsAndStatsHostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let store = SettingsStore(
+            host: host,
+            pathEnv: fixture.pathEnv,
+            discoverProvider: { _ in [] },
+            probeProvider: { _, _ in CommandProbeInfo(executable: true, resolvedPath: "/usr/bin/example-agent") }
+        )
+        defer { store.teardown() }
+
+        await store.load()
+        let generalIndex = try #require(store.profiles.firstIndex { $0.name == "general" })
+        #expect(store.profiles[generalIndex].customDescription.isEmpty)
+        #expect(store.profiles[generalIndex].builtInDescription == L10n.string("settings.route.desc.general"))
+        #expect(store.profiles[generalIndex].displayDescription == L10n.string("settings.route.desc.general"))
+
+        // Add custom verification route `verify_light` and verify displayDescription behavior.
+        store.addProfile(in: .verification)
+        let customIndex = try #require(store.selectedProfileIndex)
+        store.profiles[customIndex].name = "verify_light"
+        #expect(store.profiles[customIndex].section == .verification)
+        #expect(store.profiles[customIndex].builtInDescription == nil)
+        #expect(store.profiles[customIndex].displayDescription == nil)
+
+        // Validation: reject newlines and >280 Unicode scalar descriptions without touching disk.
+        let beforeInvalid = try Data(contentsOf: fixture.config)
+        store.profiles[customIndex].customDescription = "第一行\n第二行"
+        #expect(store.profiles[customIndex].descriptionValidationError == L10n.string("settings.error.route_description"))
+        #expect(await store.save() == nil)
+        #expect(store.errorMessage == L10n.string("settings.error.route_description"))
+        #expect(try Data(contentsOf: fixture.config) == beforeInvalid)
+
+        store.profiles[customIndex].customDescription = String(repeating: "测", count: 281)
+        #expect(await store.save() == nil)
+        #expect(store.errorMessage == L10n.string("settings.error.route_description"))
+        #expect(try Data(contentsOf: fixture.config) == beforeInvalid)
+
+        // Exact 280 chars & trimmed single-line custom descriptions save cleanly and round-trip.
+        store.profiles[generalIndex].customDescription = "  日常开发与联调  "
+        store.profiles[customIndex].customDescription = "  小范围改动的轻量快速异构验收  "
+        #expect(store.profiles[generalIndex].displayDescription == "日常开发与联调")
+        #expect(store.profiles[customIndex].displayDescription == "小范围改动的轻量快速异构验收")
+        let saved = try #require(await store.save())
+        #expect(saved.choices.profiles.contains("verify_light"))
+
+        let persistedProfiles = try host.configuredProfiles()
+        #expect(persistedProfiles.first { $0.id == "general" }?.description == "日常开发与联调")
+        #expect(persistedProfiles.first { $0.id == "verify_light" }?.description == "小范围改动的轻量快速异构验收")
+        #expect(try String(contentsOf: fixture.config, encoding: .utf8).contains("[profile_descriptions]"))
+
+        // Reload in a fresh SettingsStore and verify loaded descriptions & distinct execution/verification UI hints.
+        let reloaded = SettingsStore(
+            host: host,
+            pathEnv: fixture.pathEnv,
+            discoverProvider: { _ in [] },
+            probeProvider: { _, _ in CommandProbeInfo(executable: true, resolvedPath: "/usr/bin/example-agent") }
+        )
+        defer { reloaded.teardown() }
+        await reloaded.load()
+        let reloadedGeneral = try #require(reloaded.profiles.first { $0.name == "general" })
+        let reloadedVerify = try #require(reloaded.profiles.first { $0.name == "verify_light" })
+        #expect(reloadedGeneral.customDescription == "日常开发与联调")
+        #expect(reloadedGeneral.displayDescription == "日常开发与联调")
+        #expect(reloadedVerify.customDescription == "小范围改动的轻量快速异构验收")
+        #expect(reloadedVerify.displayDescription == "小范围改动的轻量快速异构验收")
+
+        // Verify distinct execution vs verification selection hints in both zh-Hans and en.
+        #expect(reloadedGeneral.section == .execution)
+        #expect(reloadedVerify.section == .verification)
+        #expect(reloadedGeneral.section.selectionHint == "默认选用首位有效候选；留空时使用工具默认值。")
+        #expect(reloadedVerify.section.selectionHint == "按顺序选择首个与执行模型不同家族的候选；留空时使用工具默认值。")
+        L10n.configure(language: "en")
+        #expect(reloadedGeneral.section.selectionHint != reloadedVerify.section.selectionHint)
+        L10n.configure(language: "zh-Hans")
+
+        // Mount SettingsView on Routing tab and verify description fields, placeholders, and zero button focus ring.
+        let controller = SettingsWindowController()
+        defer { controller.teardown() }
+        reloaded.activeTab = .routing
+        reloaded.selectedProfileId = reloadedGeneral.id
+        controller.present(
+            store: reloaded,
+            autoLoad: false,
+            colorScheme: .light,
+            onReloadConfig: {},
+            onSaved: { _, _, _ in }
+        )
+        let win = try #require(controller.window)
+        await pumpTestWindow(win)
+        await pumpTestWindow(win)
+        #expect(!(win.firstResponder is NSButton))
+        let execFields = collectAppKitViews(NSTextField.self, in: win.contentView).filter(\.isEditable)
+        #expect(execFields.contains {
+            $0.stringValue == "日常开发与联调"
+                && $0.placeholderString == L10n.string("settings.route.desc.general")
+        })
+
+        reloaded.selectedProfileId = reloadedVerify.id
+        await pumpTestWindow(win)
+        await pumpTestWindow(win)
+        let verifyFields = collectAppKitViews(NSTextField.self, in: win.contentView).filter(\.isEditable)
+        #expect(verifyFields.contains {
+            $0.stringValue == "小范围改动的轻量快速异构验收"
+                && $0.placeholderString == L10n.string("settings.route.description_placeholder")
+        })
+
+        let settingsViewSource = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appending(path: "Sources/AnulusUI/SettingsView.swift"),
+            encoding: .utf8
+        )
+        #expect(settingsViewSource.contains("profile.displayDescription"))
+        #expect(settingsViewSource.contains("current.section.selectionHint"))
+        #expect(settingsViewSource.contains("settings-route-description"))
+        #expect(settingsViewSource.contains("settings-route-execution-hint"))
+        #expect(settingsViewSource.contains("settings-route-verification-hint"))
+
+        // Clearing custom descriptions falls back to built-in default and removes [profile_descriptions] on save.
+        let gIdx = try #require(reloaded.profiles.firstIndex { $0.name == "general" })
+        let vIdx = try #require(reloaded.profiles.firstIndex { $0.name == "verify_light" })
+        reloaded.profiles[gIdx].customDescription = "   "
+        reloaded.profiles[vIdx].customDescription = ""
+        #expect(reloaded.profiles[gIdx].displayDescription == L10n.string("settings.route.desc.general"))
+        #expect(reloaded.profiles[vIdx].displayDescription == nil)
+        #expect(await reloaded.save() != nil)
+        #expect(try host.configuredProfiles().allSatisfy { $0.description == nil })
+        #expect(!(try String(contentsOf: fixture.config, encoding: .utf8)).contains("[profile_descriptions]"))
     }
 
     @Test("A4: Independent non-modal Settings window, zero focus ring, and external config.toml detection")
