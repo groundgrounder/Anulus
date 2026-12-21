@@ -10,6 +10,8 @@ mod settings;
 mod sidebar;
 mod stage;
 mod stats;
+mod stats_analytics;
+mod stats_charts;
 mod syntax;
 mod sys_env;
 mod views;

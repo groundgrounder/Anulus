@@ -1751,11 +1751,28 @@ menubutton.settings-route-picker-btn > button:hover {
   background-color: alpha(currentColor, 0.07);
 }
 
-/* New Time-Window Statistics Dashboard */
+/* Independent Five-Module Statistics Dashboard */
+.stats-nav-pane {
+  background-color: @sidebar_bg_color;
+}
+
+.stats-nav-sidebar {
+  background-color: transparent;
+  padding: 8px 6px;
+}
+
+.stats-nav-row-box {
+  padding: 5px 8px;
+}
+
 .stats-filter-bar {
-  padding: 6px 14px;
+  padding: 8px 16px;
   border-bottom: 1px solid alpha(currentColor, 0.08);
   background-color: alpha(currentColor, 0.02);
+}
+
+.stats-page {
+  padding: 18px;
 }
 
 .stats-seg-btn {
@@ -1764,11 +1781,120 @@ menubutton.settings-route-picker-btn > button:hover {
   font-size: 0.86em;
 }
 
+menubutton.stats-export-btn > button {
+  min-height: 28px;
+  padding: 2px 10px;
+  font-size: 0.86em;
+}
+
 .stats-export-error-banner {
-  padding: 8px 14px;
+  padding: 8px 16px;
   background-color: alpha(@destructive_color, 0.11);
   border-bottom: 1px solid alpha(@destructive_color, 0.32);
   font-size: 0.88em;
+}
+
+.stats-chart-card {
+  padding: 14px;
+}
+
+.stats-chart-title {
+  font-size: 0.90em;
+  font-weight: 600;
+}
+
+.stats-legend-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+}
+
+.stats-tone-accent {
+  background-color: @accent_bg_color;
+}
+
+.stats-tone-success {
+  background-color: @success_color;
+}
+
+.stats-tone-amber {
+  background-color: @warning_color;
+}
+
+.stats-tone-danger {
+  background-color: @destructive_color;
+}
+
+.stats-tone-indigo {
+  background-color: #6a68f0;
+}
+
+.stats-tone-purple {
+  background-color: #b45ec2;
+}
+
+.stats-tone-muted {
+  background-color: alpha(currentColor, 0.45);
+}
+
+.stats-legend-row {
+  min-height: 22px;
+}
+
+.stats-legend-label {
+  font-size: 0.84em;
+}
+
+.stats-legend-value {
+  font-size: 0.84em;
+  font-weight: 600;
+}
+
+.stats-legend-share {
+  font-size: 0.80em;
+}
+
+.stats-outcome-value {
+  font-size: 1.12em;
+  font-weight: 600;
+}
+
+.stats-empty-chart {
+  padding: 36px 12px;
+  font-size: 0.88em;
+}
+
+.stats-runs-toolbar {
+  margin-bottom: 2px;
+}
+
+.stats-runs-search {
+  min-height: 28px;
+  font-size: 0.88em;
+}
+
+button.stats-run-row-btn {
+  padding: 0;
+  border-radius: 0;
+}
+
+button.stats-run-row-btn:hover {
+  background-color: alpha(currentColor, 0.045);
+}
+
+.stats-run-detail {
+  padding: 9px 14px 10px 34px;
+  background-color: alpha(currentColor, 0.025);
+  font-size: 0.86em;
+}
+
+.stats-profile-badge {
+  font-size: 0.72em;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.08);
+  opacity: 0.84;
 }
 
 .kpi-badge {
@@ -1834,7 +1960,7 @@ button.stats-family-row-btn:hover {
 }
 
 progressbar.stats-share-bar trough {
-  min-width: 82px;
+  min-width: 56px;
   min-height: 6px;
   border-radius: 999px;
   background-color: alpha(currentColor, 0.10);
@@ -1844,6 +1970,14 @@ progressbar.stats-share-bar progress {
   min-height: 6px;
   border-radius: 999px;
   background-color: @accent_bg_color;
+}
+
+progressbar.stats-share-bar.warn progress {
+  background-color: @warning_color;
+}
+
+progressbar.stats-share-bar.ok progress {
+  background-color: @success_color;
 }
 
 .stats-rate-ok {

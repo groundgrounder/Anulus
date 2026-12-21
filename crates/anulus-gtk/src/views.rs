@@ -8,7 +8,7 @@ pub fn settings(window: &Rc<Window>) {
 }
 
 pub fn stats(window: &Rc<Window>) {
-    crate::stats::open(window);
+    window.open_stats_section(crate::stats::StatsSection::Overview);
 }
 
 #[cfg(test)]

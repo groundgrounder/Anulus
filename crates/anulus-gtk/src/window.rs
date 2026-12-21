@@ -157,6 +157,7 @@ pub struct Window {
     active_session_context_popover: RefCell<Option<gtk4::Popover>>,
     settings_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
     settings_opening: Cell<bool>,
+    stats_window: RefCell<Option<crate::stats::StatsWindowRef>>,
     history_request_gen: Cell<u64>,
     history_request_in_flight: Cell<bool>,
     deferred_tree_render: Cell<bool>,
@@ -313,6 +314,7 @@ impl Window {
             active_session_context_popover: RefCell::new(None),
             settings_window: RefCell::new(None),
             settings_opening: Cell::new(false),
+            stats_window: RefCell::new(None),
             history_request_gen: Cell::new(0),
             history_request_in_flight: Cell::new(false),
             deferred_tree_render: Cell::new(false),
@@ -363,6 +365,7 @@ impl Window {
             move |_| {
                 window.stage.apply_theme();
                 window.editor.apply_theme();
+                window.apply_stats_theme();
             }
         ));
         window.widget.connect_destroy(glib::clone!(
@@ -370,6 +373,7 @@ impl Window {
             window,
             move |_| {
                 window.close_settings_window();
+                window.close_stats_window();
                 window.dismiss_session_context_popover();
                 if let Some(source) = window.refresh_source.borrow_mut().take() {
                     source.remove();
@@ -462,6 +466,50 @@ impl Window {
             .and_then(|weak| weak.upgrade());
         if let Some(win) = win {
             win.close();
+        }
+    }
+
+    pub fn open_stats_section(self: &Rc<Self>, section: crate::stats::StatsSection) {
+        crate::stats::open_section(self, section);
+    }
+
+    pub fn existing_stats_window(
+        &self,
+    ) -> Option<(adw::Window, Rc<crate::stats::StatsController>)> {
+        let existing = self
+            .stats_window
+            .borrow()
+            .as_ref()
+            .and_then(crate::stats::StatsWindowRef::upgrade);
+        if existing.is_none() {
+            *self.stats_window.borrow_mut() = None;
+        }
+        existing
+    }
+
+    pub fn set_stats_window(&self, handle: crate::stats::StatsWindowRef) {
+        *self.stats_window.borrow_mut() = Some(handle);
+    }
+
+    pub fn clear_stats_window(&self) {
+        *self.stats_window.borrow_mut() = None;
+    }
+
+    pub fn close_stats_window(&self) {
+        let win = self
+            .stats_window
+            .borrow_mut()
+            .take()
+            .and_then(|handle| handle.upgrade())
+            .map(|(win, _)| win);
+        if let Some(win) = win {
+            win.close();
+        }
+    }
+
+    pub fn apply_stats_theme(&self) {
+        if let Some((_, ctrl)) = self.existing_stats_window() {
+            ctrl.apply_theme();
         }
     }
 
@@ -613,6 +661,16 @@ impl Window {
     }
 
     #[cfg(test)]
+    pub fn test_stats_window(&self) -> Option<adw::Window> {
+        self.existing_stats_window().map(|(win, _)| win)
+    }
+
+    #[cfg(test)]
+    pub fn test_stats_controller(&self) -> Option<Rc<crate::stats::StatsController>> {
+        self.existing_stats_window().map(|(_, ctrl)| ctrl)
+    }
+
+    #[cfg(test)]
     pub fn test_parent_button(&self) -> &gtk4::Button {
         &self.parent
     }
@@ -707,6 +765,24 @@ impl Window {
     }
 
     fn attach(self: &Rc<Self>, app: &adw::Application) {
+        let stats_keys = gtk4::EventControllerKey::new();
+        stats_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        stats_keys.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, state| {
+                if let Some(section) = crate::stats::shortcut_section(key, state) {
+                    this.open_stats_section(section);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            }
+        ));
+        self.widget.add_controller(stats_keys);
+
         self.parent.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -905,6 +981,7 @@ impl Window {
         self.dismiss_history_popover();
         self.dismiss_session_context_popover();
         self.close_settings_window();
+        self.close_stats_window();
         self.editor.dismiss_context_popover();
         self.stage.teardown_after_flush();
         self.worker.call(
@@ -2293,6 +2370,7 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         self.close_settings_window();
+        self.close_stats_window();
     }
 }
 
