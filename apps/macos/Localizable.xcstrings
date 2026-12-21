@@ -989,6 +989,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "显示侧栏" } }
       }
     },
+    "menu.stats": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Statistics" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "统计" } }
+      }
+    },
     "new_session.engine": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Tool" } },
@@ -2141,10 +2147,22 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "展开会话" } }
       }
     },
-    "stats.column.counts": {
+    "stats.axis.first_pass": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "%@ · %@" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ · %@" } }
+        "en": { "stringUnit": { "state": "translated", "value": "First-pass Rate" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "一次通过率" } }
+      }
+    },
+    "stats.axis.median_duration": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Median Duration" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "中位耗时" } }
+      }
+    },
+    "stats.column.cache_hit": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cache Hit" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "缓存命中" } }
       }
     },
     "stats.column.duration": {
@@ -2159,16 +2177,28 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "分组" } }
       }
     },
+    "stats.column.host": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Host" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "主机" } }
+      }
+    },
+    "stats.column.median_duration": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Median" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "中位耗时" } }
+      }
+    },
     "stats.column.model": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Model" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "模型" } }
       }
     },
-    "stats.column.quality_counts": {
+    "stats.column.period": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Passed · Rework" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "通过 · 返工" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Period" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "时段" } }
       }
     },
     "stats.column.result": {
@@ -2177,16 +2207,22 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "结果" } }
       }
     },
-    "stats.column.route_model": {
+    "stats.column.runs": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Route · Model" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "路由 · 模型" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Runs" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行" } }
       }
     },
-    "stats.column.run_counts": {
+    "stats.column.samples": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Runs · Rework" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行 · 返工" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Samples" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "样本" } }
+      }
+    },
+    "stats.column.share": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Share" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "占比" } }
       }
     },
     "stats.column.task": {
@@ -2195,16 +2231,70 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "任务" } }
       }
     },
+    "stats.column.time": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Time" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "时间" } }
+      }
+    },
     "stats.column.token_share": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Token Share" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "Token 占比" } }
       }
     },
+    "stats.column.tokens": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tokens" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Token" } }
+      }
+    },
+    "stats.column.unit_cost": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unit Cost" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "综合均价" } }
+      }
+    },
+    "stats.column.workspace": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区" } }
+      }
+    },
+    "stats.cost.actual": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Actual" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "实付" } }
+      }
+    },
     "stats.cost.below_minimum": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "<$0.0001" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "<$0.0001" } }
+      }
+    },
+    "stats.cost.breakdown_tooltip": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Actual %@ · Estimated %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "实付 %@ · 估算 %@" } }
+      }
+    },
+    "stats.cost.estimated": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Est." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "估算" } }
+      }
+    },
+    "stats.cost.mixed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Mixed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "混合" } }
+      }
+    },
+    "stats.cost.per_million_value": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@/M" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@/M" } }
       }
     },
     "stats.duration.hours": {
@@ -2417,16 +2507,28 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区" } }
       }
     },
+    "stats.kpi.active_days": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Active Days" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "活跃天数" } }
+      }
+    },
+    "stats.kpi.brief_first_start": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "First-Start Rate" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "一次开工率" } }
+      }
+    },
+    "stats.kpi.brief_first_start_detail": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Delivered %@ · Gap blocked %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "交付 %@ · 缺口阻塞 %@" } }
+      }
+    },
     "stats.kpi.cache_hit": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "%@ cache hit" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ 缓存命中" } }
-      }
-    },
-    "stats.kpi.cost_duration": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Cost · Duration" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "费用 · 耗时" } }
       }
     },
     "stats.kpi.cost_per_million": {
@@ -2441,10 +2543,34 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "中位 %@ · P90 %@" } }
       }
     },
+    "stats.kpi.equivalent_cost": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Equivalent Cost" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "等效费用" } }
+      }
+    },
     "stats.kpi.first_pass": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "First-pass Rate" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "一次通过率" } }
+      }
+    },
+    "stats.kpi.longest_streak": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Longest Streak" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "最长连续" } }
+      }
+    },
+    "stats.kpi.night_share": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Night Share" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "夜间占比" } }
+      }
+    },
+    "stats.kpi.peak_day": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Peak Day" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "单日峰值" } }
       }
     },
     "stats.kpi.quality_counts": {
@@ -2467,14 +2593,32 @@
     },
     "stats.kpi.runs": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Runs · Delivered" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "总运行 · 交付" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Total Runs" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "总运行" } }
+      }
+    },
+    "stats.kpi.tech_rework_detail": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tech defects %@ · Spec rework %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "技术缺陷 %@ · 规范返工 %@" } }
       }
     },
     "stats.kpi.token_counts": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "In %@ · Cache %@ · Out %@" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "入 %@ · 缓存 %@ · 出 %@" } }
+      }
+    },
+    "stats.kpi.verify_intercept": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Intercept Rate" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "验收拦截率" } }
+      }
+    },
+    "stats.kpi.verify_intercept_detail": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Passed %@ · Rework %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "通过 %@ · 返工 %@" } }
       }
     },
     "stats.metric.cost": {
@@ -2511,6 +2655,114 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Tokens" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "Token 用量" } }
+      }
+    },
+    "stats.nav.overview": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Overview" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "总览" } }
+      }
+    },
+    "stats.nav.quality": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Quality" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "质量" } }
+      }
+    },
+    "stats.nav.rhythm": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Activity" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "节律" } }
+      }
+    },
+    "stats.nav.runs": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Runs" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "明细" } }
+      }
+    },
+    "stats.nav.usage": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Usage" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "用量" } }
+      }
+    },
+    "stats.outcome.blocked_failed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Halted" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "异常中止" } }
+      }
+    },
+    "stats.outcome.gap_blocked": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Gap Blocked" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "缺口阻塞" } }
+      }
+    },
+    "stats.outcome.passed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Passed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "一次通过" } }
+      }
+    },
+    "stats.outcome.spec_rework": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Spec Rework" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "规范返工" } }
+      }
+    },
+    "stats.outcome.tech_rework": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tech Rework" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "技术返工" } }
+      }
+    },
+    "stats.period.afternoon": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Afternoon (12–17)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "下午（12–17）" } }
+      }
+    },
+    "stats.period.evening": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Evening (18–23)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "晚间（18–23）" } }
+      }
+    },
+    "stats.period.late_night": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Late Night (00–05)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "深夜（00–05）" } }
+      }
+    },
+    "stats.period.morning": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Morning (06–11)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "上午（06–11）" } }
+      }
+    },
+    "stats.quadrant.fast_reliable": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Optimal" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "高效稳健" } }
+      }
+    },
+    "stats.quadrant.fast_risky": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Fast Risk" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "快速待验" } }
+      }
+    },
+    "stats.quadrant.slow_reliable": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Thorough" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "稳健偏慢" } }
+      }
+    },
+    "stats.quadrant.slow_risky": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Needs Tuning" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "低效待调" } }
       }
     },
     "stats.quality.review": {
@@ -2603,22 +2855,190 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "白名单缺口" } }
       }
     },
+    "stats.rhythm.days_value": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@ d" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ 天" } }
+      }
+    },
+    "stats.rhythm.night_window": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "19:00–04:59 · %@ runs" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "19:00–04:59 · %@ 次" } }
+      }
+    },
+    "stats.rhythm.runs_value": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@ runs" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ 次" } }
+      }
+    },
+    "stats.rhythm.streak_detail": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Consecutive active days" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "连续活跃自然日" } }
+      }
+    },
+    "stats.rhythm.total_runs_detail": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Total %@ runs" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "累计 %@ 次运行" } }
+      }
+    },
+    "stats.role.detail": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@ runs · %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ 次 · %@" } }
+      }
+    },
+    "stats.role.handoff": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Handoff" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跨区协作" } }
+      }
+    },
+    "stats.role.l3": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "L3 Execution" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "三级执行" } }
+      }
+    },
+    "stats.role.verify": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Verification" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "独立验收" } }
+      }
+    },
+    "stats.runs.count": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@ records" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ 条" } }
+      }
+    },
+    "stats.runs.filter.all": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "All" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "全部" } }
+      }
+    },
+    "stats.runs.filter.blocked": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Blocked" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "阻塞" } }
+      }
+    },
+    "stats.runs.filter.failed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Failed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "失败" } }
+      }
+    },
+    "stats.runs.filter.passed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Passed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "通过" } }
+      }
+    },
+    "stats.runs.filter.rework": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Rework" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "返工" } }
+      }
+    },
+    "stats.runs.filter_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Status" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "状态" } }
+      }
+    },
+    "stats.runs.no_summary": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No summary recorded" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无摘要记录" } }
+      }
+    },
+    "stats.runs.search_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Filter by task, workspace, host, model, or summary…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "筛选任务、工作区、主机、模型或摘要…" } }
+      }
+    },
     "stats.section.breakdown": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Breakdown" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "多维分解" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Usage Breakdown" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "分组用量" } }
+      }
+    },
+    "stats.section.efficiency_matrix": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Efficiency Matrix" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "效率可靠性分布" } }
+      }
+    },
+    "stats.section.host_distribution": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Host Distribution" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "主机分布" } }
+      }
+    },
+    "stats.section.hourly_activity": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Activity (by Hour)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "活跃分布（按小时）" } }
       }
     },
     "stats.section.l3_quality": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "L3 Quality by Verification Receipt" } },
+        "en": { "stringUnit": { "state": "translated", "value": "L3 Quality (by Verification Receipt)" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "L3 质量归因（按验收回执）" } }
       }
     },
-    "stats.section.recent_runs": {
+    "stats.section.model_comparison": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Recent Runs" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "近期运行记录" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Model Metrics" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "模型指标对照" } }
+      }
+    },
+    "stats.section.outcome_distribution": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Verification Outcomes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "验收去向" } }
+      }
+    },
+    "stats.section.period_summary": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Time-of-Day Summary" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "时段汇总" } }
+      }
+    },
+    "stats.section.role_share": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Role Share" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "角色占比" } }
+      }
+    },
+    "stats.section.token_composition": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Token Composition" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Token 构成" } }
+      }
+    },
+    "stats.section.usage_trend_daily": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Usage Trend (Daily)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "用量趋势（按日）" } }
+      }
+    },
+    "stats.section.usage_trend_weekly": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Usage Trend (Weekly)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "用量趋势（按周）" } }
+      }
+    },
+    "stats.section.weekday_activity": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Activity (by Weekday)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "活跃分布（按星期）" } }
       }
     },
     "stats.tab.engine": {
@@ -2657,6 +3077,36 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行统计" } }
       }
     },
+    "stats.token.cache_read": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cache Read" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "缓存读取" } }
+      }
+    },
+    "stats.token.cache_write": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cache Write" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "缓存写入" } }
+      }
+    },
+    "stats.token.input": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Input" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输入" } }
+      }
+    },
+    "stats.token.output": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Output" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输出" } }
+      }
+    },
+    "stats.token.reasoning": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reasoning" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "推理" } }
+      }
+    },
     "stats.tokens.billions": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "%@B" } },
@@ -2675,6 +3125,24 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@K" } }
       }
     },
+    "stats.trend.cost": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cost" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "费用" } }
+      }
+    },
+    "stats.trend.metric_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Trend Metric" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "趋势指标" } }
+      }
+    },
+    "stats.trend.tokens": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tokens" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Token" } }
+      }
+    },
     "stats.trial_badge": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Trial" } },
@@ -2691,6 +3159,48 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Unknown" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "未知" } }
+      }
+    },
+    "stats.weekday.fri": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Fri" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "周五" } }
+      }
+    },
+    "stats.weekday.mon": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Mon" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "周一" } }
+      }
+    },
+    "stats.weekday.sat": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Sat" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "周六" } }
+      }
+    },
+    "stats.weekday.sun": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Sun" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "周日" } }
+      }
+    },
+    "stats.weekday.thu": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Thu" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "周四" } }
+      }
+    },
+    "stats.weekday.tue": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Tue" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "周二" } }
+      }
+    },
+    "stats.weekday.wed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Wed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "周三" } }
       }
     },
     "status.approval": {

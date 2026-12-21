@@ -19,6 +19,10 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case settingsRouting = "settings-routing"
     case settingsRoutingVerify = "settings-routing-verify"
     case stats
+    case statsUsage = "stats-usage"
+    case statsQuality = "stats-quality"
+    case statsRhythm = "stats-rhythm"
+    case statsRuns = "stats-runs"
     case shellBrowse = "shell-browse"
     case shellScrolled = "shell-scrolled"
     case shellIncreasedContrast = "shell-increased-contrast"
