@@ -17145,7 +17145,7 @@ else
     run=2
     model_id="fresh-probe-2"
 fi
-printf '%s\n' "$run" > "$gate_dir/started-$run"
+printf '%s\n' "$$" > "$gate_dir/started-$run"
 while [ ! -f "$gate_dir/release-$run" ]; do
     sleep 0.04
 done
@@ -17286,11 +17286,16 @@ general = [{{ engine = "acp-mock" }}]
             gate_dir.join("started-2").exists()
         });
 
-        // 4. Release ONLY Probe 1: its stale callback must be completely discarded!
+        // 4. Release ONLY Probe 1: core invalidation cancels it and any stale callback is discarded.
+        let pid1 = fs::read_to_string(gate_dir.join("started-1"))
+            .unwrap()
+            .trim()
+            .to_owned();
         fs::write(gate_dir.join("release-1"), "go").unwrap();
         wait_until(|| {
             pump_gtk_for(Duration::from_millis(20));
             gate_dir.join("done-1").exists()
+                || !std::path::Path::new(&format!("/proc/{pid1}")).exists()
         });
         pump_gtk_for(Duration::from_millis(250));
         {
@@ -17509,6 +17514,587 @@ general = [{ engine = "codex-mock" }]
             assert!(distinct_id.has_css_class("settings-catalog-model-id"));
             assert!(distinct_id.has_css_class("monospace"));
             assert!(distinct_id.has_css_class("dim-label"));
+        }
+
+        if let Some(w) = handle.window() {
+            w.close();
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            handle.controller().is_none()
+        });
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        win.destroy();
+        pump_gtk_for(Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_03b_v3_reload_new_first_preserves_fresh_catalog_on_disk_and_reopen() {
+    use anulus_core::{AnulusHost, Config, EngineCatalogStore, orchestrator::HostOptions};
+    use settings::SettingsTestHandle;
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc, time::Duration};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1 = root.join("l1");
+        let data_dir = root.join("data");
+        let gate_dir = root.join("gate");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&l1).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&gate_dir).unwrap();
+
+        let mock_probe = root.join("gated_probe_new_first.sh");
+        fs::write(
+            &mock_probe,
+            r#"#!/bin/sh
+gate_dir="$1"
+if mkdir "$gate_dir/slot-1" 2>/dev/null; then
+    run=1
+    model_id="stale-probe-1"
+else
+    mkdir "$gate_dir/slot-2" 2>/dev/null || true
+    run=2
+    model_id="fresh-probe-2"
+fi
+printf '%s\n' "$$" > "$gate_dir/started-$run"
+while [ ! -f "$gate_dir/release-$run" ]; do
+    sleep 0.04
+done
+while IFS= read -r line; do
+    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"mock","version":"1.0"}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"probe-sess-%s","models":{"availableModels":[{"modelId":"%s","name":"%s"}],"currentModelId":"%s"},"configOptions":[]}}\n' "$id" "$run" "$model_id" "$model_id" "$model_id"
+            printf 'done\n' > "$gate_dir/done-$run"
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_probe).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_probe, perms).unwrap();
+
+        let config_path = root.join("config.toml");
+        let config_body = |confirm: bool| {
+            format!(
+                r#"
+confirm_before_dispatch = {confirm}
+
+[level1]
+id = "daily"
+path = "l1"
+
+[engines.acp-mock]
+program = "/bin/sh"
+protocol = "acp"
+enforce_landlock = false
+protocol_args = [{}, {}]
+
+[profiles]
+general = [{{ engine = "acp-mock" }}]
+"#,
+                serde_json::to_string(mock_probe.to_str().unwrap()).unwrap(),
+                serde_json::to_string(gate_dir.to_str().unwrap()).unwrap(),
+            )
+        };
+        fs::write(&config_path, config_body(false)).unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new("test-host", root.join("anulus"), root.join("skills"))
+            .with_data_dir(data_dir.clone());
+        let host = Arc::new(AnulusHost::new(cfg, options).unwrap());
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let worker = worker::Worker::new();
+        {
+            let h = host.clone();
+            let p = config_path.clone();
+            let ready = Rc::new(Cell::new(false));
+            worker.call(
+                move |state| {
+                    *state = worker::Backend::with_host(Some(h), p);
+                },
+                {
+                    let ready = ready.clone();
+                    move |()| ready.set(true)
+                },
+            );
+            wait_until(|| {
+                pump_gtk_for(Duration::from_millis(16));
+                ready.get()
+            });
+        }
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(640)
+            .build();
+        win.present();
+
+        let handle = SettingsTestHandle::open_full_with_host_and_extras(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            cfg.runtime_settings(),
+            cfg.configured_workspaces().clone(),
+            cfg.engines.clone(),
+            cfg.profiles.clone(),
+            cfg.profile_descriptions.clone(),
+            Vec::new(),
+            |_| {},
+            false,
+        );
+        pump_gtk_for(Duration::from_millis(40));
+
+        // 1. Start Probe 1 (held at gate 1).
+        let key_before_reload = {
+            let ctrl = handle.controller().unwrap();
+            ctrl.set_visible_page("tools");
+            let key = ctrl.find_key_by_id("acp-mock").unwrap();
+            ctrl.select_engine(key);
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.is_probing_selected_catalog());
+            key
+        };
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            gate_dir.join("started-1").exists()
+        });
+        let pid1 = fs::read_to_string(gate_dir.join("started-1"))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        // 2. Externally modify config.toml and reload settings from disk.
+        fs::write(&config_path, config_body(true)).unwrap();
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.reload_from_disk();
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            handle.controller().is_some_and(|c| {
+                c.confirm_active()
+                    && c.find_key_by_id("acp-mock") != Some(key_before_reload)
+                    && !c.is_probing_selected_catalog()
+            })
+        });
+
+        // 3. Start Probe 2 (held at gate 2).
+        {
+            let ctrl = handle.controller().unwrap();
+            let key = ctrl.find_key_by_id("acp-mock").unwrap();
+            ctrl.select_engine(key);
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.is_probing_selected_catalog());
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            gate_dir.join("started-2").exists()
+        });
+
+        // 4. Release Probe 2 FIRST so fresh-probe-2 completes and persists.
+        fs::write(gate_dir.join("release-2"), "go").unwrap();
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(25));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_probing_selected_catalog() && c.catalog_is_expanded())
+        });
+        {
+            let ctrl = handle.controller().unwrap();
+            let entry = ctrl.catalog_entry_for("acp-mock").unwrap();
+            assert_eq!(entry.models[0].id, "fresh-probe-2");
+        }
+        let disk_before_release1 =
+            fs::read_to_string(data_dir.join("engine_catalog.json")).unwrap();
+        assert!(disk_before_release1.contains("fresh-probe-2"));
+        assert!(!disk_before_release1.contains("stale-probe-1"));
+
+        // 5. Release Probe 1 AFTER Probe 2 has finished: disk, memory, and UI must keep fresh-probe-2.
+        fs::write(gate_dir.join("release-1"), "go").unwrap();
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            gate_dir.join("done-1").exists()
+                || !std::path::Path::new(&format!("/proc/{pid1}")).exists()
+        });
+        pump_gtk_for(Duration::from_millis(250));
+
+        {
+            let ctrl = handle.controller().unwrap();
+            let entry = ctrl.catalog_entry_for("acp-mock").unwrap();
+            assert_eq!(entry.models[0].id, "fresh-probe-2");
+        }
+        let disk_after_release1 = fs::read_to_string(data_dir.join("engine_catalog.json")).unwrap();
+        assert!(
+            disk_after_release1.contains("fresh-probe-2"),
+            "engine_catalog.json lost fresh-probe-2: {disk_after_release1}"
+        );
+        assert!(
+            !disk_after_release1.contains("stale-probe-1"),
+            "stale probe 1 overwrote engine_catalog.json: {disk_after_release1}"
+        );
+        let reopened_store = EngineCatalogStore::open(Some(&data_dir));
+        let filter = host.runtime_output_filter();
+        let disk_entry = reopened_store
+            .list(&filter)
+            .into_iter()
+            .find(|e| e.engine == "acp-mock")
+            .unwrap();
+        assert_eq!(disk_entry.models[0].id, "fresh-probe-2");
+
+        // 6. Close Settings and reopen from host cache: must strictly display fresh-probe-2.
+        if let Some(w) = handle.window() {
+            w.close();
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            handle.controller().is_none()
+        });
+
+        let cfg2 = Config::load(&config_path, &home).unwrap();
+        let reopened_handle = SettingsTestHandle::open_full_with_host_and_extras(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            cfg2.runtime_settings(),
+            cfg2.configured_workspaces().clone(),
+            cfg2.engines.clone(),
+            cfg2.profiles.clone(),
+            cfg2.profile_descriptions.clone(),
+            host.cached_engine_catalog(),
+            |_| {},
+            false,
+        );
+        pump_gtk_for(Duration::from_millis(40));
+        {
+            let ctrl = reopened_handle.controller().unwrap();
+            ctrl.set_visible_page("tools");
+            let key = ctrl.find_key_by_id("acp-mock").unwrap();
+            ctrl.select_engine(key);
+            let entry = ctrl.catalog_entry_for("acp-mock").unwrap();
+            assert_eq!(entry.models[0].id, "fresh-probe-2");
+            ctrl.toggle_catalog_expanded();
+            let mut labels = Vec::new();
+            collect_labels_in_widget(ctrl.catalog_body_widget().upcast_ref(), &mut labels);
+            assert!(labels.iter().any(|l| l.text() == "fresh-probe-2"));
+            assert!(labels.iter().all(|l| l.text() != "stale-probe-1"));
+        }
+
+        if let Some(w) = reopened_handle.window() {
+            w.close();
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            reopened_handle.controller().is_none()
+        });
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        win.destroy();
+        pump_gtk_for(Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_03b_v3_untouched_multiline_env_and_duplicate_unset_allow_direct_probe() {
+    use anulus_core::{AnulusHost, Config, orchestrator::HostOptions};
+    use i18n::{Key, text};
+    use settings::SettingsTestHandle;
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc, time::Duration};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1 = root.join("l1");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&l1).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let probe_log = root.join("probe.log");
+        let mock_probe = root.join("mock_env_probe.sh");
+        fs::write(
+            &mock_probe,
+            r#"#!/bin/sh
+log_path="$1"
+model_id="$2"
+printf 'invoked:%s\n' "$model_id" >> "$log_path"
+while IFS= read -r line; do
+    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"mock","version":"1.0"}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"probe-sess-%s","models":{"availableModels":[{"modelId":"%s","name":"%s"}],"currentModelId":"%s"},"configOptions":[]}}\n' "$id" "$model_id" "$model_id" "$model_id" "$model_id"
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_probe).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_probe, perms).unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[engines.multiline-env]
+program = "/bin/sh"
+protocol = "acp"
+enforce_landlock = false
+protocol_args = [{}, {}, "multiline-ok"]
+protocol_env = {{ VERIFY_TEST_VAR = "first\nsecond" }}
+
+[engines.dup-unset]
+program = "/bin/sh"
+protocol = "acp"
+enforce_landlock = false
+protocol_args = [{}, {}, "dup-unset-ok"]
+protocol_env_unset = ["VERIFY_TEST_VAR", "VERIFY_TEST_VAR"]
+
+[profiles]
+general = [{{ engine = "multiline-env" }}]
+"#,
+                serde_json::to_string(mock_probe.to_str().unwrap()).unwrap(),
+                serde_json::to_string(probe_log.to_str().unwrap()).unwrap(),
+                serde_json::to_string(mock_probe.to_str().unwrap()).unwrap(),
+                serde_json::to_string(probe_log.to_str().unwrap()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new("test-host", root.join("anulus"), root.join("skills"))
+            .with_data_dir(data_dir);
+        let host = Arc::new(AnulusHost::new(cfg, options).unwrap());
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let worker = worker::Worker::new();
+        {
+            let h = host.clone();
+            let p = config_path.clone();
+            let ready = Rc::new(Cell::new(false));
+            worker.call(
+                move |state| {
+                    *state = worker::Backend::with_host(Some(h), p);
+                },
+                {
+                    let ready = ready.clone();
+                    move |()| ready.set(true)
+                },
+            );
+            wait_until(|| {
+                pump_gtk_for(Duration::from_millis(16));
+                ready.get()
+            });
+        }
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(640)
+            .build();
+        win.present();
+
+        let handle = SettingsTestHandle::open_full_with_host_and_extras(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            cfg.runtime_settings(),
+            cfg.configured_workspaces().clone(),
+            cfg.engines.clone(),
+            cfg.profiles.clone(),
+            cfg.profile_descriptions.clone(),
+            Vec::new(),
+            |_| {},
+            false,
+        );
+        pump_gtk_for(Duration::from_millis(40));
+
+        // 1. Untouched multiline protocol_env engine must allow direct probe without save prompt.
+        let multiline_key = {
+            let ctrl = handle.controller().unwrap();
+            ctrl.set_visible_page("tools");
+            let key = ctrl.find_key_by_id("multiline-env").unwrap();
+            ctrl.select_engine(key);
+            let drafts = ctrl.drafts_snapshot();
+            let draft = drafts.iter().find(|d| d.key == key).unwrap();
+            assert!(draft.launch_config_matches_persisted());
+            assert_eq!(
+                draft.probeable_persisted_id(&drafts).as_deref(),
+                Some("multiline-env")
+            );
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.is_probing_selected_catalog());
+            assert!(!ctrl.catalog_error_visible());
+            key
+        };
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_probing_selected_catalog() && c.catalog_is_expanded())
+        });
+        {
+            let ctrl = handle.controller().unwrap();
+            assert!(!ctrl.catalog_error_visible());
+            let entry = ctrl.catalog_entry_for("multiline-env").unwrap();
+            assert_eq!(entry.models[0].id, "multiline-ok");
+            let log = fs::read_to_string(&probe_log).unwrap();
+            assert_eq!(
+                log.lines().filter(|l| *l == "invoked:multiline-ok").count(),
+                1
+            );
+
+            // Editing env_add_text or args_text on multiline-env must still block probe with zero RPC.
+            let orig_env = ctrl
+                .drafts_snapshot()
+                .into_iter()
+                .find(|d| d.key == multiline_key)
+                .unwrap()
+                .env_add_text;
+            ctrl.set_env_add_text(&format!("{orig_env}\nEXTRA=1"));
+            ctrl.probe_selected_engine_catalog();
+            assert!(!ctrl.is_probing_selected_catalog());
+            assert!(ctrl.catalog_error_visible());
+            assert_eq!(
+                ctrl.catalog_error_text(),
+                text(Key::SettingsCatalogSaveFirstHint)
+            );
+            let log_after_edit = fs::read_to_string(&probe_log).unwrap();
+            assert_eq!(
+                log_after_edit
+                    .lines()
+                    .filter(|l| *l == "invoked:multiline-ok")
+                    .count(),
+                1
+            );
+            ctrl.set_env_add_text(&orig_env);
+            ctrl.dismiss_selected_catalog_error();
+
+            let orig_args = ctrl
+                .drafts_snapshot()
+                .into_iter()
+                .find(|d| d.key == multiline_key)
+                .unwrap()
+                .args_text;
+            ctrl.set_args_text("--edited");
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.catalog_error_visible());
+            assert_eq!(
+                ctrl.catalog_error_text(),
+                text(Key::SettingsCatalogSaveFirstHint)
+            );
+            ctrl.set_args_text(&orig_args);
+            ctrl.dismiss_selected_catalog_error();
+        }
+
+        // 2. Untouched duplicate protocol_env_unset engine must allow direct probe without save prompt.
+        let dup_key = {
+            let ctrl = handle.controller().unwrap();
+            let key = ctrl.find_key_by_id("dup-unset").unwrap();
+            ctrl.select_engine(key);
+            let drafts = ctrl.drafts_snapshot();
+            let draft = drafts.iter().find(|d| d.key == key).unwrap();
+            assert!(draft.launch_config_matches_persisted());
+            assert_eq!(
+                draft.probeable_persisted_id(&drafts).as_deref(),
+                Some("dup-unset")
+            );
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.is_probing_selected_catalog());
+            assert!(!ctrl.catalog_error_visible());
+            key
+        };
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_probing_selected_catalog() && c.catalog_is_expanded())
+        });
+        {
+            let ctrl = handle.controller().unwrap();
+            assert!(!ctrl.catalog_error_visible());
+            let entry = ctrl.catalog_entry_for("dup-unset").unwrap();
+            assert_eq!(entry.models[0].id, "dup-unset-ok");
+            let log = fs::read_to_string(&probe_log).unwrap();
+            assert_eq!(
+                log.lines().filter(|l| *l == "invoked:dup-unset-ok").count(),
+                1
+            );
+
+            // Editing env_unset_text or program on dup-unset must still block probe with zero RPC.
+            let orig_unset = ctrl
+                .drafts_snapshot()
+                .into_iter()
+                .find(|d| d.key == dup_key)
+                .unwrap()
+                .env_unset_text;
+            ctrl.set_env_unset_text("VERIFY_TEST_VAR");
+            ctrl.probe_selected_engine_catalog();
+            assert!(!ctrl.is_probing_selected_catalog());
+            assert!(ctrl.catalog_error_visible());
+            assert_eq!(
+                ctrl.catalog_error_text(),
+                text(Key::SettingsCatalogSaveFirstHint)
+            );
+            let log_after_edit = fs::read_to_string(&probe_log).unwrap();
+            assert_eq!(
+                log_after_edit
+                    .lines()
+                    .filter(|l| *l == "invoked:dup-unset-ok")
+                    .count(),
+                1
+            );
+            ctrl.set_env_unset_text(&orig_unset);
+            ctrl.dismiss_selected_catalog_error();
+
+            ctrl.set_command_text("/usr/bin/env");
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.catalog_error_visible());
+            assert_eq!(
+                ctrl.catalog_error_text(),
+                text(Key::SettingsCatalogSaveFirstHint)
+            );
+            ctrl.set_command_text("/bin/sh");
+            ctrl.dismiss_selected_catalog_error();
         }
 
         if let Some(w) = handle.window() {

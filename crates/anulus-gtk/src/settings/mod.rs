@@ -20,12 +20,13 @@ use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use model::{
     CommandProbe, ConfigFingerprint, EngineDraft, EnginePreset, ExecutionWorkspaceDraft,
-    RouteCandidateDraft, RouteProfileDraft, RoutingSection, SettingsSaveError, SettingsSubmission,
-    SettingsTab, WorkspaceDraft, WorkspacesDraft, abbreviate_home_path, cached_models_for_engine,
-    cached_thought_levels_for_engine, classify_catalog_probe_error, classify_host_save_error,
-    filter_unconfigured_discovered, has_id_conflict, permission_option_label, permission_options,
-    probe_command_in_path, protocol_label, read_config_fingerprint, suggested_workspace_id_for_dir,
-    unique_engine_id, unique_profile_id, unique_workspace_id,
+    PersistedLaunchSnapshot, RouteCandidateDraft, RouteProfileDraft, RoutingSection,
+    SettingsSaveError, SettingsSubmission, SettingsTab, WorkspaceDraft, WorkspacesDraft,
+    abbreviate_home_path, cached_models_for_engine, cached_thought_levels_for_engine,
+    classify_catalog_probe_error, classify_host_save_error, filter_unconfigured_discovered,
+    has_id_conflict, permission_option_label, permission_options, probe_command_in_path,
+    protocol_label, read_config_fingerprint, suggested_workspace_id_for_dir, unique_engine_id,
+    unique_profile_id, unique_workspace_id,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -1075,6 +1076,11 @@ impl SettingsController {
             .set(self.probe_generation.get().wrapping_add(1));
         self.catalog_probe_generations.borrow_mut().clear();
         self.probing_drafts.borrow_mut().clear();
+        self.worker.post(|state| {
+            if let Ok(host) = state.host() {
+                host.invalidate_engine_catalog_probes();
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1459,6 +1465,9 @@ impl SettingsController {
             move |state| {
                 let fingerprint = read_config_fingerprint(&path);
                 let config = Config::load(&path, &home).map_err(|error| state.error(error))?;
+                if let Ok(host) = state.host() {
+                    host.invalidate_engine_catalog_probes();
+                }
                 Ok(SettingsSnapshot {
                     runtime: config.runtime_settings(),
                     workspaces: config.configured_workspaces().clone(),
@@ -1533,6 +1542,11 @@ impl SettingsController {
         self.probing_drafts.borrow_mut().clear();
         self.catalog_errors.borrow_mut().clear();
         self.catalog_probe_generations.borrow_mut().clear();
+        self.worker.post(|state| {
+            if let Ok(host) = state.host() {
+                host.invalidate_engine_catalog_probes();
+            }
+        });
         self.selected_key.set(drafts.first().map(|d| d.key));
         *self.drafts.borrow_mut() = drafts;
         self.selected_profile_key
@@ -3379,16 +3393,17 @@ impl SettingsController {
         self.save_btn.set_sensitive(false);
         self.clear_footer_error();
         let submission = self.submission();
-        let submitted_engines: BTreeMap<u64, (String, EngineConfig)> = submission
-            .drafts
-            .iter()
-            .filter_map(|draft| {
-                draft
-                    .to_engine_config()
-                    .ok()
-                    .map(|(id, cfg)| (draft.key, (id, cfg)))
-            })
-            .collect();
+        let submitted_engines: BTreeMap<u64, (String, EngineConfig, PersistedLaunchSnapshot)> =
+            submission
+                .drafts
+                .iter()
+                .filter_map(|draft| {
+                    draft
+                        .to_engine_config()
+                        .ok()
+                        .map(|(id, cfg)| (draft.key, (id, cfg, draft.launch_snapshot())))
+                })
+                .collect();
         let done = Box::new(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -3400,11 +3415,12 @@ impl SettingsController {
                         {
                             let mut drafts = this.drafts.borrow_mut();
                             for draft in drafts.iter_mut() {
-                                if let Some((saved_id, saved_cfg)) =
+                                if let Some((saved_id, saved_cfg, saved_snap)) =
                                     submitted_engines.get(&draft.key)
                                 {
                                     draft.persisted_id = Some(saved_id.clone());
                                     draft.base = saved_cfg.clone();
+                                    draft.initial_snapshot = Some(saved_snap.clone());
                                 }
                             }
                         }

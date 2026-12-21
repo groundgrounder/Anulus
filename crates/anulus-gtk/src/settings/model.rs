@@ -451,9 +451,19 @@ impl EnginePreset {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistedLaunchSnapshot {
+    pub protocol: ProtocolKind,
+    pub program: String,
+    pub args_text: String,
+    pub env_add_text: String,
+    pub env_unset_text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EngineDraft {
     pub key: u64,
     pub persisted_id: Option<String>,
+    pub initial_snapshot: Option<PersistedLaunchSnapshot>,
     pub id: String,
     pub protocol: ProtocolKind,
     pub program: String,
@@ -485,9 +495,17 @@ impl EngineDraft {
             .collect::<Vec<_>>()
             .join("\n");
         let env_unset_text = config.protocol_env_unset.join("\n");
+        let initial_snapshot = persisted_id.as_ref().map(|_| PersistedLaunchSnapshot {
+            protocol,
+            program: program.clone(),
+            args_text: args_text.clone(),
+            env_add_text: env_add_text.clone(),
+            env_unset_text: env_unset_text.clone(),
+        });
         Self {
             key,
             persisted_id,
+            initial_snapshot,
             id,
             protocol,
             program,
@@ -497,6 +515,16 @@ impl EngineDraft {
             env_add_text,
             env_unset_text,
             base: config,
+        }
+    }
+
+    pub fn launch_snapshot(&self) -> PersistedLaunchSnapshot {
+        PersistedLaunchSnapshot {
+            protocol: self.protocol,
+            program: self.program.clone(),
+            args_text: self.args_text.clone(),
+            env_add_text: self.env_add_text.clone(),
+            env_unset_text: self.env_unset_text.clone(),
         }
     }
 
@@ -541,19 +569,57 @@ impl EngineDraft {
         let Some(persisted) = self.owned_persisted_id() else {
             return false;
         };
-        let Ok((id, candidate)) = self.to_engine_config() else {
+        if !is_valid_engine_id(persisted) {
             return false;
-        };
+        }
+        let snap = self.initial_snapshot.as_ref();
+
         let base_protocol = self
             .base
             .resolve_protocol(persisted)
             .unwrap_or(ProtocolKind::Acp);
-        id == persisted
-            && self.protocol == base_protocol
-            && candidate.program == self.base.program.trim()
-            && candidate.protocol_args == self.base.protocol_args
-            && candidate.protocol_env == self.base.protocol_env
-            && candidate.protocol_env_unset == self.base.protocol_env_unset
+        let protocol_matches =
+            snap.is_some_and(|s| self.protocol == s.protocol) || self.protocol == base_protocol;
+        if !protocol_matches {
+            return false;
+        }
+
+        let program_matches = snap.is_some_and(|s| self.program == s.program) || {
+            let trimmed = self.program.trim();
+            !trimmed.is_empty() && !trimmed.contains('\0') && trimmed == self.base.program.trim()
+        };
+        if !program_matches {
+            return false;
+        }
+
+        let args_matches = snap.is_some_and(|s| self.args_text == s.args_text) || {
+            let parsed = if self.args_text.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                shell_words::split(&self.args_text)
+            };
+            parsed.is_ok_and(|args| {
+                !args.iter().any(|arg| arg.contains('\0')) && args == self.base.protocol_args
+            })
+        };
+        if !args_matches {
+            return false;
+        }
+
+        let env_add_matches = snap.is_some_and(|s| self.env_add_text == s.env_add_text)
+            || parse_env_add(&self.env_add_text).is_ok_and(|env| env == self.base.protocol_env);
+        if !env_add_matches {
+            return false;
+        }
+
+        let env_unset_matches = snap.is_some_and(|s| self.env_unset_text == s.env_unset_text)
+            || parse_env_unset(&self.env_unset_text)
+                .is_ok_and(|unset| unset == self.base.protocol_env_unset);
+        if !env_unset_matches {
+            return false;
+        }
+
+        true
     }
 
     pub fn probeable_persisted_id(&self, drafts: &[EngineDraft]) -> Option<String> {
