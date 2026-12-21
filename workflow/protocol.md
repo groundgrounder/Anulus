@@ -126,7 +126,9 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 ```
 > 底层可观测性口径：`model`、`engine_session_id` 与 `usage` 一律由结构化协议适配器从真实回合事件流中提取（缺失时置 `null`，严禁根据请求参数、展示名、环境变量或 provider 猜测填充）；`usage` 保留缓存读写与推理 token 原始细项，并将引擎估算费用（`cost_estimated: true`）与真实账单区分记录，不影响核心耗时与返工质量统计。
 
-**事件类型 `event`**：`dispatched` | `replied` | `aborted` | `delivered` | `gap_blocked` | `external_blocked` | `verify_started` | `verify_passed` | `verify_rework` | `needs_human` | `human_signed_off` | `light_done` | `manual_override` | `handoff_started` | `handoff_delivered` | `handoff_escalated` | `failed`。
+**事件类型 `event`**：`dispatched` | `replied` | `aborted` | `delivered` | `gap_blocked` | `external_blocked` | `verify_started` | `verify_passed` | `verify_rework` | `needs_human` | `human_signed_off` | `light_done` | `manual_override` | `handoff_started` | `handoff_delivered` | `handoff_escalated` | `failed` | `interactive_turn`。
+
+宿主在 `L1` 或 `L2_INTERACTIVE` 会话的回合结束时自动追加 `interactive_turn`，条件是引擎上报了真实的回合用量。每条事件独立计入 Token、费用、耗时、角色占比、节律和明细。`task_id` 取会话 ID，`job_id`、`profile` 和 `summary` 留空。任务派生状态、派发运行数、质量指标和试跑样本数均跳过此事件。该事件只接受宿主自动记录。
 
 **任务派生状态**（结合 `runs/*.jsonl` 最新事件与当前活跃结构化会话）：
 - 无事件 → `待执行`

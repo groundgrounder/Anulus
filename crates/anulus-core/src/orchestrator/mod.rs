@@ -15,7 +15,10 @@ pub use overview::{
 pub use receipts::UndeliveredReceipt;
 use receipts::{AckReceipt, ReceiptCaller, ReceiptStore};
 pub use status::read_configured_ledgers;
-use structured::{CatalogRecorder, HistorySession, ProtocolLaunch, ProtocolSession, SessionChange};
+use structured::{
+    CatalogRecorder, HistorySession, InteractiveTurnRecorder, ProtocolLaunch, ProtocolSession,
+    SessionChange,
+};
 pub use structured::{
     HostSessionEvent, ProtocolSessionOverview, QueuedUserTurn, SessionExit, TurnOrigin,
 };
@@ -233,6 +236,31 @@ impl RuntimeOutputFilter {
         .flatten()
         {
             self.scrub(field);
+        }
+    }
+
+    fn scrub_ledger_event(&self, event: &mut Event) {
+        for text in [
+            &mut event.job_id,
+            &mut event.batch_id,
+            &mut event.parent_job_id,
+            &mut event.session_id,
+            &mut event.engine_session_id,
+            &mut event.engine,
+            &mut event.model,
+            &mut event.model_family,
+            &mut event.profile,
+            &mut event.artifact_version,
+            &mut event.summary,
+        ]
+        .into_iter()
+        .flatten()
+        .chain([&mut event.event_id, &mut event.task_id, &mut event.host])
+        {
+            self.scrub(text);
+        }
+        if let Some(report) = &event.report_path {
+            event.report_path = Some(self.text(report.to_string_lossy().into()).into());
         }
     }
 
@@ -511,7 +539,7 @@ impl AnulusHost {
             receipt_callers: BTreeMap::new(),
             receipts,
             diagnostics: BTreeMap::new(),
-            ledger_cache: Mutex::new(status::LedgerCache::default()),
+            ledger_cache: Arc::default(),
             checkout_rollbacks: Vec::new(),
         }));
         let weak = Arc::downgrade(&state);
@@ -1032,7 +1060,7 @@ struct State {
     receipt_callers: BTreeMap<String, ReceiptCaller>,
     receipts: ReceiptStore,
     diagnostics: BTreeMap<String, String>,
-    ledger_cache: Mutex<status::LedgerCache>,
+    ledger_cache: Arc<Mutex<status::LedgerCache>>,
     checkout_rollbacks: Vec<git::WorktreeCreation>,
 }
 
@@ -1193,11 +1221,18 @@ impl State {
             engine: stack.engine.clone(),
             store: self.catalog.clone(),
         });
+        let interactive_recorder =
+            if job.is_none() && matches!(role, Role::L1 | Role::L2Interactive) {
+                InteractiveTurnRecorder::new(self, &launch)
+            } else {
+                None
+            };
         let protocol = ProtocolSession::spawn(
             self.agent_runtime.clone(),
             protocol_launch,
             history_recorder,
             catalog_recorder,
+            interactive_recorder,
             self.output_filter.clone(),
         )?;
         if let Some(history) = &self.history
@@ -1494,34 +1529,7 @@ impl State {
             .resolve_ledger_path(workspace, &self.options.host)
             .map_err(HostError::operation)?;
         let mut event = event.clone();
-        for text in [
-            &mut event.job_id,
-            &mut event.batch_id,
-            &mut event.parent_job_id,
-            &mut event.session_id,
-            &mut event.engine_session_id,
-            &mut event.engine,
-            &mut event.model,
-            &mut event.model_family,
-            &mut event.profile,
-            &mut event.artifact_version,
-            &mut event.summary,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self.output_filter.scrub(text);
-        }
-        for text in [&mut event.event_id, &mut event.task_id, &mut event.host] {
-            self.output_filter.scrub(text);
-        }
-        if let Some(report) = &event.report_path {
-            event.report_path = Some(
-                self.output_filter
-                    .text(report.to_string_lossy().into())
-                    .into(),
-            );
-        }
+        self.output_filter.scrub_ledger_event(&mut event);
         crate::ledger::append_event(&path, &event).map_err(HostError::operation)?;
         self.ledger_cache.lock().unwrap().invalidate(&path);
         Ok(())

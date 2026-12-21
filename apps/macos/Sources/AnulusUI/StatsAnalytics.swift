@@ -26,6 +26,8 @@ public struct StatsTokenCompositionSlice: Equatable, Identifiable, Sendable {
 }
 
 public enum StatsRoleKind: String, CaseIterable, Identifiable, Sendable {
+    case l1
+    case l2
     case l3
     case verify
     case handoff
@@ -396,6 +398,8 @@ public enum StatsAnalytics {
 
     public nonisolated static func roleKind(for event: EventKindInfo) -> StatsRoleKind {
         switch event {
+        case .interactiveTurn:
+            return .l2
         case .verifyStarted, .verifyPassed, .verifyRework, .needsHuman:
             return .verify
         case .handoffStarted, .handoffDelivered, .handoffEscalated:
@@ -407,10 +411,16 @@ public enum StatsAnalytics {
     }
 
     public nonisolated static func roleKind(for run: StatsRunInfo) -> StatsRoleKind {
-        if (run.latestEvent == .failed || run.latestEvent == .aborted),
-           let profile = run.profile?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           profile.hasPrefix("verify") {
-            return .verify
+        switch run.latestEvent {
+        case .interactiveTurn:
+            return run.role == .l1 ? .l1 : .l2
+        case .failed, .aborted:
+            if run.role == .l2Handoff { return .handoff }
+            if run.role == .verify { return .verify }
+            let profile = run.profile?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if profile?.hasPrefix("verify") == true { return .verify }
+        default:
+            break
         }
         return roleKind(for: run.latestEvent)
     }
@@ -491,7 +501,7 @@ public enum StatsAnalytics {
             case .externalBlocked, .failed, .aborted, .handoffEscalated:
                 counts[.blockedOrFailed, default: 0] += 1
             case .dispatched, .replied, .delivered, .verifyStarted, .handoffStarted,
-                 .handoffDelivered, .humanSignedOff, .lightDone, .manualOverride:
+                 .handoffDelivered, .humanSignedOff, .lightDone, .manualOverride, .interactiveTurn:
                 break
             }
         }
@@ -618,9 +628,10 @@ public enum StatsAnalytics {
     // MARK: - 3. Quality: Efficacy KPIs & Four-Quadrant Matrix
 
     public nonisolated static func qualitySummary(from report: StatsReportInfo) -> StatsQualitySummary {
-        let deliveredFromRuns = report.runs.filter { $0.latestEvent == .delivered }.count
-        let gapBlockedCount = report.runs.filter { $0.latestEvent == .gapBlocked }.count
-        let deliveredCount = report.runs.isEmpty ? Int(report.overall.deliveries) : deliveredFromRuns
+        let runs = report.runs.filter { $0.latestEvent != .interactiveTurn }
+        let deliveredFromRuns = runs.filter { $0.latestEvent == .delivered }.count
+        let gapBlockedCount = runs.filter { $0.latestEvent == .gapBlocked }.count
+        let deliveredCount = runs.isEmpty ? Int(report.overall.deliveries) : deliveredFromRuns
         let startDenom = deliveredCount + gapBlockedCount
         let briefFirstStartRate: Double? = startDenom > 0
             ? Double(deliveredCount) / Double(startDenom)
@@ -629,22 +640,22 @@ public enum StatsAnalytics {
         let hasOverallVerify = report.overall.verifyPassed > 0 || report.overall.verifyRework > 0
         let verifyPassed: UInt64 = hasOverallVerify
             ? report.overall.verifyPassed
-            : UInt64(report.runs.filter { $0.latestEvent == .verifyPassed || $0.latestEvent == .needsHuman }.count)
+            : UInt64(runs.filter { $0.latestEvent == .verifyPassed || $0.latestEvent == .needsHuman }.count)
         let verifyRework: UInt64 = hasOverallVerify
             ? report.overall.verifyRework
-            : UInt64(report.runs.filter { $0.latestEvent == .verifyRework }.count)
+            : UInt64(runs.filter { $0.latestEvent == .verifyRework }.count)
         let verifyDenom = verifyPassed + verifyRework
         let verifyInterceptRate: Double? = verifyDenom > 0
             ? Double(verifyRework) / Double(verifyDenom)
             : nil
 
-        let runsVerifyRework = UInt64(report.runs.filter { $0.latestEvent == .verifyRework }.count)
-        let runsTechBug = UInt64(report.runs.filter {
+        let runsVerifyRework = UInt64(runs.filter { $0.latestEvent == .verifyRework }.count)
+        let runsTechBug = UInt64(runs.filter {
             $0.latestEvent == .verifyRework && $0.reasonCode == .techBug
         }.count)
 
         let techBugCount: UInt64
-        if !report.runs.isEmpty && (!hasOverallVerify || runsVerifyRework == verifyRework) {
+        if !runs.isEmpty && (!hasOverallVerify || runsVerifyRework == verifyRework) {
             techBugCount = min(runsTechBug, verifyRework)
         } else if let overallRate = report.overall.techBugReworkRate, overallRate.isFinite, verifyDenom > 0 {
             let inferred = UInt64(max(0.0, (overallRate * Double(verifyDenom)).rounded()))
@@ -684,9 +695,7 @@ public enum StatsAnalytics {
 
         var l3RunsByKey: [FamilyModelKey: [StatsRunInfo]] = [:]
         for run in report.runs {
-            // `EventKind::Delivered` is uniquely emitted by `Role::L3` (aligned with
-            // `crates/anulus-core/src/stats.rs`), preventing failed/aborted VERIFY runs
-            // from leaking into L3 efficiency metrics when `StatsRunInfo` carries no role.
+            // Efficiency uses L3 deliveries that can be linked to a verification outcome.
             guard run.latestEvent == .delivered else { continue }
             let key = FamilyModelKey(
                 family: run.modelFamily ?? "unknown",
@@ -979,6 +988,8 @@ public enum StatsAnalytics {
         switch filter {
         case .all:
             return true
+        case .interactive:
+            return event == .interactiveTurn
         case .passed:
             switch event {
             case .delivered, .verifyPassed, .needsHuman, .handoffDelivered,

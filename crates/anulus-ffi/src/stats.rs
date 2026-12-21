@@ -1,4 +1,4 @@
-use crate::{AnulusFfiError, LedgerUsageInfo, settings::mapped_enum};
+use crate::{AnulusFfiError, LedgerUsageInfo, RoleInfo, settings::mapped_enum};
 use anulus_core::{
     EventKind, ReasonCode, StatsFilter,
     ledger::Timestamp,
@@ -66,7 +66,8 @@ mapped_enum!(
     HandoffStarted,
     HandoffDelivered,
     HandoffEscalated,
-    Failed
+    Failed,
+    InteractiveTurn
 );
 mapped_enum!(
     ReasonCodeInfo,
@@ -281,6 +282,7 @@ pub struct StatsRunInfo {
     pub event_id: String,
     pub ts: String,
     pub latest_event: EventKindInfo,
+    pub role: RoleInfo,
     pub engine: Option<String>,
     pub model: Option<String>,
     pub model_family: Option<String>,
@@ -302,6 +304,7 @@ impl From<Run> for StatsRunInfo {
             event_id: value.event_id,
             ts: value.ts.to_rfc3339(),
             latest_event: value.latest_event.into(),
+            role: value.role.into(),
             engine: value.engine,
             model: value.model,
             model_family: value.model_family,

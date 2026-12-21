@@ -1064,6 +1064,23 @@ fn single_dispatch_is_nonblocking_and_accounts_after_final_usage() {
         "fixed\n"
     );
     assert!(!fixture.root().join("checkout/write-must-fail").exists());
+    let (_, events) = fixture
+        .host()
+        .subscribe_session_events(&fixture.parent)
+        .unwrap();
+    for turn in 0..2 {
+        fixture
+            .host()
+            .submit_turn(&fixture.parent, format!("interactive turn {turn}"))
+            .unwrap();
+        loop {
+            if let HostSessionEvent::Agent(AgentEvent::TurnFinished { .. }) =
+                events.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                break;
+            }
+        }
+    }
     let stats = Command::new(BIN)
         .arg("stats")
         .arg(fixture.root().join("config.toml"))
@@ -1077,7 +1094,41 @@ fn single_dispatch_is_nonblocking_and_accounts_after_final_usage() {
     );
     let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
     assert_eq!(stats["overall"]["total_runs"], 2);
-    assert_eq!(stats["overall"]["tokens"]["cache_write"], 2);
+    let runs = stats["runs"].as_array().unwrap();
+    let interactive = runs
+        .iter()
+        .filter(|run| run["latest_event"] == "interactive_turn")
+        .collect::<Vec<_>>();
+    assert!(interactive.len() >= 2);
+    assert!(interactive.iter().all(|run| {
+        run["role"] == "L2_INTERACTIVE"
+            && run["task_id"] == fixture.parent
+            && run["usage"]["input_tokens"] == 10
+            && run["usage"]["cache_write_tokens"] == 1
+    }));
+    assert_eq!(
+        stats["overall"]["tokens"]["cache_write"],
+        2 + interactive.len()
+    );
+    assert_eq!(
+        stats["overall"]["tokens"]["input"],
+        20 + 10 * interactive.len()
+    );
+    let rejected = Command::new(BIN)
+        .arg("record")
+        .arg(fixture.root().join("config.toml"))
+        .args([
+            "--workspace",
+            "area",
+            "--task",
+            "SINGLE",
+            "--event",
+            "interactive_turn",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("only be recorded by the host"));
 }
 
 #[test]

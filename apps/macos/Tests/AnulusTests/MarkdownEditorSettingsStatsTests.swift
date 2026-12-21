@@ -2680,6 +2680,66 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(StatsAnalytics.roleBreakdown(from: zeroHandoffRuns).first(where: { $0.role == .handoff })?.runCount == 0)
     }
 
+    @Test("The five role rows and interactive filter fit both stats window sizes in English and Chinese")
+    func interactiveStatsFitBothWindowSizes() async throws {
+        defer { L10n.resetConfigurationForTesting() }
+        let showcase = SnapshotRunner.makeShowcaseStatsReport()
+        for (language, recognitionLanguage) in [("en", "en-US"), ("zh-Hans", "zh-Hans")] {
+            L10n.configure(language: language)
+            let store = StatsStore(host: nil, knownWorkspaces: showcase.workspaces)
+            store.seedOfflineShowcase(report: showcase.report, workspaces: showcase.workspaces, hosts: showcase.hosts)
+            let controller = StatsWindowController()
+            defer { controller.teardown() }
+            controller.present(store: store, autoLoad: false, colorScheme: .light)
+            let window = try #require(controller.window)
+
+            func renderedText() throws -> [(text: String, bounds: CGRect)] {
+                let view = try #require(window.contentView)
+                let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                let capture = try #require(bitmap.cgImage)
+                let request = VNRecognizeTextRequest()
+                request.recognitionLanguages = [recognitionLanguage]
+                request.usesLanguageCorrection = false
+                try VNImageRequestHandler(cgImage: capture).perform([request])
+                return (request.results ?? []).compactMap { observation in
+                    observation.topCandidates(1).first.map { ($0.string, observation.boundingBox) }
+                }
+            }
+
+            for size in [StatsWindowController.defaultSize, StatsWindowController.minimumSize] {
+                window.setContentSize(size)
+                store.selectedSection = .overview
+                await pumpTestWindow(window)
+                let overview = try renderedText()
+                let roleLabels = [
+                    L10n.string("stats.role.l1"), L10n.string("stats.role.l2"), L10n.string("stats.role.l3"),
+                    L10n.string("stats.role.verify"), L10n.string("stats.role.handoff"),
+                ]
+                let roleRows = try roleLabels.map { label in
+                    try #require(overview.first { $0.bounds.minX > 0.55 && $0.text.hasPrefix(label) })
+                }
+                for (top, bottom) in zip(roleRows, roleRows.dropFirst()) {
+                    #expect(top.bounds.minY > bottom.bounds.maxY)
+                }
+
+                store.selectedSection = .runs
+                store.runsStatusFilter = .interactive
+                store.runsSearchText = "sess_"
+                window.makeFirstResponder(nil)
+                await pumpTestWindow(window)
+                let runs = try renderedText()
+                let filterLabel = L10n.string("stats.runs.filter.interactive")
+                let filter = try #require(runs.first { $0.text.contains(filterLabel) })
+                let query = try #require(runs.first { $0.text.contains("sess_") && $0.bounds.minX > 0.5 })
+                let countText = L10n.format("stats.runs.count", "4")
+                let count = try #require(runs.first { $0.text.replacingOccurrences(of: " ", with: "") == countText.replacingOccurrences(of: " ", with: "") })
+                #expect(filter.bounds.maxX < query.bounds.minX && query.bounds.maxX < count.bounds.minX)
+                #expect(abs(filter.bounds.midY - count.bounds.midY) < 0.02)
+            }
+        }
+    }
+
     @Test("Efficiency chart places faster durations to the right and zero at the right edge")
     func efficiencyChartReversesDuration() {
         let fastDuration = 90.0
@@ -2752,6 +2812,7 @@ struct MarkdownEditorSettingsStatsTests {
                 eventId: id,
                 ts: ts,
                 latestEvent: event,
+                role: .l3,
                 engine: engine,
                 model: model,
                 modelFamily: family,
@@ -2969,6 +3030,7 @@ struct MarkdownEditorSettingsStatsTests {
             _ ts: String,
             host: String = "sample-host",
             event: EventKindInfo = .delivered,
+            role: RoleInfo = .l3,
             reason: ReasonCodeInfo? = .ok,
             model: String? = "shared",
             family: String? = "A",
@@ -2987,6 +3049,7 @@ struct MarkdownEditorSettingsStatsTests {
                 eventId: id,
                 ts: ts,
                 latestEvent: event,
+                role: role,
                 engine: "sample",
                 model: model,
                 modelFamily: family,
@@ -3240,9 +3303,14 @@ struct MarkdownEditorSettingsStatsTests {
         // Role breakdown classifies failed/aborted runs with a verify* profile into .verify while keeping general compatible.
         let verifyProfileFailed = makeRun("vf", eventDate, event: .failed, reason: .envIssue, profile: "verify_light")
         let generalProfileFailed = makeRun("gf", eventDate, event: .failed, reason: .envIssue, profile: "general")
-        let roleSlices = StatsAnalytics.roleBreakdown(from: [verifyProfileFailed, generalProfileFailed])
-        #expect(roleSlices.first(where: { $0.role == .verify })?.runCount == 1)
+        let verifyRoleAborted = makeRun("va", eventDate, event: .aborted, role: .verify)
+        let handoffRoleFailed = makeRun("hf", eventDate, event: .failed, role: .l2Handoff)
+        let roleSlices = StatsAnalytics.roleBreakdown(from: [
+            verifyProfileFailed, generalProfileFailed, verifyRoleAborted, handoffRoleFailed,
+        ])
+        #expect(roleSlices.first(where: { $0.role == .verify })?.runCount == 2)
         #expect(roleSlices.first(where: { $0.role == .l3 })?.runCount == 1)
+        #expect(roleSlices.first(where: { $0.role == .handoff })?.runCount == 1)
 
         // 5. Token composition splits non-reasoning text output (output - reasoning) from reasoning without double counting,
         // matches StatsFormatter.totalTokens exactly when reasoning <= output, and clamps to 0 when reasoning > output.
@@ -3276,15 +3344,36 @@ struct MarkdownEditorSettingsStatsTests {
 
         // 6. Showcase stats report derives every dimension from a single runs source of truth and matches ring denominator.
         let showcase = SnapshotRunner.makeShowcaseStatsReport().report
-        let runTotal = UInt64(showcase.runs.count)
+        let dispatched = showcase.runs.filter { $0.latestEvent != .interactiveTurn }
+        let runTotal = UInt64(dispatched.count)
         #expect(runTotal == 49)
+        #expect(showcase.runs.count == 53)
         #expect(showcase.overall.totalRuns == runTotal)
         #expect(showcase.byModelFamily.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
         #expect(showcase.byModel.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
         #expect(showcase.byEngine.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
         #expect(showcase.byProfile.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
         #expect(showcase.byWorkspace.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
-        #expect(UInt64(StatsAnalytics.roleBreakdown(from: showcase.runs).reduce(0) { $0 + $1.runCount }) == runTotal)
+        let showcaseRoles = StatsAnalytics.roleBreakdown(from: showcase.runs)
+        #expect(showcaseRoles.map(\.role) == [.l1, .l2, .l3, .verify, .handoff])
+        #expect(showcaseRoles[0].runCount == 2 && showcaseRoles[0].tokens > 0)
+        #expect(showcaseRoles[1].runCount == 2 && showcaseRoles[1].tokens > 0)
+        #expect(showcaseRoles.reduce(0) { $0 + $1.runCount } == showcase.runs.count)
+        #expect(StatsAnalytics.outcomeBreakdown(from: showcase.runs) == StatsAnalytics.outcomeBreakdown(from: dispatched))
+        let dispatchReport = StatsReportInfo(
+            overall: showcase.overall, byModelFamily: showcase.byModelFamily, byModel: showcase.byModel,
+            byEngine: showcase.byEngine, byProfile: showcase.byProfile, byWorkspace: showcase.byWorkspace,
+            runs: dispatched, l3AttributedQuality: showcase.l3AttributedQuality
+        )
+        #expect(StatsAnalytics.qualitySummary(from: showcase) == StatsAnalytics.qualitySummary(from: dispatchReport))
+        #expect(StatsAnalytics.efficiencyMatrix(from: showcase) == StatsAnalytics.efficiencyMatrix(from: dispatchReport))
+        let interactive = StatsAnalytics.filteredRuns(from: showcase.runs, status: .interactive, searchText: "")
+        #expect(interactive.count == 4)
+        #expect(interactive.allSatisfy { $0.latestEvent == .interactiveTurn && $0.jobId == nil })
+        #expect(StatsRunStatusFilter.allCases.filter {
+            StatsAnalytics.matchesStatusFilter(.interactiveTurn, filter: $0)
+        } == [.all, .interactive])
+        #expect(showcase.byModel.first { $0.name == "alpha-mini" }?.isTrial == true)
         #expect(showcase.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.verifyPassed } == showcase.overall.verifyPassed)
         #expect(showcase.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.verifyRework } == showcase.overall.verifyRework)
         let showcaseQuality = StatsAnalytics.qualitySummary(from: showcase)
@@ -3293,9 +3382,12 @@ struct MarkdownEditorSettingsStatsTests {
         let showcaseComposition = StatsAnalytics.tokenComposition(from: showcase.overall.tokens)
         #expect(showcaseComposition.allSatisfy { $0.tokens > 0 })
         #expect(abs(showcaseComposition.reduce(0.0) { $0 + $1.tokens } - StatsFormatter.totalTokens(showcase.overall.tokens)) < 0.0001)
-        #expect(abs(showcaseComposition.reduce(0.0) { $0 + $1.tokens } - 2_733_000_000.0) < 0.0001)
-        #expect(abs((showcaseComposition.first { $0.kind == .output }?.tokens ?? -1) - 32_034_700.0) < 0.0001)
-        #expect(abs((showcaseComposition.first { $0.kind == .reasoning }?.tokens ?? -1) - 16_251_300.0) < 0.0001)
+        #expect(showcaseComposition.reduce(0.0) { $0 + $1.tokens } == 2_733_641_000.0)
+        #expect(showcaseRoles.reduce(0.0) { $0 + $1.tokens } == StatsFormatter.totalTokens(showcase.overall.tokens))
+        let output = showcase.runs.reduce(UInt64(0)) { $0 + ($1.usage?.outputTokens ?? 0) }
+        let reasoning = showcase.runs.reduce(UInt64(0)) { $0 + ($1.usage?.reasoningTokens ?? 0) }
+        #expect(showcaseComposition.first { $0.kind == .output }?.tokens == Double(output - reasoning))
+        #expect(showcaseComposition.first { $0.kind == .reasoning }?.tokens == Double(reasoning))
         #expect(StatsFormatter.formatPercent(showcaseComposition.first { $0.kind == .cacheRead }?.share) == "88.4%")
         #expect(StatsAnalytics.efficiencyMatrix(from: showcase).plottedPoints.count == 5)
     }

@@ -24,13 +24,14 @@ const METRIC_COLUMNS: [&str; 21] = [
     "estimated_cost_samples",
     "cache_hit_rate",
 ];
-const DETAILS_COLUMNS: [&str; 10] = [
+const DETAILS_COLUMNS: [&str; 11] = [
     "workspace",
     "host",
     "task_id",
     "job_id",
     "timestamp",
     "event",
+    "role",
     "engine",
     "model",
     "profile",
@@ -89,6 +90,7 @@ pub fn export_csv(report: &StatsReport) -> Result<String, csv::Error> {
                 run.job_id.clone().unwrap_or_default(),
                 run.ts.to_rfc3339(),
                 event.to_owned(),
+                run.role.as_str().to_owned(),
                 run.engine.clone().unwrap_or_default(),
                 run.model.clone().unwrap_or_default(),
                 run.profile.clone().unwrap_or_default(),

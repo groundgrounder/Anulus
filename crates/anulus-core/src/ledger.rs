@@ -50,6 +50,7 @@ pub enum EventKind {
     HandoffDelivered,
     HandoffEscalated,
     Failed,
+    InteractiveTurn,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -207,6 +208,11 @@ pub fn append_cli_event(
         |message| io_at(&project.path)(io::Error::new(io::ErrorKind::InvalidInput, message));
     if !identifier(&event.task_id) {
         return Err(invalid("invalid task ID"));
+    }
+    if event.event == EventKind::InteractiveTurn {
+        return Err(invalid(
+            "interactive turns can only be recorded by the host",
+        ));
     }
     if event
         .usage

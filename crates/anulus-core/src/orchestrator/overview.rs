@@ -687,6 +687,7 @@ impl State {
             let known: BTreeSet<_> = planned.iter().map(|(_, _, task)| task.id.clone()).collect();
             let other: BTreeSet<_> = events
                 .iter()
+                .filter(|row| row.event.event != EventKind::InteractiveTurn)
                 .map(|row| &row.event.task_id)
                 .chain(workspace_jobs.clone().map(|job| &job.task))
                 .filter(|id| !known.contains(*id))

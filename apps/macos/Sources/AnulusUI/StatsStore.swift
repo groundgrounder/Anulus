@@ -13,6 +13,7 @@ public enum StatsSection: String, CaseIterable, Identifiable, Sendable {
 
 public enum StatsRunStatusFilter: String, CaseIterable, Identifiable, Sendable {
     case all
+    case interactive
     case passed
     case rework
     case blocked
@@ -206,6 +207,7 @@ public enum StatsFormatter {
         case .handoffDelivered: return L10n.string("stats.event.handoff_delivered")
         case .handoffEscalated: return L10n.string("stats.event.handoff_escalated")
         case .failed: return L10n.string("stats.event.failed")
+        case .interactiveTurn: return L10n.string("stats.event.interactive_turn")
         }
     }
 

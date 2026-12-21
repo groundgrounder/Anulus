@@ -416,6 +416,31 @@ struct AnulusCoreSmokeTests {
     }
 
     @Test
+    func readsInteractiveTurnRolesAndUsageThroughSwiftBinding() throws {
+        let fixture = try HostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let runs = fixture.root.appending(path: "\(HostFixture.workspace)/runs")
+        try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true)
+        let rows = ["L1", "L2_INTERACTIVE"].enumerated().map { index, role in
+            #"{"ts":"2026-01-01T00:00:0\#(index)Z","event_id":"turn-\#(index)","host":"swift-test","task_id":"sess-fixture","role":"\#(role)","event":"interactive_turn","duration_sec":4,"usage":{"input_tokens":20,"cache_read_tokens":0}}"#
+        }
+        try (rows.joined(separator: "\n") + "\n").write(
+            to: runs.appending(path: "interactive.jsonl"), atomically: true, encoding: .utf8
+        )
+        let report = try host.statsReport(workspace: HostFixture.workspace, hostFilter: "swift-test")
+        #expect(report.runs.map(\.role) == [.l1, .l2Interactive])
+        #expect(report.runs.map(\.latestEvent) == [.interactiveTurn, .interactiveTurn])
+        #expect(report.runs.map { $0.usage?.cacheReadTokens } == [0, 0])
+        #expect(report.overall.tokens.input == "40")
+        #expect(report.overall.meanDurationSec == 4)
+        #expect(report.overall.totalRuns == 0)
+        let csv = try host.exportStats(format: .csv, workspace: HostFixture.workspace, hostFilter: "swift-test")
+        #expect(csv.contains("interactive_turn,L2_INTERACTIVE"))
+    }
+
+    @Test
     func filtersStatisticsAndScrubsBriefVersionThroughSwiftBinding() throws {
         let fixture = try HostFixture()
         let hiddenVersion = "v123456789"

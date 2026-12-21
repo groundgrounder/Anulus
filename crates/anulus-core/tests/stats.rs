@@ -170,6 +170,120 @@ fn check_sums(report: &StatsReport) {
 }
 
 #[test]
+fn interactive_turns_add_usage_without_changing_dispatch_metrics() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rows = fixture(temp.path());
+    let baseline = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    for (index, role, cache) in [(7, Role::L1, 0), (8, Role::L2Interactive, 5)] {
+        let mut turn = event(
+            &format!("e-{index:02}"),
+            &format!("2026-05-12T10:00:0{index}Z"),
+            EventKind::InteractiveTurn,
+        );
+        turn.role = role;
+        turn.task_id = "sess-fixture".into();
+        turn.model = Some("family-b-new".into());
+        turn.model_family = Some("family-b".into());
+        turn.engine = Some("engine-b".into());
+        turn.duration_sec = Some(100);
+        turn.reason_code = Some(ReasonCode::EnvIssue);
+        turn.usage = Some(Usage {
+            input_tokens: Some(25),
+            output_tokens: Some(8),
+            cache_read_tokens: Some(cache),
+            cache_write_tokens: Some(3),
+            reasoning_tokens: Some(2),
+            cost_usd: Some(0.125),
+            cost_estimated: false,
+        });
+        rows.push(ScopedEvent {
+            workspace: "docs".into(),
+            event: turn,
+        });
+    }
+    let report = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let metrics = &report.overall;
+    assert_eq!(report.runs.len(), baseline.runs.len() + 2);
+    assert_eq!(report.l3_attributed_quality, baseline.l3_attributed_quality);
+    assert_eq!(metrics.total_runs, baseline.overall.total_runs);
+    assert_eq!(metrics.deliveries, baseline.overall.deliveries);
+    assert_eq!(metrics.verify_passed, baseline.overall.verify_passed);
+    assert_eq!(metrics.verify_rework, baseline.overall.verify_rework);
+    assert_eq!(metrics.rework_rate, baseline.overall.rework_rate);
+    assert_eq!(
+        metrics.tech_bug_rework_rate,
+        baseline.overall.tech_bug_rework_rate
+    );
+    assert_eq!(metrics.failures, baseline.overall.failures);
+    assert_eq!(metrics.env_issues, baseline.overall.env_issues);
+    assert_eq!(metrics.reason_codes, baseline.overall.reason_codes);
+    assert_eq!(metrics.tokens.input, baseline.overall.tokens.input + 50);
+    assert_eq!(metrics.tokens.output, baseline.overall.tokens.output + 16);
+    assert_eq!(
+        metrics.tokens.cache_read,
+        baseline.overall.tokens.cache_read + 5
+    );
+    assert_eq!(
+        metrics.tokens.cache_write,
+        baseline.overall.tokens.cache_write + 6
+    );
+    assert_eq!(
+        metrics.tokens.reasoning,
+        baseline.overall.tokens.reasoning + 4
+    );
+    assert_eq!(metrics.cache_hit_rate, Some(26.0 / 292.0));
+    assert_eq!(
+        metrics.cost.actual_usd,
+        baseline.overall.cost.actual_usd + 0.25
+    );
+    assert_eq!(
+        metrics.cost.actual_samples,
+        baseline.overall.cost.actual_samples + 2
+    );
+    assert_eq!(
+        metrics.cost.estimated_usd,
+        baseline.overall.cost.estimated_usd
+    );
+    assert_eq!(
+        metrics.cost.estimated_samples,
+        baseline.overall.cost.estimated_samples
+    );
+    assert_eq!(metrics.mean_duration_sec, Some(51.25));
+    assert_eq!(metrics.median_duration_sec, Some(45.0));
+    assert_eq!(metrics.p90_duration_sec, Some(100));
+    let trial = report
+        .by_model
+        .iter()
+        .find(|row| row.name.as_deref() == Some("family-b-new"))
+        .unwrap();
+    assert!(trial.is_trial);
+    assert_eq!(trial.metrics.total_runs, 2);
+    assert_eq!(trial.metrics.tokens.input, 160);
+    check_sums(&report);
+
+    let json = export_json(&report).unwrap();
+    let csv = export_csv(&report).unwrap();
+    let markdown = export_markdown(&report);
+    let exported: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let last = exported["runs"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "L2_INTERACTIVE");
+    let mut reader = csv::Reader::from_reader(csv.as_bytes());
+    let role_column = reader
+        .headers()
+        .unwrap()
+        .iter()
+        .position(|name| name == "role")
+        .unwrap();
+    let last = reader.records().last().unwrap().unwrap();
+    assert_eq!(&last[role_column], "L2_INTERACTIVE");
+    rows.reverse();
+    let reversed = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    assert_eq!(export_json(&reversed).unwrap(), json);
+    assert_eq!(export_csv(&reversed).unwrap(), csv);
+    assert_eq!(export_markdown(&reversed), markdown);
+}
+
+#[test]
 fn calculates_quality_latency_tokens_cost_and_all_groupings() {
     let temp = tempfile::tempdir().unwrap();
     let rows = fixture(temp.path());

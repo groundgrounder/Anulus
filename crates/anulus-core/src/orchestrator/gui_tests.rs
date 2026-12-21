@@ -63,6 +63,13 @@ for raw in sys.stdin:
         }}), flush=True)
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
+        if text == "no-usage":
+            reply(frame, {"stopReason": "end_turn", "usage": {"inputTokens": 0, "cachedReadTokens": 0}})
+            continue
+        if text == "interactive-usage":
+            reply(frame, {"stopReason": "end_turn", "modelId": "gpt-" + os.environ.get("FIXTURE_API_KEY", "mock"),
+                          "usage": {"inputTokens": 7, "outputTokens": 3, "cachedReadTokens": 0}})
+            continue
         if scratch_records and env.get("ANULUS_JOB_ID") and text.startswith("[ANULUS START]"):
             threading.Thread(target=finish_scratch_turn,
                              args=(frame, record.with_suffix(".release")), daemon=True).start()
@@ -284,6 +291,112 @@ fn gui_atomic_event_subscription_replays_history_and_streams_turns() {
         .map(|index| format!("{index:04}:{}\n", "x".repeat(16)))
         .collect::<String>();
     assert_eq!(collected, format!("{expected}END-BURST"));
+}
+
+#[test]
+fn interactive_usage_is_available_on_completion_without_creating_tasks() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let secret = "fixture-interactive-key";
+    let mut engines = host.configured_engines();
+    engines
+        .get_mut("mock")
+        .unwrap()
+        .protocol_env
+        .insert("FIXTURE_API_KEY".into(), secret.into());
+    host.update_settings_and_engines(host.runtime_settings(), engines, None)
+        .unwrap();
+    let l1 = host
+        .open_session(SessionRequest::new(Role::L1, "root", "general"))
+        .unwrap();
+
+    let filter = crate::StatsFilter::default();
+    assert!(host.stats_report(&filter).unwrap().runs.is_empty());
+    let before = host.overview_status().unwrap();
+    for (session, role, workspace) in [
+        (&fixture.parent, Role::L2Interactive, "area"),
+        (&l1, Role::L1, "root"),
+    ] {
+        let (_, events) = host.subscribe_session_events(session).unwrap();
+        for prompt in ["no-usage", "interactive-usage", "interactive-usage"] {
+            host.submit_turn(session, prompt.into()).unwrap();
+            loop {
+                if let HostSessionEvent::Agent(AgentEvent::TurnFinished { .. }) =
+                    events.recv_timeout(Duration::from_secs(5)).unwrap()
+                {
+                    break;
+                }
+            }
+        }
+        let report = host.stats_report(&filter).unwrap();
+        let runs = report
+            .runs
+            .iter()
+            .filter(|run| run.task_id == *session)
+            .collect::<Vec<_>>();
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            assert_eq!(run.workspace, workspace);
+            assert_eq!(run.latest_event, EventKind::InteractiveTurn);
+            assert_eq!(run.role, role);
+            assert_eq!(run.job_id, None);
+            assert_eq!(run.profile, None);
+            assert_eq!(run.summary, None);
+            assert!(run.duration_sec.is_some());
+            assert_eq!(run.usage.as_ref().unwrap().input_tokens, Some(7));
+            assert_eq!(run.usage.as_ref().unwrap().output_tokens, Some(3));
+            assert_eq!(run.usage.as_ref().unwrap().cache_read_tokens, Some(0));
+        }
+    }
+    let shard = fixture.root.path().join("root/runs/sample.jsonl");
+    let raw = fs::read_to_string(&shard).unwrap();
+    assert!(!raw.contains(secret));
+    assert!(!raw.contains("interactive-usage"));
+    for record in raw.lines() {
+        let event: Event = serde_json::from_str(record).unwrap();
+        assert_eq!(event.session_id.as_deref(), Some(l1.as_str()));
+        assert_eq!(
+            event.engine_session_id.as_deref(),
+            Some("engine-[redacted]")
+        );
+        assert_eq!(event.model.as_deref(), Some("gpt-[redacted]"));
+        assert_eq!(event.model_family.as_deref(), Some("gpt"));
+    }
+    let report = host.stats_report(&filter).unwrap();
+    assert_eq!(report.overall.total_runs, 0);
+    assert_eq!(report.overall.tokens.input, 28);
+    assert_eq!(report.overall.cache_hit_rate, Some(0.0));
+    let after = host.overview_status().unwrap();
+    let task_states = |overview: HostOverview| {
+        overview
+            .tasks
+            .into_iter()
+            .map(|task| ((task.workspace, task.task_id), task.derived))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(task_states(after), task_states(before));
+
+    let result = State::call(
+        &host.state,
+        &caller(&fixture),
+        Tool::AnulusRecordEvent,
+        json!({"task_id":"TASK", "event":"interactive_turn"}),
+    );
+    assert_ne!(result["ok"], true);
+
+    // An unwritable append still lets the engine finish and publish the turn.
+    fs::write(&shard, "interrupted write").unwrap();
+    let (_, events) = host.subscribe_session_events(&l1).unwrap();
+    host.submit_turn(&l1, "interactive-usage".into()).unwrap();
+    loop {
+        if let HostSessionEvent::Agent(AgentEvent::TurnFinished { status, .. }) =
+            events.recv_timeout(Duration::from_secs(5)).unwrap()
+        {
+            assert_eq!(status, TurnStatus::Completed);
+            break;
+        }
+    }
+    assert_eq!(fs::read_to_string(shard).unwrap(), "interrupted write");
 }
 
 #[test]

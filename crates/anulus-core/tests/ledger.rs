@@ -14,6 +14,44 @@ use std::{fs, sync::Barrier, thread};
 const TIME: &str = "2026-05-12T08:00:00Z";
 
 #[test]
+fn interactive_turns_do_not_participate_in_task_state() {
+    use anulus_core::ledger::PlanTask;
+    let task = PlanTask {
+        id: "TASK-1".into(),
+        ..PlanTask::default()
+    };
+    let scoped = |event| ScopedEvent {
+        workspace: "app".into(),
+        event,
+    };
+    let mut delivered = event("delivered", TIME, EventKind::Delivered);
+    delivered.brief_version = Some(BriefVersion::FIRST);
+    let mut turn = event("turn", "2026-05-12T08:00:01Z", EventKind::InteractiveTurn);
+    turn.role = EventKind::InteractiveTurn.default_record_role();
+    turn.brief_version = Some("v9".parse().unwrap());
+    assert_eq!(turn.role, Role::L2Interactive);
+    assert_eq!(
+        serde_json::to_value(&turn).unwrap()["event"],
+        "interactive_turn"
+    );
+    let expected = derive_task_state("app", &task, &[scoped(delivered.clone())], &[]);
+    assert_eq!(expected.pending_verify_version, Some(BriefVersion::FIRST));
+    assert_eq!(
+        derive_task_state(
+            "app",
+            &task,
+            &[scoped(delivered), scoped(turn.clone())],
+            &[]
+        ),
+        expected
+    );
+    assert_eq!(
+        derive_task_state("app", &task, &[scoped(turn)], &[]),
+        derive_task_state("app", &task, &[], &[])
+    );
+}
+
+#[test]
 fn loads_legacy_and_v2_plan_without_writing_and_tolerates_missing_fields() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("plan.yaml");

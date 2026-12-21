@@ -422,6 +422,7 @@ pub fn localize_event_kind(kind: EventKind) -> (Key, &'static str) {
         EventKind::HandoffDelivered => (Key::StatsEventHandoffDelivered, "ok"),
         EventKind::HandoffEscalated => (Key::StatsEventHandoffEscalated, "warn"),
         EventKind::Failed => (Key::StatsEventFailed, "danger"),
+        EventKind::InteractiveTurn => (Key::StatsEventInteractiveTurn, "neutral"),
     }
 }
 

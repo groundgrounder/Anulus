@@ -896,6 +896,70 @@ pub(super) struct CatalogRecorder {
     pub store: Arc<EngineCatalogStore>,
 }
 
+pub(super) struct InteractiveTurnRecorder {
+    ledger_path: PathBuf,
+    workspace_root: PathBuf,
+    ledger_cache: Arc<Mutex<status::LedgerCache>>,
+    host: String,
+    session_id: String,
+    role: Role,
+    engine: String,
+    family_rules: Vec<crate::routing::FamilyRule>,
+}
+
+impl InteractiveTurnRecorder {
+    pub(super) fn new(state: &State, launch: &SessionLaunch<'_>) -> Option<Self> {
+        Some(Self {
+            ledger_path: state
+                .config
+                .resolve_ledger_path(launch.workspace, &state.options.host)
+                .ok()?,
+            workspace_root: state.config.project(launch.workspace).ok()?.path.clone(),
+            ledger_cache: state.ledger_cache.clone(),
+            host: state.options.host.clone(),
+            session_id: launch.id.into(),
+            role: launch.role,
+            engine: launch.stack.engine.clone(),
+            family_rules: state.config.family_rules.clone(),
+        })
+    }
+
+    fn event(&self, view: &SessionView, usage: Usage, duration: Duration) -> Option<Event> {
+        let mut event = Event::new(
+            self.host.clone(),
+            self.session_id.clone(),
+            self.role,
+            EventKind::InteractiveTurn,
+        )
+        .ok()?;
+        event.session_id = Some(self.session_id.clone());
+        event.engine_session_id = view.observed.engine_session_id.clone();
+        event.engine = Some(self.engine.clone());
+        event.model = view.observed.model.clone();
+        event.model_family = event
+            .model
+            .as_deref()
+            .map(|model| classify_model_family(Some(model), None, None, &self.family_rules));
+        event.duration_sec = Some(duration.as_secs());
+        event.usage = Some(usage);
+        view.output_filter.scrub_ledger_event(&mut event);
+        Some(event)
+    }
+
+    fn append(&self, event: &Event) {
+        // The workspace or ledger may have changed since the session opened.
+        if resolve_under(&self.workspace_root, &self.ledger_path)
+            .is_ok_and(|path| path == self.ledger_path)
+            && crate::ledger::append_event(&self.ledger_path, event).is_ok()
+        {
+            self.ledger_cache
+                .lock()
+                .unwrap()
+                .invalidate(&self.ledger_path);
+        }
+    }
+}
+
 impl HistorySession {
     fn record(
         &self,
@@ -942,6 +1006,7 @@ impl ProtocolSession {
         mut launch: ProtocolLaunch,
         history: Option<HistorySession>,
         catalog: Option<CatalogRecorder>,
+        interactive: Option<InteractiveTurnRecorder>,
         output_filter: Arc<RuntimeOutputFilter>,
     ) -> Result<Self> {
         let permission_mode = launch.config.permission_mode;
@@ -999,6 +1064,7 @@ impl ProtocolSession {
                         &shared,
                         history.as_ref(),
                         catalog.as_ref(),
+                        interactive.as_ref(),
                     ),
                     Err(error) => fail_start(&shared, history.as_ref(), error),
                 }
@@ -1316,12 +1382,61 @@ fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exi
     view.subscribers.clear();
 }
 
+struct ActiveTurn {
+    id: TurnId,
+    accounting: Option<TurnAccounting>,
+}
+
+struct TurnAccounting {
+    started: Instant,
+    baseline: Usage,
+    reported_cache_read: bool,
+}
+
+impl TurnAccounting {
+    fn new(usage: &UsageAccumulator) -> Self {
+        Self {
+            started: Instant::now(),
+            baseline: usage.total().unwrap_or_default(),
+            reported_cache_read: false,
+        }
+    }
+
+    fn delta(&self, after: &Usage) -> Option<Usage> {
+        let delta = |after: Option<u64>, before: Option<u64>| {
+            let value = after?.saturating_sub(before.unwrap_or(0));
+            (value > 0).then_some(value)
+        };
+        let cost_usd = after
+            .cost_usd
+            .map(|after| after - self.baseline.cost_usd.unwrap_or(0.0))
+            .filter(|value| value.is_finite() && *value > 1e-12);
+        let mut usage = Usage {
+            input_tokens: delta(after.input_tokens, self.baseline.input_tokens),
+            output_tokens: delta(after.output_tokens, self.baseline.output_tokens),
+            cache_read_tokens: delta(after.cache_read_tokens, self.baseline.cache_read_tokens),
+            cache_write_tokens: delta(after.cache_write_tokens, self.baseline.cache_write_tokens),
+            reasoning_tokens: delta(after.reasoning_tokens, self.baseline.reasoning_tokens),
+            cost_usd,
+            cost_estimated: false,
+        };
+        if usage == Usage::default() {
+            return None;
+        }
+        if self.reported_cache_read {
+            usage.cache_read_tokens = usage.cache_read_tokens.or(Some(0));
+        }
+        Some(usage)
+    }
+}
+
 fn drain_handle_events(
     handle: &SessionHandle,
     view: &Mutex<SessionView>,
     history: Option<&HistorySession>,
     catalog: Option<&CatalogRecorder>,
-    active: &mut Option<TurnId>,
+    interactive: Option<&InteractiveTurnRecorder>,
+    active: &mut Option<ActiveTurn>,
     usage: &mut UsageAccumulator,
 ) -> bool {
     loop {
@@ -1355,6 +1470,7 @@ fn drain_handle_events(
         let view_mutex = view;
         let mut view = view_mutex.lock().unwrap();
         let mut catalog_update: Option<(SessionControls, Arc<RuntimeOutputFilter>)> = None;
+        let mut interactive_event = None;
         if let HostSessionEvent::Agent(event) = &event {
             match event {
                 AgentEvent::Ready {
@@ -1435,6 +1551,16 @@ fn drain_handle_events(
                 } => {
                     usage.update(*turn, update.clone());
                     view.observed.usage = usage.total();
+                    if let Some(active) = active.as_mut()
+                        && let Some(accounting) = active.accounting.as_mut()
+                    {
+                        if turn.is_none() {
+                            // An idle update can already be queued when submit returns.
+                            accounting.baseline = view.observed.usage.clone().unwrap_or_default();
+                        } else if *turn == Some(active.id) {
+                            accounting.reported_cache_read |= update.cache_read.is_some();
+                        }
+                    }
                 }
                 AgentEvent::TurnStarted { .. } => {
                     view.last_turn_text.clear();
@@ -1452,7 +1578,7 @@ fn drain_handle_events(
                     if !view.closing {
                         view.state = handle.state();
                     }
-                    *active = None;
+                    let finished = active.take();
                     view.active = false;
                     view.active_turn = None;
                     if let Some(model) = resolved_model {
@@ -1461,6 +1587,19 @@ fn drain_handle_events(
                     if let Some(update) = update {
                         usage.update(Some(*turn), update.clone());
                         view.observed.usage = usage.total();
+                    }
+                    if let Some(recorder) = interactive
+                        && let Some(finished) = finished.filter(|active| active.id == *turn)
+                        && let Some(mut accounting) = finished.accounting
+                        && let Some(after) = &view.observed.usage
+                    {
+                        accounting.reported_cache_read |= update
+                            .as_ref()
+                            .is_some_and(|update| update.cache_read.is_some());
+                        if let Some(delta) = accounting.delta(after) {
+                            interactive_event =
+                                recorder.event(&view, delta, accounting.started.elapsed());
+                        }
                     }
                 }
                 _ => {}
@@ -1473,6 +1612,11 @@ fn drain_handle_events(
                 .record_if_changed(&recorder.engine, &controls, &filter);
             view = view_mutex.lock().unwrap();
         }
+        if let (Some(recorder), Some(event)) = (interactive, interactive_event) {
+            drop(view);
+            recorder.append(&event);
+            view = view_mutex.lock().unwrap();
+        }
         view.publish(event);
     }
 }
@@ -1483,13 +1627,22 @@ fn run_session(
     view: &Mutex<SessionView>,
     history: Option<&HistorySession>,
     catalog: Option<&CatalogRecorder>,
+    interactive: Option<&InteractiveTurnRecorder>,
 ) {
     let mut active = None;
     let mut usage = UsageAccumulator::default();
     let mut command = None;
     let mut closing = false;
     loop {
-        if drain_handle_events(&handle, view, history, catalog, &mut active, &mut usage) {
+        if drain_handle_events(
+            &handle,
+            view,
+            history,
+            catalog,
+            interactive,
+            &mut active,
+            &mut usage,
+        ) {
             return;
         }
         {
@@ -1527,6 +1680,7 @@ fn run_session(
                         view,
                         history,
                         catalog,
+                        interactive,
                         &mut active,
                         &mut usage,
                     );
@@ -1542,12 +1696,14 @@ fn run_session(
                     }
                     continue;
                 }
-                Control::Cancel => active.map_or(Ok(()), |turn| handle.cancel(turn)),
+                Control::Cancel => active
+                    .as_ref()
+                    .map_or(Ok(()), |turn| handle.cancel(turn.id)),
                 Control::Decide(id, decision) => handle.decide(id, decision),
                 Control::Close { cancel } => {
                     closing = true;
-                    if cancel && let Some(turn) = active {
-                        let _ = handle.cancel(turn);
+                    if cancel && let Some(turn) = &active {
+                        let _ = handle.cancel(turn.id);
                     }
                     handle.close()
                 }
@@ -1569,7 +1725,10 @@ fn run_session(
                 extra_context: item.extra_context.clone(),
             }) {
                 Ok(turn) => {
-                    active = Some(turn);
+                    active = Some(ActiveTurn {
+                        id: turn,
+                        accounting: interactive.map(|_| TurnAccounting::new(&usage)),
+                    });
                     let event = HostSessionEvent::TurnSubmitted {
                         turn,
                         text: item.text,
@@ -1914,6 +2073,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn turn_accounting_differences_session_snapshots_and_mixed_scopes() {
+        use anulus_agent::ReportedCost;
+        let amount = |amount| ReportedCost {
+            amount,
+            currency: "USD".into(),
+            scope: UsageScope::Session,
+        };
+        let empty = |scope| TurnUsage {
+            input: None,
+            output: None,
+            cache_read: None,
+            cache_write: None,
+            reasoning: None,
+            total: None,
+            cost: None,
+            scope,
+        };
+        let mut usage = UsageAccumulator::default();
+        // A resumed session has both a cumulative snapshot and historical cost.
+        usage.update(
+            None,
+            TurnUsage {
+                input: Some(1000),
+                output: Some(200),
+                cache_read: Some(500),
+                cost: Some(amount(2.0)),
+                ..empty(UsageScope::Session)
+            },
+        );
+        let mut accounting = TurnAccounting::new(&usage);
+        let turn = Some(TurnId(1));
+        for (last, cumulative, output) in [(17, 1017, 204), (3, 1020, 206)] {
+            usage.update(
+                turn,
+                TurnUsage {
+                    input: Some(last),
+                    cache_write: Some(4),
+                    ..empty(UsageScope::Turn)
+                },
+            );
+            usage.update(
+                turn,
+                TurnUsage {
+                    input: Some(cumulative),
+                    output: Some(output),
+                    cache_read: Some(500),
+                    cost: Some(amount(2.25)),
+                    ..empty(UsageScope::Session)
+                },
+            );
+            accounting.reported_cache_read = true;
+        }
+        usage.update(
+            turn,
+            TurnUsage {
+                input: Some(99),
+                cache_write: Some(4),
+                reasoning: Some(2),
+                ..empty(UsageScope::Unspecified)
+            },
+        );
+        let total = usage.total().unwrap();
+        assert_eq!(
+            accounting.delta(&total),
+            Some(Usage {
+                input_tokens: Some(20),
+                output_tokens: Some(6),
+                cache_read_tokens: Some(0),
+                cache_write_tokens: Some(4),
+                reasoning_tokens: Some(2),
+                cost_usd: Some(0.25),
+                cost_estimated: false,
+            })
+        );
+
+        let mut next = TurnAccounting::new(&usage);
+        next.reported_cache_read = true;
+        let no_usage = Usage {
+            input_tokens: Some(1019),
+            cost_usd: Some(2.25 + 1e-13),
+            ..total.clone()
+        };
+        assert_eq!(next.delta(&total), None);
+        assert_eq!(next.delta(&no_usage), None);
+        let without_cache_report = TurnAccounting::new(&usage);
+        assert_eq!(
+            without_cache_report.delta(&Usage {
+                cost_usd: Some(2.5),
+                ..total
+            }),
+            Some(Usage {
+                cost_usd: Some(0.25),
+                ..Usage::default()
+            })
+        );
+    }
+
+    #[test]
     fn orphan_job_temp_sweep_respects_locks_age_and_directory_names() {
         use std::os::unix::fs::symlink;
 
@@ -2215,7 +2472,7 @@ mod tests {
             path_env: None,
             job_temp_id: None,
         };
-        ProtocolSession::spawn(runtime, launch, None, None, Arc::default()).unwrap()
+        ProtocolSession::spawn(runtime, launch, None, None, None, Arc::default()).unwrap()
     }
 
     #[test]

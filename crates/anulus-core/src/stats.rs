@@ -5,6 +5,7 @@ mod export;
 pub use export::{export_csv, export_json, export_markdown};
 
 use crate::{
+    Role,
     guardrails::BriefVersion,
     ledger::{EventKind, ReasonCode, ScopedEvent, Timestamp, Usage, event_order},
 };
@@ -120,6 +121,7 @@ pub struct Run {
     pub event_id: String,
     pub ts: Timestamp,
     pub latest_event: EventKind,
+    pub role: Role,
     pub engine: Option<String>,
     pub model: Option<String>,
     pub model_family: Option<String>,
@@ -190,7 +192,6 @@ pub fn aggregate(
 }
 
 fn attributed_quality(events: &[ScopedEvent], runs: &[Run]) -> Vec<AttributedQuality> {
-    use crate::Role;
     let by_event: BTreeMap<_, _> = events
         .iter()
         .map(|row| (row.event.event_id.as_str(), &row.event))
@@ -304,6 +305,7 @@ fn collect_runs(events: &[ScopedEvent], filter: StatsFilter<'_>) -> Vec<Run> {
             event_id: String::new(),
             ts: event.ts,
             latest_event: event.event,
+            role: event.role,
             engine: None,
             model: None,
             model_family: None,
@@ -317,6 +319,7 @@ fn collect_runs(events: &[ScopedEvent], filter: StatsFilter<'_>) -> Vec<Run> {
         run.event_id.clone_from(&event.event_id);
         run.ts = event.ts;
         run.latest_event = event.event;
+        run.role = event.role;
         run.brief_version = event.brief_version.or(run.brief_version);
         if event.engine.is_some() {
             run.engine.clone_from(&event.engine);
@@ -391,10 +394,11 @@ fn models(runs: &[&Run], trial_min_samples: usize) -> Result<Vec<ModelStats>, St
     buckets(runs.iter().copied(), |run| run.model.as_deref())
         .into_iter()
         .map(|(name, rows)| {
+            let metrics = summarize(rows)?;
             Ok(ModelStats {
                 name: name.map(str::to_owned),
-                is_trial: name.is_some() && rows.len() < trial_min_samples,
-                metrics: summarize(rows)?,
+                is_trial: name.is_some() && metrics.total_runs < trial_min_samples,
+                metrics,
             })
         })
         .collect()
@@ -416,30 +420,30 @@ fn groups(
 }
 
 fn summarize(runs: Vec<&Run>) -> Result<Metrics, StatsError> {
-    let mut metrics = Metrics {
-        total_runs: runs.len(),
-        ..Metrics::default()
-    };
+    let mut metrics = Metrics::default();
     let mut tech_reworks = 0;
     let mut durations = Vec::new();
     let mut reported_input = 0;
     for run in runs {
-        match run.latest_event {
-            EventKind::Delivered | EventKind::HandoffDelivered => metrics.deliveries += 1,
-            EventKind::VerifyPassed | EventKind::NeedsHuman => metrics.verify_passed += 1,
-            EventKind::VerifyRework => {
-                metrics.verify_rework += 1;
-                tech_reworks += usize::from(run.reason_code == Some(ReasonCode::TechBug));
+        if run.latest_event != EventKind::InteractiveTurn {
+            metrics.total_runs += 1;
+            match run.latest_event {
+                EventKind::Delivered | EventKind::HandoffDelivered => metrics.deliveries += 1,
+                EventKind::VerifyPassed | EventKind::NeedsHuman => metrics.verify_passed += 1,
+                EventKind::VerifyRework => {
+                    metrics.verify_rework += 1;
+                    tech_reworks += usize::from(run.reason_code == Some(ReasonCode::TechBug));
+                }
+                EventKind::Failed
+                | EventKind::ExternalBlocked
+                | EventKind::Aborted
+                | EventKind::HandoffEscalated => metrics.failures += 1,
+                _ => {}
             }
-            EventKind::Failed
-            | EventKind::ExternalBlocked
-            | EventKind::Aborted
-            | EventKind::HandoffEscalated => metrics.failures += 1,
-            _ => {}
-        }
-        if let Some(reason) = run.reason_code {
-            *metrics.reason_codes.entry(reason).or_default() += 1;
-            metrics.env_issues += usize::from(reason == ReasonCode::EnvIssue);
+            if let Some(reason) = run.reason_code {
+                *metrics.reason_codes.entry(reason).or_default() += 1;
+                metrics.env_issues += usize::from(reason == ReasonCode::EnvIssue);
+            }
         }
         durations.extend(run.duration_sec);
         if let Some(usage) = &run.usage {

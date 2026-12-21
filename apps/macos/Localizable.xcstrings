@@ -2435,6 +2435,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "人工签收" } }
       }
     },
+    "stats.event.interactive_turn": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Interactive" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "交互回合" } }
+      }
+    },
     "stats.event.light_done": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Completed" } },
@@ -2945,6 +2951,18 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "跨区协作" } }
       }
     },
+    "stats.role.l1": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "L1" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "一级" } }
+      }
+    },
+    "stats.role.l2": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "L2" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "二级" } }
+      }
+    },
     "stats.role.l3": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "L3 Execution" } },
@@ -2979,6 +2997,12 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Failed" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "失败" } }
+      }
+    },
+    "stats.runs.filter.interactive": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Interactive" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "交互" } }
       }
     },
     "stats.runs.filter.passed": {

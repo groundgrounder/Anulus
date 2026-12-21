@@ -468,6 +468,56 @@ fn lifecycle_controls_approvals_queue_and_history_survive_reopen() {
 }
 
 #[test]
+fn interactive_turn_role_and_usage_survive_ffi_conversion() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let directory = fixture.root.join(WORKSPACE).join("runs");
+    fs::create_dir_all(&directory).unwrap();
+    let rows = ["L1", "L2_INTERACTIVE"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, role)| {
+            serde_json::json!({
+                "ts": format!("2026-01-01T00:00:0{index}Z"),
+                "event_id": format!("interactive-{index}"), "host": "contract",
+                "task_id": "sess-fixture", "session_id": "sess-fixture",
+                "role": role, "event": "interactive_turn", "duration_sec": 4,
+                "usage": {"input_tokens": 20, "cache_read_tokens": 0},
+            })
+        })
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    fs::write(directory.join("interactive.jsonl"), rows).unwrap();
+
+    let report = host.stats_report(None, None).unwrap();
+    assert_eq!(report.overall.total_runs, 0);
+    assert_eq!(report.overall.tokens.input, "40");
+    assert_eq!(report.overall.mean_duration_sec, Some(4.0));
+    assert_eq!(report.overall.cache_hit_rate, Some(0.0));
+    assert_eq!(report.runs.len(), 2);
+    for (run, role) in report
+        .runs
+        .iter()
+        .zip([RoleInfo::L1, RoleInfo::L2Interactive])
+    {
+        assert_eq!(run.role, role);
+        assert_eq!(run.latest_event, EventKindInfo::InteractiveTurn);
+        assert_eq!(run.usage.as_ref().unwrap().cache_read_tokens, Some(0));
+    }
+    assert!(
+        host.record_human_event(
+            WORKSPACE.into(),
+            "TASK".into(),
+            EventKindInfo::InteractiveTurn,
+            None,
+            None,
+            "test".into(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn filtered_stats_validate_bounds_and_scrub_brief_versions() {
     let fixture = Fixture::new();
     let hidden_version = "v123456789";

@@ -416,6 +416,7 @@ resources! {
     StatsEventHandoffDelivered => ("跨区交付", "Handoff Delivered"),
     StatsEventHandoffEscalated => ("跨区升级", "Handoff Escalated"),
     StatsEventFailed => ("失败", "Failed"),
+    StatsEventInteractiveTurn => ("交互回合", "Interactive Turn"),
     StatsReasonOk => ("正常", "OK"),
     StatsReasonTechBug => ("技术缺陷", "Tech Defect"),
     StatsReasonSpecGap => ("背景缺口", "Spec Gap"),

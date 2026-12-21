@@ -29,6 +29,7 @@ private extension StatsRunStatusFilter {
     var title: String {
         switch self {
         case .all: L10n.string("stats.runs.filter.all")
+        case .interactive: L10n.string("stats.runs.filter.interactive")
         case .passed: L10n.string("stats.runs.filter.passed")
         case .rework: L10n.string("stats.runs.filter.rework")
         case .blocked: L10n.string("stats.runs.filter.blocked")
@@ -71,6 +72,8 @@ private extension StatsTokenKind {
 private extension StatsRoleKind {
     var title: String {
         switch self {
+        case .l1: L10n.string("stats.role.l1")
+        case .l2: L10n.string("stats.role.l2")
         case .l3: L10n.string("stats.role.l3")
         case .verify: L10n.string("stats.role.verify")
         case .handoff: L10n.string("stats.role.handoff")
@@ -79,6 +82,8 @@ private extension StatsRoleKind {
 
     func color(dark: Bool) -> Color {
         switch self {
+        case .l1: return Color(nsColor: .systemPurple)
+        case .l2: return Color(nsColor: .systemTeal)
         case .l3: return .accentColor
         case .verify: return ChromePalette.success(dark: dark)
         case .handoff: return Color(nsColor: .systemIndigo)
@@ -676,7 +681,7 @@ public struct StatsView: View {
             if totalRuns == 0 {
                 emptyChartPlaceholder
             } else {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 0) {
                         Spacer(minLength: 0)
                         HStack(spacing: columnGap) {
@@ -690,9 +695,9 @@ public struct StatsView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
-                    VStack(alignment: .leading, spacing: 13) {
+                    VStack(alignment: .leading, spacing: 6) {
                         ForEach(slices) { slice in
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 0) {
                                     HStack(spacing: 5) {
                                         Circle()
@@ -1640,6 +1645,7 @@ public struct StatsView: View {
                 .pickerStyle(.segmented)
                 .controlSize(.small)
                 .fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("stats-runs-status-filter")
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
@@ -1675,6 +1681,8 @@ public struct StatsView: View {
                 )
 
                 badge(L10n.format("stats.runs.count", StatsFormatter.groupedInteger(UInt64(filtered.count))))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier("stats-runs-count")
             }
 
             table {
@@ -1704,10 +1712,14 @@ public struct StatsView: View {
     }
 
     private func runLogRow(_ run: StatsRunInfo) -> some View {
+        let interactive = run.latestEvent == .interactiveTurn
         let expanded = model.expandedRunEventIds.contains(run.eventId)
         let modelName = StatsFormatter.displayOptionalName(run.model)
         let event = StatsFormatter.localizedEvent(run.latestEvent)
         let taskTitle = run.briefVersion.map { "\(run.taskId) \($0)" } ?? run.taskId
+        let taskLabel = interactive
+            ? "\(StatsAnalytics.roleKind(for: run).title) \(run.taskId.prefix(11))"
+            : run.taskId
         let tokens = StatsAnalytics.runTokens(run)
         let resultTooltip: String = {
             if run.latestEvent == .needsHuman {
@@ -1716,58 +1728,69 @@ public struct StatsView: View {
             return run.reasonCode.map(StatsFormatter.localizedReason) ?? event
         }()
 
-        return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                model.toggleRunExpanded(run.eventId)
-            } label: {
-                runColumns(
-                    chevron: Image(systemName: expanded ? "chevron.down" : "chevron.right")
+        let columns = runColumns(
+            chevron: Group {
+                if interactive {
+                    Color.clear
+                } else {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 12),
-                    time: Text(Self.shortTimestamp(run.ts))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit(),
-                    task: HStack(spacing: 4) {
-                        Text(run.taskId).fontWeight(.medium)
-                        if let version = run.briefVersion {
-                            Text(version).foregroundStyle(.secondary)
-                        }
-                    }
-                    .fontDesign(.monospaced)
-                    .help(taskTitle),
-                    workspace: Text(StatsFormatter.displayOptionalName(run.workspace))
-                        .foregroundStyle(.secondary),
-                    host: Text(StatsFormatter.displayOptionalName(run.host))
-                        .foregroundStyle(.secondary),
-                    model: HStack(spacing: 4) {
-                        if let profile = run.profile, !profile.isEmpty {
-                            badge(profile)
-                        }
-                        Text(modelName)
-                            .font(.system(size: 11, design: .monospaced))
-                    }
-                    .help(run.profile.map { "\($0) · \(modelName)" } ?? modelName),
-                    result: HStack(spacing: 5) {
-                        Circle()
-                            .fill(Self.eventColor(run.latestEvent, dark: dark))
-                            .frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
-                        Text(event)
-                            .minimumScaleFactor(0.85)
-                    }
-                    .help(resultTooltip),
-                    tokens: Text(tokens > 0 ? StatsFormatter.compactTokens(tokens) : L10n.string("stats.unavailable"))
-                        .monospacedDigit(),
-                    duration: Text(StatsFormatter.formatDurationInt(run.durationSec))
-                        .monospacedDigit()
-                )
-                .font(.system(size: 11.5))
-                .contentShape(Rectangle())
+                }
             }
-            .buttonStyle(.plain)
+            .frame(width: 12),
+            time: Text(Self.shortTimestamp(run.ts))
+                .foregroundStyle(.secondary)
+                .monospacedDigit(),
+            task: HStack(spacing: 4) {
+                Text(taskLabel).fontWeight(.medium)
+                if let version = run.briefVersion {
+                    Text(version).foregroundStyle(.secondary)
+                }
+            }
+            .fontDesign(.monospaced)
+            .help(taskTitle),
+            workspace: Text(StatsFormatter.displayOptionalName(run.workspace))
+                .foregroundStyle(.secondary),
+            host: Text(StatsFormatter.displayOptionalName(run.host))
+                .foregroundStyle(.secondary),
+            model: HStack(spacing: 4) {
+                if let profile = run.profile, !profile.isEmpty {
+                    badge(profile)
+                }
+                Text(modelName)
+                    .font(.system(size: 11, design: .monospaced))
+            }
+            .help(run.profile.map { "\($0) · \(modelName)" } ?? modelName),
+            result: HStack(spacing: 5) {
+                Circle()
+                    .fill(Self.eventColor(run.latestEvent, dark: dark))
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(event)
+                    .minimumScaleFactor(0.85)
+            }
+            .help(resultTooltip),
+            tokens: Text(tokens > 0 ? StatsFormatter.compactTokens(tokens) : L10n.string("stats.unavailable"))
+                .monospacedDigit(),
+            duration: Text(StatsFormatter.formatDurationInt(run.durationSec))
+                .monospacedDigit()
+        )
+        .font(.system(size: 11.5))
+        .contentShape(Rectangle())
+        return VStack(alignment: .leading, spacing: 0) {
+            if interactive {
+                columns
+            } else {
+                Button {
+                    model.toggleRunExpanded(run.eventId)
+                } label: {
+                    columns
+                }
+                .buttonStyle(.plain)
+            }
 
-            if expanded {
+            if expanded && !interactive {
                 VStack(alignment: .leading, spacing: 6) {
                     if let summary = run.summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(summary)
@@ -2008,6 +2031,8 @@ public struct StatsView: View {
 
     static func eventColor(_ event: EventKindInfo, dark: Bool) -> Color {
         switch event {
+        case .interactiveTurn:
+            Color(nsColor: .systemTeal)
         case .delivered, .verifyPassed, .needsHuman, .handoffDelivered, .humanSignedOff, .lightDone:
             ChromePalette.success(dark: dark)
         case .verifyRework, .gapBlocked, .externalBlocked, .handoffEscalated:

@@ -62,7 +62,11 @@ pub fn derive_task_state(
 ) -> DerivedTaskState {
     let mut task_events: Vec<_> = events
         .iter()
-        .filter(|row| row.workspace == workspace && row.event.task_id == task.id)
+        .filter(|row| {
+            row.workspace == workspace
+                && row.event.task_id == task.id
+                && row.event.event != EventKind::InteractiveTurn
+        })
         .map(|row| &row.event)
         .collect();
     task_events.sort_by(|a, b| event_order(a, b));
@@ -135,6 +139,7 @@ fn is_imported_host(host: &str) -> bool {
 fn status_of(event: &Event) -> TaskStatus {
     use EventKind::*;
     match event.event {
+        InteractiveTurn => TaskStatus::Pending,
         Dispatched | Replied | VerifyStarted | HandoffStarted => TaskStatus::Running,
         Delivered => TaskStatus::PendingVerification,
         VerifyRework => TaskStatus::Rework,

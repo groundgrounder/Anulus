@@ -334,6 +334,7 @@ pub fn role_kind_for_event(event: EventKind) -> StatsRoleKind {
         | EventKind::HumanSignedOff
         | EventKind::LightDone
         | EventKind::ManualOverride
+        | EventKind::InteractiveTurn
         | EventKind::Failed => StatsRoleKind::L3,
     }
 }
@@ -446,6 +447,7 @@ pub fn outcome_breakdown(runs: &[Run]) -> Vec<StatsOutcomeSlice> {
             | EventKind::HandoffDelivered
             | EventKind::HumanSignedOff
             | EventKind::LightDone
+            | EventKind::InteractiveTurn
             | EventKind::ManualOverride => {}
         }
     }
