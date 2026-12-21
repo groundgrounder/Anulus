@@ -1972,13 +1972,18 @@ fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
     );
     assert_eq!(fs::read(&handoff_file).unwrap(), handoff_before);
 
-    // Single-ledger discipline: origin has no runs written; target ledger has full chain; stats counts once.
-    assert!(
-        !fixture
-            .root()
-            .join("origin/runs/host-example.jsonl")
-            .exists()
-    );
+    // Single-ledger discipline: origin may record its own L2 interactive turns,
+    // but zero dispatch/handoff/verify events leak into origin; target has full chain.
+    let origin_ledger_path = fixture.root().join("origin/runs/host-example.jsonl");
+    if origin_ledger_path.exists() {
+        let origin_ledger = fs::read_to_string(&origin_ledger_path).unwrap();
+        for line in origin_ledger.lines().filter(|line| !line.trim().is_empty()) {
+            let record: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["event"], "interactive_turn", "{record}");
+            assert_eq!(record["role"], "L2_INTERACTIVE", "{record}");
+            assert!(record["job_id"].is_null(), "{record}");
+        }
+    }
     let ledger = fixture.target_ledger();
     for kind in [
         "handoff_started",

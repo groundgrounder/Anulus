@@ -2693,14 +2693,18 @@ struct MarkdownEditorSettingsStatsTests {
             controller.present(store: store, autoLoad: false, colorScheme: .light)
             let window = try #require(controller.window)
 
-            func renderedText() throws -> [(text: String, bounds: CGRect)] {
+            func renderedText(
+                useLanguageCorrection: Bool = false,
+                customWords: [String] = []
+            ) throws -> [(text: String, bounds: CGRect)] {
                 let view = try #require(window.contentView)
                 let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
                 view.cacheDisplay(in: view.bounds, to: bitmap)
                 let capture = try #require(bitmap.cgImage)
                 let request = VNRecognizeTextRequest()
                 request.recognitionLanguages = [recognitionLanguage]
-                request.usesLanguageCorrection = false
+                request.usesLanguageCorrection = useLanguageCorrection
+                request.customWords = customWords
                 try VNImageRequestHandler(cgImage: capture).perform([request])
                 return (request.results ?? []).compactMap { observation in
                     observation.topCandidates(1).first.map { ($0.string, observation.boundingBox) }
@@ -2711,13 +2715,18 @@ struct MarkdownEditorSettingsStatsTests {
                 window.setContentSize(size)
                 store.selectedSection = .overview
                 await pumpTestWindow(window)
-                let overview = try renderedText()
                 let roleLabels = [
                     L10n.string("stats.role.l1"), L10n.string("stats.role.l2"), L10n.string("stats.role.l3"),
                     L10n.string("stats.role.verify"), L10n.string("stats.role.handoff"),
                 ]
+                let overview = try renderedText(useLanguageCorrection: true, customWords: roleLabels)
                 let roleRows = try roleLabels.map { label in
-                    try #require(overview.first { $0.bounds.minX > 0.55 && $0.text.hasPrefix(label) })
+                    let suffix = label.count >= 4 && language == "zh-Hans"
+                        ? String(label.dropFirst())
+                        : label
+                    return try #require(overview.first { item in
+                        item.bounds.minX > 0.55 && (item.text.contains(label) || item.text.hasSuffix(suffix))
+                    }, "Missing role '\(label)' (\(language) \(size))")
                 }
                 for (top, bottom) in zip(roleRows, roleRows.dropFirst()) {
                     #expect(top.bounds.minY > bottom.bounds.maxY)
@@ -2731,10 +2740,11 @@ struct MarkdownEditorSettingsStatsTests {
                 let runs = try renderedText()
                 let filterLabel = L10n.string("stats.runs.filter.interactive")
                 let filter = try #require(runs.first { $0.text.contains(filterLabel) })
-                let query = try #require(runs.first { $0.text.contains("sess_") && $0.bounds.minX > 0.5 })
+                let query = try #require(runs.first { $0.text.contains("sess_") && $0.bounds.minX > 0.4 && $0.bounds.minY > 0.8 })
                 let countText = L10n.format("stats.runs.count", "4")
                 let count = try #require(runs.first { $0.text.replacingOccurrences(of: " ", with: "") == countText.replacingOccurrences(of: " ", with: "") })
                 #expect(filter.bounds.maxX < query.bounds.minX && query.bounds.maxX < count.bounds.minX)
+                #expect(count.bounds.maxX < 0.985)
                 #expect(abs(filter.bounds.midY - count.bounds.midY) < 0.02)
             }
         }

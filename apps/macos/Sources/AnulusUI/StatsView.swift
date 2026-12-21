@@ -1635,7 +1635,7 @@ public struct StatsView: View {
         )
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Picker(L10n.string("stats.runs.filter_label"), selection: $model.runsStatusFilter) {
                     ForEach(StatsRunStatusFilter.allCases) { item in
                         Text(item.title).tag(item)
@@ -1687,7 +1687,7 @@ public struct StatsView: View {
 
             table {
                 runColumns(
-                    chevron: Color.clear.frame(width: 12),
+                    chevron: Color.clear.frame(width: 10),
                     time: Text(L10n.string("stats.column.time")),
                     task: Text(L10n.string("stats.column.task")),
                     workspace: Text(L10n.string("stats.column.workspace")),
@@ -1738,7 +1738,7 @@ public struct StatsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(width: 12),
+            .frame(width: 10),
             time: Text(Self.shortTimestamp(run.ts))
                 .foregroundStyle(.secondary)
                 .monospacedDigit(),
@@ -1826,19 +1826,19 @@ public struct StatsView: View {
         tokens: some View,
         duration: some View
     ) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 5) {
             chevron
-            time.frame(width: 82, alignment: .leading)
-            task.frame(width: 126, alignment: .leading)
-            workspace.frame(width: 92, alignment: .leading)
-            host.frame(width: 78, alignment: .leading)
+            time.frame(width: 72, alignment: .leading)
+            task.frame(width: 116, alignment: .leading)
+            workspace.frame(minWidth: 76, maxWidth: 92, alignment: .leading)
+            host.frame(minWidth: 74, maxWidth: 86, alignment: .leading)
             model.frame(maxWidth: .infinity, alignment: .leading)
-            result.frame(width: 82, alignment: .trailing)
-            tokens.frame(width: 58, alignment: .trailing)
-            duration.frame(width: 56, alignment: .trailing)
+            result.frame(width: 72, alignment: .trailing)
+            tokens.frame(width: 42, alignment: .trailing)
+            duration.frame(width: 50, alignment: .trailing)
         }
         .lineLimit(1)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .frame(minHeight: 31)
     }
 

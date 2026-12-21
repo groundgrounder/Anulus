@@ -186,11 +186,13 @@ fn run_terminal_streams_approves_dispatches_verifies_and_closes() {
         Some("area"),
     )
     .unwrap();
+    let (interactive_events, dispatch_events): (Vec<_>, Vec<_>) = events
+        .into_iter()
+        .map(|row| row.event.event)
+        .partition(|kind| *kind == anulus_core::EventKind::InteractiveTurn);
+    assert!(!interactive_events.is_empty());
     assert_eq!(
-        events
-            .into_iter()
-            .map(|row| row.event.event)
-            .collect::<Vec<_>>(),
+        dispatch_events,
         [
             anulus_core::EventKind::Dispatched,
             anulus_core::EventKind::Delivered,
