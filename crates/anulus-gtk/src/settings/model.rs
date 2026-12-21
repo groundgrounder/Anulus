@@ -1,15 +1,368 @@
 use crate::i18n::{Key, text};
 use anulus_core::{
-    DiscoveredProtocolAgent, EngineAdapter, ProtocolKind, ProtocolPermissionMode, RuntimeSettings,
+    DiscoveredProtocolAgent, EngineAdapter, ExecutionWorkspaceConfigEntry, ProtocolKind,
+    ProtocolPermissionMode, RuntimeSettings, StackCandidate, WorkspaceConfigEntry,
+    WorkspacesConfig,
     config::{EngineConfig, ProxyConfig, is_valid_engine_id},
+    routing::{BUILTIN_PROFILES, Profiles, VERIFY_PROFILE},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
+    io::Read,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+
+const MAX_FINGERPRINT_BYTES: u64 = 2_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingsTab {
+    General,
+    Workspaces,
+    Tools,
+    Routing,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [Self::General, Self::Workspaces, Self::Tools, Self::Routing];
+
+    pub const fn as_name(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Workspaces => "workspaces",
+            Self::Tools => "tools",
+            Self::Routing => "routing",
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "general" => Some(Self::General),
+            "workspaces" => Some(Self::Workspaces),
+            "tools" | "engines" => Some(Self::Tools),
+            "routing" => Some(Self::Routing),
+            _ => None,
+        }
+    }
+
+    pub const fn title_key(self) -> Key {
+        match self {
+            Self::General => Key::SettingsGeneralTab,
+            Self::Workspaces => Key::SettingsWorkspacesTab,
+            Self::Tools => Key::SettingsToolsTab,
+            Self::Routing => Key::SettingsRoutingTab,
+        }
+    }
+
+    pub const fn icon_name(self) -> &'static str {
+        match self {
+            Self::General => "preferences-system-symbolic",
+            Self::Workspaces => "folder-symbolic",
+            Self::Tools => "system-run-symbolic",
+            Self::Routing => "media-playlist-shuffle-symbolic",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigFingerprint {
+    bytes: Option<Vec<u8>>,
+}
+
+pub fn read_config_fingerprint(path: &Path) -> ConfigFingerprint {
+    if path.as_os_str().is_empty() {
+        return ConfigFingerprint { bytes: None };
+    }
+    let bytes = fs::File::open(path).ok().and_then(|file| {
+        let mut buf = Vec::new();
+        file.take(MAX_FINGERPRINT_BYTES)
+            .read_to_end(&mut buf)
+            .ok()?;
+        Some(buf)
+    });
+    ConfigFingerprint { bytes }
+}
+
+pub fn abbreviate_home_path(path: &Path, home: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut candidates = Vec::with_capacity(2);
+    if !home.as_os_str().is_empty() {
+        candidates.push(home.to_path_buf());
+        if let Ok(canon) = home.canonicalize()
+            && canon != home
+        {
+            candidates.push(canon);
+        }
+    }
+    for candidate in candidates {
+        let clean = candidate.to_string_lossy();
+        let clean = clean.trim_end_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        if trimmed == clean {
+            return "~".to_owned();
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix(clean)
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            return format!("~/{rest}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+pub fn is_valid_workspace_id(value: &str) -> bool {
+    !value.is_empty() && value.split('/').all(is_valid_engine_id)
+}
+
+pub fn unique_workspace_id(base: &str, existing: &BTreeSet<String>) -> String {
+    let sanitized = if is_valid_workspace_id(base) {
+        base
+    } else {
+        "workspace"
+    };
+    if !existing.contains(sanitized) {
+        return sanitized.to_owned();
+    }
+    for suffix in 2u32.. {
+        let candidate = format!("{sanitized}-{suffix}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn sanitize_id_component(raw: &str) -> String {
+    let parts: Vec<&str> = raw
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_')))
+        .filter(|part| !part.is_empty())
+        .collect();
+    let joined = parts.join("-");
+    if is_valid_engine_id(&joined) {
+        joined
+    } else {
+        "workspace".to_owned()
+    }
+}
+
+pub fn suggested_workspace_id_for_dir(dir: &Path, existing: &BTreeSet<String>) -> String {
+    let leaf = dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .map(sanitize_id_component)
+        .unwrap_or_else(|| "workspace".to_owned());
+    if !existing.contains(&leaf) {
+        return leaf;
+    }
+    if let Some(parent) = dir
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str)
+    {
+        let parent_part = sanitize_id_component(parent);
+        let compound = format!("{parent_part}/{leaf}");
+        return unique_workspace_id(&compound, existing);
+    }
+    unique_workspace_id(&leaf, existing)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceDraft {
+    pub key: u64,
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionWorkspaceDraft {
+    pub key: u64,
+    pub id: String,
+    pub path: String,
+    pub level2: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspacesDraft {
+    pub level1: WorkspaceDraft,
+    pub level2: Vec<WorkspaceDraft>,
+    pub level3: Vec<ExecutionWorkspaceDraft>,
+}
+
+impl WorkspacesDraft {
+    pub fn from_config(config: &WorkspacesConfig, seq: &mut u64) -> Self {
+        let mut alloc = || {
+            let key = *seq;
+            *seq += 1;
+            key
+        };
+        let level1 = WorkspaceDraft {
+            key: alloc(),
+            id: config.level1.id.clone(),
+            path: config.level1.path.clone(),
+        };
+        let level2 = config
+            .level2
+            .iter()
+            .map(|entry| WorkspaceDraft {
+                key: alloc(),
+                id: entry.id.clone(),
+                path: entry.path.clone(),
+            })
+            .collect();
+        let level3 = config
+            .level3
+            .iter()
+            .map(|entry| ExecutionWorkspaceDraft {
+                key: alloc(),
+                id: entry.id.clone(),
+                path: entry.path.clone(),
+                level2: entry.level2.clone(),
+            })
+            .collect();
+        Self {
+            level1,
+            level2,
+            level3,
+        }
+    }
+
+    pub fn existing_ids(&self, exclude_key: Option<u64>) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        for entry in std::iter::once(&self.level1).chain(&self.level2) {
+            if Some(entry.key) != exclude_key {
+                let id = entry.id.trim();
+                if !id.is_empty() {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+        for entry in &self.level3 {
+            if Some(entry.key) != exclude_key {
+                let id = entry.id.trim();
+                if !id.is_empty() {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+        ids
+    }
+
+    pub fn available_level2_ids(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for entry in &self.level2 {
+            let id = entry.id.trim();
+            if !id.is_empty() && seen.insert(id.to_owned()) {
+                out.push(id.to_owned());
+            }
+        }
+        out
+    }
+
+    pub fn to_workspaces_config(&self) -> Result<WorkspacesConfig, (Key, String)> {
+        let mut seen_ids = BTreeSet::new();
+        let l1_id = self.level1.id.trim();
+        let l1_path = self.level1.path.trim();
+        if !is_valid_workspace_id(l1_id) {
+            return Err((
+                Key::SettingsWorkspaceIdError,
+                format!("invalid level1 workspace ID: {l1_id:?}"),
+            ));
+        }
+        if l1_path.is_empty() || l1_path.contains('\0') {
+            return Err((
+                Key::SettingsWorkspacePathError,
+                format!("workspace {l1_id}: path must be nonempty"),
+            ));
+        }
+        seen_ids.insert(l1_id.to_owned());
+
+        let mut l2_entries = Vec::with_capacity(self.level2.len());
+        let mut valid_l2 = BTreeSet::new();
+        for item in &self.level2 {
+            let id = item.id.trim();
+            let path = item.path.trim();
+            if !is_valid_workspace_id(id) {
+                return Err((
+                    Key::SettingsWorkspaceIdError,
+                    format!("invalid level2 workspace ID: {id:?}"),
+                ));
+            }
+            if !seen_ids.insert(id.to_owned()) {
+                return Err((
+                    Key::SettingsWorkspaceDuplicateError,
+                    format!("duplicate workspace ID: {id}"),
+                ));
+            }
+            if path.is_empty() || path.contains('\0') {
+                return Err((
+                    Key::SettingsWorkspacePathError,
+                    format!("workspace {id}: path must be nonempty"),
+                ));
+            }
+            valid_l2.insert(id.to_owned());
+            l2_entries.push(WorkspaceConfigEntry {
+                id: id.to_owned(),
+                path: path.to_owned(),
+            });
+        }
+
+        let mut l3_entries = Vec::with_capacity(self.level3.len());
+        for item in &self.level3 {
+            let id = item.id.trim();
+            let path = item.path.trim();
+            let level2 = item.level2.trim();
+            if !is_valid_workspace_id(id) {
+                return Err((
+                    Key::SettingsWorkspaceIdError,
+                    format!("invalid level3 workspace ID: {id:?}"),
+                ));
+            }
+            if !seen_ids.insert(id.to_owned()) {
+                return Err((
+                    Key::SettingsWorkspaceDuplicateError,
+                    format!("duplicate workspace ID: {id}"),
+                ));
+            }
+            if path.is_empty() || path.contains('\0') {
+                return Err((
+                    Key::SettingsWorkspacePathError,
+                    format!("workspace {id}: path must be nonempty"),
+                ));
+            }
+            if level2.is_empty() || !valid_l2.contains(level2) {
+                return Err((
+                    Key::SettingsWorkspaceLevel2Error,
+                    format!("execution workspace {id} references unknown level2 workspace {level2:?}"),
+                ));
+            }
+            l3_entries.push(ExecutionWorkspaceConfigEntry {
+                id: id.to_owned(),
+                path: path.to_owned(),
+                level2: level2.to_owned(),
+            });
+        }
+
+        Ok(WorkspacesConfig {
+            level1: WorkspaceConfigEntry {
+                id: l1_id.to_owned(),
+                path: l1_path.to_owned(),
+            },
+            level2: l2_entries,
+            level3: l3_entries,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnginePreset {
@@ -98,7 +451,8 @@ pub struct EngineDraft {
     pub protocol: ProtocolKind,
     pub program: String,
     pub args_text: String,
-    pub permission_mode: Option<ProtocolPermissionMode>,
+    pub permission_mode: ProtocolPermissionMode,
+    pub permission_modified: bool,
     pub env_add_text: String,
     pub env_unset_text: String,
     pub base: EngineConfig,
@@ -109,7 +463,9 @@ impl EngineDraft {
         let protocol = config.resolve_protocol(&id).unwrap_or(ProtocolKind::Acp);
         let program = config.program.clone();
         let args_text = shell_words::join(&config.protocol_args);
-        let permission_mode = config.protocol_permission_mode;
+        let permission_mode = config
+            .protocol_permission_mode
+            .unwrap_or(ProtocolPermissionMode::Interactive);
         let env_add_text = config
             .protocol_env
             .iter()
@@ -124,6 +480,7 @@ impl EngineDraft {
             program,
             args_text,
             permission_mode,
+            permission_modified: false,
             env_add_text,
             env_unset_text,
             base: config,
@@ -235,7 +592,14 @@ impl EngineDraft {
         config.protocol_args = protocol_args;
         config.protocol_env = protocol_env;
         config.protocol_env_unset = protocol_env_unset;
-        config.protocol_permission_mode = self.permission_mode;
+        config.protocol_permission_mode = if !self.permission_modified
+            && self.base.protocol_permission_mode.is_none()
+            && self.permission_mode == ProtocolPermissionMode::Interactive
+        {
+            None
+        } else {
+            Some(self.permission_mode)
+        };
         if self.protocol == ProtocolKind::Acp {
             config.codex_sandbox = None;
             config.codex_approval_policy = None;
@@ -251,20 +615,149 @@ pub fn protocol_label(protocol: ProtocolKind) -> &'static str {
     }
 }
 
-pub fn permission_options() -> &'static [Option<ProtocolPermissionMode>] {
+pub fn permission_options() -> &'static [ProtocolPermissionMode] {
     &[
-        None,
-        Some(ProtocolPermissionMode::Interactive),
-        Some(ProtocolPermissionMode::AutoApprove),
+        ProtocolPermissionMode::Interactive,
+        ProtocolPermissionMode::AutoApprove,
     ]
 }
 
-pub fn permission_option_label(mode: Option<ProtocolPermissionMode>) -> &'static str {
+pub fn permission_option_label(mode: ProtocolPermissionMode) -> &'static str {
     match mode {
-        None => text(Key::SettingsPermissionDefaultOption),
-        Some(ProtocolPermissionMode::Interactive) => text(Key::ChatPermissionAsk),
-        Some(ProtocolPermissionMode::AutoApprove) => text(Key::ChatPermissionAuto),
+        ProtocolPermissionMode::Interactive => text(Key::ChatPermissionAsk),
+        ProtocolPermissionMode::AutoApprove => text(Key::ChatPermissionAuto),
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoutingSection {
+    Execution,
+    Verification,
+}
+
+impl RoutingSection {
+    pub const fn title_key(self) -> Key {
+        match self {
+            Self::Execution => Key::SettingsRouteExecutionSection,
+            Self::Verification => Key::SettingsRouteVerifySection,
+        }
+    }
+
+    pub const fn default_profile_id(self) -> &'static str {
+        match self {
+            Self::Execution => "custom",
+            Self::Verification => "verify_custom",
+        }
+    }
+
+    pub fn for_profile_name(name: &str) -> Self {
+        let trimmed = name.trim();
+        if trimmed == VERIFY_PROFILE || trimmed.starts_with("verify_") {
+            Self::Verification
+        } else {
+            Self::Execution
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteCandidateDraft {
+    pub key: u64,
+    pub engine_key: Option<u64>,
+    pub dangling_engine: Option<String>,
+    pub model: String,
+    pub thought_level: String,
+    pub model_family: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteProfileDraft {
+    pub key: u64,
+    pub name: String,
+    pub is_builtin: bool,
+    pub candidates: Vec<RouteCandidateDraft>,
+}
+
+impl RouteProfileDraft {
+    pub fn section(&self) -> RoutingSection {
+        RoutingSection::for_profile_name(&self.name)
+    }
+
+    pub fn description_key(&self) -> Option<Key> {
+        match self.name.as_str() {
+            "fast" => Some(Key::SettingsRouteDescFast),
+            "general" => Some(Key::SettingsRouteDescGeneral),
+            "code" => Some(Key::SettingsRouteDescCode),
+            "writing" => Some(Key::SettingsRouteDescWriting),
+            "deep" => Some(Key::SettingsRouteDescDeep),
+            VERIFY_PROFILE => Some(Key::SettingsRouteDescVerify),
+            _ => None,
+        }
+    }
+
+    pub fn from_profiles(
+        profiles: &Profiles,
+        engines: &[EngineDraft],
+        seq: &mut u64,
+    ) -> Vec<Self> {
+        let mut alloc = || {
+            let key = *seq;
+            *seq += 1;
+            key
+        };
+        let engine_key_by_id: BTreeMap<&str, u64> = engines
+            .iter()
+            .map(|draft| (draft.id.as_str(), draft.key))
+            .collect();
+        let mut make_profile = |name: String, candidates: &[StackCandidate], is_builtin: bool| {
+            let mapped = candidates
+                .iter()
+                .map(|candidate| {
+                    let engine_key = engine_key_by_id.get(candidate.engine.as_str()).copied();
+                    RouteCandidateDraft {
+                        key: alloc(),
+                        engine_key,
+                        dangling_engine: engine_key.is_none().then(|| candidate.engine.clone()),
+                        model: candidate.model.clone().unwrap_or_default(),
+                        thought_level: candidate.thought_level.clone().unwrap_or_default(),
+                        model_family: candidate.model_family.clone(),
+                    }
+                })
+                .collect();
+            Self {
+                key: alloc(),
+                name,
+                is_builtin,
+                candidates: mapped,
+            }
+        };
+
+        let mut out = Vec::new();
+        for builtin in BUILTIN_PROFILES {
+            let candidates = profiles.get(builtin).map(Vec::as_slice).unwrap_or(&[]);
+            out.push(make_profile(builtin.to_owned(), candidates, true));
+        }
+        for (name, candidates) in profiles {
+            if !BUILTIN_PROFILES.contains(&name.as_str()) {
+                out.push(make_profile(name.clone(), candidates, false));
+            }
+        }
+        out
+    }
+}
+
+pub fn unique_profile_id(base: &str, profiles: &[RouteProfileDraft]) -> String {
+    let used: BTreeSet<&str> = profiles.iter().map(|p| p.name.trim()).collect();
+    if !used.contains(base) {
+        return base.to_owned();
+    }
+    for suffix in 2u32.. {
+        let candidate = format!("{base}-{suffix}");
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 pub fn unique_engine_id(base: &str, drafts: &[EngineDraft]) -> String {
@@ -422,62 +915,221 @@ pub fn filter_unconfigured_discovered(
         .collect()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingsSaveError {
+    pub tab: SettingsTab,
+    pub key: Key,
+    pub detail: String,
+    pub engine_key: Option<u64>,
+    pub profile_key: Option<u64>,
+    pub external_conflict: bool,
+}
+
+impl SettingsSaveError {
+    pub fn new(tab: SettingsTab, key: Key, detail: String) -> Self {
+        Self {
+            tab,
+            key,
+            detail,
+            engine_key: None,
+            profile_key: None,
+            external_conflict: key == Key::SettingsDiskConflictError,
+        }
+    }
+}
+
+pub struct ValidatedSettings {
+    pub runtime: RuntimeSettings,
+    pub workspaces: WorkspacesConfig,
+    pub engines: BTreeMap<String, EngineConfig>,
+    pub profiles: Profiles,
+}
+
 pub struct SettingsSubmission {
     pub confirm: bool,
     pub direct: bool,
     pub proxy: String,
     pub external: String,
+    pub workspaces: WorkspacesDraft,
     pub drafts: Vec<EngineDraft>,
+    pub profiles: Vec<RouteProfileDraft>,
+    pub expected_fingerprint: Option<ConfigFingerprint>,
 }
 
 impl SettingsSubmission {
-    pub fn validate(
-        self,
-    ) -> Result<(RuntimeSettings, BTreeMap<String, EngineConfig>), (Key, String)> {
+    pub fn validate(self) -> Result<ValidatedSettings, SettingsSaveError> {
         let external_editor = if self.external.trim().is_empty() {
             None
         } else {
-            Some(
-                shell_words::split(&self.external)
-                    .map_err(|error| (Key::EditorError, error.to_string()))?,
-            )
+            let parsed = shell_words::split(&self.external)
+                .map_err(|error| SettingsSaveError::new(SettingsTab::General, Key::EditorError, error.to_string()))?;
+            if parsed.first().is_none_or(|p| p.trim().is_empty())
+                || parsed.iter().any(|arg| arg.contains('\0'))
+            {
+                return Err(SettingsSaveError::new(
+                    SettingsTab::General,
+                    Key::EditorError,
+                    "external_editor requires a nonempty program".into(),
+                ));
+            }
+            Some(parsed)
         };
         let mut proxy = toml::from_str::<ProxyConfig>(&self.proxy)
-            .map_err(|error| (Key::ProxyError, error.to_string()))?;
+            .map_err(|error| SettingsSaveError::new(SettingsTab::General, Key::ProxyError, error.to_string()))?;
         proxy.strict_direct = self.direct;
-        let settings = RuntimeSettings {
+        let runtime = RuntimeSettings {
             confirm_before_dispatch: self.confirm,
             proxy,
             external_editor,
         };
 
+        let workspaces = self
+            .workspaces
+            .to_workspaces_config()
+            .map_err(|(key, detail)| SettingsSaveError::new(SettingsTab::Workspaces, key, detail))?;
+
         let mut engines = BTreeMap::new();
+        let mut engine_ids_by_key = BTreeMap::new();
         for draft in &self.drafts {
-            let (id, config) = draft.to_engine_config()?;
+            let (id, config) = draft.to_engine_config().map_err(|(key, detail)| {
+                let mut err = SettingsSaveError::new(SettingsTab::Tools, key, detail);
+                err.engine_key = Some(draft.key);
+                err
+            })?;
             if engines.insert(id.clone(), config).is_some() {
-                return Err((
+                let mut err = SettingsSaveError::new(
+                    SettingsTab::Tools,
                     Key::SettingsEngineDuplicateError,
                     format!("duplicate engine id: {id}"),
-                ));
+                );
+                err.engine_key = Some(draft.key);
+                return Err(err);
             }
+            engine_ids_by_key.insert(draft.key, id);
         }
-        Ok((settings, engines))
+
+        let mut profiles = Profiles::new();
+        let mut seen_profiles = BTreeSet::new();
+        for profile in &self.profiles {
+            let id = profile.name.trim();
+            if !is_valid_engine_id(id) {
+                let mut err = SettingsSaveError::new(
+                    SettingsTab::Routing,
+                    Key::SettingsRouteIdError,
+                    format!("invalid profile id: {id:?}"),
+                );
+                err.profile_key = Some(profile.key);
+                return Err(err);
+            }
+            if !seen_profiles.insert(id.to_owned()) {
+                let mut err = SettingsSaveError::new(
+                    SettingsTab::Routing,
+                    Key::SettingsRouteDuplicateError,
+                    format!("duplicate profile id: {id}"),
+                );
+                err.profile_key = Some(profile.key);
+                return Err(err);
+            }
+            if profile.is_builtin && profile.candidates.is_empty() {
+                continue;
+            }
+            if profile.candidates.is_empty() {
+                let mut err = SettingsSaveError::new(
+                    SettingsTab::Routing,
+                    Key::SettingsRouteEmptyError,
+                    format!("profile {id} has no candidates"),
+                );
+                err.profile_key = Some(profile.key);
+                return Err(err);
+            }
+            let mut chain = Vec::with_capacity(profile.candidates.len());
+            for candidate in &profile.candidates {
+                let Some(engine_id) = candidate
+                    .engine_key
+                    .and_then(|key| engine_ids_by_key.get(&key))
+                else {
+                    let mut err = SettingsSaveError::new(
+                        SettingsTab::Routing,
+                        Key::SettingsEngineProfileRefError,
+                        format!(
+                            "profile {id} references unknown engine {}",
+                            candidate.dangling_engine.as_deref().unwrap_or("?")
+                        ),
+                    );
+                    err.profile_key = Some(profile.key);
+                    return Err(err);
+                };
+                if candidate.model.contains('\0') || candidate.thought_level.contains('\0') {
+                    let mut err = SettingsSaveError::new(
+                        SettingsTab::Routing,
+                        Key::SettingsRouteCandidateError,
+                        format!("profile {id}: candidate contains NUL byte"),
+                    );
+                    err.profile_key = Some(profile.key);
+                    return Err(err);
+                }
+                let model = {
+                    let trimmed = candidate.model.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
+                let thought_level = {
+                    let trimmed = candidate.thought_level.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
+                chain.push(StackCandidate {
+                    engine: engine_id.clone(),
+                    model,
+                    model_family: candidate.model_family.clone(),
+                    thought_level,
+                });
+            }
+            profiles.insert(id.to_owned(), chain);
+        }
+
+        Ok(ValidatedSettings {
+            runtime,
+            workspaces,
+            engines,
+            profiles,
+        })
     }
 }
 
-pub fn classify_host_save_error(detail: &str) -> Key {
-    if detail.contains("profile ") && detail.contains("references unknown engine") {
-        Key::SettingsEngineProfileRefError
-    } else if detail.contains("proxy rule")
-        || detail.contains("proxy.default_profile")
-        || detail.contains("invalid proxy")
+pub fn classify_host_save_error(detail: &str) -> (SettingsTab, Key) {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("configuration conflict") || lower.contains("modified externally") {
+        (SettingsTab::General, Key::SettingsDiskConflictError)
+    } else if lower.contains("has an active session")
+        || lower.contains("directory lock")
+        || (lower.contains("workspace") && lower.contains("cannot be changed"))
     {
-        Key::ProxyError
-    } else if detail.contains("protocol environment") {
-        Key::SettingsEngineEnvError
-    } else if detail.contains("external_editor") {
-        Key::EditorError
+        (SettingsTab::Workspaces, Key::SettingsWorkspaceActiveError)
+    } else if lower.contains("duplicate workspace id") {
+        (SettingsTab::Workspaces, Key::SettingsWorkspaceDuplicateError)
+    } else if lower.contains("unknown level2 workspace")
+        || lower.contains("unknown governance workspace")
+    {
+        (SettingsTab::Workspaces, Key::SettingsWorkspaceLevel2Error)
+    } else if lower.contains("invalid workspace id") || lower.contains("missing level1 workspace") {
+        (SettingsTab::Workspaces, Key::SettingsWorkspaceIdError)
+    } else if lower.contains("workspace") && lower.contains("invalid path") {
+        (SettingsTab::Workspaces, Key::SettingsWorkspacePathError)
+    } else if lower.contains("profile ") && lower.contains("references unknown engine") {
+        (SettingsTab::Routing, Key::SettingsEngineProfileRefError)
+    } else if lower.contains("invalid profile candidate chain") {
+        (SettingsTab::Routing, Key::SettingsRouteEmptyError)
+    } else if lower.contains("proxy rule")
+        || lower.contains("proxy.default_profile")
+        || lower.contains("invalid proxy")
+    {
+        (SettingsTab::General, Key::ProxyError)
+    } else if lower.contains("protocol environment") {
+        (SettingsTab::Tools, Key::SettingsEngineEnvError)
+    } else if lower.contains("external_editor") {
+        (SettingsTab::General, Key::EditorError)
+    } else if lower.contains("engine ") {
+        (SettingsTab::Tools, Key::SettingsError)
     } else {
-        Key::SettingsError
+        (SettingsTab::General, Key::SettingsError)
     }
 }
