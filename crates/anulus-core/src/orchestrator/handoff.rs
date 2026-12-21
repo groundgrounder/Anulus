@@ -101,6 +101,7 @@ impl State {
             summary: request.summary,
             result: None,
             gap_replies: 0,
+            startup_retries: 0,
             handoff: Some(HandoffMeta {
                 origin,
                 path: resolved_handoff,

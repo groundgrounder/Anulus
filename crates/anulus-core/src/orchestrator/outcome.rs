@@ -9,6 +9,8 @@ use crate::{
 };
 use anulus_agent::{SessionState, TurnStatus};
 
+const MAX_STARTUP_RETRIES: u8 = 1;
+
 impl State {
     pub(super) fn outcome(&mut self, identity: &Identity, request: Outcome) -> Result<Value> {
         validate_outcome(identity.role, request.status, Some(request.reason_code))?;
@@ -377,11 +379,39 @@ impl State {
             .get(id)
             .and_then(|session| session.job_id.as_ref())
             .and_then(|job_id| self.jobs.get(job_id))
-            .filter(|job| matches!(job.phase, Phase::Running | Phase::GapBlocked))
+            .filter(|job| {
+                job.session_id == id && matches!(job.phase, Phase::Running | Phase::GapBlocked)
+            })
             .cloned()
         else {
             return Ok(());
         };
+        if !self.is_shutting_down()
+            && job.phase == Phase::Running
+            && matches!(job.role, Role::L3 | Role::Verify | Role::L2Handoff)
+            && !self.pending_outcomes.contains_key(&job.id)
+            && job.startup_retries < MAX_STARTUP_RETRIES
+            && let Some(protocol) = self.protocols.get(id)
+            && protocol.can_retry_startup()
+        {
+            let previous_mode = match protocol.overview().permission_mode {
+                anulus_agent::PermissionMode::AutoApprove => {
+                    Some(ProtocolPermissionMode::AutoApprove)
+                }
+                anulus_agent::PermissionMode::Interactive => {
+                    Some(ProtocolPermissionMode::Interactive)
+                }
+            };
+            match self.restart_job_session(&job.id, previous_mode) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    self.diagnostics.insert(
+                        job.id.clone(),
+                        format!("Startup retry launch failed: {error}"),
+                    );
+                }
+            }
+        }
         let observed = self.observed(&job);
         let summary = "Protocol session exited without a valid terminal outcome";
         let mut result = JobResult::internal(ReasonCode::EnvIssue, summary);
@@ -467,6 +497,7 @@ impl State {
             summary: Some("Independent verification of the delivered artifact".into()),
             result: None,
             gap_replies: 0,
+            startup_retries: 0,
             handoff: None,
             created_worktree: None,
             worktree_branch: parent.worktree_branch.clone(),

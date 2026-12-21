@@ -483,11 +483,15 @@ impl AnulusHost {
         output_filter.remember_environment(std::env::vars_os());
         output_filter.remember_environment(options.inherited_proxy_env.clone());
         let timeouts = build_timeouts(&config);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(State {
             config,
             output_filter,
             options,
             registry: registry.clone(),
+            stopping: stopping.clone(),
+            shutdown_requested: shutdown_requested.clone(),
             bus_address: String::new(),
             locks: WorkspaceLockTable::default(),
             protocols: BTreeMap::new(),
@@ -517,8 +521,6 @@ impl AnulusHost {
         })
         .map_err(HostError::operation)?;
         state.lock().unwrap().bus_address = bus.address();
-        let stopping = Arc::new(AtomicBool::new(false));
-        let shutdown_requested = Arc::new(AtomicBool::new(false));
         let stop_signal = stopping.clone();
         let managed = state.clone();
         let supervisor = thread::Builder::new()
@@ -969,6 +971,7 @@ struct Job {
     summary: Option<String>,
     result: Option<JobResult>,
     gap_replies: u32,
+    startup_retries: u8,
     handoff: Option<handoff::HandoffMeta>,
     created_worktree: Option<git::WorktreeCreation>,
     worktree_branch: Option<String>,
@@ -1008,6 +1011,8 @@ struct State {
     output_filter: Arc<RuntimeOutputFilter>,
     options: HostOptions,
     registry: Arc<Registry>,
+    stopping: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
     bus_address: String,
     locks: WorkspaceLockTable,
     protocols: BTreeMap<String, ProtocolSession>,
@@ -1356,6 +1361,7 @@ impl State {
             && let Some(session) = self.sessions.remove(id)
         {
             if let Some(job) = session.job_id.as_ref().and_then(|id| self.jobs.get_mut(id))
+                && job.session_id == id
                 && let Some(checkout) = job.created_worktree.take()
                 && !protocol.was_ready()
             {
@@ -1381,6 +1387,10 @@ impl State {
                 break;
             }
         }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.stopping.load(Ordering::Acquire) || self.shutdown_requested.load(Ordering::Acquire)
     }
 
     fn activate_protocol(&mut self, id: &str) {

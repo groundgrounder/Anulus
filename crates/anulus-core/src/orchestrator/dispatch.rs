@@ -391,6 +391,7 @@ impl State {
             summary: request.summary,
             result: None,
             gap_replies: 0,
+            startup_retries: 0,
             handoff: None,
             worktree_branch: None,
             created_worktree: None,
@@ -548,6 +549,48 @@ impl State {
             self.activate_protocol(&job.session_id);
         }
         result
+    }
+
+    pub(super) fn restart_job_session(
+        &mut self,
+        job_id: &str,
+        previous_permission_mode: Option<ProtocolPermissionMode>,
+    ) -> Result<()> {
+        let mut job = self
+            .jobs
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| HostError::invalid("unknown job"))?;
+        let new_session_id = new_id("sess")?;
+        job.session_id = new_session_id.clone();
+        job.startup_retries = job.startup_retries.saturating_add(1);
+        let permission_mode = self
+            .inherited_permission_mode(&job.caller_session)
+            .or(previous_permission_mode);
+        let result = self.spawn(SessionLaunch {
+            id: &job.session_id,
+            role: job.role,
+            workspace: &job.target,
+            cwd: &job.cwd,
+            stack: &job.stack,
+            proxy_override: &job.proxy,
+            chain: &job.chain,
+            job: Some(&job),
+            label: None,
+            external_id: None,
+            permission_mode,
+            reuse_history: false,
+        });
+        if result.is_err() {
+            self.discard_launch(&new_session_id);
+            return result;
+        }
+        if let Some(live) = self.jobs.get_mut(job_id) {
+            live.session_id = new_session_id.clone();
+            live.startup_retries = job.startup_retries;
+        }
+        self.activate_protocol(&new_session_id);
+        Ok(())
     }
 
     fn target_workspace(

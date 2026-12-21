@@ -1595,3 +1595,346 @@ evidence_dir_template = "{workspace}/evidence/{task_id}-{brief_version}"
             .unwrap()
     );
 }
+
+const FLAKY_ACP: &str = r#"import json, os, sys, time
+
+counter_path = sys.argv[1]
+mode = sys.argv[2]
+release_path = sys.argv[3]
+
+count = 0
+if os.path.exists(counter_path):
+    with open(counter_path, "r", encoding="utf-8") as fh:
+        text = fh.read().strip()
+        if text:
+            count = int(text)
+count += 1
+with open(counter_path, "w", encoding="utf-8") as fh:
+    fh.write(str(count))
+
+def reply(frame, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}), flush=True)
+
+def reply_error(frame, code, message):
+    print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": code, "message": message}}), flush=True)
+
+session = f"flaky-{count}"
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method = frame.get("method")
+    if method == "initialize":
+        reply(frame, {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}},
+        })
+    elif method == "session/new":
+        if mode == "fail-always" or (mode == "fail-once" and count == 1):
+            reply(frame, {"sessionId": session})
+        else:
+            reply(frame, {
+                "sessionId": session,
+                "models": {"currentModelId": "requested-model"},
+            })
+    elif method == "session/set_config_option":
+        reply_error(frame, -32601, "Method not found")
+    elif method == "session/prompt":
+        if mode == "crash-after-ready":
+            sys.exit(1)
+        deadline = time.time() + 10.0
+        while not os.path.exists(release_path) and time.time() < deadline:
+            time.sleep(0.01)
+        reply(frame, {
+            "stopReason": "end_turn",
+            "modelId": "requested-model",
+            "usage": {"inputTokens": 3, "outputTokens": 2},
+        })
+    elif method == "session/close":
+        reply(frame, {})
+        break
+"#;
+
+fn configure_flaky_engine(fixture: &Fixture, mode: &str) -> (PathBuf, PathBuf) {
+    let script = fixture.root.path().join(format!("flaky_{mode}.py"));
+    let counter = fixture.root.path().join(format!("flaky_{mode}.count"));
+    let release = fixture.root.path().join(format!("flaky_{mode}.release"));
+    fs::write(&script, FLAKY_ACP).unwrap();
+    let mut state = fixture.host.state.lock().unwrap();
+    state.agent_runtime = Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(
+        anulus_agent::Timeouts {
+            opening: Duration::from_millis(80),
+            ..anulus_agent::Timeouts::default()
+        },
+    ));
+    let mut engine = state.config.engines["mock"].clone();
+    engine.protocol_args = vec![
+        "-u".into(),
+        script.to_string_lossy().into_owned(),
+        counter.to_string_lossy().into_owned(),
+        mode.into(),
+        release.to_string_lossy().into_owned(),
+    ];
+    state.config.engines.insert("flaky".into(), engine);
+    state.config.profiles.insert(
+        "flaky".into(),
+        vec![StackCandidate {
+            engine: "flaky".into(),
+            model: Some("requested-model".into()),
+            model_family: Some("mock".into()),
+            thought_level: None,
+        }],
+    );
+    (counter, release)
+}
+
+fn dispatch_flaky(fixture: &Fixture, dir: &str) -> (String, String) {
+    let result = State::call(
+        &fixture.host.state,
+        &caller(fixture),
+        Tool::AnulusDispatch,
+        json!({
+            "role":"L3","task_id":"TASK","brief_version":"v1","tier":"strict",
+            "execution_cwd":fixture.root.path().join("code").join(dir),
+            "report_path":format!("reports/TASK-{dir}.md"),
+            "profile":"flaky","auto_verify":false,
+        }),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    (
+        result["job_id"].as_str().unwrap().into(),
+        result["session_id"].as_str().unwrap().into(),
+    )
+}
+
+#[test]
+fn dispatched_job_retries_once_after_pre_ready_acp_model_failure_and_delivers() {
+    let fixture = Fixture::new();
+    let (counter, release) = configure_flaky_engine(&fixture, "fail-once");
+    let (_, parent_events) = fixture
+        .host
+        .subscribe_session_events(&fixture.parent)
+        .unwrap();
+    let (job_id, initial_session) = dispatch_flaky(&fixture, "one");
+    fixture.host.confirm_dispatch(&job_id, true).unwrap();
+
+    // Wait for attempt 1 to fail pre-Ready and attempt 2 to start running in-place.
+    wait(|| {
+        let state = fixture.host.state.lock().unwrap();
+        let job = &state.jobs[&job_id];
+        job.phase == Phase::Running
+            && job.startup_retries == 1
+            && job.session_id != initial_session
+            && state
+                .protocols
+                .get(&job.session_id)
+                .is_some_and(|proto| proto.overview().state == SessionState::Running)
+    });
+
+    let retry_session = {
+        let state = fixture.host.state.lock().unwrap();
+        let job = &state.jobs[&job_id];
+        assert_eq!(job.startup_retries, 1);
+        assert!(
+            state
+                .locks
+                .snapshot()
+                .iter()
+                .any(|lock| lock.job_id == job_id)
+        );
+        job.session_id.clone()
+    };
+    assert_eq!(fs::read_to_string(&counter).unwrap().trim(), "2");
+
+    let report = fixture.root.path().join("area/reports/TASK-one.md");
+    fs::write(&report, "# Report\n\nA1: recovered\n").unwrap();
+    let l3 = Identity {
+        session_id: retry_session,
+        role: Role::L3,
+        workspace: "area/code".into(),
+    };
+    let outcome = State::call(
+        &fixture.host.state,
+        &l3,
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job_id,
+            "status": "delivered",
+            "reason_code": "ok",
+            "report_path": "reports/TASK-one.md",
+            "artifact_version": "v1",
+            "summary": "Recovered on startup retry",
+        }),
+    );
+    assert_eq!(outcome["ok"], true, "{outcome}");
+    fs::write(&release, "go").unwrap();
+
+    wait(|| fixture.host.state.lock().unwrap().jobs[&job_id].phase == Phase::Complete);
+
+    let events = fixture
+        .host
+        .state
+        .lock()
+        .unwrap()
+        .read_events(Some("area"))
+        .unwrap();
+    let job_events: Vec<_> = events
+        .iter()
+        .filter(|row| row.event.job_id.as_deref() == Some(job_id.as_str()))
+        .map(|row| row.event.event)
+        .collect();
+    assert_eq!(
+        job_events,
+        vec![EventKind::Dispatched, EventKind::Delivered]
+    );
+
+    let mut receipts = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match parent_events.recv_timeout(Duration::from_millis(50)) {
+            Ok(HostSessionEvent::TurnSubmitted {
+                text,
+                origin: TurnOrigin::Receipt,
+                ..
+            }) => {
+                receipts.push(text);
+                break;
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    thread::sleep(Duration::from_millis(100));
+    while let Ok(event) = parent_events.try_recv() {
+        if let HostSessionEvent::TurnSubmitted {
+            text,
+            origin: TurnOrigin::Receipt,
+            ..
+        } = event
+        {
+            receipts.push(text);
+        }
+    }
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert!(receipts[0].contains("status=delivered"), "{}", receipts[0]);
+    assert!(!receipts[0].contains("status=failed"), "{}", receipts[0]);
+}
+
+#[test]
+fn dispatched_job_stops_after_one_startup_retry_and_reports_failed_to_l2() {
+    let fixture = Fixture::new();
+    let (counter, _release) = configure_flaky_engine(&fixture, "fail-always");
+    let (_, parent_events) = fixture
+        .host
+        .subscribe_session_events(&fixture.parent)
+        .unwrap();
+    let (job_id, _initial_session) = dispatch_flaky(&fixture, "one");
+    fixture.host.confirm_dispatch(&job_id, true).unwrap();
+
+    wait(|| fixture.host.state.lock().unwrap().jobs[&job_id].phase == Phase::Complete);
+    // Give supervisor extra ticks to verify no infinite retry occurs.
+    thread::sleep(Duration::from_millis(120));
+
+    assert_eq!(fs::read_to_string(&counter).unwrap().trim(), "2");
+    {
+        let state = fixture.host.state.lock().unwrap();
+        assert_eq!(state.jobs[&job_id].startup_retries, 1);
+        assert!(state.locks.snapshot().is_empty());
+        let failed = state
+            .read_events(Some("area"))
+            .unwrap()
+            .into_iter()
+            .filter(|row| {
+                row.event.job_id.as_deref() == Some(job_id.as_str())
+                    && row.event.event == EventKind::Failed
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].event.reason_code, Some(ReasonCode::EnvIssue));
+        assert!(
+            failed[0]
+                .event
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("UnsupportedCapability (acp_model)")),
+            "{:?}",
+            failed[0].event.summary
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_failed = false;
+    while Instant::now() < deadline {
+        match parent_events.recv_timeout(Duration::from_millis(50)) {
+            Ok(HostSessionEvent::TurnSubmitted {
+                text,
+                origin: TurnOrigin::Receipt,
+                ..
+            }) => {
+                assert!(text.contains("status=failed"), "{text}");
+                assert!(text.contains("reason=env_issue"), "{text}");
+                saw_failed = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(saw_failed, "expected L2 to receive failed receipt");
+}
+
+#[test]
+fn dispatched_job_never_retries_after_reaching_ready_and_starting_first_turn() {
+    let fixture = Fixture::new();
+    let (counter, _release) = configure_flaky_engine(&fixture, "crash-after-ready");
+    let (_, parent_events) = fixture
+        .host
+        .subscribe_session_events(&fixture.parent)
+        .unwrap();
+    let (job_id, initial_session) = dispatch_flaky(&fixture, "one");
+    fixture.host.confirm_dispatch(&job_id, true).unwrap();
+
+    wait(|| fixture.host.state.lock().unwrap().jobs[&job_id].phase == Phase::Complete);
+    thread::sleep(Duration::from_millis(120));
+
+    assert_eq!(fs::read_to_string(&counter).unwrap().trim(), "1");
+    {
+        let state = fixture.host.state.lock().unwrap();
+        let job = &state.jobs[&job_id];
+        assert_eq!(job.startup_retries, 0);
+        assert_eq!(job.session_id, initial_session);
+        assert!(state.locks.snapshot().is_empty());
+        let failed = state
+            .read_events(Some("area"))
+            .unwrap()
+            .into_iter()
+            .filter(|row| {
+                row.event.job_id.as_deref() == Some(job_id.as_str())
+                    && row.event.event == EventKind::Failed
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].event.reason_code, Some(ReasonCode::EnvIssue));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_failed = false;
+    while Instant::now() < deadline {
+        match parent_events.recv_timeout(Duration::from_millis(50)) {
+            Ok(HostSessionEvent::TurnSubmitted {
+                text,
+                origin: TurnOrigin::Receipt,
+                ..
+            }) => {
+                assert!(text.contains("status=failed"), "{text}");
+                assert!(text.contains("reason=env_issue"), "{text}");
+                saw_failed = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(saw_failed, "expected L2 to receive failed receipt");
+}

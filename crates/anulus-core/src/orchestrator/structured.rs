@@ -479,6 +479,9 @@ struct SessionView {
     closing: bool,
     interrupt_control: Option<Box<dyn Fn() + Send>>,
     outcome_pending: bool,
+    ever_ready: bool,
+    submitted_turns: u64,
+    exit_requested: bool,
     exit: Option<SessionExit>,
     secret_token: Option<String>,
     error_filter: RuntimeOutputFilter,
@@ -515,6 +518,9 @@ impl Default for SessionView {
             closing: false,
             interrupt_control: None,
             outcome_pending: false,
+            ever_ready: false,
+            submitted_turns: 0,
+            exit_requested: false,
             exit: None,
             secret_token: None,
             error_filter: RuntimeOutputFilter::default(),
@@ -1080,7 +1086,18 @@ impl ProtocolSession {
     }
 
     pub fn was_ready(&self) -> bool {
-        self.view.lock().unwrap().capabilities.is_some()
+        let view = self.view.lock().unwrap();
+        view.ever_ready || view.capabilities.is_some()
+    }
+
+    pub fn can_retry_startup(&self) -> bool {
+        let view = self.view.lock().unwrap();
+        !view.exit_requested
+            && !view.closing
+            && !view.ever_ready
+            && view.capabilities.is_none()
+            && view.submitted_turns == 0
+            && view.completed_turns == 0
     }
 
     pub fn exit(&self) -> Option<SessionExit> {
@@ -1167,8 +1184,10 @@ fn record_history(
     } else {
         None
     };
-    let was_ready = matches!(event, HostSessionEvent::Agent(AgentEvent::Exited(_)))
-        && view.lock().unwrap().capabilities.is_some();
+    let was_ready = matches!(event, HostSessionEvent::Agent(AgentEvent::Exited(_))) && {
+        let view = view.lock().unwrap();
+        view.ever_ready || view.capabilities.is_some()
+    };
     if history.record(event, observed_model, was_ready).is_err() {
         view.lock()
             .unwrap()
@@ -1188,6 +1207,7 @@ fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exi
     view.active_turn = None;
     view.clear_inbox();
     view.approvals.clear();
+    view.exit_requested = exit.requested || view.closing;
     view.exit = Some(SessionExit {
         exit_code: exit.code,
         signal: exit.signal,
@@ -1241,6 +1261,7 @@ fn drain_handle_events(
                     identity,
                     capabilities,
                 } => {
+                    view.ever_ready = true;
                     view.capabilities = Some(capabilities.clone());
                     view.observed.engine_session_id = Some(identity.engine_session_id.0.clone());
                     view.observed.model = identity
@@ -1374,7 +1395,11 @@ fn run_session(
         {
             let mut view = view.lock().unwrap();
             if !view.closing {
-                view.state = handle.state();
+                let state = handle.state();
+                if state == SessionState::Ready {
+                    view.ever_ready = true;
+                }
+                view.state = state;
             }
         }
         while let Some(control) = command.take().or_else(|| commands.try_recv().ok()) {
@@ -1464,6 +1489,7 @@ fn run_session(
                         // A Codex selection is a request until the engine identifies the turn's model.
                         view.observed.model = None;
                     }
+                    view.submitted_turns = view.submitted_turns.saturating_add(1);
                     view.active_turn = Some(turn);
                     if !view.closing {
                         view.state = SessionState::Running;
