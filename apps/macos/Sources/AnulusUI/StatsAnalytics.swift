@@ -514,7 +514,20 @@ public enum StatsAnalytics {
             return StatsUsageTrend(granularity: .day, points: [])
         }
 
-        let spanDays = calendar.dateComponents([.day], from: minDay, to: maxDay).day ?? 0
+        // Compute calendar day span in UTC from local (year, month, day) components so
+        // 23-hour DST spring-forward days never truncate the day difference.
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let minDayComps = calendar.dateComponents([.year, .month, .day], from: minDay)
+        let maxDayComps = calendar.dateComponents([.year, .month, .day], from: maxDay)
+        let spanDays: Int = {
+            if let utcMin = utcCalendar.date(from: minDayComps),
+               let utcMax = utcCalendar.date(from: maxDayComps),
+               let diff = utcCalendar.dateComponents([.day], from: utcMin, to: utcMax).day {
+                return max(0, diff)
+            }
+            return max(0, calendar.dateComponents([.day], from: minDay, to: maxDay).day ?? 0)
+        }()
         let granularity: StatsTrendGranularity = spanDays > 45 ? .week : .day
 
         func bucketStart(for date: Date) -> Date {
@@ -561,7 +574,13 @@ public enum StatsAnalytics {
                     )
                 )
                 let component: Calendar.Component = granularity == .day ? .day : .weekOfYear
-                guard let next = calendar.date(byAdding: component, value: 1, to: cursor), next > cursor else {
+                guard let nextRaw = calendar.date(byAdding: component, value: 1, to: cursor) else {
+                    break
+                }
+                // Always re-normalize to local bucket start so midnight DST offsets
+                // (e.g. 01:00 on spring-forward days) never accumulate past the final bucket.
+                let next = bucketStart(for: nextRaw)
+                guard next > cursor else {
                     break
                 }
                 cursor = next
@@ -604,11 +623,20 @@ public enum StatsAnalytics {
             ? Double(verifyRework) / Double(verifyDenom)
             : nil
 
-        let techBugFromAttribution = report.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.techBug }
-        let techBugFromRuns = UInt64(report.runs.filter {
+        let runsVerifyRework = UInt64(report.runs.filter { $0.latestEvent == .verifyRework }.count)
+        let runsTechBug = UInt64(report.runs.filter {
             $0.latestEvent == .verifyRework && $0.reasonCode == .techBug
         }.count)
-        let techBugCount = techBugFromAttribution > 0 ? techBugFromAttribution : techBugFromRuns
+
+        let techBugCount: UInt64
+        if !report.runs.isEmpty && (!hasOverallVerify || runsVerifyRework == verifyRework) {
+            techBugCount = min(runsTechBug, verifyRework)
+        } else if let overallRate = report.overall.techBugReworkRate, overallRate.isFinite, verifyDenom > 0 {
+            let inferred = UInt64(max(0.0, (overallRate * Double(verifyDenom)).rounded()))
+            techBugCount = min(inferred, verifyRework)
+        } else {
+            techBugCount = min(runsTechBug, verifyRework)
+        }
         let specReworkCount = verifyRework >= techBugCount ? (verifyRework - techBugCount) : 0
 
         let techBugRate: Double?
@@ -634,17 +662,43 @@ public enum StatsAnalytics {
     }
 
     public nonisolated static func efficiencyMatrix(from report: StatsReportInfo) -> StatsEfficiencyMatrix {
-        let modelLookup = Dictionary(
-            report.byModel.compactMap { entry -> (String, StatsModelStatsInfo)? in
+        struct FamilyModelKey: Hashable {
+            let family: String
+            let model: String?
+        }
+
+        var l3RunsByKey: [FamilyModelKey: [StatsRunInfo]] = [:]
+        for run in report.runs {
+            guard roleKind(for: run.latestEvent) == .l3 else { continue }
+            let key = FamilyModelKey(
+                family: run.modelFamily ?? "unknown",
+                model: run.model
+            )
+            l3RunsByKey[key, default: []].append(run)
+        }
+
+        var familyModelTrialLookup: [FamilyModelKey: Bool] = [:]
+        var knownFamilies: Set<String> = []
+        for family in report.byModelFamily {
+            knownFamilies.insert(family.name)
+            for modelEntry in family.models {
+                let key = FamilyModelKey(family: family.name, model: modelEntry.name)
+                familyModelTrialLookup[key] = modelEntry.isTrial
+            }
+        }
+        let modelTrialLookup = Dictionary(
+            report.byModel.compactMap { entry -> (String, Bool)? in
                 guard let name = entry.name else { return nil }
-                return (name, entry)
+                return (name, entry.isTrial)
             },
             uniquingKeysWith: { first, _ in first }
         )
-        let familyLookup = Dictionary(
-            report.byModelFamily.map { ($0.name, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        var attributedModelCounts: [String: Int] = [:]
+        for record in report.l3AttributedQuality {
+            if let model = record.model {
+                attributedModelCounts[model, default: 0] += 1
+            }
+        }
 
         var points: [StatsModelEfficiencyPoint] = []
         points.reserveCapacity(report.l3AttributedQuality.count)
@@ -655,30 +709,49 @@ public enum StatsAnalytics {
                 ? Double(record.verifyPassed) / Double(sampleCount)
                 : 0.0
 
-            let l3Durations: [Double] = report.runs.compactMap { run in
-                guard roleKind(for: run.latestEvent) == .l3 else { return nil }
+            let key = FamilyModelKey(family: record.modelFamily, model: record.model)
+            let cohortRuns = l3RunsByKey[key] ?? []
+
+            let l3Durations: [Double] = cohortRuns.compactMap { run in
                 guard let duration = run.durationSec else { return nil }
-                if let targetModel = record.model {
-                    guard run.model == targetModel else { return nil }
-                } else {
-                    guard run.model == nil,
-                          (run.modelFamily ?? "unknown") == record.modelFamily else {
-                        return nil
-                    }
-                }
                 return Double(duration)
             }
+            let medianDuration = median(l3Durations)
 
-            let matchedModelStats = record.model.flatMap { modelLookup[$0] }
-            let matchedFamilyStats = familyLookup[record.modelFamily]
-            let metricsSource = matchedModelStats?.metrics ?? matchedFamilyStats?.metrics
+            var cacheReadSum = 0.0
+            var reportedInputSum = 0.0
+            var cohortTokens = 0.0
+            var cohortCostSum = 0.0
+            var cohortCostSamples = 0
+            for run in cohortRuns {
+                cohortTokens += runTokens(run)
+                guard let usage = run.usage else { continue }
+                if let cacheRead = usage.cacheReadTokens {
+                    let input = Double(usage.inputTokens ?? 0)
+                    let cacheWrite = Double(usage.cacheWriteTokens ?? 0)
+                    let cr = Double(cacheRead)
+                    cacheReadSum += cr
+                    reportedInputSum += input + cr + cacheWrite
+                }
+                if let cost = usage.costUsd, cost.isFinite, cost >= 0 {
+                    cohortCostSum += cost
+                    cohortCostSamples += 1
+                }
+            }
+            let cacheHitRate: Double? = reportedInputSum > 0 ? (cacheReadSum / reportedInputSum) : nil
+            let costPerMillion: Double? = cohortCostSamples > 0
+                ? StatsFormatter.costPerMillion(cost: cohortCostSum, tokens: cohortTokens)
+                : nil
 
-            let medianDuration = median(l3Durations) ?? metricsSource?.medianDurationSec
-            let cacheHitRate = metricsSource?.cacheHitRate
-            let costPerMillion: Double? = metricsSource.flatMap { metrics in
-                let totalTokens = StatsFormatter.totalTokens(metrics.tokens)
-                let totalCost = StatsFormatter.totalCost(metrics.cost)
-                return StatsFormatter.costPerMillion(cost: totalCost, tokens: totalTokens)
+            let isTrial: Bool
+            if let familyTrial = familyModelTrialLookup[key] {
+                isTrial = familyTrial
+            } else if !knownFamilies.contains(record.modelFamily),
+                      let model = record.model,
+                      attributedModelCounts[model] == 1 {
+                isTrial = modelTrialLookup[model] ?? false
+            } else {
+                isTrial = false
             }
 
             let pointID = "\(record.modelFamily)::\(record.model ?? "")"
@@ -697,7 +770,7 @@ public enum StatsAnalytics {
                     medianDurationSec: medianDuration,
                     cacheHitRate: cacheHitRate,
                     costPerMillionUsd: costPerMillion,
-                    isTrial: matchedModelStats?.isTrial ?? false
+                    isTrial: isTrial
                 )
             )
         }
