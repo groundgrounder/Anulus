@@ -27,6 +27,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             _ = store.inspectIncreasedContrastOverride
             _ = store.inspectReduceTransparencyOverride
             _ = store.activeSessionId
+            _ = store.activeSessionOverview
             _ = store.leftSidebarVisible
             _ = store.rightInspectorVisible
         },
@@ -61,11 +62,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         window.isReleasedWhenClosed = false
         window.isRestorable = false
-        window.title = L10n.string("app.title")
-        window.titleVisibility = .hidden
+        window.titleVisibility = .visible
         window.titlebarAppearsTransparent = false
         window.titlebarSeparatorStyle = .none
         window.toolbarStyle = .unified
+        syncWindowTitle(on: window)
         window.styleMask.insert(.fullSizeContentView)
         window.isMovableByWindowBackground = false
         window.initialFirstResponder = nil
@@ -167,6 +168,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func refreshWindowState() {
         guard let window else { return }
+        syncWindowTitle(on: window)
         applyAppearance(to: window)
         if let sheetWindow = presentedSheetWindow {
             applyAppearance(to: sheetWindow)
@@ -184,6 +186,41 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
 
         syncSheetPresentation(on: window)
+    }
+
+    private func syncWindowTitle(on window: NSWindow) {
+        let nextTitle: String
+        let nextSubtitle: String
+        if let overview = store.activeSessionOverview {
+            nextTitle = SidebarProjection.sessionDisplayName(
+                overview,
+                isChild: overview.parentSessionId != nil
+            )
+            nextSubtitle = Self.windowSubtitle(for: overview)
+        } else {
+            nextTitle = L10n.string("app.title")
+            nextSubtitle = ""
+        }
+        if window.title != nextTitle {
+            window.title = nextTitle
+        }
+        if window.subtitle != nextSubtitle {
+            window.subtitle = nextSubtitle
+        }
+    }
+
+    private static func windowSubtitle(for overview: SessionOverviewInfo) -> String {
+        guard overview.role != .verify else { return "" }
+        switch SidebarProjection.visualState(for: overview) {
+        case .running:
+            return L10n.string("status.running")
+        case .attention(.approval):
+            return L10n.string("status.approval")
+        case .attention(.waitingReply):
+            return L10n.string("status.waiting_reply")
+        case .ready, .exited:
+            return ""
+        }
     }
 
     private func syncSheetPresentation(on window: NSWindow) {

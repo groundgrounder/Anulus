@@ -82,14 +82,13 @@ final class ToolbarActionButton: NSButton {
 @MainActor
 final class ToolbarTitleContainerView<Content: View>: NSView {
     let hostingView: NSHostingView<Content>
-    let leadingInset: CGFloat
     private var preferredWidthConstraint: NSLayoutConstraint?
     private var maxWidthConstraint: NSLayoutConstraint?
     private var preferredContentWidth: CGFloat = 140
 
     var maxAllowedWidth: CGFloat = 280 {
         didSet {
-            let clamped = max(44 + leadingInset, maxAllowedWidth.rounded(.down))
+            let clamped = max(44, maxAllowedWidth.rounded(.down))
             if abs(clamped - (maxWidthConstraint?.constant ?? -1)) >= 1 {
                 maxWidthConstraint?.constant = clamped
                 refreshPreferredWidth()
@@ -97,11 +96,10 @@ final class ToolbarTitleContainerView<Content: View>: NSView {
         }
     }
 
-    init(rootView: Content, initialMaxWidth: CGFloat, leadingInset: CGFloat = 0) {
+    init(rootView: Content, initialMaxWidth: CGFloat) {
         self.hostingView = NSHostingView(rootView: rootView)
         self.hostingView.sizingOptions = []
-        self.leadingInset = max(0, leadingInset)
-        let safeInitial = max(44 + self.leadingInset, initialMaxWidth)
+        let safeInitial = max(44, initialMaxWidth)
         self.maxAllowedWidth = safeInitial
         super.init(frame: NSRect(x: 0, y: 0, width: safeInitial, height: 32))
         translatesAutoresizingMaskIntoConstraints = false
@@ -117,11 +115,11 @@ final class ToolbarTitleContainerView<Content: View>: NSView {
         self.preferredWidthConstraint = prefConstraint
 
         NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: self.leadingInset),
+            hostingView.leadingAnchor.constraint(equalTo: leadingAnchor),
             hostingView.trailingAnchor.constraint(equalTo: trailingAnchor),
             hostingView.topAnchor.constraint(equalTo: topAnchor),
             hostingView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            widthAnchor.constraint(greaterThanOrEqualToConstant: 44 + self.leadingInset),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
             heightAnchor.constraint(equalToConstant: 32),
             maxConstraint,
             prefConstraint,
@@ -136,9 +134,8 @@ final class ToolbarTitleContainerView<Content: View>: NSView {
     }
 
     func updateWidth(preferred: CGFloat, maxAllowed: CGFloat) {
-        let floorWidth = 44 + leadingInset
-        preferredContentWidth = max(floorWidth, (preferred + leadingInset).rounded(.up))
-        let clampedMax = max(floorWidth, maxAllowed.rounded(.down))
+        preferredContentWidth = max(44, preferred.rounded(.up))
+        let clampedMax = max(44, maxAllowed.rounded(.down))
         maxAllowedWidth = clampedMax
         if abs(clampedMax - (maxWidthConstraint?.constant ?? -1)) >= 1 {
             maxWidthConstraint?.constant = clampedMax
@@ -147,10 +144,9 @@ final class ToolbarTitleContainerView<Content: View>: NSView {
     }
 
     func refreshPreferredWidth() {
-        let floorWidth = 44 + leadingInset
-        let measured = max(preferredContentWidth, hostingView.fittingSize.width.rounded(.up) + leadingInset)
-        let upper = max(floorWidth, maxAllowedWidth.rounded(.down))
-        let target = min(max(floorWidth, measured), upper)
+        let measured = max(preferredContentWidth, hostingView.fittingSize.width.rounded(.up))
+        let upper = max(44, maxAllowedWidth.rounded(.down))
+        let target = min(max(44, measured), upper)
         if abs(target - (preferredWidthConstraint?.constant ?? -1)) >= 1 {
             preferredWidthConstraint?.constant = target
             invalidateIntrinsicContentSize()
@@ -159,142 +155,10 @@ final class ToolbarTitleContainerView<Content: View>: NSView {
     }
 
     override var intrinsicContentSize: NSSize {
-        let floorWidth = 44 + leadingInset
-        let measured = max(preferredContentWidth, hostingView.fittingSize.width.rounded(.up) + leadingInset)
-        let upper = max(floorWidth, maxAllowedWidth.rounded(.down))
-        let width = min(max(floorWidth, measured), upper)
+        let measured = max(preferredContentWidth, hostingView.fittingSize.width.rounded(.up))
+        let upper = max(44, maxAllowedWidth.rounded(.down))
+        let width = min(max(44, measured), upper)
         return NSSize(width: width, height: 32)
-    }
-}
-
-struct CenterToolbarTitleView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var systemContrast
-    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
-    @Environment(\.controlActiveState) private var controlActiveState
-    @Bindable var store: AppStore
-    @Bindable var activity: ToolbarWindowActivityState
-
-    private var dark: Bool { colorScheme == .dark }
-    private var increasedContrast: Bool { systemContrast == .increased || store.inspectIncreasedContrastOverride }
-    private var reduceTransparency: Bool { systemReduceTransparency || store.inspectReduceTransparencyOverride }
-
-    private var visuallyActive: Bool {
-        ToolbarDimmingPolicy.isVisuallyActive(
-            controlActiveState: controlActiveState,
-            windowIsKey: activity.effectiveWindowActive,
-            appIsActive: activity.appIsActive
-        )
-    }
-
-    private var contentOpacity: Double {
-        ToolbarDimmingPolicy.contentOpacity(
-            isActive: visuallyActive,
-            increasedContrast: increasedContrast
-        )
-    }
-
-    var body: some View {
-        HStack(spacing: 7) {
-            if let sessionOverview = store.activeSessionOverview {
-                Text(
-                    SidebarProjection.sessionDisplayName(
-                        sessionOverview,
-                        isChild: sessionOverview.parentSessionId != nil
-                    )
-                )
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
-
-                if let badge = activeHeaderStatus(for: sessionOverview) {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(badge.color)
-                            .frame(width: 6, height: 6)
-                        Text(badge.label)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule()
-                            .fill(
-                                ChromePalette.badgeFill(
-                                    dark: dark,
-                                    increasedContrast: increasedContrast,
-                                    reduceTransparency: reduceTransparency
-                                )
-                            )
-                    )
-                    .overlay {
-                        if increasedContrast || reduceTransparency {
-                            Capsule()
-                                .strokeBorder(
-                                    ChromePalette.glassFallbackBorder(
-                                        dark: dark,
-                                        increasedContrast: increasedContrast,
-                                        reduceTransparency: reduceTransparency
-                                    ),
-                                    lineWidth: 1.0
-                                )
-                        }
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .help(badge.tooltip)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(badge.tooltip)
-                }
-            } else {
-                Text(L10n.string("app.title"))
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-            }
-        }
-        .opacity(contentOpacity)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier("toolbar-center-title")
-    }
-
-    private struct HeaderStatusBadge {
-        let label: String
-        let tooltip: String
-        let color: Color
-    }
-
-    private func activeHeaderStatus(for overview: SessionOverviewInfo) -> HeaderStatusBadge? {
-        if overview.role == .verify {
-            return nil
-        }
-        let state = SidebarProjection.visualState(for: overview)
-        switch state {
-        case .running:
-            return HeaderStatusBadge(
-                label: L10n.string("status.running"),
-                tooltip: L10n.string("status.session_running_tooltip"),
-                color: Color.accentColor
-            )
-        case .attention(.approval):
-            return HeaderStatusBadge(
-                label: L10n.string("status.approval"),
-                tooltip: L10n.string("status.approval"),
-                color: ChromePalette.amber(dark: dark)
-            )
-        case .attention(.waitingReply):
-            return HeaderStatusBadge(
-                label: L10n.string("status.waiting_reply"),
-                tooltip: L10n.string("status.waiting_reply"),
-                color: ChromePalette.amber(dark: dark)
-            )
-        case .ready, .exited:
-            return nil
-        }
     }
 }
 
@@ -352,7 +216,6 @@ struct InspectorToolbarFileTitleView: View {
 public final class MainToolbarController: NSObject, NSToolbarDelegate {
     public enum ItemID {
         public static let sidebarToggle = NSToolbarItem.Identifier("anulus.toolbar.sidebarToggle")
-        public static let centerTitle = NSToolbarItem.Identifier("anulus.toolbar.centerTitle")
         public static let returnParent = NSToolbarItem.Identifier("anulus.toolbar.returnParent")
         public static let inspectorToggle = NSToolbarItem.Identifier("anulus.toolbar.inspectorToggle")
         public static let inspectorBack = NSToolbarItem.Identifier("anulus.toolbar.inspectorBack")
@@ -371,8 +234,6 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
 
     private(set) var sidebarToggleItem: NSToolbarItem?
     private(set) var sidebarToggleButton: ToolbarActionButton?
-    private(set) var centerTitleItem: NSToolbarItem?
-    private(set) var centerTitleContainer: ToolbarTitleContainerView<CenterToolbarTitleView>?
     private(set) var returnParentItem: NSToolbarItem?
     private(set) var returnParentButton: ToolbarActionButton?
     private(set) var inspectorToggleItem: NSToolbarItem?
@@ -493,7 +354,6 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             .flexibleSpace,
             ItemID.sidebarToggle,
             .sidebarTrackingSeparator,
-            ItemID.centerTitle,
             .flexibleSpace,
             ItemID.returnParent,
             .inspectorTrackingSeparator,
@@ -554,22 +414,6 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             let item = makeActionItem(identifier: itemIdentifier, button: button, label: label)
             sidebarToggleButton = button
             sidebarToggleItem = item
-            return item
-
-        case ItemID.centerTitle:
-            let container = ToolbarTitleContainerView(
-                rootView: CenterToolbarTitleView(store: store, activity: activityState),
-                initialMaxWidth: 320,
-                leadingInset: ChromeMetrics.centerToolbarTitleLeadingInset
-            )
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.isBordered = false
-            item.isNavigational = false
-            item.view = container
-            item.label = L10n.string("app.title")
-            item.paletteLabel = item.label
-            centerTitleContainer = container
-            centerTitleItem = item
             return item
 
         case ItemID.returnParent:
@@ -698,7 +542,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
 
     // MARK: - State & Width Budget Synchronization
 
-    public func syncItems(centerWidth: CGFloat, inspectorWidth: CGFloat) {
+    public func syncItems(inspectorWidth: CGFloat) {
         refreshWindowActivity()
 
         let leftVisible = store.leftSidebarVisible
@@ -780,9 +624,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         }
 
         updateTitleWidthBudgets(
-            centerWidth: centerWidth,
             inspectorWidth: inspectorWidth,
-            showsReturnParent: isChildSession,
             showsBack: showsBack,
             hasOpenDocument: hasOpenDocument,
             hasRevealTarget: hasRevealTarget
@@ -790,33 +632,11 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
     }
 
     public func updateTitleWidthBudgets(
-        centerWidth: CGFloat,
         inspectorWidth: CGFloat,
-        showsReturnParent: Bool,
         showsBack: Bool,
         hasOpenDocument: Bool,
         hasRevealTarget: Bool = false
     ) {
-        let effectiveCenter = max(ChromeMetrics.centerMinWidth, centerWidth)
-        let centerReserved: CGFloat = (showsReturnParent ? 68 : 24) + 28
-        let centerTitleString: String = {
-            if let overview = store.activeSessionOverview {
-                return SidebarProjection.sessionDisplayName(
-                    overview,
-                    isChild: overview.parentSessionId != nil
-                )
-            }
-            return L10n.string("app.title")
-        }()
-        let centerTextWidth = (centerTitleString as NSString).size(
-            withAttributes: [.font: NSFont.systemFont(ofSize: 13.5, weight: .semibold)]
-        ).width
-        let centerPreferred = centerTextWidth + 84
-        centerTitleContainer?.updateWidth(
-            preferred: centerPreferred,
-            maxAllowed: max(140, effectiveCenter - centerReserved)
-        )
-
         if hasOpenDocument, let docTitle = store.inspector.toolbarDocumentTitle {
             // Fixed inspector chrome: toggle (36) + mode (36) + external (36) + optional back (36)
             // + optional revealFinder (36) + inter-item spaces + margins + >= 8pt seam clearance.
@@ -846,10 +666,6 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             inspectorFileTitleContainer?.updateWidth(preferred: 44, maxAllowed: 44)
             inspectorFileTitleItem?.isHidden = true
         }
-    }
-
-    public var centerTitleHostingView: NSView? {
-        centerTitleContainer?.hostingView
     }
 
     public var inspectorFileTitleHostingView: NSView? {

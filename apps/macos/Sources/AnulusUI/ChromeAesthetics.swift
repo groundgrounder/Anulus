@@ -15,9 +15,6 @@ public enum ChromeMetrics {
     public nonisolated static let rightMaxWidth: CGFloat = 520
     public nonisolated static let toolbarButtonSize: CGFloat = 36
     public nonisolated static let toolbarMinSeamClearance: CGFloat = 8
-    /// Leading inset added inside `ToolbarTitleContainerView` on top of AppKit's ~4 pt
-    /// post-tracking-separator gutter so the center title sits 14–16 pt from the left divider seam.
-    public nonisolated static let centerToolbarTitleLeadingInset: CGFloat = 11
     public nonisolated static let sidebarRowHeight: CGFloat = 30
     public nonisolated static let sidebarRowHorizontalPadding: CGFloat = 9
     public nonisolated static let inlineActionButtonSize: CGFloat = 26

@@ -158,8 +158,9 @@ public final class MainSplitViewController: NSSplitViewController {
         sidebarItem.holdingPriority = .defaultLow + 10
         sidebarItem.isCollapsed = !store.leftSidebarVisible
 
-        // Detail pane explicitly sets allowsFullHeightLayout = false so macOS 27's
-        // native NSScrollPocket / NSTitlebarBackgroundView soft blur stays active without hover.
+        // Detail pane keeps allowsFullHeightLayout = false; permanent active-window
+        // NSScrollPocket soft blur without hover is guaranteed by the main window's
+        // native window.titleVisibility = .visible.
         centerItem.minimumThickness = ChromeMetrics.centerMinWidth
         centerItem.canCollapse = false
         centerItem.allowsFullHeightLayout = false
@@ -411,12 +412,8 @@ public final class MainSplitViewController: NSSplitViewController {
 
     public func syncToolbarNow() {
         let views = splitView.arrangedSubviews
-        let leftW = (views.count == 3 && !sidebarItem.isCollapsed) ? views[0].frame.width : 0
         let rightW = (views.count == 3 && !inspectorItem.isCollapsed) ? views[2].frame.width : 0
-        let dividerCount = (sidebarItem.isCollapsed ? 0 : 1) + (inspectorItem.isCollapsed ? 0 : 1)
-        let computedCenter = splitView.bounds.width - leftW - rightW - CGFloat(dividerCount) * splitView.dividerThickness
-        let centerWidth = computedCenter > 0 ? computedCenter : ChromeMetrics.centerMinWidth
         let inspectorWidth = inspectorItem.isCollapsed ? 0 : (rightW > 0 ? rightW : store.rightInspectorWidth)
-        toolbarController.syncItems(centerWidth: centerWidth, inspectorWidth: inspectorWidth)
+        toolbarController.syncItems(inspectorWidth: inspectorWidth)
     }
 }
