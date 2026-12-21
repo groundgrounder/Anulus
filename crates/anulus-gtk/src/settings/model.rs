@@ -453,6 +453,7 @@ impl EnginePreset {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EngineDraft {
     pub key: u64,
+    pub persisted_id: Option<String>,
     pub id: String,
     pub protocol: ProtocolKind,
     pub program: String,
@@ -465,7 +466,12 @@ pub struct EngineDraft {
 }
 
 impl EngineDraft {
-    pub fn from_existing(key: u64, id: String, config: EngineConfig) -> Self {
+    fn from_config(
+        key: u64,
+        id: String,
+        config: EngineConfig,
+        persisted_id: Option<String>,
+    ) -> Self {
         let protocol = config.resolve_protocol(&id).unwrap_or(ProtocolKind::Acp);
         let program = config.program.clone();
         let args_text = shell_words::join(&config.protocol_args);
@@ -481,6 +487,7 @@ impl EngineDraft {
         let env_unset_text = config.protocol_env_unset.join("\n");
         Self {
             key,
+            persisted_id,
             id,
             protocol,
             program,
@@ -493,8 +500,13 @@ impl EngineDraft {
         }
     }
 
+    pub fn from_existing(key: u64, id: String, config: EngineConfig) -> Self {
+        let persisted_id = Some(id.clone());
+        Self::from_config(key, id, config, persisted_id)
+    }
+
     pub fn from_preset(key: u64, id: String, preset: EnginePreset) -> Self {
-        Self::from_existing(key, id, preset.initial_config())
+        Self::from_config(key, id, preset.initial_config(), None)
     }
 
     pub fn from_discovered(key: u64, id: String, agent: &DiscoveredProtocolAgent) -> Self {
@@ -516,7 +528,40 @@ impl EngineDraft {
             codex_sandbox: None,
             codex_approval_policy: None,
         };
-        Self::from_existing(key, id, config)
+        Self::from_config(key, id, config, None)
+    }
+
+    pub fn owned_persisted_id(&self) -> Option<&str> {
+        let persisted = self.persisted_id.as_deref()?;
+        let id = self.id.trim();
+        (id == persisted).then_some(persisted)
+    }
+
+    pub fn launch_config_matches_persisted(&self) -> bool {
+        let Some(persisted) = self.owned_persisted_id() else {
+            return false;
+        };
+        let Ok((id, candidate)) = self.to_engine_config() else {
+            return false;
+        };
+        let base_protocol = self
+            .base
+            .resolve_protocol(persisted)
+            .unwrap_or(ProtocolKind::Acp);
+        id == persisted
+            && self.protocol == base_protocol
+            && candidate.program == self.base.program.trim()
+            && candidate.protocol_args == self.base.protocol_args
+            && candidate.protocol_env == self.base.protocol_env
+            && candidate.protocol_env_unset == self.base.protocol_env_unset
+    }
+
+    pub fn probeable_persisted_id(&self, drafts: &[EngineDraft]) -> Option<String> {
+        let persisted = self.owned_persisted_id()?;
+        if has_id_conflict(self.key, drafts) || !self.launch_config_matches_persisted() {
+            return None;
+        }
+        Some(persisted.to_owned())
     }
 
     pub fn display_id(&self) -> &str {

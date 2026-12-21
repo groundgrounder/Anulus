@@ -16814,3 +16814,721 @@ general = [{ engine = "primary" }]
         drop(host);
     });
 }
+
+#[test]
+fn anl_lnx_03b_v2_unsaved_or_colliding_draft_probe_guard_and_isolation() {
+    use anulus_core::{
+        AnulusHost, Config, EngineCatalogEntry, agent::ModelOption, orchestrator::HostOptions,
+    };
+    use i18n::{Key, text};
+    use settings::{SettingsTestHandle, model::EnginePreset};
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc, time::Duration};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1 = root.join("l1");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&l1).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let probe_log = root.join("probe.log");
+        let mock_probe = root.join("mock_probe.sh");
+        fs::write(
+            &mock_probe,
+            r#"#!/bin/sh
+printf 'invoked:%s\n' "$2" >> "$1"
+exit 1
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_probe).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_probe, perms).unwrap();
+
+        let pre_cached = std::collections::BTreeMap::from([(
+            "acp-mock".to_owned(),
+            EngineCatalogEntry {
+                engine: "acp-mock".into(),
+                models: vec![ModelOption {
+                    id: "acp-cached-v1".into(),
+                    name: "ACP Cached".into(),
+                    description: None,
+                    thought_levels: Vec::new(),
+                    default_thought_level_id: None,
+                }],
+                thought_levels: Vec::new(),
+                updated_at_ms: 1_700_000_000_000,
+            },
+        )]);
+        fs::write(
+            data_dir.join("engine_catalog.json"),
+            serde_json::to_string(&pre_cached).unwrap(),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[engines.acp-mock]
+program = "/bin/sh"
+protocol = "acp"
+enforce_landlock = false
+protocol_args = [{}, {}, "acp"]
+
+[engines.codex-mock]
+program = "/bin/sh"
+protocol = "codex"
+enforce_landlock = false
+protocol_args = [{}, {}, "codex"]
+
+[profiles]
+general = [{{ engine = "acp-mock" }}]
+"#,
+                serde_json::to_string(mock_probe.to_str().unwrap()).unwrap(),
+                serde_json::to_string(probe_log.to_str().unwrap()).unwrap(),
+                serde_json::to_string(mock_probe.to_str().unwrap()).unwrap(),
+                serde_json::to_string(probe_log.to_str().unwrap()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new("test-host", root.join("anulus"), root.join("skills"))
+            .with_data_dir(data_dir);
+        let host = Arc::new(AnulusHost::new(cfg, options).unwrap());
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let worker = worker::Worker::new();
+        {
+            let h = host.clone();
+            let p = config_path.clone();
+            let ready = Rc::new(Cell::new(false));
+            worker.call(
+                move |state| {
+                    *state = worker::Backend::with_host(Some(h), p);
+                },
+                {
+                    let ready = ready.clone();
+                    move |()| ready.set(true)
+                },
+            );
+            wait_until(|| {
+                pump_gtk_for(Duration::from_millis(16));
+                ready.get()
+            });
+        }
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(640)
+            .build();
+        win.present();
+
+        let handle = SettingsTestHandle::open_full_with_host_and_extras(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            cfg.runtime_settings(),
+            cfg.configured_workspaces().clone(),
+            cfg.engines.clone(),
+            cfg.profiles.clone(),
+            cfg.profile_descriptions.clone(),
+            host.cached_engine_catalog(),
+            |_| {},
+            false,
+        );
+        pump_gtk_for(Duration::from_millis(40));
+
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.set_visible_page("tools");
+            let acp_key = ctrl.find_key_by_id("acp-mock").unwrap();
+            let codex_key = ctrl.find_key_by_id("codex-mock").unwrap();
+
+            // 1. Rename persisted `codex-mock` to collide with persisted `acp-mock` without saving.
+            ctrl.select_engine(codex_key);
+            ctrl.set_id_text("acp-mock");
+            assert_eq!(
+                ctrl.catalog_summary_text(),
+                text(Key::SettingsCatalogNotCached),
+                "colliding draft must not borrow acp-mock's cached catalog"
+            );
+            ctrl.probe_selected_engine_catalog();
+            assert!(!ctrl.is_probing_selected_catalog());
+            assert!(ctrl.catalog_error_visible());
+            assert_eq!(
+                ctrl.catalog_error_text(),
+                text(Key::SettingsCatalogSaveFirstHint)
+            );
+            assert!(
+                !probe_log.exists(),
+                "colliding renamed draft must send zero probe RPC"
+            );
+
+            // Switch to real `acp-mock`: its cache & error state must remain unpolluted.
+            ctrl.select_engine(acp_key);
+            assert!(ctrl.catalog_summary_text().contains('1'));
+            assert!(
+                !ctrl.catalog_error_visible(),
+                "acp-mock must not inherit SaveFirstHint from colliding draft"
+            );
+            // Probing `acp-mock` while an ID conflict exists must also be blocked without RPC.
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.catalog_error_visible());
+            assert_eq!(
+                ctrl.catalog_error_text(),
+                text(Key::SettingsCatalogSaveFirstHint)
+            );
+            assert!(!probe_log.exists(), "conflicting ID must block probe RPC");
+            ctrl.dismiss_selected_catalog_error();
+            assert!(!ctrl.catalog_error_visible());
+
+            // Restore `codex-mock` ID.
+            ctrl.select_engine(codex_key);
+            ctrl.set_id_text("codex-mock");
+            ctrl.dismiss_selected_catalog_error();
+
+            // 2. Brand-new draft named `acp-mock`: zero RPC, no cache borrowing, no error pollution.
+            ctrl.add_preset(EnginePreset::Custom);
+            let new_key = ctrl.find_key_by_id("custom").unwrap();
+            ctrl.set_id_text("acp-mock");
+            assert_eq!(
+                ctrl.catalog_summary_text(),
+                text(Key::SettingsCatalogNotCached)
+            );
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.catalog_error_visible());
+            assert_eq!(
+                ctrl.catalog_error_text(),
+                text(Key::SettingsCatalogSaveFirstHint)
+            );
+            assert!(
+                !probe_log.exists(),
+                "unsaved new draft named acp-mock must send zero probe RPC"
+            );
+            ctrl.select_engine(acp_key);
+            assert!(ctrl.catalog_summary_text().contains('1'));
+            assert!(
+                !ctrl.catalog_error_visible(),
+                "acp-mock error state must not be polluted by new colliding draft"
+            );
+            ctrl.remove_engine(new_key);
+
+            // 3. Editing launch-relevant fields (program / protocol / args / env / env_unset) on
+            //    persisted `codex-mock` without saving must block probe with zero RPC.
+            ctrl.select_engine(codex_key);
+            let orig_args = ctrl
+                .drafts_snapshot()
+                .into_iter()
+                .find(|d| d.key == codex_key)
+                .unwrap()
+                .args_text;
+
+            ctrl.set_command_text("/usr/bin/env");
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.catalog_error_visible());
+            assert_eq!(
+                ctrl.catalog_error_text(),
+                text(Key::SettingsCatalogSaveFirstHint)
+            );
+            assert!(
+                !probe_log.exists(),
+                "edited command must not send probe RPC"
+            );
+            ctrl.set_command_text("/bin/sh");
+            ctrl.dismiss_selected_catalog_error();
+
+            ctrl.set_protocol_index(0); // Codex -> ACP
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.catalog_error_visible());
+            assert!(
+                !probe_log.exists(),
+                "edited protocol must not send probe RPC"
+            );
+            ctrl.set_protocol_index(1);
+            ctrl.dismiss_selected_catalog_error();
+
+            ctrl.set_args_text("--changed");
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.catalog_error_visible());
+            assert!(!probe_log.exists(), "edited args must not send probe RPC");
+            ctrl.set_args_text(&orig_args);
+            ctrl.dismiss_selected_catalog_error();
+
+            ctrl.set_env_add_text("EXTRA_FLAG=1");
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.catalog_error_visible());
+            assert!(!probe_log.exists(), "edited env must not send probe RPC");
+            ctrl.set_env_add_text("");
+            ctrl.dismiss_selected_catalog_error();
+
+            ctrl.set_env_unset_text("SOME_VAR");
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.catalog_error_visible());
+            assert!(
+                !probe_log.exists(),
+                "edited env_unset must not send probe RPC"
+            );
+            ctrl.set_env_unset_text("");
+            ctrl.dismiss_selected_catalog_error();
+
+            // Restored persisted draft is probeable again.
+            let drafts = ctrl.drafts_snapshot();
+            let codex_draft = drafts.iter().find(|d| d.key == codex_key).unwrap();
+            assert_eq!(
+                codex_draft.probeable_persisted_id(&drafts).as_deref(),
+                Some("codex-mock")
+            );
+        }
+
+        if let Some(w) = handle.window() {
+            w.close();
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            handle.controller().is_none()
+        });
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        win.destroy();
+        pump_gtk_for(Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_03b_v2_reload_monotonic_probe_generation_drops_stale_callback() {
+    use anulus_core::{AnulusHost, Config, orchestrator::HostOptions};
+    use settings::SettingsTestHandle;
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc, time::Duration};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1 = root.join("l1");
+        let data_dir = root.join("data");
+        let gate_dir = root.join("gate");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&l1).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&gate_dir).unwrap();
+
+        let mock_probe = root.join("gated_probe_acp.sh");
+        fs::write(
+            &mock_probe,
+            r#"#!/bin/sh
+gate_dir="$1"
+if mkdir "$gate_dir/slot-1" 2>/dev/null; then
+    run=1
+    model_id="stale-probe-1"
+else
+    mkdir "$gate_dir/slot-2" 2>/dev/null || true
+    run=2
+    model_id="fresh-probe-2"
+fi
+printf '%s\n' "$run" > "$gate_dir/started-$run"
+while [ ! -f "$gate_dir/release-$run" ]; do
+    sleep 0.04
+done
+while IFS= read -r line; do
+    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"mock","version":"1.0"}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"probe-sess-%s","models":{"availableModels":[{"modelId":"%s","name":"%s"}],"currentModelId":"%s"},"configOptions":[]}}\n' "$id" "$run" "$model_id" "$model_id" "$model_id"
+            printf 'done\n' > "$gate_dir/done-$run"
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_probe).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_probe, perms).unwrap();
+
+        let config_path = root.join("config.toml");
+        let config_body = |confirm: bool| {
+            format!(
+                r#"
+confirm_before_dispatch = {confirm}
+
+[level1]
+id = "daily"
+path = "l1"
+
+[engines.acp-mock]
+program = "/bin/sh"
+protocol = "acp"
+enforce_landlock = false
+protocol_args = [{}, {}]
+
+[profiles]
+general = [{{ engine = "acp-mock" }}]
+"#,
+                serde_json::to_string(mock_probe.to_str().unwrap()).unwrap(),
+                serde_json::to_string(gate_dir.to_str().unwrap()).unwrap(),
+            )
+        };
+        fs::write(&config_path, config_body(false)).unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new("test-host", root.join("anulus"), root.join("skills"))
+            .with_data_dir(data_dir);
+        let host = Arc::new(AnulusHost::new(cfg, options).unwrap());
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let worker = worker::Worker::new();
+        {
+            let h = host.clone();
+            let p = config_path.clone();
+            let ready = Rc::new(Cell::new(false));
+            worker.call(
+                move |state| {
+                    *state = worker::Backend::with_host(Some(h), p);
+                },
+                {
+                    let ready = ready.clone();
+                    move |()| ready.set(true)
+                },
+            );
+            wait_until(|| {
+                pump_gtk_for(Duration::from_millis(16));
+                ready.get()
+            });
+        }
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(640)
+            .build();
+        win.present();
+
+        let handle = SettingsTestHandle::open_full_with_host_and_extras(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            cfg.runtime_settings(),
+            cfg.configured_workspaces().clone(),
+            cfg.engines.clone(),
+            cfg.profiles.clone(),
+            cfg.profile_descriptions.clone(),
+            Vec::new(),
+            |_| {},
+            false,
+        );
+        pump_gtk_for(Duration::from_millis(40));
+
+        // 1. Start Probe 1 (held at gate 1).
+        let key_before_reload = {
+            let ctrl = handle.controller().unwrap();
+            ctrl.set_visible_page("tools");
+            let key = ctrl.find_key_by_id("acp-mock").unwrap();
+            ctrl.select_engine(key);
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.is_probing_selected_catalog());
+            assert!(!ctrl.catalog_probe_sensitive());
+            key
+        };
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            gate_dir.join("started-1").exists()
+        });
+
+        // 2. Externally modify config.toml and reload settings from disk.
+        fs::write(&config_path, config_body(true)).unwrap();
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.reload_from_disk();
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            handle.controller().is_some_and(|c| {
+                c.confirm_active()
+                    && c.find_key_by_id("acp-mock") != Some(key_before_reload)
+                    && !c.is_probing_selected_catalog()
+            })
+        });
+
+        // 3. Start Probe 2 (held at gate 2).
+        {
+            let ctrl = handle.controller().unwrap();
+            let key = ctrl.find_key_by_id("acp-mock").unwrap();
+            ctrl.select_engine(key);
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.is_probing_selected_catalog());
+            assert!(!ctrl.catalog_probe_sensitive());
+            assert!(!ctrl.catalog_is_expanded());
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            gate_dir.join("started-2").exists()
+        });
+
+        // 4. Release ONLY Probe 1: its stale callback must be completely discarded!
+        fs::write(gate_dir.join("release-1"), "go").unwrap();
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            gate_dir.join("done-1").exists()
+        });
+        pump_gtk_for(Duration::from_millis(250));
+        {
+            let ctrl = handle.controller().unwrap();
+            assert!(
+                ctrl.is_probing_selected_catalog(),
+                "stale probe 1 must not clear probe 2 in-flight state"
+            );
+            assert!(
+                !ctrl.catalog_probe_sensitive(),
+                "probe button must stay disabled while probe 2 is still in flight"
+            );
+            assert!(
+                !ctrl.catalog_is_expanded(),
+                "stale probe 1 must not prematurely expand catalog card"
+            );
+            assert!(
+                ctrl.catalog_entry_for("acp-mock").is_none(),
+                "stale probe 1 must not overwrite catalog entry before probe 2 completes"
+            );
+        }
+
+        // 5. Release Probe 2: now card updates & expands with fresh-probe-2.
+        fs::write(gate_dir.join("release-2"), "go").unwrap();
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(25));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_probing_selected_catalog() && c.catalog_is_expanded())
+        });
+        {
+            let ctrl = handle.controller().unwrap();
+            assert!(ctrl.catalog_probe_sensitive());
+            let entry = ctrl.catalog_entry_for("acp-mock").unwrap();
+            assert_eq!(entry.models.len(), 1);
+            assert_eq!(entry.models[0].id, "fresh-probe-2");
+        }
+
+        if let Some(w) = handle.window() {
+            w.close();
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            handle.controller().is_none()
+        });
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        win.destroy();
+        pump_gtk_for(Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_03b_v2_catalog_model_rows_render_monospace_id_when_name_matches_or_empty() {
+    use anulus_core::{
+        AnulusHost, Config, EngineCatalogEntry, agent::ModelOption, orchestrator::HostOptions,
+    };
+    use gtk4::prelude::*;
+    use settings::SettingsTestHandle;
+    use std::{cell::Cell, fs, rc::Rc, sync::Arc, time::Duration};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1 = root.join("l1");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&l1).unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[engines.codex-mock]
+program = "/bin/sh"
+protocol = "codex"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "codex-mock" }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let host = Arc::new(
+            AnulusHost::new(
+                cfg,
+                HostOptions::new("test-host", root.join("anulus"), root.join("skills")),
+            )
+            .unwrap(),
+        );
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let worker = worker::Worker::new();
+        {
+            let h = host.clone();
+            let p = config_path.clone();
+            let ready = Rc::new(Cell::new(false));
+            worker.call(
+                move |state| {
+                    *state = worker::Backend::with_host(Some(h), p);
+                },
+                {
+                    let ready = ready.clone();
+                    move |()| ready.set(true)
+                },
+            );
+            wait_until(|| {
+                pump_gtk_for(Duration::from_millis(16));
+                ready.get()
+            });
+        }
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(640)
+            .build();
+        win.present();
+
+        let catalog = vec![EngineCatalogEntry {
+            engine: "codex-mock".into(),
+            models: vec![
+                ModelOption {
+                    id: "review-v1".into(),
+                    name: "review-v1".into(),
+                    description: None,
+                    thought_levels: Vec::new(),
+                    default_thought_level_id: None,
+                },
+                ModelOption {
+                    id: "bare-id-only".into(),
+                    name: String::new(),
+                    description: None,
+                    thought_levels: Vec::new(),
+                    default_thought_level_id: None,
+                },
+                ModelOption {
+                    id: "alpha-pro".into(),
+                    name: "Alpha Pro".into(),
+                    description: None,
+                    thought_levels: Vec::new(),
+                    default_thought_level_id: None,
+                },
+            ],
+            thought_levels: Vec::new(),
+            updated_at_ms: 1_700_000_000_000,
+        }];
+
+        let handle = SettingsTestHandle::open_full_with_host_and_extras(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            cfg.runtime_settings(),
+            cfg.configured_workspaces().clone(),
+            cfg.engines.clone(),
+            cfg.profiles.clone(),
+            cfg.profile_descriptions.clone(),
+            catalog,
+            |_| {},
+            false,
+        );
+        pump_gtk_for(Duration::from_millis(40));
+
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.set_visible_page("tools");
+            let key = ctrl.find_key_by_id("codex-mock").unwrap();
+            ctrl.select_engine(key);
+            ctrl.toggle_catalog_expanded();
+            assert!(ctrl.catalog_is_expanded());
+
+            let mut labels = Vec::new();
+            collect_labels_in_widget(ctrl.catalog_body_widget().upcast_ref(), &mut labels);
+
+            // name == id -> single monospace ID label
+            let same_labels: Vec<&gtk4::Label> =
+                labels.iter().filter(|l| l.text() == "review-v1").collect();
+            assert_eq!(same_labels.len(), 1);
+            assert!(same_labels[0].has_css_class("settings-catalog-model-id"));
+            assert!(same_labels[0].has_css_class("monospace"));
+
+            // name == "" -> single monospace ID label
+            let empty_labels: Vec<&gtk4::Label> = labels
+                .iter()
+                .filter(|l| l.text() == "bare-id-only")
+                .collect();
+            assert_eq!(empty_labels.len(), 1);
+            assert!(empty_labels[0].has_css_class("settings-catalog-model-id"));
+            assert!(empty_labels[0].has_css_class("monospace"));
+
+            // name != id -> readable name + dimmed monospace ID
+            let readable_name = labels
+                .iter()
+                .find(|l| l.text() == "Alpha Pro")
+                .expect("readable name label");
+            assert!(readable_name.has_css_class("settings-catalog-model-name"));
+            assert!(!readable_name.has_css_class("settings-catalog-model-id"));
+
+            let distinct_id = labels
+                .iter()
+                .find(|l| l.text() == "alpha-pro")
+                .expect("distinct ID label");
+            assert!(distinct_id.has_css_class("settings-catalog-model-id"));
+            assert!(distinct_id.has_css_class("monospace"));
+            assert!(distinct_id.has_css_class("dim-label"));
+        }
+
+        if let Some(w) = handle.window() {
+            w.close();
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            handle.controller().is_none()
+        });
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        win.destroy();
+        pump_gtk_for(Duration::from_millis(30));
+    });
+}

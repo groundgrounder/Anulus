@@ -200,13 +200,13 @@ pub(crate) struct SettingsController {
     // Mutable draft state
     workspaces: RefCell<WorkspacesDraft>,
     drafts: RefCell<Vec<EngineDraft>>,
-    persisted_engine_ids: RefCell<BTreeSet<String>>,
     selected_key: Cell<Option<u64>>,
     catalog_by_engine: RefCell<BTreeMap<String, EngineCatalogEntry>>,
-    catalog_expanded: RefCell<BTreeSet<String>>,
-    probing_engines: RefCell<BTreeSet<String>>,
-    catalog_errors: RefCell<BTreeMap<String, (Key, String)>>,
-    catalog_probe_generations: RefCell<BTreeMap<String, u64>>,
+    catalog_expanded: RefCell<BTreeSet<u64>>,
+    probing_drafts: RefCell<BTreeSet<u64>>,
+    catalog_errors: RefCell<BTreeMap<u64, (Key, String)>>,
+    catalog_probe_generations: RefCell<BTreeMap<u64, u64>>,
+    catalog_probe_seq: Cell<u64>,
     profiles: RefCell<Vec<RouteProfileDraft>>,
     selected_profile_key: Cell<Option<u64>>,
     next_key: Cell<u64>,
@@ -746,7 +746,6 @@ fn present_window(
     // Seed initial drafts from snapshot
     let mut seq = 1u64;
     let initial_workspaces = WorkspacesDraft::from_config(&snapshot.workspaces, &mut seq);
-    let initial_persisted_ids: BTreeSet<String> = snapshot.engines.keys().cloned().collect();
     let mut initial_drafts = Vec::with_capacity(snapshot.engines.len());
     for (id, config) in snapshot.engines {
         initial_drafts.push(EngineDraft::from_existing(seq, id, config));
@@ -817,13 +816,13 @@ fn present_window(
         cancel_btn,
         workspaces: RefCell::new(initial_workspaces),
         drafts: RefCell::new(initial_drafts),
-        persisted_engine_ids: RefCell::new(initial_persisted_ids),
         selected_key: Cell::new(initial_selected_engine),
         catalog_by_engine: RefCell::new(initial_catalog),
         catalog_expanded: RefCell::new(BTreeSet::new()),
-        probing_engines: RefCell::new(BTreeSet::new()),
+        probing_drafts: RefCell::new(BTreeSet::new()),
         catalog_errors: RefCell::new(BTreeMap::new()),
         catalog_probe_generations: RefCell::new(BTreeMap::new()),
+        catalog_probe_seq: Cell::new(0),
         profiles: RefCell::new(initial_profiles),
         selected_profile_key: Cell::new(initial_selected_profile),
         next_key: Cell::new(seq),
@@ -1075,7 +1074,7 @@ impl SettingsController {
         self.probe_generation
             .set(self.probe_generation.get().wrapping_add(1));
         self.catalog_probe_generations.borrow_mut().clear();
-        self.probing_engines.borrow_mut().clear();
+        self.probing_drafts.borrow_mut().clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1510,7 +1509,6 @@ impl SettingsController {
 
         let mut seq = self.next_key.get();
         let ws = WorkspacesDraft::from_config(&snapshot.workspaces, &mut seq);
-        let persisted_ids: BTreeSet<String> = snapshot.engines.keys().cloned().collect();
         let mut drafts = Vec::with_capacity(snapshot.engines.len());
         for (id, config) in snapshot.engines {
             drafts.push(EngineDraft::from_existing(seq, id, config));
@@ -1530,9 +1528,9 @@ impl SettingsController {
         self.next_key.set(seq);
 
         *self.workspaces.borrow_mut() = ws;
-        *self.persisted_engine_ids.borrow_mut() = persisted_ids;
         *self.catalog_by_engine.borrow_mut() = catalog;
-        self.probing_engines.borrow_mut().clear();
+        self.catalog_expanded.borrow_mut().clear();
+        self.probing_drafts.borrow_mut().clear();
         self.catalog_errors.borrow_mut().clear();
         self.catalog_probe_generations.borrow_mut().clear();
         self.selected_key.set(drafts.first().map(|d| d.key));
@@ -2049,6 +2047,10 @@ impl SettingsController {
                 }
             }
         }
+        self.catalog_probe_generations.borrow_mut().remove(&key);
+        self.probing_drafts.borrow_mut().remove(&key);
+        self.catalog_errors.borrow_mut().remove(&key);
+        self.catalog_expanded.borrow_mut().remove(&key);
         self.selected_key.set(next_selected);
         self.rebuild_configured_list();
         self.refresh_discovered_list();
@@ -2245,30 +2247,38 @@ impl SettingsController {
         self.trigger_command_probe(draft.program);
     }
 
-    fn selected_engine_id(&self) -> Option<String> {
+    fn selected_draft(&self) -> Option<EngineDraft> {
         let key = self.selected_key.get()?;
         self.drafts
             .borrow()
             .iter()
             .find(|draft| draft.key == key)
-            .map(|draft| draft.id.trim().to_owned())
+            .cloned()
+    }
+
+    fn next_catalog_probe_generation(&self) -> u64 {
+        let next = self.catalog_probe_seq.get().saturating_add(1);
+        self.catalog_probe_seq.set(next);
+        next
     }
 
     fn sync_catalog_card(&self) {
-        let Some(engine_id) = self.selected_engine_id() else {
+        let Some(draft) = self.selected_draft() else {
             self.catalog_group.set_visible(false);
             return;
         };
         self.catalog_group.set_visible(true);
 
-        let entry = (!engine_id.is_empty())
-            .then(|| self.catalog_by_engine.borrow().get(&engine_id).cloned())
-            .flatten();
-        let expanded = !engine_id.is_empty() && self.catalog_expanded.borrow().contains(&engine_id);
-        let probing = !engine_id.is_empty() && self.probing_engines.borrow().contains(&engine_id);
-        let probe_error = (!engine_id.is_empty())
-            .then(|| self.catalog_errors.borrow().get(&engine_id).cloned())
-            .flatten();
+        let draft_key = draft.key;
+        let engine_id = draft.id.trim().to_owned();
+        let owned_persisted = draft.owned_persisted_id().map(str::to_owned);
+
+        let entry = owned_persisted
+            .as_deref()
+            .and_then(|id| self.catalog_by_engine.borrow().get(id).cloned());
+        let expanded = self.catalog_expanded.borrow().contains(&draft_key);
+        let probing = self.probing_drafts.borrow().contains(&draft_key);
+        let probe_error = self.catalog_errors.borrow().get(&draft_key).cloned();
 
         self.catalog_toggle_icon.set_icon_name(Some(if expanded {
             "pan-down-symbolic"
@@ -2353,58 +2363,64 @@ impl SettingsController {
     }
 
     pub(crate) fn toggle_catalog_expanded(&self) {
-        let Some(engine_id) = self.selected_engine_id().filter(|id| !id.is_empty()) else {
+        let Some(draft_key) = self.selected_key.get() else {
             return;
         };
         {
             let mut expanded = self.catalog_expanded.borrow_mut();
-            if !expanded.remove(&engine_id) {
-                expanded.insert(engine_id);
+            if !expanded.remove(&draft_key) {
+                expanded.insert(draft_key);
             }
         }
         self.sync_catalog_card();
     }
 
     pub(crate) fn dismiss_selected_catalog_error(&self) {
-        let Some(engine_id) = self.selected_engine_id().filter(|id| !id.is_empty()) else {
+        let Some(draft_key) = self.selected_key.get() else {
             return;
         };
-        self.catalog_errors.borrow_mut().remove(&engine_id);
+        self.catalog_errors.borrow_mut().remove(&draft_key);
         self.sync_catalog_card();
     }
 
     pub(crate) fn probe_selected_engine_catalog(self: &Rc<Self>) {
-        let Some(engine_id) = self.selected_engine_id().filter(|id| !id.is_empty()) else {
+        if self.closed.get() {
+            return;
+        }
+        let Some(draft_key) = self.selected_key.get() else {
             return;
         };
-        self.probe_engine_catalog(engine_id);
-    }
-
-    pub(crate) fn probe_engine_catalog(self: &Rc<Self>, raw_engine_id: String) {
-        let engine_id = raw_engine_id.trim().to_owned();
-        if engine_id.is_empty() || self.closed.get() {
+        if self.probing_drafts.borrow().contains(&draft_key) {
             return;
         }
-        if self.probing_engines.borrow().contains(&engine_id) {
+        let (has_nonempty_id, probeable_id) = {
+            let drafts = self.drafts.borrow();
+            let Some(draft) = drafts.iter().find(|d| d.key == draft_key) else {
+                return;
+            };
+            (
+                !draft.id.trim().is_empty(),
+                draft.probeable_persisted_id(&drafts),
+            )
+        };
+        if !has_nonempty_id {
             return;
         }
-        if !self.persisted_engine_ids.borrow().contains(&engine_id) {
+        let Some(engine_id) = probeable_id else {
             self.catalog_errors.borrow_mut().insert(
-                engine_id,
+                draft_key,
                 (Key::SettingsCatalogSaveFirstHint, String::new()),
             );
             self.sync_catalog_card();
             return;
-        }
-
-        self.catalog_errors.borrow_mut().remove(&engine_id);
-        self.probing_engines.borrow_mut().insert(engine_id.clone());
-        let generation = {
-            let mut gens = self.catalog_probe_generations.borrow_mut();
-            let next = gens.get(&engine_id).copied().unwrap_or(0).wrapping_add(1);
-            gens.insert(engine_id.clone(), next);
-            next
         };
+
+        self.catalog_errors.borrow_mut().remove(&draft_key);
+        self.probing_drafts.borrow_mut().insert(draft_key);
+        let generation = self.next_catalog_probe_generation();
+        self.catalog_probe_generations
+            .borrow_mut()
+            .insert(draft_key, generation);
         self.sync_catalog_card();
 
         let probe_id = engine_id.clone();
@@ -2432,12 +2448,22 @@ impl SettingsController {
                         let current_gen = this
                             .catalog_probe_generations
                             .borrow()
-                            .get(&engine_id)
+                            .get(&draft_key)
                             .copied();
                         if current_gen != Some(generation) {
                             return;
                         }
-                        this.probing_engines.borrow_mut().remove(&engine_id);
+                        this.catalog_probe_generations
+                            .borrow_mut()
+                            .remove(&draft_key);
+                        this.probing_drafts.borrow_mut().remove(&draft_key);
+                        let still_owns_id = this
+                            .drafts
+                            .borrow()
+                            .iter()
+                            .find(|d| d.key == draft_key)
+                            .and_then(EngineDraft::owned_persisted_id)
+                            == Some(engine_id.as_str());
                         match outcome {
                             Ok(Ok(entry)) => {
                                 let canonical = entry.engine.clone();
@@ -2448,23 +2474,24 @@ impl SettingsController {
                                         catalog.insert(engine_id.clone(), entry);
                                     }
                                 }
-                                this.catalog_errors.borrow_mut().remove(&engine_id);
-                                this.catalog_expanded.borrow_mut().insert(engine_id.clone());
+                                this.catalog_errors.borrow_mut().remove(&draft_key);
+                                if still_owns_id {
+                                    this.catalog_expanded.borrow_mut().insert(draft_key);
+                                }
                                 this.sync_catalog_card();
                                 this.rebuild_routing_detail();
                             }
                             Ok(Err((key, detail))) => {
                                 this.catalog_errors
                                     .borrow_mut()
-                                    .insert(engine_id.clone(), (key, detail));
+                                    .insert(draft_key, (key, detail));
                                 this.sync_catalog_card();
                             }
                             Err(err_detail) => {
                                 let safe = sanitize_credentials_in_error(err_detail);
-                                this.catalog_errors.borrow_mut().insert(
-                                    engine_id.clone(),
-                                    (Key::SettingsCatalogProbeError, safe),
-                                );
+                                this.catalog_errors
+                                    .borrow_mut()
+                                    .insert(draft_key, (Key::SettingsCatalogProbeError, safe));
                                 this.sync_catalog_card();
                             }
                         }
@@ -2824,8 +2851,7 @@ impl SettingsController {
             .borrow()
             .iter()
             .find(|draft| draft.key == engine_key)
-            .map(|draft| draft.id.trim().to_owned())
-            .filter(|id| !id.is_empty())
+            .and_then(|draft| draft.owned_persisted_id().map(str::to_owned))
     }
 
     fn cached_models_for_candidate(&self, profile_key: u64, cand_key: u64) -> Vec<ModelOption> {
@@ -3353,6 +3379,16 @@ impl SettingsController {
         self.save_btn.set_sensitive(false);
         self.clear_footer_error();
         let submission = self.submission();
+        let submitted_engines: BTreeMap<u64, (String, EngineConfig)> = submission
+            .drafts
+            .iter()
+            .filter_map(|draft| {
+                draft
+                    .to_engine_config()
+                    .ok()
+                    .map(|(id, cfg)| (draft.key, (id, cfg)))
+            })
+            .collect();
         let done = Box::new(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -3361,14 +3397,18 @@ impl SettingsController {
                 this.save_btn.set_sensitive(true);
                 match result {
                     Ok(choices) => {
-                        let persisted: BTreeSet<String> = choices.engines.iter().cloned().collect();
                         {
-                            let mut errors = this.catalog_errors.borrow_mut();
-                            for id in &persisted {
-                                errors.remove(id);
+                            let mut drafts = this.drafts.borrow_mut();
+                            for draft in drafts.iter_mut() {
+                                if let Some((saved_id, saved_cfg)) =
+                                    submitted_engines.get(&draft.key)
+                                {
+                                    draft.persisted_id = Some(saved_id.clone());
+                                    draft.base = saved_cfg.clone();
+                                }
                             }
                         }
-                        *this.persisted_engine_ids.borrow_mut() = persisted;
+                        this.catalog_errors.borrow_mut().clear();
                         (this.on_saved)(choices);
                         if let Some(window) = this.window.upgrade() {
                             window.close();
@@ -3399,22 +3439,29 @@ fn catalog_model_row(model: &ModelOption, thought_levels: &[ThoughtLevelOption])
     row.add_css_class("settings-catalog-model-row");
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let display_name = if model.name.trim().is_empty() {
-        model.id.as_str()
+    let trimmed_name = model.name.trim();
+    if trimmed_name.is_empty() || trimmed_name == model.id {
+        let id_lbl = gtk4::Label::new(Some(&model.id));
+        id_lbl.add_css_class("settings-catalog-model-name");
+        id_lbl.add_css_class("settings-catalog-model-id");
+        id_lbl.add_css_class("monospace");
+        id_lbl.set_xalign(0.0);
+        id_lbl.set_hexpand(true);
+        id_lbl.set_single_line_mode(true);
+        id_lbl.set_ellipsize(pango::EllipsizeMode::Middle);
+        head.append(&id_lbl);
     } else {
-        model.name.as_str()
-    };
-    let name_lbl = gtk4::Label::new(Some(display_name));
-    name_lbl.add_css_class("settings-catalog-model-name");
-    name_lbl.set_xalign(0.0);
-    name_lbl.set_single_line_mode(true);
-    name_lbl.set_ellipsize(pango::EllipsizeMode::End);
-    head.append(&name_lbl);
+        let name_lbl = gtk4::Label::new(Some(trimmed_name));
+        name_lbl.add_css_class("settings-catalog-model-name");
+        name_lbl.set_xalign(0.0);
+        name_lbl.set_single_line_mode(true);
+        name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        head.append(&name_lbl);
 
-    if !model.name.trim().is_empty() && model.name != model.id {
         let id_lbl = gtk4::Label::new(Some(&model.id));
         id_lbl.add_css_class("dim-label");
         id_lbl.add_css_class("settings-catalog-model-id");
+        id_lbl.add_css_class("monospace");
         id_lbl.set_xalign(0.0);
         id_lbl.set_hexpand(true);
         id_lbl.set_single_line_mode(true);
@@ -3982,8 +4029,9 @@ impl SettingsController {
     }
 
     pub(crate) fn is_probing_selected_catalog(&self) -> bool {
-        self.selected_engine_id()
-            .is_some_and(|id| self.probing_engines.borrow().contains(&id))
+        self.selected_key
+            .get()
+            .is_some_and(|key| self.probing_drafts.borrow().contains(&key))
     }
 
     pub(crate) fn catalog_error_visible(&self) -> bool {

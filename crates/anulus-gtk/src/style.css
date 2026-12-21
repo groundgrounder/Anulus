@@ -1707,6 +1707,10 @@ button.settings-catalog-probe-btn {
   font-size: 0.82em;
 }
 
+.settings-catalog-model-name.settings-catalog-model-id {
+  font-size: 0.88em;
+}
+
 .settings-catalog-empty {
   padding: 10px 14px;
   font-size: 0.86em;
