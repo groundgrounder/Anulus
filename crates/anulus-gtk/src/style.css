@@ -146,9 +146,17 @@ button.stop-action:hover {
 }
 
 .workspace-root:hover,
-.session-row:hover,
 .file-entry:hover {
   background-color: alpha(currentColor, 0.055);
+}
+
+.session-row:hover {
+  background-color: alpha(@sidebar_fg_color, 0.075);
+}
+
+.session-row:focus-visible {
+  outline: 2px solid alpha(@accent_color, 0.65);
+  outline-offset: -2px;
 }
 
 .workspace-name {
@@ -209,8 +217,8 @@ button.file-ctx-item:hover {
   transition: opacity 120ms ease, background-color 120ms ease;
 }
 
-.workspace-disclosure:hover,
-.workspace-disclosure:focus-visible {
+.workspace-disclosure.workspace-disclosure-interactive:hover,
+.workspace-disclosure.workspace-disclosure-interactive:focus-visible {
   opacity: 1.0;
   background-color: alpha(currentColor, 0.07);
 }
@@ -299,7 +307,7 @@ button.history-pop-item:hover {
 }
 
 .workspace-sessions {
-  margin-left: 15px;
+  margin-left: 12px;
   padding-left: 8px;
   margin-top: 2px;
   margin-bottom: 4px;
@@ -317,7 +325,7 @@ button.history-pop-item:hover {
 }
 
 .session-row.selected-session:hover {
-  background-color: alpha(currentColor, 0.14);
+  background-color: alpha(@sidebar_fg_color, 0.18);
 }
 
 .session-row.selected-session .session-name {

@@ -189,58 +189,61 @@ fn workspace_rows(
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     head.add_css_class("workspace-head");
     {
-        let (icon_name, tooltip_key) = if is_collapsed {
-            ("pan-end-symbolic", Key::WorkspaceExpandTooltip)
-        } else {
-            ("pan-down-symbolic", Key::WorkspaceCollapseTooltip)
-        };
         let disclosure = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         disclosure.set_width_request(16);
         disclosure.set_hexpand(false);
         disclosure.set_valign(gtk4::Align::Center);
         disclosure.add_css_class("workspace-disclosure");
-        disclosure.set_focusable(true);
-        disclosure.set_accessible_role(gtk4::AccessibleRole::Button);
-        disclosure.set_tooltip_text(Some(text(tooltip_key)));
-        disclosure.update_property(&[gtk4::accessible::Property::Label(text(tooltip_key))]);
-        disclosure.set_cursor_from_name(Some("pointer"));
         if has_sessions {
+            let (icon_name, tooltip_key) = if is_collapsed {
+                ("pan-end-symbolic", Key::WorkspaceExpandTooltip)
+            } else {
+                ("pan-down-symbolic", Key::WorkspaceCollapseTooltip)
+            };
+            disclosure.add_css_class("workspace-disclosure-interactive");
+            disclosure.set_focusable(true);
+            disclosure.set_accessible_role(gtk4::AccessibleRole::Button);
+            disclosure.set_tooltip_text(Some(text(tooltip_key)));
+            disclosure.update_property(&[gtk4::accessible::Property::Label(text(tooltip_key))]);
+            disclosure.set_cursor_from_name(Some("pointer"));
             let arrow = gtk4::Image::from_icon_name(icon_name);
             arrow.set_pixel_size(12);
-            arrow.add_css_class("workspace-disclosure-arrow");
+            arrow.set_hexpand(true);
             arrow.set_halign(gtk4::Align::Center);
+            arrow.set_valign(gtk4::Align::Center);
+            arrow.add_css_class("workspace-disclosure-arrow");
             disclosure.append(&arrow);
-        }
-        let ws_id = workspace.id.clone();
-        let key_ws_id = ws_id.clone();
-        let click = gtk4::GestureClick::new();
-        click.connect_released(glib::clone!(
-            #[weak]
-            window,
-            move |_, _, _, _| {
-                window.toggle_workspace_collapsed(&ws_id);
-            }
-        ));
-        disclosure.add_controller(click);
-        let key = gtk4::EventControllerKey::new();
-        key.connect_key_pressed(glib::clone!(
-            #[weak]
-            window,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |_, key, _, _| {
-                if matches!(
-                    key,
-                    gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space
-                ) {
-                    window.toggle_workspace_collapsed(&key_ws_id);
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
+            let ws_id = workspace.id.clone();
+            let key_ws_id = ws_id.clone();
+            let click = gtk4::GestureClick::new();
+            click.connect_released(glib::clone!(
+                #[weak]
+                window,
+                move |_, _, _, _| {
+                    window.toggle_workspace_collapsed(&ws_id);
                 }
-            }
-        ));
-        disclosure.add_controller(key);
+            ));
+            disclosure.add_controller(click);
+            let key = gtk4::EventControllerKey::new();
+            key.connect_key_pressed(glib::clone!(
+                #[weak]
+                window,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, key, _, _| {
+                    if matches!(
+                        key,
+                        gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space
+                    ) {
+                        window.toggle_workspace_collapsed(&key_ws_id);
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+            ));
+            disclosure.add_controller(key);
+        }
         head.append(&disclosure);
     }
 
@@ -474,6 +477,8 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
     lamp_slot.set_halign(gtk4::Align::Center);
     lamp_slot.add_css_class("session-lamp-slot");
     let lamp = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    lamp.set_hexpand(true);
+    lamp.set_halign(gtk4::Align::Center);
     lamp.set_valign(gtk4::Align::Center);
     lamp.add_css_class("lamp");
     lamp.add_css_class(class);

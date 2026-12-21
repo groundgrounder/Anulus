@@ -2862,8 +2862,10 @@ pub fn stats_icon_button(name: Key) -> gtk4::Button {
     let chart = gtk4::DrawingArea::new();
     chart.set_content_width(16);
     chart.set_content_height(16);
+    chart.set_halign(gtk4::Align::Center);
+    chart.set_valign(gtk4::Align::Center);
     chart.add_css_class("stats-bar-chart-icon");
-    chart.set_draw_func(|area, cr, _, _| {
+    chart.set_draw_func(|area, cr, width, height| {
         let color = area.color();
         cr.set_source_rgba(
             color.red().into(),
@@ -2871,14 +2873,46 @@ pub fn stats_icon_button(name: Key) -> gtk4::Button {
             color.blue().into(),
             color.alpha().into(),
         );
-        for (x, height) in [(1.0, 6.0), (6.0, 12.0), (11.0, 9.0)] {
-            let y = 15.0 - height;
-            cr.rectangle(x, y, 4.0, height);
+        let bar_w = 3.2;
+        let gap = 1.6;
+        let total_w = 3.0 * bar_w + 2.0 * gap;
+        let x0 = (f64::from(width) - total_w) * 0.5;
+        let max_h = 12.0;
+        let baseline = (f64::from(height) + max_h) * 0.5;
+        let radius = 1.1;
+        for (idx, bar_h) in [6.0, 12.0, 9.0].into_iter().enumerate() {
+            let x = x0 + idx as f64 * (bar_w + gap);
+            let y = baseline - bar_h;
+            rounded_rect(cr, x, y, bar_w, bar_h, radius);
             let _ = cr.fill();
         }
     });
     button.set_child(Some(&chart));
     button
+}
+
+fn rounded_rect(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let right = x + w;
+    let bottom = y + h;
+    cr.new_sub_path();
+    cr.arc(right - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+    cr.arc(right - r, bottom - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(
+        x + r,
+        bottom - r,
+        r,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
+    cr.arc(
+        x + r,
+        y + r,
+        r,
+        std::f64::consts::PI,
+        3.0 * std::f64::consts::FRAC_PI_2,
+    );
+    cr.close_path();
 }
 
 pub fn scroll(child: &impl IsA<gtk4::Widget>) -> gtk4::ScrolledWindow {

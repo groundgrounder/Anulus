@@ -2438,11 +2438,53 @@ general = [{ engine = "primary" }]
             let stats_chart = stats_chart.downcast::<gtk4::DrawingArea>().unwrap();
             assert_eq!(stats_chart.content_width(), 16);
             assert_eq!(stats_chart.content_height(), 16);
+            assert_eq!(stats_chart.halign(), gtk4::Align::Center);
+            assert_eq!(stats_chart.valign(), gtk4::Align::Center);
             let mut stats_labels = Vec::new();
             collect_labels_in_widget(stats.upcast_ref(), &mut stats_labels);
             assert!(stats_labels.is_empty());
             assert!(diagnostics.has_css_class("warning-icon"));
             assert!(!diagnostics.is_visible(), "diagnostics starts hidden");
+
+            {
+                use gtk4::cairo::{Context, Format, ImageSurface};
+                use gtk4::gdk::prelude::PaintableExt;
+                let settings_img = settings.child().expect("settings image missing");
+                pump_gtk_for(std::time::Duration::from_millis(40));
+                let s_bounds = settings_img.compute_bounds(&left_header).unwrap();
+                let c_bounds = stats_chart.compute_bounds(&left_header).unwrap();
+                let s_cy = s_bounds.y() + s_bounds.height() * 0.5;
+                let c_cy = c_bounds.y() + c_bounds.height() * 0.5;
+                assert!(
+                    (s_cy - c_cy).abs() <= 1.5,
+                    "stats chart center {c_cy} must align with gear center {s_cy}"
+                );
+                let paintable = gtk4::WidgetPaintable::new(Some(&stats_chart));
+                let snapshot = gtk4::Snapshot::new();
+                paintable.snapshot(&snapshot, 16.0, 16.0);
+                let node = snapshot.to_node().unwrap();
+                let mut pixels = ImageSurface::create(Format::ARgb32, 16, 16).unwrap();
+                node.draw(&Context::new(&pixels).unwrap());
+                let stride = pixels.stride() as usize;
+                let data = pixels.data().unwrap();
+                let alpha_at = |x: usize, y: usize| -> u8 {
+                    let offset = y * stride + x * 4;
+                    let px = u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
+                    ((px >> 24) & 0xff) as u8
+                };
+                assert!(alpha_at(8, 8) > 200, "middle bar center must be opaque");
+                let corner_alpha = alpha_at(6, 2);
+                let edge_alpha = alpha_at(6, 6);
+                assert!(
+                    corner_alpha + 40 < edge_alpha,
+                    "middle bar top-left corner (alpha={corner_alpha}) must be rounded relative to straight edge (alpha={edge_alpha})"
+                );
+                assert!(
+                    alpha_at(9, 2) + 40 < alpha_at(9, 6),
+                    "middle bar top-right corner must be rounded relative to straight edge"
+                );
+                assert_eq!(alpha_at(0, 0), 0, "canvas corner must be transparent");
+            }
 
             for visible in [false, true] {
                 diagnostics.set_visible(visible);
@@ -20830,6 +20872,20 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
         let tree = &window.tree;
         let empty_disclosures = find_widgets_with_class(tree.upcast_ref(), "workspace-disclosure");
         assert!(empty_disclosures.iter().all(|widget| widget.width() <= 18));
+        for empty in &empty_disclosures {
+            assert!(!empty.is_focusable());
+            assert!(!empty.has_css_class("workspace-disclosure-interactive"));
+            assert_ne!(empty.accessible_role(), gtk4::AccessibleRole::Button);
+            assert!(empty.tooltip_text().is_none());
+            assert!(empty.cursor().is_none());
+            let controllers = empty.observe_controllers();
+            for idx in 0..controllers.n_items() {
+                let ctrl = controllers.item(idx).unwrap();
+                assert!(!ctrl.is::<gtk4::GestureClick>());
+                assert!(!ctrl.is::<gtk4::EventControllerKey>());
+            }
+        }
+        assert!(window.collapsed_workspaces.borrow().is_empty());
         let empty_coords = empty_disclosures
             .iter()
             .map(|disclosure| {
@@ -20841,8 +20897,13 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
                 .map(|widget| widget.compute_bounds(tree).unwrap().x())
             })
             .collect::<Vec<_>>();
+        let mut session2 = session.clone();
+        session2.session_id = "dev-session-2".into();
+        session2.label = Some("child-two".into());
+        session2.parent_session_id = Some("dev-session".into());
         overview.sessions.push(session);
-        sidebar::render(&window, &overview);
+        overview.sessions.push(session2);
+        window.test_render_overview(overview.clone());
         pump_gtk_for(Duration::from_millis(40));
         let disclosures = find_widgets_with_class(tree.upcast_ref(), "workspace-disclosure");
         assert_eq!(disclosures.len(), 2);
@@ -20856,6 +20917,16 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
             .find(|widget| widget.first_child().is_none())
             .unwrap()
             .clone();
+        assert!(!spacer.is_focusable());
+        assert!(!spacer.has_css_class("workspace-disclosure-interactive"));
+        assert_ne!(spacer.accessible_role(), gtk4::AccessibleRole::Button);
+        assert!(spacer.tooltip_text().is_none());
+        assert!(spacer.cursor().is_none());
+        assert!(collapse.is_focusable());
+        assert!(collapse.has_css_class("workspace-disclosure-interactive"));
+        assert_eq!(collapse.accessible_role(), gtk4::AccessibleRole::Button);
+        assert!(collapse.tooltip_text().is_some());
+        assert!(collapse.cursor().is_some());
         let coordinates = |first: &gtk4::Widget| {
             let row = first.parent().unwrap();
             let icon = find_widget_with_class(&row, "tree-icon-folder")
@@ -20883,6 +20954,181 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
             .downcast::<gtk4::Image>()
             .unwrap();
         assert_eq!(arrow.pixel_size(), 12);
+        assert!(arrow.hexpands());
+        assert_eq!(arrow.halign(), gtk4::Align::Center);
+        assert_eq!(arrow.valign(), gtk4::Align::Center);
+        let collapse_bounds = collapse.compute_bounds(tree).unwrap();
+        let arrow_bounds = arrow.compute_bounds(tree).unwrap();
+        let arrow_cx = arrow_bounds.x() + arrow_bounds.width() * 0.5;
+        let collapse_cx = collapse_bounds.x() + collapse_bounds.width() * 0.5;
+        assert!(
+            (arrow_cx - collapse_cx).abs() <= 0.5,
+            "arrow center {arrow_cx} must center inside disclosure {collapse_cx}"
+        );
+        let arrow_cy = arrow_bounds.y() + arrow_bounds.height() * 0.5;
+        let collapse_cy = collapse_bounds.y() + collapse_bounds.height() * 0.5;
+        assert!(
+            (arrow_cy - collapse_cy).abs() <= 0.5,
+            "arrow vertical center {arrow_cy} must center inside disclosure {collapse_cy}"
+        );
+
+        let sessions_containers = find_widgets_with_class(tree.upcast_ref(), "workspace-sessions");
+        assert_eq!(sessions_containers.len(), 1);
+        let sessions_bounds = sessions_containers[0].compute_bounds(tree).unwrap();
+        let guide_cx = sessions_bounds.x() + 0.5;
+        assert!(
+            (guide_cx - arrow_cx).abs() <= 1.5,
+            "guide line center {guide_cx} must align with arrow center {arrow_cx}"
+        );
+
+        let lamp_slots = find_widgets_with_class(tree.upcast_ref(), "session-lamp-slot");
+        assert_eq!(lamp_slots.len(), 2);
+        for slot in &lamp_slots {
+            let slot_bounds = slot.compute_bounds(tree).unwrap();
+            assert!(
+                slot_bounds.x() > arrow_cx,
+                "lamp slot {slot_bounds:?} must sit right of arrow center {arrow_cx}"
+            );
+            let lamp = slot.first_child().unwrap();
+            assert!(lamp.has_css_class("lamp"));
+            assert!(lamp.hexpands());
+            assert_eq!(lamp.halign(), gtk4::Align::Center);
+            assert_eq!(lamp.valign(), gtk4::Align::Center);
+            let lamp_bounds = lamp.compute_bounds(tree).unwrap();
+            let slot_cx = slot_bounds.x() + slot_bounds.width() * 0.5;
+            let lamp_cx = lamp_bounds.x() + lamp_bounds.width() * 0.5;
+            let slot_cy = slot_bounds.y() + slot_bounds.height() * 0.5;
+            let lamp_cy = lamp_bounds.y() + lamp_bounds.height() * 0.5;
+            assert!(
+                (lamp_cx - slot_cx).abs() <= 0.5 && (lamp_cy - slot_cy).abs() <= 0.5,
+                "lamp {lamp_bounds:?} must center inside slot {slot_bounds:?}"
+            );
+        }
+
+        // Click first session row to select it and verify opaque background despite user theme.
+        let trigger_left_click = |widget: &gtk4::Widget| {
+            let controllers = widget.observe_controllers();
+            let mut fired = false;
+            for idx in 0..controllers.n_items() {
+                if let Ok(click) = controllers
+                    .item(idx)
+                    .unwrap()
+                    .downcast::<gtk4::GestureClick>()
+                    && click.button() != 3
+                {
+                    click.emit_by_name::<()>("released", &[&1i32, &8.0f64, &8.0f64]);
+                    fired = true;
+                    break;
+                }
+            }
+            assert!(fired, "expected non-right GestureClick controller");
+        };
+        let has_right_click = |widget: &gtk4::Widget| {
+            let controllers = widget.observe_controllers();
+            (0..controllers.n_items()).any(|idx| {
+                controllers
+                    .item(idx)
+                    .unwrap()
+                    .downcast::<gtk4::GestureClick>()
+                    .is_ok_and(|click| click.button() == 3)
+            })
+        };
+        let rows = find_widgets_with_class(tree.upcast_ref(), "session-row");
+        assert_eq!(rows.len(), 2);
+        assert!(has_right_click(&rows[0]));
+        trigger_left_click(&rows[0]);
+        pump_gtk_for(Duration::from_millis(60));
+        assert_eq!(window.active.borrow().as_deref(), Some("dev-session"));
+        let selected_rows = find_widgets_with_class(tree.upcast_ref(), "selected-session");
+        assert_eq!(selected_rows.len(), 1);
+        {
+            use gtk4::cairo::{Context, Format, ImageSurface};
+            use gtk4::gdk::prelude::PaintableExt;
+            let row = &selected_rows[0];
+            let rw = row.width().max(1);
+            let rh = row.height().max(1);
+            let paintable = gtk4::WidgetPaintable::new(Some(row));
+            let snapshot = gtk4::Snapshot::new();
+            paintable.snapshot(&snapshot, rw as f64, rh as f64);
+            let node = snapshot.to_node().unwrap();
+            let mut pixels = ImageSurface::create(Format::ARgb32, rw, rh).unwrap();
+            node.draw(&Context::new(&pixels).unwrap());
+            let stride = pixels.stride() as usize;
+            let data = pixels.data().unwrap();
+            let sx = (rw - 8).max(0) as usize;
+            let sy = (rh / 2) as usize;
+            let offset = sy * stride + sx * 4;
+            let px = u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
+            let alpha = (px >> 24) & 0xff;
+            assert!(
+                alpha >= 10,
+                "selected session row background must be non-transparent (got alpha={alpha})"
+            );
+        }
+
+        // Click second row to switch selection.
+        let rows = find_widgets_with_class(tree.upcast_ref(), "session-row");
+        trigger_left_click(&rows[1]);
+        pump_gtk_for(Duration::from_millis(60));
+        assert_eq!(window.active.borrow().as_deref(), Some("dev-session-2"));
+
+        // Right-click context menu opens and dismisses cleanly.
+        let rows = find_widgets_with_class(tree.upcast_ref(), "session-row");
+        assert!(has_right_click(&rows[1]));
+        window.test_show_session_context_menu(&rows[1], "dev-session-2".into());
+        assert!(window.test_has_session_context_popover());
+        window.dismiss_session_context_popover();
+        assert!(!window.test_has_session_context_popover());
+
+        // Clicking disclosure collapses; pressing Return on disclosure expands.
+        let collapse_now =
+            find_widgets_with_class(tree.upcast_ref(), "workspace-disclosure-interactive")
+                .into_iter()
+                .next()
+                .unwrap();
+        trigger_left_click(&collapse_now);
+        pump_gtk_for(Duration::from_millis(40));
+        assert!(window.collapsed_workspaces.borrow().contains("dev"));
+        assert!(find_widgets_with_class(tree.upcast_ref(), "workspace-sessions").is_empty());
+
+        let collapse_after =
+            find_widgets_with_class(tree.upcast_ref(), "workspace-disclosure-interactive")
+                .into_iter()
+                .next()
+                .unwrap();
+        let controllers = collapse_after.observe_controllers();
+        let mut key_fired = false;
+        for idx in 0..controllers.n_items() {
+            if let Ok(key_ctrl) = controllers
+                .item(idx)
+                .unwrap()
+                .downcast::<gtk4::EventControllerKey>()
+            {
+                use gtk4::glib::translate::IntoGlib;
+                let handled: bool = key_ctrl.emit_by_name(
+                    "key-pressed",
+                    &[
+                        &gtk4::gdk::Key::Return.into_glib(),
+                        &0u32,
+                        &gtk4::gdk::ModifierType::empty(),
+                    ],
+                );
+                assert!(handled);
+                key_fired = true;
+                break;
+            }
+        }
+        assert!(
+            key_fired,
+            "expected EventControllerKey on interactive disclosure"
+        );
+        pump_gtk_for(Duration::from_millis(40));
+        assert!(!window.collapsed_workspaces.borrow().contains("dev"));
+        assert_eq!(
+            find_widgets_with_class(tree.upcast_ref(), "workspace-sessions").len(),
+            1
+        );
+
         gtk4::style_context_remove_provider_for_display(
             &gtk4::prelude::WidgetExt::display(&window.widget),
             &theme,
