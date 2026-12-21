@@ -1373,6 +1373,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "以 verify_ 开头的画像列入验收路由。" } }
       }
     },
+    "settings.route.default_blank": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Default (Blank)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "默认（留空）" } }
+      }
+    },
     "settings.route.default_value": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Default" } },
@@ -1433,10 +1439,28 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "上移" } }
       }
     },
+    "settings.route.no_cached_catalog": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No cache yet; probe in Tools" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂无缓存，可在工具页探测" } }
+      }
+    },
     "settings.route.order_hint": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Candidates are tried in order. Empty fields use the tool’s defaults." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "按顺序尝试候选。留空时使用工具默认值。" } }
+      }
+    },
+    "settings.route.pick_model": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose Cached Model" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择已缓存模型" } }
+      }
+    },
+    "settings.route.pick_thought": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose Reasoning Effort" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择思考档位" } }
       }
     },
     "settings.route.profile_id": {
@@ -1539,6 +1563,60 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Choose Executable" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择可执行文件" } }
+      }
+    },
+    "settings.tool.catalog.empty_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Models are recorded automatically after a session, or probe manually." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "使用该工具会话后会自动记录，也可手动探测。" } }
+      }
+    },
+    "settings.tool.catalog.model_count": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%lld models" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%lld 个模型" } }
+      }
+    },
+    "settings.tool.catalog.not_cached": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Not fetched" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "尚未获取" } }
+      }
+    },
+    "settings.tool.catalog.probe": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Probe Models" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "探测可用模型" } }
+      }
+    },
+    "settings.tool.catalog.probe_failed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Could not probe available models. Check the command and try again." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法探测可用模型。请检查启动命令后重试。" } }
+      }
+    },
+    "settings.tool.catalog.probing": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Probing…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在探测…" } }
+      }
+    },
+    "settings.tool.catalog.save_first": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Save this tool before probing available models." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请先保存工具设置，再探测可用模型。" } }
+      }
+    },
+    "settings.tool.catalog.summary": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%lld models · %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%lld 个模型 · %@" } }
+      }
+    },
+    "settings.tool.catalog.title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Available Models" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "可用模型" } }
       }
     },
     "settings.tool.command": {

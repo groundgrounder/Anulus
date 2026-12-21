@@ -583,6 +583,30 @@ public enum SettingsValidation {
         }
         return L10n.string("settings.error.save_failed")
     }
+
+    /// Maps engine catalog probe errors strictly to humanized copy without echoing secrets.
+    public static func localizeCatalogProbeError(_ error: Error) -> String {
+        if let ffi = error as? AnulusFfiError {
+            switch ffi {
+            case let .Invalid(message), let .Operation(message):
+                let lower = message.lowercased()
+                if lower.contains("unknown engine")
+                    || lower.contains("not configured")
+                    || lower.contains("no longer configured") {
+                    return L10n.string("settings.tool.catalog.save_first")
+                }
+            case .Closed:
+                return L10n.string("error.transport_closed")
+            case .Guardrail:
+                return L10n.string("settings.tool.catalog.probe_failed")
+            }
+        }
+        let localized = ErrorLocalizer.localizeHostError(error).message
+        if localized == L10n.string("error.generic") {
+            return L10n.string("settings.tool.catalog.probe_failed")
+        }
+        return localized
+    }
 }
 
 /// Observable controller for the native macOS Master-Detail Settings sheet.
@@ -612,6 +636,11 @@ public final class SettingsStore {
     public var discoveredAgents: [DiscoveredAgentInfo] = []
     public var isScanningDiscovered: Bool = false
     public var commandProbeState: CommandProbeState = .idle
+    public var catalogByEngine: [String: EngineCatalogEntryInfo] = [:]
+    public var probingEngineIds: Set<String> = []
+    public var catalogErrorByEngine: [String: String] = [:]
+    public var catalogExpandedByEngine: Set<String> = []
+    public private(set) var persistedEngineIds: Set<String> = []
     var advancedExpanded = false
 
     var profiles: [RouteProfileDraft] = []
@@ -627,6 +656,8 @@ public final class SettingsStore {
     private let probeProvider: @Sendable (String, String?) -> CommandProbeInfo
     @ObservationIgnored private(set) var probeTask: Task<Void, Never>?
     @ObservationIgnored private var probeGeneration: UInt64 = 0
+    @ObservationIgnored private var catalogProbeTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var catalogProbeGenerations: [String: UInt64] = [:]
     private var scanTask: Task<Void, Never>?
     private var isTornDown = false
     private var cachedResolvedByCommand: [String: CommandProbeInfo] = [:]
@@ -721,24 +752,33 @@ public final class SettingsStore {
         isLoading = true
         errorMessage = nil
 
-        let loaded: Result<(RuntimeSettingsInfo, WorkspacesConfigInfo, [EngineConfigEntryInfo], [ProfileConfigEntryInfo]), Error> =
-            await Task.detached(priority: .userInitiated) {
-                do {
-                    let settings = try host.runtimeSettings()
-                    let workspaces = try host.configuredWorkspaces()
-                    let engines = try host.configuredEngines()
-                    let profiles = try host.configuredProfiles()
-                    return .success((settings, workspaces, engines, profiles))
-                } catch {
-                    return .failure(error)
-                }
-            }.value
+        let loaded: Result<
+            (RuntimeSettingsInfo, WorkspacesConfigInfo, [EngineConfigEntryInfo], [ProfileConfigEntryInfo], [EngineCatalogEntryInfo]),
+            Error
+        > = await Task.detached(priority: .userInitiated) {
+            do {
+                let settings = try host.runtimeSettings()
+                let workspaces = try host.configuredWorkspaces()
+                let engines = try host.configuredEngines()
+                let profiles = try host.configuredProfiles()
+                let catalog = (try? host.cachedEngineCatalog()) ?? []
+                return .success((settings, workspaces, engines, profiles, catalog))
+            } catch {
+                return .failure(error)
+            }
+        }.value
 
         guard !isTornDown, !Task.isCancelled else { return }
         isLoading = false
         switch loaded {
-        case let .success((settings, workspaces, engines, profiles)):
-            applyLoaded(settings: settings, workspaces: workspaces, engines: engines, profiles: profiles)
+        case let .success((settings, workspaces, engines, profiles, catalog)):
+            applyLoaded(
+                settings: settings,
+                workspaces: workspaces,
+                engines: engines,
+                profiles: profiles,
+                engineCatalog: catalog
+            )
             rescanDiscoveredAgents()
         case let .failure(error):
             loadFailed = true
@@ -750,7 +790,8 @@ public final class SettingsStore {
         settings: RuntimeSettingsInfo,
         workspaces: WorkspacesConfigInfo? = nil,
         engines: [EngineConfigEntryInfo],
-        profiles: [ProfileConfigEntryInfo] = []
+        profiles: [ProfileConfigEntryInfo] = [],
+        engineCatalog: [EngineCatalogEntryInfo] = []
     ) {
         loadFailed = false
         confirmBeforeDispatch = settings.confirmBeforeDispatch
@@ -763,6 +804,10 @@ public final class SettingsStore {
             level3Workspaces = workspaces.level3.map(ExecutionWorkspaceDraftItem.fromExisting)
         }
         drafts = engines.map(EngineDraftItem.fromExisting)
+        persistedEngineIds = Set(engines.map(\.id))
+        catalogByEngine = Dictionary(uniqueKeysWithValues: engineCatalog.map { ($0.engine, $0) })
+        probingEngineIds = []
+        catalogErrorByEngine = [:]
         selectedDraftId = drafts.first?.id
         let engineIDs = Dictionary(uniqueKeysWithValues: drafts.map { ($0.engineId, $0.id) })
         func makeProfile(_ name: String, candidates: [ProfileCandidateConfigInfo], isBuiltIn: Bool) -> RouteProfileDraft {
@@ -790,18 +835,147 @@ public final class SettingsStore {
         engines: [EngineConfigEntryInfo],
         profiles: [ProfileConfigEntryInfo] = [],
         discovered: [DiscoveredAgentInfo],
-        probeState: CommandProbeState
+        probeState: CommandProbeState,
+        engineCatalog: [EngineCatalogEntryInfo] = [],
+        expandedCatalogEngines: Set<String> = []
     ) {
         isOfflineShowcase = true
         activeTab = tab
         isLoading = false
         isSaving = false
         errorMessage = nil
-        applyLoaded(settings: settings, workspaces: workspaces, engines: engines, profiles: profiles)
+        applyLoaded(
+            settings: settings,
+            workspaces: workspaces,
+            engines: engines,
+            profiles: profiles,
+            engineCatalog: engineCatalog
+        )
+        catalogExpandedByEngine = expandedCatalogEngines
         discoveredAgents = discovered
         isScanningDiscovered = false
         invalidateCommandProbe()
         commandProbeState = probeState
+    }
+
+    // MARK: - Engine Model Catalog Cache & On-Demand Probe
+
+    public func catalogEntry(forEngineId rawEngineId: String) -> EngineCatalogEntryInfo? {
+        let engineId = rawEngineId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !engineId.isEmpty else { return nil }
+        return catalogByEngine[engineId]
+    }
+
+    public func isProbingCatalog(forEngineId rawEngineId: String) -> Bool {
+        let engineId = rawEngineId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !engineId.isEmpty else { return false }
+        return probingEngineIds.contains(engineId)
+    }
+
+    public func catalogError(forEngineId rawEngineId: String) -> String? {
+        let engineId = rawEngineId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !engineId.isEmpty else { return nil }
+        return catalogErrorByEngine[engineId]
+    }
+
+    public func dismissCatalogError(forEngineId rawEngineId: String) {
+        let engineId = rawEngineId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !engineId.isEmpty else { return }
+        catalogErrorByEngine.removeValue(forKey: engineId)
+    }
+
+    public func isCatalogExpanded(forEngineId rawEngineId: String) -> Bool {
+        let engineId = rawEngineId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !engineId.isEmpty else { return false }
+        return catalogExpandedByEngine.contains(engineId)
+    }
+
+    public func toggleCatalogExpanded(forEngineId rawEngineId: String) {
+        let engineId = rawEngineId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !engineId.isEmpty else { return }
+        if catalogExpandedByEngine.contains(engineId) {
+            catalogExpandedByEngine.remove(engineId)
+        } else {
+            catalogExpandedByEngine.insert(engineId)
+        }
+    }
+
+    /// Explicitly probes a persisted engine for available models and thought levels.
+    /// Never runs automatically on Settings open; unsaved or renamed drafts report an inline hint without RPC.
+    @discardableResult
+    public func probeCatalog(forEngineId rawEngineId: String) -> Task<Void, Never>? {
+        let engineId = rawEngineId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !engineId.isEmpty, !isTornDown else { return nil }
+        if probingEngineIds.contains(engineId) {
+            return catalogProbeTasks[engineId]
+        }
+        guard let host else {
+            catalogErrorByEngine[engineId] = L10n.string("settings.error.no_host")
+            return nil
+        }
+        guard persistedEngineIds.contains(engineId) else {
+            catalogErrorByEngine[engineId] = L10n.string("settings.tool.catalog.save_first")
+            return nil
+        }
+
+        catalogErrorByEngine.removeValue(forKey: engineId)
+        probingEngineIds.insert(engineId)
+        let generation = (catalogProbeGenerations[engineId] ?? 0) &+ 1
+        catalogProbeGenerations[engineId] = generation
+
+        let task = Task { [weak self] in
+            let result: Result<EngineCatalogEntryInfo, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try host.probeEngineCatalog(engine: engineId) }
+            }.value
+            guard let self, !self.isTornDown, !Task.isCancelled,
+                  self.catalogProbeGenerations[engineId] == generation else { return }
+            self.probingEngineIds.remove(engineId)
+            self.catalogProbeTasks.removeValue(forKey: engineId)
+            switch result {
+            case let .success(entry):
+                self.catalogByEngine[entry.engine] = entry
+                if entry.engine != engineId {
+                    self.catalogByEngine[engineId] = entry
+                }
+                self.catalogErrorByEngine.removeValue(forKey: engineId)
+                self.catalogExpandedByEngine.insert(engineId)
+            case let .failure(error):
+                self.catalogErrorByEngine[engineId] = SettingsValidation.localizeCatalogProbeError(error)
+            }
+        }
+        catalogProbeTasks[engineId] = task
+        return task
+    }
+
+    public func engineId(forToolId toolId: UUID?) -> String? {
+        guard let toolId,
+              let draft = drafts.first(where: { $0.id == toolId }) else {
+            return nil
+        }
+        let trimmed = draft.engineId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public func cachedModels(forToolId toolId: UUID?) -> [ModelOptionInfo] {
+        guard let engineId = engineId(forToolId: toolId),
+              let entry = catalogByEngine[engineId] else {
+            return []
+        }
+        return entry.models
+    }
+
+    public func cachedThoughtLevels(forToolId toolId: UUID?, modelId: String?) -> [ThoughtLevelOptionInfo] {
+        guard let engineId = engineId(forToolId: toolId),
+              let entry = catalogByEngine[engineId] else {
+            return []
+        }
+        let trimmedModel = modelId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedModel.isEmpty,
+           let matchedModel = entry.models.first(where: { $0.id == trimmedModel }),
+           !matchedModel.thoughtLevels.isEmpty {
+            return matchedModel.thoughtLevels
+        }
+        return entry.thoughtLevels
     }
 
     // MARK: - Workspaces Draft Mutations
@@ -1242,6 +1416,10 @@ public final class SettingsStore {
 
         switch saveResult {
         case let .success(choices):
+            persistedEngineIds = Set(enginesToSave.map(\.id))
+            for engineId in persistedEngineIds {
+                catalogErrorByEngine.removeValue(forKey: engineId)
+            }
             return (choices, parsedExternal)
         case let .failure(error):
             locateHostValidationError(error)
@@ -1294,5 +1472,10 @@ public final class SettingsStore {
         isTornDown = true
         invalidateCommandProbe()
         scanTask?.cancel()
+        for task in catalogProbeTasks.values {
+            task.cancel()
+        }
+        catalogProbeTasks.removeAll()
+        probingEngineIds.removeAll()
     }
 }

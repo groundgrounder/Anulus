@@ -118,6 +118,7 @@ public struct SettingsView: View {
     let onSaved: (HostChoicesInfo, [String]?) -> Void
     let onReloadConfig: (() -> Void)?
 
+    @State private var catalogHeaderHovered = false
     @State private var advancedHeaderHovered = false
 
     public init(
@@ -696,10 +697,10 @@ public struct SettingsView: View {
             } else {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {
-                        Text(L10n.string("settings.tab.tools")).frame(width: 100, alignment: .leading)
+                        Text(L10n.string("settings.tab.tools")).frame(width: 96, alignment: .leading)
                         Text(L10n.string("new_session.model")).frame(maxWidth: .infinity, alignment: .leading)
-                        Text(L10n.string("settings.route.thought")).frame(width: 94, alignment: .leading)
-                        Color.clear.frame(width: 96, height: 1).accessibilityHidden(true)
+                        Text(L10n.string("settings.route.thought")).frame(width: 116, alignment: .leading)
+                        Color.clear.frame(width: 76, height: 1).accessibilityHidden(true)
                     }
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -725,6 +726,11 @@ public struct SettingsView: View {
 
     private func routeCandidateRow(_ candidate: Binding<RouteCandidateDraft>, in profile: RouteProfileDraft) -> some View {
         let id = candidate.wrappedValue.id
+        let cachedModels = model.cachedModels(forToolId: candidate.wrappedValue.toolId)
+        let cachedThoughts = model.cachedThoughtLevels(
+            forToolId: candidate.wrappedValue.toolId,
+            modelId: candidate.wrappedValue.model
+        )
         return HStack(spacing: 6) {
             Picker(L10n.string("new_session.engine"), selection: candidate.toolId) {
                 if candidate.wrappedValue.toolId == nil {
@@ -733,34 +739,141 @@ public struct SettingsView: View {
                 ForEach(model.drafts) { engine in Text(engine.displayId).tag(Optional(engine.id)) }
             }
             .labelsHidden()
-            .frame(width: 100)
-            TextField(
-                L10n.string("new_session.model"),
-                text: candidate.model,
-                prompt: Text(L10n.string("settings.route.default_value"))
-            )
-            TextField(
-                L10n.string("settings.route.thought"),
-                text: candidate.thoughtLevel,
-                prompt: Text(L10n.string("settings.route.default_value"))
-            )
-            .frame(width: 94)
-            iconButton("chevron.up", title: L10n.string("settings.route.move_up")) {
-                model.moveCandidate(id, in: profile.id, by: -1)
+            .frame(width: 96)
+
+            HStack(spacing: 3) {
+                TextField(
+                    L10n.string("new_session.model"),
+                    text: candidate.model,
+                    prompt: Text(L10n.string("settings.route.default_value"))
+                )
+                routeQuickPickerMenu(
+                    title: L10n.string("settings.route.pick_model"),
+                    accessibilityIdentifier: "route-model-picker-\(id.uuidString)"
+                ) {
+                    Button(L10n.string("settings.route.default_blank")) {
+                        candidate.model.wrappedValue = ""
+                    }
+                    Divider()
+                    if cachedModels.isEmpty {
+                        Button(L10n.string("settings.route.no_cached_catalog")) {}
+                            .disabled(true)
+                    } else {
+                        ForEach(cachedModels, id: \.id) { option in
+                            Button {
+                                candidate.model.wrappedValue = option.id
+                            } label: {
+                                if !option.name.isEmpty && option.name != option.id {
+                                    Text("\(option.name) · \(option.id)")
+                                } else {
+                                    Text(option.id)
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            .disabled(id == profile.candidates.first?.id)
-            iconButton("chevron.down", title: L10n.string("settings.route.move_down")) {
-                model.moveCandidate(id, in: profile.id, by: 1)
+            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 3) {
+                TextField(
+                    L10n.string("settings.route.thought"),
+                    text: candidate.thoughtLevel,
+                    prompt: Text(L10n.string("settings.route.default_value"))
+                )
+                routeQuickPickerMenu(
+                    title: L10n.string("settings.route.pick_thought"),
+                    accessibilityIdentifier: "route-thought-picker-\(id.uuidString)"
+                ) {
+                    Button(L10n.string("settings.route.default_blank")) {
+                        candidate.thoughtLevel.wrappedValue = ""
+                    }
+                    Divider()
+                    if cachedThoughts.isEmpty {
+                        Button(L10n.string("settings.route.no_cached_catalog")) {}
+                            .disabled(true)
+                    } else {
+                        ForEach(cachedThoughts, id: \.id) { level in
+                            Button {
+                                candidate.thoughtLevel.wrappedValue = level.id
+                            } label: {
+                                if !level.name.isEmpty && level.name != level.id {
+                                    Text("\(level.name) (\(level.id))")
+                                } else {
+                                    Text(level.id)
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            .disabled(id == profile.candidates.last?.id)
-            iconButton("minus.circle", title: L10n.string("settings.route.remove_candidate")) {
-                model.deleteCandidate(id, from: profile.id)
+            .frame(width: 116)
+
+            HStack(spacing: 2) {
+                SettingsHoverIconButton(
+                    icon: "chevron.up",
+                    title: L10n.string("settings.route.move_up"),
+                    size: 24,
+                    iconSize: 11.5,
+                    disabled: id == profile.candidates.first?.id,
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                ) {
+                    model.moveCandidate(id, in: profile.id, by: -1)
+                }
+                SettingsHoverIconButton(
+                    icon: "chevron.down",
+                    title: L10n.string("settings.route.move_down"),
+                    size: 24,
+                    iconSize: 11.5,
+                    disabled: id == profile.candidates.last?.id,
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                ) {
+                    model.moveCandidate(id, in: profile.id, by: 1)
+                }
+                SettingsHoverIconButton(
+                    icon: "minus.circle",
+                    title: L10n.string("settings.route.remove_candidate"),
+                    size: 24,
+                    iconSize: 12,
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                ) {
+                    model.deleteCandidate(id, from: profile.id)
+                }
             }
+            .frame(width: 76)
         }
         .textFieldStyle(.roundedBorder)
         .font(.system(size: 12, design: .monospaced))
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
+    }
+
+    private func routeQuickPickerMenu<Content: View>(
+        title: String,
+        accessibilityIdentifier: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        Menu {
+            content()
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 12, height: 14)
+        }
+        .menuStyle(.borderedButton)
+        .menuIndicator(.hidden)
+        .controlSize(.small)
+        .fixedSize()
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(accessibilityIdentifier)
     }
 
     // MARK: - Tools Tab (Master-Detail)
@@ -990,6 +1103,7 @@ public struct SettingsView: View {
                             .padding(.horizontal, 2)
 
                         toolCoreFormCard(draft)
+                        toolCatalogCard(draft)
                         let references = model.profilesReferencingTool(draft.id)
                         if !references.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
@@ -1173,6 +1287,201 @@ public struct SettingsView: View {
             }
             .accessibilityIdentifier("settings-probe-not-found")
         }
+    }
+
+    private func toolCatalogCard(_ draft: EngineDraftItem) -> some View {
+        let engineKey = draft.engineId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entry = model.catalogEntry(forEngineId: engineKey)
+        let expanded = model.isCatalogExpanded(forEngineId: engineKey)
+        let isProbing = model.isProbingCatalog(forEngineId: engineKey)
+        let probeError = model.catalogError(forEngineId: engineKey)
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        model.toggleCatalogExpanded(forEngineId: engineKey)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 10)
+                        Text(L10n.string("settings.tool.catalog.title"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text(catalogSummaryText(for: entry))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 10)
+                    .padding(.leading, 14)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { catalogHeaderHovered = $0 }
+                .accessibilityIdentifier("settings-tool-catalog-toggle")
+
+                if isProbing {
+                    Button {} label: {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text(L10n.string("settings.tool.catalog.probing"))
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(true)
+                    .padding(.trailing, 12)
+                    .accessibilityIdentifier("settings-tool-catalog-probe")
+                } else {
+                    Button(L10n.string("settings.tool.catalog.probe")) {
+                        model.probeCatalog(forEngineId: engineKey)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(engineKey.isEmpty)
+                    .padding(.trailing, 12)
+                    .accessibilityIdentifier("settings-tool-catalog-probe")
+                }
+            }
+            .background(
+                catalogHeaderHovered
+                    ? ChromePalette.rowHover(
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency
+                    )
+                    : .clear
+            )
+
+            if let probeError {
+                cardRowDivider
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(ChromePalette.amber(dark: dark))
+                    Text(probeError)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        model.dismissCatalogError(forEngineId: engineKey)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.string("action.dismiss"))
+                    .accessibilityLabel(L10n.string("action.dismiss"))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(ChromePalette.amber(dark: dark).opacity(dark ? 0.12 : 0.07))
+                .accessibilityIdentifier("settings-tool-catalog-error")
+            }
+
+            if expanded {
+                cardRowDivider
+                if let entry, !entry.models.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(entry.models.enumerated()), id: \.element.id) { idx, option in
+                            if idx > 0 {
+                                cardRowDivider
+                            }
+                            let levels = option.thoughtLevels.isEmpty ? entry.thoughtLevels : option.thoughtLevels
+                            catalogModelRow(option, thoughtLevels: levels)
+                        }
+                    }
+                    .accessibilityIdentifier("settings-tool-catalog-list")
+                } else {
+                    Text(L10n.string("settings.tool.catalog.empty_hint"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .accessibilityIdentifier("settings-tool-catalog-empty")
+                }
+            }
+        }
+        .background(shape.fill(cardFill))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(cardBorder, lineWidth: hairline))
+        .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
+    }
+
+    private func catalogSummaryText(for entry: EngineCatalogEntryInfo?) -> String {
+        guard let entry else {
+            return L10n.string("settings.tool.catalog.not_cached")
+        }
+        let count = Int64(entry.models.count)
+        if entry.updatedAtMs > 0 {
+            let relative = SidebarProjection.formatRelativeHistoryTime(updatedAtMs: entry.updatedAtMs)
+            return L10n.format("settings.tool.catalog.summary", count, relative)
+        }
+        return L10n.format("settings.tool.catalog.model_count", count)
+    }
+
+    private func catalogModelRow(
+        _ option: ModelOptionInfo,
+        thoughtLevels: [ThoughtLevelOptionInfo]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(option.name.isEmpty ? option.id : option.name)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if !option.name.isEmpty && option.name != option.id {
+                    Text(option.id)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+            }
+            if !thoughtLevels.isEmpty {
+                HStack(spacing: 5) {
+                    ForEach(thoughtLevels, id: \.id) { level in
+                        let isDefault = option.defaultThoughtLevelId == level.id
+                        Text(level.name.isEmpty ? level.id : level.name)
+                            .font(.system(size: 10, weight: isDefault ? .semibold : .medium))
+                            .foregroundStyle(isDefault ? Color.accentColor : .secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                Capsule().fill(
+                                    isDefault
+                                        ? Color.accentColor.opacity(increasedContrast ? 0.22 : 0.13)
+                                        : ChromePalette.badgeFill(
+                                            dark: dark,
+                                            increasedContrast: increasedContrast,
+                                            reduceTransparency: reduceTransparency
+                                        )
+                                )
+                            )
+                            .help(level.id)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
     }
 
     private func toolAdvancedCard(_ draft: EngineDraftItem) -> some View {
