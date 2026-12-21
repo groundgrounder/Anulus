@@ -16404,6 +16404,147 @@ general = [{{ engine = "sloweng" }}]
 }
 
 #[test]
+fn route_drafts_keep_required_routes_first_in_their_sections() {
+    use settings::model::{RouteProfileDraft, RoutingSection};
+
+    let profiles = [
+        "verify_zulu",
+        "verify_light",
+        "custom_exec",
+        "analysis",
+        "writing",
+        "code",
+        "fast",
+        "general",
+        "verify",
+        "another_exec",
+    ]
+    .into_iter()
+    .map(|name| (name.to_owned(), Vec::new()))
+    .collect();
+    let drafts = RouteProfileDraft::from_profiles(&profiles, &Default::default(), &[], &mut 0);
+    let routes: Vec<_> = drafts
+        .iter()
+        .map(|draft| (draft.name.as_str(), draft.section(), draft.is_required))
+        .collect();
+    use RoutingSection::{Execution, Verification};
+    assert_eq!(
+        routes,
+        [
+            ("general", Execution, true),
+            ("fast", Execution, false),
+            ("code", Execution, false),
+            ("writing", Execution, false),
+            ("analysis", Execution, false),
+            ("another_exec", Execution, false),
+            ("custom_exec", Execution, false),
+            ("verify", Verification, true),
+            ("verify_light", Verification, false),
+            ("verify_zulu", Verification, false),
+        ]
+    );
+}
+
+#[test]
+fn xvfb_route_editor_shows_only_configured_and_required_routes() {
+    use anulus_core::{WorkspaceConfigEntry, WorkspacesConfig};
+    use gtk4::prelude::*;
+    use i18n::{Key, text};
+    use libadwaita::prelude::PreferencesRowExt;
+    use settings::{SettingsTestHandle, model::RoutingSection};
+
+    run_on_test_gtk(|| {
+        let root = tempfile::tempdir().unwrap();
+        let parent = libadwaita::ApplicationWindow::builder().build();
+        parent.present();
+        let handle = SettingsTestHandle::open_full_with_host(
+            &parent,
+            worker::Worker::new(),
+            root.path().to_owned(),
+            root.path().join("config.toml"),
+            Default::default(),
+            WorkspacesConfig {
+                level1: WorkspaceConfigEntry {
+                    id: "daily".into(),
+                    path: root.path().to_string_lossy().into_owned(),
+                },
+                level2: Vec::new(),
+                level3: Vec::new(),
+            },
+            Default::default(),
+            ["general", "verify"]
+                .into_iter()
+                .map(|name| (name.to_owned(), Vec::new()))
+                .collect(),
+            |_| {},
+            false,
+        );
+        let ctrl = handle.controller().unwrap();
+        ctrl.set_visible_page("routing");
+        let detail = ctrl.route_detail_widget().upcast_ref();
+        let route_names = |list: &gtk4::ListBox| {
+            std::iter::successors(list.first_child(), gtk4::Widget::next_sibling)
+                .map(|widget| widget.downcast::<libadwaita::ActionRow>().unwrap().title())
+                .collect::<Vec<_>>()
+        };
+        let assert_required_rows = || {
+            assert_eq!(route_names(ctrl.route_exec_list_widget()), ["general"]);
+            assert_eq!(route_names(ctrl.route_verify_list_widget()), ["verify"]);
+        };
+        assert_required_rows();
+        for name in ["general", "verify"] {
+            let key = ctrl.find_profile_key_by_name(name).unwrap();
+            ctrl.select_profile(key);
+            assert!(find_widget_with_class(detail, "settings-route-title").is_some());
+            assert!(find_widget_with_class(detail, "settings-remove-btn").is_none());
+            ctrl.delete_route_profile(key);
+            assert_eq!(ctrl.find_profile_key_by_name(name), Some(key));
+        }
+
+        ctrl.add_route_profile(RoutingSection::Execution);
+        let key = ctrl.find_profile_key_by_name("custom").unwrap();
+        let name_entry = find_widget_with_class(detail, "settings-mono-input")
+            .unwrap()
+            .downcast::<gtk4::Entry>()
+            .unwrap();
+        let desc_entry = find_widget_with_class(detail, "settings-route-desc-entry")
+            .unwrap()
+            .downcast::<gtk4::Entry>()
+            .unwrap();
+        assert_eq!(
+            desc_entry.placeholder_text().as_deref(),
+            Some(text(Key::SettingsRouteDescriptionPlaceholder))
+        );
+        for (name, expected) in [
+            ("analysis", Key::SettingsRouteDescAnalysis),
+            ("deep", Key::SettingsRouteDescAnalysis),
+            ("fast", Key::SettingsRouteDescFast),
+        ] {
+            name_entry.set_text(name);
+            assert_eq!(ctrl.find_profile_key_by_name(name), Some(key));
+            assert_eq!(
+                route_names(ctrl.route_exec_list_widget()),
+                ["general", name]
+            );
+            assert_eq!(
+                desc_entry.placeholder_text().as_deref(),
+                Some(text(expected))
+            );
+        }
+        find_widget_with_class(detail, "settings-remove-btn")
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap()
+            .emit_clicked();
+        assert!(ctrl.find_profile_key_by_name("fast").is_none());
+        assert_required_rows();
+
+        handle.window().unwrap().destroy();
+        parent.destroy();
+    });
+}
+
+#[test]
 fn anl_lnx_03b_routing_descriptions_quick_pick_and_hints() {
     use anulus_core::{
         AnulusHost, Config, EngineCatalogEntry,

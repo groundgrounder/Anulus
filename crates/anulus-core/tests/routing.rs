@@ -158,6 +158,7 @@ fn aliases_preserve_exact_matches_and_fall_back_in_order() {
             "code",
             "code_strict",
             "writing",
+            "analysis",
             "deep",
             "hardcore",
         ] {

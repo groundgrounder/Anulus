@@ -1,12 +1,15 @@
 use super::*;
-use crate::{RuntimeSettings, ledger::TaskStatus};
+use crate::{HomeMode, RuntimeSettings, ledger::TaskStatus};
 use anulus_agent::{AgentEvent, PermissionMode, SessionState, TurnStatus};
 use std::sync::mpsc::RecvTimeoutError;
 
-const MOCK_ACP: &str = r#"import json, os, sys, time
+const MOCK_ACP: &str = r#"import json, os, sys, threading, time
+from pathlib import Path
+
 session = "engine-gui-mock"
 env = {}
 pending = None
+scratch_records = os.environ.get("FIXTURE_SCRATCH_RECORDS")
 
 def reply(frame, result):
     print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}), flush=True)
@@ -14,6 +17,13 @@ def reply(frame, result):
 def finish(frame, reason):
     reply(frame, {"stopReason": reason, "modelId": "confirmed-mock",
                   "usage": {"inputTokens": 4, "outputTokens": 2}})
+
+def finish_scratch_turn(frame, release):
+    while not release.exists():
+        time.sleep(0.01)
+    if release.read_text() == "exit":
+        os._exit(41)
+    finish(frame, "end_turn")
 
 for raw in sys.stdin:
     frame = json.loads(raw)
@@ -39,12 +49,24 @@ for raw in sys.stdin:
                     "content":{"type":"text","text":"Prior output " + credential}
                 }
             }}), flush=True)
+        if scratch_records:
+            scratch_id = env["ANULUS_SESSION_ID"]
+            scratch_tmp = Path(os.environ["TMPDIR"])
+            (scratch_tmp / scratch_id).write_text(scratch_id)
+            record = Path(scratch_records) / scratch_id
+            staged_record = record.with_suffix(".new")
+            staged_record.write_text(str(scratch_tmp))
+            staged_record.rename(record)
         print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
             "sessionId": params.get("sessionId", session),
             "models": {"currentModelId": credential or "confirmed-mock"},
         }}), flush=True)
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
+        if scratch_records and env.get("ANULUS_JOB_ID") and text.startswith("[ANULUS START]"):
+            threading.Thread(target=finish_scratch_turn,
+                             args=(frame, record.with_suffix(".release")), daemon=True).start()
+            continue
         if "--capture-evidence" in sys.argv:
             with open("evidence-path.txt", "w", encoding="utf-8") as path:
                 path.write(env.get("ANULUS_EVIDENCE_DIR", ""))
@@ -73,6 +95,8 @@ for raw in sys.stdin:
         finish(pending, "cancelled")
         pending = None
     elif method == "session/close":
+        if scratch_records and env.get("ANULUS_JOB_ID"):
+            record.with_suffix(".closed").write_text((scratch_tmp / scratch_id).read_text())
         reply(frame, {})
         break
 "#;
@@ -93,6 +117,10 @@ fn wait(mut test: impl FnMut() -> bool) {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_scratch_mode(None)
+    }
+
+    fn with_scratch_mode(scratch_mode: Option<HomeMode>) -> Self {
         let root = tempfile::tempdir().unwrap();
         for path in [
             "root",
@@ -115,6 +143,12 @@ impl Fixture {
         .unwrap();
         let script = root.path().join("mock_acp.py");
         fs::write(&script, MOCK_ACP).unwrap();
+        let handoff_workspace = if scratch_mode.is_some() {
+            fs::create_dir(root.path().join("target")).unwrap();
+            "\n[[level2]]\nid = \"target\"\npath = \"target\""
+        } else {
+            ""
+        };
         let config = format!(
             r#"confirm_before_dispatch = true
 [level1]
@@ -145,11 +179,23 @@ default_family = "review"
 [profiles]
 general = [{{engine = "mock"}}]
 verify_strict = [{{engine = "review", model_family = "review"}}]
+{handoff_workspace}
 "#,
         );
         let start = root.path().join("config.toml");
         fs::write(&start, config).unwrap();
-        let config = Config::load(&start, root.path()).unwrap();
+        let mut config = Config::load(&start, root.path()).unwrap();
+        if let Some(mode) = scratch_mode {
+            config.home_mode = mode;
+            let records = root.path().join("scratch-records");
+            fs::create_dir(&records).unwrap();
+            for engine in config.engines.values_mut() {
+                engine.protocol_env.insert(
+                    "FIXTURE_SCRATCH_RECORDS".into(),
+                    path_value(&records).unwrap(),
+                );
+            }
+        }
         let host = AnulusHost::new(
             config,
             HostOptions::new("sample", "/bin/false".into(), root.path().into())
@@ -1097,6 +1143,292 @@ fn caller(fixture: &Fixture) -> Identity {
         session_id: fixture.parent.clone(),
         role: Role::L2Interactive,
         workspace: "area".into(),
+    }
+}
+
+#[test]
+fn dispatched_and_interactive_scratch_lifecycle() {
+    const FIXTURE_PROCESS: &str = "ANULUS_TEST_SCRATCH_PROCESS";
+    if std::env::var_os(FIXTURE_PROCESS).is_none() {
+        // Give the host and its engines an inherited TMPDIR without changing the test runner's
+        // environment or inspecting scratch directories belonging to other tests.
+        let tmp = tempfile::tempdir().unwrap();
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "orchestrator::gui_tests::dispatched_and_interactive_scratch_lifecycle",
+                "--nocapture",
+            ])
+            .env(FIXTURE_PROCESS, "1")
+            .env("TMPDIR", tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        return;
+    }
+
+    for mode in [HomeMode::Native, HomeMode::Isolated] {
+        let fixture = Fixture::with_scratch_mode(Some(mode));
+        let host = &fixture.host;
+        let inherited = std::env::temp_dir();
+        let l1 = host
+            .open_session(SessionRequest::new(Role::L1, "root", "general"))
+            .unwrap();
+        let interactive = [&l1, &fixture.parent].map(|session| {
+            let record = scratch_record(&fixture, session);
+            let tmp = PathBuf::from(fs::read_to_string(record).unwrap());
+            match mode {
+                HomeMode::Native => assert_eq!(tmp, inherited),
+                HomeMode::Isolated => {
+                    let root = tmp.parent().unwrap();
+                    assert_eq!(root.parent(), Some(inherited.as_path()));
+                    assert!(
+                        root.file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with("anulus-engine-")
+                    );
+                    assert_eq!(tmp, root.join("tmp"));
+                }
+            }
+            (tmp.join(session), session)
+        });
+        assert!(fs::read_dir(&inherited).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("anulus-job-")
+        }));
+
+        for (task, verify_exit) in [
+            ("SCRATCH-DELIVER", ScratchExit::Success),
+            ("SCRATCH-VERIFY-EXIT", ScratchExit::Unexpected),
+        ] {
+            run_scratch_job(&fixture, mode, Role::L3, task, ScratchExit::Success);
+            run_scratch_job(&fixture, mode, Role::Verify, task, verify_exit);
+        }
+        run_scratch_job(
+            &fixture,
+            mode,
+            Role::L3,
+            "SCRATCH-ABORT",
+            ScratchExit::Abort,
+        );
+        run_scratch_job(
+            &fixture,
+            mode,
+            Role::L3,
+            "SCRATCH-EXEC-EXIT",
+            ScratchExit::Unexpected,
+        );
+        run_scratch_job(&fixture, mode, Role::L2Handoff, "", ScratchExit::Success);
+        run_scratch_job(&fixture, mode, Role::L2Handoff, "", ScratchExit::Unexpected);
+
+        for (payload, session) in interactive {
+            assert_eq!(fs::read_to_string(payload).unwrap(), *session);
+            wait(|| host.session_protocol(session).unwrap().state == SessionState::Ready);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScratchExit {
+    Success,
+    Abort,
+    Unexpected,
+}
+
+fn scratch_record(fixture: &Fixture, session: &str) -> PathBuf {
+    let record = fixture.root.path().join("scratch-records").join(session);
+    wait(|| record.is_file());
+    record
+}
+
+fn run_scratch_job(fixture: &Fixture, mode: HomeMode, role: Role, task: &str, exit: ScratchExit) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let host = &fixture.host;
+    let parent = caller(fixture);
+    let dispatched = if role == Role::L2Handoff {
+        let path = fixture.root.path().join("area/handoffs/scratch.md");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "# Fixture handoff\n\nCheck the scratch directory.\n").unwrap();
+        State::call(
+            &host.state,
+            &parent,
+            Tool::AnulusHandoff,
+            json!({
+                "target_workspace": "target", "handoff_path": "handoffs/scratch.md", "kind": "bug_report",
+            }),
+        )
+    } else {
+        if role == Role::L3 {
+            let brief = fixture
+                .root
+                .path()
+                .join(format!("area/prompts/{task}-v1.md"));
+            fs::write(
+                brief,
+                "# Fixture\n\nScope: fixture checkout.\nA1: check the scratch directory.\n",
+            )
+            .unwrap();
+        }
+        State::call(
+            &host.state,
+            &parent,
+            Tool::AnulusDispatch,
+            json!({
+                "role": role, "task_id": task, "brief_version": "v1", "tier": "strict",
+                "execution_cwd": fixture.root.path().join("code/one"), "auto_verify": false,
+            }),
+        )
+    };
+    assert_eq!(dispatched["ok"], true, "{mode:?} {role}: {dispatched}");
+    let job_id = dispatched["job_id"].as_str().unwrap();
+    let session = dispatched["session_id"].as_str().unwrap();
+    host.confirm_dispatch(job_id, true).unwrap();
+    let job = host.state.lock().unwrap().jobs[job_id].clone();
+    let identity = Identity {
+        session_id: session.into(),
+        role,
+        workspace: job.target.clone(),
+    };
+    let record = scratch_record(fixture, session);
+    let tmp = PathBuf::from(fs::read_to_string(&record).unwrap());
+    let scratch_root = std::env::temp_dir();
+    let root = scratch_root.join(
+        tmp.strip_prefix(&scratch_root)
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap(),
+    );
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with(&format!("anulus-job-{job_id}-"))
+    );
+    match mode {
+        HomeMode::Native => assert_eq!(tmp, root.join("tmp")),
+        HomeMode::Isolated => {
+            assert_eq!(tmp, root.join("anulus-engine-session/tmp"));
+            assert!(!root.join("tmp").exists());
+        }
+    }
+    for path in [&root, &tmp] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    let assert_payload = || assert_eq!(fs::read_to_string(tmp.join(session)).unwrap(), session);
+    wait(|| host.session_protocol(session).unwrap().state == SessionState::Running);
+    assert_payload();
+
+    let release_turn = |action: &str| {
+        let signal = record.with_extension("signal");
+        fs::write(&signal, action).unwrap();
+        fs::rename(signal, record.with_extension("release")).unwrap();
+    };
+    let expected = match exit {
+        ScratchExit::Success => {
+            let (status, expected) = if role == Role::Verify {
+                ("passed", OutcomeStatus::Passed)
+            } else {
+                ("delivered", OutcomeStatus::Delivered)
+            };
+            if role != Role::L2Handoff {
+                let report = dispatch::result_path(role, &job.paths);
+                fs::write(
+                    report,
+                    "# Fixture result\n\nA1: scratch directory checked.\n",
+                )
+                .unwrap();
+            }
+            let result = State::call(
+                &host.state,
+                &identity,
+                Tool::AnulusReportOutcome,
+                json!({
+                    "job_id": job_id, "status": status, "reason_code": "ok", "artifact_version": "fixture",
+                }),
+            );
+            assert_eq!(result["ok"], true, "{result}");
+            assert_payload();
+            release_turn("finish");
+            expected
+        }
+        ScratchExit::Abort => {
+            let result = State::call(
+                &host.state,
+                &identity,
+                Tool::AnulusReportOutcome,
+                json!({
+                    "job_id": job_id, "status": "gap_blocked", "reason_code": "spec_gap",
+                }),
+            );
+            assert_eq!(result["ok"], true, "{result}");
+            release_turn("finish");
+            wait(|| host.session_protocol(session).unwrap().state == SessionState::Ready);
+            let overview = host.overview_status().unwrap();
+            assert!(
+                overview
+                    .sessions
+                    .iter()
+                    .any(|row| row.session_id == session && row.waiting_reply)
+            );
+            structured::sweep_orphan_job_temp_dirs(&scratch_root);
+            assert_payload();
+            let result = State::call(
+                &host.state,
+                &parent,
+                Tool::AnulusReply,
+                json!({
+                    "job_id": job_id, "action": "abort", "message": "Abort scratch fixture",
+                }),
+            );
+            assert_eq!(result["status"], "aborted", "{result}");
+            OutcomeStatus::Failed
+        }
+        ScratchExit::Unexpected => {
+            release_turn("exit");
+            OutcomeStatus::Failed
+        }
+    };
+
+    // The supervisor records the exit after the worker has finished and dropped its scratch guard.
+    wait(|| host.state.lock().unwrap().exited.contains_key(session));
+    assert!(
+        !root.exists(),
+        "scratch root remains after {mode:?} {role} exit"
+    );
+    let state = host.state.lock().unwrap();
+    let result = state.jobs[job_id].result.as_ref().unwrap();
+    assert_eq!(state.jobs[job_id].phase, Phase::Complete);
+    assert_eq!(result.status, expected);
+    assert_eq!(result.aborted, matches!(exit, ScratchExit::Abort));
+    assert_eq!(
+        result.missing_outcome,
+        matches!(exit, ScratchExit::Unexpected)
+    );
+    if matches!(exit, ScratchExit::Unexpected) {
+        let exit = state.exited[session].0.protocol.exit.as_ref().unwrap();
+        assert_eq!(exit.exit_code, Some(41));
+        assert!(!record.with_extension("closed").exists());
+    } else {
+        assert_eq!(
+            fs::read_to_string(record.with_extension("closed")).unwrap(),
+            session
+        );
     }
 }
 

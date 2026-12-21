@@ -412,7 +412,9 @@ impl ProtocolLaunch {
             |job_id| {
                 let safe_id: String = job_id
                     .chars()
-                    .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+                    .filter(|character| {
+                        character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                    })
                     .take(64)
                     .collect();
                 format!("anulus-job-{safe_id}-")
@@ -431,10 +433,12 @@ impl ProtocolLaunch {
                 .open(directory.path().join(".anulus-job.lock"))?;
             lock_file.try_lock()?;
             lock = Some(lock_file);
-            let tmp = directory.path().join("tmp");
-            fs::create_dir(&tmp)?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
-            self.config.env.insert("TMPDIR".into(), Some(tmp.into()));
+            if self.home_mode != HomeMode::Isolated {
+                let tmp = directory.path().join("tmp");
+                fs::create_dir(&tmp)?;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
+                self.config.env.insert("TMPDIR".into(), Some(tmp.into()));
+            }
         }
         if self.home_mode == HomeMode::Isolated {
             for (key, _) in std::env::vars_os() {
@@ -1898,7 +1902,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn orphan_job_temp_sweep_respects_locks_and_symlinks() {
+    fn orphan_job_temp_sweep_respects_locks_age_and_directory_names() {
         use std::os::unix::fs::symlink;
 
         let root = tempfile::tempdir().unwrap();
@@ -1910,8 +1914,18 @@ mod tests {
             .create_new(true)
             .open(orphan.join(".anulus-job.lock"))
             .unwrap();
+        let old = root.path().join("anulus-job-old-without-lock");
+        let young = root.path().join("anulus-job-young-without-lock");
+        for path in [&old, &young] {
+            fs::create_dir(path).unwrap();
+        }
+        File::open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
         let active = root.path().join("anulus-job-active");
         fs::create_dir(&active).unwrap();
+        fs::write(active.join("payload"), "keep").unwrap();
         let active_lock = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1919,16 +1933,24 @@ mod tests {
             .unwrap();
         active_lock.try_lock().unwrap();
         let unrelated = root.path().join("anulus-bus-still-here");
-        fs::create_dir(&unrelated).unwrap();
+        let pasted = root.path().join("anulus-pasted-images");
+        for path in [&unrelated, &pasted] {
+            fs::create_dir(path).unwrap();
+            // Give the sweep an opportunity to delete these if it ignores the prefix.
+            File::create(path.join(".anulus-job.lock")).unwrap();
+        }
         let link = root.path().join("anulus-job-link");
-        symlink(&active, &link).unwrap();
+        symlink(&pasted, &link).unwrap();
 
         sweep_orphan_job_temp_dirs(root.path());
 
         assert!(!orphan.exists());
-        assert!(active.exists());
+        assert!(!old.exists());
+        assert!(young.is_dir());
+        assert_eq!(fs::read_to_string(active.join("payload")).unwrap(), "keep");
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
-        assert!(unrelated.exists());
+        assert!(unrelated.is_dir());
+        assert!(pasted.is_dir());
     }
 
     #[test]

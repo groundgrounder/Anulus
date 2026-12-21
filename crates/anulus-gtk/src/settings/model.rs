@@ -746,7 +746,7 @@ pub fn permission_option_label(mode: ProtocolPermissionMode) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RoutingSection {
     Execution,
     Verification,
@@ -913,27 +913,18 @@ impl RouteProfileDraft {
                 out.push(make_profile(name.clone(), candidates, false));
             }
         }
-        out[REQUIRED_PROFILES.len()..].sort_by_key(|profile| {
-            RECOMMENDED_PROFILES
+        out.sort_by_cached_key(|profile| {
+            let recommended_rank = RECOMMENDED_PROFILES
                 .iter()
                 .position(|recommended| *recommended == profile.name)
-                .map_or((1, profile.name.clone()), |position| {
-                    (0, format!("{position:02}"))
-                })
+                .unwrap_or(RECOMMENDED_PROFILES.len());
+            (
+                profile.section(),
+                !profile.is_required,
+                recommended_rank,
+                profile.name.clone(),
+            )
         });
-        let verification_start = out
-            .iter()
-            .position(|profile| profile.section() == RoutingSection::Verification);
-        if let Some(verification_start) = verification_start {
-            out[verification_start..].sort_by_key(|profile| {
-                RECOMMENDED_PROFILES
-                    .iter()
-                    .position(|recommended| *recommended == profile.name)
-                    .map_or((1, profile.name.clone()), |position| {
-                        (0, format!("{position:02}"))
-                    })
-            });
-        }
         out
     }
 }

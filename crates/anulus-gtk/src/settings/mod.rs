@@ -4105,4 +4105,8 @@ impl SettingsController {
     pub(crate) fn route_exec_list_widget(&self) -> &gtk4::ListBox {
         &self.route_exec_list
     }
+
+    pub(crate) fn route_verify_list_widget(&self) -> &gtk4::ListBox {
+        &self.route_verify_list
+    }
 }
