@@ -880,6 +880,13 @@ fn present_window(
     controller.sync_filter_dropdowns();
     controller.wire_signals(&dismiss_err_btn);
     controller.select_section(initial_section);
+    if let Some((_, initial_row)) = controller
+        .nav_rows
+        .iter()
+        .find(|(s, _)| *s == initial_section)
+    {
+        gtk4::prelude::GtkWindowExt::set_focus(&stats_win, Some(initial_row));
+    }
     controller.reload();
 
     // Shortcuts: Ctrl+Alt+1..5 (Capture phase) jump directly to sections;
