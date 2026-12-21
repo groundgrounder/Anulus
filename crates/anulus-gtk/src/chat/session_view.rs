@@ -21,9 +21,10 @@ use crate::{
 use anulus_core::{
     HostSessionEvent, ProtocolPermissionMode, QueuedUserTurn, SessionOverview, TurnOrigin,
     agent::{
-        AgentEvent, ApprovalDecision, ApprovalId, Capabilities, EngineSessionId, ExitOutcome,
-        PermissionMode, PlanEntry, ReplayedEntry, RuntimeError, SessionControls, SessionState,
-        ToolUpdate, TurnId, TurnStatus, TurnUsage,
+        AgentEvent, ApprovalDecision, ApprovalDisposition, ApprovalId, ApprovalOptionKind,
+        ApprovalRequest, Capabilities, EngineSessionId, ExitOutcome, PermissionMode, PlanEntry,
+        ReplayedEntry, RuntimeError, SessionControls, SessionState, ToolUpdate, TurnId,
+        TurnStatus, TurnUsage, UsageScope,
     },
     orchestrator::RuntimeOutputFilter,
 };
@@ -32,7 +33,7 @@ use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::mpsc::{Receiver, TryRecvError},
@@ -199,6 +200,7 @@ pub struct ChatSessionView {
     latest_plan_turn: Cell<Option<TurnId>>,
     active_turn: Cell<Option<TurnId>>,
     pending_approvals: RefCell<BTreeSet<ApprovalId>>,
+    hidden_auto_approvals: RefCell<BTreeMap<ApprovalId, ApprovalRequest>>,
     user_bubbles: RefCell<Vec<UserBubble>>,
     gov_cards: RefCell<Vec<GovernanceCard>>,
     capabilities: RefCell<Option<Capabilities>>,
@@ -206,8 +208,11 @@ pub struct ChatSessionView {
     controls: RefCell<SessionControls>,
     fallback_model: RefCell<Option<String>>,
     permission_mode: Cell<PermissionMode>,
+    confirmed_permission_mode: Cell<PermissionMode>,
     permission_locked: Cell<bool>,
     can_switch_permission_live: Cell<bool>,
+    permission_in_flight: Cell<bool>,
+    pending_permission_modes: RefCell<VecDeque<ProtocolPermissionMode>>,
     queued_user_turns: RefCell<Vec<QueuedUserTurn>>,
     pending_inbox_count: Cell<usize>,
     session_state: Cell<SessionState>,
@@ -220,7 +225,9 @@ pub struct ChatSessionView {
     user_selected_controls: Cell<bool>,
     applied_engine_prefs: Cell<bool>,
     restoring_prefs_in_flight: Cell<bool>,
+    control_selection_in_flight: Cell<bool>,
     pending_pref_restore: Cell<bool>,
+    pending_submits: RefCell<VecDeque<SubmittedDraft>>,
     transcript_dirty: Cell<bool>,
     transcript_version: Cell<u64>,
     dark: Cell<bool>,
@@ -588,6 +595,7 @@ impl ChatSessionView {
             latest_plan_turn: Cell::new(None),
             active_turn: Cell::new(None),
             pending_approvals: RefCell::new(BTreeSet::new()),
+            hidden_auto_approvals: RefCell::new(BTreeMap::new()),
             user_bubbles: RefCell::new(Vec::new()),
             gov_cards: RefCell::new(Vec::new()),
             capabilities: RefCell::new(None),
@@ -595,8 +603,11 @@ impl ChatSessionView {
             controls: RefCell::new(SessionControls::default()),
             fallback_model: RefCell::new(None),
             permission_mode: Cell::new(PermissionMode::Interactive),
+            confirmed_permission_mode: Cell::new(PermissionMode::Interactive),
             permission_locked: Cell::new(false),
             can_switch_permission_live: Cell::new(true),
+            permission_in_flight: Cell::new(false),
+            pending_permission_modes: RefCell::new(VecDeque::new()),
             queued_user_turns: RefCell::new(Vec::new()),
             pending_inbox_count: Cell::new(0),
             session_state: Cell::new(SessionState::Starting),
@@ -609,7 +620,9 @@ impl ChatSessionView {
             user_selected_controls: Cell::new(false),
             applied_engine_prefs: Cell::new(false),
             restoring_prefs_in_flight: Cell::new(false),
+            control_selection_in_flight: Cell::new(false),
             pending_pref_restore: Cell::new(false),
+            pending_submits: RefCell::new(VecDeque::new()),
             transcript_dirty: Cell::new(false),
             transcript_version: Cell::new(0),
             dark: Cell::new(dark),
@@ -1080,6 +1093,7 @@ impl ChatSessionView {
             || self.user_selected_controls.get()
             || self.applied_engine_prefs.get()
             || self.restoring_prefs_in_flight.get()
+            || self.control_selection_in_flight.get()
         {
             return;
         }
@@ -1177,6 +1191,9 @@ impl ChatSessionView {
                     self,
                     move |result| {
                         this.restoring_prefs_in_flight.set(false);
+                        if this.exited.get() {
+                            return;
+                        }
                         match result {
                             Ok(fetched) => {
                                 if let Some(next_controls) = fetched {
@@ -1199,6 +1216,7 @@ impl ChatSessionView {
                                 }
                             }
                         }
+                        this.drain_pending_submits();
                     }
                 ),
             );
@@ -1216,6 +1234,9 @@ impl ChatSessionView {
                     self,
                     move |result| {
                         this.restoring_prefs_in_flight.set(false);
+                        if this.exited.get() {
+                            return;
+                        }
                         match result {
                             Ok(fetched) => {
                                 if let Some(next_controls) = fetched {
@@ -1238,11 +1259,13 @@ impl ChatSessionView {
                                 }
                             }
                         }
+                        this.drain_pending_submits();
                     }
                 ),
             );
         } else {
             self.restoring_prefs_in_flight.set(false);
+            self.drain_pending_submits();
         }
     }
 
@@ -1423,6 +1446,16 @@ impl ChatSessionView {
                 if self.completed_turns.borrow().contains(&request.turn) {
                     return;
                 }
+                let offers_allow_once = request
+                    .options
+                    .iter()
+                    .any(|option| option.kind == ApprovalOptionKind::AllowOnce);
+                if self.permission_mode.get() == PermissionMode::AutoApprove && offers_allow_once {
+                    self.hidden_auto_approvals
+                        .borrow_mut()
+                        .insert(request.id, request);
+                    return;
+                }
                 self.welcome_box.set_visible(false);
                 self.pending_approvals.borrow_mut().insert(request.id);
                 self.session_state.set(SessionState::AwaitingApproval);
@@ -1432,6 +1465,18 @@ impl ChatSessionView {
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ApprovalResolved { id, disposition } => {
+                if let Some(hidden) = self.hidden_auto_approvals.borrow_mut().remove(&id) {
+                    if disposition != ApprovalDisposition::Allowed {
+                        self.welcome_box.set_visible(false);
+                        let card = self.ensure_turn_card(hidden.turn);
+                        card.add_approval(&hidden);
+                        card.resolve_approval(id, disposition);
+                        self.mark_transcript_dirty();
+                        self.persist_transcript();
+                        self.scroll_to_bottom_if_sticky();
+                    }
+                    return;
+                }
                 self.pending_approvals.borrow_mut().remove(&id);
                 if self.pending_approvals.borrow().is_empty()
                     && self.session_state.get() == SessionState::AwaitingApproval
@@ -1450,15 +1495,29 @@ impl ChatSessionView {
                     }
                 }
             }
-            AgentEvent::UsageUpdated {
-                turn: Some(turn),
-                usage,
-            } => {
-                if !self.completed_turns.borrow().contains(&turn) {
-                    self.turn_usage.borrow_mut().insert(turn, usage);
+            AgentEvent::UsageUpdated { turn, usage } => match usage.scope {
+                UsageScope::Session => {}
+                UsageScope::Turn => {
+                    if let Some(turn) = turn
+                        && !self.completed_turns.borrow().contains(&turn)
+                    {
+                        self.turn_usage.borrow_mut().insert(turn, usage);
+                    }
                 }
-            }
-            AgentEvent::UsageUpdated { turn: None, .. } => {}
+                UsageScope::Unspecified => {
+                    if let Some(turn) = turn
+                        && !self.completed_turns.borrow().contains(&turn)
+                    {
+                        let mut map = self.turn_usage.borrow_mut();
+                        if map
+                            .get(&turn)
+                            .is_none_or(|existing| existing.scope != UsageScope::Turn)
+                        {
+                            map.insert(turn, usage);
+                        }
+                    }
+                }
+            },
             AgentEvent::TurnFinished {
                 turn,
                 status,
@@ -1469,7 +1528,26 @@ impl ChatSessionView {
                     return;
                 }
                 let recorded = self.turn_usage.borrow_mut().remove(&turn);
-                let effective_usage = usage.or(recorded);
+                let effective_usage = match usage {
+                    Some(u) => match u.scope {
+                        UsageScope::Session => recorded,
+                        UsageScope::Turn => Some(u),
+                        UsageScope::Unspecified => {
+                            if recorded
+                                .as_ref()
+                                .is_some_and(|existing| existing.scope == UsageScope::Turn)
+                            {
+                                recorded
+                            } else {
+                                Some(u)
+                            }
+                        }
+                    },
+                    None => recorded,
+                };
+                self.hidden_auto_approvals
+                    .borrow_mut()
+                    .retain(|_, request| request.turn != turn);
                 let card = self.ensure_turn_card(turn);
                 card.finalize(
                     status,
@@ -1650,6 +1728,8 @@ impl ChatSessionView {
             self.mark_transcript_dirty();
         }
         self.pending_approvals.borrow_mut().clear();
+        self.hidden_auto_approvals.borrow_mut().clear();
+        self.pending_permission_modes.borrow_mut().clear();
         self.plan_bar.clear();
         self.exited.set(true);
         self.session_state.set(SessionState::Exited);
@@ -1661,6 +1741,7 @@ impl ChatSessionView {
         self.queued_user_turns.borrow_mut().clear();
         self.pending_inbox_count.set(0);
         self.refresh_queued_visibility();
+        self.abort_pending_submits("session is no longer active");
 
         let detail = if let Some(signal) = exit.signal {
             format!(
@@ -1792,13 +1873,22 @@ impl ChatSessionView {
         self.composer
             .set_controls(&controls_snapshot, fallback_snapshot.as_deref());
 
-        self.permission_mode.set(session.protocol.permission_mode);
+        if !self.permission_in_flight.get() && self.pending_permission_modes.borrow().is_empty() {
+            self.confirmed_permission_mode
+                .set(session.protocol.permission_mode);
+            if self.permission_mode.replace(session.protocol.permission_mode)
+                != session.protocol.permission_mode
+                && session.protocol.permission_mode != PermissionMode::AutoApprove
+            {
+                self.reveal_hidden_auto_approvals();
+            }
+        }
         self.permission_locked
             .set(session.protocol.permission_locked);
         self.can_switch_permission_live
             .set(session.protocol.can_switch_permission_live);
         self.composer.set_permission_state(
-            session.protocol.permission_mode,
+            self.permission_mode.get(),
             session.protocol.permission_locked,
             session.protocol.can_switch_permission_live,
         );
@@ -1868,9 +1958,52 @@ impl ChatSessionView {
         self.maybe_restore_preferred_controls();
     }
 
+    fn reveal_hidden_auto_approvals(self: &Rc<Self>) {
+        let hidden: Vec<ApprovalRequest> = {
+            let mut map = self.hidden_auto_approvals.borrow_mut();
+            if map.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        let mut revealed_any = false;
+        for request in hidden {
+            if self.completed_turns.borrow().contains(&request.turn) {
+                continue;
+            }
+            self.welcome_box.set_visible(false);
+            self.pending_approvals.borrow_mut().insert(request.id);
+            let card = self.ensure_turn_card(request.turn);
+            card.add_approval(&request);
+            revealed_any = true;
+        }
+        if revealed_any {
+            if !self.exited.get() && self.session_state.get() != SessionState::Cancelling {
+                self.session_state.set(SessionState::AwaitingApproval);
+            }
+            self.mark_transcript_dirty();
+            self.scroll_to_bottom_if_sticky();
+        }
+    }
+
+    fn has_blocking_control_rpc(&self) -> bool {
+        self.restoring_prefs_in_flight.get()
+            || self.control_selection_in_flight.get()
+            || self.permission_in_flight.get()
+            || !self.pending_permission_modes.borrow().is_empty()
+    }
+
     pub fn select_model(self: &Rc<Self>, model_id: String) {
+        if self.exited.get()
+            || self.is_busy()
+            || self.control_selection_in_flight.get()
+            || self.restoring_prefs_in_flight.get()
+        {
+            return;
+        }
         self.user_selected_controls.set(true);
         self.pending_pref_restore.set(false);
+        self.control_selection_in_flight.set(true);
         let id = self.session_id.clone();
         let chosen = model_id.clone();
         self.worker.call::<Outcome<Option<SessionControls>>>(
@@ -1883,47 +2016,63 @@ impl ChatSessionView {
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |result| match result {
-                    Ok(fetched) => {
-                        if let Some(controls) = fetched {
-                            this.apply_controls(controls, false);
-                        } else {
-                            this.controls.borrow_mut().current_model_id = Some(model_id.clone());
-                            let controls = this.controls.borrow().clone();
-                            let fallback = this.fallback_model.borrow().clone();
-                            this.composer.set_controls(&controls, fallback.as_deref());
-                        }
-                        if !this.is_dispatched_job.get() {
-                            let engine = this.engine.borrow().clone();
-                            let controls = this.controls.borrow();
-                            let saved_model = controls
-                                .current_model_id
-                                .as_deref()
-                                .unwrap_or(model_id.as_str());
-                            let saved_thought = controls.current_thought_level_id.as_deref();
-                            this.ui_prefs.save_engine_model(
-                                &engine,
-                                saved_model,
-                                saved_thought,
-                                controls.thought_levels.is_empty(),
-                            );
-                            this.ui_prefs.save_session_controls(
-                                &this.session_id,
-                                Some(saved_model),
-                                saved_thought,
-                            );
-                        }
-                        (this.callbacks.on_toast)(text(Key::ChatSwitchedModelToast).to_owned());
+                move |result| {
+                    this.control_selection_in_flight.set(false);
+                    if this.exited.get() {
+                        return;
                     }
-                    Err(error) => this.show_host_error(&error),
+                    match result {
+                        Ok(fetched) => {
+                            if let Some(controls) = fetched {
+                                this.apply_controls(controls, false);
+                            } else {
+                                this.controls.borrow_mut().current_model_id =
+                                    Some(model_id.clone());
+                                let controls = this.controls.borrow().clone();
+                                let fallback = this.fallback_model.borrow().clone();
+                                this.composer.set_controls(&controls, fallback.as_deref());
+                            }
+                            if !this.is_dispatched_job.get() {
+                                let engine = this.engine.borrow().clone();
+                                let controls = this.controls.borrow();
+                                let saved_model = controls
+                                    .current_model_id
+                                    .as_deref()
+                                    .unwrap_or(model_id.as_str());
+                                let saved_thought = controls.current_thought_level_id.as_deref();
+                                this.ui_prefs.save_engine_model(
+                                    &engine,
+                                    saved_model,
+                                    saved_thought,
+                                    controls.thought_levels.is_empty(),
+                                );
+                                this.ui_prefs.save_session_controls(
+                                    &this.session_id,
+                                    Some(saved_model),
+                                    saved_thought,
+                                );
+                            }
+                            (this.callbacks.on_toast)(text(Key::ChatSwitchedModelToast).to_owned());
+                        }
+                        Err(error) => this.show_host_error(&error),
+                    }
+                    this.drain_pending_submits();
                 }
             ),
         );
     }
 
     pub fn select_thought_level(self: &Rc<Self>, level_id: String) {
+        if self.exited.get()
+            || self.is_busy()
+            || self.control_selection_in_flight.get()
+            || self.restoring_prefs_in_flight.get()
+        {
+            return;
+        }
         self.user_selected_controls.set(true);
         self.pending_pref_restore.set(false);
+        self.control_selection_in_flight.set(true);
         let id = self.session_id.clone();
         let chosen = level_id.clone();
         self.worker.call::<Outcome<Option<SessionControls>>>(
@@ -1936,74 +2085,181 @@ impl ChatSessionView {
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |result| match result {
-                    Ok(fetched) => {
-                        if let Some(controls) = fetched {
-                            this.apply_controls(controls, false);
-                        } else {
-                            this.controls.borrow_mut().current_thought_level_id =
-                                Some(level_id.clone());
-                            let controls = this.controls.borrow().clone();
-                            let fallback = this.fallback_model.borrow().clone();
-                            this.composer.set_controls(&controls, fallback.as_deref());
-                        }
-                        if !this.is_dispatched_job.get() {
-                            let engine = this.engine.borrow().clone();
-                            let controls = this.controls.borrow();
-                            let saved_level = controls
-                                .current_thought_level_id
-                                .as_deref()
-                                .unwrap_or(level_id.as_str());
-                            let saved_model = controls.current_model_id.as_deref();
-                            this.ui_prefs
-                                .save_engine_thought(&engine, saved_level, saved_model);
-                            this.ui_prefs.save_session_controls(
-                                &this.session_id,
-                                saved_model,
-                                Some(saved_level),
+                move |result| {
+                    this.control_selection_in_flight.set(false);
+                    if this.exited.get() {
+                        return;
+                    }
+                    match result {
+                        Ok(fetched) => {
+                            if let Some(controls) = fetched {
+                                this.apply_controls(controls, false);
+                            } else {
+                                this.controls.borrow_mut().current_thought_level_id =
+                                    Some(level_id.clone());
+                                let controls = this.controls.borrow().clone();
+                                let fallback = this.fallback_model.borrow().clone();
+                                this.composer.set_controls(&controls, fallback.as_deref());
+                            }
+                            if !this.is_dispatched_job.get() {
+                                let engine = this.engine.borrow().clone();
+                                let controls = this.controls.borrow();
+                                let saved_level = controls
+                                    .current_thought_level_id
+                                    .as_deref()
+                                    .unwrap_or(level_id.as_str());
+                                let saved_model = controls.current_model_id.as_deref();
+                                this.ui_prefs
+                                    .save_engine_thought(&engine, saved_level, saved_model);
+                                this.ui_prefs.save_session_controls(
+                                    &this.session_id,
+                                    saved_model,
+                                    Some(saved_level),
+                                );
+                            }
+                            (this.callbacks.on_toast)(
+                                text(Key::ChatSwitchedThoughtToast).to_owned(),
                             );
                         }
-                        (this.callbacks.on_toast)(text(Key::ChatSwitchedThoughtToast).to_owned());
+                        Err(error) => this.show_host_error(&error),
                     }
-                    Err(error) => this.show_host_error(&error),
+                    this.drain_pending_submits();
                 }
             ),
         );
     }
 
-    fn select_permission_mode(self: &Rc<Self>, mode: ProtocolPermissionMode) {
+    pub fn select_permission_mode(self: &Rc<Self>, mode: ProtocolPermissionMode) {
+        if self.exited.get() || self.permission_locked.get() {
+            return;
+        }
+        if mode == ProtocolPermissionMode::Interactive && !self.can_switch_permission_live.get() {
+            return;
+        }
+        let target: PermissionMode = mode.into();
+        let effective_last = self
+            .pending_permission_modes
+            .borrow()
+            .back()
+            .copied()
+            .map(PermissionMode::from)
+            .unwrap_or_else(|| self.permission_mode.get());
+        if effective_last == target {
+            return;
+        }
+        self.permission_mode.set(target);
+        self.composer.set_permission_state(
+            target,
+            self.permission_locked.get(),
+            self.can_switch_permission_live.get(),
+        );
+        self.pending_permission_modes.borrow_mut().push_back(mode);
+        self.pump_permission_queue();
+    }
+
+    fn pump_permission_queue(self: &Rc<Self>) {
+        if self.exited.get() || self.permission_in_flight.get() {
+            return;
+        }
+        let Some(next_mode) = self.pending_permission_modes.borrow_mut().pop_front() else {
+            let confirmed = self.confirmed_permission_mode.get();
+            self.permission_mode.set(confirmed);
+            self.composer.set_permission_state(
+                confirmed,
+                self.permission_locked.get(),
+                self.can_switch_permission_live.get(),
+            );
+            if confirmed != PermissionMode::AutoApprove {
+                self.reveal_hidden_auto_approvals();
+            }
+            self.drain_pending_submits();
+            return;
+        };
+        self.permission_in_flight.set(true);
         let id = self.session_id.clone();
         self.worker.call::<Outcome<()>>(
             move |state| {
                 state
                     .host()?
-                    .set_session_permission_mode(&id, mode)
+                    .set_session_permission_mode(&id, next_mode)
                     .map_err(|error| state.error(error))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |result| match result {
-                    Ok(()) => {
-                        let applied: PermissionMode = mode.into();
-                        this.permission_mode.set(applied);
-                        this.composer.set_permission_state(
-                            applied,
-                            this.permission_locked.get(),
-                            this.can_switch_permission_live.get(),
-                        );
-                        (this.callbacks.on_toast)(
-                            text(Key::ChatSwitchedPermissionToast).to_owned(),
-                        );
+                move |result| {
+                    this.permission_in_flight.set(false);
+                    if this.exited.get() {
+                        this.pending_permission_modes.borrow_mut().clear();
+                        return;
                     }
-                    Err(error) => this.show_host_error(&error),
+                    let queue_empty = this.pending_permission_modes.borrow().is_empty();
+                    match result {
+                        Ok(()) => {
+                            let applied: PermissionMode = next_mode.into();
+                            this.confirmed_permission_mode.set(applied);
+                            if queue_empty {
+                                this.permission_mode.set(applied);
+                                this.composer.set_permission_state(
+                                    applied,
+                                    this.permission_locked.get(),
+                                    this.can_switch_permission_live.get(),
+                                );
+                                if applied != PermissionMode::AutoApprove {
+                                    this.reveal_hidden_auto_approvals();
+                                }
+                                (this.callbacks.on_toast)(
+                                    text(Key::ChatSwitchedPermissionToast).to_owned(),
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            this.show_host_error(&error);
+                            if queue_empty {
+                                let rollback = this.confirmed_permission_mode.get();
+                                this.permission_mode.set(rollback);
+                                this.composer.set_permission_state(
+                                    rollback,
+                                    this.permission_locked.get(),
+                                    this.can_switch_permission_live.get(),
+                                );
+                                if rollback != PermissionMode::AutoApprove {
+                                    this.reveal_hidden_auto_approvals();
+                                }
+                            }
+                        }
+                    }
+                    this.pump_permission_queue();
                 }
             ),
         );
     }
 
     fn submit_turn(self: &Rc<Self>, draft: SubmittedDraft) {
+        if self.exited.get() {
+            self.handle_submit_rejected_at(
+                &draft.raw,
+                Some(draft.edit_generation),
+                "session is no longer active",
+            );
+            return;
+        }
         self.bottom_tracking.borrow_mut().on_force_bottom();
+        if !self.has_blocking_control_rpc()
+            && self.pending_pref_restore.get()
+            && self.is_ready()
+            && !self.is_busy()
+        {
+            self.maybe_restore_preferred_controls();
+        }
+        if self.has_blocking_control_rpc() || !self.pending_submits.borrow().is_empty() {
+            self.pending_submits.borrow_mut().push_back(draft);
+            return;
+        }
+        self.dispatch_submit_draft(draft);
+    }
+
+    fn dispatch_submit_draft(self: &Rc<Self>, draft: SubmittedDraft) {
         let id = self.session_id.clone();
         let SubmittedDraft {
             payload,
@@ -2029,6 +2285,33 @@ impl ChatSessionView {
         );
     }
 
+    fn drain_pending_submits(self: &Rc<Self>) {
+        if self.exited.get() || self.has_blocking_control_rpc() {
+            return;
+        }
+        loop {
+            let next = self.pending_submits.borrow_mut().pop_front();
+            let Some(draft) = next else {
+                break;
+            };
+            self.dispatch_submit_draft(draft);
+        }
+    }
+
+    fn abort_pending_submits(&self, error: &str) {
+        let pending: Vec<SubmittedDraft> = self.pending_submits.borrow_mut().drain(..).collect();
+        if pending.is_empty() {
+            return;
+        }
+        let last_generation = pending.last().map(|draft| draft.edit_generation);
+        let combined_raw = pending
+            .into_iter()
+            .map(|draft| draft.raw)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.handle_submit_rejected_at(&combined_raw, last_generation, error);
+    }
+
     #[cfg(test)]
     pub fn handle_submit_rejected(&self, draft: &str, error: &str) {
         self.handle_submit_rejected_at(draft, None, error);
@@ -2050,6 +2333,9 @@ impl ChatSessionView {
     }
 
     fn cancel_turn(self: &Rc<Self>) {
+        if !self.pending_submits.borrow().is_empty() {
+            self.abort_pending_submits("turn cancelled");
+        }
         if matches!(
             self.session_state.get(),
             SessionState::Running | SessionState::AwaitingApproval
@@ -2375,6 +2661,12 @@ impl ChatSessionView {
         self.restored_cards.borrow_mut().clear();
         self.turns.borrow_mut().clear();
         self.turn_usage.borrow_mut().clear();
+        self.hidden_auto_approvals.borrow_mut().clear();
+        self.pending_permission_modes.borrow_mut().clear();
+        self.pending_submits.borrow_mut().clear();
+        self.restoring_prefs_in_flight.set(false);
+        self.control_selection_in_flight.set(false);
+        self.permission_in_flight.set(false);
         self.user_bubbles.borrow_mut().clear();
         self.gov_cards.borrow_mut().clear();
         self.timeline.borrow_mut().clear();
