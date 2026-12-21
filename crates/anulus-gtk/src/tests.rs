@@ -2312,56 +2312,172 @@ fn find_widget_with_class(root: &gtk4::Widget, class: &str) -> Option<gtk4::Widg
 }
 
 #[test]
-fn anl_lnx_06_footer_stays_centered_with_diagnostics() {
+fn anl_lnx_09_left_header_hosts_settings_stats_and_diagnostics_without_footer() {
     use i18n::{Locale, LocaleGuard};
 
     run_on_test_gtk(|| {
+        install_test_css_once();
         let app = libadwaita::Application::builder()
-            .application_id("io.github.groundgrounder.Anulus.TestFooter")
+            .application_id("io.github.groundgrounder.Anulus.TestLeftHeader")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
         let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let l1 = root.path().join("l1");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&l1).unwrap();
+        let config_path = root.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
         for locale in [Locale::En, Locale::ZhHans] {
             let _locale = LocaleGuard::enter(locale);
             let window = window::Window::new(
                 &app,
                 Options {
-                    config: root.path().join("config.toml"),
-                    home: root.path().to_path_buf(),
+                    config: config_path.clone(),
+                    home: home.clone(),
                     color: libadwaita::ColorScheme::Default,
                 },
             );
             window.present();
-            let footer = find_widget_with_class(window.widget.upcast_ref(), "workspace-footer")
-                .unwrap()
-                .downcast::<gtk4::CenterBox>()
-                .unwrap();
-            let controls = footer.center_widget().unwrap();
-            let diagnostics = footer.end_widget().unwrap();
-            let mut buttons = Vec::new();
-            collect_buttons_in_widget(&controls, &mut buttons);
-            assert_eq!(buttons.len(), 2);
-            for (button, key) in buttons.iter().zip([Key::SettingsTitle, Key::StatsTitle]) {
-                assert_eq!(button.label().unwrap(), text(key));
-                assert!(button.child().unwrap().is::<gtk4::Label>());
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_overview().is_some()
+            });
+
+            assert!(
+                find_widget_with_class(window.widget.upcast_ref(), "workspace-footer").is_none(),
+                "workspace-footer must be removed"
+            );
+
+            let left_pane = find_widget_with_class(window.widget.upcast_ref(), "workspaces-pane")
+                .expect("workspaces-pane missing");
+            let left_header = find_widget_with_class(&left_pane, "pane-header")
+                .expect("left pane header missing");
+            let tree = find_widget_with_class(&left_pane, "workspace-tree")
+                .expect("workspace-tree missing");
+            let scrolled = tree
+                .ancestor(gtk4::ScrolledWindow::static_type())
+                .expect("workspace-tree scrolled window missing");
+            let scroll_bounds = scrolled.compute_bounds(&left_pane).unwrap();
+            assert!(
+                (scroll_bounds.y() + scroll_bounds.height() - left_pane.height() as f32).abs()
+                    <= 1.0,
+                "workspace scroll area must extend to bottom of left pane: {scroll_bounds:?} vs {}",
+                left_pane.height()
+            );
+
+            let mut all_buttons = Vec::new();
+            collect_buttons_in_widget(&left_header, &mut all_buttons);
+
+            let find_by_tooltip = |key: Key| {
+                let expected = text(key);
+                all_buttons
+                    .iter()
+                    .find(|btn| btn.tooltip_text().as_deref() == Some(expected))
+                    .cloned()
+                    .unwrap_or_else(|| panic!("button for {key:?} ({expected}) not found"))
+            };
+
+            let settings = find_by_tooltip(Key::SettingsTitle);
+            let stats = find_by_tooltip(Key::StatsTitle);
+            let diagnostics = find_by_tooltip(Key::DiagnosticsTitle);
+            let collapse = find_by_tooltip(Key::WorkspaceTitle);
+            assert!(collapse.is::<gtk4::ToggleButton>());
+
+            for (btn, icon) in [
+                (&settings, "preferences-system-symbolic"),
+                (&stats, "x-office-spreadsheet-symbolic"),
+                (&diagnostics, "dialog-warning-symbolic"),
+            ] {
+                assert!(btn.has_css_class("flat"));
+                assert!(!btn.is::<gtk4::ToggleButton>());
+                let child = btn.child().expect("icon button must have image child");
+                let image = child
+                    .downcast::<gtk4::Image>()
+                    .expect("icon button child must be gtk4::Image");
+                assert_eq!(image.icon_name().as_deref(), Some(icon));
+                let mut labels = Vec::new();
+                collect_labels_in_widget(btn.upcast_ref(), &mut labels);
+                assert!(
+                    labels.is_empty(),
+                    "icon button must not contain text labels"
+                );
             }
+            assert!(diagnostics.has_css_class("warning-icon"));
+            assert!(!diagnostics.is_visible(), "diagnostics starts hidden");
+
             for visible in [false, true] {
                 diagnostics.set_visible(visible);
                 pump_gtk_for(std::time::Duration::from_millis(60));
-                let bounds = controls.compute_bounds(&footer).unwrap();
-                assert!(bounds.width() > 0.0);
-                let center = bounds.x() + bounds.width() / 2.0;
-                let footer_center = footer.width() as f32 / 2.0;
+                assert_eq!(diagnostics.is_visible(), visible);
+
+                let sb = settings.compute_bounds(&left_header).unwrap();
+                let stb = stats.compute_bounds(&left_header).unwrap();
+                let cb = collapse.compute_bounds(&left_header).unwrap();
+                assert!(sb.width() > 0.0 && stb.width() > 0.0 && cb.width() > 0.0);
                 assert!(
-                    (center - footer_center).abs() <= 2.0,
-                    "{center} vs {footer_center}"
+                    sb.x() + sb.width() <= stb.x() + 0.5,
+                    "settings {sb:?} must sit left of stats {stb:?}"
+                );
+                assert!(
+                    stb.x() + stb.width() <= cb.x() + 0.5,
+                    "stats {stb:?} must sit left of collapse {cb:?}"
                 );
                 if visible {
-                    let warning = diagnostics.compute_bounds(&footer).unwrap();
-                    assert!(warning.x() > bounds.x() + bounds.width());
+                    let db = diagnostics.compute_bounds(&left_header).unwrap();
+                    assert!(db.width() > 0.0);
+                    assert!(
+                        stb.x() + stb.width() <= db.x() + 0.5,
+                        "stats {stb:?} must sit left of diagnostics {db:?}"
+                    );
+                    assert!(
+                        db.x() + db.width() <= cb.x() + 0.5,
+                        "diagnostics {db:?} must sit left of collapse {cb:?}"
+                    );
                 }
             }
+
+            // Clicking header icon buttons opens the independent Settings and Stats windows.
+            settings.emit_clicked();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_settings_window().is_some()
+            });
+            window.test_settings_window().unwrap().close();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_settings_window().is_none()
+            });
+
+            stats.emit_clicked();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_stats_window().is_some()
+            });
+            window.test_stats_window().unwrap().close();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_stats_window().is_none()
+            });
+
             window.widget.close();
         }
     });

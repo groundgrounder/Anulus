@@ -23,13 +23,13 @@ from urllib.parse import unquote
 REPO = Path(__file__).resolve().parents[3]
 BASE_MOCK = REPO / "crates/anulus-cli/tests/fixtures/mock_protocol_engine.py"
 DEADLINE = 14
-SETTINGS_X = 108
-STATS_X = 169
+SETTINGS_X = 34
+STATS_X = 74
 STATS_HEADER_Y = 24
 STATS_FILTER_FROM_RIGHT = 218
 STATS_REFRESH_FROM_RIGHT = 180
 STATS_EXPORT_FROM_RIGHT = 142
-FOOTER_Y = 774
+LEFT_HEADER_Y = 27
 LEFT_COLLAPSE_X = 247
 RIGHT_COLLAPSE_X = 958
 LEFT_EXPAND_X = 30
@@ -2155,10 +2155,10 @@ def run(desktop, scheme):
     # 8. Independent non-modal 4-Tab Settings window (General / Workspaces / Tools+Probe / Routing+Description+QuickPick),
     #    New Time-Window Stats Dashboard + 3-format export, and proxy overrides.
     if scheme == "light":
-        click(SETTINGS_X, FOOTER_Y)
+        click(SETTINGS_X, LEFT_HEADER_Y)
         swid = desktop.wait_settings_window()
         # Repeated Settings click reuses the existing window rather than opening a duplicate.
-        click(SETTINGS_X, FOOTER_Y)
+        click(SETTINGS_X, LEFT_HEADER_Y)
         assert len(desktop.settings_windows()) == 1, desktop.settings_windows()
         desktop.capture_settings(swid, "settings.png")
         desktop.click_in(swid, 780, 118)  # confirm_before_dispatch toggle
@@ -2270,7 +2270,7 @@ def run(desktop, scheme):
         # Independent Five-Module Statistics Window: capture all 5 modules in light,
         # exercise family drill-down, runs status filters & search/expand, 3-format export + redaction,
         # popover Escape priority, SearchEntry-focused Escape close, and shortcuts.
-        click(STATS_X, FOOTER_Y)
+        click(STATS_X, LEFT_HEADER_Y)
         stwid = desktop.wait_stats_window()
         assert len(desktop.stats_windows()) == 1, desktop.stats_windows()
         verify_stats_light(desktop, stwid)
@@ -2292,7 +2292,7 @@ def run(desktop, scheme):
         assert hot["ok"] and hot["status"] == "running", hot
         print("light: existing host applied dispatch confirmation change without restart", flush=True)
     else:
-        click(SETTINGS_X, FOOTER_Y)
+        click(SETTINGS_X, LEFT_HEADER_Y)
         swid = desktop.wait_settings_window()
         desktop.capture_settings(swid, "settings-dark.png")
         desktop.click_in(swid, 88, 110)
@@ -2314,7 +2314,7 @@ def run(desktop, scheme):
         desktop.capture_settings(swid, "settings-routing-dark.png")
         desktop.click_in(swid, 756, 614)  # Cancel
         desktop.wait_settings_closed()
-        click(STATS_X, FOOTER_Y)
+        click(STATS_X, LEFT_HEADER_Y)
         stwid = desktop.wait_stats_window()
         time.sleep(0.5)
         desktop.capture_stats(stwid, "stats-overview-dark.png")
@@ -2341,7 +2341,7 @@ def run(desktop, scheme):
 
 def run_settings_only(desktop, scheme):
     click, key = desktop.click, desktop.key
-    click(SETTINGS_X, FOOTER_Y)
+    click(SETTINGS_X, LEFT_HEADER_Y)
     swid = desktop.wait_settings_window()
     if scheme == "light":
         desktop.capture_settings(swid, "settings.png")
@@ -2440,7 +2440,7 @@ def run_settings_only(desktop, scheme):
         desktop.capture_settings(swid, "settings-routing-dark.png")
         desktop.click_in(swid, 756, 614)
         desktop.wait_settings_closed()
-    click(STATS_X, FOOTER_Y)
+    click(STATS_X, LEFT_HEADER_Y)
     stwid = desktop.wait_stats_window()
     time.sleep(0.5)
     desktop.capture_stats(stwid, f"stats-overview-{scheme}.png")
@@ -2616,7 +2616,7 @@ def run_english(desktop, scheme):
     click, key = desktop.click, desktop.key
     desktop.capture(f"english-main-{scheme}.png")
 
-    click(SETTINGS_X, FOOTER_Y)
+    click(SETTINGS_X, LEFT_HEADER_Y)
     swid = desktop.wait_settings_window()
     # Tools tab: probe `codex-mock` and capture English model catalog.
     desktop.click_in(swid, 88, 148)
@@ -2637,7 +2637,7 @@ def run_english(desktop, scheme):
     key("ctrl+w")
     desktop.wait_settings_closed()
 
-    click(STATS_X, FOOTER_Y)
+    click(STATS_X, LEFT_HEADER_Y)
     stwid = desktop.wait_stats_window()
     time.sleep(0.5)
     desktop.capture_stats(stwid, f"english-stats-overview-{scheme}.png")
@@ -2790,7 +2790,7 @@ def main():
             with tempfile.TemporaryDirectory() as root:
                 desktop = Desktop(Path(root), scheme, args.output)
                 try:
-                    desktop.click(STATS_X, FOOTER_Y)
+                    desktop.click(STATS_X, LEFT_HEADER_Y)
                     stwid = desktop.wait_stats_window()
                     if scheme == "light":
                         verify_stats_light(desktop, stwid)
