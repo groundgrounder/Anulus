@@ -11,7 +11,7 @@ use crate::{
         SegmentedSlice, StackedBarRow, StackedBarSegment, StatsChartCanvas, VerticalBarData,
         VerticalBarItem,
     },
-    window::{Window, clear, message, scroll},
+    window::{Window, clear, icon_button, message, scroll},
     worker::{Outcome, Worker, sanitize_credentials_in_error},
 };
 use anulus_core::{
@@ -323,7 +323,7 @@ pub fn total_cost_usd(metrics: &Metrics) -> Option<f64> {
 
 pub fn cost_per_million(cost: Option<f64>, tokens: u128) -> Option<f64> {
     let cost = cost?;
-    if !cost.is_finite() || cost <= 0.0 || tokens == 0 {
+    if !cost.is_finite() || cost < 0.0 || tokens == 0 {
         return None;
     }
     let rate = cost / (tokens as f64 / 1_000_000.0);
@@ -547,6 +547,14 @@ pub fn open_section(window: &Rc<Window>, section: StatsSection) {
     window.set_stats_window(handle);
 }
 
+#[derive(Clone)]
+enum FilterChoice {
+    Range(StatsTimeRange),
+    Workspace(Option<String>),
+    Host(Option<String>),
+    Reset,
+}
+
 pub struct StatsController {
     window: glib::WeakRef<adw::Window>,
     worker: Worker,
@@ -556,9 +564,10 @@ pub struct StatsController {
     // Navigation & global filter controls
     nav_list: gtk4::ListBox,
     nav_rows: Vec<(StatsSection, gtk4::ListBoxRow)>,
-    range_buttons: Vec<(StatsTimeRange, gtk4::ToggleButton)>,
-    workspace_dd: gtk4::DropDown,
-    host_dd: gtk4::DropDown,
+    title: adw::WindowTitle,
+    filter_btn: gtk4::MenuButton,
+    filter_popover: gtk4::Popover,
+    filter_body: gtk4::Box,
     refresh_btn: gtk4::Button,
     export_btn: gtk4::MenuButton,
     export_popover: gtk4::Popover,
@@ -572,12 +581,10 @@ pub struct StatsController {
     runs_count_badge: gtk4::Label,
     runs_table_host: gtk4::Box,
     // Mutable state
-    known_workspaces: Vec<String>,
     workspace_options: RefCell<Vec<Option<String>>>,
     host_options: RefCell<Vec<Option<String>>>,
     active_section: Cell<StatsSection>,
     selected_range: Cell<StatsTimeRange>,
-    report_range: Cell<StatsTimeRange>,
     selected_workspace: RefCell<Option<String>>,
     selected_host: RefCell<Option<String>>,
     trend_metric: Cell<StatsTrendMetric>,
@@ -590,7 +597,6 @@ pub struct StatsController {
     report: RefCell<Option<StatsReport>>,
     charts: RefCell<Vec<glib::WeakRef<StatsChartCanvas>>>,
     syncing_nav: Cell<bool>,
-    syncing_filters: Cell<bool>,
     reload_generation: Cell<u64>,
     loading: Cell<bool>,
 }
@@ -618,19 +624,17 @@ fn present_window(
     stats_win.set_size_request(840, 560);
     stats_win.add_css_class("stats-window");
 
-    let header = adw::HeaderBar::new();
-    header.set_show_start_title_buttons(false);
-    header.set_show_end_title_buttons(true);
-    header.set_title_widget(Some(&adw::WindowTitle::new(text(Key::StatsTitle), "")));
-
-    let toolbar = adw::ToolbarView::new();
-    toolbar.set_top_bar_style(adw::ToolbarStyle::Raised);
-    toolbar.add_top_bar(&header);
-
-    // Two-pane body: Left compact navigation sidebar (156px) + separator + Right content column
     let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    body.set_hexpand(true);
-    body.set_vexpand(true);
+
+    let nav_toolbar = adw::ToolbarView::new();
+    nav_toolbar.set_width_request(156);
+    nav_toolbar.set_hexpand(false);
+    nav_toolbar.add_css_class("stats-nav-pane");
+    let nav_header = adw::HeaderBar::new();
+    nav_header.set_show_start_title_buttons(false);
+    nav_header.set_show_end_title_buttons(false);
+    nav_header.set_title_widget(Some(&gtk4::Box::new(gtk4::Orientation::Horizontal, 0)));
+    nav_toolbar.add_top_bar(&nav_header);
 
     let nav_list = gtk4::ListBox::new();
     nav_list.add_css_class("navigation-sidebar");
@@ -660,89 +664,53 @@ fn present_window(
 
     let nav_scroll = scroll(&nav_list);
     nav_scroll.set_hexpand(false);
-    nav_scroll.set_width_request(156);
-    nav_scroll.add_css_class("stats-nav-pane");
-    body.append(&nav_scroll);
+    nav_toolbar.set_content(Some(&nav_scroll));
+    body.append(&nav_toolbar);
+    body.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
 
-    let nav_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
-    body.append(&nav_sep);
+    let header = adw::HeaderBar::new();
+    header.set_show_start_title_buttons(false);
+    header.set_show_end_title_buttons(true);
+    let title = adw::WindowTitle::new(
+        text(section_title_key(initial_section)),
+        text(Key::StatsRangeAll),
+    );
+    header.set_title_widget(Some(&title));
 
-    // Right pane: Global filter bar + export error banner + scrollable module page
+    let toolbar = adw::ToolbarView::new();
+    toolbar.set_hexpand(true);
+    toolbar.set_top_bar_style(adw::ToolbarStyle::Raised);
+    toolbar.add_top_bar(&header);
+
     let right_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    right_col.set_hexpand(true);
-    right_col.set_vexpand(true);
+    let filter_body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    filter_body.add_css_class("chat-pop-body");
+    filter_body.add_css_class("stats-filter-options");
+    let filter_scroll = gtk4::ScrolledWindow::builder()
+        .child(&filter_body)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .max_content_height(420)
+        .propagate_natural_height(true)
+        .build();
+    let (filter_btn, filter_popover) = stats_menu_button(
+        "view-sort-descending-symbolic",
+        Key::StatsFilterMenu,
+        &filter_scroll,
+    );
+    filter_btn.add_css_class("stats-filter-btn");
+    let refresh_btn = icon_button("view-refresh-symbolic", Key::ReloadBtn);
 
-    let filter_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    filter_bar.add_css_class("stats-filter-bar");
-
-    let range_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    range_box.add_css_class("linked");
-    range_box.add_css_class("stats-range-switcher");
-    let mut range_buttons = Vec::with_capacity(StatsTimeRange::ALL.len());
-    let mut group_head: Option<gtk4::ToggleButton> = None;
-    for range in StatsTimeRange::ALL {
-        let btn = gtk4::ToggleButton::with_label(text(range.label_key()));
-        btn.add_css_class("stats-seg-btn");
-        if let Some(ref head) = group_head {
-            btn.set_group(Some(head));
-        } else {
-            group_head = Some(btn.clone());
-        }
-        if range == StatsTimeRange::All {
-            btn.set_active(true);
-        }
-        range_box.append(&btn);
-        range_buttons.push((range, btn));
-    }
-    filter_bar.append(&range_box);
-
-    let filter_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    filter_actions.set_hexpand(true);
-    filter_actions.set_halign(gtk4::Align::End);
-
-    let workspace_dd = gtk4::DropDown::from_strings(&[text(Key::StatsAllWorkspaces)]);
-    workspace_dd.set_factory(Some(&build_dropdown_button_factory()));
-    workspace_dd.set_list_factory(Some(&build_dropdown_list_factory()));
-    workspace_dd.set_tooltip_text(Some(text(Key::StatsWorkspaceFilterTooltip)));
-    workspace_dd.set_width_request(104);
-    filter_actions.append(&workspace_dd);
-
-    let host_dd = gtk4::DropDown::from_strings(&[text(Key::StatsAllHosts)]);
-    host_dd.set_factory(Some(&build_dropdown_button_factory()));
-    host_dd.set_list_factory(Some(&build_dropdown_list_factory()));
-    host_dd.set_tooltip_text(Some(text(Key::StatsHostFilterTooltip)));
-    host_dd.set_width_request(88);
-    filter_actions.append(&host_dd);
-
-    let refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
-    refresh_btn.add_css_class("flat");
-    refresh_btn.set_tooltip_text(Some(text(Key::ReloadBtn)));
-    refresh_btn.update_property(&[gtk4::accessible::Property::Label(text(Key::ReloadBtn))]);
-    filter_actions.append(&refresh_btn);
-
-    let export_popover = gtk4::Popover::new();
-    export_popover.add_css_class("chat-control-popover");
     let export_pop_body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     export_pop_body.add_css_class("chat-pop-body");
-    export_popover.set_child(Some(&export_pop_body));
-
-    let export_btn_content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let export_icon = gtk4::Image::from_icon_name("document-save-symbolic");
-    export_icon.set_pixel_size(14);
-    let export_lbl = gtk4::Label::new(Some(text(Key::StatsExportBtn)));
-    export_btn_content.append(&export_icon);
-    export_btn_content.append(&export_lbl);
-
-    let export_btn = gtk4::MenuButton::new();
-    export_btn.add_css_class("stats-export-btn");
-    export_btn.set_child(Some(&export_btn_content));
-    export_btn.set_popover(Some(&export_popover));
-    export_btn.set_tooltip_text(Some(text(Key::ExportTitle)));
+    let (export_btn, export_popover) =
+        stats_menu_button("document-save-symbolic", Key::ExportTitle, &export_pop_body);
     export_btn.set_sensitive(false);
-    filter_actions.append(&export_btn);
 
-    filter_bar.append(&filter_actions);
-    right_col.append(&filter_bar);
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    actions.append(&filter_btn);
+    actions.append(&refresh_btn);
+    actions.append(&export_btn);
+    header.pack_end(&actions);
 
     // Inline closable export error banner
     let export_error_banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -811,16 +779,17 @@ fn present_window(
     let scroller = scroll(&page);
     right_col.append(&scroller);
 
-    body.append(&right_col);
-    toolbar.set_content(Some(&body));
-    stats_win.set_content(Some(&toolbar));
+    toolbar.set_content(Some(&right_col));
+    body.append(&toolbar);
+    stats_win.set_content(Some(&body));
 
-    let mut initial_ws = vec![None];
-    let mut ws_set: BTreeSet<String> = known_workspaces.iter().cloned().collect();
-    ws_set.retain(|s| !s.trim().is_empty());
-    for ws in &ws_set {
-        initial_ws.push(Some(ws.clone()));
-    }
+    let ws_set: BTreeSet<String> = known_workspaces
+        .into_iter()
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    let initial_ws = std::iter::once(None)
+        .chain(ws_set.into_iter().map(Some))
+        .collect();
 
     let controller = Rc::new(StatsController {
         window: stats_win.downgrade(),
@@ -830,9 +799,10 @@ fn present_window(
         tz_override,
         nav_list,
         nav_rows,
-        range_buttons,
-        workspace_dd,
-        host_dd,
+        title,
+        filter_btn,
+        filter_popover,
+        filter_body,
         refresh_btn,
         export_btn,
         export_popover,
@@ -844,12 +814,10 @@ fn present_window(
         runs_search_entry,
         runs_count_badge,
         runs_table_host,
-        known_workspaces: ws_set.into_iter().collect(),
         workspace_options: RefCell::new(initial_ws),
         host_options: RefCell::new(vec![None]),
         active_section: Cell::new(initial_section),
         selected_range: Cell::new(StatsTimeRange::All),
-        report_range: Cell::new(StatsTimeRange::All),
         selected_workspace: RefCell::new(None),
         selected_host: RefCell::new(None),
         trend_metric: Cell::new(StatsTrendMetric::Tokens),
@@ -862,7 +830,6 @@ fn present_window(
         report: RefCell::new(None),
         charts: RefCell::new(Vec::new()),
         syncing_nav: Cell::new(false),
-        syncing_filters: Cell::new(false),
         reload_generation: Cell::new(0),
         loading: Cell::new(false),
     });
@@ -890,7 +857,7 @@ fn present_window(
         export_pop_body.append(&item);
     }
 
-    controller.sync_filter_dropdowns();
+    controller.rebuild_filter_menu();
     controller.wire_signals(&dismiss_err_btn);
     controller.select_section(initial_section);
     if let Some((_, initial_row)) = controller
@@ -902,8 +869,8 @@ fn present_window(
     }
     controller.reload();
 
-    // Shortcuts: Ctrl+Alt+1..5 (Capture phase) jump directly to sections;
-    // Escape / Ctrl+W (Bubble phase) close the independent statistics window cleanly.
+    // Catch popover Escape before a focused entry can handle it. The bubble
+    // controller closes the window when no popover intercepts Escape.
     let section_keys = gtk4::EventControllerKey::new();
     section_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     section_keys.connect_key_pressed(glib::clone!(
@@ -912,6 +879,14 @@ fn present_window(
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, key, _, state| {
+            if key == gdk::Key::Escape
+                && let Some(popover) = [&controller.filter_popover, &controller.export_popover]
+                    .into_iter()
+                    .find(|popover| popover.is_visible())
+            {
+                popover.popdown();
+                return glib::Propagation::Stop;
+            }
             if let Some(section) = shortcut_section(key, state) {
                 controller.select_section(section);
                 glib::Propagation::Stop
@@ -1007,62 +982,7 @@ impl StatsController {
                     && let Some(section) = StatsSection::from_index(idx as usize)
                     && this.active_section.get() != section
                 {
-                    this.active_section.set(section);
-                    this.render();
-                }
-            }
-        ));
-
-        for (range, btn) in &self.range_buttons {
-            let range = *range;
-            btn.connect_toggled(glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |btn| {
-                    if btn.is_active() && this.selected_range.get() != range {
-                        this.selected_range.set(range);
-                        this.reload();
-                    }
-                }
-            ));
-        }
-
-        self.workspace_dd.connect_selected_notify(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |dd| {
-                if this.syncing_filters.get() {
-                    return;
-                }
-                let chosen = this
-                    .workspace_options
-                    .borrow()
-                    .get(dd.selected() as usize)
-                    .cloned()
-                    .flatten();
-                if *this.selected_workspace.borrow() != chosen {
-                    *this.selected_workspace.borrow_mut() = chosen;
-                    this.reload();
-                }
-            }
-        ));
-
-        self.host_dd.connect_selected_notify(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |dd| {
-                if this.syncing_filters.get() {
-                    return;
-                }
-                let chosen = this
-                    .host_options
-                    .borrow()
-                    .get(dd.selected() as usize)
-                    .cloned()
-                    .flatten();
-                if *this.selected_host.borrow() != chosen {
-                    *this.selected_host.borrow_mut() = chosen;
-                    this.reload();
+                    this.select_section(section);
                 }
             }
         ));
@@ -1123,11 +1043,7 @@ impl StatsController {
     }
 
     fn has_visible_popover(&self) -> bool {
-        if self.export_popover.is_visible() {
-            return true;
-        }
-        has_visible_popover_descendant(self.workspace_dd.upcast_ref())
-            || has_visible_popover_descendant(self.host_dd.upcast_ref())
+        self.filter_popover.is_visible() || self.export_popover.is_visible()
     }
 
     pub fn select_section(self: &Rc<Self>, section: StatsSection) {
@@ -1145,6 +1061,7 @@ impl StatsController {
             }
         }
         self.syncing_nav.set(false);
+        self.title.set_title(text(section_title_key(section)));
         if changed && self.report.borrow().is_some() {
             self.render();
         }
@@ -1238,7 +1155,6 @@ impl StatsController {
                     this.refresh_btn.set_sensitive(true);
                     match result {
                         Ok(report) => {
-                            this.report_range.set(range);
                             this.merge_filter_options(&report);
                             if !this.did_auto_expand.get()
                                 && let Some(first) = report.by_model_family.first()
@@ -1280,11 +1196,14 @@ impl StatsController {
         }
     }
 
-    fn merge_filter_options(&self, report: &StatsReport) {
-        let mut ws_set: BTreeSet<String> = self.known_workspaces.iter().cloned().collect();
-        for existing in self.workspace_options.borrow().iter().flatten() {
-            ws_set.insert(existing.clone());
-        }
+    fn merge_filter_options(self: &Rc<Self>, report: &StatsReport) {
+        let mut ws_set: BTreeSet<String> = self
+            .workspace_options
+            .borrow()
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
         for group in &report.by_workspace {
             if let Some(name) = group
                 .name
@@ -1303,12 +1222,14 @@ impl StatsController {
         }
         let mut ws_options = vec![None];
         ws_options.extend(ws_set.into_iter().map(Some));
-        *self.workspace_options.borrow_mut() = ws_options;
 
-        let mut host_set = BTreeSet::new();
-        for existing in self.host_options.borrow().iter().flatten() {
-            host_set.insert(existing.clone());
-        }
+        let mut host_set: BTreeSet<String> = self
+            .host_options
+            .borrow()
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
         for run in &report.runs {
             let h = run.host.trim();
             if !h.is_empty() {
@@ -1317,44 +1238,134 @@ impl StatsController {
         }
         let mut host_options = vec![None];
         host_options.extend(host_set.into_iter().map(Some));
-        *self.host_options.borrow_mut() = host_options;
-
-        self.sync_filter_dropdowns();
+        let changed = *self.workspace_options.borrow() != ws_options
+            || *self.host_options.borrow() != host_options;
+        if changed {
+            *self.workspace_options.borrow_mut() = ws_options;
+            *self.host_options.borrow_mut() = host_options;
+            self.rebuild_filter_menu();
+        }
     }
 
-    fn sync_filter_dropdowns(&self) {
-        self.syncing_filters.set(true);
-        {
-            let ws_opts = self.workspace_options.borrow();
-            let labels: Vec<&str> = ws_opts
-                .iter()
-                .map(|opt| opt.as_deref().unwrap_or(text(Key::StatsAllWorkspaces)))
-                .collect();
-            self.workspace_dd
-                .set_model(Some(&gtk4::StringList::new(&labels)));
-            let selected = self.selected_workspace.borrow();
-            let idx = ws_opts
-                .iter()
-                .position(|opt| opt == &*selected)
-                .unwrap_or(0);
-            self.workspace_dd.set_selected(idx as u32);
+    fn apply_filter_choice(self: &Rc<Self>, choice: FilterChoice) {
+        self.filter_popover.popdown();
+        let changed = match choice {
+            FilterChoice::Range(range) => self.selected_range.replace(range) != range,
+            FilterChoice::Workspace(workspace) => {
+                self.selected_workspace.replace(workspace.clone()) != workspace
+            }
+            FilterChoice::Host(host) => self.selected_host.replace(host.clone()) != host,
+            FilterChoice::Reset => {
+                self.selected_range.set(StatsTimeRange::All);
+                self.selected_workspace.take();
+                self.selected_host.take();
+                true
+            }
+        };
+        if changed {
+            self.rebuild_filter_menu();
+            self.reload();
         }
-        {
-            let host_opts = self.host_options.borrow();
-            let labels: Vec<&str> = host_opts
-                .iter()
-                .map(|opt| opt.as_deref().unwrap_or(text(Key::StatsAllHosts)))
-                .collect();
-            self.host_dd
-                .set_model(Some(&gtk4::StringList::new(&labels)));
-            let selected = self.selected_host.borrow();
-            let idx = host_opts
-                .iter()
-                .position(|opt| opt == &*selected)
-                .unwrap_or(0);
-            self.host_dd.set_selected(idx as u32);
+    }
+
+    fn rebuild_filter_menu(self: &Rc<Self>) {
+        let range = self.selected_range.get();
+        let workspace = self.selected_workspace.borrow();
+        let host = self.selected_host.borrow();
+        let active = range != StatsTimeRange::All || workspace.is_some() || host.is_some();
+        let mut subtitle = vec![text(range.label_key())];
+        subtitle.extend(workspace.as_deref());
+        subtitle.extend(host.as_deref());
+        self.title.set_subtitle(&subtitle.join(" · "));
+        if active {
+            self.filter_btn.add_css_class("stats-filter-active");
+        } else {
+            self.filter_btn.remove_css_class("stats-filter-active");
         }
-        self.syncing_filters.set(false);
+
+        clear(&self.filter_body);
+        let ranges = self.append_filter_section(Key::StatsFilterTimeSection);
+        for option in StatsTimeRange::ALL {
+            ranges.append(&self.filter_item(
+                text(option.label_key()),
+                option == range,
+                FilterChoice::Range(option),
+            ));
+        }
+        let workspaces = self.append_filter_section(Key::StatsFilterWorkspaceSection);
+        for option in self.workspace_options.borrow().iter() {
+            workspaces.append(&self.filter_item(
+                option.as_deref().unwrap_or(text(Key::StatsAllWorkspaces)),
+                option == &*workspace,
+                FilterChoice::Workspace(option.clone()),
+            ));
+        }
+        let hosts = self.append_filter_section(Key::StatsFilterHostSection);
+        for option in self.host_options.borrow().iter() {
+            hosts.append(&self.filter_item(
+                option.as_deref().unwrap_or(text(Key::StatsAllHosts)),
+                option == &*host,
+                FilterChoice::Host(option.clone()),
+            ));
+        }
+        if active {
+            self.filter_body
+                .append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+            let reset = self.filter_item(
+                text(Key::StatsFilterResetAction),
+                false,
+                FilterChoice::Reset,
+            );
+            self.filter_body.append(&reset);
+        }
+    }
+
+    fn append_filter_section(&self, key: Key) -> gtk4::Box {
+        if self.filter_body.first_child().is_some() {
+            self.filter_body
+                .append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        }
+        let section = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let heading = gtk4::Label::new(Some(text(key)));
+        heading.set_xalign(0.0);
+        heading.add_css_class("caption-heading");
+        heading.add_css_class("dim-label");
+        heading.add_css_class("stats-filter-heading");
+        section.append(&heading);
+        self.filter_body.append(&section);
+        section
+    }
+
+    fn filter_item(
+        self: &Rc<Self>,
+        label: &str,
+        selected: bool,
+        choice: FilterChoice,
+    ) -> gtk4::Button {
+        let item = gtk4::Button::new();
+        item.add_css_class("flat");
+        item.add_css_class("chat-pop-item");
+        item.add_css_class("stats-filter-item");
+        item.set_tooltip_text(Some(label));
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let label = gtk4::Label::new(Some(label));
+        label.set_xalign(0.0);
+        label.set_ellipsize(pango::EllipsizeMode::End);
+        label.set_hexpand(true);
+        row.append(&label);
+        if selected {
+            let check = gtk4::Image::from_icon_name("object-select-symbolic");
+            check.add_css_class("stats-filter-check");
+            row.append(&check);
+            item.update_state(&[gtk4::accessible::State::Selected(Some(true))]);
+        }
+        item.set_child(Some(&row));
+        item.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.apply_filter_choice(choice.clone())
+        ));
+        item
     }
 
     fn render(self: &Rc<Self>) {
@@ -1384,7 +1395,7 @@ impl StatsController {
         let outcome_slices = stats_analytics::outcome_breakdown(&report.runs);
 
         self.page
-            .append(&self.build_overview_kpi_grid(&report.overall));
+            .append(&self.build_overview_kpi_band(&report.overall));
 
         let mid = two_col_grid();
         mid.attach(
@@ -1401,8 +1412,8 @@ impl StatsController {
             .append(&self.build_outcome_distribution_card(&outcome_slices));
     }
 
-    fn build_overview_kpi_grid(&self, metrics: &Metrics) -> gtk4::Grid {
-        let grid = homogeneous_kpi_grid();
+    fn build_overview_kpi_band(&self, metrics: &Metrics) -> gtk4::Grid {
+        let grid = kpi_band();
 
         // 1. Total Runs
         let runs_detail = format!(
@@ -1415,14 +1426,11 @@ impl StatsController {
             format_grouped(metrics.env_issues as u64),
         );
         grid.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsKpiTotalRuns),
                 &format_grouped(metrics.total_runs as u64),
                 &runs_detail,
-                Some((
-                    text(self.report_range.get().label_key()),
-                    "kpi-badge-accent",
-                )),
+                None,
                 None,
             ),
             0,
@@ -1442,19 +1450,13 @@ impl StatsController {
             text(Key::StatsTechReworkLabel),
             format_percent(metrics.tech_bug_rework_rate),
         );
-        let pass_badge = pass_rate.map(|rate| {
-            if rate >= 0.8 {
-                (text(Key::StatsQualitySteady), "kpi-badge-ok")
-            } else {
-                (text(Key::StatsQualityReview), "kpi-badge-warn")
-            }
-        });
+        let pass_tone = pass_rate.map(|rate| kpi_rate_tone(rate, 0.8));
         grid.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsFirstPassLabel),
                 &format_percent(pass_rate),
                 &quality_detail,
-                pass_badge,
+                pass_tone,
                 None,
             ),
             1,
@@ -1465,34 +1467,36 @@ impl StatsController {
 
         // 3. Token Usage
         let tot_tokens = total_tokens(&metrics.tokens);
-        let token_detail = format!(
-            "{} {} · {} {} · {} {}",
-            text(Key::StatsInputShortLabel),
-            format_compact_tokens(metrics.tokens.input),
-            text(Key::StatsCacheShortLabel),
-            format_compact_tokens(cached_tokens(&metrics.tokens)),
-            text(Key::StatsOutputShortLabel),
-            format_compact_tokens(metrics.tokens.output),
-        );
-        let cache_badge_text = metrics.cache_hit_rate.map(|rate| {
-            format!(
+        let mut token_detail = Vec::new();
+        if let Some(rate) = metrics.cache_hit_rate {
+            token_detail.push(format!(
                 "{} {}",
                 text(Key::StatsCacheHitLabel),
                 format_percent(Some(rate))
-            )
-        });
+            ));
+        }
+        token_detail.extend([
+            format!(
+                "{} {}",
+                text(Key::StatsInputShortLabel),
+                format_compact_tokens(metrics.tokens.input)
+            ),
+            format!(
+                "{} {}",
+                text(Key::StatsOutputShortLabel),
+                format_compact_tokens(metrics.tokens.output)
+            ),
+        ]);
         let reasoning_tip = i18n::colon_pair(
             Key::StatsReasoningLabel,
             &format_compact_tokens(metrics.tokens.reasoning),
         );
         grid.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsTokensTitle),
                 &format_compact_tokens(tot_tokens),
-                &token_detail,
-                cache_badge_text
-                    .as_deref()
-                    .map(|label| (label, "kpi-badge-ok")),
+                &token_detail.join(" · "),
+                None,
                 Some(&reasoning_tip),
             ),
             2,
@@ -1501,38 +1505,41 @@ impl StatsController {
             1,
         );
 
-        // 4. Equivalent Cost
+        let median = format_duration_f64(metrics.median_duration_sec);
         let cost = total_cost_usd(metrics);
-        let duration_detail = format!(
-            "{} {} · {} {}",
-            text(Key::StatsMedianLabel),
-            format_duration_f64(metrics.median_duration_sec),
+        let p90 = format!(
+            "{} {}",
             text(Key::StatsP90Label),
-            format_duration_u64(metrics.p90_duration_sec),
+            format_duration_u64(metrics.p90_duration_sec)
         );
-        let unit_badge_text = cost_per_million(cost, tot_tokens).map(|cpm| {
-            format!(
-                "{} {}/M",
-                text(Key::StatsPerMillionPrefix),
-                format_usd(Some(cpm))
-            )
-        });
-        let cost_tip = cost_breakdown_tooltip(&metrics.cost);
-        grid.attach(
-            &build_kpi_card(
+        let duration_detail = format!("{} {median}", text(Key::StatsMedianLabel));
+        let fourth = if cost.is_some() {
+            let detail = if let Some(unit_cost) = cost_per_million(cost, tot_tokens) {
+                format!(
+                    "{} {} · {duration_detail}",
+                    text(Key::StatsPerMillionPrefix),
+                    format_unit_cost(Some(unit_cost))
+                )
+            } else {
+                format!("{duration_detail} · {p90}")
+            };
+            build_kpi_item(
                 text(Key::StatsEquivalentCostTitle),
                 &format_usd(cost),
-                &duration_detail,
-                unit_badge_text
-                    .as_deref()
-                    .map(|label| (label, "kpi-badge-neutral")),
-                Some(&cost_tip),
-            ),
-            3,
-            0,
-            1,
-            1,
-        );
+                &detail,
+                None,
+                Some(&cost_breakdown_tooltip(&metrics.cost)),
+            )
+        } else {
+            build_kpi_item(
+                text(Key::StatsMedianDurationColumn),
+                &median,
+                &p90,
+                None,
+                None,
+            )
+        };
+        grid.attach(&fourth, 3, 0, 1, 1);
 
         grid
     }
@@ -1600,62 +1607,69 @@ impl StatsController {
 
     fn build_role_share_card(&self, slices: &[StatsRoleSlice]) -> gtk4::Box {
         let card = chart_card_shell(text(Key::StatsRoleShareTitle), None);
-        let total_runs: usize = slices.iter().map(|s| s.run_count).sum();
-        if total_runs == 0 {
-            card.append(&empty_chart_placeholder());
-            return card;
+        let table = gtk4::Grid::new();
+        table.add_css_class("stats-role-share");
+        table.set_column_spacing(10);
+        table.set_row_spacing(4);
+        let share_columns = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        for (column, heading) in [
+            (1, Key::StatsRoleRunsColumn),
+            (2, Key::StatsRoleTokensColumn),
+        ] {
+            let heading = gtk4::Label::new(Some(text(heading)));
+            heading.add_css_class("dim-label");
+            heading.add_css_class("stats-legend-share");
+            heading.set_xalign(1.0);
+            share_columns.add_widget(&heading);
+            table.attach(&heading, column, 0, 1, 1);
         }
 
-        let bar_items: Vec<HorizontalBarItem> = slices
-            .iter()
-            .map(|s| HorizontalBarItem {
-                label: text(role_kind_key(s.role)).to_owned(),
-                value: s.run_count as f64,
-                annotation: format_percent(Some(s.run_share)),
-                tone: role_kind_tone(s.role),
-            })
-            .collect();
-        let chart = self.register_chart(ChartSpec::HorizontalBars {
-            items: bar_items,
-            max_value: total_runs as f64,
-            row_height: 28,
-        });
-        chart.set_hexpand(true);
-        card.append(&chart);
-
-        let details = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
-        for slice in slices {
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            row.add_css_class("stats-legend-row");
-            row.append(&self.tone_dot(role_kind_tone(slice.role)));
+        for (index, slice) in slices.iter().enumerate() {
+            let row = 1 + index as i32 * 2;
+            let tone = role_kind_tone(slice.role);
+            let role = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            role.add_css_class("stats-role-share-row");
+            role.set_hexpand(true);
+            role.append(&self.tone_dot(tone));
 
             let name = gtk4::Label::new(Some(text(role_kind_key(slice.role))));
             name.add_css_class("stats-legend-label");
-            name.set_xalign(0.0);
-            name.set_hexpand(true);
-            row.append(&name);
+            name.set_ellipsize(pango::EllipsizeMode::End);
+            role.append(&name);
+            table.attach(&role, 0, row, 1, 1);
 
-            let meta_text = format!(
-                "{} · {}",
-                format_runs_value(slice.run_count),
-                format_compact_tokens(slice.tokens)
-            );
-            let meta = gtk4::Label::new(Some(&meta_text));
-            meta.add_css_class("stats-legend-share");
-            meta.add_css_class("dim-label");
-            meta.add_css_class("numeric");
-            row.append(&meta);
+            for (column, amount, share) in [
+                (1, format_grouped(slice.run_count as u64), slice.run_share),
+                (2, format_compact_tokens(slice.tokens), slice.token_share),
+            ] {
+                let values = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let amount = gtk4::Label::new(Some(&amount));
+                amount.add_css_class("stats-legend-value");
+                amount.add_css_class("numeric");
+                amount.set_xalign(1.0);
+                amount.set_hexpand(true);
+                amount.set_ellipsize(pango::EllipsizeMode::End);
+                let share = gtk4::Label::new(Some(&format_percent(Some(share))));
+                share.add_css_class("stats-legend-share");
+                share.add_css_class("dim-label");
+                share.add_css_class("numeric");
+                share.set_width_chars(6);
+                share.set_xalign(1.0);
+                values.append(&amount);
+                values.append(&share);
+                share_columns.add_widget(&values);
+                table.attach(&values, column, row, 1, 1);
+            }
 
-            let tok_pct = gtk4::Label::new(Some(&format_percent(Some(slice.token_share))));
-            tok_pct.add_css_class("stats-legend-value");
-            tok_pct.add_css_class("numeric");
-            tok_pct.set_xalign(1.0);
-            tok_pct.set_width_request(46);
-            row.append(&tok_pct);
-
-            details.append(&row);
+            let bar = self.register_chart(ChartSpec::ShareBar {
+                share: slice.run_share,
+                tone,
+            });
+            bar.add_css_class("stats-role-share-bar");
+            bar.set_margin_bottom(7);
+            table.attach(&bar, 0, row + 1, 3, 1);
         }
-        card.append(&details);
+        card.append(&table);
         card
     }
 
@@ -2051,7 +2065,7 @@ impl StatsController {
         let summary = stats_analytics::quality_summary(report);
         let matrix = stats_analytics::efficiency_matrix(report);
 
-        let kpis = homogeneous_kpi_grid();
+        let kpis = kpi_band();
         let start_detail = format!(
             "{} {} · {} {}",
             text(Key::StatsDeliveredLabel),
@@ -2059,19 +2073,15 @@ impl StatsController {
             text(Key::StatsEventGapBlocked),
             format_grouped(summary.gap_blocked_count as u64),
         );
-        let start_badge = summary.brief_first_start_rate.map(|r| {
-            if r >= 0.85 {
-                (text(Key::StatsQualitySteady), "kpi-badge-ok")
-            } else {
-                (text(Key::StatsQualityReview), "kpi-badge-warn")
-            }
-        });
+        let start_tone = summary
+            .brief_first_start_rate
+            .map(|rate| kpi_rate_tone(rate, 0.85));
         kpis.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsKpiBriefFirstStart),
                 &format_percent(summary.brief_first_start_rate),
                 &start_detail,
-                start_badge,
+                start_tone,
                 None,
             ),
             0,
@@ -2088,7 +2098,7 @@ impl StatsController {
             format_grouped(summary.verify_rework_count as u64),
         );
         kpis.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsKpiVerifyIntercept),
                 &format_percent(summary.verify_intercept_rate),
                 &intercept_detail,
@@ -2108,19 +2118,17 @@ impl StatsController {
             text(Key::StatsSpecReworkLabel),
             format_grouped(summary.spec_rework_count as u64),
         );
-        let tech_badge = summary.tech_bug_rework_rate.map(|r| {
-            if r < 0.15 {
-                (text(Key::StatsQualitySteady), "kpi-badge-ok")
-            } else {
-                (text(Key::StatsQualityReview), "kpi-badge-warn")
-            }
+        let tech_tone = summary.tech_bug_rework_rate.map(|rate| match rate {
+            rate if rate < 0.15 => "stats-kpi-success",
+            rate if rate < 0.25 => "stats-kpi-warning",
+            _ => "stats-kpi-danger",
         });
         kpis.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsTechReworkRateLabel),
                 &format_percent(summary.tech_bug_rework_rate),
                 &tech_detail,
-                tech_badge,
+                tech_tone,
                 None,
             ),
             2,
@@ -2246,12 +2254,6 @@ impl StatsController {
             })
             .collect();
 
-        let x_ticks = (0..=3)
-            .map(|k| {
-                let v = x_max * (k as f64 / 3.0);
-                (v, format_duration_f64(Some(v)))
-            })
-            .collect();
         let y_ticks = [0.0, 25.0, 50.0, 75.0, 100.0]
             .into_iter()
             .map(|pct| (pct, format!("{pct:.0}%")))
@@ -2264,14 +2266,9 @@ impl StatsController {
                 y_max: 108.0,
                 ref_x: matrix.median_duration_reference,
                 ref_y: matrix.median_first_pass_reference.map(|r| r * 100.0),
-                x_ticks,
+                x_ticks: quadrant_duration_ticks(x_max),
                 y_ticks,
-                quadrant_labels: [
-                    text(Key::StatsQuadrantFastReliable).to_owned(),
-                    text(Key::StatsQuadrantSlowReliable).to_owned(),
-                    text(Key::StatsQuadrantFastRisky).to_owned(),
-                    text(Key::StatsQuadrantSlowRisky).to_owned(),
-                ],
+                quadrant_labels: quadrant_labels(),
             },
             height: 176,
         });
@@ -2301,14 +2298,14 @@ impl StatsController {
         let rhythm = stats_analytics::rhythm_summary(&report.runs, &tz);
         let hosts = stats_analytics::host_distribution(&report.runs);
 
-        let kpis = homogeneous_kpi_grid();
+        let kpis = kpi_band();
         let total_detail = format!(
             "{} {}",
             text(Key::StatsRhythmTotalRunsPrefix),
             format_runs_value(rhythm.parsed_run_count)
         );
         kpis.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsKpiActiveDays),
                 &format_days_value(rhythm.active_days),
                 &total_detail,
@@ -2321,7 +2318,7 @@ impl StatsController {
             1,
         );
         kpis.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsKpiLongestStreak),
                 &format_days_value(rhythm.longest_streak_days),
                 text(Key::StatsRhythmStreakDetail),
@@ -2341,7 +2338,7 @@ impl StatsController {
             ),
         };
         kpis.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsKpiPeakDay),
                 &peak_val,
                 &peak_detail,
@@ -2359,7 +2356,7 @@ impl StatsController {
             format_runs_value(rhythm.night_run_count)
         );
         kpis.attach(
-            &build_kpi_card(
+            &build_kpi_item(
                 text(Key::StatsKpiNightShare),
                 &format_percent(rhythm.night_share),
                 &night_detail,
@@ -2827,81 +2824,22 @@ impl StatsController {
 
 // MARK: - Shared UI Helpers
 
-fn has_visible_popover_descendant(widget: &gtk4::Widget) -> bool {
-    let mut child = widget.first_child();
-    while let Some(current) = child {
-        if let Some(pop) = current.downcast_ref::<gtk4::Popover>()
-            && pop.is_visible()
-        {
-            return true;
-        }
-        if has_visible_popover_descendant(&current) {
-            return true;
-        }
-        child = current.next_sibling();
-    }
-    false
-}
+fn stats_menu_button(
+    icon: &str,
+    label: Key,
+    child: &impl IsA<gtk4::Widget>,
+) -> (gtk4::MenuButton, gtk4::Popover) {
+    let popover = gtk4::Popover::new();
+    popover.add_css_class("chat-control-popover");
+    popover.set_child(Some(child));
 
-fn build_dropdown_button_factory() -> gtk4::SignalListItemFactory {
-    let factory = gtk4::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
-        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
-            return;
-        };
-        let label = gtk4::Label::new(None);
-        label.set_xalign(0.0);
-        label.set_ellipsize(pango::EllipsizeMode::End);
-        list_item.set_child(Some(&label));
-    });
-    factory.connect_bind(|_, item| {
-        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
-            return;
-        };
-        let Some(label) = list_item
-            .child()
-            .and_then(|c| c.downcast::<gtk4::Label>().ok())
-        else {
-            return;
-        };
-        let value = list_item
-            .item()
-            .and_then(|o| o.downcast::<gtk4::StringObject>().ok())
-            .map(|s| s.string())
-            .unwrap_or_default();
-        label.set_text(&value);
-    });
-    factory
-}
-
-fn build_dropdown_list_factory() -> gtk4::SignalListItemFactory {
-    let factory = gtk4::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
-        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
-            return;
-        };
-        let label = gtk4::Label::new(None);
-        label.set_xalign(0.0);
-        list_item.set_child(Some(&label));
-    });
-    factory.connect_bind(|_, item| {
-        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
-            return;
-        };
-        let Some(label) = list_item
-            .child()
-            .and_then(|c| c.downcast::<gtk4::Label>().ok())
-        else {
-            return;
-        };
-        let value = list_item
-            .item()
-            .and_then(|o| o.downcast::<gtk4::StringObject>().ok())
-            .map(|s| s.string())
-            .unwrap_or_default();
-        label.set_text(&value);
-    });
-    factory
+    let button = gtk4::MenuButton::new();
+    button.add_css_class("flat");
+    button.set_icon_name(icon);
+    button.set_popover(Some(&popover));
+    button.set_tooltip_text(Some(text(label)));
+    button.update_property(&[gtk4::accessible::Property::Label(text(label))]);
+    (button, popover)
 }
 
 fn wrap_table_in_card(inner: &gtk4::Box) -> gtk4::Box {
@@ -2975,14 +2913,39 @@ impl RunsColumns {
     }
 }
 
-fn homogeneous_kpi_grid() -> gtk4::Grid {
+fn kpi_band() -> gtk4::Grid {
     let grid = gtk4::Grid::new();
-    grid.set_column_spacing(10);
-    grid.set_row_spacing(10);
     grid.set_column_homogeneous(true);
-    grid.set_row_homogeneous(true);
-    grid.add_css_class("summary-grid");
+    grid.add_css_class("stats-kpi-band");
     grid
+}
+
+fn kpi_rate_tone(rate: f64, threshold: f64) -> &'static str {
+    if rate >= threshold {
+        "stats-kpi-success"
+    } else {
+        "stats-kpi-warning"
+    }
+}
+
+pub(crate) fn quadrant_duration_ticks(x_max: f64) -> Vec<(f64, String)> {
+    (0..=3)
+        .rev()
+        .map(|step| {
+            let duration = x_max * (f64::from(step) / 3.0);
+            (duration, format_duration_f64(Some(duration)))
+        })
+        .collect()
+}
+
+pub(crate) fn quadrant_labels() -> [String; 4] {
+    [
+        Key::StatsQuadrantSlowReliable,
+        Key::StatsQuadrantFastReliable,
+        Key::StatsQuadrantSlowRisky,
+        Key::StatsQuadrantFastRisky,
+    ]
+    .map(|key| text(key).to_owned())
 }
 
 fn two_col_grid() -> gtk4::Grid {
@@ -3036,41 +2999,31 @@ fn integer_y_ticks(max_count: usize, y_max: f64) -> Vec<(f64, String)> {
     ticks
 }
 
-fn build_kpi_card(
+fn build_kpi_item(
     title: &str,
     value: &str,
     detail: &str,
-    badge: Option<(&str, &str)>,
+    tone: Option<&str>,
     tooltip: Option<&str>,
 ) -> gtk4::Box {
-    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    card.add_css_class("summary-card");
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    card.add_css_class("stats-kpi-item");
     card.set_hexpand(true);
 
-    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let caption = gtk4::Label::new(Some(title));
     caption.add_css_class("caption");
     caption.add_css_class("dim-label");
     caption.set_xalign(0.0);
-    caption.set_hexpand(true);
     caption.set_ellipsize(pango::EllipsizeMode::End);
-    top.append(&caption);
-
-    if let Some((badge_text, badge_class)) = badge {
-        let pill = gtk4::Label::new(Some(badge_text));
-        pill.add_css_class("kpi-badge");
-        pill.add_css_class(badge_class);
-        pill.add_css_class("numeric");
-        pill.set_ellipsize(pango::EllipsizeMode::End);
-        pill.set_valign(gtk4::Align::Center);
-        top.append(&pill);
-    }
-    card.append(&top);
+    card.append(&caption);
 
     let val_lbl = gtk4::Label::new(Some(value));
     val_lbl.add_css_class("title-2");
     val_lbl.add_css_class("numeric");
     val_lbl.add_css_class("kpi-value");
+    if let Some(class) = tone {
+        val_lbl.add_css_class(class);
+    }
     val_lbl.set_xalign(0.0);
     val_lbl.set_ellipsize(pango::EllipsizeMode::End);
     card.append(&val_lbl);
@@ -3703,30 +3656,30 @@ impl StatsController {
         self.report.borrow().clone()
     }
 
-    pub(crate) fn set_time_range(&self, range: StatsTimeRange) {
-        if let Some((_, btn)) = self.range_buttons.iter().find(|(r, _)| *r == range) {
-            btn.set_active(true);
-        }
+    pub(crate) fn set_time_range(self: &Rc<Self>, range: StatsTimeRange) {
+        self.apply_filter_choice(FilterChoice::Range(range));
     }
 
     pub(crate) fn select_workspace(self: &Rc<Self>, ws: Option<&str>) {
-        let idx = self
+        let option = self
             .workspace_options
             .borrow()
             .iter()
-            .position(|opt| opt.as_deref() == ws)
-            .unwrap_or(0);
-        self.workspace_dd.set_selected(idx as u32);
+            .find(|opt| opt.as_deref() == ws)
+            .cloned()
+            .flatten();
+        self.apply_filter_choice(FilterChoice::Workspace(option));
     }
 
     pub(crate) fn select_host(self: &Rc<Self>, host: Option<&str>) {
-        let idx = self
+        let option = self
             .host_options
             .borrow()
             .iter()
-            .position(|opt| opt.as_deref() == host)
-            .unwrap_or(0);
-        self.host_dd.set_selected(idx as u32);
+            .find(|opt| opt.as_deref() == host)
+            .cloned()
+            .flatten();
+        self.apply_filter_choice(FilterChoice::Host(option));
     }
 
     pub(crate) fn set_trend_metric(self: &Rc<Self>, metric: StatsTrendMetric) {
@@ -3785,7 +3738,10 @@ impl StatsController {
             .borrow()
             .iter()
             .filter_map(glib::WeakRef::upgrade)
-            .filter(|canvas| !canvas.has_css_class("stats-legend-dot"))
+            .filter(|canvas| {
+                !canvas.has_css_class("stats-legend-dot")
+                    && !canvas.has_css_class("stats-role-share-bar")
+            })
             .count()
     }
 

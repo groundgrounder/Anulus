@@ -25,6 +25,10 @@ BASE_MOCK = REPO / "crates/anulus-cli/tests/fixtures/mock_protocol_engine.py"
 DEADLINE = 14
 SETTINGS_X = 108
 STATS_X = 169
+STATS_HEADER_Y = 24
+STATS_FILTER_FROM_RIGHT = 218
+STATS_REFRESH_FROM_RIGHT = 180
+STATS_EXPORT_FROM_RIGHT = 142
 FOOTER_Y = 774
 LEFT_COLLAPSE_X = 247
 RIGHT_COLLAPSE_X = 958
@@ -1141,6 +1145,10 @@ class Desktop:
     def capture_settings(self, swid, filename, include_popups=False):
         return self.capture_window(swid, filename, expected_size="880x640", include_popups=include_popups)
 
+    def click_stats_header(self, stwid, distance_from_right):
+        width, _ = self.window_geometry(stwid)
+        self.click_in(stwid, width - distance_from_right, STATS_HEADER_Y)
+
     def capture_stats(self, stwid, filename, include_popups=False):
         return self.capture_window(stwid, filename, expected_size="1040x720", include_popups=include_popups)
 
@@ -1926,6 +1934,7 @@ def run(desktop, scheme):
     )
     row = desktop.session_row(parent)
     assert row and row["label"] == "custom-l2", row
+    desktop.capture(f"workspace-sidebar-alignment-{scheme}.png")
 
     # 2. Send rich structured Markdown/code/table/Mermaid + TraceGroup turn via bottom composer.
     desktop.send_chat("DEMO_RICH")
@@ -2461,22 +2470,31 @@ def run_settings_only(desktop, scheme):
     print(f"{scheme}: independent 4-tab settings and stats verification passed", flush=True)
 
 
+def capture_stats_filter(desktop, stwid, scheme):
+    desktop.click_stats_header(stwid, STATS_REFRESH_FROM_RIGHT)
+    desktop.click_stats_header(stwid, STATS_FILTER_FROM_RIGHT)
+    desktop.capture_stats(stwid, f"stats-filter-{scheme}.png", include_popups=True)
+    desktop.key("Escape")
+    assert desktop.stats_windows() == [stwid], "Escape on Filter popover closed the stats window"
+
+
 def verify_stats_light(desktop, stwid):
     key = desktop.key
     time.sleep(0.5)
     desktop.capture_stats(stwid, "stats-overview-light.png")
     desktop.capture_wide_overview(stwid, "stats-overview-wide-light.png")
+    capture_stats_filter(desktop, stwid, "light")
 
     # Switch to Usage via Ctrl+Alt+2, capture, toggle family expansion, export JSON/CSV/MD
     key("ctrl+alt+2")
     time.sleep(0.35)
     desktop.capture_stats(stwid, "stats-usage-light.png")
-    desktop.click_in(stwid, 300, 560)  # Toggle model family row
+    desktop.click_in(stwid, 192, 550)  # Toggle model family row
     time.sleep(0.25)
 
     # Export JSON / CSV / Markdown via Export popover keyboard navigation (avoids fragile item-Y coords)
     for item_idx, suffix in [(0, "json"), (1, "csv"), (2, "md")]:
-        desktop.click_in(stwid, 990, 68)  # Open Export popover
+        desktop.click_stats_header(stwid, STATS_EXPORT_FROM_RIGHT)
         time.sleep(0.25)
         for _ in range(item_idx):
             key("Down")
@@ -2554,9 +2572,9 @@ def verify_stats_light(desktop, stwid):
     filter_sigs = {}
     filter_vars = {}
     for label, x in status_clicks:
-        desktop.click_in(stwid, x, 130)
+        desktop.click_in(stwid, x, 78)
         time.sleep(0.25)
-        sig, var = desktop.region_signature(stwid, 175, 175, 800, 490)
+        sig, var = desktop.region_signature(stwid, 175, 120, 800, 490)
         filter_sigs[label] = sig
         filter_vars[label] = var
     assert len(set(filter_sigs.values())) == 5, f"status filter clicks did not produce 5 distinct views: {filter_sigs}"
@@ -2564,30 +2582,30 @@ def verify_stats_light(desktop, stwid):
         filter_vars["all"] > filter_vars["passed"] > filter_vars["rework"] > filter_vars["blocked"]
     ), f"unexpected row-density trend across filters: {filter_vars}"
     # Return to 全部 (All) and verify full table is restored
-    desktop.click_in(stwid, 197, 130)
+    desktop.click_in(stwid, 197, 78)
     time.sleep(0.25)
-    restored_all_sig, restored_all_var = desktop.region_signature(stwid, 175, 175, 800, 490)
+    restored_all_sig, restored_all_var = desktop.region_signature(stwid, 175, 120, 800, 490)
     assert restored_all_sig != filter_sigs["failed"], "clicking 全部 did not leave 失败 view"
     assert abs(restored_all_var - filter_vars["all"]) < 0.003, (restored_all_var, filter_vars["all"])
     print(f"light: verified Runs status filter switching (全部/通过/返工/阻塞/失败): {filter_vars}", flush=True)
 
     # Search AUDIT and expand row to verify scrubbed summary display in UI screenshot
-    desktop.click_in(stwid, 640, 130)  # Focus Runs search entry
+    desktop.click_in(stwid, 640, 78)  # Focus Runs search entry
     desktop.type("AUDIT")
     time.sleep(0.25)
-    desktop.click_in(stwid, 460, 212)  # Expand filtered AUDIT row
+    desktop.click_in(stwid, 460, 160)  # Expand filtered AUDIT row
     time.sleep(0.25)
     desktop.capture_stats(stwid, "stats-runs-search-light.png")
 
     # Verify Escape dismisses an open Export popover first without closing the stats window
-    desktop.click_in(stwid, 990, 68)  # Open Export popover
+    desktop.click_stats_header(stwid, STATS_EXPORT_FROM_RIGHT)
     time.sleep(0.25)
     key("Escape")
     time.sleep(0.25)
     assert len(desktop.stats_windows()) == 1, "Escape on open Export popover must not close stats window"
 
     # Re-focus Runs SearchEntry (with "AUDIT" still populated) and verify Escape closes stats window directly
-    desktop.click_in(stwid, 640, 130)
+    desktop.click_in(stwid, 640, 78)
     time.sleep(0.2)
     key("Escape")
     desktop.wait_stats_closed()
@@ -2631,11 +2649,12 @@ def run_english(desktop, scheme):
     desktop.capture_stats(stwid, f"english-stats-usage-{scheme}.png")
     command("xdotool", "windowsize", "--sync", stwid, "840", "560")
     time.sleep(0.35)
-    for mod_idx in (2, 1, 3, 4, 5, 2):
+    for mod_idx, name in enumerate(("overview", "usage", "quality", "activity", "runs"), 1):
         key(f"ctrl+alt+{mod_idx}")
         time.sleep(0.25)
         w, h = desktop.window_geometry(stwid)
         assert (w, h) == (840, 560), f"English stats module {mod_idx} rebounded to {w}x{h} (expected 840x560)"
+        desktop.capture_window(stwid, f"english-stats-narrow-{name}-{scheme}.png", expected_size="840x560")
     print(f"{scheme}: English stats 840x560 min-size check passed across all 5 modules with zero rebound", flush=True)
 
     # Restore 1040x720 before capturing English Quality
@@ -2779,6 +2798,7 @@ def main():
                         time.sleep(0.5)
                         desktop.capture_stats(stwid, "stats-overview-dark.png")
                         desktop.capture_wide_overview(stwid, "stats-overview-wide-dark.png")
+                        capture_stats_filter(desktop, stwid, "dark")
                         desktop.key("ctrl+alt+3")
                         time.sleep(0.35)
                         desktop.capture_stats(stwid, "stats-quality-dark.png")

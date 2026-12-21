@@ -20059,8 +20059,8 @@ code = [{{ engine = "eng-a" }}]
         });
 
         let ctrl = handle.controller().unwrap();
-        // Module 1: Overview (3 charts: Donut, Role HorizontalBar, Outcome SegmentedBar)
-        assert_eq!(ctrl.chart_count(), 3);
+        // Module 1: Overview (Donut and Outcome SegmentedBar)
+        assert_eq!(ctrl.chart_count(), 2);
         assert!(ctrl.legend_dot_count() >= 10);
         let mut labels = Vec::new();
         collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
@@ -20595,6 +20595,454 @@ code = [{ engine = "acp-mock" }]
             cleared.get()
         });
     });
+}
+
+#[test]
+fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
+    use anulus_core::{
+        AccessMode, HostOverview, ProtocolKind, ProtocolSessionOverview, Role, SessionOverview,
+        WorkspaceOverview,
+        agent::{PermissionMode, SessionState},
+    };
+    use std::time::Duration;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestSidebar08")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: root.path().join("config.toml"),
+                home: root.path().to_owned(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+
+        // Simulate a theme giving icon buttons a wider minimum than a spacer.
+        let theme = gtk4::CssProvider::new();
+        theme.load_from_string("button.workspace-collapse-btn { min-width: 34px; }");
+        gtk4::style_context_add_provider_for_display(
+            &gtk4::prelude::WidgetExt::display(&window.widget),
+            &theme,
+            gtk4::STYLE_PROVIDER_PRIORITY_USER,
+        );
+        let workspace = |id: &str, role| WorkspaceOverview {
+            id: id.into(),
+            path: root.path().to_owned(),
+            role,
+            parent: None,
+        };
+        let overview = HostOverview {
+            workspaces: vec![
+                workspace("daily", Role::L1),
+                workspace("dev", Role::L2Interactive),
+            ],
+            tasks: Vec::new(),
+            sessions: vec![SessionOverview {
+                session_id: "dev-session".into(),
+                label: None,
+                title: None,
+                brief_version: None,
+                role: Role::L2Interactive,
+                workspace: "dev".into(),
+                cwd: root.path().to_owned(),
+                engine: "mock".into(),
+                model: None,
+                requested_model: None,
+                job_id: None,
+                task_id: None,
+                governance_workspace: None,
+                parent_session_id: None,
+                parent_job_id: None,
+                handoff_origin: None,
+                batch_id: None,
+                waiting_reply: false,
+                protocol: ProtocolSessionOverview {
+                    protocol: ProtocolKind::Acp,
+                    state: SessionState::Ready,
+                    pending_approvals: Vec::new(),
+                    pending_inbox_count: 0,
+                    queued_user_turns: Vec::new(),
+                    permission_mode: PermissionMode::Interactive,
+                    access_mode: AccessMode::Write,
+                    permission_locked: false,
+                    can_switch_permission_live: true,
+                    controls: Default::default(),
+                    active_turn: None,
+                    capabilities: None,
+                    engine_session_id: None,
+                    exit: None,
+                },
+            }],
+            pending_dispatches: Vec::new(),
+            batches: Vec::new(),
+            locks: Vec::new(),
+            undelivered_receipts: Vec::new(),
+            diagnostics: Default::default(),
+        };
+        sidebar::render(&window, &overview);
+        pump_gtk_for(Duration::from_millis(40));
+        let tree = &window.tree;
+        let collapse = find_widget_with_class(tree.upcast_ref(), "workspace-collapse-btn").unwrap();
+        let spacer =
+            find_widget_with_class(tree.upcast_ref(), "workspace-collapse-spacer").unwrap();
+        let coordinates = |first: &gtk4::Widget| {
+            let row = first.parent().unwrap();
+            let icon = find_widget_with_class(&row, "tree-icon-folder")
+                .unwrap()
+                .downcast::<gtk4::Image>()
+                .unwrap();
+            assert_eq!(icon.pixel_size(), 14);
+            let name = find_widget_with_class(&row, "workspace-name").unwrap();
+            [icon.upcast::<gtk4::Widget>(), name].map(|item| {
+                let bounds = item.compute_bounds(tree).unwrap();
+                assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
+                bounds.x()
+            })
+        };
+        assert_eq!(collapse.width(), spacer.width());
+        assert!(collapse.width() >= 34);
+        for (with, without) in coordinates(&collapse).into_iter().zip(coordinates(&spacer)) {
+            assert!((with - without).abs() <= 1.0, "{with} vs {without}");
+        }
+        let arrow = collapse
+            .downcast::<gtk4::Button>()
+            .unwrap()
+            .child()
+            .unwrap()
+            .downcast::<gtk4::Image>()
+            .unwrap();
+        assert_eq!(arrow.pixel_size(), 12);
+        gtk4::style_context_remove_provider_for_display(
+            &gtk4::prelude::WidgetExt::display(&window.widget),
+            &theme,
+        );
+        window.widget.close();
+    });
+}
+
+#[test]
+fn anl_lnx_08_xvfb_header_filters_kpis_and_role_share() {
+    use anulus_core::ledger::Timestamp;
+    use gtk4::{gdk, glib::translate::IntoGlib};
+    use stats::{StatsSection, StatsTestHandle};
+    use std::{cell::Cell, fs, time::Duration};
+
+    run_on_test_gtk(|| {
+        let _locale = i18n::LocaleGuard::enter(i18n::Locale::En);
+        install_test_css_once();
+        let root = tempfile::tempdir().unwrap();
+        let runs = root.path().join("ledger/runs");
+        fs::create_dir_all(&runs).unwrap();
+        let run = |id, host, usage: Value| {
+            serde_json::json!({
+                "ts": "2026-12-19T09:10:00Z",
+                "event_id": id,
+                "job_id": id,
+                "task_id": id,
+                "host": host,
+                "event": "delivered",
+                "role": "L3",
+                "duration_sec": 42,
+                "usage": usage,
+            })
+        };
+        let empty = run(
+            "uncosted",
+            "local",
+            serde_json::json!({
+                "input_tokens": 500, "cache_read_tokens": 500, "output_tokens": 100, "reasoning_tokens": 25
+            }),
+        );
+        let zero = run(
+            "free",
+            "remote",
+            serde_json::json!({
+                "input_tokens": 1_000_000, "cost_usd": 0.0
+            }),
+        );
+        fs::write(runs.join("fixture.jsonl"), format!("{empty}\n{zero}\n")).unwrap();
+        let config = root.path().join("config.toml");
+        fs::write(
+            &config,
+            r#"
+[level1]
+id = "daily"
+path = "ledger"
+
+[engines.local]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "local" }]
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let home = root.path().to_owned();
+        worker.call::<worker::Outcome<worker::Choices>>(move |state| state.start(config, &home), {
+            let started = started.clone();
+            move |result| {
+                result.unwrap();
+                started.set(true);
+            }
+        });
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            started.get()
+        });
+        let handle = StatsTestHandle::open_with_clock(
+            worker.clone(),
+            vec!["daily".into()],
+            Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+                .unwrap()
+                .timestamp(),
+            |_| {},
+        );
+        let win = handle.window().unwrap();
+        let ctrl = handle.controller().unwrap();
+        let wait_loaded = || {
+            wait_until(|| {
+                pump_gtk_for(Duration::from_millis(20));
+                !ctrl.is_loading() && ctrl.current_report().is_some()
+            })
+        };
+        wait_loaded();
+
+        let filter = find_widget_with_class(win.upcast_ref(), "stats-filter-btn")
+            .unwrap()
+            .downcast::<gtk4::MenuButton>()
+            .unwrap();
+        let popover = filter.popover().unwrap();
+        assert!(find_widget_with_class(win.upcast_ref(), "stats-filter-bar").is_none());
+        let mut ancestor = filter.parent();
+        let title = loop {
+            let current = ancestor.unwrap();
+            if let Some(header) = current.downcast_ref::<libadwaita::HeaderBar>() {
+                break header
+                    .title_widget()
+                    .unwrap()
+                    .downcast::<libadwaita::WindowTitle>()
+                    .unwrap();
+            }
+            ancestor = current.parent();
+        };
+        assert_eq!(title.title(), "Overview");
+        assert_eq!(title.subtitle(), "All Time");
+        assert!(!filter.has_css_class("stats-filter-active"));
+        let find_option = |label: &str| {
+            let mut buttons = Vec::new();
+            collect_buttons_in_widget(popover.upcast_ref(), &mut buttons);
+            buttons.into_iter().find(|btn| {
+                btn.has_css_class("stats-filter-item")
+                    && btn.tooltip_text().as_deref() == Some(label)
+            })
+        };
+        let choose = |label: &str| {
+            filter.popup();
+            pump_gtk_for(Duration::from_millis(20));
+            assert!(popover.is_visible());
+            find_option(label).unwrap().emit_clicked();
+            assert!(!popover.is_visible());
+        };
+        let labels_in = |widget: &gtk4::Widget| {
+            let mut labels = Vec::new();
+            collect_labels_in_widget(widget, &mut labels);
+            labels
+                .into_iter()
+                .map(|label| label.text().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(find_option("Reset Filters").is_none());
+        for default in ["All Time", "All Workspaces", "All Hosts"] {
+            assert!(
+                find_widget_with_class(
+                    find_option(default).unwrap().upcast_ref(),
+                    "stats-filter-check"
+                )
+                .is_some()
+            );
+        }
+        choose("7 Days");
+        choose("daily");
+        choose("local");
+        assert_eq!(title.subtitle(), "7 Days · daily · local");
+        assert!(filter.has_css_class("stats-filter-active"));
+        for selected in ["7 Days", "daily", "local"] {
+            assert!(
+                find_widget_with_class(
+                    find_option(selected).unwrap().upcast_ref(),
+                    "stats-filter-check"
+                )
+                .is_some()
+            );
+        }
+        wait_loaded();
+        assert_eq!(ctrl.current_report().unwrap().overall.total_runs, 1);
+
+        let kpis = find_widget_with_class(ctrl.page_widget().upcast_ref(), "stats-kpi-band")
+            .unwrap()
+            .downcast::<gtk4::Grid>()
+            .unwrap();
+        let text_in = |column| labels_in(&kpis.child_at(column, 0).unwrap());
+        assert_eq!(text_in(3), ["Median Duration", "42s", "P90 42s"]);
+        assert!(text_in(2)[2].starts_with("Cache Hit 50.0%"));
+        assert!(text_in(2)[2].ends_with("Input 500 · Output 100"));
+        let role_share =
+            find_widget_with_class(ctrl.page_widget().upcast_ref(), "stats-role-share")
+                .unwrap()
+                .downcast::<gtk4::Grid>()
+                .unwrap();
+        for (row, role) in [(1, "L3"), (3, "Verify"), (5, "Handoff")] {
+            assert_eq!(labels_in(&role_share.child_at(0, row).unwrap()), [role]);
+            assert!(
+                role_share
+                    .child_at(0, row + 1)
+                    .unwrap()
+                    .has_css_class("stats-role-share-bar")
+            );
+            for column in [1, 2] {
+                let header = role_share.child_at(column, 0).unwrap();
+                let cell = role_share.child_at(column, row).unwrap();
+                assert_eq!(header.width(), cell.width());
+                let expected_share = if row == 1 { "100.0%" } else { "0.0%" };
+                assert_eq!(labels_in(&cell)[1], expected_share);
+            }
+        }
+        assert!(
+            role_share.child_at(0, 7).is_none(),
+            "expected one row per role"
+        );
+        assert_eq!(
+            role_share.child_at(1, 0).unwrap().width(),
+            role_share.child_at(2, 0).unwrap().width()
+        );
+
+        choose("remote");
+        wait_loaded();
+        let band =
+            find_widget_with_class(ctrl.page_widget().upcast_ref(), "stats-kpi-band").unwrap();
+        assert!(
+            labels_in(&band)
+                .iter()
+                .any(|label| label == "Avg $0.00/M · Median 42s")
+        );
+        choose("Reset Filters");
+        assert_eq!(title.subtitle(), "All Time");
+        assert!(!filter.has_css_class("stats-filter-active"));
+        assert!(find_option("Reset Filters").is_none());
+        wait_loaded();
+        assert_eq!(ctrl.current_report().unwrap().overall.total_runs, 2);
+
+        for (index, expected_title) in ["Overview", "Usage", "Quality", "Activity", "Runs"]
+            .into_iter()
+            .enumerate()
+        {
+            let nav = find_widget_with_class(win.upcast_ref(), "stats-nav-sidebar")
+                .unwrap()
+                .downcast::<gtk4::ListBox>()
+                .unwrap();
+            nav.select_row(nav.row_at_index(index as i32).as_ref());
+            assert_eq!(title.title(), expected_title);
+            assert_eq!(title.subtitle(), "All Time");
+            let band = find_widget_with_class(ctrl.page_widget().upcast_ref(), "stats-kpi-band");
+            let expected_band = matches!(
+                StatsSection::ALL[index],
+                StatsSection::Overview | StatsSection::Quality | StatsSection::Rhythm
+            );
+            assert_eq!(band.is_some(), expected_band);
+            if let Some(band) = band {
+                assert!(find_widget_with_class(&band, "kpi-badge").is_none());
+                assert!(find_widget_with_class(&band, "summary-card").is_none());
+            }
+        }
+
+        let controllers = win.observe_controllers();
+        let shortcuts = (0..controllers.n_items())
+            .filter_map(|index| {
+                controllers
+                    .item(index)?
+                    .downcast::<gtk4::EventControllerKey>()
+                    .ok()
+            })
+            .find(|controller| controller.propagation_phase() == gtk4::PropagationPhase::Capture)
+            .unwrap();
+        let search = ctrl.runs_search_entry();
+        for popup in [popover, ctrl.export_popover().clone()] {
+            popup.popup();
+            pump_gtk_for(Duration::from_millis(20));
+            assert!(popup.is_visible());
+            search.emit_by_name::<()>("stop-search", &[]);
+            assert!(win.is_visible());
+            assert!(shortcuts.emit_by_name::<bool>(
+                "key-pressed",
+                &[
+                    &gdk::Key::Escape.into_glib(),
+                    &9u32,
+                    &gdk::ModifierType::empty()
+                ],
+            ));
+            pump_gtk_for(Duration::from_millis(20));
+            assert!(!popup.is_visible() && win.is_visible());
+        }
+        win.close();
+    });
+}
+
+#[test]
+fn anl_lnx_08_quadrant_duration_axis_descends_toward_fast_quadrants() {
+    use stats_charts::QuadrantScatterData;
+
+    let _locale = i18n::LocaleGuard::enter(i18n::Locale::En);
+    let data = QuadrantScatterData {
+        points: Vec::new(),
+        x_max: 120.0,
+        y_max: 108.0,
+        ref_x: Some(60.0),
+        ref_y: Some(80.0),
+        x_ticks: stats::quadrant_duration_ticks(120.0),
+        y_ticks: Vec::new(),
+        quadrant_labels: stats::quadrant_labels(),
+    };
+    let x = |seconds| data.x_position(seconds, 30.0, 180.0);
+    assert_eq!(x(0.0), 210.0);
+    assert_eq!(x(data.x_max), 30.0);
+    assert_eq!(x(data.ref_x.unwrap()), 120.0);
+    for ((value, _), expected) in data.x_ticks.iter().zip([30.0, 90.0, 150.0, 210.0]) {
+        assert!((x(*value) - expected).abs() < 1e-9);
+    }
+    assert_eq!(
+        data.x_ticks
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect::<Vec<_>>(),
+        ["2m 0s", "1m 20s", "40s", "0s"],
+    );
+    assert!(x(90.0) < x(data.ref_x.unwrap()) && x(data.ref_x.unwrap()) < x(30.0));
+    assert_eq!(
+        data.quadrant_labels,
+        [
+            "Slow, Reliable",
+            "Fast, Reliable",
+            "Slow, High Rework",
+            "Fast, High Rework"
+        ]
+    );
+
+    let _locale = i18n::LocaleGuard::enter(i18n::Locale::ZhHans);
+    assert_eq!(
+        stats::quadrant_labels(),
+        ["稳但偏慢", "稳且快", "偏慢易返工", "快但易返工"]
+    );
 }
 
 #[test]

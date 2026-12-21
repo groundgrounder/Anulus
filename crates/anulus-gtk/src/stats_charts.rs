@@ -110,7 +110,18 @@ pub struct QuadrantScatterData {
     pub ref_y: Option<f64>,
     pub x_ticks: Vec<(f64, String)>,
     pub y_ticks: Vec<(f64, String)>,
-    pub quadrant_labels: [String; 4], // [fast_reliable, slow_reliable, fast_risky, slow_risky]
+    pub quadrant_labels: [String; 4], // top left, top right, bottom left, bottom right
+}
+
+impl QuadrantScatterData {
+    pub(crate) fn x_position(&self, value: f64, left: f64, width: f64) -> f64 {
+        let max = if self.x_max.is_finite() && self.x_max > 0.0 {
+            self.x_max
+        } else {
+            60.0
+        };
+        left + (1.0 - (value / max).clamp(0.0, 1.0)) * width
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +137,10 @@ pub struct VerticalBarData {
 pub enum ChartSpec {
     Empty,
     LegendDot {
+        tone: ChartTone,
+    },
+    ShareBar {
+        share: f64,
         tone: ChartTone,
     },
     Donut {
@@ -187,6 +202,8 @@ mod imp {
             let (min_sz, nat_sz) = match (&*spec, orientation) {
                 (ChartSpec::Empty, gtk4::Orientation::Horizontal) => (80, 120),
                 (ChartSpec::Empty, gtk4::Orientation::Vertical) => (48, 48),
+                (ChartSpec::ShareBar { .. }, gtk4::Orientation::Horizontal) => (0, 160),
+                (ChartSpec::ShareBar { .. }, gtk4::Orientation::Vertical) => (5, 5),
                 (ChartSpec::LegendDot { .. }, _) => (LEGEND_DOT_SIZE, LEGEND_DOT_SIZE),
                 (ChartSpec::Donut { size, .. }, _) => {
                     let s = (*size).max(48);
@@ -254,6 +271,9 @@ mod imp {
                     cr.set_source_rgba(r, g, b, a);
                     cr.arc(radius, radius, radius, 0.0, std::f64::consts::TAU);
                     let _ = cr.fill();
+                }
+                ChartSpec::ShareBar { share, tone } => {
+                    draw_share_bar(snapshot, w, h, *share, *tone, dark);
                 }
                 ChartSpec::Donut { slices, .. } => {
                     draw_donut(snapshot, w, h, slices, dark);
@@ -811,6 +831,30 @@ fn draw_stacked_horizontal_bars(
     }
 }
 
+fn draw_share_bar(
+    snapshot: &gtk4::Snapshot,
+    width: f64,
+    height: f64,
+    share: f64,
+    tone: ChartTone,
+    dark: bool,
+) {
+    let bounds = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+    let cr = snapshot.append_cairo(&bounds);
+    let (r, g, b, a) = grid_rgba(dark);
+    cr.set_source_rgba(r, g, b, a);
+    draw_rounded_rect(&cr, 0.0, 0.0, width, height, height / 2.0);
+    let _ = cr.fill();
+
+    let fill = width * share.clamp(0.0, 1.0);
+    if fill > 0.0 {
+        let (r, g, b, a) = tone.rgba(dark);
+        cr.set_source_rgba(r, g, b, a);
+        draw_rounded_rect(&cr, 0.0, 0.0, fill, height, fill.min(height) / 2.0);
+        let _ = cr.fill();
+    }
+}
+
 fn draw_quadrant_scatter(
     widget: &StatsChartCanvas,
     snapshot: &gtk4::Snapshot,
@@ -825,18 +869,13 @@ fn draw_quadrant_scatter(
     let bottom_pad = 24.0;
     let plot_w = (w - left_pad - right_pad).max(24.0);
     let plot_h = (h - top_pad - bottom_pad).max(24.0);
-    let x_max = if data.x_max.is_finite() && data.x_max > 0.0 {
-        data.x_max
-    } else {
-        60.0
-    };
     let y_max = if data.y_max.is_finite() && data.y_max > 0.0 {
         data.y_max
     } else {
         108.0
     };
 
-    let map_x = |val: f64| left_pad + (val / x_max).clamp(0.0, 1.0) * plot_w;
+    let map_x = |val: f64| data.x_position(val, left_pad, plot_w);
     let map_y = |val: f64| top_pad + (1.0 - (val / y_max).clamp(0.0, 1.0)) * plot_h;
 
     let bounds = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);

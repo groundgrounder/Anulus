@@ -200,9 +200,10 @@ button.file-ctx-item:hover {
 }
 
 button.workspace-collapse-btn {
-  min-width: 20px;
-  min-height: 24px;
+  min-width: 16px;
+  min-height: 20px;
   padding: 0;
+  margin: 0;
   border-radius: 6px;
   opacity: 0.62;
   transition: opacity 120ms ease, background-color 120ms ease;
@@ -212,10 +213,6 @@ button.workspace-collapse-btn:hover,
 button.workspace-collapse-btn:focus-visible {
   opacity: 1.0;
   background-color: alpha(currentColor, 0.07);
-}
-
-.workspace-collapse-spacer {
-  min-width: 20px;
 }
 
 .workspace-head button.workspace-add-btn,
@@ -1776,6 +1773,10 @@ menubutton.settings-route-picker-btn > button:hover {
   background-color: @sidebar_bg_color;
 }
 
+.stats-nav-pane headerbar {
+  background-color: transparent;
+}
+
 .stats-nav-sidebar {
   background-color: transparent;
   padding: 8px 6px;
@@ -1785,10 +1786,35 @@ menubutton.settings-route-picker-btn > button:hover {
   padding: 5px 8px;
 }
 
-.stats-filter-bar {
-  padding: 8px 12px;
-  border-bottom: 1px solid alpha(currentColor, 0.08);
-  background-color: alpha(currentColor, 0.02);
+.stats-nav-sidebar row:selected {
+  background-color: alpha(@accent_bg_color, 0.15);
+  color: @accent_color;
+}
+
+menubutton.stats-filter-active > button {
+  background-color: alpha(@accent_bg_color, 0.19);
+  color: @accent_color;
+}
+
+menubutton.stats-filter-active > button:hover {
+  background-color: alpha(@accent_bg_color, 0.27);
+}
+
+.stats-filter-options {
+  min-width: 220px;
+}
+
+.stats-filter-heading {
+  padding: 6px 10px 2px;
+}
+
+button.stats-filter-item {
+  min-height: 26px;
+  padding: 2px 8px;
+}
+
+.stats-filter-check {
+  color: @accent_color;
 }
 
 .stats-page {
@@ -1801,10 +1827,36 @@ menubutton.settings-route-picker-btn > button:hover {
   font-size: 0.85em;
 }
 
-menubutton.stats-export-btn > button {
-  min-height: 28px;
-  padding: 2px 8px;
-  font-size: 0.85em;
+.stats-kpi-band {
+  margin: 4px 0 6px;
+}
+
+.stats-kpi-item {
+  padding: 0 12px;
+}
+
+.stats-kpi-item:first-child {
+  padding-left: 0;
+}
+
+.stats-kpi-item + .stats-kpi-item {
+  border-left: 1px solid alpha(currentColor, 0.10);
+}
+
+.stats-kpi-item .kpi-value {
+  font-size: 1.65em;
+}
+
+.stats-kpi-success {
+  color: @success_color;
+}
+
+.stats-kpi-warning {
+  color: @warning_color;
+}
+
+.stats-kpi-danger {
+  color: @destructive_color;
 }
 
 .stats-export-error-banner {
@@ -1892,16 +1944,6 @@ button.stats-run-row-btn:hover {
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
-}
-
-.kpi-badge-accent {
-  background-color: alpha(@accent_bg_color, 0.15);
-  color: @accent_color;
-}
-
-.kpi-badge-ok {
-  background-color: alpha(@success_color, 0.15);
-  color: @success_color;
 }
 
 .kpi-badge-warn {

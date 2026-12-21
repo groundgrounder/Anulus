@@ -27,6 +27,7 @@ pub fn render(window: &Rc<Window>, overview: &HostOverview) {
         window.tree.append(&notices);
     }
 
+    let collapse_column = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
     for (role, key) in [
         (Role::L1, Key::L1Section),
         (Role::L2Interactive, Key::L2Section),
@@ -42,7 +43,7 @@ pub fn render(window: &Rc<Window>, overview: &HostOverview) {
             .iter()
             .filter(|workspace| workspace.role == role)
         {
-            workspace_rows(window, overview, workspace, &section);
+            workspace_rows(window, overview, workspace, &section, &collapse_column);
         }
         window.tree.append(&section);
     }
@@ -176,6 +177,7 @@ fn workspace_rows(
     overview: &HostOverview,
     workspace: &WorkspaceOverview,
     section: &gtk4::Box,
+    collapse_column: &gtk4::SizeGroup,
 ) {
     let mut open: Vec<&SessionOverview> = overview
         .sessions
@@ -194,8 +196,14 @@ fn workspace_rows(
         } else {
             ("pan-down-symbolic", Key::WorkspaceCollapseTooltip)
         };
-        let collapse_btn = icon_button(icon_name, tooltip_key);
+        let arrow = gtk4::Image::from_icon_name(icon_name);
+        arrow.set_pixel_size(12);
+        let collapse_btn = gtk4::Button::new();
+        collapse_btn.set_child(Some(&arrow));
+        collapse_btn.add_css_class("flat");
         collapse_btn.add_css_class("workspace-collapse-btn");
+        collapse_btn.set_tooltip_text(Some(text(tooltip_key)));
+        collapse_btn.update_property(&[gtk4::accessible::Property::Label(text(tooltip_key))]);
         collapse_btn.set_valign(gtk4::Align::Center);
         let ws_id = workspace.id.clone();
         collapse_btn.connect_clicked(glib::clone!(
@@ -205,11 +213,12 @@ fn workspace_rows(
                 window.toggle_workspace_collapsed(&ws_id);
             }
         ));
+        collapse_column.add_widget(&collapse_btn);
         head.append(&collapse_btn);
     } else {
         let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         spacer.add_css_class("workspace-collapse-spacer");
-        spacer.set_width_request(20);
+        collapse_column.add_widget(&spacer);
         head.append(&spacer);
     }
 
@@ -219,7 +228,8 @@ fn workspace_rows(
     row.set_hexpand(true);
     let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let icon = gtk4::Image::from_icon_name("folder-symbolic");
-    icon.add_css_class("tree-icon");
+    icon.set_pixel_size(14);
+    icon.add_css_class("tree-icon-folder");
     content.append(&icon);
     let name = label(&workspace.id);
     name.add_css_class("workspace-name");
