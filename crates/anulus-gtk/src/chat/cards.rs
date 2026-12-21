@@ -1752,9 +1752,9 @@ impl TraceGroup {
                     self.summary_label
                         .set_text(text(Key::ChatTraceRunningLabel));
                 } else {
-                    self.summary_label.set_text(&format!(
-                        "{}：{latest_title}",
-                        text(Key::ChatTraceRunningPrefix)
+                    self.summary_label.set_text(&crate::i18n::colon_pair(
+                        Key::ChatTraceRunningPrefix,
+                        &latest_title,
                     ));
                 }
             } else {

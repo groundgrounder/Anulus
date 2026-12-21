@@ -660,7 +660,10 @@ pub fn batch_tooltip(task_id: &str, total: usize, is_all_verify: bool) -> String
     } else {
         (text(Key::BatchParallelLabel), text(Key::BatchMembersUnit))
     };
-    format!("{prefix} · {task_id}（{total} {unit}）")
+    format!(
+        "{prefix} · {task_id}{}",
+        i18n::parenthesized(&format!("{total} {unit}"))
+    )
 }
 
 pub fn history_status_text(status: HistorySessionStatus) -> &'static str {
