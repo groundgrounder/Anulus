@@ -1,8 +1,9 @@
 use anulus_core::{
-    Config, StackCandidate,
+    Config, ProfileDescriptions, StackCandidate,
     config::EXAMPLE_TOML,
     routing::{
-        BUILTIN_PROFILES, FamilyRule, RoutingError, classify_model_family, select_l3_candidate,
+        BUILTIN_PROFILES, FamilyRule, Profiles, RoutingError, classify_model_family,
+        default_profile_description, effective_profile_descriptions, select_l3_candidate,
         select_verify_candidate,
     },
 };
@@ -352,4 +353,66 @@ general = [{engine = "sample", model = "sample-model"}]
         selected.protocol_launch_spec(&config, false).unwrap().args,
         ["acp", "--mode=write", "--model=override"]
     );
+}
+
+#[test]
+fn builtin_and_effective_profile_descriptions_resolve_defaults_and_overrides() {
+    for (id, expected) in [
+        (
+            "fast",
+            "Small, well-scoped tasks with clear rules and automated checks",
+        ),
+        (
+            "general",
+            "Routine development, interactive debugging, and multimodal checks",
+        ),
+        (
+            "code",
+            "Implementation, debugging, refactoring, and automated testing",
+        ),
+        ("writing", "Long-form drafting, editing, and prose polish"),
+        (
+            "deep",
+            "Complex architecture, concurrency, and cross-module work",
+        ),
+        ("verify", "Independent heterogeneous read-only verification"),
+    ] {
+        assert!(BUILTIN_PROFILES.contains(&id));
+        assert_eq!(default_profile_description(id), Some(expected));
+    }
+    assert_eq!(default_profile_description("verify_light"), None);
+    assert_eq!(default_profile_description("custom"), None);
+
+    let sample = vec![candidate("engine-a", None, None)];
+    let mut profiles = Profiles::new();
+    profiles.insert("general".into(), sample.clone());
+    profiles.insert("code".into(), sample.clone());
+    profiles.insert("verify_light".into(), sample.clone());
+    profiles.insert("undescribed_custom".into(), sample);
+
+    let mut custom = ProfileDescriptions::new();
+    custom.insert("code".into(), "Backend Rust implementation".into());
+    custom.insert("verify_light".into(), "Fast scoped verification".into());
+    custom.insert("deep".into(), "Unconfigured built-in override".into());
+    custom.insert("orphan".into(), "Ignored orphan".into());
+
+    let effective = effective_profile_descriptions(&profiles, &custom);
+    assert_eq!(
+        effective.get("general").map(String::as_str),
+        default_profile_description("general")
+    );
+    assert_eq!(
+        effective.get("code").map(String::as_str),
+        Some("Backend Rust implementation")
+    );
+    assert_eq!(
+        effective.get("verify_light").map(String::as_str),
+        Some("Fast scoped verification")
+    );
+    assert_eq!(
+        effective.get("deep").map(String::as_str),
+        Some("Unconfigured built-in override")
+    );
+    assert!(!effective.contains_key("undescribed_custom"));
+    assert!(!effective.contains_key("orphan"));
 }

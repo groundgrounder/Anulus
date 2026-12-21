@@ -4,6 +4,7 @@ use crate::{
         ActiveJob, LedgerDirectory, LedgerFile, Plan, ScopedEvent, derive_task_state,
         discover_plans, event_order, read_ledgers, read_workspace_ledgers,
     },
+    routing::effective_profile_descriptions,
     stats::{StatsFilter, aggregate},
 };
 use std::collections::BTreeSet;
@@ -401,6 +402,10 @@ impl State {
         }
         if !leaf {
             response["available_stacks"] = json!(self.config.profiles);
+            response["profile_descriptions"] = json!(effective_profile_descriptions(
+                &self.config.profiles,
+                &self.config.profile_descriptions,
+            ));
             response["available_engines"] = json!(self.config.engines.keys().collect::<Vec<_>>());
         }
         if request.stats || request.group_by.is_some() {
@@ -539,6 +544,7 @@ fn fit_status_frame(response: &mut Value) -> Result<()> {
         "projects",
         "diagnostics",
         "available_stacks",
+        "profile_descriptions",
         "available_engines",
         "batches",
     ] {
@@ -578,4 +584,168 @@ fn trim_rows(value: &mut Value, bytes: &mut usize) -> Result<bool> {
     }
     rows.drain(..remove);
     Ok(remove != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::default_profile_description;
+
+    fn empty_status_request() -> Status {
+        Status {
+            workspace: None,
+            job_id: None,
+            batch_id: None,
+            task_id: None,
+            host: None,
+            events_limit: None,
+            stats: false,
+            group_by: None,
+        }
+    }
+
+    #[test]
+    fn status_exposes_scrubbed_profile_descriptions_for_non_leaf_only_and_respects_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let l1 = root.path().join("root");
+        let l2 = root.path().join("area");
+        let l3 = root.path().join("worker");
+        let skills = root.path().join("skills");
+        for dir in [&l1, &l2, &l3, &skills] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let secret = "status-secret-token-9182";
+        let source = format!(
+            r#"
+[level1]
+id = "root"
+path = {l1:?}
+
+[[level2]]
+id = "area"
+path = {l2:?}
+
+[[level3]]
+id = "area/worker"
+path = {l3:?}
+level2 = "area"
+
+[engines.engine-a]
+program = "engine-a"
+protocol = "acp"
+
+[engines.engine-a.protocol_env]
+EXAMPLE_API_KEY = "{secret}"
+
+[profiles]
+general = [{{ engine = "engine-a" }}]
+verify = [{{ engine = "engine-a" }}]
+verify_light = [{{ engine = "engine-a" }}]
+custom_plain = [{{ engine = "engine-a" }}]
+
+[profile_descriptions]
+verify = "Custom verify using {secret}"
+verify_light = "Fast checks for small scoped edits"
+deep = "Custom unconfigured built-in description"
+orphan_custom = "Should not leak when profile is absent"
+"#
+        );
+        let config = Config::parse(&source, root.path(), root.path()).unwrap();
+        let host = AnulusHost::new(
+            config,
+            HostOptions::new("host-a", root.path().join("anulus"), skills),
+        )
+        .unwrap();
+
+        let mut state = host.state.lock().unwrap();
+        for (id, role, workspace, cwd, job_id) in [
+            ("sess-l1", Role::L1, "root", l1.clone(), None),
+            ("sess-l2", Role::L2Interactive, "area", l2.clone(), None),
+            (
+                "sess-l3",
+                Role::L3,
+                "area/worker",
+                l3.clone(),
+                Some("job-1".to_owned()),
+            ),
+            (
+                "sess-verify",
+                Role::Verify,
+                "area/worker",
+                l3.clone(),
+                Some("job-2".to_owned()),
+            ),
+        ] {
+            state.sessions.insert(
+                id.into(),
+                Session {
+                    cwd,
+                    engine: "engine-a".into(),
+                    requested_model: None,
+                    label: None,
+                    role,
+                    workspace: workspace.into(),
+                    chain: vec![workspace.into()],
+                    job_id,
+                },
+            );
+        }
+
+        for (session_id, role, workspace) in [
+            ("sess-l1", Role::L1, "root"),
+            ("sess-l2", Role::L2Interactive, "area"),
+        ] {
+            let identity = Identity {
+                session_id: session_id.into(),
+                role,
+                workspace: workspace.into(),
+            };
+            let response = state.status(&identity, empty_status_request()).unwrap();
+            let descriptions = response["profile_descriptions"].as_object().unwrap();
+            assert_eq!(
+                descriptions.get("general").and_then(Value::as_str),
+                default_profile_description("general")
+            );
+            assert_eq!(
+                descriptions.get("verify").and_then(Value::as_str),
+                Some("Custom verify using [redacted]")
+            );
+            assert_eq!(
+                descriptions.get("verify_light").and_then(Value::as_str),
+                Some("Fast checks for small scoped edits")
+            );
+            assert_eq!(
+                descriptions.get("deep").and_then(Value::as_str),
+                Some("Custom unconfigured built-in description")
+            );
+            assert!(!descriptions.contains_key("custom_plain"));
+            assert!(!descriptions.contains_key("orphan_custom"));
+            assert!(!response.to_string().contains(secret));
+        }
+
+        for (session_id, role) in [("sess-l3", Role::L3), ("sess-verify", Role::Verify)] {
+            let identity = Identity {
+                session_id: session_id.into(),
+                role,
+                workspace: "area/worker".into(),
+            };
+            let response = state.status(&identity, empty_status_request()).unwrap();
+            assert!(response.get("profile_descriptions").is_none());
+            assert!(response.get("available_stacks").is_none());
+        }
+
+        let mut oversized = json!({
+            "ok": true,
+            "events": [],
+            "available_stacks": {},
+            "profile_descriptions": {
+                "huge": "x".repeat(STATUS_BUDGET + 2048),
+            },
+            "available_engines": ["engine-a"],
+        });
+        fit_status_frame(&mut oversized).unwrap();
+        assert_eq!(oversized["response_truncated"], json!(true));
+        assert!(oversized["profile_descriptions"].is_null());
+        assert!(serde_json::to_vec(&oversized).unwrap().len() <= STATUS_BUDGET);
+    }
 }

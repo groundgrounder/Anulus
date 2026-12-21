@@ -17,7 +17,9 @@ use crate::{
     paths::{
         expand_home, identifier, resolve_absolute, resolve_artifact, resolve_under, workspace_id,
     },
-    routing::{FamilyRule, Profiles},
+    routing::{
+        BUILTIN_PROFILES, FamilyRule, MAX_PROFILE_DESCRIPTION_CHARS, ProfileDescriptions, Profiles,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -70,6 +72,7 @@ pub struct Config {
     pub level3: Vec<ExecutionWorkspace>,
     pub engines: BTreeMap<String, EngineConfig>,
     pub profiles: Profiles,
+    pub profile_descriptions: ProfileDescriptions,
     pub family_rules: Vec<FamilyRule>,
     pub proxy: ProxyConfig,
     pub home_mode: HomeMode,
@@ -96,6 +99,7 @@ struct RawConfig {
     level3: Vec<ExecutionWorkspaceConfigEntry>,
     engines: BTreeMap<String, EngineConfig>,
     profiles: Profiles,
+    profile_descriptions: ProfileDescriptions,
     family_rules: Vec<FamilyRule>,
     proxy: ProxyConfig,
     home_mode: HomeMode,
@@ -120,6 +124,7 @@ impl Default for RawConfig {
             level3: Vec::new(),
             engines: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            profile_descriptions: BTreeMap::new(),
             family_rules: Vec::new(),
             proxy: ProxyConfig::default(),
             home_mode: HomeMode::Isolated,
@@ -411,6 +416,14 @@ pub struct RuntimeSettings {
     pub external_editor: Option<Vec<String>>,
 }
 
+pub(crate) struct SettingsMerge<'a> {
+    pub(crate) settings: RuntimeSettings,
+    pub(crate) engines: BTreeMap<String, EngineConfig>,
+    pub(crate) workspaces: Option<&'a WorkspacesConfig>,
+    pub(crate) profiles: Option<&'a Profiles>,
+    pub(crate) profile_descriptions: Option<&'a ProfileDescriptions>,
+}
+
 impl RuntimeSettings {
     pub fn proxy_toml(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string_pretty(&self.proxy)?)
@@ -556,6 +569,7 @@ impl Config {
             })
             .collect::<Result<_, _>>()?;
         validate_engines(&raw.engines, &raw.profiles, &raw.proxy)?;
+        let profile_descriptions = normalize_profile_descriptions(&raw.profile_descriptions)?;
         if raw
             .family_rules
             .iter()
@@ -576,6 +590,7 @@ impl Config {
             evidence_root,
             engines: raw.engines,
             profiles: raw.profiles,
+            profile_descriptions,
             family_rules: raw.family_rules,
             proxy: raw.proxy,
             home_mode: raw.home_mode,
@@ -740,18 +755,32 @@ impl Config {
         settings: RuntimeSettings,
         engines: BTreeMap<String, EngineConfig>,
     ) -> Result<Self, ConfigError> {
-        self.merge_all_settings(path, settings, engines, None, None, |_| Ok(()))
+        self.merge_all_settings(
+            path,
+            SettingsMerge {
+                settings,
+                engines,
+                workspaces: None,
+                profiles: None,
+                profile_descriptions: None,
+            },
+            |_| Ok(()),
+        )
     }
 
     pub(crate) fn merge_all_settings(
         &self,
         path: &Path,
-        settings: RuntimeSettings,
-        engines: BTreeMap<String, EngineConfig>,
-        workspaces: Option<&WorkspacesConfig>,
-        profiles: Option<&Profiles>,
+        update: SettingsMerge<'_>,
         validate: impl FnOnce(&Self) -> Result<(), ConfigError>,
     ) -> Result<Self, ConfigError> {
+        let SettingsMerge {
+            settings,
+            engines,
+            workspaces,
+            profiles,
+            profile_descriptions,
+        } = update;
         Self::save_validated_table(
             path,
             self.home_dir(),
@@ -788,10 +817,35 @@ impl Config {
                 };
                 let engines =
                     merge_named_entries("engines", &self.engines, &engines, &disk.engines)?;
-                if let Some(profiles) = profiles {
+                let final_profiles = if let Some(profiles) = profiles {
                     let profiles =
                         merge_named_entries("profiles", &self.profiles, profiles, &disk.profiles)?;
                     document.insert("profiles".into(), toml::Value::try_from(&profiles)?);
+                    profiles
+                } else {
+                    disk.profiles.clone()
+                };
+                if let Some(descriptions) = profile_descriptions {
+                    let normalized = normalize_profile_descriptions(descriptions)?;
+                    let mut merged = merge_named_entries(
+                        "profile_descriptions",
+                        &self.profile_descriptions,
+                        &normalized,
+                        &disk.profile_descriptions,
+                    )?;
+                    merged.retain(|key, value| {
+                        !value.trim().is_empty()
+                            && (final_profiles.contains_key(key)
+                                || BUILTIN_PROFILES.contains(&key.as_str()))
+                    });
+                    if merged.is_empty() {
+                        document.remove("profile_descriptions");
+                    } else {
+                        document.insert(
+                            "profile_descriptions".into(),
+                            toml::Value::try_from(&merged)?,
+                        );
+                    }
                 }
                 let keys = toml::Value::try_from(&settings)?;
                 let toml::Value::Table(keys) = keys else {
@@ -1079,6 +1133,35 @@ pub fn is_valid_engine_id(value: &str) -> bool {
 
 pub(crate) fn nonblank(value: &str) -> bool {
     !value.trim().is_empty() && !value.contains('\0')
+}
+
+fn normalize_profile_descriptions(
+    raw: &ProfileDescriptions,
+) -> Result<ProfileDescriptions, ConfigError> {
+    let mut normalized = ProfileDescriptions::new();
+    for (key, value) in raw {
+        if !identifier(key) {
+            return Err(ConfigError::Invalid(format!(
+                "invalid profile description key: {key}"
+            )));
+        }
+        if value.contains(['\n', '\r', '\0']) {
+            return Err(ConfigError::Invalid(format!(
+                "invalid profile description for {key}: must be a single line"
+            )));
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_PROFILE_DESCRIPTION_CHARS {
+            return Err(ConfigError::Invalid(format!(
+                "invalid profile description for {key}: exceeds {MAX_PROFILE_DESCRIPTION_CHARS} characters"
+            )));
+        }
+        normalized.insert(key.clone(), trimmed.to_owned());
+    }
+    Ok(normalized)
 }
 
 fn id_and_candidate_valid(

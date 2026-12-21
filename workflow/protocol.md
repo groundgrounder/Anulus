@@ -51,24 +51,28 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 > **L1 文件访问说明**：L1 定位为日常总管，可在工作区文件系统中直接读写二三级工作区文件；动手前应调用 `anulus_status` 查看当前活跃作业与目录锁占用，避开正在施工的目录，但协议层严禁任何下游 Agent 启动或调度调用。
 
-## 4. 逻辑模型画像、追新透传与性价比异构验收链（`profile`）
+## 4. 逻辑模型画像、可选用途说明与性价比异构验收链（`profile`）
 
 本地 `config.toml` 的 `[profiles]` 将语义画像映射到有序候选链 `{ engine, model?, model_family?, thought_level? }`。留空 `model` 会跟随引擎默认模型，也可用 `model_override` 临时指定模型 ID。`model_family` 可显式指定，也可按前缀规则或引擎默认值推断。`thought_level` 可选，使用引擎的思考强度 ID。
 
-| `profile` | 适用场景 |
+可选顶层表 `[profile_descriptions]` 为路由提供单行用途说明（`<profile> = "说明"`，首尾裁剪、严禁换行且不超过 280 字符；空串忽略，全空时不写出该表）。非叶角色调用 `anulus_status` 时，宿主返回经脱敏的 `profile_descriptions`：已配置路由优先输出自定义说明，未自定义时回落内置 6 档默认说明；字段同步纳入状态帧预算裁剪保护。
+
+| `profile` | 默认适用场景 |
 |---|---|
 | `fast` | 范围小、规则清晰、自动化检查齐全的任务 |
 | `general` | 常规开发、交互调试、多模态与实机核验 |
-| `code` | 代码实现、构建发布与性能工程 |
+| `code` | 代码实现、调试重构与自动化测试 |
 | `writing` | 创作、长文编辑与文风打磨 |
-| `deep` | 架构设计、跨模块重构与疑难排查 |
-| `verify` | 隔离验收，优先选用已知不同家族的候选 |
+| `deep` | 架构设计、并发与跨模块重构、疑难排查 |
+| `verify` | 独立异构只读验收 |
 
 宿主先查找同名配置。执行画像兼容 `fast` ↔ `cheap`、`general` ↔ `default`、`code` ↔ `code_strict` 和 `deep` ↔ `hardcore`。内置执行画像及旧名缺配时尝试 `general`，再尝试 `default`。
 
 验收默认用 `verify`。严格任务配置了 `verify_strict` 时沿用该档，标准任务配置了 `verify_standard` 时沿用该档。`verify` 缺配时依次查找 `verify_cross` 和 `verify_standard`。`verify_cross` 缺配时查找 `verify`，`verify_standard` 和 `verify_strict` 缺配时依次查找 `verify` 和 `verify_cross`。
 
-L3 家族已知时，宿主先选择链中第一个已知且不同家族的候选，随后才尝试第一个家族未知且引擎不同的候选。L3 家族未知时选择第一个不同引擎的候选。调用方可用 `stack_override` 提供有序候选链。
+**执行路由与验收路由的候选选型差异**：
+- **执行路由**（`L3` 等执行会话）：默认选用候选链中的**首位有效候选**（仅在配置无效或引用引擎缺失时顺延检查后续项，不会因运行时额度耗尽自动故障切换）。
+- **验收路由**（`VERIFY` 独立验收）：按候选顺序跳过与 L3 同模型家族的条目，L3 家族已知时优先选择链中首个已知且不同家族的候选，随后才尝试首个家族未知且引擎不同的候选；L3 家族未知时选择首个不同引擎的候选。调用方可用 `stack_override` 提供有序候选链。
 
 ## 5. 运行账本格式与多口径自动统计（`runs/<host>.jsonl`）
 
@@ -296,7 +300,7 @@ L3 家族已知时，宿主先选择链中第一个已知且不同家族的候�
 
 所有角色的成功响应均带顶层 `caller`，提供调用会话自己的 `session_id`、`role`、`workspace`、`skill_path` 与 `job_id`。无关联作业时 `job_id` 为 `null`。查询筛选条件只作用于查询结果。
 
-查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃结构化会话 + **当前读写锁占用目录清单** + 本机配置/探测到的可用 `{ engine, model }` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
+查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃结构化会话 + **当前读写锁占用目录清单** + 本机配置的 `available_stacks` / `profile_descriptions` / `available_engines` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
 
 `events_limit` 是可选非负整数，默认 200。宿主按时间顺序返回最新事件，`events_total` 给出筛选后的总数，`events_truncated` 指示是否省略了较旧事件。传 0 可仅查状态或统计汇总。总线帧预算不足时进一步裁剪事件与统计明细，`stats_runs_truncated` 指示 `stats.runs` 已缩短，汇总口径仍基于完整筛选结果。其他区块因体积被省略时返回 `response_truncated`。无法读取的规划单独列入 `diagnostics`。
 

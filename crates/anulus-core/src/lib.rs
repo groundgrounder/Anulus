@@ -29,7 +29,7 @@ pub use orchestrator::{
     ProtocolSessionOverview, QueuedUserTurn, SessionExit, SessionOverview, TaskOverview,
     TurnOrigin, UndeliveredReceipt, WorkspaceOverview,
 };
-pub use routing::StackCandidate;
+pub use routing::{ProfileDescriptions, StackCandidate, default_profile_description};
 pub use session_history::{HistorySessionStatus, SessionHistoryEntry, trim_transcript_json};
 pub use stats::{StatsFilter, StatsReport};
 

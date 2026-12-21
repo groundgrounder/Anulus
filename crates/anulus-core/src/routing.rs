@@ -8,8 +8,53 @@ pub const UNKNOWN_FAMILY: &str = "unknown";
 pub const VERIFY_PROFILE: &str = "verify";
 pub const BUILTIN_PROFILES: [&str; 6] =
     ["fast", "general", "code", "writing", "deep", VERIFY_PROFILE];
+pub const MAX_PROFILE_DESCRIPTION_CHARS: usize = 280;
 
 pub type Profiles = BTreeMap<String, Vec<StackCandidate>>;
+pub type ProfileDescriptions = BTreeMap<String, String>;
+
+pub fn default_profile_description(profile: &str) -> Option<&'static str> {
+    match profile {
+        "fast" => Some("Small, well-scoped tasks with clear rules and automated checks"),
+        "general" => Some("Routine development, interactive debugging, and multimodal checks"),
+        "code" => Some("Implementation, debugging, refactoring, and automated testing"),
+        "writing" => Some("Long-form drafting, editing, and prose polish"),
+        "deep" => Some("Complex architecture, concurrency, and cross-module work"),
+        VERIFY_PROFILE => Some("Independent heterogeneous read-only verification"),
+        _ => None,
+    }
+}
+
+/// Resolve effective route descriptions for `anulus_status`:
+/// configured routes prefer custom overrides and fall back to built-in defaults;
+/// custom descriptions explicitly attached to unconfigured built-in routes are also surfaced.
+pub fn effective_profile_descriptions(
+    profiles: &Profiles,
+    custom: &ProfileDescriptions,
+) -> ProfileDescriptions {
+    let mut resolved = ProfileDescriptions::new();
+    for id in profiles.keys() {
+        if let Some(description) = custom
+            .get(id)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            resolved.insert(id.clone(), description.to_owned());
+        } else if let Some(default) = default_profile_description(id) {
+            resolved.insert(id.clone(), default.to_owned());
+        }
+    }
+    for (id, value) in custom {
+        let trimmed = value.trim();
+        if !trimmed.is_empty()
+            && BUILTIN_PROFILES.contains(&id.as_str())
+            && !resolved.contains_key(id)
+        {
+            resolved.insert(id.clone(), trimmed.to_owned());
+        }
+    }
+    resolved
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -1,12 +1,12 @@
 use super::*;
 use crate::{
     RuntimeSettings,
-    config::{ConfigError, EngineConfig, WorkspacesConfig},
+    config::{ConfigError, EngineConfig, SettingsMerge, WorkspacesConfig},
     guardrails::WorkspaceLock,
     ledger::{
         ActiveJob, DerivedTaskState, Plan, PlanTask, TaskStatus, derive_task_state, discover_plans,
     },
-    routing::Profiles,
+    routing::{ProfileDescriptions, Profiles},
     stats::{StatsFilter, StatsReport, aggregate},
 };
 use std::collections::BTreeSet;
@@ -130,6 +130,15 @@ impl AnulusHost {
 
     pub fn configured_profiles(&self) -> Profiles {
         self.state.lock().unwrap().config.profiles.clone()
+    }
+
+    pub fn configured_profile_descriptions(&self) -> ProfileDescriptions {
+        self.state
+            .lock()
+            .unwrap()
+            .config
+            .profile_descriptions
+            .clone()
     }
 
     pub fn configured_engines(&self) -> BTreeMap<String, crate::config::EngineConfig> {
@@ -297,7 +306,16 @@ impl AnulusHost {
         engines: BTreeMap<String, EngineConfig>,
         path: &Path,
     ) -> Result<()> {
-        self.update_settings_tables(settings, workspaces, engines, None, path)
+        self.update_settings_tables(
+            path,
+            SettingsMerge {
+                settings,
+                engines,
+                workspaces: Some(&workspaces),
+                profiles: None,
+                profile_descriptions: None,
+            },
+        )
     }
 
     pub fn update_full_settings(
@@ -308,28 +326,46 @@ impl AnulusHost {
         profiles: Profiles,
         path: &Path,
     ) -> Result<()> {
-        self.update_settings_tables(settings, workspaces, engines, Some(&profiles), path)
+        self.update_settings_tables(
+            path,
+            SettingsMerge {
+                settings,
+                engines,
+                workspaces: Some(&workspaces),
+                profiles: Some(&profiles),
+                profile_descriptions: None,
+            },
+        )
     }
 
-    fn update_settings_tables(
+    pub fn update_full_settings_with_descriptions(
         &self,
         settings: RuntimeSettings,
         workspaces: WorkspacesConfig,
         engines: BTreeMap<String, EngineConfig>,
-        profiles: Option<&Profiles>,
+        profiles: Profiles,
+        profile_descriptions: ProfileDescriptions,
         path: &Path,
     ) -> Result<()> {
+        self.update_settings_tables(
+            path,
+            SettingsMerge {
+                settings,
+                engines,
+                workspaces: Some(&workspaces),
+                profiles: Some(&profiles),
+                profile_descriptions: Some(&profile_descriptions),
+            },
+        )
+    }
+
+    fn update_settings_tables(&self, path: &Path, update: SettingsMerge<'_>) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let saved = state
             .config
-            .merge_all_settings(
-                path,
-                settings,
-                engines,
-                Some(&workspaces),
-                profiles,
-                |saved| state.validate_workspace_changes(saved),
-            )
+            .merge_all_settings(path, update, |saved| {
+                state.validate_workspace_changes(saved)
+            })
             .map_err(|error| match error {
                 ConfigError::Workspace(message) => HostError::invalid(message),
                 error => HostError::operation(error),

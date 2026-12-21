@@ -50,6 +50,10 @@ default_family = "family-b"
 general = [{ engine = "engine-a", model = "family-a-2" }]
 verify = [{ engine = "engine-a" }, { engine = "engine-b" }]
 
+# Optional one-line route descriptions surfaced to L2 in anulus_status.
+# [profile_descriptions]
+# verify_light = "Fast heterogeneous verification for small scoped changes"
+
 [[family_rules]]
 prefix = "family-a-"
 family = "family-a"

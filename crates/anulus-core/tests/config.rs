@@ -539,3 +539,194 @@ fn task_artifacts_reject_terminal_links_and_workspace_root_templates() {
         "tasks: []"
     );
 }
+
+#[test]
+fn profile_descriptions_parse_validate_merge_and_preserve_legacy_configs() {
+    use anulus_core::{
+        AnulusHost, ProfileDescriptions, orchestrator::HostOptions,
+        routing::MAX_PROFILE_DESCRIPTION_CHARS,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    // Legacy config without `[profile_descriptions]` parses cleanly with empty map.
+    let legacy = Config::parse(EXAMPLE_TOML, root.path(), root.path()).unwrap();
+    assert!(legacy.profile_descriptions.is_empty());
+
+    // Trims whitespace, ignores blank entries, and accepts exact 280 Unicode chars.
+    let exact_280: String = "测".repeat(MAX_PROFILE_DESCRIPTION_CHARS);
+    let valid_src = format!(
+        r#"{EXAMPLE_TOML}
+[profile_descriptions]
+general = "  Routine team workflow  "
+verify = "   "
+code = "{exact_280}"
+"#
+    );
+    let parsed = Config::parse(&valid_src, root.path(), root.path()).unwrap();
+    assert_eq!(
+        parsed
+            .profile_descriptions
+            .get("general")
+            .map(String::as_str),
+        Some("Routine team workflow")
+    );
+    assert!(!parsed.profile_descriptions.contains_key("verify"));
+    assert_eq!(
+        parsed.profile_descriptions.get("code").map(String::as_str),
+        Some(exact_280.as_str())
+    );
+
+    // Rejects invalid keys, newlines, NUL bytes, and >280 chars.
+    let too_long: String = "a".repeat(MAX_PROFILE_DESCRIPTION_CHARS + 1);
+    for bad_section in [
+        "[profile_descriptions]\n\"bad/key\" = \"ok\"\n".to_owned(),
+        "[profile_descriptions]\n\"..\" = \"ok\"\n".to_owned(),
+        "[profile_descriptions]\ngeneral = \"line1\\nline2\"\n".to_owned(),
+        "[profile_descriptions]\ngeneral = \"line1\\rline2\"\n".to_owned(),
+        "[profile_descriptions]\ngeneral = \"bad\\u0000text\"\n".to_owned(),
+        format!("[profile_descriptions]\ngeneral = \"{too_long}\"\n"),
+    ] {
+        let error = Config::parse(
+            &format!("{EXAMPLE_TOML}\n{bad_section}"),
+            root.path(),
+            root.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("profile description"),
+            "unexpected error for {bad_section:?}: {error}"
+        );
+    }
+
+    // Host persistence: legacy `update_full_settings` keeps on-disk `[profile_descriptions]`.
+    let path = root.path().join("config.toml");
+    let with_custom = EXAMPLE_TOML.replace(
+        "[profiles]",
+        "[profiles]\ncustom_route = [{ engine = \"engine-a\" }]",
+    ) + "\n[profile_descriptions]\ngeneral = \"Disk general\"\ncustom_route = \"Custom route\"\n";
+    fs::write(&path, &with_custom).unwrap();
+    let host = AnulusHost::new(
+        Config::load(&path, root.path()).unwrap(),
+        HostOptions::new(
+            "offline",
+            root.path().join("anulus"),
+            root.path().join("skills"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        host.configured_profile_descriptions()
+            .get("general")
+            .map(String::as_str),
+        Some("Disk general")
+    );
+
+    // Existing 5-arg signature must preserve on-disk `[profile_descriptions]`.
+    host.update_full_settings(
+        host.runtime_settings(),
+        host.configured_workspaces(),
+        host.configured_engines(),
+        host.configured_profiles(),
+        &path,
+    )
+    .unwrap();
+    assert_eq!(
+        Config::load(&path, root.path())
+            .unwrap()
+            .profile_descriptions
+            .get("custom_route")
+            .map(String::as_str),
+        Some("Custom route")
+    );
+
+    // Three-way merge: external edit to an untouched built-in key is preserved while
+    // deleted custom route's orphaned description is pruned.
+    let mut disk: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    disk["profile_descriptions"]
+        .as_table_mut()
+        .unwrap()
+        .insert("deep".into(), "External deep note".into());
+    fs::write(&path, toml::to_string_pretty(&disk).unwrap()).unwrap();
+
+    let mut next_profiles = host.configured_profiles();
+    next_profiles.remove("custom_route");
+    let mut next_descriptions = host.configured_profile_descriptions();
+    next_descriptions.insert("general".into(), "  Updated general  ".into());
+    next_descriptions.insert("verify".into(), "   ".into());
+    host.update_full_settings_with_descriptions(
+        host.runtime_settings(),
+        host.configured_workspaces(),
+        host.configured_engines(),
+        next_profiles.clone(),
+        next_descriptions,
+        &path,
+    )
+    .unwrap();
+
+    let reloaded = Config::load(&path, root.path()).unwrap();
+    assert_eq!(
+        reloaded
+            .profile_descriptions
+            .get("general")
+            .map(String::as_str),
+        Some("Updated general")
+    );
+    assert_eq!(
+        reloaded
+            .profile_descriptions
+            .get("deep")
+            .map(String::as_str),
+        Some("External deep note")
+    );
+    assert!(!reloaded.profile_descriptions.contains_key("custom_route"));
+    assert!(!reloaded.profile_descriptions.contains_key("verify"));
+
+    // Conflict detection when same description key was modified externally.
+    let mut conflict_disk: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    conflict_disk["profile_descriptions"]
+        .as_table_mut()
+        .unwrap()
+        .insert("general".into(), "Externally edited".into());
+    let conflict_text = toml::to_string_pretty(&conflict_disk).unwrap();
+    fs::write(&path, &conflict_text).unwrap();
+    let mut conflicting_form = host.configured_profile_descriptions();
+    conflicting_form.insert("general".into(), "Local conflicting edit".into());
+    let err = host
+        .update_full_settings_with_descriptions(
+            host.runtime_settings(),
+            host.configured_workspaces(),
+            host.configured_engines(),
+            next_profiles.clone(),
+            conflicting_form,
+            &path,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("conflict"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), conflict_text);
+
+    // Clearing all descriptions removes `[profile_descriptions]` completely from TOML.
+    let clean_host = AnulusHost::new(
+        Config::load(&path, root.path()).unwrap(),
+        HostOptions::new(
+            "offline",
+            root.path().join("anulus"),
+            root.path().join("skills"),
+        ),
+    )
+    .unwrap();
+    clean_host
+        .update_full_settings_with_descriptions(
+            clean_host.runtime_settings(),
+            clean_host.configured_workspaces(),
+            clean_host.configured_engines(),
+            clean_host.configured_profiles(),
+            ProfileDescriptions::new(),
+            &path,
+        )
+        .unwrap();
+    let cleared_doc: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert!(!cleared_doc.contains_key("profile_descriptions"));
+    assert!(clean_host.configured_profile_descriptions().is_empty());
+}
