@@ -132,6 +132,8 @@ chmod 755 "$helpers_dir/anulus"
 
 cp -R "$repo_root/workflow/skills" "$res_dir/workflow/skills"
 cp "$repo_root/workflow/protocol.md" "$res_dir/workflow/protocol.md"
+cp "$repo_root/LICENSE" "$res_dir/LICENSE"
+test -s "$res_dir/LICENSE"
 
 xcrun xcstringstool compile apps/macos/Localizable.xcstrings \
   --output-directory "$res_dir" \

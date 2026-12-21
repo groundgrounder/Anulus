@@ -1,0 +1,272 @@
+name: Release packages
+
+"on":
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional X.Y.Z version for a packaging trial
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve the package version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          import plistlib
+          import re
+          import tomllib
+
+          pattern = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+          manifest = tomllib.loads(Path("Cargo.toml").read_text())
+          cargo = manifest["workspace"]["package"]["version"]
+          ref = os.environ["GITHUB_REF"]
+          if ref.startswith("refs/tags/v"):
+              macos = plistlib.loads(Path("apps/macos/Info.plist").read_bytes())["CFBundleShortVersionString"]
+              matches = re.findall(r'^\s*version\s*=\s*"([^"]+)"\s*;', Path("flake.nix").read_text(), re.M)
+              version = ref.removeprefix("refs/tags/v")
+              if not pattern.fullmatch(version) or cargo != version or macos != version or matches != [version]:
+                  raise SystemExit(f"Tag {ref}, Cargo {cargo}, macOS {macos} and Nix {matches} must match a single X.Y.Z version")
+          else:
+              requested = os.getenv("REQUESTED_VERSION", "")
+              version = requested if pattern.fullmatch(requested) else cargo
+              if not pattern.fullmatch(version):
+                  raise SystemExit("No valid X.Y.Z package version")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={version}", file=output)
+          PY
+
+  macos:
+    needs: verify-version
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      VERSION: ${{ needs.verify-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check the toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" -ge 27
+          xcode_version=$(xcodebuild -version)
+          grep -x 'Xcode 27.1' <<< "$xcode_version"
+          swift_version=$(swift --version)
+          grep -E 'Apple Swift version 6\.4([ .(]|$)' <<< "$swift_version"
+          rustc --version
+          cargo --version
+      - name: Test, build and package
+        run: |
+          ./tools/test-macos.sh
+          ./tools/build-macos-app.sh --release
+          ./tools/package-dmg.sh --skip-build --version "$VERSION"
+          ./tools/package-cli.sh --skip-build --version "$VERSION"
+          ditto -c -k --keepParent build/Anulus.app build/Anulus-macos.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-macos-packages
+          path: |
+            build/Anulus-${{ env.VERSION }}-arm64.dmg
+            build/anulus-cli-${{ env.VERSION }}-arm64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: anulus-macos-app
+          path: build/Anulus-macos.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  macos-26-smoke:
+    runs-on: macos-26
+    needs: macos
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: anulus-macos-app
+      - name: Smoke-test the archived app on macOS 26
+        run: |
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 26
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          ditto -x -k Anulus-macos.zip "$scratch"
+          app="$scratch/Anulus.app"
+          codesign --verify --deep --strict "$app"
+          helper="$app/Contents/Helpers/anulus"
+          main="$app/Contents/MacOS/Anulus"
+          for binary in "$main" "$helper"; do
+            test "$(lipo -archs "$binary")" = arm64
+            build=$(vtool -show-build "$binary")
+            grep -Ex '[[:space:]]*minos 26\.0' <<< "$build"
+          done
+
+          mkdir -p "$scratch"/{home,tmp,data,workspace}
+          cat > "$scratch/config.toml" <<'TOML'
+          [level1]
+          id = "smoke"
+          path = "workspace"
+          TOML
+          export ANULUS_CRASH_REPORTS="$HOME/Library/Logs/DiagnosticReports"
+          export HOME="$scratch/home" TMPDIR="$scratch/tmp" XDG_CONFIG_HOME="$scratch/home/.config"
+          export ANULUS_DATA_DIR="$scratch/data" ANULUS_TEST_BACKGROUND=1
+          "$helper" --help
+          "$helper" check-config "$scratch/config.toml"
+          "$helper" stats "$scratch/config.toml" --format json > "$scratch/stats.json"
+          python3 -B -m json.tool "$scratch/stats.json" >/dev/null
+
+          python3 -B - "$main" "$scratch" <<'PY'
+          import os
+          from pathlib import Path
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          binary, scratch = sys.argv[1:]
+          work = Path(scratch)
+          report_dirs = [
+              Path(os.environ["ANULUS_CRASH_REPORTS"]),
+              Path.home() / "Library/Logs/DiagnosticReports",
+              Path("/Library/Logs/DiagnosticReports"),
+          ]
+
+          def crash_reports():
+              return {p for folder in report_dirs for p in folder.glob("Anulus*.ips")}
+
+          before = crash_reports()
+          log = work / "startup.log"
+          try:
+              with log.open("wb") as stream, subprocess.Popen(
+                  [binary, "--config", str(work / "config.toml")],
+                  cwd=work, stdout=stream, stderr=subprocess.STDOUT,
+              ) as process:
+                  try:
+                      status = process.wait(timeout=4)
+                  except subprocess.TimeoutExpired:
+                      process.terminate()
+                      try:
+                          status = process.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          process.kill()
+                          raise SystemExit("Anulus did not exit after SIGTERM")
+                      if status not in (0, -signal.SIGTERM):
+                          raise SystemExit(f"Anulus exited with status {status} after SIGTERM")
+                  else:
+                      raise SystemExit(f"Anulus exited before the smoke window with status {status}")
+          finally:
+              print(log.read_text(errors="replace"), end="")
+          time.sleep(1)
+          created = crash_reports() - before
+          if created:
+              raise SystemExit(f"New Anulus crash reports: {sorted(created)}")
+          print("Anulus stayed up for 4 seconds and exited after SIGTERM without a crash report")
+          PY
+
+  linux-deb-and-tarball:
+    needs: verify-version
+    uses: ./.github/workflows/linux-packages.yml
+    with:
+      package: deb-and-tarball
+      version: ${{ needs.verify-version.outputs.version }}
+
+  linux-rpm:
+    needs: verify-version
+    uses: ./.github/workflows/linux-packages.yml
+    with:
+      package: rpm
+      version: ${{ needs.verify-version.outputs.version }}
+
+  publish-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-version, macos, macos-26-smoke, linux-deb-and-tarball, linux-rpm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify the six packages and update the draft
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release-assets
+          expected=(
+            "Anulus-$VERSION-arm64.dmg"
+            "anulus-cli-$VERSION-arm64.tar.gz"
+            "anulus-linux_${VERSION}_amd64.deb"
+            "anulus-linux-$VERSION-1.x86_64.rpm"
+            "anulus-linux-$VERSION-x86_64-linux.tar.gz"
+            "anulus-cli-$VERSION-x86_64-linux.tar.gz"
+          )
+          shopt -s dotglob nullglob
+          files=(*)
+          test "${#files[@]}" -eq "${#expected[@]}"
+          for file in "${expected[@]}"; do
+            test -f "$file" && test ! -L "$file" && test -s "$file" || {
+              printf 'Missing or empty release asset: %s\n' "$file" >&2
+              exit 1
+            }
+          done
+
+          # A paginated listing covers drafts as well as published releases.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          matching=$(jq -cs --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag)]' <<< "$releases")
+          if [[ "$matching" == '[]' ]]; then
+            gh release create "$GITHUB_REF_NAME" "${expected[@]}" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes
+          else
+            if ! jq -e 'length == 1 and .[0].draft' <<< "$matching" >/dev/null; then
+              echo 'Refusing to update an existing published or ambiguous release' >&2
+              exit 1
+            fi
+            allowed=$(printf '%s\n' "${expected[@]}" | jq -R . | jq -s .)
+            if ! jq -e --argjson allowed "$allowed" \
+              '.[0].assets | all(.name as $name | $allowed | index($name) != null)' <<< "$matching" >/dev/null; then
+              echo 'Unexpected asset in the draft release' >&2
+              exit 1
+            fi
+            release_id=$(jq -er '.[0].id' <<< "$matching")
+            for file in "${expected[@]}"; do
+              # Use the verified draft's ID for uploads instead of resolving the tag again.
+              draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id")
+              jq -e '.draft' <<< "$draft" >/dev/null
+              asset_id=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .id' <<< "$draft")
+              if [[ -n "$asset_id" ]]; then
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+              fi
+              gh api -X POST -H 'Content-Type: application/octet-stream' --input "$file" \
+                "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?name=$file" >/dev/null
+            done
+          fi

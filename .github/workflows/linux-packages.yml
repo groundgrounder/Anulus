@@ -1,0 +1,209 @@
+name: Linux packages
+
+"on":
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package set to build
+        type: choice
+        options: [all, deb-and-tarball, rpm]
+        default: all
+      version:
+        description: Optional X.Y.Z package version
+        type: string
+  workflow_call:
+    inputs:
+      package:
+        description: One of all, deb-and-tarball, rpm
+        type: string
+        default: all
+      version:
+        description: Optional X.Y.Z package version
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'data/**'
+      - 'workflow/**'
+      - Cargo.toml
+      - Cargo.lock
+      - LICENSE
+      - tools/build-linux.sh
+      - tools/package-linux.sh
+      - tools/test-linux.sh
+      - .github/workflows/linux-packages.yml
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'data/**'
+      - 'workflow/**'
+      - Cargo.toml
+      - Cargo.lock
+      - LICENSE
+      - tools/build-linux.sh
+      - tools/package-linux.sh
+      - tools/test-linux.sh
+      - .github/workflows/linux-packages.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  # A release invokes this workflow once per package set.
+  group: ${{ github.workflow }}-${{ github.ref }}-linux-packages-${{ inputs.package || 'all' }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate-inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate package inputs
+        env:
+          PACKAGE: ${{ inputs.package || 'all' }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          case "$PACKAGE" in
+            all|deb-and-tarball|rpm) ;;
+            *) echo 'Expected all, deb-and-tarball or rpm' >&2; exit 2 ;;
+          esac
+          if [[ -n "$VERSION" && ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Expected a version of the form X.Y.Z' >&2
+            exit 2
+          fi
+
+  linux-deb-and-tarball:
+    needs: validate-inputs
+    if: inputs.package != 'rpm'
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 45
+    steps:
+      - name: Install build and smoke test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git pkg-config python3 patchelf \
+            libgtk-4-dev libadwaita-1-dev dbus-x11 xvfb xauth xdotool fonts-noto-core
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.96.1
+        run: |
+          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL https://sh.rustup.rs -o /tmp/anulus-rustup.sh
+          sh /tmp/anulus-rustup.sh -y --profile minimal --default-toolchain 1.96.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build, inspect and install the Debian package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          args=()
+          if [[ -n "$VERSION" ]]; then args+=(--version "$VERSION"); fi
+          bash tools/package-linux.sh --tarball --deb "${args[@]}"
+          packages=(build/linux/dist/*.deb)
+          test "${#packages[@]}" -eq 1
+          test -s "${packages[0]}"
+          dpkg-deb -I "${packages[0]}"
+          dpkg-deb -c "${packages[0]}"
+          apt-get install -y --no-install-recommends "./${packages[0]}"
+          bash tools/package-linux.sh --smoke-installed
+      - name: Test the standalone CLI archive
+        run: |
+          archives=(build/linux/dist/anulus-cli-*-x86_64-linux.tar.gz)
+          test "${#archives[@]}" -eq 1
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          tar -xzf "${archives[0]}" -C "$scratch"
+          prefix="$scratch/$(basename "${archives[0]}" .tar.gz)"
+          test -s "$prefix/LICENSE"
+          test -s "$prefix/share/anulus/skills/level2-core/SKILL.md"
+          test -s "$prefix/share/anulus/protocol.md"
+          mkdir -p "$scratch/home" "$scratch/workspace"
+          export HOME="$scratch/home"
+          cat > "$scratch/config.toml" <<'TOML'
+          [level1]
+          id = "smoke"
+          path = "workspace"
+          TOML
+          "$prefix/bin/anulus" --help
+          "$prefix/bin/anulus" check-config "$scratch/config.toml"
+          "$prefix/bin/anulus" stats "$scratch/config.toml" --format json > "$scratch/stats.json"
+          python3 -B -m json.tool "$scratch/stats.json" >/dev/null
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-linux-deb-and-tarball
+          path: |
+            build/linux/dist/*.deb
+            build/linux/dist/*.tar.gz
+          if-no-files-found: error
+
+  linux-rpm:
+    needs: validate-inputs
+    if: inputs.package != 'deb-and-tarball'
+    runs-on: ubuntu-24.04
+    container: fedora:43
+    timeout-minutes: 45
+    steps:
+      - name: Install build and smoke test dependencies
+        run: |
+          dnf install -y ca-certificates curl git gcc make pkgconf-pkg-config python3 patchelf tar gzip \
+            gtk4-devel libadwaita-devel rpm-build redhat-rpm-config \
+            dbus-daemon xorg-x11-server-Xvfb xorg-x11-xauth xdotool
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.96.1
+        run: |
+          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL https://sh.rustup.rs -o /tmp/anulus-rustup.sh
+          sh /tmp/anulus-rustup.sh -y --profile minimal --default-toolchain 1.96.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build, inspect and install the Fedora package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          args=()
+          if [[ -n "$VERSION" ]]; then args+=(--version "$VERSION"); fi
+          bash tools/package-linux.sh --rpm "${args[@]}"
+          packages=(build/linux/dist/*.rpm)
+          test "${#packages[@]}" -eq 1
+          test -s "${packages[0]}"
+          rpm -qpi "${packages[0]}"
+          rpm -qpl "${packages[0]}"
+          rpm -qpR "${packages[0]}"
+          dnf install -y "./${packages[0]}"
+          bash tools/package-linux.sh --smoke-installed
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-linux-rpm
+          path: build/linux/dist/*.rpm
+          if-no-files-found: error
+
+  linux-rpm-fedora45:
+    needs: linux-rpm
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 30
+    steps:
+      - name: Install smoke test dependencies
+        run: |
+          dnf install -y git ca-certificates python3 dbus-daemon \
+            xorg-x11-server-Xvfb xorg-x11-xauth xdotool
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-linux-rpm
+          path: build/linux/dist
+      - name: Check the Fedora 43 RPM on Fedora 45
+        run: |
+          packages=(build/linux/dist/*.rpm)
+          test "${#packages[@]}" -eq 1
+          test -s "${packages[0]}"
+          dnf install -y "./${packages[0]}"
+          bash tools/package-linux.sh --smoke-installed

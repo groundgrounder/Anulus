@@ -1,0 +1,220 @@
+name: CI
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux-rust-and-gtk:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 45
+    env:
+      # The runner mounts a workspace owned by the host user into the container.
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: ${{ github.workspace }}
+    steps:
+      - name: Install GTK build and test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git pkg-config python3 ruby zsh \
+            libgtk-4-dev libadwaita-1-dev librsvg2-common gsettings-desktop-schemas \
+            adwaita-icon-theme hicolor-icon-theme fonts-noto-core fonts-noto-cjk \
+            dbus-x11 xvfb xauth xdotool imagemagick
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.96.1
+        run: |
+          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL https://sh.rustup.rs -o /tmp/anulus-rustup.sh
+          sh /tmp/anulus-rustup.sh -y --profile minimal --default-toolchain 1.96.1 --component rustfmt,clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Check the public tree, macOS copy and packaging
+        run: |
+          python3 -B tools/check-public-tree.py
+          python3 -B tools/check-macos-copy.py
+          python3 -B tools/check-ci-and-packaging.py
+      - name: Check Rust formatting
+        # Use --all after the existing GTK formatting changes land.
+        run: cargo fmt -p anulus-agent -p anulus-core -p anulus-cli -p anulus-diagram -p anulus-ffi -- --check
+      - name: Lint the workspace
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Test with an isolated X11 session
+        run: bash ./tools/test-linux.sh
+
+  macos:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check the toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" -ge 27
+          xcode_version=$(xcodebuild -version)
+          grep -x 'Xcode 27.1' <<< "$xcode_version"
+          swift_version=$(swift --version)
+          grep -E 'Apple Swift version 6\.4([ .(]|$)' <<< "$swift_version"
+      - name: Check, test and build
+        run: |
+          rustc --version
+          cargo --version
+          python3 -B tools/check-public-tree.py
+          python3 -B tools/check-ci-and-packaging.py
+          ./tools/test-macos.sh
+          ./tools/build-macos-app.sh --release
+      - name: Validate and archive the app
+        run: |
+          # These checks cover both executables, the signature and bundled resources.
+          ./tools/package-dmg.sh --skip-build --validate-only
+          ./tools/package-cli.sh --skip-build --validate-only
+          ditto -c -k --keepParent build/Anulus.app build/Anulus-macos.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: anulus-macos-app
+          path: build/Anulus-macos.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  macos-26-compat:
+    runs-on: macos-26
+    needs: macos
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: anulus-macos-app
+      - name: Smoke-test the archived app on macOS 26
+        run: |
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 26
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          ditto -x -k Anulus-macos.zip "$scratch"
+          app="$scratch/Anulus.app"
+          codesign --verify --deep --strict "$app"
+          helper="$app/Contents/Helpers/anulus"
+          main="$app/Contents/MacOS/Anulus"
+          for binary in "$main" "$helper"; do
+            test "$(lipo -archs "$binary")" = arm64
+            build=$(vtool -show-build "$binary")
+            grep -Ex '[[:space:]]*minos 26\.0' <<< "$build"
+          done
+
+          mkdir -p "$scratch"/{home,tmp,data,workspace}
+          cat > "$scratch/config.toml" <<'TOML'
+          [level1]
+          id = "smoke"
+          path = "workspace"
+          TOML
+          export ANULUS_CRASH_REPORTS="$HOME/Library/Logs/DiagnosticReports"
+          export HOME="$scratch/home" TMPDIR="$scratch/tmp" XDG_CONFIG_HOME="$scratch/home/.config"
+          export ANULUS_DATA_DIR="$scratch/data" ANULUS_TEST_BACKGROUND=1
+          "$helper" --help
+          "$helper" check-config "$scratch/config.toml"
+          "$helper" stats "$scratch/config.toml" --format json > "$scratch/stats.json"
+          python3 -B -m json.tool "$scratch/stats.json" >/dev/null
+
+          python3 -B - "$main" "$scratch" <<'PY'
+          import os
+          from pathlib import Path
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          binary, scratch = sys.argv[1:]
+          work = Path(scratch)
+          report_dirs = [
+              Path(os.environ["ANULUS_CRASH_REPORTS"]),
+              Path.home() / "Library/Logs/DiagnosticReports",
+              Path("/Library/Logs/DiagnosticReports"),
+          ]
+
+          def crash_reports():
+              return {p for folder in report_dirs for p in folder.glob("Anulus*.ips")}
+
+          before = crash_reports()
+          log = work / "startup.log"
+          try:
+              with log.open("wb") as stream, subprocess.Popen(
+                  [binary, "--config", str(work / "config.toml")],
+                  cwd=work, stdout=stream, stderr=subprocess.STDOUT,
+              ) as process:
+                  try:
+                      status = process.wait(timeout=4)
+                  except subprocess.TimeoutExpired:
+                      process.terminate()
+                      try:
+                          status = process.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          process.kill()
+                          raise SystemExit("Anulus did not exit after SIGTERM")
+                      if status not in (0, -signal.SIGTERM):
+                          raise SystemExit(f"Anulus exited with status {status} after SIGTERM")
+                  else:
+                      raise SystemExit(f"Anulus exited before the smoke window with status {status}")
+          finally:
+              print(log.read_text(errors="replace"), end="")
+          time.sleep(1)
+          created = crash_reports() - before
+          if created:
+              raise SystemExit(f"New Anulus crash reports: {sorted(created)}")
+          print("Anulus stayed up for 4 seconds and exited after SIGTERM without a crash report")
+          PY
+
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      nix: ${{ steps.paths.outputs.nix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect Nix and workspace manifest changes
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$EVENT" == workflow_dispatch ]] ||
+             ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo nix=true >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$BASE" HEAD -- flake.nix flake.lock Cargo.toml Cargo.lock .github/workflows/ci.yml; then
+            echo nix=false >> "$GITHUB_OUTPUT"
+          else
+            echo nix=true >> "$GITHUB_OUTPUT"
+          fi
+
+  linux-nix:
+    needs: changes
+    if: needs.changes.outputs.nix == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/determinate-nix-action@fd3eb131b9b46cc1dd978a7c0ba3fce79dd7d3eb
+      - run: nix build --no-link .#anulus-cli .#anulus-gtk
