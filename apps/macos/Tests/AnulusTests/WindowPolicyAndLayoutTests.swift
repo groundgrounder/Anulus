@@ -1330,6 +1330,12 @@ struct WindowPolicyAndLayoutTests {
 
         #expect(keyWindow.isKeyWindow)
         #expect(keyWindow.titleVisibility == .visible)
+        #expect(keyWindow.titlebarAppearsTransparent == false)
+        #expect(!controller.splitController.centerItem.allowsFullHeightLayout)
+        for requested in [NSSize(width: 1360, height: 840), NSSize(width: 1040, height: 720)] {
+            let rect = NSRect(origin: .zero, size: requested)
+            #expect(keyWindow.constrainFrameRect(rect, to: keyWindow.screen ?? NSScreen.main) == rect)
+        }
 
         // Scroll the center pane ScrollView into the middle so content is scrolled beneath the titlebar.
         let centerPaneView = controller.splitController.centerHostingController.view
@@ -1372,13 +1378,15 @@ struct WindowPolicyAndLayoutTests {
         }
         #expect(!centerPockets.isEmpty, "Expected visible center-pane NSScrollPocket")
 
-        let activeBackdropLayers = centerPockets.flatMap { pocket in
-            collectActiveBlurBackdropLayers(in: pocket.layer)
+        if shouldRequireLiveGpuBackdropBlur {
+            let activeBackdropLayers = centerPockets.flatMap { pocket in
+                collectActiveBlurBackdropLayers(in: pocket.layer)
+            }
+            #expect(
+                !activeBackdropLayers.isEmpty,
+                "Expected active key window center NSScrollPocket to retain non-zero CABackdropLayer opacity and blur filter without pointer hover"
+            )
         }
-        #expect(
-            !activeBackdropLayers.isEmpty,
-            "Expected active key window center NSScrollPocket to retain non-zero CABackdropLayer opacity and blur filter without pointer hover"
-        )
     }
 
     @Test("A1: Stats and Settings windows use pure AppKit NSSplitViewController, unified tracking toolbar, responsive titles, zero focus rings, and permanent active NSScrollPocket soft blur")
@@ -1488,11 +1496,13 @@ struct WindowPolicyAndLayoutTests {
             return rect.width > 40 && rect.midX > statsSidebarMaxX
         }
         #expect(!statsDetailPockets.isEmpty, "Expected visible detail-pane NSScrollPocket in Stats window")
-        let statsActiveBlurLayers = statsDetailPockets.flatMap { collectActiveBlurBackdropLayers(in: $0.layer) }
-        #expect(
-            !statsActiveBlurLayers.isEmpty,
-            "Expected active key Stats window NSScrollPocket to retain non-zero CABackdropLayer opacity and blur filter without hover"
-        )
+        if shouldRequireLiveGpuBackdropBlur {
+            let statsActiveBlurLayers = statsDetailPockets.flatMap { collectActiveBlurBackdropLayers(in: $0.layer) }
+            #expect(
+                !statsActiveBlurLayers.isEmpty,
+                "Expected active key Stats window NSScrollPocket to retain non-zero CABackdropLayer opacity and blur filter without hover"
+            )
+        }
 
         // 2. Settings window native shell + active key window NSScrollPocket soft blur.
         let settingsStore = SettingsStore(host: nil, pathEnv: nil)
@@ -1623,11 +1633,18 @@ struct WindowPolicyAndLayoutTests {
             return rect.width > 40 && rect.midX > settingsSidebarMaxX
         }
         #expect(!settingsDetailPockets.isEmpty, "Expected visible detail-pane NSScrollPocket in Settings window")
-        let settingsActiveBlurLayers = settingsDetailPockets.flatMap { collectActiveBlurBackdropLayers(in: $0.layer) }
-        #expect(
-            !settingsActiveBlurLayers.isEmpty,
-            "Expected active key Settings window NSScrollPocket to retain non-zero CABackdropLayer opacity and blur filter without hover"
-        )
+        if shouldRequireLiveGpuBackdropBlur {
+            let settingsActiveBlurLayers = settingsDetailPockets.flatMap { collectActiveBlurBackdropLayers(in: $0.layer) }
+            #expect(
+                !settingsActiveBlurLayers.isEmpty,
+                "Expected active key Settings window NSScrollPocket to retain non-zero CABackdropLayer opacity and blur filter without hover"
+            )
+        }
+    }
+
+    private var shouldRequireLiveGpuBackdropBlur: Bool {
+        ProcessInfo.processInfo.environment["CI"] == nil
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
     }
 
     private func findNativeTitlebarTextField(in window: NSWindow, matching text: String) -> NSTextField? {

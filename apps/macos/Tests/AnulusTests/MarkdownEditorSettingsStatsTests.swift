@@ -1839,7 +1839,17 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(statsWindow.minSize.width == StatsWindowController.minimumSize.width)
         #expect(statsWindow.minSize.height <= StatsWindowController.minimumSize.height)
         #expect(statsWindow.minSize.height >= StatsWindowController.minimumSize.height - 80)
-        #expect(statsWindow.contentRect(forFrameRect: statsWindow.frame).size == StatsWindowController.defaultSize)
+        let expectedDefaultSize: NSSize
+        if let visible = statsWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
+            let maxContent = statsWindow.contentRect(forFrameRect: visible).size
+            expectedDefaultSize = NSSize(
+                width: min(StatsWindowController.defaultSize.width, maxContent.width),
+                height: min(StatsWindowController.defaultSize.height, maxContent.height)
+            )
+        } else {
+            expectedDefaultSize = StatsWindowController.defaultSize
+        }
+        #expect(statsWindow.contentRect(forFrameRect: statsWindow.frame).size == expectedDefaultSize)
         #expect(StatsWindowController.defaultSize == NSSize(width: 1040, height: 720))
         #expect(StatsWindowController.minimumSize == NSSize(width: 840, height: 560))
         #expect(statsWindow.level == InspectionWindowPolicy.backgroundWindowLevel)

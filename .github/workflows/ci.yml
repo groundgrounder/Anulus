@@ -20,7 +20,9 @@ defaults:
 jobs:
   linux-rust-and-gtk:
     runs-on: ubuntu-24.04
-    container: debian:trixie
+    container:
+      image: debian:trixie
+      options: --init
     timeout-minutes: 45
     env:
       # The runner mounts a workspace owned by the host user into the container.

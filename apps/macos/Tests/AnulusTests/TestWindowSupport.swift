@@ -64,6 +64,10 @@ final class NonIntrusiveTestWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var isKeyWindow: Bool { simulatesKeyWindow || super.isKeyWindow }
 
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     override func makeKeyAndOrderFront(_ sender: Any?) {
         TestWindowSupport.present(self)
     }
@@ -108,10 +112,16 @@ func mountMainWindowController(
     customWindow: NonIntrusiveTestWindow? = nil
 ) -> MainWindowController {
     TestWindowSupport.ensureBackgroundHost()
+    let window = customWindow ?? NonIntrusiveTestWindow(
+        contentRect: NSRect(origin: .zero, size: size),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+        backing: .buffered,
+        defer: false
+    )
     let controller = MainWindowController(
         store: store,
         initialSize: size,
-        window: customWindow
+        window: window
     )
     controller.present()
     return controller

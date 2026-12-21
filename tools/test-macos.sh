@@ -59,4 +59,4 @@ xcrun xcstringstool compile apps/macos/Localizable.xcstrings \
 swift build --package-path apps/macos -Xswiftc -warnings-as-errors "${ffi_linker_flags[@]}"
 
 run_swift_test_pty \
-  swift test --package-path apps/macos -Xswiftc -warnings-as-errors "${ffi_linker_flags[@]}"
+  swift test --package-path apps/macos --no-parallel -Xswiftc -warnings-as-errors "${ffi_linker_flags[@]}"

@@ -228,7 +228,10 @@ def main():
         == ["debian:trixie", "fedora:43", "registry.fedoraproject.org/fedora:45"],
         "unexpected Linux packaging environments",
     )
-    require(ci["linux-rust-and-gtk"]["container"] == "debian:trixie", "unexpected Linux CI image")
+    require(
+        ci["linux-rust-and-gtk"]["container"] == {"image": "debian:trixie", "options": "--init"},
+        "unexpected Linux CI container",
+    )
     check_packagers(release["publish-release"])
     print(f"PASS: 3 workflows, {external} pinned external actions, 5 shell scripts and 6 release filenames")
 
