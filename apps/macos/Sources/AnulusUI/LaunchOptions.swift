@@ -26,6 +26,7 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case shellInactive = "shell-inactive"
     case shellDiagnostics = "shell-diagnostics"
     case fileTreeMarkdown = "filetree-markdown"
+    case newSessionSheet = "new-session-sheet"
 }
 
 /// Parsed command-line and environment startup options.

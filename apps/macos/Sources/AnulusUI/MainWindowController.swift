@@ -196,11 +196,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard presentedSheetWindow == nil, let sheet = store.activeSheet else { return }
 
         let hosting = NSHostingController(rootView: makeSheetContent(sheet))
-        let fitting = hosting.view.fittingSize
-        let size = NSSize(
-            width: max(360, fitting.width),
-            height: max(220, fitting.height)
-        )
+        hosting.sizingOptions = []
+        let size = Self.sheetContentSize(for: sheet)
         let sheetWindow = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled],
@@ -209,6 +206,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         )
         sheetWindow.isReleasedWhenClosed = false
         sheetWindow.contentViewController = hosting
+        sheetWindow.setContentSize(size)
         sheetWindow.initialFirstResponder = nil
         applyAppearance(to: sheetWindow)
         if InspectionWindowPolicy.isBackground {
@@ -233,6 +231,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self?.handleSheetEnded(id: sheet.id, sheetWindow: sheetWindow)
             }
         }
+        sheetWindow.makeFirstResponder(nil)
+        sheetFocusGuard?.sweepIfNeeded()
     }
 
     private func handleSheetEnded(id: UUID, sheetWindow: NSWindow) {
@@ -247,6 +247,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         store.sheetDidDismiss()
         bridge.request()
+    }
+
+    private static func sheetContentSize(for sheet: AppSheet) -> NSSize {
+        switch sheet.content {
+        case .newSession:
+            return NewSessionSheetView.preferredContentSize
+        case .diagnostics:
+            return NSSize(width: 560, height: 420)
+        }
     }
 
     private func makeSheetContent(_ sheet: AppSheet) -> AnyView {

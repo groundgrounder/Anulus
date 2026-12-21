@@ -123,12 +123,29 @@ public enum SnapshotRunner {
             case .shellScrolled:
                 scrollAllPanesForPocketBlur(in: window)
                 try await Task.sleep(for: .milliseconds(350))
+            case .newSessionSheet:
+                let workspace = store.overview.workspaces.first { $0.id == "workspace-app" }
+                store.presentNewSessionSheet(for: workspace)
+                let deadline = ContinuousClock.now + .seconds(2)
+                while window.attachedSheet == nil && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                try await Task.sleep(for: .milliseconds(450))
+                window.attachedSheet?.makeFirstResponder(nil)
+                try await Task.sleep(for: .milliseconds(150))
             case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .settingsRoutingVerify, .stats, .shellBrowse, .shellIncreasedContrast, .shellNarrow, .shellInactive, .shellDiagnostics, .fileTreeMarkdown:
                 break
             }
         }
 
         try await captureWindowComposite(window: window, to: outputPath)
+        if let activeID = store.activeSheet?.id {
+            store.dismissSheet(id: activeID)
+            let deadline = ContinuousClock.now + .seconds(1)
+            while window.attachedSheet != nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
     }
 
     private static func settingsTabForScene(_ scene: SnapshotScenePreset?) -> SettingsTab? {
@@ -210,20 +227,7 @@ public enum SnapshotRunner {
             throw CocoaError(.fileWriteUnknown)
         }
 
-        let baseImage = try await captureSingleSCWindow(baseWindow)
-        let finalImage: CGImage
-        if let sheet = window.attachedSheet,
-           let sheetWindow = content.windows.first(where: { $0.windowID == CGWindowID(sheet.windowNumber) }) {
-            let sheetImage = try await captureSingleSCWindow(sheetWindow)
-            finalImage = compositeSheet(
-                sheetImage: sheetImage,
-                sheetFrame: sheetWindow.frame,
-                onto: baseImage,
-                baseFrame: baseWindow.frame
-            ) ?? baseImage
-        } else {
-            finalImage = baseImage
-        }
+        let finalImage = try await captureSingleSCWindow(baseWindow)
 
         let outputURL = URL(fileURLWithPath: outputPath)
         try FileManager.default.createDirectory(
@@ -247,42 +251,6 @@ public enum SnapshotRunner {
         config.showsCursor = false
         config.ignoreGlobalClipSingleWindow = true
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-    }
-
-    private static func compositeSheet(
-        sheetImage: CGImage,
-        sheetFrame: CGRect,
-        onto baseImage: CGImage,
-        baseFrame: CGRect
-    ) -> CGImage? {
-        guard baseFrame.width > 0, baseFrame.height > 0 else { return nil }
-        let scaleX = CGFloat(baseImage.width) / baseFrame.width
-        let scaleY = CGFloat(baseImage.height) / baseFrame.height
-        let colorSpace = baseImage.colorSpace ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: baseImage.width,
-            height: baseImage.height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        let fullRect = CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height)
-        ctx.draw(baseImage, in: fullRect)
-        ctx.setFillColor(CGColor(gray: 0, alpha: 0.16))
-        ctx.fill(fullRect)
-
-        let drawRect = CGRect(
-            x: (sheetFrame.minX - baseFrame.minX) * scaleX,
-            y: (baseFrame.maxY - sheetFrame.maxY) * scaleY,
-            width: sheetFrame.width * scaleX,
-            height: sheetFrame.height * scaleY
-        )
-        ctx.draw(sheetImage, in: drawRect)
-        return ctx.makeImage()
     }
 
     /// Populates a clean, secret-free offline showcase scene for deterministic Retina visual verification.
@@ -981,7 +949,7 @@ public enum SnapshotRunner {
             )
             try? externalEdit.write(to: busFile, atomically: true, encoding: .utf8)
             _ = await store.inspector.checkForExternalChanges()
-        case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .settingsRoutingVerify, .stats:
+        case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .settingsRoutingVerify, .stats, .newSessionSheet:
             store.selectSession("sess-l2")
             if scene == .l2, let session = store.activeSession {
                 session.applyEvent(.planUpdated(turnId: 1, explanation: nil, entries: [

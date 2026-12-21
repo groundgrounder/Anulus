@@ -799,6 +799,8 @@ private struct HistoryPopoverRow: View {
 
 /// Native modal sheet for creating a new session under any workspace.
 public struct NewSessionSheetView: View {
+    public static let preferredContentSize = NSSize(width: 432, height: 326)
+
     @State private var draft: NewSessionDraft
     let engines: [String]
     let onCancel: () -> Void
@@ -890,7 +892,10 @@ public struct NewSessionSheetView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 432)
+        .frame(
+            width: Self.preferredContentSize.width,
+            height: Self.preferredContentSize.height
+        )
         .onChange(of: engines) {
             if !engines.contains(draft.engine) {
                 draft.engine = engines.first ?? ""

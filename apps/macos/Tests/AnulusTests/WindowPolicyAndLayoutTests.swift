@@ -145,6 +145,10 @@ struct WindowPolicyAndLayoutTests {
             LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=filetree-markdown"], environment: [:], homeDir: home).inspectScene
                 == .fileTreeMarkdown
         )
+        #expect(
+            LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=new-session-sheet"], environment: [:], homeDir: home).inspectScene
+                == .newSessionSheet
+        )
     }
 
     @Test("LoginShellEnvironment parses sentinel block ignoring noisy shell output")
@@ -868,6 +872,122 @@ struct WindowPolicyAndLayoutTests {
         #expect(!controller.windowShouldClose(window))
         #expect(statusBar.state.isHiddenToMenuBar)
         #expect(statusBar.state.activationPolicy == .accessory)
+    }
+
+    @Test("Native new-session and diagnostics sheets retain explicit heights, visible forms, and no initial focus ring")
+    func nativeSheetsPreserveHeightAndVisibleForm() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let app = AppStore()
+        defer { app.shutdown() }
+        app.isLoading = false
+        let workspace = WorkspaceOverviewInfo(id: "workspace-app", path: "/tmp", role: .l2Interactive, parent: nil)
+        var overview = AppStore.emptyOverview
+        overview.workspaces = [workspace]
+        overview.diagnostics = [
+            "config.watch": "Fallback polling active",
+            "mcp.transport": "Retrying local helper socket",
+        ]
+        app.choices = HostChoicesInfo(profiles: ["general"], engines: ["codex", "claude"])
+        app.applyOverview(overview)
+
+        let controller = mountMainWindowController(store: app, size: NSSize(width: 1200, height: 760))
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
+        await pumpTestWindow(window)
+
+        // 1. New Session native AppKit sheet.
+        app.presentNewSessionSheet(for: workspace)
+        let newSessionSheet = try await waitForNativeSheet(in: window)
+        await pumpTestWindow(newSessionSheet)
+        await pumpTestWindow(window)
+
+        let hosting = try #require(newSessionSheet.contentViewController as? NSHostingController<AnyView>)
+        #expect(hosting.sizingOptions == [])
+        #expect(newSessionSheet.contentLayoutRect.width >= 420)
+        #expect(newSessionSheet.contentLayoutRect.height >= 320)
+
+        let contentView = try #require(newSessionSheet.contentView)
+        contentView.layoutSubtreeIfNeeded()
+        newSessionSheet.layoutIfNeeded()
+        let formScrollView = try #require(findAppKitView(NSScrollView.self, in: contentView))
+        let formRect = formScrollView.convert(formScrollView.bounds, to: nil)
+        #expect(formRect.height >= 180, "Expected grouped form height >= 180pt, measured \(formRect.height)pt")
+        if let documentView = formScrollView.documentView {
+            #expect(
+                documentView.bounds.height <= formScrollView.bounds.height + 1.0,
+                "Expected grouped form to fit without scrolling: doc=\(documentView.bounds.height)pt scroll=\(formScrollView.bounds.height)pt"
+            )
+        }
+
+        // Collect unique rendered button rects outside the grouped form (close in header; cancel & create in footer).
+        var uniqueButtonRects: [NSRect] = []
+        for view in contentView.subviews where !view.isHidden && view.alphaValue > 0.01 {
+            if formScrollView.isDescendant(of: view) || view.isDescendant(of: formScrollView) {
+                continue
+            }
+            let rect = view.convert(view.bounds, to: nil)
+            guard rect.width > 0, rect.height > 0 else { continue }
+            if !uniqueButtonRects.contains(where: { $0.equalTo(rect) }) {
+                uniqueButtonRects.append(rect)
+            }
+        }
+        let headerButtons = uniqueButtonRects.filter { $0.minY >= formRect.maxY - 1 }
+        let footerButtons = uniqueButtonRects.filter { $0.maxY <= formRect.minY + 1 }
+            .sorted { $0.minX < $1.minX }
+        #expect(headerButtons.count == 1, "Expected 1 header close button, found \(headerButtons)")
+        #expect(footerButtons.count == 2, "Expected 2 footer action buttons (cancel/create), found \(footerButtons)")
+        if let closeRect = headerButtons.first, footerButtons.count == 2 {
+            let cancelRect = footerButtons[0]
+            let createRect = footerButtons[1]
+            #expect(!cancelRect.intersects(createRect))
+            #expect(!closeRect.intersects(cancelRect))
+            #expect(!closeRect.intersects(createRect))
+            #expect(!closeRect.intersects(formRect))
+            #expect(!cancelRect.intersects(formRect))
+            #expect(!createRect.intersects(formRect))
+        }
+
+        // Initial focus stays cleared (no focus ring on chrome controls or inputs).
+        #expect(
+            newSessionSheet.firstResponder == nil || newSessionSheet.firstResponder === newSessionSheet,
+            "Unexpected initial firstResponder on newSessionSheet: \(String(describing: newSessionSheet.firstResponder))"
+        )
+
+        if let id = app.activeSheet?.id {
+            app.dismissSheet(id: id)
+        }
+        try await waitForSheetDismissal(in: window, store: app)
+
+        // 2. Diagnostics native AppKit sheet.
+        app.openDiagnosticsSheet()
+        let diagnosticsSheet = try await waitForNativeSheet(in: window)
+        await pumpTestWindow(diagnosticsSheet)
+        await pumpTestWindow(window)
+
+        let diagHosting = try #require(diagnosticsSheet.contentViewController as? NSHostingController<AnyView>)
+        #expect(diagHosting.sizingOptions == [])
+        #expect(diagnosticsSheet.contentLayoutRect.width >= 540)
+        #expect(diagnosticsSheet.contentLayoutRect.height >= 400)
+        #expect(
+            diagnosticsSheet.firstResponder == nil || diagnosticsSheet.firstResponder === diagnosticsSheet,
+            "Unexpected initial firstResponder on diagnosticsSheet: \(String(describing: diagnosticsSheet.firstResponder))"
+        )
+
+        if let diagID = app.activeSheet?.id {
+            app.dismissSheet(id: diagID)
+        }
+        try await waitForSheetDismissal(in: window, store: app)
+    }
+
+    private func waitForSheetDismissal(in window: NSWindow, store: AppStore) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
+            if window.attachedSheet == nil && store.activeSheet == nil && store.dismissingSheet == nil {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        Issue.record("Timed out waiting for sheet dismissal")
     }
 }
 
