@@ -1444,11 +1444,12 @@ struct WindowPolicyAndLayoutTests {
         #expect(collectAppKitViews(NSVisualEffectView.self, in: statsSplit.sidebarHostingController.view).isEmpty)
         #expect(collectAppKitViews(NSVisualEffectView.self, in: statsSplit.detailHostingController.view).isEmpty)
 
-        // Responsive window.title & zero focus ring across all 5 modules.
+        // Responsive window.title, window.subtitle & zero focus ring across all 5 modules.
         for section in StatsSection.allCases {
             statsStore.selectedSection = section
             await pumpTestWindow(statsKeyWindow)
             #expect(statsKeyWindow.title == section.title)
+            #expect(statsKeyWindow.subtitle == StatsWindowController.filterSubtitle(for: statsStore))
             #expect(!statsFocusGuard.isGuardedChromeControl(statsKeyWindow.firstResponder, of: statsKeyWindow))
         }
 

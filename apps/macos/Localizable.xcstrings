@@ -2507,6 +2507,18 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "主机" } }
       }
     },
+    "stats.filter.menu": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Filter" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "筛选" } }
+      }
+    },
+    "stats.filter.reset": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reset Filters" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重置筛选" } }
+      }
+    },
     "stats.filter.workspace": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Workspace" } },
@@ -2785,25 +2797,25 @@
     },
     "stats.range.15d": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "15d" } },
+        "en": { "stringUnit": { "state": "translated", "value": "15 Days" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "近 15 天" } }
       }
     },
     "stats.range.30d": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "30d" } },
+        "en": { "stringUnit": { "state": "translated", "value": "30 Days" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "近 30 天" } }
       }
     },
     "stats.range.7d": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "7d" } },
+        "en": { "stringUnit": { "state": "translated", "value": "7 Days" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "近 7 天" } }
       }
     },
     "stats.range.all": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "All" } },
+        "en": { "stringUnit": { "state": "translated", "value": "All Time" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "全部" } }
       }
     },

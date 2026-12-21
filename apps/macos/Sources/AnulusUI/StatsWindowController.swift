@@ -4,8 +4,8 @@ import SwiftUI
 
 /// Owns the native non-modal independent Run Statistics `NSWindow` for an `AppStore`.
 /// Directly hosts `StatsSplitViewController` as `window.contentViewController` with a unified
-/// AppKit toolbar (`StatsToolbarController`), full-height Liquid Glass sidebar, responsive
-/// `window.title`, unified toolbar minimum-size compensation, and a single `ChromeFocusGuard`.
+/// pure-icon AppKit toolbar (`StatsToolbarController`), full-height Liquid Glass sidebar, responsive
+/// `window.title` / `window.subtitle`, unified toolbar minimum-size compensation, and a single `ChromeFocusGuard`.
 @MainActor
 public final class StatsWindowController: NSObject, NSWindowDelegate {
     public nonisolated static let defaultSize = NSSize(width: 1040, height: 720)
@@ -220,11 +220,6 @@ public final class StatsWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - NSWindowDelegate
 
-    public func windowDidResize(_ notification: Notification) {
-        guard let window else { return }
-        splitController?.toolbarController.updateAdaptiveWidths(forWindowWidth: window.frame.width)
-    }
-
     public func windowWillClose(_ notification: Notification) {
         guard !isClosingProgrammatically else { return }
         let closing = windowState.store
@@ -247,10 +242,29 @@ public final class StatsWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Builds the native `window.subtitle` string summarizing the active filter scope.
+    public static func filterSubtitle(for store: StatsStore?) -> String {
+        guard let store else {
+            return StatsTimeRange.all.title
+        }
+        var parts: [String] = [store.selectedTimeRange.title]
+        if let workspace = store.selectedWorkspace, !workspace.isEmpty {
+            parts.append(workspace)
+        }
+        if let host = store.selectedHost, !host.isEmpty {
+            parts.append(host)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private func syncWindowTitle(on window: NSWindow) {
         let nextTitle = windowState.store?.selectedSection.title ?? L10n.string("stats.title")
         if window.title != nextTitle {
             window.title = nextTitle
+        }
+        let nextSubtitle = Self.filterSubtitle(for: windowState.store)
+        if window.subtitle != nextSubtitle {
+            window.subtitle = nextSubtitle
         }
     }
 

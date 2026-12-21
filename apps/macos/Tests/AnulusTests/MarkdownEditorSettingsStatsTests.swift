@@ -1921,7 +1921,7 @@ struct MarkdownEditorSettingsStatsTests {
         }
     }
 
-    @Test("A2: Stats native toolbar controls bidirectionally sync with StatsStore and fit cleanly at 840x560 in zh-Hans and en")
+    @Test("A1/A2: Stats pure-icon 3-button toolbar, sectioned filter menu, prominent active state, single-reload reset, window.subtitle, and narrow 840x560 fit")
     func a2StatsToolbarBidirectionalSyncAndNarrow840Fit() async throws {
         TestWindowSupport.ensureBackgroundHost()
         L10n.configure(language: "zh-Hans")
@@ -1943,6 +1943,8 @@ struct MarkdownEditorSettingsStatsTests {
         let window = try #require(controller.window)
         let split = try #require(controller.splitController)
         let toolbarCtrl = try #require(controller.toolbarController)
+        let focusGuard = try #require(controller.focusGuard)
+        let toolbar = try #require(window.toolbar)
 
         try await waitUntilAsync(timeout: .seconds(5)) {
             !recordedFilters.withLock { $0 }.isEmpty && store.report != nil && !store.isLoading
@@ -1950,61 +1952,153 @@ struct MarkdownEditorSettingsStatsTests {
         await pumpTestWindow(window)
         await pumpTestWindow(window)
 
-        let timeRangeControl = try #require(toolbarCtrl.timeRangeControl)
-        let workspacePopUp = try #require(toolbarCtrl.workspacePopUp)
-        let hostPopUp = try #require(toolbarCtrl.hostPopUp)
+        // A1: Exact toolbar item membership — strictly 3 pure-icon buttons with zero text capsules.
+        let expectedIDs: [NSToolbarItem.Identifier] = [
+            .sidebarTrackingSeparator,
+            .flexibleSpace,
+            StatsToolbarController.ItemID.filterMenu,
+            StatsToolbarController.ItemID.refresh,
+            StatsToolbarController.ItemID.exportMenu,
+        ]
+        #expect(toolbar.items.map(\.itemIdentifier) == expectedIDs)
+        #expect(toolbar.displayMode == .iconOnly)
+
+        let filterMenuItem = try #require(toolbarCtrl.filterMenuItem)
         let refreshButton = try #require(toolbarCtrl.refreshButton)
+        let refreshItem = try #require(toolbarCtrl.refreshItem)
         let exportMenuItem = try #require(toolbarCtrl.exportMenuItem)
 
-        // All interactive toolbar controls refuse first responder.
-        #expect(timeRangeControl.refusesFirstResponder && !timeRangeControl.acceptsFirstResponder)
-        #expect(workspacePopUp.refusesFirstResponder && !workspacePopUp.acceptsFirstResponder)
-        #expect(hostPopUp.refusesFirstResponder && !hostPopUp.acceptsFirstResponder)
+        #expect(filterMenuItem.isBordered && !filterMenuItem.isNavigational && !filterMenuItem.showsIndicator)
+        #expect(filterMenuItem.image?.isTemplate == true)
+        #expect(refreshItem.isBordered && !refreshItem.isNavigational)
+        #expect(refreshButton.bezelStyle == .toolbar && refreshButton.isBordered)
+        #expect(refreshButton.imagePosition == .imageOnly)
         #expect(refreshButton.refusesFirstResponder && !refreshButton.acceptsFirstResponder)
-        #expect(timeRangeControl.segmentCount == 4)
+        #expect(exportMenuItem.isBordered && !exportMenuItem.isNavigational && !exportMenuItem.showsIndicator)
+        #expect(exportMenuItem.image?.isTemplate == true)
 
-        // 1. Clicking time range segment updates StatsStore and triggers reload with startRfc3339.
+        // Zero NSSegmentedControl or NSPopUpButton text capsule controls mounted in the toolbar.
+        for item in toolbar.items {
+            #expect(!(item.view is NSSegmentedControl))
+            #expect(!(item.view is NSPopUpButton))
+        }
+        let segmentedControls = collectAppKitViews(NSSegmentedControl.self, in: window.contentView?.superview)
+        #expect(segmentedControls.isEmpty)
+        let titlebarPopUpsWithText = collectAppKitViews(NSPopUpButton.self, in: window.contentView?.superview) { popup in
+            !(popup.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        #expect(titlebarPopUpsWithText.isEmpty)
+        #expect(!focusGuard.isGuardedChromeControl(window.firstResponder, of: window))
+        #expect(!focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
+
+        // Helper to locate filter menu entries cleanly.
+        func filterItems() -> [NSMenuItem] { filterMenuItem.menu.items }
+        func sectionHeaders() -> [NSMenuItem] { filterItems().filter(\.isSectionHeader) }
+        func resetMenuItem() throws -> NSMenuItem {
+            try #require(filterItems().last { !$0.isSeparatorItem && !$0.isSectionHeader })
+        }
+
+        // A2: Default all-time state — window.subtitle, plain style, section headers, checkmarks, disabled reset.
+        #expect(window.title == StatsSection.overview.title)
+        #expect(window.subtitle == "全部")
+        #expect(StatsWindowController.filterSubtitle(for: store) == "全部")
+        #expect(!toolbarCtrl.hasActiveFilters)
+        #expect(filterMenuItem.style == .plain)
+        #expect(filterMenuItem.toolTip == L10n.string("stats.filter.menu"))
+        #expect(filterItems().allSatisfy { !$0.hasSubmenu })
+        #expect(sectionHeaders().map(\.title) == ["时间窗", "工作区", "主机"])
+        let rangeItemsZh = filterItems().filter { $0.representedObject is StatsTimeRange }
+        #expect(rangeItemsZh.map(\.title) == ["近 7 天", "近 15 天", "近 30 天", "全部"])
+        #expect(rangeItemsZh.filter { $0.state == .on }.map(\.title) == ["全部"])
+        #expect(try resetMenuItem().title == "重置筛选")
+        #expect(try !resetMenuItem().isEnabled)
+
+        // 1. Selecting time range from filter menu updates store, checkmarks, subtitle, prominent style, and reloads.
         let beforeRangeCount = recordedFilters.withLock { $0 }.count
-        timeRangeControl.selectedSegment = 0 // last7Days
-        #expect(timeRangeControl.sendAction(timeRangeControl.action, to: timeRangeControl.target))
+        let item7d = try #require(filterItems().first { ($0.representedObject as? StatsTimeRange) == .last7Days })
+        let rangeAction = try #require(item7d.action)
+        #expect(NSApp.sendAction(rangeAction, to: item7d.target, from: item7d))
         #expect(store.selectedTimeRange == .last7Days)
+        #expect(window.subtitle == "近 7 天")
+        #expect(toolbarCtrl.hasActiveFilters)
+        #expect(filterMenuItem.style == .prominent)
+        #expect(filterMenuItem.toolTip?.contains("近 7 天") == true)
+        #expect(try resetMenuItem().isEnabled)
+        #expect(filterItems().first { ($0.representedObject as? StatsTimeRange) == .last7Days }?.state == .on)
+        #expect(filterItems().first { ($0.representedObject as? StatsTimeRange) == .all }?.state == .off)
         try await waitUntilAsync(timeout: .seconds(5)) {
-            recordedFilters.withLock { $0 }.count > beforeRangeCount
+            recordedFilters.withLock { $0 }.count == beforeRangeCount + 1
         }
         #expect(recordedFilters.withLock { $0 }.last?.startRfc3339 != nil)
 
-        // Programmatic store mutation syncs back to segmented control.
+        // Programmatic store mutation syncs back to filter menu checkmarks & window.subtitle.
         store.selectedTimeRange = .last30Days
         await pumpTestWindow(window)
-        #expect(timeRangeControl.selectedSegment == 2)
+        #expect(window.subtitle == "近 30 天")
+        #expect(filterItems().first { ($0.representedObject as? StatsTimeRange) == .last30Days }?.state == .on)
 
-        // 2. Selecting workspace updates StatsStore and triggers reload with workspace filter.
+        // 2. Selecting workspace updates store, subtitle concatenation, checkmarks, and triggers reload.
         let beforeWsCount = recordedFilters.withLock { $0 }.count
-        let wsIndex = try #require(workspacePopUp.itemArray.firstIndex { ($0.representedObject as? String) == "example-app" })
-        workspacePopUp.selectItem(at: wsIndex)
-        #expect(workspacePopUp.sendAction(workspacePopUp.action, to: workspacePopUp.target))
+        let wsItem = try #require(filterItems().first {
+            ($0.representedObject as? String) == "example-app" && $0.title == "example-app"
+        })
+        #expect(NSApp.sendAction(try #require(wsItem.action), to: wsItem.target, from: wsItem))
         #expect(store.selectedWorkspace == "example-app")
+        #expect(window.subtitle == "近 30 天 · example-app")
+        #expect(filterMenuItem.style == .prominent)
+        #expect(filterMenuItem.toolTip?.contains("近 30 天 · example-app") == true)
+        #expect(filterItems().first { $0.title == "example-app" }?.state == .on)
+        #expect(filterItems().first { $0.title == "全部工作区" }?.state == .off)
         try await waitUntilAsync(timeout: .seconds(5)) {
-            recordedFilters.withLock { $0 }.count > beforeWsCount
+            recordedFilters.withLock { $0 }.count == beforeWsCount + 1
         }
         #expect(recordedFilters.withLock { $0 }.last?.workspace == "example-app")
 
-        // 3. Selecting host updates StatsStore and triggers reload with host filter.
+        // 3. Selecting host updates store, 3-part subtitle, checkmarks, and triggers reload.
         let beforeHostCount = recordedFilters.withLock { $0 }.count
-        let hostIndex = try #require(hostPopUp.itemArray.firstIndex { ($0.representedObject as? String) == "workstation-b" })
-        hostPopUp.selectItem(at: hostIndex)
-        #expect(hostPopUp.sendAction(hostPopUp.action, to: hostPopUp.target))
+        let hostItem = try #require(filterItems().first {
+            ($0.representedObject as? String) == "workstation-b" && $0.title == "workstation-b"
+        })
+        #expect(NSApp.sendAction(try #require(hostItem.action), to: hostItem.target, from: hostItem))
         #expect(store.selectedHost == "workstation-b")
+        #expect(window.subtitle == "近 30 天 · example-app · workstation-b")
+        #expect(filterMenuItem.style == .prominent)
+        #expect(filterItems().first { $0.title == "workstation-b" }?.state == .on)
+        #expect(filterItems().first { $0.title == "全部主机" }?.state == .off)
         try await waitUntilAsync(timeout: .seconds(5)) {
-            recordedFilters.withLock { $0 }.count > beforeHostCount
+            recordedFilters.withLock { $0 }.count == beforeHostCount + 1
         }
         #expect(recordedFilters.withLock { $0 }.last?.hostFilter == "workstation-b")
 
-        // 4. Refresh disables while loading; Export disables when loading or report == nil, and supports JSON/CSV/Markdown.
+        // 4. Reset Filters restores all 3 dimensions at once and triggers exactly 1 reload().
+        let beforeResetCount = recordedFilters.withLock { $0 }.count
+        let resetItem = try resetMenuItem()
+        #expect(resetItem.isEnabled)
+        #expect(NSApp.sendAction(try #require(resetItem.action), to: resetItem.target, from: resetItem))
+        #expect(store.selectedTimeRange == .all)
+        #expect(store.selectedWorkspace == nil)
+        #expect(store.selectedHost == nil)
+        #expect(window.subtitle == "全部")
+        #expect(!toolbarCtrl.hasActiveFilters)
+        #expect(filterMenuItem.style == .plain)
+        #expect(filterMenuItem.toolTip == L10n.string("stats.filter.menu"))
+        #expect(try !resetMenuItem().isEnabled)
+        try await waitUntilAsync(timeout: .seconds(5)) {
+            recordedFilters.withLock { $0 }.count >= beforeResetCount + 1 && !store.isLoading
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(recordedFilters.withLock { $0 }.count == beforeResetCount + 1)
+        let resetFilter = try #require(recordedFilters.withLock { $0 }.last)
+        #expect(resetFilter.workspace == nil)
+        #expect(resetFilter.hostFilter == nil)
+        #expect(resetFilter.startRfc3339 == nil)
+        #expect(!focusGuard.isGuardedChromeControl(window.firstResponder, of: window))
+
+        // 5. Refresh disables while loading; Export disables when loading or report == nil, and supports JSON/CSV/Markdown.
         store.isLoading = true
         await pumpTestWindow(window)
         #expect(!refreshButton.isEnabled)
-        #expect(toolbarCtrl.refreshItem?.isEnabled == false)
+        #expect(refreshItem.isEnabled == false)
         #expect(!exportMenuItem.isEnabled)
 
         store.isLoading = false
@@ -2030,262 +2124,99 @@ struct MarkdownEditorSettingsStatsTests {
         }
         #expect(exportedFormats == [.json, .csv, .markdown])
 
-        // 5. Minimum window size (840x560) keeps every detail toolbar control inside detail bounds
-        // with zero overlap, zero overflow, zero segment truncation, and single-line pop-up labels
-        // under real `L10n.configure(language:)` environments ("zh-Hans" and "en").
-        // Keep the temporary `"en"` switch strictly synchronous on `@MainActor` (no `await` while
-        // global `L10n` is `"en"`) so concurrent `@MainActor` suites never observe a flipped locale.
-        store.selectedWorkspace = nil
-        store.selectedHost = nil
-        store.selectedSection = .overview
-        window.setContentSize(StatsWindowController.minimumSize)
-        await pumpTestWindow(window)
+        // 6. Verify 1040x720 and 840x560 layout invariants in both zh-Hans and en (including ultra-long
+        // workspace/host names): all 3 pure-icon buttons stay in toolbar.visibleItems, sit right of
+        // the sidebar seam inside window bounds without overlap, and never trap focus.
+        let longWorkspace = "extremely-long-custom-workspace-name-for-narrow-toolbar-verification"
+        let longHost = "continuous-integration-build-host-for-macos-statistics-verification"
+        let sizes: [(String, NSSize)] = [
+            ("default-1040x720", StatsWindowController.defaultSize),
+            ("narrow-840x560", StatsWindowController.minimumSize),
+        ]
+
+        func toolbarButtonRectsInWindow() -> [NSRect] {
+            let toolbarViewers = collectAppKitViews(NSView.self, in: window.contentView?.superview) { view in
+                let name = NSStringFromClass(type(of: view))
+                guard name.contains("NSToolbarItemViewer"), !view.isHidden else { return false }
+                let rect = view.convert(view.bounds, to: nil)
+                return rect.width >= 24 && rect.width <= 64 && rect.height >= 24
+            }
+            return toolbarViewers
+                .map { $0.convert($0.bounds, to: nil) }
+                .sorted { $0.minX < $1.minX }
+        }
+
         for lang in ["zh-Hans", "en"] {
             L10n.configure(language: lang)
             defer { L10n.configure(language: "zh-Hans") }
+
+            // Check English / Chinese full time-range labels & filterSubtitle contract.
+            store.selectedTimeRange = .all
             store.selectedWorkspace = nil
             store.selectedHost = nil
-            window.title = StatsSection.overview.title
-            window.setContentSize(StatsWindowController.minimumSize)
             toolbarCtrl.syncItems()
-            window.layoutIfNeeded()
-            window.displayIfNeeded()
+            window.title = StatsSection.overview.title
+            window.subtitle = StatsWindowController.filterSubtitle(for: store)
 
-            let sidebarMaxX = split.splitView.arrangedSubviews[0].convert(
-                split.splitView.arrangedSubviews[0].bounds, to: nil
-            ).maxX
-            let windowMaxX = window.frame.width
-            let visibleIDs = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier) ?? [])
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.timeRange), "timeRange overflowed in \(lang)")
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.workspaceFilter), "workspaceFilter overflowed in \(lang)")
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.hostFilter), "hostFilter overflowed in \(lang)")
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.refresh), "refresh overflowed in \(lang)")
-            #expect(visibleIDs.contains(StatsToolbarController.ItemID.exportMenu), "exportMenu overflowed in \(lang)")
-
-            let controls: [(String, NSView)] = [
-                ("timeRange", timeRangeControl),
-                ("workspace", workspacePopUp),
-                ("host", hostPopUp),
-                ("refresh", refreshButton),
-            ]
-            let rects: [(String, NSRect)] = controls.map { name, view in
-                #expect(view.window === window, "\(name) detached/overflowed from window in \(lang)")
-                return (name, view.convert(view.bounds, to: nil))
-            }
-            for (name, rect) in rects {
-                #expect(rect.width > 0 && rect.height > 0, "Zero-size toolbar control \(name) in \(lang)")
-                #expect(rect.minX >= sidebarMaxX - 1, "\(name) crosses sidebar seam in \(lang): minX=\(rect.minX) sidebarMaxX=\(sidebarMaxX)")
-                #expect(rect.maxX <= windowMaxX + 1, "\(name) overflows window width in \(lang): maxX=\(rect.maxX) winW=\(windowMaxX)")
-            }
-            for idx in 1..<rects.count {
-                let prev = rects[idx - 1]
-                let curr = rects[idx]
+            if lang == "en" {
+                #expect(sectionHeaders().map(\.title) == ["Time Range", "Workspace", "Host"])
                 #expect(
-                    prev.1.maxX <= curr.1.minX + 1,
-                    "Toolbar overlap in \(lang) between \(prev.0) (\(prev.1.maxX)) and \(curr.0) (\(curr.1.minX))"
+                    filterItems().filter { $0.representedObject is StatsTimeRange }.map(\.title)
+                        == ["7 Days", "15 Days", "30 Days", "All Time"]
                 )
+                #expect(try resetMenuItem().title == "Reset Filters")
+                #expect(window.subtitle == "All Time")
+            } else {
+                #expect(window.subtitle == "全部")
             }
 
-            // Assert real font-metric non-truncation for every time-range segment.
-            let segFont = try #require(timeRangeControl.font)
-            let expectedLabels = StatsTimeRange.allCases.map(\.title)
-            let measuredSegTextWidths = expectedLabels.enumerated().map { idx, expected in
-                #expect(timeRangeControl.label(forSegment: idx) == expected, "Segment \(idx) mismatch in \(lang)")
-                return ceil((expected as NSString).size(withAttributes: [.font: segFont]).width)
-            }
-            let segFrameWidth = timeRangeControl.frame.width
-            let totalMeasuredText = measuredSegTextWidths.reduce(0, +)
-            // Every segment needs its full text width plus at least 14 pt Liquid Glass capsule inset.
-            #expect(
-                segFrameWidth >= totalMeasuredText + CGFloat(expectedLabels.count) * 14,
-                "timeRange too narrow for zero-truncation segments in \(lang): frameW=\(segFrameWidth) textSum=\(totalMeasuredText)"
-            )
-            let extraPerSegment = (segFrameWidth - totalMeasuredText) / CGFloat(expectedLabels.count)
-            for (idx, textW) in measuredSegTextWidths.enumerated() {
-                let explicitW = timeRangeControl.width(forSegment: idx)
-                let effectiveW = explicitW > 0 ? explicitW : (textW + extraPerSegment)
-                #expect(
-                    effectiveW >= textW + 14,
-                    "Segment \(idx) ('\(expectedLabels[idx])') truncated in \(lang): effectiveW=\(effectiveW) textW=\(textW)"
-                )
-            }
+            for (sizeLabel, size) in sizes {
+                for filtered in [false, true] {
+                    store.selectedTimeRange = filtered ? .last7Days : .all
+                    store.selectedWorkspace = filtered ? longWorkspace : nil
+                    store.selectedHost = filtered ? longHost : nil
+                    window.setContentSize(size)
+                    window.title = StatsSection.overview.title
+                    window.subtitle = StatsWindowController.filterSubtitle(for: store)
+                    toolbarCtrl.syncItems()
+                    window.layoutIfNeeded()
+                    window.displayIfNeeded()
 
-            // Helper verifying both AppKit cell geometry and rendered bitmap pixel height stay strictly
-            // single-line (never wrapping onto two lines inside the 36 pt toolbar capsule).
-            func renderedTextInkHeightPt(of popup: NSPopUpButton) -> Double {
-                popup.layoutSubtreeIfNeeded()
-                let bounds = popup.bounds
-                guard bounds.width >= 16, bounds.height >= 16,
-                      let rep = popup.bitmapImageRepForCachingDisplay(in: bounds) else {
-                    return 0
-                }
-                popup.cacheDisplay(in: bounds, to: rep)
-                let width = rep.pixelsWide
-                let height = rep.pixelsHigh
-                let xStart = Int(Double(width) * 0.10)
-                let xEnd = Int(Double(width) * 0.68)
-                let yStart = Int(Double(height) * 0.08)
-                let yEnd = Int(Double(height) * 0.92)
-                var minY = height
-                var maxY = -1
-                for y in yStart..<yEnd {
-                    var darkCount = 0
-                    for x in xStart..<xEnd {
-                        if let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
-                            let lum = 0.299 * color.redComponent
-                                + 0.587 * color.greenComponent
-                                + 0.114 * color.blueComponent
-                            if color.alphaComponent > 0.18 && lum < 0.78 {
-                                darkCount += 1
-                            }
-                        }
+                    if filtered {
+                        let expectedRange = lang == "en" ? "7 Days" : "近 7 天"
+                        #expect(window.subtitle == "\(expectedRange) · \(longWorkspace) · \(longHost)")
+                        #expect(filterMenuItem.style == .prominent)
+                    } else {
+                        #expect(filterMenuItem.style == .plain)
                     }
-                    if darkCount >= 2 {
-                        minY = min(minY, y)
-                        maxY = max(maxY, y)
+
+                    let visibleIDs = Set(toolbar.visibleItems?.map(\.itemIdentifier) ?? [])
+                    #expect(visibleIDs.contains(StatsToolbarController.ItemID.filterMenu), "filterMenu overflowed in \(lang) \(sizeLabel)")
+                    #expect(visibleIDs.contains(StatsToolbarController.ItemID.refresh), "refresh overflowed in \(lang) \(sizeLabel)")
+                    #expect(visibleIDs.contains(StatsToolbarController.ItemID.exportMenu), "exportMenu overflowed in \(lang) \(sizeLabel)")
+
+                    let sidebarMaxX = split.splitView.arrangedSubviews[0].convert(
+                        split.splitView.arrangedSubviews[0].bounds, to: nil
+                    ).maxX
+                    let windowMaxX = window.frame.width
+                    let refreshRect = refreshButton.convert(refreshButton.bounds, to: nil)
+                    #expect(refreshRect.minX >= sidebarMaxX - 1, "refresh crosses sidebar seam in \(lang) \(sizeLabel)")
+                    #expect(refreshRect.maxX <= windowMaxX + 1, "refresh overflows window in \(lang) \(sizeLabel)")
+
+                    let viewerRects = toolbarButtonRectsInWindow().filter { $0.minX >= sidebarMaxX - 1 }
+                    #expect(viewerRects.count == 3, "Expected 3 visible pure-icon toolbar buttons right of sidebar in \(lang) \(sizeLabel), got \(viewerRects)")
+                    for rect in viewerRects {
+                        #expect(rect.minX >= sidebarMaxX - 1, "Button crosses sidebar seam in \(lang) \(sizeLabel): \(rect)")
+                        #expect(rect.maxX <= windowMaxX + 1, "Button overflows window in \(lang) \(sizeLabel): \(rect)")
                     }
+                    for idx in 1..<viewerRects.count {
+                        #expect(
+                            viewerRects[idx - 1].maxX <= viewerRects[idx].minX + 1,
+                            "Toolbar button overlap in \(lang) \(sizeLabel): \(viewerRects[idx - 1]) vs \(viewerRects[idx])"
+                        )
+                    }
+                    #expect(!focusGuard.isGuardedChromeControl(window.firstResponder, of: window))
                 }
-                let scale = bounds.height > 0 ? Double(height) / Double(bounds.height) : 1.0
-                return maxY >= minY ? Double(maxY - minY + 1) / scale : 0
-            }
-
-            func assertSingleLinePopup(
-                _ popup: NSPopUpButton,
-                toolbarItem: NSToolbarItem?,
-                name: String,
-                expectedFullTitle: String,
-                expectTruncated: Bool,
-                scenario: String
-            ) throws {
-                #expect(popup.selectedItem?.title == expectedFullTitle, "\(name) selectedItem mismatch (\(scenario), \(lang))")
-                #expect(popup.titleOfSelectedItem == expectedFullTitle, "\(name) titleOfSelectedItem mismatch (\(scenario), \(lang))")
-                #expect(
-                    popup.menu?.items.contains { $0.title == expectedFullTitle } == true,
-                    "\(name) dropdown menu must preserve full title (\(scenario), \(lang))"
-                )
-                #expect(popup.toolTip == expectedFullTitle, "\(name) toolTip must expose full title (\(scenario), \(lang))")
-                #expect(toolbarItem?.toolTip == expectedFullTitle, "\(name) toolbarItem toolTip must expose full title (\(scenario), \(lang))")
-
-                let popupCell = try #require(popup.cell as? NSPopUpButtonCell)
-                #expect(!popupCell.wraps && popupCell.usesSingleLineMode && popupCell.lineBreakMode == .byTruncatingTail)
-                let attrTitle = try #require(popup.selectedItem?.attributedTitle)
-                let para = attrTitle.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
-                #expect(para?.lineBreakMode == .byTruncatingTail, "\(name) menu item must carry single-line tail-truncating paragraphStyle (\(scenario), \(lang))")
-
-                let displayTitle = popupCell.menuItem?.title ?? popup.title
-                if expectTruncated {
-                    #expect(
-                        displayTitle.hasSuffix("…") && displayTitle.count < expectedFullTitle.count,
-                        "\(name) expected tail-truncated face title for '\(expectedFullTitle)' but got '\(displayTitle)' (\(scenario), \(lang))"
-                    )
-                } else {
-                    #expect(
-                        displayTitle == expectedFullTitle && !displayTitle.hasSuffix("…"),
-                        "\(name) default title should not truncate: got '\(displayTitle)' (\(scenario), \(lang))"
-                    )
-                }
-
-                let popupFont = try #require(popup.font)
-                let singleLineHeight = ceil(popupFont.ascender - popupFont.descender + popupFont.leading)
-                let titleRect = popupCell.titleRect(forBounds: popup.bounds)
-                #expect(
-                    titleRect.height > 0 && titleRect.height <= singleLineHeight * 1.45,
-                    "\(name) titleRect wrapped onto multiple lines (\(scenario), \(lang)): titleRect=\(titleRect) singleLineH=\(singleLineHeight)"
-                )
-                for textField in collectAppKitViews(NSTextField.self, in: popup) {
-                    #expect(textField.maximumNumberOfLines == 1, "\(name) internal NSTextField must clamp maximumNumberOfLines == 1 (\(scenario), \(lang))")
-                    #expect(textField.usesSingleLineMode, "\(name) internal NSTextField must enforce usesSingleLineMode (\(scenario), \(lang))")
-                    #expect(textField.frame.height <= singleLineHeight * 1.45, "\(name) internal NSTextField wrapped (\(scenario), \(lang))")
-                }
-                let inkHeightPt = renderedTextInkHeightPt(of: popup)
-                #expect(
-                    inkHeightPt > 4.0 && inkHeightPt <= Double(singleLineHeight) * 1.35,
-                    "\(name) rendered bitmap wrapped onto multiple lines (\(scenario), \(lang)): inkHeightPt=\(inkHeightPt) singleLineH=\(singleLineHeight)"
-                )
-            }
-
-            // Assert single-line non-wrapping capacity for default workspace & host pop-up labels.
-            let wsDefault = L10n.string("stats.filter.all_workspaces")
-            let hostDefault = L10n.string("stats.filter.all_hosts")
-            let wsFont = try #require(workspacePopUp.font)
-            let hostFont = try #require(hostPopUp.font)
-            let wsTextW = ceil((wsDefault as NSString).size(withAttributes: [.font: wsFont]).width)
-            let hostTextW = ceil((hostDefault as NSString).size(withAttributes: [.font: hostFont]).width)
-            #expect(workspacePopUp.titleOfSelectedItem == wsDefault)
-            #expect(hostPopUp.titleOfSelectedItem == hostDefault)
-            #expect(
-                workspacePopUp.frame.width >= wsTextW + 32,
-                "workspacePopUp too narrow for single-line '\(wsDefault)' in \(lang): frameW=\(workspacePopUp.frame.width) textW=\(wsTextW)"
-            )
-            #expect(
-                hostPopUp.frame.width >= hostTextW + 32,
-                "hostPopUp too narrow for single-line '\(hostDefault)' in \(lang): frameW=\(hostPopUp.frame.width) textW=\(hostTextW)"
-            )
-            for (name, popup) in [("workspace", workspacePopUp), ("host", hostPopUp)] {
-                #expect(popup.usesSingleLineMode, "\(name) must enforce usesSingleLineMode in \(lang)")
-                #expect(popup.lineBreakMode == .byTruncatingTail, "\(name) must tail-truncate in \(lang)")
-            }
-            try assertSingleLinePopup(
-                workspacePopUp,
-                toolbarItem: toolbarCtrl.workspaceFilterItem,
-                name: "workspace",
-                expectedFullTitle: wsDefault,
-                expectTruncated: false,
-                scenario: "default"
-            )
-            try assertSingleLinePopup(
-                hostPopUp,
-                toolbarItem: toolbarCtrl.hostFilterItem,
-                name: "host",
-                expectedFullTitle: hostDefault,
-                expectTruncated: false,
-                scenario: "default"
-            )
-
-            // Selecting arbitrarily long custom workspace and/or host names at 840x560 must stay
-            // strictly single-line with tail ellipsis, preserve full menu names & toolTips, and
-            // never overflow any of the 5 toolbar items.
-            let longWorkspace = "extremely-long-custom-workspace-name-for-narrow-toolbar-truncation"
-            let longHost = "continuous-integration-build-host-for-macos-statistics-verification"
-            let longScenarios: [(name: String, ws: String?, host: String?)] = [
-                ("long-workspace", longWorkspace, nil),
-                ("long-host", nil, longHost),
-                ("long-both", longWorkspace, longHost),
-            ]
-            for scenario in longScenarios {
-                store.selectedWorkspace = scenario.ws
-                store.selectedHost = scenario.host
-                toolbarCtrl.syncItems()
-                window.layoutIfNeeded()
-                window.displayIfNeeded()
-
-                let visibleSet = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier) ?? [])
-                for requiredID in [
-                    StatsToolbarController.ItemID.timeRange,
-                    StatsToolbarController.ItemID.workspaceFilter,
-                    StatsToolbarController.ItemID.hostFilter,
-                    StatsToolbarController.ItemID.refresh,
-                    StatsToolbarController.ItemID.exportMenu,
-                ] {
-                    #expect(visibleSet.contains(requiredID), "\(requiredID.rawValue) overflowed in \(scenario.name) (\(lang))")
-                }
-
-                try assertSingleLinePopup(
-                    workspacePopUp,
-                    toolbarItem: toolbarCtrl.workspaceFilterItem,
-                    name: "workspace",
-                    expectedFullTitle: scenario.ws ?? wsDefault,
-                    expectTruncated: scenario.ws != nil,
-                    scenario: scenario.name
-                )
-                try assertSingleLinePopup(
-                    hostPopUp,
-                    toolbarItem: toolbarCtrl.hostFilterItem,
-                    name: "host",
-                    expectedFullTitle: scenario.host ?? hostDefault,
-                    expectTruncated: scenario.host != nil,
-                    scenario: scenario.name
-                )
             }
         }
     }

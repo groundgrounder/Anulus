@@ -139,445 +139,12 @@ public final class StatsSplitViewController: NSSplitViewController {
     }
 }
 
-/// Native toolbar segmented control refusing first responder so opening or switching sections
-/// never traps a focus ring in the titlebar.
-@MainActor
-final class ToolbarSegmentedControl: NSSegmentedControl {
-    override var acceptsFirstResponder: Bool { false }
-    private var widthConstraint: NSLayoutConstraint?
-
-    /// Per-segment horizontal padding for macOS toolbar capsule segments so text never truncates.
-    nonisolated static let regularSegmentPadding: CGFloat = 22
-    nonisolated static let compactSegmentPadding: CGFloat = 18
-    nonisolated static let minimumSafeSegmentPadding: CGFloat = 15
-    nonisolated static let outerChromePadding: CGFloat = 4
-
-    init(
-        labels: [String],
-        initialWidth: CGFloat,
-        accessibilityLabel: String,
-        accessibilityID: String,
-        target: AnyObject?,
-        action: Selector?
-    ) {
-        super.init(frame: NSRect(x: 0, y: 0, width: initialWidth, height: ChromeMetrics.toolbarButtonSize))
-        segmentCount = labels.count
-        trackingMode = .selectOne
-        segmentStyle = .automatic
-        segmentDistribution = .fit
-        controlSize = .regular
-        font = NSFont.systemFont(ofSize: 12, weight: .regular)
-        refusesFirstResponder = true
-        focusRingType = .none
-        translatesAutoresizingMaskIntoConstraints = false
-        let widthConstraint = widthAnchor.constraint(equalToConstant: initialWidth)
-        widthConstraint.isActive = true
-        self.widthConstraint = widthConstraint
-        applyLabels(labels)
-        self.target = target
-        self.action = action
-        setAccessibilityLabel(accessibilityLabel)
-        setAccessibilityIdentifier(accessibilityID)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is unavailable")
-    }
-
-    func applyLabels(_ labels: [String]) {
-        if segmentCount != labels.count {
-            segmentCount = labels.count
-        }
-        for (idx, title) in labels.enumerated() where label(forSegment: idx) != title {
-            setLabel(title, forSegment: idx)
-        }
-    }
-
-    static func measuredTextWidth(_ text: String, font: NSFont) -> CGFloat {
-        ceil((text as NSString).size(withAttributes: [.font: font]).width)
-    }
-
-    /// Computes and applies per-segment widths based on real font metrics so every segment
-    /// renders its full label without ellipsis, returning the resulting total control width.
-    @discardableResult
-    func fitSegmentsToLabels(compact: Bool, maxTotalWidth: CGFloat? = nil) -> CGFloat {
-        let targetFont = NSFont.systemFont(ofSize: compact ? 11.0 : 12.0, weight: .regular)
-        if font != targetFont {
-            font = targetFont
-        }
-        let basePadding = compact ? Self.compactSegmentPadding : Self.regularSegmentPadding
-        var textWidths: [CGFloat] = []
-        textWidths.reserveCapacity(segmentCount)
-        for idx in 0..<segmentCount {
-            let text = label(forSegment: idx) ?? ""
-            textWidths.append(Self.measuredTextWidth(text, font: targetFont))
-        }
-        var segmentWidths = textWidths.map { $0 + basePadding }
-        var total = segmentWidths.reduce(0, +) + Self.outerChromePadding
-
-        // Measure natural auto-fit width on macOS first; if it fits inside maxTotalWidth, use it
-        // so segments have native Liquid Glass breathing room. Otherwise proportionally scale
-        // per-segment padding down to the safe minimum while keeping all toolbar items visible.
-        for idx in 0..<segmentCount {
-            setWidth(0, forSegment: idx)
-        }
-        let naturalFittingWidth = ceil(fittingSize.width)
-
-        let resolvedWidth: CGFloat
-        if let maxTotalWidth, max(total, naturalFittingWidth) > maxTotalWidth, segmentCount > 0 {
-            let minWidths = textWidths.map { $0 + Self.minimumSafeSegmentPadding }
-            let minTotal = minWidths.reduce(0, +) + Self.outerChromePadding
-            if maxTotalWidth <= minTotal {
-                segmentWidths = minWidths
-                total = minTotal
-            } else {
-                let targetSum = maxTotalWidth - Self.outerChromePadding
-                let textSum = textWidths.reduce(0, +)
-                let perSegPad = floor(max(Self.minimumSafeSegmentPadding, (targetSum - textSum) / CGFloat(segmentCount)))
-                segmentWidths = textWidths.map { $0 + perSegPad }
-                total = segmentWidths.reduce(0, +) + Self.outerChromePadding
-            }
-            // Give the two end segments balanced inner inset against the Liquid Glass outer capsule
-            // while keeping the exact total width budget intact.
-            if segmentWidths.count >= 2 {
-                segmentDistribution = .fillProportionally
-                for idx in 0..<segmentCount {
-                    setWidth(0, forSegment: idx)
-                }
-            } else {
-                for (idx, segW) in segmentWidths.enumerated() {
-                    setWidth(segW, forSegment: idx)
-                }
-            }
-            resolvedWidth = ceil(min(total, maxTotalWidth))
-        } else {
-            segmentDistribution = .fit
-            let targetWidth = max(total, naturalFittingWidth)
-            let extraPerSeg = segmentCount > 0
-                ? floor(max(targetWidth - total, 0) / CGFloat(segmentCount))
-                : 0
-            segmentWidths = segmentWidths.map { $0 + extraPerSeg }
-            for (idx, segW) in segmentWidths.enumerated() {
-                setWidth(segW, forSegment: idx)
-            }
-            resolvedWidth = ceil(targetWidth)
-        }
-
-        if abs(resolvedWidth - (widthConstraint?.constant ?? -1)) >= 0.5 {
-            widthConstraint?.constant = resolvedWidth
-            invalidateIntrinsicContentSize()
-        }
-        return resolvedWidth
-    }
-}
-
-/// Native toolbar pop-up button refusing first responder and truncating long option titles cleanly
-/// on a single line without wrapping.
-///
-/// On macOS 27.3 unified toolbars, `NSPopUpButton` renders its face through a Liquid Glass view
-/// whose 36 pt height wraps overflowing titles onto two lines even when `usesSingleLineMode`,
-/// `wraps = false`, and `.byTruncatingTail` are set. Keeping full original titles in the `NSMenu`
-/// while displaying a width-fitted single-line item via `NSPopUpButtonCell.usesItemFromMenu = false`
-/// preserves native Liquid Glass chrome, full menu labels, checkmarks, and strict 1-line truncation.
-@MainActor
-final class ToolbarPopUpButton: NSPopUpButton {
-    override var acceptsFirstResponder: Bool { false }
-    private var widthConstraint: NSLayoutConstraint?
-    private var preferredFont: NSFont = NSFont.systemFont(ofSize: 12, weight: .regular)
-    private var lastDisplayKey: DisplayKey?
-
-    private struct DisplayKey: Equatable {
-        let rawTitle: String
-        let widthBucket: Int
-        let boundsWidthBucket: Int
-        let fontSizeTenths: Int
-        let inWindow: Bool
-    }
-
-    /// Horizontal chrome budget (leading/trailing bezel inset + pull-up/down indicator arrows).
-    nonisolated static let regularChromePadding: CGFloat = 36
-    nonisolated static let compactChromePadding: CGFloat = 34
-    /// Minimum horizontal chrome reserved for capsule inset and chevron when fitting a single-line face title.
-    nonisolated static let minimumDisplayChromeInset: CGFloat = 28
-
-    private static let singleLineParagraphStyle: NSParagraphStyle = {
-        let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byTruncatingTail
-        style.alignment = .natural
-        return style
-    }()
-
-    init(
-        initialWidth: CGFloat,
-        accessibilityLabel: String,
-        accessibilityID: String,
-        target: AnyObject?,
-        action: Selector?
-    ) {
-        super.init(frame: NSRect(x: 0, y: 0, width: initialWidth, height: ChromeMetrics.toolbarButtonSize), pullsDown: false)
-        bezelStyle = .toolbar
-        isBordered = true
-        controlSize = .regular
-        font = preferredFont
-        lineBreakMode = .byTruncatingTail
-        usesSingleLineMode = true
-        refusesFirstResponder = true
-        focusRingType = .none
-        autoenablesItems = false
-        translatesAutoresizingMaskIntoConstraints = false
-        if let popupCell = cell as? NSPopUpButtonCell {
-            popupCell.lineBreakMode = .byTruncatingTail
-            popupCell.usesSingleLineMode = true
-            popupCell.wraps = false
-            popupCell.truncatesLastVisibleLine = true
-            popupCell.usesItemFromMenu = false
-        }
-        let widthConstraint = widthAnchor.constraint(equalToConstant: initialWidth)
-        widthConstraint.isActive = true
-        self.widthConstraint = widthConstraint
-        self.target = target
-        self.action = action
-        setAccessibilityLabel(accessibilityLabel)
-        setAccessibilityIdentifier(accessibilityID)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is unavailable")
-    }
-
-    static func requiredSingleLineWidth(for title: String, font: NSFont, compact: Bool) -> CGFloat {
-        let textWidth = ceil((title as NSString).size(withAttributes: [.font: font]).width)
-        return textWidth + (compact ? compactChromePadding : regularChromePadding)
-    }
-
-    static func singleLineHeight(for font: NSFont) -> CGFloat {
-        ceil(font.ascender - font.descender + font.leading)
-    }
-
-    func makeSingleLineMenuItem(title: String, representedObject: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.representedObject = representedObject
-        applySingleLineTitle(to: item, font: preferredFont)
-        return item
-    }
-
-    private func applySingleLineTitle(to item: NSMenuItem, font: NSFont) {
-        item.attributedTitle = NSAttributedString(
-            string: item.title,
-            attributes: [
-                .font: font,
-                .paragraphStyle: Self.singleLineParagraphStyle,
-            ]
-        )
-    }
-
-    private func applyDisplayItem(title: String, font: NSFont, to cell: NSPopUpButtonCell) {
-        let displayItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        displayItem.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [
-                .font: font,
-                .paragraphStyle: Self.singleLineParagraphStyle,
-            ]
-        )
-        cell.usesItemFromMenu = false
-        cell.lineBreakMode = .byTruncatingTail
-        cell.usesSingleLineMode = true
-        cell.wraps = false
-        cell.truncatesLastVisibleLine = true
-        cell.menuItem = displayItem
-    }
-
-    private func fittedSingleLineTitle(
-        _ source: String,
-        in probeBounds: NSRect,
-        font: NSFont,
-        cell: NSPopUpButtonCell
-    ) -> String {
-        guard !source.isEmpty else { return "" }
-        let maxTextWidth = max(probeBounds.width - Self.minimumDisplayChromeInset, 12)
-        let singleLineMaxHeight = Self.singleLineHeight(for: font) * 1.45
-        // AppKit's toolbar NSPopUpButtonCell consults controlView.bounds when computing titleRect;
-        // only trust live titleRect probing once bounds have caught up to probeBounds.
-        let canProbeLiveTitleRect = bounds.width > 0 && abs(bounds.width - probeBounds.width) < 1.0
-
-        func fits(_ candidate: String) -> Bool {
-            let textWidth = ceil((candidate as NSString).size(withAttributes: [.font: font]).width)
-            guard textWidth <= maxTextWidth else { return false }
-            guard canProbeLiveTitleRect else { return true }
-            applyDisplayItem(title: candidate, font: font, to: cell)
-            let titleRect = cell.titleRect(forBounds: bounds)
-            return titleRect.height <= singleLineMaxHeight
-        }
-
-        if fits(source) {
-            return source
-        }
-
-        let chars = Array(source)
-        var low = 0
-        var high = max(chars.count - 1, 0)
-        var best = "…"
-        while low <= high {
-            let mid = (low + high) / 2
-            var end = mid
-            while end > 0 && chars[end - 1].isWhitespace {
-                end -= 1
-            }
-            let candidate = String(chars.prefix(end)) + "…"
-            if fits(candidate) {
-                best = candidate
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-        return best
-    }
-
-    private func enforceSingleLineOnTextFieldSubviews(in root: NSView? = nil) {
-        let container = root ?? self
-        for subview in container.subviews {
-            if let textField = subview as? NSTextField {
-                textField.maximumNumberOfLines = 1
-                textField.usesSingleLineMode = true
-                textField.lineBreakMode = .byTruncatingTail
-                textField.cell?.wraps = false
-                textField.cell?.truncatesLastVisibleLine = true
-            }
-            enforceSingleLineOnTextFieldSubviews(in: subview)
-        }
-    }
-
-    func refreshSingleLineDisplayTitle(targetWidth: CGFloat? = nil, force: Bool = false) {
-        let displayFont = preferredFont
-        if font != displayFont {
-            font = displayFont
-        }
-        let rawTitle = selectedItem?.title ?? ""
-        let expectedToolTip = rawTitle.isEmpty ? nil : rawTitle
-        if toolTip != expectedToolTip {
-            toolTip = expectedToolTip
-        }
-
-        let effectiveWidth: CGFloat
-        if let targetWidth, targetWidth > 0 {
-            effectiveWidth = ceil(targetWidth)
-        } else if bounds.width > 0 {
-            effectiveWidth = ceil(bounds.width)
-        } else if let constraintWidth = widthConstraint?.constant, constraintWidth > 0 {
-            effectiveWidth = ceil(constraintWidth)
-        } else {
-            effectiveWidth = 100
-        }
-
-        let key = DisplayKey(
-            rawTitle: rawTitle,
-            widthBucket: Int(effectiveWidth.rounded()),
-            boundsWidthBucket: Int(bounds.width.rounded()),
-            fontSizeTenths: Int((displayFont.pointSize * 10).rounded()),
-            inWindow: window != nil
-        )
-        if !force, lastDisplayKey == key {
-            return
-        }
-
-        guard let popupCell = cell as? NSPopUpButtonCell else { return }
-        let singleLineSource = rawTitle
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-        let probeBounds = NSRect(
-            x: 0,
-            y: 0,
-            width: effectiveWidth,
-            height: max(bounds.height, ChromeMetrics.toolbarButtonSize)
-        )
-        let fitted = fittedSingleLineTitle(
-            singleLineSource,
-            in: probeBounds,
-            font: displayFont,
-            cell: popupCell
-        )
-        applyDisplayItem(title: fitted, font: displayFont, to: popupCell)
-        enforceSingleLineOnTextFieldSubviews()
-        lastDisplayKey = key
-    }
-
-    func updateWidth(_ width: CGFloat, compact: Bool = false) {
-        let targetFont = NSFont.systemFont(ofSize: compact ? 11.0 : 12.0, weight: .regular)
-        let fontChanged = preferredFont != targetFont || font != targetFont
-        preferredFont = targetFont
-        if fontChanged {
-            font = targetFont
-            for item in itemArray {
-                applySingleLineTitle(to: item, font: targetFont)
-            }
-        }
-        let clamped = ceil(width)
-        if abs(clamped - (widthConstraint?.constant ?? -1)) >= 0.5 {
-            widthConstraint?.constant = clamped
-            invalidateIntrinsicContentSize()
-        }
-        refreshSingleLineDisplayTitle(targetWidth: clamped, force: fontChanged)
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        refreshSingleLineDisplayTitle(force: true)
-    }
-
-    override func layout() {
-        refreshSingleLineDisplayTitle()
-        super.layout()
-        enforceSingleLineOnTextFieldSubviews()
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        refreshSingleLineDisplayTitle(targetWidth: newSize.width)
-    }
-
-    override func select(_ item: NSMenuItem?) {
-        super.select(item)
-        refreshSingleLineDisplayTitle()
-    }
-
-    override func selectItem(at index: Int) {
-        super.selectItem(at: index)
-        refreshSingleLineDisplayTitle()
-    }
-
-    override func selectItem(withTitle title: String) {
-        super.selectItem(withTitle: title)
-        refreshSingleLineDisplayTitle()
-    }
-
-    override func selectItem(withTag tag: Int) -> Bool {
-        let result = super.selectItem(withTag: tag)
-        refreshSingleLineDisplayTitle()
-        return result
-    }
-
-    override func removeAllItems() {
-        super.removeAllItems()
-        lastDisplayKey = nil
-    }
-
-    override func sendAction(_ action: Selector?, to target: Any?) -> Bool {
-        refreshSingleLineDisplayTitle()
-        return super.sendAction(action, to: target)
-    }
-}
-
-/// Single AppKit `NSToolbarDelegate` owning the Statistics window's unified toolbar
-/// and synchronizing time range, workspace/host filters, reload, and export menu with `StatsStore`.
+/// Single AppKit `NSToolbarDelegate` owning the Statistics window's unified pure-icon toolbar
+/// (Filter menu, Refresh, and Export menu) synchronized with `StatsStore`.
 @MainActor
 public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolbarItemValidation {
     public enum ItemID {
-        public static let timeRange = NSToolbarItem.Identifier("anulus.stats.toolbar.timeRange")
-        public static let workspaceFilter = NSToolbarItem.Identifier("anulus.stats.toolbar.workspaceFilter")
-        public static let hostFilter = NSToolbarItem.Identifier("anulus.stats.toolbar.hostFilter")
+        public static let filterMenu = NSToolbarItem.Identifier("anulus.stats.toolbar.filterMenu")
         public static let refresh = NSToolbarItem.Identifier("anulus.stats.toolbar.refresh")
         public static let exportMenu = NSToolbarItem.Identifier("anulus.stats.toolbar.exportMenu")
     }
@@ -588,28 +155,30 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
     private weak var attachedWindow: NSWindow?
 
     public private(set) var sidebarTrackingSeparatorItem: NSTrackingSeparatorToolbarItem?
-    public private(set) var timeRangeItem: NSToolbarItem?
-    public private(set) var timeRangeControl: NSSegmentedControl?
-    public private(set) var workspaceFilterItem: NSToolbarItem?
-    public private(set) var workspacePopUp: NSPopUpButton?
-    public private(set) var hostFilterItem: NSToolbarItem?
-    public private(set) var hostPopUp: NSPopUpButton?
+    public private(set) var filterMenuItem: NSMenuToolbarItem?
     public private(set) var refreshItem: NSToolbarItem?
     public private(set) var refreshButton: NSButton?
     public private(set) var exportMenuItem: NSMenuToolbarItem?
 
+    private var filterMenu: NSMenu?
     private var exportMenu: NSMenu?
     private var jsonMenuItem: NSMenuItem?
     private var csvMenuItem: NSMenuItem?
     private var markdownMenuItem: NSMenuItem?
 
-    private var lastWorkspaceOptions: [String] = []
-    private var lastWorkspaceAllLabel: String = ""
-    private var lastHostOptions: [String] = []
-    private var lastHostAllLabel: String = ""
-
     /// Optional test seam to observe export triggers without opening modal `NSSavePanel`.
     public var exportActionHandler: ((StatsFormat, StatsStore) -> Void)?
+
+    public static func hasActiveFilters(for store: StatsStore?) -> Bool {
+        guard let store else { return false }
+        return store.selectedTimeRange != .all
+            || store.selectedWorkspace != nil
+            || store.selectedHost != nil
+    }
+
+    public var hasActiveFilters: Bool {
+        Self.hasActiveFilters(for: state.store)
+    }
 
     init(state: StatsWindowState, splitController: StatsSplitViewController) {
         self.state = state
@@ -630,68 +199,6 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
         syncItems()
     }
 
-    public func updateAdaptiveWidths(forWindowWidth windowWidth: CGFloat) {
-        let width = windowWidth > 0 ? windowWidth : StatsWindowController.defaultSize.width
-        let compact = width < 920
-        let targetFont = NSFont.systemFont(ofSize: compact ? 11.0 : 12.0, weight: .regular)
-        let detailWidth = max(width - StatsSplitViewController.sidebarWidth, 500)
-
-        let titleText = attachedWindow?.title.isEmpty == false
-            ? (attachedWindow?.title ?? StatsSection.overview.title)
-            : StatsSection.overview.title
-        let titleFont = NSFont.titleBarFont(ofSize: 0)
-        let measuredTitleW = ceil((titleText as NSString).size(withAttributes: [.font: titleFont]).width)
-        // macOS unified toolbars with `.sidebarTrackingSeparator` reserve at least ~166 pt for
-        // `NSToolbarTitleView`, plus ~126 pt for refresh, export menu, and Liquid Glass spacing.
-        let titleReserve = max(measuredTitleW + 34, 166)
-        let fixedTrailingReserve: CGFloat = 126
-        let controlsBudget = max(detailWidth - titleReserve - fixedTrailingReserve, 360)
-
-        let allWsLabel = L10n.string("stats.filter.all_workspaces")
-        let allHostLabel = L10n.string("stats.filter.all_hosts")
-        let defaultWsW = ToolbarPopUpButton.requiredSingleLineWidth(for: allWsLabel, font: targetFont, compact: compact)
-        let defaultHostW = ToolbarPopUpButton.requiredSingleLineWidth(for: allHostLabel, font: targetFont, compact: compact)
-        let minWsW = compact ? defaultWsW : max(defaultWsW, 118)
-        let minHostW = compact ? defaultHostW : max(defaultHostW, 100)
-
-        let maxSegBudget = max(controlsBudget - minWsW - minHostW, 120)
-        let segW = (timeRangeControl as? ToolbarSegmentedControl)?.fitSegmentsToLabels(
-            compact: compact,
-            maxTotalWidth: maxSegBudget
-        ) ?? 236
-
-        let selectedWsTitle = workspacePopUp?.selectedItem?.title ?? allWsLabel
-        let selectedHostTitle = hostPopUp?.selectedItem?.title ?? allHostLabel
-        let desiredWsW = min(
-            max(minWsW, ToolbarPopUpButton.requiredSingleLineWidth(for: selectedWsTitle, font: targetFont, compact: compact)),
-            compact ? 148 : 176
-        )
-        let desiredHostW = min(
-            max(minHostW, ToolbarPopUpButton.requiredSingleLineWidth(for: selectedHostTitle, font: targetFont, compact: compact)),
-            compact ? 124 : 148
-        )
-
-        var wsW = minWsW
-        var hostW = minHostW
-        let surplus = max(controlsBudget - segW - minWsW - minHostW, 0)
-        let wsExtraNeed = max(desiredWsW - minWsW, 0)
-        let hostExtraNeed = max(desiredHostW - minHostW, 0)
-        let totalExtraNeed = wsExtraNeed + hostExtraNeed
-        if surplus > 0 && totalExtraNeed > 0 {
-            if totalExtraNeed <= surplus {
-                wsW += wsExtraNeed
-                hostW += hostExtraNeed
-            } else {
-                let wsShare = floor(surplus * (wsExtraNeed / totalExtraNeed))
-                wsW += wsShare
-                hostW += surplus - wsShare
-            }
-        }
-
-        (workspacePopUp as? ToolbarPopUpButton)?.updateWidth(wsW, compact: compact)
-        (hostPopUp as? ToolbarPopUpButton)?.updateWidth(hostW, compact: compact)
-    }
-
     func observeContent() {
         guard let store = state.store else { return }
         _ = store.selectedSection
@@ -709,10 +216,8 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
     public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
             .sidebarTrackingSeparator,
-            ItemID.timeRange,
             .flexibleSpace,
-            ItemID.workspaceFilter,
-            ItemID.hostFilter,
+            ItemID.filterMenu,
             ItemID.refresh,
             ItemID.exportMenu,
         ]
@@ -738,69 +243,25 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
             sidebarTrackingSeparatorItem = item
             return item
 
-        case ItemID.timeRange:
-            let labels = StatsTimeRange.allCases.map(\.title)
-            let control = ToolbarSegmentedControl(
-                labels: labels,
-                initialWidth: 234,
-                accessibilityLabel: L10n.string("stats.range.label"),
-                accessibilityID: "stats-toolbar-time-range",
-                target: self,
-                action: #selector(handleTimeRangeChanged(_:))
-            )
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.isBordered = false
+        case ItemID.filterMenu:
+            let label = L10n.string("stats.filter.menu")
+            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
+            item.isBordered = true
             item.isNavigational = false
             item.autovalidates = false
-            item.view = control
-            item.label = L10n.string("stats.range.label")
-            item.paletteLabel = item.label
-            item.toolTip = item.label
-            timeRangeControl = control
-            timeRangeItem = item
-            syncTimeRange()
-            return item
-
-        case ItemID.workspaceFilter:
-            let popup = ToolbarPopUpButton(
-                initialWidth: 118,
-                accessibilityLabel: L10n.string("stats.filter.workspace"),
-                accessibilityID: "stats-toolbar-workspace-filter",
-                target: self,
-                action: #selector(handleWorkspaceChanged(_:))
-            )
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.isBordered = false
-            item.isNavigational = false
-            item.autovalidates = false
-            item.view = popup
-            item.label = L10n.string("stats.filter.workspace")
-            item.paletteLabel = item.label
-            item.toolTip = item.label
-            workspacePopUp = popup
-            workspaceFilterItem = item
-            syncWorkspaceFilter()
-            return item
-
-        case ItemID.hostFilter:
-            let popup = ToolbarPopUpButton(
-                initialWidth: 100,
-                accessibilityLabel: L10n.string("stats.filter.host"),
-                accessibilityID: "stats-toolbar-host-filter",
-                target: self,
-                action: #selector(handleHostChanged(_:))
-            )
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.isBordered = false
-            item.isNavigational = false
-            item.autovalidates = false
-            item.view = popup
-            item.label = L10n.string("stats.filter.host")
-            item.paletteLabel = item.label
-            item.toolTip = item.label
-            hostPopUp = popup
-            hostFilterItem = item
-            syncHostFilter()
+            item.showsIndicator = false
+            let symbol = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: label)
+            symbol?.isTemplate = true
+            item.image = symbol
+            item.label = label
+            item.paletteLabel = label
+            item.toolTip = label
+            let menu = NSMenu(title: label)
+            menu.autoenablesItems = false
+            item.menu = menu
+            filterMenu = menu
+            filterMenuItem = item
+            syncFilterMenu()
             return item
 
         case ItemID.refresh:
@@ -831,7 +292,7 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
             item.isBordered = true
             item.isNavigational = false
             item.autovalidates = false
-            item.showsIndicator = true
+            item.showsIndicator = false
             let symbol = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: label)
             symbol?.isTemplate = true
             item.image = symbol
@@ -863,121 +324,129 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
     // MARK: - Synchronization
 
     public func syncItems() {
-        syncTimeRange()
-        syncWorkspaceFilter()
-        syncHostFilter()
+        syncFilterMenu()
         syncActionButtons()
-        if let attachedWindow {
-            updateAdaptiveWidths(forWindowWidth: attachedWindow.frame.width)
-        }
     }
 
-    private func syncTimeRange() {
-        guard let control = timeRangeControl else { return }
-        let ranges = StatsTimeRange.allCases
-        let titles = ranges.map(\.title)
-        if let toolbarSegmented = control as? ToolbarSegmentedControl {
-            toolbarSegmented.applyLabels(titles)
-        } else {
-            if control.segmentCount != ranges.count {
-                control.segmentCount = ranges.count
-            }
-            for (idx, title) in titles.enumerated() where control.label(forSegment: idx) != title {
-                control.setLabel(title, forSegment: idx)
-            }
+    private func syncFilterMenu() {
+        guard let item = filterMenuItem else { return }
+        let store = state.store
+        let active = Self.hasActiveFilters(for: store)
+        let baseLabel = L10n.string("stats.filter.menu")
+
+        item.label = baseLabel
+        item.paletteLabel = baseLabel
+        item.toolTip = active
+            ? "\(baseLabel) · \(StatsWindowController.filterSubtitle(for: store))"
+            : baseLabel
+        item.style = active ? .prominent : .plain
+
+        if item.image?.accessibilityDescription != baseLabel {
+            let symbol = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: baseLabel)
+            symbol?.isTemplate = true
+            item.image = symbol
         }
-        let targetRange = state.store?.selectedTimeRange ?? .all
-        if let idx = ranges.firstIndex(of: targetRange), control.selectedSegment != idx {
-            control.selectedSegment = idx
-        }
-        let label = L10n.string("stats.range.label")
-        timeRangeItem?.label = label
-        timeRangeItem?.toolTip = label
-        control.setAccessibilityLabel(label)
+
+        let menu = filterMenu ?? item.menu
+        filterMenu = menu
+        populateFilterMenu(menu, store: store, hasActiveFilters: active)
     }
 
-    private func syncWorkspaceFilter() {
-        guard let popup = workspacePopUp else { return }
-        let allLabel = L10n.string("stats.filter.all_workspaces")
-        var options = state.store?.availableWorkspaces ?? []
-        if let selected = state.store?.selectedWorkspace, !selected.isEmpty, !options.contains(selected) {
-            options.append(selected)
-            options.sort()
-        }
-        if options != lastWorkspaceOptions || allLabel != lastWorkspaceAllLabel || popup.numberOfItems == 0 {
-            lastWorkspaceOptions = options
-            lastWorkspaceAllLabel = allLabel
-            popup.removeAllItems()
-            if let toolbarPopUp = popup as? ToolbarPopUpButton {
-                popup.menu?.addItem(toolbarPopUp.makeSingleLineMenuItem(title: allLabel, representedObject: ""))
-                for ws in options {
-                    popup.menu?.addItem(toolbarPopUp.makeSingleLineMenuItem(title: ws, representedObject: ws))
-                }
-            } else {
-                let allItem = NSMenuItem(title: allLabel, action: nil, keyEquivalent: "")
-                allItem.representedObject = ""
-                popup.menu?.addItem(allItem)
-                for ws in options {
-                    let item = NSMenuItem(title: ws, action: nil, keyEquivalent: "")
-                    item.representedObject = ws
-                    popup.menu?.addItem(item)
-                }
-            }
-        }
-        let targetValue = state.store?.selectedWorkspace ?? ""
-        if let matchIndex = popup.itemArray.firstIndex(where: { ($0.representedObject as? String) == targetValue }),
-           popup.indexOfSelectedItem != matchIndex {
-            popup.selectItem(at: matchIndex)
-        }
-        (popup as? ToolbarPopUpButton)?.refreshSingleLineDisplayTitle()
-        let fullTitle = popup.selectedItem?.title ?? allLabel
-        let label = L10n.string("stats.filter.workspace")
-        workspaceFilterItem?.label = label
-        workspaceFilterItem?.toolTip = fullTitle
-        popup.toolTip = fullTitle
-        popup.setAccessibilityLabel(label)
-    }
+    private func populateFilterMenu(
+        _ menu: NSMenu,
+        store: StatsStore?,
+        hasActiveFilters: Bool
+    ) {
+        menu.removeAllItems()
+        menu.title = L10n.string("stats.filter.menu")
+        menu.autoenablesItems = false
 
-    private func syncHostFilter() {
-        guard let popup = hostPopUp else { return }
-        let allLabel = L10n.string("stats.filter.all_hosts")
-        var options = state.store?.availableHosts ?? []
-        if let selected = state.store?.selectedHost, !selected.isEmpty, !options.contains(selected) {
-            options.append(selected)
-            options.sort()
+        let selectedRange = store?.selectedTimeRange ?? .all
+        let selectedWorkspace = store?.selectedWorkspace
+        let selectedHost = store?.selectedHost
+
+        // 1. Time Range section
+        menu.addItem(NSMenuItem.sectionHeader(title: L10n.string("stats.range.label")))
+        for range in StatsTimeRange.allCases {
+            let entry = NSMenuItem(
+                title: range.title,
+                action: #selector(handleSelectTimeRange(_:)),
+                keyEquivalent: ""
+            )
+            entry.target = self
+            entry.representedObject = range
+            entry.state = selectedRange == range ? .on : .off
+            menu.addItem(entry)
         }
-        if options != lastHostOptions || allLabel != lastHostAllLabel || popup.numberOfItems == 0 {
-            lastHostOptions = options
-            lastHostAllLabel = allLabel
-            popup.removeAllItems()
-            if let toolbarPopUp = popup as? ToolbarPopUpButton {
-                popup.menu?.addItem(toolbarPopUp.makeSingleLineMenuItem(title: allLabel, representedObject: ""))
-                for host in options {
-                    popup.menu?.addItem(toolbarPopUp.makeSingleLineMenuItem(title: host, representedObject: host))
-                }
-            } else {
-                let allItem = NSMenuItem(title: allLabel, action: nil, keyEquivalent: "")
-                allItem.representedObject = ""
-                popup.menu?.addItem(allItem)
-                for host in options {
-                    let item = NSMenuItem(title: host, action: nil, keyEquivalent: "")
-                    item.representedObject = host
-                    popup.menu?.addItem(item)
-                }
-            }
+
+        // 2. Workspace section
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem.sectionHeader(title: L10n.string("stats.filter.workspace")))
+        var workspaces = store?.availableWorkspaces ?? []
+        if let selectedWorkspace, !selectedWorkspace.isEmpty, !workspaces.contains(selectedWorkspace) {
+            workspaces.append(selectedWorkspace)
+            workspaces.sort()
         }
-        let targetValue = state.store?.selectedHost ?? ""
-        if let matchIndex = popup.itemArray.firstIndex(where: { ($0.representedObject as? String) == targetValue }),
-           popup.indexOfSelectedItem != matchIndex {
-            popup.selectItem(at: matchIndex)
+        let allWorkspacesItem = NSMenuItem(
+            title: L10n.string("stats.filter.all_workspaces"),
+            action: #selector(handleSelectWorkspace(_:)),
+            keyEquivalent: ""
+        )
+        allWorkspacesItem.target = self
+        allWorkspacesItem.representedObject = ""
+        allWorkspacesItem.state = selectedWorkspace == nil ? .on : .off
+        menu.addItem(allWorkspacesItem)
+        for ws in workspaces {
+            let entry = NSMenuItem(
+                title: ws,
+                action: #selector(handleSelectWorkspace(_:)),
+                keyEquivalent: ""
+            )
+            entry.target = self
+            entry.representedObject = ws
+            entry.state = selectedWorkspace == ws ? .on : .off
+            menu.addItem(entry)
         }
-        (popup as? ToolbarPopUpButton)?.refreshSingleLineDisplayTitle()
-        let fullTitle = popup.selectedItem?.title ?? allLabel
-        let label = L10n.string("stats.filter.host")
-        hostFilterItem?.label = label
-        hostFilterItem?.toolTip = fullTitle
-        popup.toolTip = fullTitle
-        popup.setAccessibilityLabel(label)
+
+        // 3. Host section
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem.sectionHeader(title: L10n.string("stats.filter.host")))
+        var hosts = store?.availableHosts ?? []
+        if let selectedHost, !selectedHost.isEmpty, !hosts.contains(selectedHost) {
+            hosts.append(selectedHost)
+            hosts.sort()
+        }
+        let allHostsItem = NSMenuItem(
+            title: L10n.string("stats.filter.all_hosts"),
+            action: #selector(handleSelectHost(_:)),
+            keyEquivalent: ""
+        )
+        allHostsItem.target = self
+        allHostsItem.representedObject = ""
+        allHostsItem.state = selectedHost == nil ? .on : .off
+        menu.addItem(allHostsItem)
+        for host in hosts {
+            let entry = NSMenuItem(
+                title: host,
+                action: #selector(handleSelectHost(_:)),
+                keyEquivalent: ""
+            )
+            entry.target = self
+            entry.representedObject = host
+            entry.state = selectedHost == host ? .on : .off
+            menu.addItem(entry)
+        }
+
+        // 4. Reset Filters footer
+        menu.addItem(.separator())
+        let resetItem = NSMenuItem(
+            title: L10n.string("stats.filter.reset"),
+            action: #selector(handleResetFilters(_:)),
+            keyEquivalent: ""
+        )
+        resetItem.target = self
+        resetItem.isEnabled = hasActiveFilters
+        menu.addItem(resetItem)
     }
 
     private func syncActionButtons() {
@@ -989,14 +458,22 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
         refreshButton?.setAccessibilityLabel(reloadLabel)
         refreshButton?.isEnabled = !isLoading
         refreshItem?.label = reloadLabel
+        refreshItem?.paletteLabel = reloadLabel
         refreshItem?.toolTip = reloadLabel
         refreshItem?.isEnabled = !isLoading
 
         let exportLabel = L10n.string("stats.export.menu")
         let canExport = hasReport && !isLoading
         exportMenuItem?.label = exportLabel
+        exportMenuItem?.paletteLabel = exportLabel
         exportMenuItem?.toolTip = exportLabel
         exportMenuItem?.isEnabled = canExport
+        if exportMenuItem?.image?.accessibilityDescription != exportLabel {
+            let symbol = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: exportLabel)
+            symbol?.isTemplate = true
+            exportMenuItem?.image = symbol
+        }
+        exportMenu?.title = exportLabel
         jsonMenuItem?.title = L10n.string("stats.export.json")
         jsonMenuItem?.isEnabled = canExport
         csvMenuItem?.title = L10n.string("stats.export.csv")
@@ -1040,50 +517,61 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
         return menu
     }
 
+    private func applyImmediateFilterSync(for store: StatsStore) {
+        if let attachedWindow {
+            let nextSubtitle = StatsWindowController.filterSubtitle(for: store)
+            if attachedWindow.subtitle != nextSubtitle {
+                attachedWindow.subtitle = nextSubtitle
+            }
+        }
+        syncFilterMenu()
+    }
+
     // MARK: - Actions
 
-    @objc private func handleTimeRangeChanged(_ sender: NSSegmentedControl) {
-        let ranges = StatsTimeRange.allCases
+    @objc private func handleSelectTimeRange(_ sender: NSMenuItem) {
         guard let store = state.store,
-              sender.selectedSegment >= 0,
-              sender.selectedSegment < ranges.count else {
+              let chosen = sender.representedObject as? StatsTimeRange,
+              store.selectedTimeRange != chosen else {
             return
         }
-        let chosen = ranges[sender.selectedSegment]
-        guard store.selectedTimeRange != chosen else { return }
         store.selectedTimeRange = chosen
+        applyImmediateFilterSync(for: store)
         Task { [weak store] in
             await store?.reload()
         }
     }
 
-    @objc private func handleWorkspaceChanged(_ sender: NSPopUpButton) {
-        (sender as? ToolbarPopUpButton)?.refreshSingleLineDisplayTitle()
-        if let fullTitle = sender.selectedItem?.title {
-            workspaceFilterItem?.toolTip = fullTitle
-            sender.toolTip = fullTitle
-        }
+    @objc private func handleSelectWorkspace(_ sender: NSMenuItem) {
         guard let store = state.store else { return }
-        let raw = (sender.selectedItem?.representedObject as? String) ?? ""
+        let raw = (sender.representedObject as? String) ?? ""
         let next: String? = raw.isEmpty ? nil : raw
         guard store.selectedWorkspace != next else { return }
         store.selectedWorkspace = next
+        applyImmediateFilterSync(for: store)
         Task { [weak store] in
             await store?.reload()
         }
     }
 
-    @objc private func handleHostChanged(_ sender: NSPopUpButton) {
-        (sender as? ToolbarPopUpButton)?.refreshSingleLineDisplayTitle()
-        if let fullTitle = sender.selectedItem?.title {
-            hostFilterItem?.toolTip = fullTitle
-            sender.toolTip = fullTitle
-        }
+    @objc private func handleSelectHost(_ sender: NSMenuItem) {
         guard let store = state.store else { return }
-        let raw = (sender.selectedItem?.representedObject as? String) ?? ""
+        let raw = (sender.representedObject as? String) ?? ""
         let next: String? = raw.isEmpty ? nil : raw
         guard store.selectedHost != next else { return }
         store.selectedHost = next
+        applyImmediateFilterSync(for: store)
+        Task { [weak store] in
+            await store?.reload()
+        }
+    }
+
+    @objc private func handleResetFilters(_ sender: Any?) {
+        guard let store = state.store, Self.hasActiveFilters(for: store) else { return }
+        store.selectedTimeRange = .all
+        store.selectedWorkspace = nil
+        store.selectedHost = nil
+        applyImmediateFilterSync(for: store)
         Task { [weak store] in
             await store?.reload()
         }

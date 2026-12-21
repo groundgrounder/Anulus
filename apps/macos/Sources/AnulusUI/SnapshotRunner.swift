@@ -1586,13 +1586,52 @@ public enum SnapshotRunner {
     }
 
     private static func makeShowcaseStatsStore(section: StatsSection = .overview) -> StatsStore {
-        let (report, workspaces, hosts) = makeShowcaseStatsReport()
+        let (report, baseWorkspaces, baseHosts) = makeShowcaseStatsReport()
+        let env = ProcessInfo.processInfo.environment
+        var workspaces = baseWorkspaces
+        var hosts = baseHosts
+
+        let selectedWorkspace = env["ANULUS_INSPECT_STATS_WORKSPACE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+        if let selectedWorkspace, !workspaces.contains(selectedWorkspace) {
+            workspaces.append(selectedWorkspace)
+            workspaces.sort()
+        }
+
+        let selectedHost = env["ANULUS_INSPECT_STATS_HOST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+        if let selectedHost, !hosts.contains(selectedHost) {
+            hosts.append(selectedHost)
+            hosts.sort()
+        }
+
+        let selectedRange: StatsTimeRange = switch env["ANULUS_INSPECT_STATS_RANGE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        {
+        case "7d": .last7Days
+        case "15d": .last15Days
+        case "30d": .last30Days
+        default: .all
+        }
+
         let store = StatsStore(host: nil, knownWorkspaces: workspaces)
         store.selectedSection = section
+        store.selectedTimeRange = selectedRange
+        store.selectedWorkspace = selectedWorkspace
+        store.selectedHost = selectedHost
         store.seedOfflineShowcase(report: report, workspaces: workspaces, hosts: hosts)
         if section == .runs, let sampleEvent = report.runs.last?.eventId {
             store.expandedRunEventIds.insert(sampleEvent)
         }
         return store
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
     }
 }
