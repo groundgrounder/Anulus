@@ -167,6 +167,11 @@ impl AnulusHost {
         self.probe_engine_catalog_with_timeout(engine_id, structured::PROBE_TIMEOUT)
     }
 
+    /// Permanently invalidate all in-flight explicit engine catalog probes.
+    pub fn invalidate_engine_catalog_probes(&self) {
+        self.catalog.invalidate_probes();
+    }
+
     #[doc(hidden)]
     pub fn probe_engine_catalog_with_timeout(
         &self,
@@ -205,8 +210,10 @@ impl AnulusHost {
                 state.output_filter.clone(),
             )
         };
+        let probe_epoch = self.catalog.begin_probe(engine_id);
         let entry = structured::run_probe(
             engine_id,
+            probe_epoch,
             &mut launch,
             agent_runtime,
             output_filter,

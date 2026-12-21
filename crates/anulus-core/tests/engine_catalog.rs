@@ -828,3 +828,277 @@ general = [{{engine = "slow"}}]
         "shutdown did not cancel probe promptly"
     );
 }
+
+#[test]
+fn probe_epoch_blocks_late_stale_overwrite_and_invalidate_cancels_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in ["root", "area", "skills", "gate"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+
+    let gated_peer = root.join("gated_peer.py");
+    fs::write(
+        &gated_peer,
+        r#"
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+gate_dir = Path(sys.argv[1])
+prefix = sys.argv[2]
+
+slot = 1
+while True:
+    try:
+        (gate_dir / f"{prefix}-slot-{slot}").mkdir()
+        break
+    except FileExistsError:
+        slot += 1
+
+model_id = f"stale-probe-{slot}" if slot == 1 else f"fresh-probe-{slot}"
+(gate_dir / f"{prefix}-started-{slot}").write_text(str(os.getpid()), encoding="utf-8")
+
+while not (gate_dir / f"{prefix}-release-{slot}").exists():
+    time.sleep(0.02)
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}},
+            },
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "sessionId": f"sess-{prefix}-{slot}",
+                "models": {"currentModelId": model_id},
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": model_id,
+                        "options": [{"value": model_id, "name": model_id}],
+                    }
+                ],
+            },
+        }), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let gate_dir = root.join("gate");
+    let config_path = root.join("config.toml");
+    let data_dir = root.join("data");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.race_eng]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {gated_peer:?}, {gate_dir:?}, "race"]
+enforce_landlock = false
+
+[engines.inv_eng]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {gated_peer:?}, {gate_dir:?}, "inv"]
+enforce_landlock = false
+
+[profiles]
+general = [{{engine = "race_eng"}}]
+"#
+        ),
+    )
+    .unwrap();
+
+    let host = Arc::new(
+        AnulusHost::new(
+            Config::load(&config_path, &root).unwrap(),
+            HostOptions::new(
+                "probe-epoch-test",
+                PathBuf::from("/usr/bin/false"),
+                root.join("skills"),
+            )
+            .with_data_dir(data_dir.clone()),
+        )
+        .unwrap(),
+    );
+    let filter = host.runtime_output_filter();
+
+    // 1. Direct EngineCatalogStore epoch & atomic record_probe guard (disk-backed and in-memory).
+    let store_dir = root.join("store-unit");
+    let store = EngineCatalogStore::open(Some(&store_dir));
+    let e1 = store.begin_probe("alpha");
+    let e2 = store.begin_probe("alpha");
+    assert!(e2 > e1);
+    assert!(!store.is_probe_current("alpha", e1));
+    assert!(store.is_probe_current("alpha", e2));
+
+    let fresh = store
+        .record_probe(
+            "alpha",
+            e2,
+            &sample_controls("fresh-probe-2", "Fresh 2"),
+            &filter,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.models[0].id, "fresh-probe-2");
+
+    let stale_err = store
+        .record_probe(
+            "alpha",
+            e1,
+            &sample_controls("stale-probe-1", "Stale 1"),
+            &filter,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&stale_err, HostError::Operation(msg) if msg.contains("cancelled")),
+        "expected cancelled error, got {stale_err:?}"
+    );
+    assert_eq!(store.list(&filter)[0].models[0].id, "fresh-probe-2");
+    assert_eq!(
+        EngineCatalogStore::open(Some(&store_dir)).list(&filter)[0].models[0].id,
+        "fresh-probe-2"
+    );
+
+    let e3 = store.begin_probe("alpha");
+    store.invalidate_probes();
+    assert!(!store.is_probe_current("alpha", e3));
+    let inv_err = store
+        .record_probe(
+            "alpha",
+            e3,
+            &sample_controls("stale-after-invalidate", "Stale"),
+            &filter,
+        )
+        .unwrap_err();
+    assert!(matches!(&inv_err, HostError::Operation(msg) if msg.contains("cancelled")));
+    assert_eq!(
+        EngineCatalogStore::open(Some(&store_dir)).list(&filter)[0].models[0].id,
+        "fresh-probe-2"
+    );
+
+    let mem = EngineCatalogStore::open(None);
+    let m1 = mem.begin_probe("mem");
+    let m2 = mem.begin_probe("mem");
+    mem.record_probe("mem", m2, &sample_controls("mem-fresh", "Fresh"), &filter)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        mem.record_probe("mem", m1, &sample_controls("mem-stale", "Stale"), &filter),
+        Err(HostError::Operation(msg)) if msg.contains("cancelled")
+    ));
+    assert_eq!(mem.list(&filter)[0].models[0].id, "mem-fresh");
+
+    // 2. Host-level concurrent race: Probe 1 held -> Probe 2 completes first writing fresh-probe-2
+    //    -> release Probe 1 -> Probe 1 returns cancelled and disk + memory strictly keep fresh-probe-2.
+    let h1 = host.clone();
+    let probe1 = thread::spawn(move || h1.probe_engine_catalog("race_eng"));
+    eventually(Duration::from_secs(3), || {
+        gate_dir.join("race-started-1").exists()
+    });
+    let pid1: u64 = fs::read_to_string(gate_dir.join("race-started-1"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let h2 = host.clone();
+    let probe2 = thread::spawn(move || h2.probe_engine_catalog("race_eng"));
+    eventually(Duration::from_secs(3), || {
+        gate_dir.join("race-started-2").exists()
+    });
+
+    // Release Probe 2 FIRST so fresh-probe-2 lands on disk before Probe 1 finishes/unblocks.
+    fs::write(gate_dir.join("race-release-2"), "go").unwrap();
+    let fresh_entry = probe2.join().unwrap().unwrap();
+    assert_eq!(fresh_entry.models[0].id, "fresh-probe-2");
+
+    // Now release Probe 1 (even if already cancelled by epoch check) and join.
+    fs::write(gate_dir.join("race-release-1"), "go").unwrap();
+    let stale_result = probe1.join().unwrap();
+    assert!(
+        matches!(&stale_result, Err(HostError::Operation(msg)) if msg.contains("cancelled")),
+        "expected stale probe 1 to be cancelled, got {stale_result:?}"
+    );
+    eventually(Duration::from_secs(2), || !process_alive(pid1));
+
+    let cached = host.cached_engine_catalog();
+    let race_mem = cached.iter().find(|e| e.engine == "race_eng").unwrap();
+    assert_eq!(race_mem.models[0].id, "fresh-probe-2");
+
+    let raw_disk = fs::read_to_string(data_dir.join("engine_catalog.json")).unwrap();
+    assert!(raw_disk.contains("fresh-probe-2"));
+    assert!(!raw_disk.contains("stale-probe-1"));
+    let reopened = EngineCatalogStore::open(Some(&data_dir)).list(&filter);
+    assert_eq!(
+        reopened
+            .iter()
+            .find(|e| e.engine == "race_eng")
+            .unwrap()
+            .models[0]
+            .id,
+        "fresh-probe-2"
+    );
+
+    // 3. invalidate_engine_catalog_probes() cancels an in-flight probe without touching disk.
+    let h3 = host.clone();
+    let inv_start = Instant::now();
+    let probe3 = thread::spawn(move || h3.probe_engine_catalog("inv_eng"));
+    eventually(Duration::from_secs(3), || {
+        gate_dir.join("inv-started-1").exists()
+    });
+    let pid3: u64 = fs::read_to_string(gate_dir.join("inv-started-1"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    host.invalidate_engine_catalog_probes();
+    let inv_result = probe3.join().unwrap();
+    assert!(
+        matches!(&inv_result, Err(HostError::Operation(msg)) if msg.contains("cancelled")),
+        "expected invalidated probe to be cancelled, got {inv_result:?}"
+    );
+    assert!(
+        inv_start.elapsed() < Duration::from_secs(2),
+        "invalidate_engine_catalog_probes did not cancel probe promptly"
+    );
+    eventually(Duration::from_secs(2), || !process_alive(pid3));
+
+    assert!(
+        host.cached_engine_catalog()
+            .iter()
+            .all(|e| e.engine != "inv_eng"),
+        "invalidated probe must not populate in-memory catalog"
+    );
+    let disk_after_inv = fs::read_to_string(data_dir.join("engine_catalog.json")).unwrap();
+    assert!(!disk_after_inv.contains("inv_eng"));
+    assert!(disk_after_inv.contains("fresh-probe-2"));
+}

@@ -1542,6 +1542,7 @@ const PROBE_AGGREGATE_WINDOW: Duration = Duration::from_millis(150);
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_probe(
     engine_id: &str,
+    probe_epoch: u64,
     launch: &mut ProtocolLaunch,
     agent_runtime: Arc<AgentRuntime>,
     output_filter: Arc<RuntimeOutputFilter>,
@@ -1550,6 +1551,14 @@ pub(super) fn run_probe(
     shutdown_requested: &AtomicBool,
     timeout: Duration,
 ) -> Result<EngineCatalogEntry> {
+    if stopping.load(Ordering::Acquire)
+        || shutdown_requested.load(Ordering::Acquire)
+        || !catalog.is_probe_current(engine_id, probe_epoch)
+    {
+        return Err(HostError::operation(
+            output_filter.text("engine catalog probe cancelled".into()),
+        ));
+    }
     let isolated_paths = launch.prepare().map_err(HostError::operation)?;
     let redact_err = |mut error: RuntimeError| {
         launch.error_filter.redact_error(&mut error);
@@ -1561,9 +1570,11 @@ pub(super) fn run_probe(
         .map_err(redact_err)?;
     let result = collect_probe_controls(
         engine_id,
+        probe_epoch,
         &handle,
         launch,
         &output_filter,
+        &catalog,
         stopping,
         shutdown_requested,
         timeout,
@@ -1572,7 +1583,7 @@ pub(super) fn run_probe(
     drop(isolated_paths);
     let controls = result?;
     catalog
-        .record(engine_id, &controls, &output_filter)?
+        .record_probe(engine_id, probe_epoch, &controls, &output_filter)?
         .ok_or_else(|| {
             HostError::operation(
                 output_filter.text(format!("engine {engine_id} reported no models")),
@@ -1580,11 +1591,14 @@ pub(super) fn run_probe(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_probe_controls(
     engine_id: &str,
+    probe_epoch: u64,
     handle: &SessionHandle,
     launch: &ProtocolLaunch,
     output_filter: &RuntimeOutputFilter,
+    catalog: &EngineCatalogStore,
     stopping: &AtomicBool,
     shutdown_requested: &AtomicBool,
     timeout: Duration,
@@ -1596,7 +1610,10 @@ fn collect_probe_controls(
     let events = handle.events();
 
     loop {
-        if stopping.load(Ordering::Acquire) || shutdown_requested.load(Ordering::Acquire) {
+        if stopping.load(Ordering::Acquire)
+            || shutdown_requested.load(Ordering::Acquire)
+            || !catalog.is_probe_current(engine_id, probe_epoch)
+        {
             return Err(HostError::operation(
                 output_filter.text("engine catalog probe cancelled".into()),
             ));

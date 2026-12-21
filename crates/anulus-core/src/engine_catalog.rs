@@ -10,7 +10,10 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -30,6 +33,8 @@ pub struct EngineCatalogEntry {
 pub struct EngineCatalogStore {
     path: Option<PathBuf>,
     entries: Mutex<BTreeMap<String, EngineCatalogEntry>>,
+    next_probe_epoch: AtomicU64,
+    active_probe_epochs: Mutex<BTreeMap<String, u64>>,
 }
 
 impl EngineCatalogStore {
@@ -43,7 +48,34 @@ impl EngineCatalogStore {
         Self {
             path,
             entries: Mutex::new(entries),
+            next_probe_epoch: AtomicU64::new(1),
+            active_probe_epochs: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Allocate a strictly increasing epoch for an explicit catalog probe of `engine`.
+    pub fn begin_probe(&self, engine: &str) -> u64 {
+        let mut epochs = self.active_probe_epochs.lock().unwrap();
+        let epoch = self.next_probe_epoch.fetch_add(1, Ordering::AcqRel);
+        epochs.insert(engine.to_owned(), epoch);
+        epoch
+    }
+
+    /// Return whether `epoch` is still the latest active probe epoch for `engine`.
+    pub fn is_probe_current(&self, engine: &str, epoch: u64) -> bool {
+        self.active_probe_epochs
+            .lock()
+            .unwrap()
+            .get(engine)
+            .copied()
+            == Some(epoch)
+    }
+
+    /// Permanently invalidate all in-flight explicit catalog probes.
+    pub fn invalidate_probes(&self) {
+        let mut epochs = self.active_probe_epochs.lock().unwrap();
+        let _ = self.next_probe_epoch.fetch_add(1, Ordering::AcqRel);
+        epochs.clear();
     }
 
     /// Return all cached entries sorted lexicographically by engine ID, scrubbed via `filter`.
@@ -118,11 +150,52 @@ impl EngineCatalogStore {
         self.record_scrubbed(engine, models, thought_levels)
     }
 
+    /// Record an explicit probe's controls for `engine` only if `epoch` is still current.
+    ///
+    /// Re-verifies the probe epoch atomically under the file lock and epoch mutex before
+    /// writing to disk or memory; stale or invalidated probes return a cancellation error
+    /// without touching the persisted or in-memory cache.
+    pub fn record_probe(
+        &self,
+        engine: &str,
+        epoch: u64,
+        controls: &SessionControls,
+        filter: &RuntimeOutputFilter,
+    ) -> Result<Option<EngineCatalogEntry>> {
+        if !self.is_probe_current(engine, epoch) {
+            return Err(HostError::operation("engine catalog probe cancelled"));
+        }
+        if controls.models.is_empty() {
+            return Ok(None);
+        }
+        let models = controls
+            .models
+            .iter()
+            .map(|model| scrub_model(model, filter))
+            .collect();
+        let thought_levels = controls
+            .thought_levels
+            .iter()
+            .map(|level| scrub_thought_level(level, filter))
+            .collect();
+        self.record_scrubbed_with_epoch(engine, models, thought_levels, Some(epoch))
+    }
+
     fn record_scrubbed(
         &self,
         engine: &str,
         models: Vec<ModelOption>,
         thought_levels: Vec<ThoughtLevelOption>,
+    ) -> Result<Option<EngineCatalogEntry>> {
+        self.record_scrubbed_with_epoch(engine, models, thought_levels, None)
+    }
+
+    fn record_scrubbed_with_epoch(
+        &self,
+        engine: &str,
+        models: Vec<ModelOption>,
+        thought_levels: Vec<ThoughtLevelOption>,
+        probe_epoch: Option<u64>,
     ) -> Result<Option<EngineCatalogEntry>> {
         if engine.trim().is_empty() {
             return Err(HostError::invalid("engine id must not be blank"));
@@ -145,11 +218,29 @@ impl EngineCatalogStore {
                 .open(path.with_extension("lock"))
                 .map_err(HostError::operation)?;
             lock.lock().map_err(HostError::operation)?;
+            let _epoch_guard = if let Some(epoch) = probe_epoch {
+                let epochs = self.active_probe_epochs.lock().unwrap();
+                if epochs.get(engine).copied() != Some(epoch) {
+                    return Err(HostError::operation("engine catalog probe cancelled"));
+                }
+                Some(epochs)
+            } else {
+                None
+            };
             let mut merged = load_catalog(path);
             merged.insert(entry.engine.clone(), entry.clone());
             write_atomic(path, directory, &merged)?;
             *self.entries.lock().unwrap() = merged;
         } else {
+            let _epoch_guard = if let Some(epoch) = probe_epoch {
+                let epochs = self.active_probe_epochs.lock().unwrap();
+                if epochs.get(engine).copied() != Some(epoch) {
+                    return Err(HostError::operation("engine catalog probe cancelled"));
+                }
+                Some(epochs)
+            } else {
+                None
+            };
             self.entries
                 .lock()
                 .unwrap()
