@@ -119,6 +119,7 @@ impl AgentRuntime {
                 close_result: Ok(()),
             }),
             closing: AtomicBool::new(false),
+            catalog_pending: AtomicBool::new(protocol.adapter == Adapter::Codex),
         });
         let (send_event, events) = mpsc::sync_channel(32);
         let (commands, receive_command) = mpsc::sync_channel(16);
@@ -187,6 +188,7 @@ struct Info {
 struct Shared {
     info: Mutex<Info>,
     closing: AtomicBool,
+    catalog_pending: AtomicBool,
 }
 
 pub struct SessionHandle {
@@ -248,6 +250,10 @@ impl SessionHandle {
 
     pub fn controls(&self) -> SessionControls {
         self.shared.info.lock().unwrap().controls.clone()
+    }
+
+    pub fn catalog_pending(&self) -> bool {
+        self.shared.catalog_pending.load(Ordering::Acquire)
     }
 
     pub fn set_model(&self, model_id: impl Into<String>) -> RuntimeResult<()> {
@@ -717,6 +723,9 @@ impl Worker {
     fn run_until_exit(&mut self, commands: &Receiver<Command>) -> RuntimeResult<()> {
         if self.protocol.adapter == Adapter::Codex && !self.shared.closing.load(Ordering::Acquire) {
             self.codex_model_list = self.request("model/list", json!({})).ok();
+            if self.codex_model_list.is_none() {
+                self.shared.catalog_pending.store(false, Ordering::Release);
+            }
         }
         loop {
             self.events.flush();
@@ -890,7 +899,14 @@ impl Worker {
     }
 
     fn publish_controls(&mut self, controls: SessionControls) {
+        self.publish_controls_with_catalog(controls, false);
+    }
+
+    fn publish_controls_with_catalog(&mut self, controls: SessionControls, clear_pending: bool) {
         if self.controls == controls {
+            if clear_pending {
+                self.shared.catalog_pending.store(false, Ordering::Release);
+            }
             return;
         }
         self.controls = controls.clone();
@@ -901,6 +917,9 @@ impl Worker {
                 let identity = self.identity.as_mut().unwrap();
                 identity.model.session_confirmed = controls.current_model_id.clone().map(ModelId);
                 info.identity = Some(identity.clone());
+            }
+            if clear_pending {
+                self.shared.catalog_pending.store(false, Ordering::Release);
             }
         }
         self.events.emit(AgentEvent::ControlsUpdated(controls));
@@ -1234,6 +1253,7 @@ impl Worker {
         }
         if self.codex_model_list == Some(id) {
             self.codex_model_list = None;
+            let mut next_controls = None;
             if let Ok(result) = result
                 && let Some(models) = controls::codex_models(&result)
             {
@@ -1249,7 +1269,7 @@ impl Worker {
                         .filter(|model| observed.insert(model.id.clone())),
                 );
                 controls::codex_thought_levels(&mut controls, false);
-                self.publish_controls(controls);
+                next_controls = Some(controls);
                 if let Some(cursor) = result["nextCursor"]
                     .as_str()
                     .filter(|cursor| !cursor.is_empty())
@@ -1259,6 +1279,12 @@ impl Worker {
                     self.codex_model_list =
                         self.request("model/list", json!({"cursor":cursor})).ok();
                 }
+            }
+            let clear_pending = self.codex_model_list.is_none();
+            if let Some(controls) = next_controls {
+                self.publish_controls_with_catalog(controls, clear_pending);
+            } else if clear_pending {
+                self.shared.catalog_pending.store(false, Ordering::Release);
             }
             return Ok(());
         }
@@ -1651,6 +1677,7 @@ impl Worker {
     }
 
     fn terminate(&mut self, requested: bool, error: Option<RuntimeError>) {
+        self.shared.catalog_pending.store(false, Ordering::Release);
         self.set_state(SessionState::Closing);
         let mut close_result = Ok(());
         let reported_timeout = self.timeout_stage().is_some();
@@ -2044,6 +2071,7 @@ mod tests {
                 close_result: Ok(()),
             }),
             closing: AtomicBool::new(false),
+            catalog_pending: AtomicBool::new(false),
         });
         let caller_shared = Arc::clone(&shared);
         let caller = thread::spawn(move || {

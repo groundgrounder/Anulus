@@ -1637,7 +1637,6 @@ fn run_session(
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const PROBE_POLL: Duration = Duration::from_millis(25);
-const PROBE_AGGREGATE_WINDOW: Duration = Duration::from_millis(150);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_probe(
@@ -1704,7 +1703,8 @@ fn collect_probe_controls(
     timeout: Duration,
 ) -> Result<SessionControls> {
     let deadline = Instant::now() + timeout;
-    let mut aggregate_deadline: Option<Instant> = None;
+    let is_codex = launch.config.adapter == Adapter::Codex;
+    let mut ready = false;
     let mut captured: Option<SessionControls> = None;
     let mut last_error: Option<String> = None;
     let events = handle.events();
@@ -1718,16 +1718,21 @@ fn collect_probe_controls(
                 output_filter.text("engine catalog probe cancelled".into()),
             ));
         }
-        let now = Instant::now();
-        if let Some(agg) = aggregate_deadline
-            && now >= agg
-        {
-            return captured.ok_or_else(|| {
-                HostError::operation(
+        if !handle.catalog_pending() {
+            let latest = handle.controls();
+            if !latest.models.is_empty() {
+                return Ok(latest);
+            }
+            if let Some(controls) = captured {
+                return Ok(controls);
+            }
+            if is_codex && ready {
+                return Err(HostError::operation(
                     output_filter.text(format!("engine {engine_id} reported no models")),
-                )
-            });
+                ));
+            }
         }
+        let now = Instant::now();
         if now >= deadline {
             if let Some(controls) = captured {
                 return Ok(controls);
@@ -1736,27 +1741,34 @@ fn collect_probe_controls(
                 "timed out waiting for model catalog from engine {engine_id}"
             ))));
         }
-        let wait = aggregate_deadline
-            .map_or(deadline, |agg| agg.min(deadline))
-            .saturating_duration_since(now)
-            .min(PROBE_POLL);
+        let wait = deadline.saturating_duration_since(now).min(PROBE_POLL);
         match events.recv_timeout(wait) {
             Ok(AgentEvent::Ready { .. }) => {
+                ready = true;
+                let pending = handle.catalog_pending();
                 let controls = handle.controls();
                 if !controls.models.is_empty() {
-                    return Ok(controls);
+                    if !pending {
+                        return Ok(controls);
+                    }
+                    captured = Some(controls);
+                } else if is_codex && !pending {
+                    return Err(HostError::operation(
+                        output_filter.text(format!("engine {engine_id} reported no models")),
+                    ));
                 }
             }
             Ok(AgentEvent::ControlsUpdated(controls)) => {
-                if !controls.models.is_empty() {
-                    let grew = captured
-                        .as_ref()
-                        .is_none_or(|prev| controls.models.len() > prev.models.len());
-                    captured = Some(controls);
-                    if grew {
-                        aggregate_deadline =
-                            Some((Instant::now() + PROBE_AGGREGATE_WINDOW).min(deadline));
+                if !handle.catalog_pending() {
+                    let latest = handle.controls();
+                    if !latest.models.is_empty() {
+                        return Ok(latest);
                     }
+                    if !controls.models.is_empty() {
+                        return Ok(controls);
+                    }
+                } else if !controls.models.is_empty() {
+                    captured = Some(controls);
                 }
             }
             Ok(AgentEvent::Error(mut error)) => {

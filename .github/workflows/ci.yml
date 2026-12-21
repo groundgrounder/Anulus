@@ -35,7 +35,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl git pkg-config python3 ruby zsh \
-            libgtk-4-dev libadwaita-1-dev librsvg2-common gsettings-desktop-schemas \
+            libgtk-4-dev libadwaita-1-dev librsvg2-common webp-pixbuf-loader gsettings-desktop-schemas \
             adwaita-icon-theme hicolor-icon-theme fonts-noto-core fonts-noto-cjk \
             dbus-x11 xvfb xauth xdotool imagemagick
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -52,8 +52,7 @@ jobs:
           python3 -B tools/check-macos-copy.py
           python3 -B tools/check-ci-and-packaging.py
       - name: Check Rust formatting
-        # Use --all after the existing GTK formatting changes land.
-        run: cargo fmt -p anulus-agent -p anulus-core -p anulus-cli -p anulus-diagram -p anulus-ffi -- --check
+        run: cargo fmt --all -- --check
       - name: Lint the workspace
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Test with an isolated X11 session

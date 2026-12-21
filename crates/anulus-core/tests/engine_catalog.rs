@@ -38,6 +38,7 @@ def opt(flag, default=None):
 
 report_path = opt("--report")
 delay_ms = int(opt("--delay-ms", "0"))
+page2_delay_ms = int(opt("--page2-delay-ms", "20"))
 init_delay_ms = int(opt("--init-delay-ms", str(delay_ms)))
 init_marker = opt("--init-marker")
 empty_models = "--empty" in args
@@ -144,7 +145,8 @@ for line in sys.stdin:
                 "nextCursor": "page-2",
             }})
         else:
-            time.sleep(0.02)
+            if page2_delay_ms > 0:
+                time.sleep(page2_delay_ms / 1000.0)
             emit({"id": req["id"], "result": {
                 "data": [
                     {
@@ -1554,4 +1556,96 @@ fn probe_invalidated_or_superseded_during_catalog_io_does_not_persist_or_update_
         vec!["engine_catalog.json", "engine_catalog.lock"],
         "staged temp file should be cleaned up when superseded"
     );
+}
+
+#[test]
+fn probe_waits_for_slow_codex_page2_and_fails_fast_on_empty_codex_catalog() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in ["root", "area", "skills"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let peer = root.join("mock_catalog.py");
+    fs::write(&peer, MOCK_CATALOG_PEER).unwrap();
+    let config_path = root.join("config.toml");
+    let data_dir = root.join("data");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.codex_slow_page2]
+program = "python3"
+protocol = "codex"
+protocol_args = ["-u", {peer:?}, "codex", "--page2-delay-ms", "350"]
+
+[engines.codex_empty]
+program = "python3"
+protocol = "codex"
+protocol_args = ["-u", {peer:?}, "codex", "--empty"]
+
+[profiles]
+general = [{{engine = "codex_slow_page2"}}]
+"#
+        ),
+    )
+    .unwrap();
+    let options = HostOptions::new(
+        "codex-pagination-test",
+        PathBuf::from("/usr/bin/false"),
+        root.join("skills"),
+    )
+    .with_data_dir(data_dir.clone());
+    let host =
+        AnulusHost::new(Config::load(&config_path, &root).unwrap(), options.clone()).unwrap();
+
+    // Seed codex_empty cache to confirm empty model/list fails fast without overwriting it.
+    let store = EngineCatalogStore::open(Some(&data_dir));
+    let filter = host.runtime_output_filter();
+    store
+        .record(
+            "codex_empty",
+            &sample_controls("kept-codex", "Kept Codex"),
+            &filter,
+        )
+        .unwrap();
+    drop(host);
+    let host = AnulusHost::new(Config::load(&config_path, &root).unwrap(), options).unwrap();
+
+    // Page 2 delayed 350ms (well beyond the old 150ms aggregate window) must still be collected.
+    let entry = host.probe_engine_catalog("codex_slow_page2").unwrap();
+    assert_eq!(
+        entry
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["codex-m1", "codex-m2"]
+    );
+
+    // Empty Codex model/list must fail fast without waiting for the 20s default timeout.
+    let start = Instant::now();
+    let err = host.probe_engine_catalog("codex_empty").unwrap_err();
+    assert!(
+        matches!(&err, HostError::Operation(msg) if msg.contains("reported no models")),
+        "expected reported no models error, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "empty Codex model/list took too long: {:?}",
+        start.elapsed()
+    );
+    let kept = host
+        .cached_engine_catalog()
+        .into_iter()
+        .find(|e| e.engine == "codex_empty")
+        .unwrap();
+    assert_eq!(kept.models[0].id, "kept-codex");
 }

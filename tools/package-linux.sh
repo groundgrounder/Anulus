@@ -9,7 +9,9 @@ name=anulus-linux
 version=''
 nix=0 tarball=0 deb=0 rpm=0 validate_only=0 smoke_installed=0
 deb_depends='libgtk-4-1 (>= 4.16), libadwaita-1-0 (>= 1.6), librsvg2-common, gsettings-desktop-schemas, adwaita-icon-theme, hicolor-icon-theme, git'
+deb_recommends='webp-pixbuf-loader'
 rpm_requires='gtk4 >= 4.16, libadwaita >= 1.6, librsvg2, gsettings-desktop-schemas, adwaita-icon-theme, hicolor-icon-theme, git'
+rpm_recommends='webp-pixbuf-loader'
 
 usage() {
   cat <<'HELP'
@@ -184,6 +186,7 @@ Maintainer: Anulus contributors
 Section: devel
 Priority: optional
 Depends: $deb_depends
+Recommends: $deb_recommends
 Homepage: https://github.com/groundgrounder/Anulus
 Description: Layered multi-agent governance workspace
  Anulus desktop application and command-line interface.
@@ -207,6 +210,7 @@ License: AGPL-3.0-only
 URL: https://github.com/groundgrounder/Anulus
 BuildArch: x86_64
 Requires: $rpm_requires
+Recommends: $rpm_recommends
 Source0: payload.tar.gz
 
 %description
