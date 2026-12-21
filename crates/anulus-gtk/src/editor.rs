@@ -78,6 +78,7 @@ pub struct Editor {
     header_title: adw::WindowTitle,
     list_button: gtk4::Button,
     mode_toggle: gtk4::Button,
+    reveal: gtk4::Button,
     external: gtk4::Button,
     save: gtk4::Button,
     buffer: gtk4::TextBuffer,
@@ -116,13 +117,14 @@ impl Editor {
 
         let list_button = super::window::icon_button("go-previous-symbolic", Key::BackBtn);
         let mode_toggle = super::window::icon_button("document-edit-symbolic", Key::EditSourceBtn);
+        let reveal = super::window::icon_button("folder-open-symbolic", Key::FileMenuRevealInFiles);
         let external = super::window::icon_button("document-open-symbolic", Key::ExternalBtn);
         let save = super::window::icon_button("document-save-symbolic", Key::SaveBtn);
         let end_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         end_actions.set_valign(gtk4::Align::Center);
-        // Place mode_toggle before save so non-previewable files keep exact button coordinates.
         end_actions.append(&mode_toggle);
         end_actions.append(&save);
+        end_actions.append(&reveal);
         end_actions.append(&external);
         end_actions.append(right_toggle);
         header.pack_start(&list_button);
@@ -246,6 +248,7 @@ impl Editor {
             header_title,
             list_button,
             mode_toggle,
+            reveal,
             external,
             save,
             buffer,
@@ -280,6 +283,15 @@ impl Editor {
             #[weak(rename_to = this)]
             self,
             move |_| this.toggle_mode()
+        ));
+        self.reveal.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if let Some((path, is_dir)) = this.reveal_target() {
+                    this.reveal_in_file_manager(path, is_dir);
+                }
+            }
         ));
         self.external.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
@@ -515,12 +527,25 @@ impl Editor {
         );
     }
 
+    pub fn reveal_target(&self) -> Option<(PathBuf, bool)> {
+        if let Some(doc) = self.document.borrow().as_ref() {
+            Some((doc.path.clone(), false))
+        } else {
+            self.root.borrow().as_ref().map(|root| (root.clone(), true))
+        }
+    }
+
+    fn sync_reveal_visibility(&self) {
+        self.reveal.set_visible(self.reveal_target().is_some());
+    }
+
     fn controls(&self, source: bool, previewable: bool) {
         self.list_button.set_visible(source);
         self.mode_toggle.set_visible(source && previewable);
         self.external.set_visible(source);
         self.save.set_visible(source);
         self.save.set_sensitive(false);
+        self.sync_reveal_visibility();
     }
 
     fn update_mode_toggle(&self) {
@@ -632,8 +657,8 @@ impl Editor {
         self.bump_preview();
         self.release_source_focus();
         self.release_preview_focus();
-        self.controls(false, false);
         self.document.borrow_mut().take();
+        self.controls(false, false);
         self.surface.borrow_mut().take();
         super::window::clear(&self.preview_host);
         self.view_mode.set(ViewMode::Source);
@@ -1415,6 +1440,16 @@ impl Editor {
     }
 
     #[cfg(test)]
+    pub fn test_reveal_visible(&self) -> bool {
+        self.reveal.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn test_reveal_target(&self) -> Option<(PathBuf, bool)> {
+        self.reveal_target()
+    }
+
+    #[cfg(test)]
     pub fn test_header_title(&self) -> String {
         self.header_title.title().into()
     }
@@ -1443,12 +1478,6 @@ impl Editor {
     pub fn test_document_path(&self) -> Option<PathBuf> {
         self.document.borrow().as_ref().map(|doc| doc.path.clone())
     }
-
-    #[cfg(test)]
-    pub fn test_cursor_line(&self) -> usize {
-        let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
-        iter.line().max(0) as usize + 1
-    }
 }
 
 fn context_menu_button(icon_name: &str, label_key: Key) -> gtk4::Button {
@@ -1472,13 +1501,21 @@ pub fn relative_path_for(root: Option<&Path>, path: &Path) -> String {
     if let Some(root) = root {
         if let Ok(rel) = path.strip_prefix(root) {
             let text = rel.display().to_string();
-            return if text.is_empty() { ".".to_owned() } else { text };
+            return if text.is_empty() {
+                ".".to_owned()
+            } else {
+                text
+            };
         }
         let norm_root = normalize_path(root);
         let norm_path = normalize_path(path);
         if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
             let text = rel.display().to_string();
-            return if text.is_empty() { ".".to_owned() } else { text };
+            return if text.is_empty() {
+                ".".to_owned()
+            } else {
+                text
+            };
         }
     }
     path.display().to_string()

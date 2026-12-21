@@ -1649,6 +1649,104 @@ row.settings-route-row.settings-engine-selected {
   background-color: alpha(@accent_bg_color, 0.13);
 }
 
+/* Tool Available Models Catalog Card & Routing Quick Pickers */
+.settings-catalog-card {
+  padding: 0;
+}
+
+.settings-catalog-header {
+  padding: 6px 10px 6px 6px;
+}
+
+button.settings-catalog-toggle {
+  padding: 4px 8px;
+  border-radius: 7px;
+}
+
+button.settings-catalog-toggle:hover {
+  background-color: alpha(currentColor, 0.055);
+}
+
+.settings-catalog-title {
+  font-weight: 600;
+  font-size: 0.94em;
+}
+
+.settings-catalog-summary {
+  font-size: 0.84em;
+}
+
+button.settings-catalog-probe-btn {
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 7px;
+  font-size: 0.86em;
+  font-weight: 600;
+}
+
+.settings-catalog-error {
+  padding: 8px 12px;
+  background-color: alpha(@warning_color, 0.11);
+}
+
+.settings-catalog-error-text {
+  font-size: 0.86em;
+}
+
+.settings-catalog-model-row {
+  padding: 8px 14px;
+}
+
+.settings-catalog-model-name {
+  font-weight: 500;
+  font-size: 0.92em;
+}
+
+.settings-catalog-model-id {
+  font-family: monospace;
+  font-size: 0.82em;
+}
+
+.settings-catalog-empty {
+  padding: 10px 14px;
+  font-size: 0.86em;
+}
+
+.settings-thought-pill {
+  font-size: 0.76em;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.07);
+}
+
+.settings-thought-pill.is-default {
+  font-weight: 600;
+  background-color: alpha(@accent_bg_color, 0.16);
+  color: @accent_color;
+}
+
+.settings-route-desc-row {
+  padding: 2px 0;
+}
+
+.settings-route-desc-label {
+  font-size: 0.88em;
+}
+
+menubutton.settings-route-picker-btn > button {
+  min-width: 24px;
+  min-height: 28px;
+  padding: 0 4px;
+  border-radius: 6px;
+  opacity: 0.76;
+}
+
+menubutton.settings-route-picker-btn > button:hover {
+  opacity: 1.0;
+  background-color: alpha(currentColor, 0.07);
+}
+
 /* New Time-Window Statistics Dashboard */
 .stats-filter-bar {
   padding: 6px 14px;

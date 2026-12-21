@@ -1,10 +1,14 @@
 use crate::i18n::{Key, text};
 use anulus_core::{
-    DiscoveredProtocolAgent, EngineAdapter, ExecutionWorkspaceConfigEntry, ProtocolKind,
-    ProtocolPermissionMode, RuntimeSettings, StackCandidate, WorkspaceConfigEntry,
+    DiscoveredProtocolAgent, EngineAdapter, EngineCatalogEntry, ExecutionWorkspaceConfigEntry,
+    ProtocolKind, ProtocolPermissionMode, RuntimeSettings, StackCandidate, WorkspaceConfigEntry,
     WorkspacesConfig,
+    agent::{ModelOption, ThoughtLevelOption},
     config::{EngineConfig, ProxyConfig, is_valid_engine_id},
-    routing::{BUILTIN_PROFILES, Profiles, VERIFY_PROFILE},
+    routing::{
+        BUILTIN_PROFILES, MAX_PROFILE_DESCRIPTION_CHARS, ProfileDescriptions, Profiles,
+        VERIFY_PROFILE,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -343,7 +347,9 @@ impl WorkspacesDraft {
             if level2.is_empty() || !valid_l2.contains(level2) {
                 return Err((
                     Key::SettingsWorkspaceLevel2Error,
-                    format!("execution workspace {id} references unknown level2 workspace {level2:?}"),
+                    format!(
+                        "execution workspace {id} references unknown level2 workspace {level2:?}"
+                    ),
                 ));
             }
             l3_entries.push(ExecutionWorkspaceConfigEntry {
@@ -650,6 +656,13 @@ impl RoutingSection {
         }
     }
 
+    pub const fn selection_hint_key(self) -> Key {
+        match self {
+            Self::Execution => Key::SettingsRouteExecutionHint,
+            Self::Verification => Key::SettingsRouteVerificationHint,
+        }
+    }
+
     pub fn for_profile_name(name: &str) -> Self {
         let trimmed = name.trim();
         if trimmed == VERIFY_PROFILE || trimmed.starts_with("verify_") {
@@ -676,6 +689,7 @@ pub struct RouteProfileDraft {
     pub name: String,
     pub is_builtin: bool,
     pub candidates: Vec<RouteCandidateDraft>,
+    pub custom_description: String,
 }
 
 impl RouteProfileDraft {
@@ -695,8 +709,52 @@ impl RouteProfileDraft {
         }
     }
 
+    pub fn builtin_description(&self) -> Option<&'static str> {
+        self.description_key().map(text)
+    }
+
+    pub fn display_description(&self) -> Option<String> {
+        let trimmed = self.custom_description.trim();
+        if !trimmed.is_empty() {
+            Some(trimmed.to_owned())
+        } else {
+            self.builtin_description().map(str::to_owned)
+        }
+    }
+
+    pub fn normalize_single_line_description(raw: &str) -> String {
+        raw.replace("\r\n", " ").replace(['\n', '\r'], " ")
+    }
+
+    pub fn validate_description(&self) -> Result<Option<String>, (Key, String)> {
+        if self.custom_description.contains(['\n', '\r', '\0']) {
+            return Err((
+                Key::SettingsRouteDescriptionError,
+                format!(
+                    "profile {}: description must be a single line without NUL",
+                    self.name
+                ),
+            ));
+        }
+        let trimmed = self.custom_description.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.chars().count() > MAX_PROFILE_DESCRIPTION_CHARS {
+            return Err((
+                Key::SettingsRouteDescriptionError,
+                format!(
+                    "profile {}: description exceeds {MAX_PROFILE_DESCRIPTION_CHARS} characters",
+                    self.name
+                ),
+            ));
+        }
+        Ok(Some(trimmed.to_owned()))
+    }
+
     pub fn from_profiles(
         profiles: &Profiles,
+        descriptions: &ProfileDescriptions,
         engines: &[EngineDraft],
         seq: &mut u64,
     ) -> Vec<Self> {
@@ -724,11 +782,13 @@ impl RouteProfileDraft {
                     }
                 })
                 .collect();
+            let custom_description = descriptions.get(&name).cloned().unwrap_or_default();
             Self {
                 key: alloc(),
                 name,
                 is_builtin,
                 candidates: mapped,
+                custom_description,
             }
         };
 
@@ -743,6 +803,62 @@ impl RouteProfileDraft {
             }
         }
         out
+    }
+}
+
+pub fn cached_models_for_engine<'a>(
+    catalog: &'a BTreeMap<String, EngineCatalogEntry>,
+    engine_id: &str,
+) -> &'a [ModelOption] {
+    let key = engine_id.trim();
+    if key.is_empty() {
+        return &[];
+    }
+    catalog
+        .get(key)
+        .map(|entry| entry.models.as_slice())
+        .unwrap_or(&[])
+}
+
+pub fn cached_thought_levels_for_engine<'a>(
+    catalog: &'a BTreeMap<String, EngineCatalogEntry>,
+    engine_id: &str,
+    model_id: &str,
+) -> &'a [ThoughtLevelOption] {
+    let key = engine_id.trim();
+    if key.is_empty() {
+        return &[];
+    }
+    let Some(entry) = catalog.get(key) else {
+        return &[];
+    };
+    let trimmed_model = model_id.trim();
+    if !trimmed_model.is_empty()
+        && let Some(model) = entry.models.iter().find(|m| m.id == trimmed_model)
+        && !model.thought_levels.is_empty()
+    {
+        return model.thought_levels.as_slice();
+    }
+    entry.thought_levels.as_slice()
+}
+
+pub fn classify_catalog_probe_error(raw: &str) -> Key {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("unknown engine")
+        || lower.contains("not configured")
+        || lower.contains("no longer configured")
+    {
+        Key::SettingsCatalogSaveFirstHint
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        Key::ChatErrTimeout
+    } else if lower.contains("no such file")
+        || lower.contains("permission denied")
+        || lower.contains("failed to spawn")
+        || lower.contains("command not found")
+    {
+        Key::ChatErrSpawnFailed
+    } else {
+        Key::SettingsCatalogProbeError
     }
 }
 
@@ -943,6 +1059,7 @@ pub struct ValidatedSettings {
     pub workspaces: WorkspacesConfig,
     pub engines: BTreeMap<String, EngineConfig>,
     pub profiles: Profiles,
+    pub profile_descriptions: ProfileDescriptions,
 }
 
 pub struct SettingsSubmission {
@@ -961,8 +1078,9 @@ impl SettingsSubmission {
         let external_editor = if self.external.trim().is_empty() {
             None
         } else {
-            let parsed = shell_words::split(&self.external)
-                .map_err(|error| SettingsSaveError::new(SettingsTab::General, Key::EditorError, error.to_string()))?;
+            let parsed = shell_words::split(&self.external).map_err(|error| {
+                SettingsSaveError::new(SettingsTab::General, Key::EditorError, error.to_string())
+            })?;
             if parsed.first().is_none_or(|p| p.trim().is_empty())
                 || parsed.iter().any(|arg| arg.contains('\0'))
             {
@@ -974,8 +1092,9 @@ impl SettingsSubmission {
             }
             Some(parsed)
         };
-        let mut proxy = toml::from_str::<ProxyConfig>(&self.proxy)
-            .map_err(|error| SettingsSaveError::new(SettingsTab::General, Key::ProxyError, error.to_string()))?;
+        let mut proxy = toml::from_str::<ProxyConfig>(&self.proxy).map_err(|error| {
+            SettingsSaveError::new(SettingsTab::General, Key::ProxyError, error.to_string())
+        })?;
         proxy.strict_direct = self.direct;
         let runtime = RuntimeSettings {
             confirm_before_dispatch: self.confirm,
@@ -986,7 +1105,9 @@ impl SettingsSubmission {
         let workspaces = self
             .workspaces
             .to_workspaces_config()
-            .map_err(|(key, detail)| SettingsSaveError::new(SettingsTab::Workspaces, key, detail))?;
+            .map_err(|(key, detail)| {
+                SettingsSaveError::new(SettingsTab::Workspaces, key, detail)
+            })?;
 
         let mut engines = BTreeMap::new();
         let mut engine_ids_by_key = BTreeMap::new();
@@ -1009,6 +1130,7 @@ impl SettingsSubmission {
         }
 
         let mut profiles = Profiles::new();
+        let mut profile_descriptions = ProfileDescriptions::new();
         let mut seen_profiles = BTreeSet::new();
         for profile in &self.profiles {
             let id = profile.name.trim();
@@ -1029,6 +1151,14 @@ impl SettingsSubmission {
                 );
                 err.profile_key = Some(profile.key);
                 return Err(err);
+            }
+            let validated_desc = profile.validate_description().map_err(|(key, detail)| {
+                let mut err = SettingsSaveError::new(SettingsTab::Routing, key, detail);
+                err.profile_key = Some(profile.key);
+                err
+            })?;
+            if let Some(description) = validated_desc {
+                profile_descriptions.insert(id.to_owned(), description);
             }
             if profile.is_builtin && profile.candidates.is_empty() {
                 continue;
@@ -1091,6 +1221,7 @@ impl SettingsSubmission {
             workspaces,
             engines,
             profiles,
+            profile_descriptions,
         })
     }
 }
@@ -1105,7 +1236,10 @@ pub fn classify_host_save_error(detail: &str) -> (SettingsTab, Key) {
     {
         (SettingsTab::Workspaces, Key::SettingsWorkspaceActiveError)
     } else if lower.contains("duplicate workspace id") {
-        (SettingsTab::Workspaces, Key::SettingsWorkspaceDuplicateError)
+        (
+            SettingsTab::Workspaces,
+            Key::SettingsWorkspaceDuplicateError,
+        )
     } else if lower.contains("unknown level2 workspace")
         || lower.contains("unknown governance workspace")
     {
@@ -1114,6 +1248,8 @@ pub fn classify_host_save_error(detail: &str) -> (SettingsTab, Key) {
         (SettingsTab::Workspaces, Key::SettingsWorkspaceIdError)
     } else if lower.contains("workspace") && lower.contains("invalid path") {
         (SettingsTab::Workspaces, Key::SettingsWorkspacePathError)
+    } else if lower.contains("profile_descriptions") || lower.contains("profile description") {
+        (SettingsTab::Routing, Key::SettingsRouteDescriptionError)
     } else if lower.contains("profile ") && lower.contains("references unknown engine") {
         (SettingsTab::Routing, Key::SettingsEngineProfileRefError)
     } else if lower.contains("invalid profile candidate chain") {

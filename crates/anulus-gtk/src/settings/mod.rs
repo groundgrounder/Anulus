@@ -2,28 +2,34 @@ pub mod model;
 
 use crate::{
     i18n::{Key, text},
+    sidebar,
     window::{Window, alert, scroll},
     worker::{
         Backend, Choices, Outcome, Worker, redact_literal_secrets, sanitize_credentials_in_error,
+        scrub_engine_catalog_entry,
     },
 };
 use anulus_core::{
-    Config, DiscoveredProtocolAgent, ProtocolKind, RuntimeSettings, WorkspacesConfig,
-    config::EngineConfig, routing::Profiles,
+    Config, DiscoveredProtocolAgent, EngineCatalogEntry, ProtocolKind, RuntimeSettings,
+    WorkspacesConfig,
+    agent::{ModelOption, ThoughtLevelOption},
+    config::EngineConfig,
+    routing::{ProfileDescriptions, Profiles},
 };
-use gtk4::{gio, glib, pango, prelude::*};
+use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use model::{
     CommandProbe, ConfigFingerprint, EngineDraft, EnginePreset, ExecutionWorkspaceDraft,
     RouteCandidateDraft, RouteProfileDraft, RoutingSection, SettingsSaveError, SettingsSubmission,
-    SettingsTab, WorkspaceDraft, WorkspacesDraft, abbreviate_home_path, classify_host_save_error,
+    SettingsTab, WorkspaceDraft, WorkspacesDraft, abbreviate_home_path, cached_models_for_engine,
+    cached_thought_levels_for_engine, classify_catalog_probe_error, classify_host_save_error,
     filter_unconfigured_discovered, has_id_conflict, permission_option_label, permission_options,
     probe_command_in_path, protocol_label, read_config_fingerprint, suggested_workspace_id_for_dir,
     unique_engine_id, unique_profile_id, unique_workspace_id,
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     time::Duration,
@@ -34,6 +40,8 @@ struct SettingsSnapshot {
     workspaces: WorkspacesConfig,
     engines: BTreeMap<String, EngineConfig>,
     profiles: Profiles,
+    profile_descriptions: ProfileDescriptions,
+    engine_catalog: Vec<EngineCatalogEntry>,
     config_path: PathBuf,
     fingerprint: Option<ConfigFingerprint>,
 }
@@ -46,18 +54,27 @@ type SaveCallback = Box<
 type SavedCallback = Box<dyn Fn(Choices) + 'static>;
 
 pub fn open(window: &Rc<Window>) {
+    if let Some(existing) = window.existing_settings_window() {
+        existing.present();
+        return;
+    }
+    if !window.begin_settings_open() {
+        return;
+    }
     let home = window.home_dir().to_path_buf();
     window.worker.call::<Outcome<SettingsSnapshot>>(
         |state| {
             let host = state.host()?;
             let config_path = state.config_path.clone();
-            let fingerprint =
-                (!config_path.as_os_str().is_empty()).then(|| read_config_fingerprint(&config_path));
+            let fingerprint = (!config_path.as_os_str().is_empty())
+                .then(|| read_config_fingerprint(&config_path));
             Ok(SettingsSnapshot {
                 runtime: host.runtime_settings(),
                 workspaces: host.configured_workspaces(),
                 engines: host.configured_engines(),
                 profiles: host.configured_profiles(),
+                profile_descriptions: host.configured_profile_descriptions(),
+                engine_catalog: state.cached_engine_catalog(),
                 config_path,
                 fingerprint,
             })
@@ -65,42 +82,68 @@ pub fn open(window: &Rc<Window>) {
         glib::clone!(
             #[weak]
             window,
-            move |result| match result {
-                Ok(snapshot) => {
-                    let worker = window.worker.clone();
-                    let save_worker = worker.clone();
-                    let on_save: SaveCallback = Box::new(move |submission, done| {
-                        save_worker.call::<Result<Choices, SettingsSaveError>>(
-                            move |state| save_settings_submission(state, submission),
-                            done,
-                        );
-                    });
-                    let on_saved: SavedCallback = Box::new(glib::clone!(
-                        #[weak]
-                        window,
-                        move |choices| {
-                            window.refresh_choices(choices);
-                            window.notice(Key::SavedMessage);
-                        }
-                    ));
-                    let _ = present_dialog(
-                        &window.widget,
-                        worker,
-                        home,
-                        snapshot,
-                        on_save,
-                        on_saved,
-                        true,
-                    );
+            move |result| {
+                if window.is_closing() {
+                    window.clear_settings_window();
+                    return;
                 }
-                Err(error) => alert(&window.widget, Key::SettingsError, Some(&error)),
+                if let Some(existing) = window.existing_settings_window() {
+                    window.finish_settings_open(None);
+                    existing.present();
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        let worker = window.worker.clone();
+                        let save_worker = worker.clone();
+                        let on_save: SaveCallback = Box::new(move |submission, done| {
+                            save_worker.call::<Result<Choices, SettingsSaveError>>(
+                                move |state| save_settings_submission(state, submission),
+                                done,
+                            );
+                        });
+                        let on_saved: SavedCallback = Box::new(glib::clone!(
+                            #[weak]
+                            window,
+                            move |choices| {
+                                window.refresh_choices(choices);
+                                window.notice(Key::SavedMessage);
+                            }
+                        ));
+                        let on_closed: Box<dyn FnOnce() + 'static> = Box::new(glib::clone!(
+                            #[weak]
+                            window,
+                            move || {
+                                window.clear_settings_window();
+                            }
+                        ));
+                        if let Some((_, weak_win)) = present_window(
+                            &window.widget,
+                            worker,
+                            home,
+                            snapshot,
+                            on_save,
+                            on_saved,
+                            Some(on_closed),
+                            true,
+                        ) {
+                            window.finish_settings_open(Some(weak_win));
+                        } else {
+                            window.clear_settings_window();
+                        }
+                    }
+                    Err(error) => {
+                        window.clear_settings_window();
+                        alert(&window.widget, Key::SettingsError, Some(&error));
+                    }
+                }
             }
         ),
     );
 }
 
 pub(crate) struct SettingsController {
-    dialog: glib::WeakRef<adw::Dialog>,
+    window: glib::WeakRef<adw::Window>,
     worker: Worker,
     home: PathBuf,
     config_path: PathBuf,
@@ -137,6 +180,15 @@ pub(crate) struct SettingsController {
     env_expander: adw::ExpanderRow,
     env_add_buf: gtk4::TextBuffer,
     env_unset_buf: gtk4::TextBuffer,
+    catalog_group: adw::PreferencesGroup,
+    catalog_toggle_icon: gtk4::Image,
+    catalog_summary_label: gtk4::Label,
+    catalog_probe_btn: gtk4::Button,
+    catalog_error_sep: gtk4::Separator,
+    catalog_error_box: gtk4::Box,
+    catalog_error_label: gtk4::Label,
+    catalog_body_sep: gtk4::Separator,
+    catalog_body_box: gtk4::Box,
     // Tab 4: Routing controls
     route_exec_list: gtk4::ListBox,
     route_verify_list: gtk4::ListBox,
@@ -148,7 +200,13 @@ pub(crate) struct SettingsController {
     // Mutable draft state
     workspaces: RefCell<WorkspacesDraft>,
     drafts: RefCell<Vec<EngineDraft>>,
+    persisted_engine_ids: RefCell<BTreeSet<String>>,
     selected_key: Cell<Option<u64>>,
+    catalog_by_engine: RefCell<BTreeMap<String, EngineCatalogEntry>>,
+    catalog_expanded: RefCell<BTreeSet<String>>,
+    probing_engines: RefCell<BTreeSet<String>>,
+    catalog_errors: RefCell<BTreeMap<String, (Key, String)>>,
+    catalog_probe_generations: RefCell<BTreeMap<String, u64>>,
     profiles: RefCell<Vec<RouteProfileDraft>>,
     selected_profile_key: Cell<Option<u64>>,
     next_key: Cell<u64>,
@@ -158,6 +216,7 @@ pub(crate) struct SettingsController {
     probe_generation: Cell<u64>,
     checking_external: Cell<bool>,
     saving: Cell<bool>,
+    closed: Cell<bool>,
     on_save: SaveCallback,
     on_saved: SavedCallback,
 }
@@ -167,26 +226,30 @@ struct ConfiguredRowWidgets {
     radio: gtk4::CenterBox,
 }
 
-fn present_dialog(
+#[allow(clippy::too_many_arguments)]
+fn present_window(
     parent: &impl IsA<gtk4::Widget>,
     worker: Worker,
     home: PathBuf,
     snapshot: SettingsSnapshot,
     on_save: SaveCallback,
     on_saved: SavedCallback,
+    on_closed: Option<Box<dyn FnOnce() + 'static>>,
     auto_discover: bool,
-) -> Option<(Weak<SettingsController>, glib::WeakRef<adw::Dialog>)> {
+) -> Option<(Weak<SettingsController>, glib::WeakRef<adw::Window>)> {
     let Ok(proxy_source) = snapshot.runtime.proxy_toml() else {
         alert(parent, Key::SettingsError, None);
         return None;
     };
 
-    let dialog = adw::Dialog::builder()
+    let settings_win = adw::Window::builder()
         .title(text(Key::SettingsTitle))
-        .content_width(860)
-        .content_height(620)
+        .default_width(880)
+        .default_height(640)
+        .resizable(true)
         .build();
-    dialog.add_css_class("settings-dialog");
+    settings_win.set_size_request(720, 520);
+    settings_win.add_css_class("settings-window");
 
     let header = adw::HeaderBar::new();
     header.set_show_start_title_buttons(false);
@@ -534,6 +597,85 @@ fn present_dialog(
     detail_group.add(&env_expander);
 
     tools_page.add(&detail_group);
+
+    // Collapsible Available Models catalog card (default collapsed, manual probe on demand)
+    let catalog_group = adw::PreferencesGroup::builder().visible(false).build();
+    let catalog_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    catalog_card.add_css_class("card");
+    catalog_card.add_css_class("settings-catalog-card");
+
+    let catalog_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    catalog_header.add_css_class("settings-catalog-header");
+
+    let catalog_toggle_btn = gtk4::Button::new();
+    catalog_toggle_btn.add_css_class("flat");
+    catalog_toggle_btn.add_css_class("settings-catalog-toggle");
+    catalog_toggle_btn.set_hexpand(true);
+    let catalog_toggle_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    catalog_toggle_row.set_valign(gtk4::Align::Center);
+    let catalog_toggle_icon = gtk4::Image::from_icon_name("pan-end-symbolic");
+    catalog_toggle_icon.set_pixel_size(14);
+    let catalog_title_lbl = gtk4::Label::new(Some(text(Key::SettingsCatalogTitle)));
+    catalog_title_lbl.add_css_class("settings-catalog-title");
+    catalog_title_lbl.set_xalign(0.0);
+    let catalog_summary_label = gtk4::Label::new(Some(text(Key::SettingsCatalogNotCached)));
+    catalog_summary_label.add_css_class("dim-label");
+    catalog_summary_label.add_css_class("settings-catalog-summary");
+    catalog_summary_label.set_xalign(0.0);
+    catalog_summary_label.set_hexpand(true);
+    catalog_summary_label.set_single_line_mode(true);
+    catalog_summary_label.set_ellipsize(pango::EllipsizeMode::End);
+    catalog_toggle_row.append(&catalog_toggle_icon);
+    catalog_toggle_row.append(&catalog_title_lbl);
+    catalog_toggle_row.append(&catalog_summary_label);
+    catalog_toggle_btn.set_child(Some(&catalog_toggle_row));
+
+    let catalog_probe_btn = gtk4::Button::with_label(text(Key::SettingsCatalogProbeBtn));
+    catalog_probe_btn.add_css_class("settings-catalog-probe-btn");
+    catalog_probe_btn.set_valign(gtk4::Align::Center);
+
+    catalog_header.append(&catalog_toggle_btn);
+    catalog_header.append(&catalog_probe_btn);
+    catalog_card.append(&catalog_header);
+
+    let catalog_error_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    catalog_error_sep.set_visible(false);
+    catalog_card.append(&catalog_error_sep);
+
+    let catalog_error_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    catalog_error_box.add_css_class("settings-catalog-error");
+    catalog_error_box.set_visible(false);
+    let catalog_error_icon = gtk4::Image::from_icon_name("dialog-warning-symbolic");
+    catalog_error_icon.add_css_class("warning-icon");
+    catalog_error_icon.set_valign(gtk4::Align::Center);
+    let catalog_error_label = gtk4::Label::new(None);
+    catalog_error_label.add_css_class("settings-catalog-error-text");
+    catalog_error_label.set_xalign(0.0);
+    catalog_error_label.set_hexpand(true);
+    catalog_error_label.set_wrap(true);
+    let catalog_error_dismiss_btn = gtk4::Button::from_icon_name("window-close-symbolic");
+    catalog_error_dismiss_btn.add_css_class("flat");
+    catalog_error_dismiss_btn.add_css_class("chat-dismiss-btn");
+    catalog_error_dismiss_btn.set_valign(gtk4::Align::Center);
+    catalog_error_dismiss_btn.set_tooltip_text(Some(text(Key::ChatDismissBtn)));
+    catalog_error_dismiss_btn
+        .update_property(&[gtk4::accessible::Property::Label(text(Key::ChatDismissBtn))]);
+    catalog_error_box.append(&catalog_error_icon);
+    catalog_error_box.append(&catalog_error_label);
+    catalog_error_box.append(&catalog_error_dismiss_btn);
+    catalog_card.append(&catalog_error_box);
+
+    let catalog_body_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    catalog_body_sep.set_visible(false);
+    catalog_card.append(&catalog_body_sep);
+
+    let catalog_body_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    catalog_body_box.set_visible(false);
+    catalog_card.append(&catalog_body_box);
+
+    catalog_group.add(&catalog_card);
+    tools_page.add(&catalog_group);
+
     stack.add_named(&tools_page, Some(SettingsTab::Tools.as_name()));
 
     // ===== Tab 4: Routing (Master-Detail) =====
@@ -561,14 +703,19 @@ fn present_dialog(
 
     let route_master_scroll = scroll(&route_master_box);
     route_master_scroll.set_hexpand(false);
-    route_master_scroll.set_width_request(210);
+    route_master_scroll.set_width_request(196);
     routing_page.append(&route_master_scroll);
 
     let route_detail_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
     route_detail_box.add_css_class("settings-route-detail");
     route_detail_box.set_hexpand(true);
-    let route_detail_scroll = scroll(&route_detail_box);
-    route_detail_scroll.set_hexpand(true);
+    let route_detail_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .hexpand(true)
+        .vexpand(true)
+        .child(&route_detail_box)
+        .build();
     routing_page.append(&route_detail_scroll);
 
     stack.add_named(&routing_page, Some(SettingsTab::Routing.as_name()));
@@ -594,23 +741,33 @@ fn present_dialog(
     footer.append(&footer_buttons);
     toolbar.add_bottom_bar(&footer);
 
-    dialog.set_child(Some(&toolbar));
+    settings_win.set_content(Some(&toolbar));
 
     // Seed initial drafts from snapshot
     let mut seq = 1u64;
     let initial_workspaces = WorkspacesDraft::from_config(&snapshot.workspaces, &mut seq);
+    let initial_persisted_ids: BTreeSet<String> = snapshot.engines.keys().cloned().collect();
     let mut initial_drafts = Vec::with_capacity(snapshot.engines.len());
     for (id, config) in snapshot.engines {
         initial_drafts.push(EngineDraft::from_existing(seq, id, config));
         seq += 1;
     }
+    let initial_catalog: BTreeMap<String, EngineCatalogEntry> = snapshot
+        .engine_catalog
+        .into_iter()
+        .map(|entry| (entry.engine.clone(), entry))
+        .collect();
     let initial_selected_engine = initial_drafts.first().map(|draft| draft.key);
-    let initial_profiles =
-        RouteProfileDraft::from_profiles(&snapshot.profiles, &initial_drafts, &mut seq);
+    let initial_profiles = RouteProfileDraft::from_profiles(
+        &snapshot.profiles,
+        &snapshot.profile_descriptions,
+        &initial_drafts,
+        &mut seq,
+    );
     let initial_selected_profile = initial_profiles.first().map(|p| p.key);
 
     let controller = Rc::new(SettingsController {
-        dialog: dialog.downgrade(),
+        window: settings_win.downgrade(),
         worker,
         home,
         config_path: snapshot.config_path,
@@ -643,6 +800,15 @@ fn present_dialog(
         env_expander,
         env_add_buf,
         env_unset_buf,
+        catalog_group,
+        catalog_toggle_icon,
+        catalog_summary_label,
+        catalog_probe_btn,
+        catalog_error_sep,
+        catalog_error_box,
+        catalog_error_label,
+        catalog_body_sep,
+        catalog_body_box,
         route_exec_list,
         route_verify_list,
         route_detail_box,
@@ -651,7 +817,13 @@ fn present_dialog(
         cancel_btn,
         workspaces: RefCell::new(initial_workspaces),
         drafts: RefCell::new(initial_drafts),
+        persisted_engine_ids: RefCell::new(initial_persisted_ids),
         selected_key: Cell::new(initial_selected_engine),
+        catalog_by_engine: RefCell::new(initial_catalog),
+        catalog_expanded: RefCell::new(BTreeSet::new()),
+        probing_engines: RefCell::new(BTreeSet::new()),
+        catalog_errors: RefCell::new(BTreeMap::new()),
+        catalog_probe_generations: RefCell::new(BTreeMap::new()),
         profiles: RefCell::new(initial_profiles),
         selected_profile_key: Cell::new(initial_selected_profile),
         next_key: Cell::new(seq),
@@ -661,6 +833,7 @@ fn present_dialog(
         probe_generation: Cell::new(0),
         checking_external: Cell::new(false),
         saving: Cell::new(false),
+        closed: Cell::new(false),
         on_save,
         on_saved,
     });
@@ -706,6 +879,8 @@ fn present_dialog(
         &ws_l3_add_btn,
         &rescan_btn,
         &browse_btn,
+        &catalog_toggle_btn,
+        &catalog_error_dismiss_btn,
         &add_exec_btn,
         &add_verify_btn,
     );
@@ -717,6 +892,28 @@ fn present_dialog(
     if auto_discover {
         controller.rescan_discovered();
     }
+
+    // Escape / Ctrl+W close shortcuts (Bubble phase lets open popovers/dropdowns handle Escape first).
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        settings_win,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, state| {
+            let is_escape = key == gdk::Key::Escape;
+            let is_ctrl_w = matches!(key, gdk::Key::w | gdk::Key::W)
+                && state.contains(gdk::ModifierType::CONTROL_MASK);
+            if is_escape || is_ctrl_w {
+                settings_win.close();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    ));
+    settings_win.add_controller(keys);
 
     // Periodic external config.toml change detection while open
     let mut poll_source = None;
@@ -734,37 +931,48 @@ fn present_dialog(
                 }
             ),
         ));
-        if let Some(win) = parent
-            .root()
-            .and_then(|root| root.downcast::<gtk4::Window>().ok())
-        {
-            win.connect_is_active_notify(glib::clone!(
-                #[weak]
-                controller,
-                move |win| {
-                    if win.is_active() {
-                        controller.check_external_change();
-                    }
+        settings_win.connect_is_active_notify(glib::clone!(
+            #[weak]
+            controller,
+            move |win| {
+                if win.is_active() {
+                    controller.check_external_change();
                 }
-            ));
-        }
+            }
+        ));
     }
 
     let weak_controller = Rc::downgrade(&controller);
-    let weak_dialog = dialog.downgrade();
+    let weak_window = settings_win.downgrade();
 
-    // Own the single strong Rc<SettingsController> here and release it immediately when closed.
-    let owner = RefCell::new(Some(controller));
-    let poll_slot = RefCell::new(poll_source);
-    dialog.connect_closed(move |_| {
-        if let Some(source) = poll_slot.borrow_mut().take() {
-            source.remove();
+    // Own the single strong Rc<SettingsController> here and release it immediately when closed or destroyed.
+    let teardown: Rc<dyn Fn()> = Rc::new({
+        let owner = RefCell::new(Some(controller));
+        let poll_slot = RefCell::new(poll_source);
+        let closed_cb = RefCell::new(on_closed);
+        move || {
+            if let Some(source) = poll_slot.borrow_mut().take() {
+                source.remove();
+            }
+            if let Some(ctrl) = owner.borrow_mut().take() {
+                ctrl.mark_closed();
+            }
+            if let Some(cb) = closed_cb.borrow_mut().take() {
+                cb();
+            }
         }
-        let _ = owner.borrow_mut().take();
+    });
+    let teardown_on_close = teardown.clone();
+    settings_win.connect_close_request(move |_| {
+        teardown_on_close();
+        glib::Propagation::Proceed
+    });
+    settings_win.connect_destroy(move |_| {
+        teardown();
     });
 
-    dialog.present(Some(parent));
-    Some((weak_controller, weak_dialog))
+    settings_win.present();
+    Some((weak_controller, weak_window))
 }
 
 fn add_inline_button(label_key: Key) -> gtk4::Button {
@@ -862,6 +1070,14 @@ fn append_env_editor(
 }
 
 impl SettingsController {
+    fn mark_closed(&self) {
+        self.closed.set(true);
+        self.probe_generation
+            .set(self.probe_generation.get().wrapping_add(1));
+        self.catalog_probe_generations.borrow_mut().clear();
+        self.probing_engines.borrow_mut().clear();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn wire_signals(
         self: &Rc<Self>,
@@ -871,6 +1087,8 @@ impl SettingsController {
         ws_l3_add_btn: &gtk4::Button,
         rescan_btn: &gtk4::Button,
         browse_btn: &gtk4::Button,
+        catalog_toggle_btn: &gtk4::Button,
+        catalog_error_dismiss_btn: &gtk4::Button,
         add_exec_btn: &gtk4::Button,
         add_verify_btn: &gtk4::Button,
     ) {
@@ -899,8 +1117,8 @@ impl SettingsController {
             #[weak(rename_to = this)]
             self,
             move |_| {
-                if let Some(dialog) = this.dialog.upgrade() {
-                    dialog.close();
+                if let Some(window) = this.window.upgrade() {
+                    window.close();
                 }
             }
         ));
@@ -976,6 +1194,30 @@ impl SettingsController {
             }
         ));
 
+        catalog_toggle_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.toggle_catalog_expanded();
+            }
+        ));
+
+        self.catalog_probe_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.probe_selected_engine_catalog();
+            }
+        ));
+
+        catalog_error_dismiss_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.dismiss_selected_catalog_error();
+            }
+        ));
+
         self.id_entry.connect_changed(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -995,6 +1237,7 @@ impl SettingsController {
                 }
                 this.sync_selected_summary();
                 this.sync_id_validation_style();
+                this.sync_catalog_card();
                 this.refresh_discovered_list();
                 this.rebuild_routing_detail();
                 this.clear_footer_error();
@@ -1222,6 +1465,8 @@ impl SettingsController {
                     workspaces: config.configured_workspaces().clone(),
                     engines: config.engines,
                     profiles: config.profiles,
+                    profile_descriptions: config.profile_descriptions,
+                    engine_catalog: state.cached_engine_catalog(),
                     config_path: path,
                     fingerprint: Some(fingerprint),
                 })
@@ -1265,18 +1510,35 @@ impl SettingsController {
 
         let mut seq = self.next_key.get();
         let ws = WorkspacesDraft::from_config(&snapshot.workspaces, &mut seq);
+        let persisted_ids: BTreeSet<String> = snapshot.engines.keys().cloned().collect();
         let mut drafts = Vec::with_capacity(snapshot.engines.len());
         for (id, config) in snapshot.engines {
             drafts.push(EngineDraft::from_existing(seq, id, config));
             seq += 1;
         }
-        let profiles = RouteProfileDraft::from_profiles(&snapshot.profiles, &drafts, &mut seq);
+        let catalog: BTreeMap<String, EngineCatalogEntry> = snapshot
+            .engine_catalog
+            .into_iter()
+            .map(|entry| (entry.engine.clone(), entry))
+            .collect();
+        let profiles = RouteProfileDraft::from_profiles(
+            &snapshot.profiles,
+            &snapshot.profile_descriptions,
+            &drafts,
+            &mut seq,
+        );
         self.next_key.set(seq);
 
         *self.workspaces.borrow_mut() = ws;
+        *self.persisted_engine_ids.borrow_mut() = persisted_ids;
+        *self.catalog_by_engine.borrow_mut() = catalog;
+        self.probing_engines.borrow_mut().clear();
+        self.catalog_errors.borrow_mut().clear();
+        self.catalog_probe_generations.borrow_mut().clear();
         self.selected_key.set(drafts.first().map(|d| d.key));
         *self.drafts.borrow_mut() = drafts;
-        self.selected_profile_key.set(profiles.first().map(|p| p.key));
+        self.selected_profile_key
+            .set(profiles.first().map(|p| p.key));
         *self.profiles.borrow_mut() = profiles;
 
         self.populate_workspaces_ui();
@@ -1332,7 +1594,11 @@ impl SettingsController {
         let key = self.alloc_key();
         {
             let mut ws = self.workspaces.borrow_mut();
-            let parent = ws.available_level2_ids().into_iter().next().unwrap_or_default();
+            let parent = ws
+                .available_level2_ids()
+                .into_iter()
+                .next()
+                .unwrap_or_default();
             let base = if parent.is_empty() {
                 "repo".to_owned()
             } else {
@@ -1436,10 +1702,9 @@ impl SettingsController {
 
     fn browse_workspace_folder(self: &Rc<Self>, target: WorkspaceTarget) {
         let parent_window = self
-            .dialog
+            .window
             .upgrade()
-            .and_then(|dialog| dialog.root())
-            .and_then(|root| root.downcast::<gtk4::Window>().ok());
+            .map(|win| win.upcast::<gtk4::Window>());
         let chooser = gtk4::FileDialog::builder()
             .title(text(Key::SettingsWorkspaceBrowseTitle))
             .build();
@@ -1947,11 +2212,13 @@ impl SettingsController {
         });
         let Some(draft) = selected else {
             self.detail_group.set_visible(false);
+            self.catalog_group.set_visible(false);
             return;
         };
 
         self.syncing_form.set(true);
         self.detail_group.set_visible(true);
+        self.catalog_group.set_visible(true);
         self.detail_group.set_title(draft.display_id());
         self.id_entry.set_text(&draft.id);
         self.protocol_combo.set_selected(match draft.protocol {
@@ -1974,7 +2241,236 @@ impl SettingsController {
         self.sync_protocol_dependent_controls();
         self.sync_id_validation_style();
         self.sync_env_summary();
+        self.sync_catalog_card();
         self.trigger_command_probe(draft.program);
+    }
+
+    fn selected_engine_id(&self) -> Option<String> {
+        let key = self.selected_key.get()?;
+        self.drafts
+            .borrow()
+            .iter()
+            .find(|draft| draft.key == key)
+            .map(|draft| draft.id.trim().to_owned())
+    }
+
+    fn sync_catalog_card(&self) {
+        let Some(engine_id) = self.selected_engine_id() else {
+            self.catalog_group.set_visible(false);
+            return;
+        };
+        self.catalog_group.set_visible(true);
+
+        let entry = (!engine_id.is_empty())
+            .then(|| self.catalog_by_engine.borrow().get(&engine_id).cloned())
+            .flatten();
+        let expanded = !engine_id.is_empty() && self.catalog_expanded.borrow().contains(&engine_id);
+        let probing = !engine_id.is_empty() && self.probing_engines.borrow().contains(&engine_id);
+        let probe_error = (!engine_id.is_empty())
+            .then(|| self.catalog_errors.borrow().get(&engine_id).cloned())
+            .flatten();
+
+        self.catalog_toggle_icon.set_icon_name(Some(if expanded {
+            "pan-down-symbolic"
+        } else {
+            "pan-end-symbolic"
+        }));
+
+        let summary = match entry.as_ref() {
+            Some(entry) => {
+                let count = entry.models.len();
+                let count_part = format!("{count} {}", text(Key::SettingsCatalogModelsUnit));
+                if entry.updated_at_ms > 0 {
+                    let now_ms = glib::DateTime::now_utc()
+                        .map(|dt| dt.to_unix() * 1_000)
+                        .unwrap_or(0);
+                    let relative = sidebar::format_history_time(entry.updated_at_ms, now_ms);
+                    format!("{count_part} · {relative}")
+                } else {
+                    count_part
+                }
+            }
+            None => text(Key::SettingsCatalogNotCached).to_owned(),
+        };
+        self.catalog_summary_label.set_text(&summary);
+
+        if probing {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            row.set_valign(gtk4::Align::Center);
+            let spinner = gtk4::Spinner::new();
+            spinner.start();
+            let lbl = gtk4::Label::new(Some(text(Key::SettingsCatalogProbingLabel)));
+            row.append(&spinner);
+            row.append(&lbl);
+            self.catalog_probe_btn.set_child(Some(&row));
+            self.catalog_probe_btn.set_sensitive(false);
+        } else {
+            self.catalog_probe_btn
+                .set_label(text(Key::SettingsCatalogProbeBtn));
+            self.catalog_probe_btn.set_sensitive(!engine_id.is_empty());
+        }
+
+        if let Some((err_key, detail)) = probe_error {
+            self.catalog_error_sep.set_visible(true);
+            self.catalog_error_box.set_visible(true);
+            self.catalog_error_label.set_text(text(err_key));
+            self.catalog_error_label
+                .set_tooltip_text((!detail.is_empty()).then_some(detail.as_str()));
+        } else {
+            self.catalog_error_sep.set_visible(false);
+            self.catalog_error_box.set_visible(false);
+            self.catalog_error_label.set_text("");
+            self.catalog_error_label.set_tooltip_text(None);
+        }
+
+        self.catalog_body_sep.set_visible(expanded);
+        self.catalog_body_box.set_visible(expanded);
+        crate::window::clear(&self.catalog_body_box);
+        if expanded {
+            if let Some(entry) = entry.as_ref().filter(|e| !e.models.is_empty()) {
+                for (idx, model) in entry.models.iter().enumerate() {
+                    if idx > 0 {
+                        self.catalog_body_box
+                            .append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+                    }
+                    let levels: &[ThoughtLevelOption] = if model.thought_levels.is_empty() {
+                        entry.thought_levels.as_slice()
+                    } else {
+                        model.thought_levels.as_slice()
+                    };
+                    self.catalog_body_box
+                        .append(&catalog_model_row(model, levels));
+                }
+            } else {
+                let empty = gtk4::Label::new(Some(text(Key::SettingsCatalogEmptyHint)));
+                empty.add_css_class("dim-label");
+                empty.add_css_class("settings-catalog-empty");
+                empty.set_xalign(0.0);
+                empty.set_wrap(true);
+                self.catalog_body_box.append(&empty);
+            }
+        }
+    }
+
+    pub(crate) fn toggle_catalog_expanded(&self) {
+        let Some(engine_id) = self.selected_engine_id().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        {
+            let mut expanded = self.catalog_expanded.borrow_mut();
+            if !expanded.remove(&engine_id) {
+                expanded.insert(engine_id);
+            }
+        }
+        self.sync_catalog_card();
+    }
+
+    pub(crate) fn dismiss_selected_catalog_error(&self) {
+        let Some(engine_id) = self.selected_engine_id().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        self.catalog_errors.borrow_mut().remove(&engine_id);
+        self.sync_catalog_card();
+    }
+
+    pub(crate) fn probe_selected_engine_catalog(self: &Rc<Self>) {
+        let Some(engine_id) = self.selected_engine_id().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        self.probe_engine_catalog(engine_id);
+    }
+
+    pub(crate) fn probe_engine_catalog(self: &Rc<Self>, raw_engine_id: String) {
+        let engine_id = raw_engine_id.trim().to_owned();
+        if engine_id.is_empty() || self.closed.get() {
+            return;
+        }
+        if self.probing_engines.borrow().contains(&engine_id) {
+            return;
+        }
+        if !self.persisted_engine_ids.borrow().contains(&engine_id) {
+            self.catalog_errors.borrow_mut().insert(
+                engine_id,
+                (Key::SettingsCatalogSaveFirstHint, String::new()),
+            );
+            self.sync_catalog_card();
+            return;
+        }
+
+        self.catalog_errors.borrow_mut().remove(&engine_id);
+        self.probing_engines.borrow_mut().insert(engine_id.clone());
+        let generation = {
+            let mut gens = self.catalog_probe_generations.borrow_mut();
+            let next = gens.get(&engine_id).copied().unwrap_or(0).wrapping_add(1);
+            gens.insert(engine_id.clone(), next);
+            next
+        };
+        self.sync_catalog_card();
+
+        let probe_id = engine_id.clone();
+        self.worker
+            .call_detached::<Result<EngineCatalogEntry, (Key, String)>>(
+                move |host, filter| match host.probe_engine_catalog(&probe_id) {
+                    Ok(mut entry) => {
+                        scrub_engine_catalog_entry(&mut entry, &filter);
+                        Ok(entry)
+                    }
+                    Err(error) => {
+                        let raw = error.to_string();
+                        let key = classify_catalog_probe_error(&raw);
+                        let safe_detail = sanitize_credentials_in_error(filter.text(raw));
+                        Err((key, safe_detail))
+                    }
+                },
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |outcome| {
+                        if this.closed.get() {
+                            return;
+                        }
+                        let current_gen = this
+                            .catalog_probe_generations
+                            .borrow()
+                            .get(&engine_id)
+                            .copied();
+                        if current_gen != Some(generation) {
+                            return;
+                        }
+                        this.probing_engines.borrow_mut().remove(&engine_id);
+                        match outcome {
+                            Ok(Ok(entry)) => {
+                                let canonical = entry.engine.clone();
+                                {
+                                    let mut catalog = this.catalog_by_engine.borrow_mut();
+                                    catalog.insert(canonical.clone(), entry.clone());
+                                    if canonical != engine_id {
+                                        catalog.insert(engine_id.clone(), entry);
+                                    }
+                                }
+                                this.catalog_errors.borrow_mut().remove(&engine_id);
+                                this.catalog_expanded.borrow_mut().insert(engine_id.clone());
+                                this.sync_catalog_card();
+                                this.rebuild_routing_detail();
+                            }
+                            Ok(Err((key, detail))) => {
+                                this.catalog_errors
+                                    .borrow_mut()
+                                    .insert(engine_id.clone(), (key, detail));
+                                this.sync_catalog_card();
+                            }
+                            Err(err_detail) => {
+                                let safe = sanitize_credentials_in_error(err_detail);
+                                this.catalog_errors.borrow_mut().insert(
+                                    engine_id.clone(),
+                                    (Key::SettingsCatalogProbeError, safe),
+                                );
+                                this.sync_catalog_card();
+                            }
+                        }
+                    }
+                ),
+            );
     }
 
     fn sync_protocol_dependent_controls(&self) {
@@ -2125,10 +2621,9 @@ impl SettingsController {
 
     fn browse_command(self: &Rc<Self>) {
         let parent_window = self
-            .dialog
+            .window
             .upgrade()
-            .and_then(|dialog| dialog.root())
-            .and_then(|root| root.downcast::<gtk4::Window>().ok());
+            .map(|win| win.upcast::<gtk4::Window>());
         let chooser = gtk4::FileDialog::builder()
             .title(text(Key::SettingsBrowseTitle))
             .build();
@@ -2183,6 +2678,7 @@ impl SettingsController {
                 name,
                 is_builtin: false,
                 candidates,
+                custom_description: String::new(),
             });
         }
         self.selected_profile_key.set(Some(key));
@@ -2261,11 +2757,7 @@ impl SettingsController {
         self.clear_footer_error();
     }
 
-    pub(crate) fn remove_route_candidate(
-        self: &Rc<Self>,
-        profile_key: u64,
-        candidate_key: u64,
-    ) {
+    pub(crate) fn remove_route_candidate(self: &Rc<Self>, profile_key: u64, candidate_key: u64) {
         {
             let mut profiles = self.profiles.borrow_mut();
             if let Some(profile) = profiles.iter_mut().find(|p| p.key == profile_key) {
@@ -2302,8 +2794,8 @@ impl SettingsController {
                 .title(&title_text)
                 .activatable(true)
                 .use_markup(false);
-            if let Some(desc_key) = profile.description_key() {
-                builder = builder.subtitle(text(desc_key)).subtitle_lines(1);
+            if let Some(desc) = profile.display_description() {
+                builder = builder.subtitle(&desc).subtitle_lines(1);
             }
             let row = builder.build();
             row.add_css_class("settings-route-row");
@@ -2326,6 +2818,54 @@ impl SettingsController {
         }
     }
 
+    fn engine_id_for_key(&self, engine_key: Option<u64>) -> Option<String> {
+        let engine_key = engine_key?;
+        self.drafts
+            .borrow()
+            .iter()
+            .find(|draft| draft.key == engine_key)
+            .map(|draft| draft.id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+    }
+
+    fn cached_models_for_candidate(&self, profile_key: u64, cand_key: u64) -> Vec<ModelOption> {
+        let engine_key = self
+            .profiles
+            .borrow()
+            .iter()
+            .find(|p| p.key == profile_key)
+            .and_then(|p| p.candidates.iter().find(|c| c.key == cand_key))
+            .and_then(|c| c.engine_key);
+        let Some(engine_id) = self.engine_id_for_key(engine_key) else {
+            return Vec::new();
+        };
+        let catalog = self.catalog_by_engine.borrow();
+        cached_models_for_engine(&catalog, &engine_id).to_vec()
+    }
+
+    fn cached_thought_levels_for_candidate(
+        &self,
+        profile_key: u64,
+        cand_key: u64,
+    ) -> Vec<ThoughtLevelOption> {
+        let (engine_key, model_id) = {
+            let profiles = self.profiles.borrow();
+            let Some(cand) = profiles
+                .iter()
+                .find(|p| p.key == profile_key)
+                .and_then(|p| p.candidates.iter().find(|c| c.key == cand_key))
+            else {
+                return Vec::new();
+            };
+            (cand.engine_key, cand.model.clone())
+        };
+        let Some(engine_id) = self.engine_id_for_key(engine_key) else {
+            return Vec::new();
+        };
+        let catalog = self.catalog_by_engine.borrow();
+        cached_thought_levels_for_engine(&catalog, &engine_id, &model_id).to_vec()
+    }
+
     fn rebuild_routing_detail(self: &Rc<Self>) {
         crate::window::clear(&self.route_detail_box);
         let selected = self.selected_profile_key.get().and_then(|key| {
@@ -2346,25 +2886,24 @@ impl SettingsController {
             .map(|d| (d.key, d.display_id().to_owned()))
             .collect();
 
+        // Selection hint label created early so custom profile rename can update it live.
+        let selection_hint = gtk4::Label::new(Some(text(profile.section().selection_hint_key())));
+        selection_hint.add_css_class("dim-label");
+        selection_hint.add_css_class("caption");
+        selection_hint.add_css_class("settings-route-selection-hint");
+        selection_hint.set_xalign(0.0);
+        selection_hint.set_wrap(true);
+
         // Header bar
         let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         head.set_valign(gtk4::Align::Center);
         if profile.is_builtin {
-            let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-            title_col.set_hexpand(true);
             let name_lbl = gtk4::Label::new(Some(&profile.name));
             name_lbl.add_css_class("title-3");
             name_lbl.add_css_class("settings-route-title");
             name_lbl.set_xalign(0.0);
-            title_col.append(&name_lbl);
-            if let Some(desc_key) = profile.description_key() {
-                let desc = gtk4::Label::new(Some(text(desc_key)));
-                desc.add_css_class("dim-label");
-                desc.add_css_class("caption");
-                desc.set_xalign(0.0);
-                title_col.append(&desc);
-            }
-            head.append(&title_col);
+            name_lbl.set_hexpand(true);
+            head.append(&name_lbl);
         } else {
             let id_entry = gtk4::Entry::builder()
                 .text(&profile.name)
@@ -2372,16 +2911,21 @@ impl SettingsController {
                 .hexpand(true)
                 .build();
             id_entry.add_css_class("settings-mono-input");
+            let hint_ref = selection_hint.downgrade();
             id_entry.connect_changed(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |entry| {
                     let next_name: String = entry.text().into();
+                    let next_section = RoutingSection::for_profile_name(&next_name);
                     {
                         let mut profiles = this.profiles.borrow_mut();
                         if let Some(target) = profiles.iter_mut().find(|p| p.key == profile_key) {
                             target.name = next_name;
                         }
+                    }
+                    if let Some(lbl) = hint_ref.upgrade() {
+                        lbl.set_text(text(next_section.selection_hint_key()));
                     }
                     this.rebuild_routing_lists();
                     this.clear_footer_error();
@@ -2427,6 +2971,90 @@ impl SettingsController {
             self.route_detail_box.append(&hint);
         }
 
+        // Single-line purpose description field above candidates card
+        let desc_section = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let desc_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        desc_row.add_css_class("settings-route-desc-row");
+        let desc_label = gtk4::Label::new(Some(text(Key::SettingsRouteDescriptionLabel)));
+        desc_label.add_css_class("dim-label");
+        desc_label.add_css_class("settings-route-desc-label");
+        desc_label.set_valign(gtk4::Align::Center);
+        let desc_placeholder = profile
+            .builtin_description()
+            .unwrap_or_else(|| text(Key::SettingsRouteDescriptionPlaceholder));
+        let desc_entry = gtk4::Entry::builder()
+            .text(&profile.custom_description)
+            .placeholder_text(desc_placeholder)
+            .hexpand(true)
+            .build();
+        desc_entry.add_css_class("settings-route-desc-entry");
+        desc_entry.update_property(&[gtk4::accessible::Property::Label(text(
+            Key::SettingsRouteDescriptionLabel,
+        ))]);
+        let desc_error_lbl = gtk4::Label::new(None);
+        desc_error_lbl.add_css_class("error");
+        desc_error_lbl.add_css_class("caption");
+        desc_error_lbl.set_xalign(0.0);
+        desc_error_lbl.set_wrap(true);
+        let initial_desc_err = profile.validate_description().is_err();
+        if initial_desc_err {
+            desc_entry.add_css_class("error");
+            desc_error_lbl.set_text(text(Key::SettingsRouteDescriptionError));
+            desc_error_lbl.set_visible(true);
+        } else {
+            desc_error_lbl.set_visible(false);
+        }
+        let normalizing = Rc::new(Cell::new(false));
+        let desc_err_ref = desc_error_lbl.downgrade();
+        desc_entry.connect_changed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[strong]
+            normalizing,
+            move |entry| {
+                if normalizing.get() {
+                    return;
+                }
+                let raw: String = entry.text().into();
+                let normalized = RouteProfileDraft::normalize_single_line_description(&raw);
+                if normalized != raw {
+                    normalizing.set(true);
+                    entry.set_text(&normalized);
+                    entry.set_position(-1);
+                    normalizing.set(false);
+                }
+                let is_invalid = {
+                    let mut profiles = this.profiles.borrow_mut();
+                    if let Some(target) = profiles.iter_mut().find(|p| p.key == profile_key) {
+                        target.custom_description = normalized;
+                        target.validate_description().is_err()
+                    } else {
+                        false
+                    }
+                };
+                if is_invalid {
+                    entry.add_css_class("error");
+                } else {
+                    entry.remove_css_class("error");
+                }
+                if let Some(lbl) = desc_err_ref.upgrade() {
+                    if is_invalid {
+                        lbl.set_text(text(Key::SettingsRouteDescriptionError));
+                        lbl.set_visible(true);
+                    } else {
+                        lbl.set_visible(false);
+                    }
+                }
+                this.rebuild_routing_lists();
+                this.clear_footer_error();
+            }
+        ));
+        desc_row.append(&desc_label);
+        desc_row.append(&desc_entry);
+        desc_section.append(&desc_row);
+        desc_section.append(&desc_error_lbl);
+        self.route_detail_box.append(&desc_section);
+
         if profile.candidates.is_empty() {
             let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             empty_box.add_css_class("card");
@@ -2448,7 +3076,7 @@ impl SettingsController {
             c_tool.add_css_class("caption-heading");
             c_tool.add_css_class("dim-label");
             c_tool.set_xalign(0.0);
-            c_tool.set_width_request(112);
+            c_tool.set_width_request(96);
             let c_model = gtk4::Label::new(Some(text(Key::ModelLabel)));
             c_model.add_css_class("caption-heading");
             c_model.add_css_class("dim-label");
@@ -2458,12 +3086,12 @@ impl SettingsController {
             c_thought.add_css_class("caption-heading");
             c_thought.add_css_class("dim-label");
             c_thought.set_xalign(0.0);
-            c_thought.set_width_request(86);
+            c_thought.set_width_request(102);
             col_head.append(&c_tool);
             col_head.append(&c_model);
             col_head.append(&c_thought);
             let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            spacer.set_width_request(88);
+            spacer.set_width_request(82);
             col_head.append(&spacer);
             card.append(&col_head);
 
@@ -2491,7 +3119,7 @@ impl SettingsController {
                 }
                 let label_refs: Vec<&str> = opt_labels.iter().map(String::as_str).collect();
                 let tool_dd = gtk4::DropDown::from_strings(&label_refs);
-                tool_dd.set_width_request(112);
+                tool_dd.set_width_request(96);
                 let sel = opt_keys
                     .iter()
                     .position(|k| *k == candidate.engine_key)
@@ -2516,11 +3144,13 @@ impl SettingsController {
                     }
                 ));
 
-                // Model entry
+                // Model entry + quick-pick popover
+                let model_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+                model_group.set_hexpand(true);
                 let model_entry = gtk4::Entry::builder()
                     .text(&candidate.model)
                     .placeholder_text(text(Key::SettingsRouteModelPlaceholder))
-                    .width_chars(12)
+                    .width_chars(6)
                     .hexpand(true)
                     .build();
                 model_entry.add_css_class("settings-mono-input");
@@ -2539,14 +3169,42 @@ impl SettingsController {
                         this.clear_footer_error();
                     }
                 ));
+                let model_pick_btn = route_quick_pick_button(
+                    Key::SettingsRoutePickModelTooltip,
+                    "settings-route-model-picker",
+                );
+                let model_popover = gtk4::Popover::new();
+                model_popover.add_css_class("chat-control-popover");
+                let model_pop_body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                model_pop_body.add_css_class("chat-pop-body");
+                model_pop_body.set_width_request(240);
+                model_popover.set_child(Some(&model_pop_body));
+                let model_entry_weak = model_entry.downgrade();
+                let model_body_weak = model_pop_body.downgrade();
+                model_popover.connect_show(glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |pop| {
+                        let Some(body) = model_body_weak.upgrade() else {
+                            return;
+                        };
+                        let models = this.cached_models_for_candidate(profile_key, cand_key);
+                        populate_model_quick_pick_popover(&body, pop, &model_entry_weak, &models);
+                    }
+                ));
+                model_pick_btn.set_popover(Some(&model_popover));
+                model_group.append(&model_entry);
+                model_group.append(&model_pick_btn);
 
-                // Thought level entry
+                // Thought level entry + quick-pick popover
+                let thought_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+                thought_group.set_width_request(102);
                 let thought_entry = gtk4::Entry::builder()
                     .text(&candidate.thought_level)
                     .placeholder_text(text(Key::SettingsRouteDefaultPlaceholder))
-                    .width_chars(8)
-                    .max_width_chars(10)
-                    .width_request(86)
+                    .width_chars(4)
+                    .max_width_chars(8)
+                    .hexpand(true)
                     .build();
                 thought_entry.add_css_class("settings-mono-input");
                 thought_entry.connect_changed(glib::clone!(
@@ -2564,6 +3222,38 @@ impl SettingsController {
                         this.clear_footer_error();
                     }
                 ));
+                let thought_pick_btn = route_quick_pick_button(
+                    Key::SettingsRoutePickThoughtTooltip,
+                    "settings-route-thought-picker",
+                );
+                let thought_popover = gtk4::Popover::new();
+                thought_popover.add_css_class("chat-control-popover");
+                let thought_pop_body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                thought_pop_body.add_css_class("chat-pop-body");
+                thought_pop_body.set_width_request(188);
+                thought_popover.set_child(Some(&thought_pop_body));
+                let thought_entry_weak = thought_entry.downgrade();
+                let thought_body_weak = thought_pop_body.downgrade();
+                thought_popover.connect_show(glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |pop| {
+                        let Some(body) = thought_body_weak.upgrade() else {
+                            return;
+                        };
+                        let levels =
+                            this.cached_thought_levels_for_candidate(profile_key, cand_key);
+                        populate_thought_quick_pick_popover(
+                            &body,
+                            pop,
+                            &thought_entry_weak,
+                            &levels,
+                        );
+                    }
+                ));
+                thought_pick_btn.set_popover(Some(&thought_popover));
+                thought_group.append(&thought_entry);
+                thought_group.append(&thought_pick_btn);
 
                 let up_btn = gtk4::Button::from_icon_name("go-up-symbolic");
                 up_btn.add_css_class("flat");
@@ -2614,8 +3304,8 @@ impl SettingsController {
                 ));
 
                 row.append(&tool_dd);
-                row.append(&model_entry);
-                row.append(&thought_entry);
+                row.append(&model_group);
+                row.append(&thought_group);
                 row.append(&up_btn);
                 row.append(&down_btn);
                 row.append(&del_btn);
@@ -2624,12 +3314,7 @@ impl SettingsController {
             self.route_detail_box.append(&card);
         }
 
-        let order_hint = gtk4::Label::new(Some(text(Key::SettingsRouteOrderHint)));
-        order_hint.add_css_class("dim-label");
-        order_hint.add_css_class("caption");
-        order_hint.set_xalign(0.0);
-        order_hint.set_wrap(true);
-        self.route_detail_box.append(&order_hint);
+        self.route_detail_box.append(&selection_hint);
     }
 
     // ===== Footer & Save =====
@@ -2676,9 +3361,17 @@ impl SettingsController {
                 this.save_btn.set_sensitive(true);
                 match result {
                     Ok(choices) => {
+                        let persisted: BTreeSet<String> = choices.engines.iter().cloned().collect();
+                        {
+                            let mut errors = this.catalog_errors.borrow_mut();
+                            for id in &persisted {
+                                errors.remove(id);
+                            }
+                        }
+                        *this.persisted_engine_ids.borrow_mut() = persisted;
                         (this.on_saved)(choices);
-                        if let Some(dialog) = this.dialog.upgrade() {
-                            dialog.close();
+                        if let Some(window) = this.window.upgrade() {
+                            window.close();
                         }
                     }
                     Err(error) => {
@@ -2699,6 +3392,208 @@ impl SettingsController {
         ));
         (self.on_save)(submission, done);
     }
+}
+
+fn catalog_model_row(model: &ModelOption, thought_levels: &[ThoughtLevelOption]) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    row.add_css_class("settings-catalog-model-row");
+
+    let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let display_name = if model.name.trim().is_empty() {
+        model.id.as_str()
+    } else {
+        model.name.as_str()
+    };
+    let name_lbl = gtk4::Label::new(Some(display_name));
+    name_lbl.add_css_class("settings-catalog-model-name");
+    name_lbl.set_xalign(0.0);
+    name_lbl.set_single_line_mode(true);
+    name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    head.append(&name_lbl);
+
+    if !model.name.trim().is_empty() && model.name != model.id {
+        let id_lbl = gtk4::Label::new(Some(&model.id));
+        id_lbl.add_css_class("dim-label");
+        id_lbl.add_css_class("settings-catalog-model-id");
+        id_lbl.set_xalign(0.0);
+        id_lbl.set_hexpand(true);
+        id_lbl.set_single_line_mode(true);
+        id_lbl.set_ellipsize(pango::EllipsizeMode::Middle);
+        head.append(&id_lbl);
+    }
+    row.append(&head);
+
+    if !thought_levels.is_empty() {
+        let pills = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        pills.set_halign(gtk4::Align::Start);
+        for level in thought_levels {
+            let text_val = if level.name.trim().is_empty() {
+                level.id.as_str()
+            } else {
+                level.name.as_str()
+            };
+            let pill = gtk4::Label::new(Some(text_val));
+            pill.add_css_class("settings-thought-pill");
+            if model.default_thought_level_id.as_deref() == Some(level.id.as_str()) {
+                pill.add_css_class("is-default");
+            }
+            pill.set_tooltip_text(Some(&level.id));
+            pills.append(&pill);
+        }
+        row.append(&pills);
+    }
+
+    row
+}
+
+fn route_quick_pick_button(tooltip_key: Key, css_class: &str) -> gtk4::MenuButton {
+    let btn = gtk4::MenuButton::new();
+    btn.add_css_class("flat");
+    btn.add_css_class("settings-route-picker-btn");
+    btn.add_css_class(css_class);
+    btn.set_icon_name("pan-down-symbolic");
+    btn.set_valign(gtk4::Align::Center);
+    btn.set_tooltip_text(Some(text(tooltip_key)));
+    btn.update_property(&[gtk4::accessible::Property::Label(text(tooltip_key))]);
+    btn
+}
+
+fn populate_model_quick_pick_popover(
+    body: &gtk4::Box,
+    popover: &gtk4::Popover,
+    entry_weak: &glib::WeakRef<gtk4::Entry>,
+    models: &[ModelOption],
+) {
+    crate::window::clear(body);
+
+    let blank_btn = quick_pick_item_button(text(Key::SettingsRouteDefaultBlank), None, true);
+    let pop_weak = popover.downgrade();
+    let entry_ref = entry_weak.clone();
+    blank_btn.connect_clicked(move |_| {
+        if let Some(entry) = entry_ref.upgrade() {
+            entry.set_text("");
+        }
+        if let Some(pop) = pop_weak.upgrade() {
+            pop.popdown();
+        }
+    });
+    body.append(&blank_btn);
+
+    let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    sep.add_css_class("chat-pop-sep");
+    body.append(&sep);
+
+    if models.is_empty() {
+        let empty = quick_pick_item_button(text(Key::SettingsRouteNoCachedCatalog), None, false);
+        empty.add_css_class("dim-label");
+        body.append(&empty);
+        return;
+    }
+
+    let list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    for option in models {
+        let label = if !option.name.trim().is_empty() && option.name != option.id {
+            format!("{} · {}", option.name, option.id)
+        } else {
+            option.id.clone()
+        };
+        let item = quick_pick_item_button(&label, Some(&option.id), true);
+        let chosen_id = option.id.clone();
+        let pop_weak = popover.downgrade();
+        let entry_ref = entry_weak.clone();
+        item.connect_clicked(move |_| {
+            if let Some(entry) = entry_ref.upgrade() {
+                entry.set_text(&chosen_id);
+            }
+            if let Some(pop) = pop_weak.upgrade() {
+                pop.popdown();
+            }
+        });
+        list.append(&item);
+    }
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .max_content_height(240)
+        .child(&list)
+        .build();
+    body.append(&scroller);
+}
+
+fn populate_thought_quick_pick_popover(
+    body: &gtk4::Box,
+    popover: &gtk4::Popover,
+    entry_weak: &glib::WeakRef<gtk4::Entry>,
+    levels: &[ThoughtLevelOption],
+) {
+    crate::window::clear(body);
+
+    let blank_btn = quick_pick_item_button(text(Key::SettingsRouteDefaultBlank), None, true);
+    let pop_weak = popover.downgrade();
+    let entry_ref = entry_weak.clone();
+    blank_btn.connect_clicked(move |_| {
+        if let Some(entry) = entry_ref.upgrade() {
+            entry.set_text("");
+        }
+        if let Some(pop) = pop_weak.upgrade() {
+            pop.popdown();
+        }
+    });
+    body.append(&blank_btn);
+
+    let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    sep.add_css_class("chat-pop-sep");
+    body.append(&sep);
+
+    if levels.is_empty() {
+        let empty = quick_pick_item_button(text(Key::SettingsRouteNoCachedCatalog), None, false);
+        empty.add_css_class("dim-label");
+        body.append(&empty);
+        return;
+    }
+
+    for level in levels {
+        let label = if !level.name.trim().is_empty() && level.name != level.id {
+            format!("{} ({})", level.name, level.id)
+        } else {
+            level.id.clone()
+        };
+        let item = quick_pick_item_button(&label, Some(&level.id), true);
+        let chosen_id = level.id.clone();
+        let pop_weak = popover.downgrade();
+        let entry_ref = entry_weak.clone();
+        item.connect_clicked(move |_| {
+            if let Some(entry) = entry_ref.upgrade() {
+                entry.set_text(&chosen_id);
+            }
+            if let Some(pop) = pop_weak.upgrade() {
+                pop.popdown();
+            }
+        });
+        body.append(&item);
+    }
+}
+
+fn quick_pick_item_button(
+    label_text: &str,
+    tooltip: Option<&str>,
+    sensitive: bool,
+) -> gtk4::Button {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("flat");
+    btn.add_css_class("chat-pop-item");
+    btn.set_sensitive(sensitive);
+    let lbl = gtk4::Label::new(Some(label_text));
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    lbl.set_single_line_mode(true);
+    lbl.set_ellipsize(pango::EllipsizeMode::End);
+    btn.set_child(Some(&lbl));
+    if let Some(tip) = tooltip {
+        btn.set_tooltip_text(Some(tip));
+    }
+    btn
 }
 
 #[derive(Clone, Copy)]
@@ -2790,11 +3685,12 @@ pub(crate) fn save_settings_submission(
     state
         .host()
         .and_then(|host| {
-            host.update_full_settings(
+            host.update_full_settings_with_descriptions(
                 validated.runtime,
                 validated.workspaces,
                 validated.engines,
                 validated.profiles,
+                validated.profile_descriptions,
                 &state.config_path,
             )
             .map_err(|error| state.error(error))
@@ -2810,7 +3706,7 @@ pub(crate) fn save_settings_submission(
 #[cfg(test)]
 pub(crate) struct SettingsTestHandle {
     controller: Weak<SettingsController>,
-    dialog: glib::WeakRef<adw::Dialog>,
+    window: glib::WeakRef<adw::Window>,
 }
 
 #[cfg(test)]
@@ -2828,6 +3724,37 @@ impl SettingsTestHandle {
         on_saved: impl Fn(Choices) + 'static,
         auto_discover: bool,
     ) -> Self {
+        Self::open_full_with_host_and_extras(
+            parent,
+            worker,
+            home,
+            config_path,
+            settings,
+            workspaces,
+            engines,
+            profiles,
+            ProfileDescriptions::new(),
+            Vec::new(),
+            on_saved,
+            auto_discover,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_full_with_host_and_extras(
+        parent: &impl IsA<gtk4::Widget>,
+        worker: Worker,
+        home: PathBuf,
+        config_path: PathBuf,
+        settings: RuntimeSettings,
+        workspaces: WorkspacesConfig,
+        engines: BTreeMap<String, EngineConfig>,
+        profiles: Profiles,
+        profile_descriptions: ProfileDescriptions,
+        engine_catalog: Vec<EngineCatalogEntry>,
+        on_saved: impl Fn(Choices) + 'static,
+        auto_discover: bool,
+    ) -> Self {
         let save_worker = worker.clone();
         let on_save: SaveCallback = Box::new(move |submission, done| {
             save_worker.call::<Result<Choices, SettingsSaveError>>(
@@ -2842,28 +3769,31 @@ impl SettingsTestHandle {
             workspaces,
             engines,
             profiles,
+            profile_descriptions,
+            engine_catalog,
             config_path,
             fingerprint,
         };
-        let (controller, dialog) = present_dialog(
+        let (controller, window) = present_window(
             parent,
             worker,
             home,
             snapshot,
             on_save,
             Box::new(on_saved),
+            None,
             auto_discover,
         )
-        .expect("settings dialog should present");
-        Self { controller, dialog }
+        .expect("settings window should present");
+        Self { controller, window }
     }
 
     pub(crate) fn controller(&self) -> Option<Rc<SettingsController>> {
         self.controller.upgrade()
     }
 
-    pub(crate) fn dialog(&self) -> Option<adw::Dialog> {
-        self.dialog.upgrade()
+    pub(crate) fn window(&self) -> Option<adw::Window> {
+        self.window.upgrade()
     }
 }
 
@@ -3033,5 +3963,54 @@ impl SettingsController {
             .iter()
             .find(|draft| draft.id == id)
             .map(|draft| draft.key)
+    }
+
+    pub(crate) fn catalog_group_visible(&self) -> bool {
+        self.catalog_group.is_visible()
+    }
+
+    pub(crate) fn catalog_summary_text(&self) -> String {
+        self.catalog_summary_label.text().into()
+    }
+
+    pub(crate) fn catalog_is_expanded(&self) -> bool {
+        self.catalog_body_box.is_visible()
+    }
+
+    pub(crate) fn catalog_probe_sensitive(&self) -> bool {
+        self.catalog_probe_btn.is_sensitive()
+    }
+
+    pub(crate) fn is_probing_selected_catalog(&self) -> bool {
+        self.selected_engine_id()
+            .is_some_and(|id| self.probing_engines.borrow().contains(&id))
+    }
+
+    pub(crate) fn catalog_error_visible(&self) -> bool {
+        self.catalog_error_box.is_visible()
+    }
+
+    pub(crate) fn catalog_error_text(&self) -> String {
+        self.catalog_error_label.text().into()
+    }
+
+    pub(crate) fn catalog_error_tooltip(&self) -> Option<String> {
+        self.catalog_error_label.tooltip_text().map(Into::into)
+    }
+
+    pub(crate) fn catalog_body_widget(&self) -> &gtk4::Box {
+        &self.catalog_body_box
+    }
+
+    pub(crate) fn catalog_entry_for(&self, engine_id: &str) -> Option<EngineCatalogEntry> {
+        self.catalog_by_engine.borrow().get(engine_id).cloned()
+    }
+
+    pub(crate) fn route_detail_widget(&self) -> &gtk4::Box {
+        &self.route_detail_box
+    }
+
+    pub(crate) fn route_exec_list_widget(&self) -> &gtk4::ListBox {
+        &self.route_exec_list
     }
 }

@@ -12,7 +12,7 @@ use crate::{
 };
 use anulus_core::{
     AnulusHost, EventKind, HistorySessionStatus, HostOverview, ProtocolPermissionMode, Role,
-    SessionHistoryEntry, TaskOverview, UndeliveredReceipt, WorkspaceOverview,
+    SessionHistoryEntry, UndeliveredReceipt, WorkspaceOverview,
     agent::{PermissionMode, SessionState},
     config::ProxyOverride,
     orchestrator::{HostError, SessionRequest},
@@ -145,8 +145,6 @@ pub struct Window {
     editor: Rc<Editor>,
     middle_title: adw::WindowTitle,
     parent: gtk4::Button,
-    stop: gtk4::Button,
-    sign: gtk4::Button,
     diagnostics: gtk4::Button,
     toast: adw::ToastOverlay,
     overview: RefCell<Option<HostOverview>>,
@@ -156,6 +154,9 @@ pub struct Window {
     resumed_sessions: RefCell<BTreeSet<String>>,
     active_history_popover: RefCell<Option<gtk4::Popover>>,
     active_history_workspace: RefCell<Option<String>>,
+    active_session_context_popover: RefCell<Option<gtk4::Popover>>,
+    settings_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
+    settings_opening: Cell<bool>,
     history_request_gen: Cell<u64>,
     history_request_in_flight: Cell<bool>,
     deferred_tree_render: Cell<bool>,
@@ -273,25 +274,11 @@ impl Window {
 
         let parent = icon_text_button("go-previous-symbolic", Key::ReturnBtn);
         parent.add_css_class("header-action");
-
-        let sign = gtk4::Button::with_label(text(Key::SignBtn));
-        sign.add_css_class("flat");
-        sign.add_css_class("header-action");
-
-        let stop = gtk4::Button::with_label(text(Key::StopBtn));
-        stop.add_css_class("flat");
-        stop.add_css_class("header-action");
-        stop.add_css_class("stop-action");
-
-        for button in [&parent, &sign, &stop] {
-            button.set_visible(false);
-        }
+        parent.set_visible(false);
 
         // Pack right-to-left on end side so visual order is:
-        // [返回上级] [人工签收] [中止] [展开右栏(折叠时)] [窗口控制(折叠时)]
+        // [返回上级] [展开右栏(折叠时)] [窗口控制(折叠时)]
         middle_header.pack_end(&middle_right_expand);
-        middle_header.pack_end(&stop);
-        middle_header.pack_end(&sign);
         middle_header.pack_end(&parent);
         middle_pane.add_top_bar(&middle_header);
 
@@ -314,8 +301,6 @@ impl Window {
             editor,
             middle_title,
             parent,
-            stop,
-            sign,
             diagnostics,
             toast,
             overview: RefCell::new(None),
@@ -325,6 +310,9 @@ impl Window {
             resumed_sessions: RefCell::new(BTreeSet::new()),
             active_history_popover: RefCell::new(None),
             active_history_workspace: RefCell::new(None),
+            active_session_context_popover: RefCell::new(None),
+            settings_window: RefCell::new(None),
+            settings_opening: Cell::new(false),
             history_request_gen: Cell::new(0),
             history_request_in_flight: Cell::new(false),
             deferred_tree_render: Cell::new(false),
@@ -381,6 +369,8 @@ impl Window {
             #[weak]
             window,
             move |_| {
+                window.close_settings_window();
+                window.dismiss_session_context_popover();
                 if let Some(source) = window.refresh_source.borrow_mut().take() {
                     source.remove();
                 }
@@ -433,6 +423,50 @@ impl Window {
 
     pub fn present(&self) {
         self.widget.present();
+    }
+
+    pub fn existing_settings_window(&self) -> Option<adw::Window> {
+        let existing = self
+            .settings_window
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade);
+        if existing.is_none() {
+            *self.settings_window.borrow_mut() = None;
+        }
+        existing
+    }
+
+    pub fn begin_settings_open(&self) -> bool {
+        !self.closing.get() && !self.settings_opening.replace(true)
+    }
+
+    pub fn finish_settings_open(&self, win: Option<glib::WeakRef<adw::Window>>) {
+        self.settings_opening.set(false);
+        if let Some(weak) = win {
+            *self.settings_window.borrow_mut() = Some(weak);
+        }
+    }
+
+    pub fn clear_settings_window(&self) {
+        self.settings_opening.set(false);
+        *self.settings_window.borrow_mut() = None;
+    }
+
+    pub fn close_settings_window(&self) {
+        self.settings_opening.set(false);
+        let win = self
+            .settings_window
+            .borrow_mut()
+            .take()
+            .and_then(|weak| weak.upgrade());
+        if let Some(win) = win {
+            win.close();
+        }
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.get()
     }
 
     pub fn home_dir(&self) -> &std::path::Path {
@@ -573,6 +607,30 @@ impl Window {
         self.build_new_session_dialog(workspace)
     }
 
+    #[cfg(test)]
+    pub fn test_settings_window(&self) -> Option<adw::Window> {
+        self.existing_settings_window()
+    }
+
+    #[cfg(test)]
+    pub fn test_parent_button(&self) -> &gtk4::Button {
+        &self.parent
+    }
+
+    #[cfg(test)]
+    pub fn test_has_session_context_popover(&self) -> bool {
+        self.active_session_context_popover.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn test_show_session_context_menu(
+        self: &Rc<Self>,
+        anchor: &gtk4::Widget,
+        session_id: String,
+    ) {
+        self.show_session_context_menu(anchor, session_id, 12.0, 12.0);
+    }
+
     pub fn toggle_workspace_collapsed(self: &Rc<Self>, workspace_id: &str) {
         let mut collapsed = self.collapsed_workspaces.borrow_mut();
         if !collapsed.remove(workspace_id) {
@@ -632,50 +690,6 @@ impl Window {
         });
     }
 
-    pub fn open_task_plan(self: &Rc<Self>, task: &TaskOverview) {
-        let workspace = self.overview.borrow().as_ref().and_then(|overview| {
-            overview
-                .workspaces
-                .iter()
-                .find(|ws| ws.id == task.workspace)
-                .cloned()
-        });
-        let Some(workspace) = workspace else {
-            return;
-        };
-        let Some(plan_path) = task
-            .plan_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-        else {
-            self.browse_workspace(&workspace);
-            return;
-        };
-        let root_norm = crate::editor::normalize_path(&workspace.path);
-        let candidate = crate::editor::normalize_path(&workspace.path.join(plan_path));
-        if !candidate.starts_with(&root_norm) || !candidate.is_file() {
-            self.browse_workspace(&workspace);
-            return;
-        }
-        let line = task.plan_line.map(|line| line as usize);
-        self.editor.set_root(
-            workspace.path.clone(),
-            glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move || {
-                    this.right.set_show_sidebar(true);
-                    this.editor.open(Location {
-                        path: candidate,
-                        line,
-                        col: None,
-                    });
-                }
-            ),
-        );
-    }
-
     fn session_by_id(&self, id: &str) -> Option<anulus_core::SessionOverview> {
         self.overview
             .borrow()
@@ -699,28 +713,6 @@ impl Window {
             move |_| {
                 if let Some(parent) = this.current().and_then(|current| current.parent_session_id) {
                     this.select(&parent);
-                }
-            }
-        ));
-        self.stop.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| {
-                if let Some(session) = this.current() {
-                    this.kill_session(session.session_id);
-                }
-            }
-        ));
-        self.sign.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| {
-                if let Some(session) = this.current()
-                    && can_sign_off(&session)
-                    && let (Some(workspace), Some(task)) =
-                        (session.governance_workspace, session.task_id)
-                {
-                    this.sign_off(workspace, task);
                 }
             }
         ));
@@ -911,6 +903,8 @@ impl Window {
         self.deferred_tree_render.set(false);
         self.refresh_pending.set(false);
         self.dismiss_history_popover();
+        self.dismiss_session_context_popover();
+        self.close_settings_window();
         self.editor.dismiss_context_popover();
         self.stage.teardown_after_flush();
         self.worker.call(
@@ -946,6 +940,81 @@ impl Window {
                 popover.unparent();
             }
         }
+    }
+
+    pub fn dismiss_session_context_popover(&self) {
+        let popover = self.active_session_context_popover.borrow_mut().take();
+        if let Some(popover) = popover {
+            popover.popdown();
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
+        }
+    }
+
+    pub fn show_session_context_menu(
+        self: &Rc<Self>,
+        anchor: &gtk4::Widget,
+        session_id: String,
+        x: f64,
+        y: f64,
+    ) {
+        self.dismiss_session_context_popover();
+        let popover = gtk4::Popover::new();
+        popover.add_css_class("file-context-popover");
+        popover.set_autohide(true);
+        popover.set_has_arrow(false);
+        popover.set_position(gtk4::PositionType::Bottom);
+        popover.set_parent(anchor);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        body.add_css_class("file-ctx-body");
+
+        let stop_btn = gtk4::Button::new();
+        stop_btn.add_css_class("flat");
+        stop_btn.add_css_class("file-ctx-item");
+        stop_btn.add_css_class("stop-action");
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        row.set_valign(gtk4::Align::Center);
+        let icon = gtk4::Image::from_icon_name("media-playback-stop-symbolic");
+        icon.set_pixel_size(14);
+        let lbl = gtk4::Label::new(Some(text(Key::StopBtn)));
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        row.append(&icon);
+        row.append(&lbl);
+        stop_btn.set_child(Some(&row));
+
+        let pop_weak = popover.downgrade();
+        stop_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                this.kill_session(session_id.clone());
+            }
+        ));
+        body.append(&stop_btn);
+        popover.set_child(Some(&body));
+        popover.connect_closed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |pop| {
+                if let Ok(mut slot) = this.active_session_context_popover.try_borrow_mut()
+                    && slot.as_ref().is_some_and(|current| current == pop)
+                {
+                    slot.take();
+                }
+                if pop.parent().is_some() {
+                    pop.unparent();
+                }
+            }
+        ));
+        *self.active_session_context_popover.borrow_mut() = Some(popover.clone());
+        popover.popup();
     }
 
     fn has_live_history_popover_for(&self, overview: &HostOverview) -> bool {
@@ -1214,9 +1283,9 @@ impl Window {
             .as_ref()
             .and_then(|pref| nonblank_owned(pref.thought_level_id.as_deref()))
             .or_else(|| {
-                live_overview
-                    .as_ref()
-                    .and_then(|s| nonblank_owned(s.protocol.controls.current_thought_level_id.as_deref()))
+                live_overview.as_ref().and_then(|s| {
+                    nonblank_owned(s.protocol.controls.current_thought_level_id.as_deref())
+                })
             });
         let proxy_override = saved_meta
             .as_ref()
@@ -1373,9 +1442,8 @@ impl Window {
             })
             .collect::<Vec<_>>();
         let mark = format!(
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
             overview.workspaces,
-            overview.tasks,
             overview.batches,
             overview.pending_dispatches,
             overview.undelivered_receipts,
@@ -1403,8 +1471,6 @@ impl Window {
             self.middle_title.set_subtitle(subtitle);
             self.middle_title.set_tooltip_text(None);
             self.parent.set_visible(false);
-            self.stop.set_visible(false);
-            self.sign.set_visible(false);
             return;
         };
         let (title, subtitle) = header_title(&current);
@@ -1413,8 +1479,6 @@ impl Window {
         self.middle_title.set_subtitle(&subtitle);
         self.middle_title.set_tooltip_text(Some(&tip));
         self.parent.set_visible(current.parent_session_id.is_some());
-        self.stop.set_visible(current.protocol.exit.is_none());
-        self.sign.set_visible(can_sign_off(&current));
         self.stage.sync_overview(&current);
     }
 
@@ -1538,8 +1602,13 @@ impl Window {
             .as_ref()
             .and_then(|pref| nonblank_owned(pref.model_id.as_deref()))
             .or_else(|| resolve_session_model_override(session));
-        let live_thought =
-            nonblank_owned(session.protocol.controls.current_thought_level_id.as_deref());
+        let live_thought = nonblank_owned(
+            session
+                .protocol
+                .controls
+                .current_thought_level_id
+                .as_deref(),
+        );
         let thought_level = saved_session_pref
             .as_ref()
             .and_then(|pref| nonblank_owned(pref.thought_level_id.as_deref()))
@@ -1676,9 +1745,10 @@ impl Window {
                             return;
                         }
                         RestartPrep::Resume(entry) => {
-                            let missing_engine = this.choices.borrow().as_ref().is_some_and(
-                                |choices| !choices.engines.iter().any(|e| e == &entry.engine),
-                            );
+                            let missing_engine =
+                                this.choices.borrow().as_ref().is_some_and(|choices| {
+                                    !choices.engines.iter().any(|e| e == &entry.engine)
+                                });
                             if missing_engine {
                                 this.restarting_sessions.borrow_mut().remove(&session_id);
                                 alert(
@@ -1749,11 +1819,7 @@ impl Window {
                                 }
                                 if let Err(error) = flush_result {
                                     this.restarting_sessions.borrow_mut().remove(&session_id);
-                                    alert(
-                                        &this.widget,
-                                        Key::ChatTranscriptSaveError,
-                                        Some(&error),
-                                    );
+                                    alert(&this.widget, Key::ChatTranscriptSaveError, Some(&error));
                                     this.refresh();
                                     return;
                                 }
@@ -1783,11 +1849,7 @@ impl Window {
                                                 this.restarting_sessions
                                                     .borrow_mut()
                                                     .remove(&session_id);
-                                                alert(
-                                                    &this.widget,
-                                                    Key::StartError,
-                                                    Some(&error),
-                                                );
+                                                alert(&this.widget, Key::StartError, Some(&error));
                                                 this.refresh();
                                                 return;
                                             }
@@ -1958,7 +2020,7 @@ impl Window {
         );
     }
 
-    fn kill_session(self: &Rc<Self>, id: String) {
+    pub fn kill_session(self: &Rc<Self>, id: String) {
         self.worker.call::<Outcome<()>>(
             move |state| {
                 state
@@ -1996,6 +2058,7 @@ impl Window {
         );
     }
 
+    #[allow(dead_code)]
     pub fn sign_off(self: &Rc<Self>, workspace: String, task: String) {
         let dialog = adw::AlertDialog::new(Some(text(Key::SignBtn)), Some(&task));
         dialog.add_response("cancel", text(Key::CancelBtn));
@@ -2227,6 +2290,12 @@ impl Window {
     }
 }
 
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.close_settings_window();
+    }
+}
+
 pub fn empty_header_title() -> (&'static str, &'static str) {
     (text(Key::AppTitle), "")
 }
@@ -2246,6 +2315,7 @@ pub fn header_title(current: &anulus_core::SessionOverview) -> (String, String) 
     (title, subtitle)
 }
 
+#[allow(dead_code)]
 pub fn can_sign_off(session: &anulus_core::SessionOverview) -> bool {
     session.task_id.is_some() && session.role != Role::L2Handoff
 }

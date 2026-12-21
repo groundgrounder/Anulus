@@ -276,7 +276,7 @@ pub fn localize_event_kind(kind: EventKind) -> (Key, &'static str) {
         EventKind::VerifyStarted => (Key::StatsEventVerifyStarted, "neutral"),
         EventKind::VerifyPassed => (Key::StatsEventVerifyPassed, "ok"),
         EventKind::VerifyRework => (Key::StatsEventVerifyRework, "warn"),
-        EventKind::NeedsHuman => (Key::StatsEventNeedsHuman, "warn"),
+        EventKind::NeedsHuman => (Key::StatsEventNeedsHuman, "ok"),
         EventKind::HumanSignedOff => (Key::StatsEventHumanSignedOff, "ok"),
         EventKind::LightDone => (Key::StatsEventLightDone, "ok"),
         EventKind::ManualOverride => (Key::StatsEventManualOverride, "neutral"),
@@ -453,9 +453,8 @@ fn present_dialog(
     dismiss_err_btn.add_css_class("flat");
     dismiss_err_btn.add_css_class("chat-dismiss-btn");
     dismiss_err_btn.set_tooltip_text(Some(text(Key::ChatDismissBtn)));
-    dismiss_err_btn.update_property(&[gtk4::accessible::Property::Label(text(
-        Key::ChatDismissBtn,
-    ))]);
+    dismiss_err_btn
+        .update_property(&[gtk4::accessible::Property::Label(text(Key::ChatDismissBtn))]);
     export_error_banner.append(&err_icon);
     export_error_banner.append(&export_error_label);
     export_error_banner.append(&dismiss_err_btn);
@@ -508,7 +507,11 @@ fn present_dialog(
     });
 
     // Wire export buttons
-    for format in [ExportFormat::Json, ExportFormat::Csv, ExportFormat::Markdown] {
+    for format in [
+        ExportFormat::Json,
+        ExportFormat::Csv,
+        ExportFormat::Markdown,
+    ] {
         let btn = gtk4::Button::with_label(text(format.button_key()));
         btn.connect_clicked(glib::clone!(
             #[weak]
@@ -688,7 +691,12 @@ impl StatsController {
             ws_set.insert(existing.clone());
         }
         for group in &report.by_workspace {
-            if let Some(name) = group.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(name) = group
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 ws_set.insert(name.to_owned());
             }
         }
@@ -798,7 +806,10 @@ impl StatsController {
             text(Key::RecordsLabel),
             &format_grouped(metrics.total_runs as u64),
             &runs_detail,
-            Some((text(self.report_range.get().label_key()), "kpi-badge-accent")),
+            Some((
+                text(self.report_range.get().label_key()),
+                "kpi-badge-accent",
+            )),
             None,
         );
         grid.attach(&runs_card, 0, 0, 1, 1);
@@ -841,9 +852,13 @@ impl StatsController {
             text(Key::StatsOutputShortLabel),
             format_compact_tokens(metrics.tokens.output),
         );
-        let cache_badge_text = metrics
-            .cache_hit_rate
-            .map(|rate| format!("{} {}", text(Key::StatsCacheHitLabel), format_percent(Some(rate))));
+        let cache_badge_text = metrics.cache_hit_rate.map(|rate| {
+            format!(
+                "{} {}",
+                text(Key::StatsCacheHitLabel),
+                format_percent(Some(rate))
+            )
+        });
         let reasoning_tip = i18n::colon_pair(
             Key::StatsReasoningLabel,
             &format_compact_tokens(metrics.tokens.reasoning),
@@ -869,7 +884,11 @@ impl StatsController {
             format_duration_u64(metrics.p90_duration_sec),
         );
         let unit_badge_text = cost_per_million(cost, tot_tokens).map(|cpm| {
-            format!("{} {}/M", text(Key::StatsPerMillionPrefix), format_usd(Some(cpm)))
+            format!(
+                "{} {}/M",
+                text(Key::StatsPerMillionPrefix),
+                format_usd(Some(cpm))
+            )
         });
         let cost_card = build_kpi_card(
             text(Key::CostLabel),
@@ -1061,7 +1080,12 @@ impl StatsController {
                 card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 row.add_css_class("stats-table-row");
-                let model_title = match record.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let model_title = match record
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(m) => format!("{} · {m}", display_family(&record.model_family)),
                     None => display_family(&record.model_family).to_owned(),
                 };
@@ -1118,12 +1142,7 @@ impl StatsController {
             false,
             Some(96),
         ));
-        header.append(&table_header_label(
-            text(Key::ModelLabel),
-            0.0,
-            true,
-            None,
-        ));
+        header.append(&table_header_label(text(Key::ModelLabel), 0.0, true, None));
         header.append(&table_header_label(
             text(Key::StatsStatusColumn),
             1.0,
@@ -1167,8 +1186,14 @@ impl StatsController {
                 task_lbl.set_tooltip_text(Some(&task_display));
 
                 let engine_or_model = match (
-                    run.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                    run.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    run.engine
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    run.model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
                 ) {
                     (Some(eng), Some(model)) => {
                         sanitize_credentials_in_error(format!("{eng} · {model}"))
@@ -1195,10 +1220,15 @@ impl StatsController {
                 dot.set_valign(gtk4::Align::Center);
                 let status_lbl = gtk4::Label::new(Some(text(event_key)));
                 status_lbl.add_css_class("caption");
+                if run.latest_event == EventKind::NeedsHuman {
+                    status_lbl.add_css_class("stats-rate-ok");
+                }
                 status_lbl.set_ellipsize(pango::EllipsizeMode::End);
                 status_box.append(&dot);
                 status_box.append(&status_lbl);
-                if let Some(reason) = run.reason_code {
+                if run.latest_event == EventKind::NeedsHuman {
+                    status_box.set_tooltip_text(Some(text(Key::StatsEventNeedsHumanTooltip)));
+                } else if let Some(reason) = run.reason_code {
                     status_box.set_tooltip_text(Some(text(localize_reason_code(reason))));
                 }
 
@@ -1220,7 +1250,8 @@ impl StatsController {
     }
 
     fn show_export_error(&self, detail: &str) {
-        self.export_error_label.set_text(text(Key::StatsExportError));
+        self.export_error_label
+            .set_text(text(Key::StatsExportError));
         self.export_error_label.set_tooltip_text(Some(detail));
         self.export_error_banner.set_visible(true);
     }
@@ -1278,9 +1309,7 @@ impl StatsController {
                     ExportFormat::Json => {
                         export_json(&report).map_err(|error| state.error(error))?
                     }
-                    ExportFormat::Csv => {
-                        export_csv(&report).map_err(|error| state.error(error))?
-                    }
+                    ExportFormat::Csv => export_csv(&report).map_err(|error| state.error(error))?,
                     ExportFormat::Markdown => export_markdown(&report),
                 };
                 std::fs::write(path, payload).map_err(|error| state.error(error))
@@ -1400,12 +1429,7 @@ fn build_breakdown_header() -> gtk4::Box {
         Some(104),
     ));
 
-    let rework_hdr = table_header_label(
-        text(Key::StatsVerifyReworkColumn),
-        1.0,
-        false,
-        Some(92),
-    );
+    let rework_hdr = table_header_label(text(Key::StatsVerifyReworkColumn), 1.0, false, Some(92));
     rework_hdr.set_tooltip_text(Some(text(Key::StatsVerifyReworkTooltip)));
     header.append(&rework_hdr);
 
@@ -1478,9 +1502,7 @@ fn build_breakdown_row(
     let tok_lbl = numeric_cell(&format_compact_tokens(row_tokens), 58);
     share_box.append(&bar);
     share_box.append(&tok_lbl);
-    share_box.set_tooltip_text(Some(&format_percent(
-        (overall_tokens > 0).then_some(share),
-    )));
+    share_box.set_tooltip_text(Some(&format_percent((overall_tokens > 0).then_some(share))));
     row.append(&share_box);
 
     row.append(&numeric_cell(&format_usd(total_cost_usd(metrics)), 78));
@@ -1491,12 +1513,7 @@ fn build_breakdown_row(
     row
 }
 
-fn append_model_row(
-    card: &gtk4::Box,
-    model: &ModelStats,
-    overall_tokens: u128,
-    indented: bool,
-) {
+fn append_model_row(card: &gtk4::Box, model: &ModelStats, overall_tokens: u128, indented: bool) {
     card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
     let name_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     if indented {

@@ -1,5 +1,5 @@
 use anulus_core::{
-    AnulusHost, Config, HostOverview, StatsFilter, StatsReport,
+    AnulusHost, Config, EngineCatalogEntry, HostOverview, StatsFilter, StatsReport,
     agent::{ReplayedEntry, SessionControls, SubagentInfo},
     orchestrator::{HostOptions, RuntimeOutputFilter},
 };
@@ -270,9 +270,7 @@ impl Backend {
 
     pub fn overview_status(&self) -> Outcome<HostOverview> {
         let host = self.host()?;
-        let mut overview = host
-            .overview_status()
-            .map_err(|error| self.error(error))?;
+        let mut overview = host.overview_status().map_err(|error| self.error(error))?;
         let filter = host.runtime_output_filter();
         scrub_overview(&mut overview, &filter);
         Ok(overview)
@@ -310,6 +308,26 @@ impl Backend {
         let filter = host.runtime_output_filter();
         scrub_controls(&mut controls, &filter);
         Some(controls)
+    }
+
+    pub fn cached_engine_catalog(&self) -> Vec<EngineCatalogEntry> {
+        let Some(host) = self.host.as_ref() else {
+            return Vec::new();
+        };
+        let mut entries = host.cached_engine_catalog();
+        let filter = host.runtime_output_filter();
+        scrub_engine_catalog(&mut entries, &filter);
+        entries
+    }
+
+    pub fn host_arc_with_filter(&self) -> Outcome<(Arc<AnulusHost>, Arc<RuntimeOutputFilter>)> {
+        let host = self
+            .host
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "host unavailable".to_owned())?;
+        let filter = host.runtime_output_filter();
+        Ok((host, filter))
     }
 
     pub fn session_replayed_entries(&self, session_id: &str) -> Vec<ReplayedEntry> {
@@ -358,6 +376,32 @@ pub fn scrub_controls(controls: &mut SessionControls, filter: &RuntimeOutputFilt
     for thought in &mut controls.thought_levels {
         thought.name = filter.text(std::mem::take(&mut thought.name));
         scrub_opt(&mut thought.description, filter);
+    }
+}
+
+pub fn scrub_engine_catalog_entry(entry: &mut EngineCatalogEntry, filter: &RuntimeOutputFilter) {
+    entry.engine = redact_runtime_text(&entry.engine, Some(filter));
+    for model in &mut entry.models {
+        model.id = redact_runtime_text(&model.id, Some(filter));
+        model.name = redact_runtime_text(&model.name, Some(filter));
+        redact_runtime_opt(&mut model.description, Some(filter));
+        redact_runtime_opt(&mut model.default_thought_level_id, Some(filter));
+        for thought in &mut model.thought_levels {
+            thought.id = redact_runtime_text(&thought.id, Some(filter));
+            thought.name = redact_runtime_text(&thought.name, Some(filter));
+            redact_runtime_opt(&mut thought.description, Some(filter));
+        }
+    }
+    for thought in &mut entry.thought_levels {
+        thought.id = redact_runtime_text(&thought.id, Some(filter));
+        thought.name = redact_runtime_text(&thought.name, Some(filter));
+        redact_runtime_opt(&mut thought.description, Some(filter));
+    }
+}
+
+pub fn scrub_engine_catalog(entries: &mut [EngineCatalogEntry], filter: &RuntimeOutputFilter) {
+    for entry in entries {
+        scrub_engine_catalog_entry(entry, filter);
     }
 }
 
@@ -480,10 +524,7 @@ pub fn scrub_subagent_info(subagent: &mut SubagentInfo, filter: Option<&RuntimeO
     redact_runtime_opt(&mut subagent.agent_status, filter);
 }
 
-pub fn scrub_replayed_entries(
-    entries: &mut [ReplayedEntry],
-    filter: Option<&RuntimeOutputFilter>,
-) {
+pub fn scrub_replayed_entries(entries: &mut [ReplayedEntry], filter: Option<&RuntimeOutputFilter>) {
     for entry in entries {
         entry.id = redact_runtime_text(&entry.id, filter);
         redact_runtime_opt(&mut entry.text, filter);
@@ -570,7 +611,11 @@ fn collect_raw_config_secrets(path: &Path) -> Vec<String> {
                 let inner = slice
                     .strip_prefix("\"\"\"")
                     .and_then(|s| s.strip_suffix("\"\"\""))
-                    .or_else(|| slice.strip_prefix("'''").and_then(|s| s.strip_suffix("'''")))
+                    .or_else(|| {
+                        slice
+                            .strip_prefix("'''")
+                            .and_then(|s| s.strip_suffix("'''"))
+                    })
                     .unwrap_or_else(|| slice.trim_matches(|ch| matches!(ch, '"' | '\'')))
                     .trim();
                 if inner.chars().take(6).count() == 6 {
@@ -777,9 +822,7 @@ fn redact_anulus_env_assignments(input: &str) -> String {
                 sep += 1;
             }
             let val_len = if is_assignment_line_prefix(input, key_token_start) {
-                input[sep..]
-                    .find(['\n', '\r'])
-                    .unwrap_or(input.len() - sep)
+                input[sep..].find(['\n', '\r']).unwrap_or(input.len() - sep)
             } else {
                 value_end(&input[sep..])
             };
@@ -854,9 +897,7 @@ fn is_sensitive_key_word(word: &str) -> bool {
         "credential",
     ];
     EXACT_OR_SUFFIX.iter().any(|pat| {
-        lower == *pat
-            || lower.ends_with(&format!("_{pat}"))
-            || lower.ends_with(&format!("-{pat}"))
+        lower == *pat || lower.ends_with(&format!("_{pat}")) || lower.ends_with(&format!("-{pat}"))
     }) || lower.ends_with("_token")
         || lower.ends_with("-token")
         || lower.ends_with("_secret")
@@ -904,15 +945,12 @@ fn redact_sensitive_kv(input: &str) -> String {
                     while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
                         sep += 1;
                     }
-                    let val_len = if sep_char == b'='
-                        && is_assignment_line_prefix(input, key_token_start)
-                    {
-                        input[sep..]
-                            .find(['\n', '\r'])
-                            .unwrap_or(input.len() - sep)
-                    } else {
-                        value_end(&input[sep..])
-                    };
+                    let val_len =
+                        if sep_char == b'=' && is_assignment_line_prefix(input, key_token_start) {
+                            input[sep..].find(['\n', '\r']).unwrap_or(input.len() - sep)
+                        } else {
+                            value_end(&input[sep..])
+                        };
                     if val_len > 0 && &input[sep..sep + val_len] != "[redacted]" {
                         out.push_str(&input[cursor..sep]);
                         out.push_str("[redacted]");
@@ -989,7 +1027,12 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn find_executable_in_path(name: &OsStr, path_env: Option<&OsStr>, home: &Path, cwd: &Path) -> Option<PathBuf> {
+fn find_executable_in_path(
+    name: &OsStr,
+    path_env: Option<&OsStr>,
+    home: &Path,
+    cwd: &Path,
+) -> Option<PathBuf> {
     let path_env = path_env?;
     for dir in std::env::split_paths(path_env) {
         let Some(clean_dir) = nonblank_env(Some(dir.as_os_str())) else {
@@ -1034,9 +1077,12 @@ pub fn resolve_cli_path(env: &LaunchEnv) -> Outcome<PathBuf> {
             return Ok(canon_sibling);
         }
     }
-    if let Some(found) =
-        find_executable_in_path(OsStr::new("anulus"), env.path.as_deref(), &env.home, &env.cwd)
-    {
+    if let Some(found) = find_executable_in_path(
+        OsStr::new("anulus"),
+        env.path.as_deref(),
+        &env.home,
+        &env.cwd,
+    ) {
         return Ok(found);
     }
     if sibling.is_dir() {
@@ -1311,28 +1357,31 @@ fn attach_idle_drain(
 ) {
     let attach_ctx = context.clone();
     let mut wrong_thread_hits: u8 = 0;
-    let source = glib::idle_source_new(None, glib::Priority::DEFAULT, move || {
-        match handle_drain_tick(
-            &completed,
-            &context,
-            expected_owner,
-            &owner_alive,
-            DrainMode::Idle(&mut wrong_thread_hits),
-        ) {
-            SourceOutcome::Continue => glib::ControlFlow::Continue,
-            SourceOutcome::Break => glib::ControlFlow::Break,
-            SourceOutcome::ScheduleRetry(delay_ms) => {
-                attach_retry_drain(
-                    completed.clone(),
-                    context.clone(),
-                    expected_owner,
-                    owner_alive.clone(),
-                    delay_ms,
-                );
-                glib::ControlFlow::Break
-            }
-        }
-    });
+    let source =
+        glib::idle_source_new(
+            None,
+            glib::Priority::DEFAULT,
+            move || match handle_drain_tick(
+                &completed,
+                &context,
+                expected_owner,
+                &owner_alive,
+                DrainMode::Idle(&mut wrong_thread_hits),
+            ) {
+                SourceOutcome::Continue => glib::ControlFlow::Continue,
+                SourceOutcome::Break => glib::ControlFlow::Break,
+                SourceOutcome::ScheduleRetry(delay_ms) => {
+                    attach_retry_drain(
+                        completed.clone(),
+                        context.clone(),
+                        expected_owner,
+                        owner_alive.clone(),
+                        delay_ms,
+                    );
+                    glib::ControlFlow::Break
+                }
+            },
+        );
     source.attach(Some(&attach_ctx));
 }
 
@@ -1348,26 +1397,24 @@ fn attach_retry_drain(
         Duration::from_millis(delay_ms),
         None,
         glib::Priority::DEFAULT,
-        move || {
-            match handle_drain_tick(
-                &completed,
-                &context,
-                expected_owner,
-                &owner_alive,
-                DrainMode::Retry { delay_ms },
-            ) {
-                SourceOutcome::Continue => glib::ControlFlow::Continue,
-                SourceOutcome::Break => glib::ControlFlow::Break,
-                SourceOutcome::ScheduleRetry(next_delay_ms) => {
-                    attach_retry_drain(
-                        completed.clone(),
-                        context.clone(),
-                        expected_owner,
-                        owner_alive.clone(),
-                        next_delay_ms,
-                    );
-                    glib::ControlFlow::Break
-                }
+        move || match handle_drain_tick(
+            &completed,
+            &context,
+            expected_owner,
+            &owner_alive,
+            DrainMode::Retry { delay_ms },
+        ) {
+            SourceOutcome::Continue => glib::ControlFlow::Continue,
+            SourceOutcome::Break => glib::ControlFlow::Break,
+            SourceOutcome::ScheduleRetry(next_delay_ms) => {
+                attach_retry_drain(
+                    completed.clone(),
+                    context.clone(),
+                    expected_owner,
+                    owner_alive.clone(),
+                    next_delay_ms,
+                );
+                glib::ControlFlow::Break
             }
         },
     );
@@ -1471,6 +1518,86 @@ impl Worker {
             drop(dropped_items);
             if should_schedule {
                 attach_idle_drain(completed, context, owner, owner_alive);
+            }
+        });
+    }
+
+    pub fn call_detached<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(Arc<AnulusHost>, Arc<RuntimeOutputFilter>) -> T + Send + 'static,
+        done: impl FnOnce(Outcome<T>) + 'static,
+    ) {
+        let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
+        let owner = thread::current().id();
+        let context = glib::MainContext::ref_thread_default();
+        let completed = self.completed.clone();
+        let Ok(owner_alive) = OWNER_CALLBACKS.try_with(|state| {
+            state.pending.borrow_mut().insert(
+                id,
+                Box::new(move |value| {
+                    let result = *value
+                        .downcast::<Outcome<T>>()
+                        .expect("detached worker callback result type matches");
+                    done(result);
+                }),
+            );
+            state.alive.clone()
+        }) else {
+            return;
+        };
+        let deliver = Arc::new(Mutex::new(Some(Box::new(move |result: Outcome<T>| {
+            let boxed: Box<dyn Any + Send> = Box::new(result);
+            let (should_schedule, dropped_items) = {
+                let mut guard = completed.lock().unwrap_or_else(|e| e.into_inner());
+                if !owner_alive.load(Ordering::Acquire) {
+                    let dropped = purge_dead_owner(&mut guard, owner);
+                    (false, dropped)
+                } else {
+                    guard.queue.push_back(CompletedItem {
+                        id,
+                        owner,
+                        context: context.clone(),
+                        result: boxed,
+                    });
+                    if guard
+                        .scheduled
+                        .iter()
+                        .any(|(tid, ctx)| *tid == owner && ctx == &context)
+                    {
+                        (false, Vec::new())
+                    } else {
+                        guard.scheduled.push((owner, context.clone()));
+                        (true, Vec::new())
+                    }
+                }
+            };
+            drop(dropped_items);
+            if should_schedule {
+                attach_idle_drain(completed, context, owner, owner_alive);
+            }
+        })
+            as Box<dyn FnOnce(Outcome<T>) + Send>)));
+        self.post(move |state| match state.host_arc_with_filter() {
+            Ok((host, filter)) => {
+                let thread_deliver = deliver.clone();
+                if let Err(error) =
+                    thread::Builder::new()
+                        .name("anulus-probe".into())
+                        .spawn(move || {
+                            let value = job(host, filter);
+                            if let Some(send) = thread_deliver.lock().unwrap().take() {
+                                send(Ok(value));
+                            }
+                        })
+                    && let Some(send) = deliver.lock().unwrap().take()
+                {
+                    send(Err(sanitize_credentials_in_error(error.to_string())));
+                }
+            }
+            Err(error) => {
+                if let Some(send) = deliver.lock().unwrap().take() {
+                    send(Err(error));
+                }
             }
         });
     }

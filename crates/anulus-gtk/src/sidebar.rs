@@ -3,28 +3,19 @@ use crate::{
     window::{Window, clear, icon_button},
 };
 use anulus_core::{
-    AccessMode, HistorySessionStatus, HostOverview, Role, SessionOverview, TaskOverview,
-    UndeliveredReceipt, WorkspaceOverview,
+    AccessMode, HistorySessionStatus, HostOverview, Role, SessionOverview, UndeliveredReceipt,
+    WorkspaceOverview,
     agent::{PermissionMode, SessionState},
-    ledger::TaskStatus,
 };
 use gtk4::{glib, pango, prelude::*};
 use std::{collections::BTreeSet, rc::Rc};
 
 pub fn render(window: &Rc<Window>, overview: &HostOverview) {
     window.dismiss_history_popover();
+    window.dismiss_session_context_popover();
     clear(&window.tree);
 
-    let pending_signoffs: Vec<&TaskOverview> = overview
-        .tasks
-        .iter()
-        .filter(|task| task.derived.status == TaskStatus::NeedsHuman)
-        .collect();
-
-    if !overview.undelivered_receipts.is_empty()
-        || !overview.pending_dispatches.is_empty()
-        || !pending_signoffs.is_empty()
-    {
+    if !overview.undelivered_receipts.is_empty() || !overview.pending_dispatches.is_empty() {
         let notices = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         notices.add_css_class("governance-notices");
         for receipt in &overview.undelivered_receipts {
@@ -32,9 +23,6 @@ pub fn render(window: &Rc<Window>, overview: &HostOverview) {
         }
         for pending in &overview.pending_dispatches {
             notices.append(&dispatch_notice(window, pending));
-        }
-        for task in pending_signoffs {
-            notices.append(&signoff_notice(window, task));
         }
         window.tree.append(&notices);
     }
@@ -65,7 +53,11 @@ fn receipt_notice(window: &Rc<Window>, receipt: &UndeliveredReceipt) -> gtk4::Bo
     strip.add_css_class("notice");
     strip.add_css_class("notice-receipt");
 
-    let headline = format!("{} · {}", text(Key::ReceiptUndeliveredTitle), receipt.task_id);
+    let headline = format!(
+        "{} · {}",
+        text(Key::ReceiptUndeliveredTitle),
+        receipt.task_id
+    );
     let subtitle_text = match receipt.brief_version {
         Some(version) => format!("{} · {version}", receipt.workspace),
         None => receipt.workspace.clone(),
@@ -175,93 +167,6 @@ fn dispatch_notice(window: &Rc<Window>, pending: &anulus_core::PendingDispatch) 
         ));
         actions.append(&button);
     }
-    strip.append(&actions);
-    strip
-}
-
-fn signoff_notice(window: &Rc<Window>, task: &TaskOverview) -> gtk4::Box {
-    let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    strip.add_css_class("notice");
-    strip.add_css_class("notice-signoff");
-
-    let title_text = if task.title.trim().is_empty() {
-        task.task_id.as_str()
-    } else {
-        task.title.as_str()
-    };
-    let status_label = if task.derived.awaiting_approval {
-        text(Key::ApprovalLabel)
-    } else {
-        i18n::status(task.derived.status)
-    };
-    let location = match task
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(project) => format!("{} · {project}", task.workspace),
-        None => task.workspace.clone(),
-    };
-    let subtitle_text = format!("{status_label} · {location}");
-    let mut tip_parts = vec![
-        task.task_id.as_str(),
-        title_text,
-        status_label,
-    ];
-    if task
-        .plan_path
-        .as_deref()
-        .is_some_and(|path| !path.trim().is_empty())
-    {
-        tip_parts.push(text(Key::TaskOpenPlanHint));
-    }
-    let tooltip = tip_parts.join(" · ");
-
-    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let icon = gtk4::Image::from_icon_name("dialog-warning-symbolic");
-    icon.add_css_class("warning-icon");
-    icon.set_valign(gtk4::Align::Center);
-    let title = label(title_text);
-    title.add_css_class("notice-title");
-    title.set_tooltip_text(Some(&tooltip));
-    header.append(&icon);
-    header.append(&title);
-    strip.append(&header);
-
-    let subtitle = label(&subtitle_text);
-    subtitle.add_css_class("notice-subtitle");
-    subtitle.set_tooltip_text(Some(&tooltip));
-    strip.append(&subtitle);
-
-    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let sign_btn = gtk4::Button::with_label(text(Key::SignBtn));
-    sign_btn.add_css_class("compact-btn");
-    sign_btn.add_css_class("suggested-action");
-    let workspace = task.workspace.clone();
-    let task_id = task.task_id.clone();
-    sign_btn.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        move |_| {
-            window.sign_off(workspace.clone(), task_id.clone());
-        }
-    ));
-    actions.append(&sign_btn);
-
-    let plan_btn = gtk4::Button::with_label(text(Key::TaskViewPlanBtn));
-    plan_btn.add_css_class("compact-btn");
-    plan_btn.set_tooltip_text(Some(text(Key::TaskOpenPlanHint)));
-    let task_clone = task.clone();
-    plan_btn.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        move |_| {
-            window.open_task_plan(&task_clone);
-        }
-    ));
-    actions.append(&plan_btn);
-
     strip.append(&actions);
     strip
 }
@@ -567,6 +472,23 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
         window,
         move |_| window.select(&id)
     ));
+    if session.protocol.exit.is_none() && session.protocol.state != SessionState::Exited {
+        let click = gtk4::GestureClick::builder().button(3).build();
+        click.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+        let anchor = row.upcast_ref::<gtk4::Widget>().downgrade();
+        let kill_id = session.session_id.clone();
+        click.connect_pressed(glib::clone!(
+            #[weak]
+            window,
+            move |gesture, _, x, y| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                if let Some(anchor) = anchor.upgrade() {
+                    window.show_session_context_menu(&anchor, kill_id.clone(), x, y);
+                }
+            }
+        ));
+        row.add_controller(click);
+    }
     row
 }
 
