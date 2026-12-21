@@ -72,10 +72,10 @@ public enum SnapshotRunner {
             try await captureWindowComposite(window: statsWindow, to: outputPath)
             return
         }
-        if store.launchOptions.inspectScene == .settings || store.launchOptions.inspectScene == .settingsWorkspaces {
+        if let settingsTab = settingsTabForScene(store.launchOptions.inspectScene) {
             window.orderOut(nil)
-            let tab: SettingsTab = store.launchOptions.inspectScene == .settingsWorkspaces ? .workspaces : .general
-            let seeded = makeShowcaseSettingsStore(tab: tab)
+            let expandCatalog = store.launchOptions.inspectScene == .settingsTools
+            let seeded = makeShowcaseSettingsStore(tab: settingsTab, expandCatalog: expandCatalog)
             store.openSettingsWindow(seeded: seeded)
             defer { store.closeSettingsWindow() }
             try await Task.sleep(for: .milliseconds(650))
@@ -114,12 +114,22 @@ public enum SnapshotRunner {
             case .shellScrolled:
                 scrollAllPanesForPocketBlur(in: window)
                 try await Task.sleep(for: .milliseconds(350))
-            case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .stats, .shellIncreasedContrast, .shellNarrow, .shellInactive, .shellDiagnostics, .fileTreeMarkdown:
+            case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .stats, .shellBrowse, .shellIncreasedContrast, .shellNarrow, .shellInactive, .shellDiagnostics, .fileTreeMarkdown:
                 break
             }
         }
 
         try await captureWindowComposite(window: window, to: outputPath)
+    }
+
+    private static func settingsTabForScene(_ scene: SnapshotScenePreset?) -> SettingsTab? {
+        switch scene {
+        case .settings: return .general
+        case .settingsWorkspaces: return .workspaces
+        case .settingsTools: return .tools
+        case .settingsRouting: return .routing
+        default: return nil
+        }
     }
 
     private static func scrollAllPanesForPocketBlur(in window: NSWindow) {
@@ -713,7 +723,7 @@ public enum SnapshotRunner {
                 ),
             ],
             sessions: [l1Overview, l2Overview, l3Dispatched, verifyOne, verifyTwo, l3Manual] + extraSessions,
-            pendingDispatches: [
+            pendingDispatches: scene == .shellBrowse ? [] : [
                 PendingDispatchInfo(
                     jobId: "job-pending-01",
                     taskId: "UI-02",
@@ -920,6 +930,11 @@ public enum SnapshotRunner {
             store.selectSession("sess-l2")
             store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: true)
             store.inspector.expandDirectoryForShowcase(subDocs)
+        case .shellBrowse:
+            store.selectSession("sess-l2")
+            store.inspector.browseWorkspace(path: wsApp.path, displayName: "workspace-app", switchToFiles: true)
+            store.inspector.expandDirectoryForShowcase(subDocs)
+            store.inspector.expandDirectoryForShowcase(subModules)
         case .fileTreeMarkdown:
             store.selectSession("sess-l2")
             if let session = store.activeSession {
@@ -957,7 +972,7 @@ public enum SnapshotRunner {
             )
             try? externalEdit.write(to: busFile, atomically: true, encoding: .utf8)
             _ = await store.inspector.checkForExternalChanges()
-        case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .stats:
+        case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .stats:
             store.selectSession("sess-l2")
             if scene == .l2, let session = store.activeSession {
                 session.applyEvent(.planUpdated(turnId: 1, explanation: nil, entries: [
@@ -975,7 +990,7 @@ public enum SnapshotRunner {
         return baseDir
     }
 
-    private static func makeShowcaseSettingsStore(tab: SettingsTab) -> SettingsStore {
+    private static func makeShowcaseSettingsStore(tab: SettingsTab, expandCatalog: Bool = false) -> SettingsStore {
         let store = SettingsStore(host: nil, pathEnv: nil)
         let settings = RuntimeSettingsInfo(
             confirmBeforeDispatch: true,
@@ -1080,6 +1095,66 @@ public enum SnapshotRunner {
             .init(id: "verify", candidates: [writingCandidate, codeCandidate]),
             .init(id: "verify_cross", candidates: [writingCandidate]),
         ]
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let codexThoughts: [ThoughtLevelOptionInfo] = [
+            ThoughtLevelOptionInfo(id: "low", name: L10n.string("showcase.effort.low"), description: nil),
+            ThoughtLevelOptionInfo(id: "medium", name: L10n.string("showcase.effort.medium"), description: nil),
+            ThoughtLevelOptionInfo(id: "high", name: L10n.string("showcase.effort.high"), description: nil),
+        ]
+        let codexProThoughts: [ThoughtLevelOptionInfo] = codexThoughts + [
+            ThoughtLevelOptionInfo(id: "xhigh", name: "XHigh", description: nil),
+        ]
+        let engineCatalog: [EngineCatalogEntryInfo] = [
+            EngineCatalogEntryInfo(
+                engine: "codex",
+                models: [
+                    ModelOptionInfo(
+                        id: "gpt-5.4",
+                        name: "GPT-5.4",
+                        description: nil,
+                        thoughtLevels: codexProThoughts,
+                        defaultThoughtLevelId: "high"
+                    ),
+                    ModelOptionInfo(
+                        id: "gpt-5.4-mini",
+                        name: "GPT-5.4 Mini",
+                        description: nil,
+                        thoughtLevels: Array(codexThoughts.prefix(2)),
+                        defaultThoughtLevelId: "medium"
+                    ),
+                    ModelOptionInfo(
+                        id: "gpt-5.3-codex",
+                        name: "GPT-5.3 Codex",
+                        description: nil,
+                        thoughtLevels: [],
+                        defaultThoughtLevelId: nil
+                    ),
+                ],
+                thoughtLevels: codexThoughts,
+                updatedAtMs: nowMs - 480_000
+            ),
+            EngineCatalogEntryInfo(
+                engine: "claude",
+                models: [
+                    ModelOptionInfo(
+                        id: "claude-sonnet-4",
+                        name: "Claude Sonnet 4",
+                        description: nil,
+                        thoughtLevels: codexThoughts,
+                        defaultThoughtLevelId: "medium"
+                    ),
+                    ModelOptionInfo(
+                        id: "claude-opus-4",
+                        name: "Claude Opus 4",
+                        description: nil,
+                        thoughtLevels: Array(codexThoughts.suffix(2)),
+                        defaultThoughtLevelId: "high"
+                    ),
+                ],
+                thoughtLevels: codexThoughts,
+                updatedAtMs: nowMs - 1_200_000
+            ),
+        ]
         store.seedOfflineShowcase(
             tab: tab,
             settings: settings,
@@ -1087,7 +1162,9 @@ public enum SnapshotRunner {
             engines: engines,
             profiles: profiles,
             discovered: discovered,
-            probeState: .found("/opt/homebrew/bin/codex")
+            probeState: .found("/opt/homebrew/bin/codex"),
+            engineCatalog: engineCatalog,
+            expandedCatalogEngines: expandCatalog ? ["codex"] : []
         )
         store.selectedProfileId = store.profiles.first { $0.name == "code" }?.id
         return store

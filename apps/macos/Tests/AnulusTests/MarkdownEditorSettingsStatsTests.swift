@@ -40,7 +40,7 @@ struct MarkdownEditorSettingsStatsTests {
 
     // MARK: - 1. V1-ui Native AppKit Toolbar, Plan A Stats Button, Inactive Dimming & Context Menu Termination
 
-    @Test("Pure AppKit toolbar keeps permanent tracking separators, Plan A stats button, center title inset, uniform inactive dimming, and context menu termination")
+    @Test("Pure AppKit toolbar keeps mirrored sidebar toggles, Finder reveal button, center title inset, uniform inactive dimming, and context menu termination")
     func topBarSymmetryAndContextMenuTermination() async throws {
         TestWindowSupport.ensureBackgroundHost()
         L10n.configure(language: "zh-Hans")
@@ -180,12 +180,12 @@ struct MarkdownEditorSettingsStatsTests {
         // All standalone toolbar action buttons use bordered 36x36pt toolbar bezel, isNavigational == false, and refuse first responder.
         let actionIDs: [NSToolbarItem.Identifier] = [
             MainToolbarController.ItemID.sidebarToggle,
-            MainToolbarController.ItemID.stats,
             MainToolbarController.ItemID.returnParent,
+            MainToolbarController.ItemID.inspectorToggle,
             MainToolbarController.ItemID.inspectorBack,
             MainToolbarController.ItemID.inspectorModeToggle,
+            MainToolbarController.ItemID.inspectorRevealFinder,
             MainToolbarController.ItemID.inspectorExternalOpen,
-            MainToolbarController.ItemID.inspectorToggle,
         ]
         for id in actionIDs {
             let item = try #require(toolbar.items.first { $0.itemIdentifier == id })
@@ -199,58 +199,96 @@ struct MarkdownEditorSettingsStatsTests {
             #expect(button.image?.isTemplate == true)
         }
 
-        // Plan A: toolbar stats button sits immediately after sidebar.left and before .sidebarTrackingSeparator.
+        // Toolbar never mounts a chart.bar stats button; sidebar.left sits at left-pane trailing edge
+        // and mirrors sidebar.right at right-pane leading edge.
         let allIDs = toolbar.items.map(\.itemIdentifier)
+        #expect(!toolbar.items.contains { $0.view?.accessibilityIdentifier() == "toolbar-stats-button" })
+        let leftFlexIdx = try #require(allIDs.firstIndex(of: .flexibleSpace))
         let toggleIdx = try #require(allIDs.firstIndex(of: MainToolbarController.ItemID.sidebarToggle))
-        let statsIdx = try #require(allIDs.firstIndex(of: MainToolbarController.ItemID.stats))
         let sidebarSepIdx = try #require(allIDs.firstIndex(of: .sidebarTrackingSeparator))
-        #expect(statsIdx == toggleIdx + 1)
-        #expect(statsIdx < sidebarSepIdx)
+        let inspectorSepIdx = try #require(allIDs.firstIndex(of: .inspectorTrackingSeparator))
+        let inspectorToggleIdx = try #require(allIDs.firstIndex(of: MainToolbarController.ItemID.inspectorToggle))
+        #expect(leftFlexIdx < toggleIdx)
+        #expect(toggleIdx + 1 == sidebarSepIdx)
+        #expect(inspectorToggleIdx == inspectorSepIdx + 1)
 
         // Center toolbar never exposes a stop-session button.
         #expect(!toolbar.items.contains { $0.view?.accessibilityIdentifier() == "topbar-stop-session" })
         let returnItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.returnParent })
         #expect(returnItem.isHidden)
 
-        // Browse (.files) mode hides workspace title and file actions in the right inspector toolbar.
+        // Intercept Reveal in Finder so toolbar button actions stay side-effect-free in unit tests.
+        var revealedURLs: [URL] = []
+        appStore.revealInFinderHandler = { url in
+            revealedURLs.append(url)
+        }
+
+        // Browse (.files) mode hides file actions & title while keeping [sidebar.right] and [folder].
         appStore.inspector.browseWorkspace(path: tempDir.path, displayName: "dev", switchToFiles: true)
         await pumpTestWindow(customWindow)
         #expect(appStore.inspector.toolbarDocumentTitle == nil)
         let fileTitleItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.inspectorFileTitle })
         let modeToggleItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.inspectorModeToggle })
+        let revealFinderItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.inspectorRevealFinder })
         let externalOpenItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.inspectorExternalOpen })
         let inspectorToggleItem = try #require(toolbar.items.first { $0.itemIdentifier == MainToolbarController.ItemID.inspectorToggle })
         #expect(fileTitleItem.isHidden)
         #expect(modeToggleItem.isHidden)
         #expect(externalOpenItem.isHidden)
         #expect(!inspectorToggleItem.isHidden)
+        #expect(!revealFinderItem.isHidden)
 
-        // Open file mode places edit/preview on inspector left and separates external open on inspector right.
+        let revealButton = try #require(splitController.toolbarController.inspectorRevealFinderButton)
+        #expect(revealButton.accessibilityIdentifier() == "inspector-reveal-finder")
+        #expect(revealButton.sendAction(revealButton.action, to: revealButton.target))
+        #expect(revealedURLs.last?.standardizedFileURL == tempDir.standardizedFileURL)
+
+        // Open file mode keeps [sidebar.right] [space] [back] [space] [mode] [title] <flex> [reveal] [space] [external].
         await appStore.inspector.openFile(at: sampleFile, line: nil, preferredMode: .preview)
         await pumpTestWindow(customWindow)
         #expect(appStore.inspector.toolbarDocumentTitle == "notes.md")
         #expect(!modeToggleItem.isHidden)
+        #expect(!revealFinderItem.isHidden)
         #expect(!externalOpenItem.isHidden)
         #expect(!fileTitleItem.isHidden)
         let itemIDs = toolbar.items.map(\.itemIdentifier)
         let inspectorSepIndex = try #require(itemIDs.firstIndex(of: .inspectorTrackingSeparator))
-        let modeIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorModeToggle))
-        let externalIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorExternalOpen))
         let inspectorToggleIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorToggle))
+        let backIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorBack))
+        let modeIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorModeToggle))
+        let revealIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorRevealFinder))
+        let externalIndex = try #require(itemIDs.firstIndex(of: MainToolbarController.ItemID.inspectorExternalOpen))
         let inspectorFlexIndex = try #require(itemIDs.lastIndex(of: .flexibleSpace))
-        #expect(modeIndex > inspectorSepIndex && modeIndex < inspectorFlexIndex)
-        #expect(externalIndex > inspectorFlexIndex && externalIndex < inspectorToggleIndex)
+        #expect(inspectorToggleIndex == inspectorSepIndex + 1)
+        #expect(itemIDs[inspectorToggleIndex + 1] == .space)
+        #expect(backIndex > inspectorToggleIndex && itemIDs[backIndex + 1] == .space)
+        #expect(modeIndex > backIndex && modeIndex < inspectorFlexIndex)
+        #expect(revealIndex > inspectorFlexIndex && revealIndex < externalIndex)
+        #expect(itemIDs[revealIndex + 1] == .space)
         #expect(modeToggleItem !== externalOpenItem)
-        #expect(itemIDs[externalIndex + 1] == .space)
 
-        // Collapse right inspector: tracking separators remain permanent, file controls hide, sidebar.right stays visible.
+        #expect(revealButton.sendAction(revealButton.action, to: revealButton.target))
+        #expect(revealedURLs.last?.standardizedFileURL == sampleFile.standardizedFileURL)
+
+        // Collapse right inspector: tracking separators remain permanent, all inspector actions & right flexibleSpace hide, sidebar.right stays visible.
         appStore.rightInspectorVisible = false
         await pumpTestWindow(customWindow)
         try assertPermanentTrackingSeparators()
         #expect(splitController.inspectorItem.isCollapsed)
         #expect(modeToggleItem.isHidden)
+        #expect(revealFinderItem.isHidden)
         #expect(externalOpenItem.isHidden)
+        #expect(toolbar.items[inspectorFlexIndex].isHidden)
         #expect(!inspectorToggleItem.isHidden)
+
+        // Collapse left sidebar: left flexibleSpace hides so sidebar.left sits cleanly beside traffic lights.
+        appStore.leftSidebarVisible = false
+        await pumpTestWindow(customWindow)
+        #expect(splitController.sidebarItem.isCollapsed)
+        #expect(toolbar.items[leftFlexIdx].isHidden)
+        appStore.leftSidebarVisible = true
+        await pumpTestWindow(customWindow)
+        #expect(!toolbar.items[leftFlexIdx].isHidden)
 
         // Single MainWindowController focus guard invariant across activation, session switch, and pane toggles.
         #expect(!controller.focusGuard.isInToolbarOrTitlebar(customWindow.firstResponder, of: customWindow))
@@ -1579,7 +1617,7 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(app.sessionStores["a"]?.composerText == "message")
     }
 
-    @Test("Independent settings window coexists with stats sheet and a slow save cannot close a replacement settings store")
+    @Test("Independent settings and stats windows coexist without modal sheets and a slow save cannot close a replacement settings store")
     func nativePanelSwitchAndLateSettingsSave() async throws {
         TestWindowSupport.ensureBackgroundHost()
         let gate = BackgroundCallGate()
@@ -1595,17 +1633,20 @@ struct MarkdownEditorSettingsStatsTests {
 
         let stats = StatsStore(host: nil)
         stats.errorMessage = "Retained"
-        app.openStatsSheet(seeded: stats)
-        _ = try await waitForNativeSheet(in: window)
-        let statsID = try #require(app.activeSheet?.id)
+        app.openStatsWindow(seeded: stats)
+        let statsWin = try #require(app.statsWindow)
+        #expect(statsWin !== window)
+        #expect(window.attachedSheet == nil)
+        #expect(app.activeStatsStore === stats)
 
-        // Opening Settings presents an independent non-modal NSWindow without closing Stats sheet.
+        // Opening Settings presents an independent non-modal NSWindow without closing Stats window.
         let settings = SettingsStore(host: host)
         app.openSettingsWindow(seeded: settings)
         let settingsWin = try #require(app.settingsWindow)
         #expect(settingsWin !== window)
-        #expect(window.attachedSheet != nil)
-        #expect(app.activeSheet?.id == statsID)
+        #expect(settingsWin !== statsWin)
+        #expect(window.attachedSheet == nil)
+        #expect(app.activeStatsStore === stats)
         #expect(stats.errorMessage == "Retained")
         #expect(app.activeSettingsStore === settings)
 
@@ -1729,18 +1770,384 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(PlanChecklistBar.stepColor(.completed, dark: false) == ChromePalette.success(dark: false))
         #expect(PlanChecklistBar.stepColor(.completed, dark: true) == ChromePalette.success(dark: true))
 
-        // 5. Stats breakdown rework column clarifies verifier (VERIFY) role vs L3 attribution in both languages.
+        // 5. Stats breakdown rework column clarifies verifier (VERIFY) role vs L3 attribution in both languages,
+        // and needs_human history runs display green Auto-passed / 自验通过.
         L10n.configure(language: "zh-Hans")
         #expect(L10n.string("stats.metric.rework_rate") == "验收打回率")
         let zhTooltip = L10n.string("stats.metric.verify_rework_tooltip")
         #expect(zhTooltip.contains("VERIFY"))
         #expect(zhTooltip.contains("L3"))
+        #expect(StatsFormatter.localizedEvent(.needsHuman) == "自验通过")
 
         L10n.configure(language: "en")
         #expect(L10n.string("stats.metric.rework_rate") == "Verify Rework")
         let enTooltip = L10n.string("stats.metric.verify_rework_tooltip")
         #expect(enTooltip.contains("VERIFY"))
         #expect(enTooltip.contains("L3"))
+        #expect(StatsFormatter.localizedEvent(.needsHuman) == "Auto-passed")
+        #expect(StatsView.eventColor(.needsHuman, dark: false) == ChromePalette.success(dark: false))
+        #expect(StatsView.eventColor(.needsHuman, dark: true) == ChromePalette.success(dark: true))
+    }
+
+    @Test("A3: Run Statistics opens as independent resizable window in Window menu (Opt+Cmd+0), refocuses with reload, follows appearance, and tears down cleanly")
+    func a3IndependentStatsWindowLifecycleMenuAndLayout() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let fixture = try SettingsAndStatsHostFixture()
+        try fixture.seedLedgerRuns()
+        let realHost = try fixture.open()
+        let sampleReport = try realHost.statsReport(workspace: nil, hostFilter: nil)
+        realHost.closeHost()
+
+        let reloadCount = Mutex<Int>(0)
+        let stubHost = StatsReloadStubHost { _ in
+            reloadCount.withLock { $0 += 1 }
+            return sampleReport
+        }
+
+        let app = AppStore()
+        app.attachOpenedHost(
+            stubHost,
+            choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]),
+            initialOverview: AppStore.emptyOverview
+        )
+        defer { app.shutdown() }
+
+        let mainController = mountMainWindowController(store: app)
+        let mainWindow = try #require(mainController.window)
+        defer { mainController.teardown() }
+        await pumpTestWindow(mainWindow)
+
+        app.openStatsWindow()
+        let statsWindow = try #require(app.statsWindow)
+        #expect(statsWindow !== mainWindow)
+        #expect(mainWindow.attachedSheet == nil)
+        #expect(statsWindow.accessibilityIdentifier() == "anulus-stats-window")
+        #expect(statsWindow.styleMask.contains([.titled, .closable, .miniaturizable, .resizable]))
+        #expect(!statsWindow.isReleasedWhenClosed)
+        #expect(statsWindow.minSize == StatsWindowController.minimumSize)
+        #expect(statsWindow.contentRect(forFrameRect: statsWindow.frame).size == StatsWindowController.defaultSize)
+        #expect(statsWindow.level == InspectionWindowPolicy.backgroundWindowLevel)
+        #expect(NSApplication.shared.activationPolicy() == .prohibited)
+
+        try await waitUntilAsync(timeout: .seconds(5)) {
+            reloadCount.withLock { $0 } >= 1 && app.activeStatsStore?.report != nil
+        }
+        await pumpTestWindow(statsWindow)
+        #expect(!(statsWindow.firstResponder is NSButton))
+
+        // Re-opening focuses the same NSWindow and triggers a fresh reload.
+        let countBeforeRefocus = reloadCount.withLock { $0 }
+        app.openStatsWindow()
+        #expect(app.statsWindow === statsWindow)
+        try await waitUntilAsync(timeout: .seconds(5)) {
+            reloadCount.withLock { $0 } > countBeforeRefocus
+        }
+
+        // Appearance changes propagate to the independent stats window.
+        app.setColorScheme(.dark)
+        #expect(statsWindow.appearance?.name == .darkAqua)
+        app.setColorScheme(.light)
+        #expect(statsWindow.appearance?.name == .aqua)
+
+        // Cmd+W / performClose closes window and releases activeStore; shutdown tears down window completely.
+        statsWindow.performClose(nil)
+        #expect(app.activeStatsStore == nil)
+        app.openStatsWindow()
+        #expect(app.activeStatsStore != nil)
+        await app.shutdown().value
+        #expect(app.statsWindow == nil)
+        #expect(app.activeStatsStore == nil)
+
+        // Verify Window menu placement & Opt+Cmd+0 shortcut in AnulusCommands, and vertical full-width StatsView layout.
+        let sourcesDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appending(path: "Sources/AnulusUI")
+        let commandsSource = try String(contentsOf: sourcesDir.appending(path: "AnulusCommands.swift"), encoding: .utf8)
+        #expect(commandsSource.contains("CommandGroup(before: .windowList)"))
+        #expect(commandsSource.contains(".keyboardShortcut(\"0\", modifiers: [.option, .command])"))
+        #expect(commandsSource.contains("store.openStatsWindow()"))
+        #expect(!commandsSource.contains("openStatsSheet"))
+
+        let statsViewSource = try String(contentsOf: sourcesDir.appending(path: "StatsView.swift"), encoding: .utf8)
+        #expect(!statsViewSource.contains(".frame(width: 920, height: 680)"))
+        #expect(!statsViewSource.contains(".frame(width: 402"))
+        #expect(statsViewSource.contains("stats.event.needs_human_tooltip"))
+    }
+
+    @Test("A4: Settings loads passive cached catalog with zero auto-probe, probes on demand safely, and feeds Routing quick pickers")
+    func a4SettingsModelCatalogCacheOnDemandProbeAndRoutingQuickPicker() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let engineThoughts = [
+            ThoughtLevelOptionInfo(id: "low", name: "低", description: nil),
+            ThoughtLevelOptionInfo(id: "medium", name: "中", description: nil),
+            ThoughtLevelOptionInfo(id: "high", name: "高", description: nil),
+        ]
+        let proThoughts = engineThoughts + [
+            ThoughtLevelOptionInfo(id: "xhigh", name: "极高", description: nil),
+        ]
+        let initialCodexEntry = EngineCatalogEntryInfo(
+            engine: "codex",
+            models: [
+                ModelOptionInfo(
+                    id: "gpt-5.4",
+                    name: "GPT-5.4",
+                    description: nil,
+                    thoughtLevels: proThoughts,
+                    defaultThoughtLevelId: "high"
+                ),
+                ModelOptionInfo(
+                    id: "gpt-5.3-codex",
+                    name: "GPT-5.3 Codex",
+                    description: nil,
+                    thoughtLevels: [],
+                    defaultThoughtLevelId: nil
+                ),
+            ],
+            thoughtLevels: engineThoughts,
+            updatedAtMs: nowMs - 120_000
+        )
+        let refreshedCodexEntry = EngineCatalogEntryInfo(
+            engine: "codex",
+            models: initialCodexEntry.models + [
+                ModelOptionInfo(
+                    id: "gpt-5.4-mini",
+                    name: "GPT-5.4 Mini",
+                    description: nil,
+                    thoughtLevels: Array(engineThoughts.prefix(2)),
+                    defaultThoughtLevelId: "medium"
+                ),
+            ],
+            thoughtLevels: engineThoughts,
+            updatedAtMs: nowMs
+        )
+
+        final class CatalogStubHost: BaseStubHostHandle, @unchecked Sendable {
+            let cachedCount = Mutex<Int>(0)
+            let probedEngines = Mutex<[String]>([])
+            let engines: [EngineConfigEntryInfo]
+            let profiles: [ProfileConfigEntryInfo]
+
+            init(engines: [EngineConfigEntryInfo], profiles: [ProfileConfigEntryInfo]) {
+                self.engines = engines
+                self.profiles = profiles
+                super.init()
+            }
+
+            required init(unsafeFromHandle handle: UInt64) {
+                fatalError("Use init(engines:profiles:)")
+            }
+
+            override func configuredEngines() throws -> [EngineConfigEntryInfo] { engines }
+            override func configuredProfiles() throws -> [ProfileConfigEntryInfo] { profiles }
+        }
+
+        let codexConfig = EngineConfigEntryInfo(
+            id: "codex",
+            program: "codex",
+            adapter: .codex,
+            homeMode: nil,
+            readOnlyArgs: [],
+            enforceLandlock: nil,
+            modelArg: nil,
+            defaultFamily: "gpt",
+            protocol: .codex,
+            protocolArgs: ["app-server"],
+            protocolReadOnlyArgs: [],
+            protocolModelArg: nil,
+            protocolEnv: [:],
+            protocolEnvUnset: [],
+            protocolPermissionMode: .interactive,
+            codexSandbox: nil,
+            codexApprovalPolicy: nil
+        )
+        let claudeConfig = EngineConfigEntryInfo(
+            id: "claude",
+            program: "claude-agent-acp",
+            adapter: .configured,
+            homeMode: nil,
+            readOnlyArgs: [],
+            enforceLandlock: nil,
+            modelArg: nil,
+            defaultFamily: "claude",
+            protocol: .acp,
+            protocolArgs: [],
+            protocolReadOnlyArgs: [],
+            protocolModelArg: nil,
+            protocolEnv: [:],
+            protocolEnvUnset: [],
+            protocolPermissionMode: .interactive,
+            codexSandbox: nil,
+            codexApprovalPolicy: nil
+        )
+        let stubHost = CatalogStubHost(
+            engines: [codexConfig, claudeConfig],
+            profiles: [
+                ProfileConfigEntryInfo(
+                    id: "code",
+                    candidates: [
+                        ProfileCandidateConfigInfo(engine: "codex", model: "gpt-5.4", modelFamily: "gpt", thoughtLevel: "high"),
+                        ProfileCandidateConfigInfo(engine: "claude", model: nil, modelFamily: nil, thoughtLevel: nil),
+                    ]
+                ),
+            ]
+        )
+        stubHost.setCachedEngineCatalogHandler {
+            stubHost.cachedCount.withLock { $0 += 1 }
+            return [initialCodexEntry]
+        }
+        let probeGate = BackgroundCallGate()
+        defer { probeGate.release() }
+        let probeMode = Mutex<Int>(0) // 0 = blocked success, 1 = secret-bearing failure
+        stubHost.setProbeEngineCatalogHandler { engine in
+            stubHost.probedEngines.withLock { $0.append(engine) }
+            if probeMode.withLock({ $0 }) == 0 {
+                probeGate.waitForRelease()
+                return refreshedCodexEntry
+            }
+            throw AnulusFfiError.Operation(message: "probe crashed Bearer super-secret-probe-999")
+        }
+
+        let store = SettingsStore(
+            host: stubHost,
+            discoverProvider: { _ in [] },
+            probeProvider: { _, _ in CommandProbeInfo(executable: true, resolvedPath: "/usr/bin/codex") }
+        )
+        defer { store.teardown() }
+
+        // 1. Opening Settings loads cached catalog passively and NEVER auto-probes.
+        await store.load()
+        #expect(stubHost.cachedCount.withLock { $0 } == 1)
+        #expect(stubHost.probedEngines.withLock { $0 }.isEmpty)
+        #expect(store.catalogEntry(forEngineId: "codex")?.models.count == 2)
+        #expect(store.catalogEntry(forEngineId: "claude") == nil)
+        #expect(!store.isCatalogExpanded(forEngineId: "codex"))
+        #expect(store.persistedEngineIds == Set(["codex", "claude"]))
+
+        // 2. Unsaved new draft and unsaved renamed draft block probe locally with inline hint & zero RPC.
+        let newToolId = store.addCustomTool()
+        let newDraft = try #require(store.drafts.first { $0.id == newToolId })
+        #expect(store.probeCatalog(forEngineId: newDraft.engineId) == nil)
+        #expect(store.catalogError(forEngineId: newDraft.engineId) == L10n.string("settings.tool.catalog.save_first"))
+        #expect(stubHost.probedEngines.withLock { $0 }.isEmpty)
+        store.deleteSelectedTool()
+
+        let codexDraftId = try #require(store.drafts.first { $0.engineId == "codex" }?.id)
+        store.selectDraft(codexDraftId)
+        store.updateSelectedDraft { $0.engineId = "codex-renamed" }
+        #expect(store.probeCatalog(forEngineId: "codex-renamed") == nil)
+        #expect(store.catalogError(forEngineId: "codex-renamed") == L10n.string("settings.tool.catalog.save_first"))
+        #expect(stubHost.probedEngines.withLock { $0 }.isEmpty)
+        store.updateSelectedDraft { $0.engineId = "codex" }
+
+        // 3. Explicit probe shows loading state, deduplicates concurrent calls, refreshes cache & auto-expands on success.
+        let probeTask = try #require(store.probeCatalog(forEngineId: "codex"))
+        #expect(store.isProbingCatalog(forEngineId: "codex"))
+        try await waitUntilAsync(timeout: .seconds(5)) { probeGate.hasStarted }
+        _ = store.probeCatalog(forEngineId: "codex") // ignored while in flight
+        #expect(stubHost.probedEngines.withLock { $0 } == ["codex"])
+        probeGate.release()
+        await probeTask.value
+        #expect(!store.isProbingCatalog(forEngineId: "codex"))
+        #expect(store.catalogEntry(forEngineId: "codex")?.models.count == 3)
+        #expect(store.catalogError(forEngineId: "codex") == nil)
+        #expect(store.isCatalogExpanded(forEngineId: "codex"))
+
+        // 4. Probe failure preserves existing cached catalog, redacts secrets, and can be dismissed.
+        probeMode.withLock { $0 = 1 }
+        let failTask = try #require(store.probeCatalog(forEngineId: "codex"))
+        await failTask.value
+        #expect(store.catalogEntry(forEngineId: "codex")?.models.count == 3)
+        let probeErr = try #require(store.catalogError(forEngineId: "codex"))
+        #expect(!probeErr.isEmpty)
+        #expect(!probeErr.contains("super-secret-probe-999"))
+        store.dismissCatalogError(forEngineId: "codex")
+        #expect(store.catalogError(forEngineId: "codex") == nil)
+
+        // 5. Routing tab quick-picker queries resolve per-tool models and per-model vs engine-fallback thought levels.
+        let claudeDraftId = try #require(store.drafts.first { $0.engineId == "claude" }?.id)
+        #expect(store.cachedModels(forToolId: codexDraftId).map(\.id) == ["gpt-5.4", "gpt-5.3-codex", "gpt-5.4-mini"])
+        #expect(store.cachedModels(forToolId: claudeDraftId).isEmpty)
+        #expect(store.cachedThoughtLevels(forToolId: codexDraftId, modelId: "gpt-5.4").map(\.id) == ["low", "medium", "high", "xhigh"])
+        #expect(store.cachedThoughtLevels(forToolId: codexDraftId, modelId: "gpt-5.4-mini").map(\.id) == ["low", "medium"])
+        #expect(store.cachedThoughtLevels(forToolId: codexDraftId, modelId: "gpt-5.3-codex").map(\.id) == ["low", "medium", "high"])
+        #expect(store.cachedThoughtLevels(forToolId: codexDraftId, modelId: "").map(\.id) == ["low", "medium", "high"])
+        #expect(store.cachedThoughtLevels(forToolId: claudeDraftId, modelId: nil).isEmpty)
+
+        // 6. Verify SettingsView mounts Tools catalog card & Routing free-text + quick-picker UI cleanly in SettingsWindowController.
+        let settingsController = SettingsWindowController()
+        defer { settingsController.teardown() }
+        store.activeTab = .tools
+        settingsController.present(
+            store: store,
+            autoLoad: false,
+            colorScheme: .light,
+            onReloadConfig: {},
+            onSaved: { _, _, _ in }
+        )
+        let settingsWin = try #require(settingsController.window)
+        await pumpTestWindow(settingsWin)
+        await pumpTestWindow(settingsWin)
+        #expect(settingsWin.contentView?.bounds.width == 860)
+        #expect(!(settingsWin.firstResponder is NSButton))
+
+        store.activeTab = .routing
+        store.selectedProfileId = store.profiles.first { $0.name == "code" }?.id
+        await pumpTestWindow(settingsWin)
+        await pumpTestWindow(settingsWin)
+        // "code" has 2 candidates, preserving all 4 free-text Model & Thought Level inputs alongside quick-picker menus.
+        let routingFields = collectAppKitViews(NSTextField.self, in: settingsWin.contentView).filter(\.isEditable)
+        #expect(routingFields.count >= 4)
+
+        // 7. Save refreshes persistedEngineIds so newly added tools become probeable, and teardown cancels in-flight probes.
+        let addedId = store.addCustomTool()
+        store.updateSelectedDraft { draft in
+            draft.engineId = "fresh-tool"
+            draft.program = "fresh-cli"
+        }
+        #expect(!store.persistedEngineIds.contains("fresh-tool"))
+        #expect(store.probeCatalog(forEngineId: "fresh-tool") == nil)
+        let savedResult = await store.save()
+        #expect(savedResult != nil)
+        #expect(store.persistedEngineIds.contains("fresh-tool"))
+        #expect(store.catalogError(forEngineId: "fresh-tool") == nil)
+        _ = addedId
+
+        let cancelGate = BackgroundCallGate()
+        defer { cancelGate.release() }
+        stubHost.setProbeEngineCatalogHandler { _ in
+            cancelGate.waitForRelease()
+            return refreshedCodexEntry
+        }
+        let inFlight = try #require(store.probeCatalog(forEngineId: "fresh-tool"))
+        try await waitUntilAsync(timeout: .seconds(5)) { cancelGate.hasStarted }
+        #expect(store.isProbingCatalog(forEngineId: "fresh-tool"))
+        store.teardown()
+        #expect(inFlight.isCancelled)
+        #expect(!store.isProbingCatalog(forEngineId: "fresh-tool"))
+        cancelGate.release()
+        await inFlight.value
+
+        let settingsViewSource = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appending(path: "Sources/AnulusUI/SettingsView.swift"),
+            encoding: .utf8
+        )
+        #expect(settingsViewSource.contains("settings-tool-catalog-toggle"))
+        #expect(settingsViewSource.contains("settings-tool-catalog-probe"))
+        #expect(settingsViewSource.contains("route-model-picker-"))
+        #expect(settingsViewSource.contains("route-thought-picker-"))
     }
 
     @Test("A4: Independent non-modal Settings window, zero focus ring, and external config.toml detection")

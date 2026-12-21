@@ -256,6 +256,10 @@ func waitForNativeSheet(in window: NSWindow) async throws -> NSWindow {
 /// Safe `AnulusHostHandle` test base overriding every UniFFI method so zero-handle
 /// stubs can never dereference a null Rust handle (preventing SIGSEGV).
 class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
+    private let catalogStubLock = NSLock()
+    private var _cachedCatalogHandler: (@Sendable () throws -> [EngineCatalogEntryInfo])?
+    private var _probeCatalogHandler: (@Sendable (String) throws -> EngineCatalogEntryInfo)?
+
     init() {
         super.init(noHandle: .init())
     }
@@ -264,8 +268,21 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
         super.init(unsafeFromHandle: handle)
     }
 
+    func setCachedEngineCatalogHandler(_ handler: (@Sendable () throws -> [EngineCatalogEntryInfo])?) {
+        catalogStubLock.withLock { _cachedCatalogHandler = handler }
+    }
+
+    func setProbeEngineCatalogHandler(_ handler: (@Sendable (String) throws -> EngineCatalogEntryInfo)?) {
+        catalogStubLock.withLock { _probeCatalogHandler = handler }
+    }
+
     override func busAddress() throws -> String { "" }
-    override func cachedEngineCatalog() throws -> [EngineCatalogEntryInfo] { [] }
+    override func cachedEngineCatalog() throws -> [EngineCatalogEntryInfo] {
+        if let handler = catalogStubLock.withLock({ _cachedCatalogHandler }) {
+            return try handler()
+        }
+        return []
+    }
     override func cancelQueuedTurn(sessionId: String, queuedId: UInt64) throws -> String? { nil }
     override func cancelTurn(sessionId: String) throws {}
     override func choices() throws -> HostChoicesInfo { HostChoicesInfo(profiles: [], engines: []) }
@@ -292,6 +309,9 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     }
     override func overview() throws -> HostOverviewInfo { AppStore.emptyOverview }
     override func probeEngineCatalog(engine: String) throws -> EngineCatalogEntryInfo {
+        if let handler = catalogStubLock.withLock({ _probeCatalogHandler }) {
+            return try handler(engine)
+        }
         throw AnulusFfiError.Operation(message: "stub")
     }
     override func recordHumanEvent(

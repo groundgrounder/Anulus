@@ -15,7 +15,10 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case editorConflict = "editor-conflict"
     case settings
     case settingsWorkspaces = "settings-workspaces"
+    case settingsTools = "settings-tools"
+    case settingsRouting = "settings-routing"
     case stats
+    case shellBrowse = "shell-browse"
     case shellScrolled = "shell-scrolled"
     case shellIncreasedContrast = "shell-increased-contrast"
     case shellNarrow = "shell-narrow"

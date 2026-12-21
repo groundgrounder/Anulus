@@ -153,10 +153,6 @@ struct SidebarAndControlsTests {
         #expect(!parallelBatch.isAllVerify)
         #expect(parallelBatch.title == "并行执行 · TASK-03")
         #expect(parallelBatch.children.first?.visualState == .attention(reason: .waitingReply))
-
-        let taskNode = try #require(SidebarProjection.pendingSignOffTasks(from: overview).first)
-        #expect(taskNode.taskId == "TASK-02")
-        #expect(taskNode.canSignOff)
     }
 
     @Test("ModelPickerLogic searches >=100 models and disambiguates duplicate names by provider")
@@ -841,7 +837,7 @@ struct SidebarAndControlsTests {
         #expect(host.saveTranscriptCallCount == 2)
     }
 
-    @Test("A4: Sidebar metrics, Plan A removes footer buttons, toolbar stats button opens sheet, and diagnostics strip appears on demand")
+    @Test("A4: Sidebar metrics remove footer/sign-off strips, toolbar drops chart.bar, stats opens independent window, and diagnostics appears on demand")
     func a4SidebarRowMetricsPlanAAndOnDemandDiagnosticsStrip() async throws {
         TestWindowSupport.ensureBackgroundHost()
         #expect((30...32).contains(ChromeMetrics.sidebarRowHeight))
@@ -872,27 +868,18 @@ struct SidebarAndControlsTests {
         #expect(!sidebarIDs.contains("sidebar-settings-button"))
         #expect(!sidebarIDs.contains("sidebar-diagnostics-strip"))
 
-        // Clicking toolbar-stats-button opens the native AppKit stats sheet.
-        let statsButton = try #require(controller.splitController.toolbarController.statsButton)
-        #expect(statsButton.accessibilityIdentifier() == "toolbar-stats-button")
-        #expect(statsButton.sendAction(statsButton.action, to: statsButton.target))
-        let statsSheet = try await waitForNativeSheet(in: window)
-        #expect(statsSheet.sheetParent === window)
-        guard case .stats = app.activeSheet?.content else {
-            Issue.record("Expected stats sheet after clicking toolbar-stats-button")
-            return
-        }
+        // Toolbar never mounts toolbar-stats-button; opening stats presents an independent non-modal window.
+        let toolbar = try #require(window.toolbar)
+        #expect(!toolbar.items.contains { $0.view?.accessibilityIdentifier() == "toolbar-stats-button" })
+        app.openStatsWindow()
+        let statsWin = try #require(app.statsWindow)
+        #expect(statsWin !== window)
+        #expect(window.attachedSheet == nil)
+        app.closeStatsWindow()
 
-        // Switching directly from stats sheet to diagnostics sheet swaps cleanly via AppKit beginSheet.
+        // Diagnostics continues to open as a native AppKit sheet on the main window.
         app.openDiagnosticsSheet()
-        try await waitUntilCondition(timeout: .seconds(3)) {
-            if case .diagnostics = app.activeSheet?.content,
-               let attached = window.attachedSheet,
-               attached !== statsSheet {
-                return true
-            }
-            return false
-        }
+        _ = try await waitForNativeSheet(in: window)
         if let diagID = app.activeSheet?.id {
             app.dismissSheet(id: diagID)
         }
@@ -931,6 +918,7 @@ struct SidebarAndControlsTests {
         let sidebarSource = try String(contentsOf: sidebarSourceURL, encoding: .utf8)
         #expect(!sidebarSource.contains("footerBar"))
         #expect(!sidebarSource.contains("SidebarFooterButton"))
+        #expect(!sidebarSource.contains("PendingSignOffStrip"))
         #expect(!sidebarSource.contains("sidebar-stats-button"))
         #expect(!sidebarSource.contains("sidebar-settings-button"))
         #expect(sidebarSource.contains("sidebar-diagnostics-strip"))
@@ -980,36 +968,17 @@ struct SidebarAndControlsTests {
         #expect(!store.collapsedWorkspaces.contains("domain"))
     }
 
-    @Test("Only needsHuman tasks surface in the top sign-off notification list and sign off cleanly")
-    func pendingSignOffProjectionAndSignOffAction() async throws {
+    @Test("Sidebar never renders sign-off cards even for needsHuman tasks while signOffTask still records host events")
+    func sidebarOmitsPendingSignOffStripAndSignOffActionWorks() async throws {
+        TestWindowSupport.ensureBackgroundHost()
         L10n.configure(language: "zh-Hans")
         defer { L10n.resetConfigurationForTesting() }
 
-        let statuses: [(String, TaskStatusInfo)] = [
-            ("T-PEND", .pending),
-            ("T-RUN", .running),
-            ("T-VER", .pendingVerification),
-            ("T-REW", .rework),
-            ("T-BLK", .blocked),
-            ("T-DONE", .completed),
-            ("T-SIGN", .needsHuman),
-        ]
-        let tasks = statuses.enumerated().map { idx, pair in
-            TaskOverviewInfo(
-                workspace: "domain",
-                taskId: pair.0,
-                title: "Task \(pair.0)",
-                derived: DerivedTaskStateInfo(status: pair.1, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
-                project: idx == 6 ? "beta" : "alpha",
-                planPath: idx == 6 ? "beta/plan.yaml" : "alpha/plan.yaml",
-                planLine: UInt32(idx + 2)
-            )
-        }
-        let overview = HostOverviewInfo(
+        let baselineOverview = HostOverviewInfo(
             workspaces: [
                 WorkspaceOverviewInfo(id: "domain", path: "/tmp/d", role: .l2Interactive, parent: nil),
             ],
-            tasks: tasks,
+            tasks: [],
             sessions: [],
             pendingDispatches: [],
             batches: [],
@@ -1017,35 +986,54 @@ struct SidebarAndControlsTests {
             undeliveredReceipts: [],
             diagnostics: [:]
         )
+        var withNeedsHumanOverview = baselineOverview
+        withNeedsHumanOverview.tasks = [
+            TaskOverviewInfo(
+                workspace: "domain",
+                taskId: "T-SIGN",
+                title: "Task T-SIGN",
+                derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
+                project: "beta",
+                planPath: "beta/plan.yaml",
+                planLine: 8
+            ),
+        ]
 
         let store = AppStore()
-        store.applyOverview(overview)
-        let pending = store.pendingSignOffTasks
-        #expect(pending.map(\.taskId) == ["T-SIGN"])
-        let node = try #require(pending.first)
-        #expect(node.project == "beta")
-        #expect(node.planPath == "beta/plan.yaml")
-        #expect(node.planLine == 8)
-        #expect(node.canSignOff)
-        #expect(node.tooltip.contains("plan.yaml"))
-        #expect(!node.tooltip.contains("右侧"))
-        #expect(!node.tooltip.contains("左侧"))
+        defer { store.shutdown() }
+        store.isLoading = false
+        store.applyOverview(baselineOverview)
 
-        store.signOffTask(workspace: node.workspace, taskId: node.taskId)
-        #expect(store.pendingSignOffTasks.isEmpty)
+        let controller = mountMainWindowController(store: store, size: NSSize(width: 1180, height: 740))
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+
+        let sidebarRoot = controller.splitController.sidebarHostingController.view
+        let sidebarScroll = try #require(findAppKitView(NSScrollView.self, in: sidebarRoot))
+        let baselineHeight = sidebarScroll.documentView?.bounds.height ?? 0
+
+        store.applyOverview(withNeedsHumanOverview)
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+        let withNeedsHumanHeight = sidebarScroll.documentView?.bounds.height ?? 0
+        #expect(abs(withNeedsHumanHeight - baselineHeight) <= 1.0)
+
+        store.signOffTask(workspace: "domain", taskId: "T-SIGN")
+        #expect(store.overview.tasks.first?.derived.status == .completed)
         #expect(store.globalErrorBanner == nil)
 
         // Also confirm host-backed signOffTask dispatches recordHumanEvent(.humanSignedOff).
         let stubHost = StubTestHostHandle()
-        stubHost.setOverview(overview)
+        stubHost.setOverview(withNeedsHumanOverview)
         let hostStore = AppStore()
         hostStore.attachOpenedHost(
             stubHost,
             choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]),
-            initialOverview: overview
+            initialOverview: withNeedsHumanOverview
         )
         hostStore.signOffTask(workspace: "domain", taskId: "T-SIGN")
-        // Verify offline-less stub receives the exact humanSignedOff payload.
         let deadline = ContinuousClock.now + .seconds(3)
         while stubHost.recordedHumanEvents.isEmpty && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(15))
@@ -1099,115 +1087,6 @@ struct SidebarAndControlsTests {
         }
         #expect(stub.dismissedReceiptIds == [receipt.receiptId])
         await hostStore.shutdown().value
-    }
-
-    @Test("Clicking a sidebar task opens plan.yaml at target line, falls back cleanly, and guards unsaved edits")
-    func openTaskInInspectorJumpsAndGuardsUnsavedDraft() async throws {
-        L10n.configure(language: "zh-Hans")
-        defer { L10n.resetConfigurationForTesting() }
-
-        let temp = FileManager.default.temporaryDirectory
-            .appending(path: "anulus-task-jump-\(UUID().uuidString)", directoryHint: .isDirectory)
-        let alphaDir = temp.appending(path: "alpha", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: alphaDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: temp) }
-
-        let planURL = alphaDir.appending(path: "plan.yaml")
-        try "tasks:\n  - id: T-01\n    title: Jump Target\n  - id: T-02\n    title: Other\n"
-            .write(to: planURL, atomically: true, encoding: .utf8)
-
-        let outsideURL = FileManager.default.temporaryDirectory
-            .appending(path: "anulus-outside-\(UUID().uuidString).yaml")
-        try "tasks: []\n".write(to: outsideURL, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: outsideURL) }
-
-        let store = AppStore()
-        store.rightInspectorVisible = false
-        let overview = HostOverviewInfo(
-            workspaces: [
-                WorkspaceOverviewInfo(id: "domain", path: temp.path, role: .l2Interactive, parent: nil),
-            ],
-            tasks: [
-                TaskOverviewInfo(
-                    workspace: "domain",
-                    taskId: "T-01",
-                    title: "Jump Target",
-                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
-                    project: "alpha",
-                    planPath: "alpha/plan.yaml",
-                    planLine: 2
-                ),
-                TaskOverviewInfo(
-                    workspace: "domain",
-                    taskId: "ORPHAN-1",
-                    title: "Ledger Orphan",
-                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
-                    project: nil,
-                    planPath: nil,
-                    planLine: nil
-                ),
-                TaskOverviewInfo(
-                    workspace: "domain",
-                    taskId: "ESCAPE-1",
-                    title: "Outside Path",
-                    derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: nil, nextBriefVersion: 1, pendingVerifyVersion: nil),
-                    project: nil,
-                    planPath: "../\(outsideURL.lastPathComponent)",
-                    planLine: 1
-                ),
-            ],
-            sessions: [],
-            pendingDispatches: [],
-            batches: [],
-            locks: [],
-            undeliveredReceipts: [],
-            diagnostics: [:]
-        )
-        store.applyOverview(overview)
-
-        let tasks = store.pendingSignOffTasks
-        #expect(tasks.count == 3)
-        await store.openTaskInInspectorAsync(tasks[0])
-        #expect(store.rightInspectorVisible)
-        #expect(store.inspector.mode == .source)
-        #expect(store.inspector.document?.url.resolvingSymlinksInPath().standardizedFileURL == planURL.resolvingSymlinksInPath().standardizedFileURL)
-        #expect(store.inspector.document?.highlightedLine == 2)
-        #expect(store.inspector.rootURL?.resolvingSymlinksInPath().standardizedFileURL == temp.resolvingSymlinksInPath().standardizedFileURL)
-
-        // Dirty draft blocks switching to fallback workspace browse or another file.
-        let otherPlanURL = temp.appending(path: "plan.yaml")
-        try "tasks:\n  - id: R-01\n    title: Root\n".write(to: otherPlanURL, atomically: true, encoding: .utf8)
-        let rootTask = SidebarTaskNode(
-            id: "root-node",
-            workspace: "domain",
-            taskId: "R-01",
-            title: "Root",
-            status: .pending,
-            awaitingApproval: false,
-            canSignOff: false,
-            needsAttention: false,
-            project: nil,
-            planPath: "plan.yaml",
-            planLine: 2,
-            statusLabel: "待执行",
-            tooltip: "R-01"
-        )
-        store.inspector.draftText += "# unsaved local edit\n"
-        await store.openTaskInInspectorAsync(rootTask)
-        #expect(store.inspector.pendingUnsavedAction != nil)
-        #expect(store.inspector.document?.url.resolvingSymlinksInPath().standardizedFileURL == planURL.resolvingSymlinksInPath().standardizedFileURL)
-        store.inspector.cancelPendingAction()
-        store.inspector.draftText = store.inspector.document?.text ?? ""
-
-        // Ledger orphan task (planPath == nil) falls back to workspace browse.
-        await store.openTaskInInspectorAsync(tasks[1])
-        #expect(store.inspector.mode == .files)
-        #expect(store.inspector.rootURL?.resolvingSymlinksInPath().standardizedFileURL == temp.resolvingSymlinksInPath().standardizedFileURL)
-
-        // Path escaping workspace root falls back safely to workspace browse.
-        await store.openTaskInInspectorAsync(tasks[2])
-        #expect(store.inspector.mode == .files)
-        #expect(store.inspector.document == nil)
     }
 
     @Test("Clicking a running session in history switches directly without calling resumeHistorySession")

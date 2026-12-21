@@ -106,6 +106,18 @@ struct WindowPolicyAndLayoutTests {
                 == .settings
         )
         #expect(
+            LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=settings-tools"], environment: [:], homeDir: home).inspectScene
+                == .settingsTools
+        )
+        #expect(
+            LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=settings-routing"], environment: [:], homeDir: home).inspectScene
+                == .settingsRouting
+        )
+        #expect(
+            LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=shell-browse"], environment: [:], homeDir: home).inspectScene
+                == .shellBrowse
+        )
+        #expect(
             LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=stats"], environment: [:], homeDir: home).inspectScene
                 == .stats
         )
@@ -186,7 +198,7 @@ struct WindowPolicyAndLayoutTests {
         #expect(narrow.leftWidth + narrow.centerWidth + narrow.rightWidth + 2 <= 960.5)
     }
 
-    @Test("A2-A4: Pure AppKit MainWindowController owns MainSplitViewController, non-full-height detail, exact divider hit-test, toolbar stats & title inset, and narrow 960pt fit")
+    @Test("A2-A4: Pure AppKit MainWindowController owns MainSplitViewController, non-full-height detail, exact divider hit-test, mirrored toolbar & title inset, and narrow 960pt fit")
     func nativeSplitShellLifecycleAndInvariants() async throws {
         TestWindowSupport.ensureBackgroundHost()
         let suite = "anulus.split-shell.test.\(UUID().uuidString)"
@@ -371,11 +383,12 @@ struct WindowPolicyAndLayoutTests {
         #expect(abs(restartedStore.leftSidebarWidth - app.leftSidebarWidth) <= 0.5)
         #expect(abs(restartedStore.rightInspectorWidth - app.rightInspectorWidth) <= 0.5)
 
-        // Continuous minWidth <-> maxWidth stepping + toolbar stats button clearance at 200pt minimum left width.
+        // Continuous minWidth <-> maxWidth stepping + mirrored sidebar/inspector toggle button alignment & equal 36x36 proportions.
         let leftSteps: [CGFloat] = [200, 260, 360, 480, 310, 200]
         let rightSteps: [CGFloat] = [240, 280, 380, 520, 320, 240]
-        let statsButton = try #require(splitController.toolbarController.statsButton)
         let sidebarToggleButton = try #require(splitController.toolbarController.sidebarToggleButton)
+        let inspectorToggleButton = try #require(splitController.toolbarController.inspectorToggleButton)
+        let revealFinderButton = try #require(splitController.toolbarController.inspectorRevealFinderButton)
         for (l, r) in zip(leftSteps, rightSteps) {
             let maxLeft = min(l, 1360 - ChromeMetrics.centerMinWidth - r - 2)
             splitController.splitView.setPosition(max(200, maxLeft), ofDividerAt: 0)
@@ -388,14 +401,24 @@ struct WindowPolicyAndLayoutTests {
             let inspectorMinX = splitController.splitView.arrangedSubviews[2].convert(
                 splitController.splitView.arrangedSubviews[2].bounds, to: nil
             ).minX
-            let statsRect = statsButton.convert(statsButton.bounds, to: nil)
             let toggleRect = sidebarToggleButton.convert(sidebarToggleButton.bounds, to: nil)
-            if statsRect.width > 0 && toggleRect.width > 0 {
-                #expect(statsRect.minX >= toggleRect.maxX - 1)
-                #expect(sidebarMaxX - statsRect.maxX >= ChromeMetrics.toolbarMinSeamClearance - 1)
+            let inspectorToggleRect = inspectorToggleButton.convert(inspectorToggleButton.bounds, to: nil)
+            let revealRect = revealFinderButton.convert(revealFinderButton.bounds, to: nil)
+            if toggleRect.width > 0 && inspectorToggleRect.width > 0 {
+                // Both sidebar toggle buttons retain identical 36x36pt proportions with zero pill shrinkage.
+                #expect(abs(toggleRect.width - ChromeMetrics.toolbarButtonSize) <= 1.0)
+                #expect(abs(toggleRect.height - ChromeMetrics.toolbarButtonSize) <= 1.0)
+                #expect(abs(toggleRect.width - inspectorToggleRect.width) <= 0.5)
+                #expect(abs(toggleRect.height - inspectorToggleRect.height) <= 0.5)
+                // sidebar.left sits inside the left pane next to the divider; sidebar.right mirrors it inside the right pane.
+                #expect(sidebarMaxX - toggleRect.maxX >= 4)
+                #expect(inspectorToggleRect.minX >= inspectorMinX - 1)
                 if let zoomButton = window.standardWindowButton(.zoomButton) {
                     let zoomRect = zoomButton.convert(zoomButton.bounds, to: nil)
                     #expect(toggleRect.minX - zoomRect.maxX >= ChromeMetrics.toolbarMinSeamClearance - 1)
+                }
+                if revealRect.width > 0 {
+                    #expect(revealRect.minX > inspectorToggleRect.maxX)
                 }
             }
             if let centerTitleView = splitController.toolbarController.centerTitleHostingView,
@@ -414,14 +437,16 @@ struct WindowPolicyAndLayoutTests {
             }
         }
 
-        // Bidirectional collapse/reopen cycles stay synchronized, keep stats visible, and never trap toolbar focus.
+        // Bidirectional collapse/reopen cycles stay synchronized, keep both toggle buttons visible, and never trap toolbar focus.
         for _ in 0..<2 {
             app.leftSidebarVisible = false
             app.rightInspectorVisible = false
             await pumpTestWindow(window)
             #expect(splitController.sidebarItem.isCollapsed)
             #expect(splitController.inspectorItem.isCollapsed)
-            #expect(splitController.toolbarController.statsItem?.isHidden == false)
+            #expect(splitController.toolbarController.sidebarToggleItem?.isHidden == false)
+            #expect(splitController.toolbarController.inspectorToggleItem?.isHidden == false)
+            #expect(splitController.toolbarController.inspectorRevealFinderItem?.isHidden == true)
             #expect(!windowController.focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
 
             app.leftSidebarVisible = true
@@ -429,6 +454,7 @@ struct WindowPolicyAndLayoutTests {
             await pumpTestWindow(window)
             #expect(!splitController.sidebarItem.isCollapsed)
             #expect(!splitController.inspectorItem.isCollapsed)
+            #expect(splitController.toolbarController.inspectorRevealFinderItem?.isHidden == false)
             #expect(!windowController.focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
         }
 
@@ -471,10 +497,10 @@ struct WindowPolicyAndLayoutTests {
         #expect(inspectorWindowFrame.maxX <= splitW + 1)
         #expect(narrowLeftW + narrowRightW <= splitW - ChromeMetrics.centerMinWidth + 2)
 
-        if let narrowStatsBtn = narrowSplit.toolbarController.statsButton {
-            let narrowStatsRect = narrowStatsBtn.convert(narrowStatsBtn.bounds, to: nil)
-            if narrowStatsRect.width > 0 {
-                #expect(sidebarWindowFrame.maxX - narrowStatsRect.maxX >= ChromeMetrics.toolbarMinSeamClearance - 1)
+        if let narrowToggleBtn = narrowSplit.toolbarController.sidebarToggleButton {
+            let narrowToggleRect = narrowToggleBtn.convert(narrowToggleBtn.bounds, to: nil)
+            if narrowToggleRect.width > 0 {
+                #expect(sidebarWindowFrame.maxX - narrowToggleRect.maxX >= 4)
             }
         }
 
