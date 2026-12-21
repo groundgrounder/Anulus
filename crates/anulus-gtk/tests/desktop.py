@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import zlib
 from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parents[3]
@@ -182,6 +183,19 @@ def install_mock_discovered_cli(root, mock, reports):
 
 
 SYNTHETIC_STATS_SECRET = "sk-anulus-test-secret-04"
+
+
+def png_fixture():
+    row = b"\0" + b"\x58\x9c\xd8" * 16
+    image = b"\x89PNG\r\n\x1a\n"
+    for chunk_type, payload in (
+        (b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0)),
+        (b"IDAT", zlib.compress(row * 16)),
+        (b"IEND", b""),
+    ):
+        chunk = chunk_type + payload
+        image += struct.pack(">I", len(payload)) + chunk + struct.pack(">I", zlib.crc32(chunk) & 0xFFFFFFFF)
+    return image
 
 
 def prepare(root):
@@ -453,12 +467,20 @@ def prepare_preview(root):
     reports = root / "area/reports"
     (root / "root/notes.md").write_text("# 工作台\n", encoding="utf-8")
     (root / "area/01-preview.md").write_text(PREVIEW_DOC, encoding="utf-8")
+    (root / "area/90-light.png").write_bytes(png_fixture())
+    (root / "area/91-broken.png").write_bytes(b"invalid image")
+    (root / "area/92-binary.bin").write_bytes(b"\0\xffbinary fixture")
+    (root / "area/93-large.txt").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
     (root / "area/02-flow.mmd").write_text(STANDALONE_MMD, encoding="utf-8")
     (root / "area/src.rs").write_text("pub fn demo() {}\n", encoding="utf-8")
+    editor = root / "mock-editor.sh"
+    editor.write_text('printf "%s" "$2" > "$1"\n', encoding="utf-8")
+    install_default_editor(root)
     config = root / "config.toml"
     config.write_text(
         f"""
 confirm_before_dispatch = false
+external_editor = ["sh", {json.dumps(str(editor))}, {json.dumps(str(root / 'external-argv'))}]
 [level1]
 id = "daily"
 path = "root"
@@ -1493,6 +1515,29 @@ def run_preview(desktop, scheme):
     time.sleep(0.8)
     desktop.capture(f"preview-mmd-{scheme}.png")
     click(FILE_LIST_X - 140, 26)
+
+    tree, _ = desktop.region_signature(desktop.wid, 805, 45, 455, 520)
+    for row, state in ((210, "image"), (246, "broken"), (282, "binary"), (318, "large")):
+        click(920, row)
+        shot = desktop.capture(f"file-{state}-{scheme}.png")
+        if state == "image":
+            pixel = subprocess.check_output([
+                "magick", str(shot), "-crop", "1x1+1035+390", "+repage", "-depth", "8", "rgb:-",
+            ])
+            assert pixel == b"\x58\x9c\xd8", f"PNG preview pixel differed: {pixel!r}"
+        if state == "binary":
+            click(1035, 485)
+            target = desktop.root / "fallback-argv"
+            expected = desktop.root / "area/92-binary.bin"
+            wait(
+                lambda: target.exists() and target.read_text() == str(expected),
+                "binary card did not launch the isolated MIME handler",
+            )
+            assert not (desktop.root / "external-argv").exists()
+        click(FILE_LIST_X - 140, 26)
+        restored, _ = desktop.region_signature(desktop.wid, 805, 45, 455, 520)
+        assert restored == tree, f"file tree did not return after opening {state}"
+    print(f"{scheme}: image rendering, binary MIME launch and return to file tree passed", flush=True)
 
     # Restore clean fixture and verify clicking a path link inside the chat assistant reply jumps to source line 9!
     md_path.write_text(original_md, encoding="utf-8")

@@ -17,7 +17,8 @@ use std::{
     time::Duration,
 };
 
-const LIMIT: u64 = 2_000_000;
+const LIMIT: u64 = 2 * 1024 * 1024;
+const IMAGE_LIMIT: u64 = 25 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct EditorCallbacks {
@@ -51,7 +52,27 @@ pub enum ViewMode {
 #[derive(Clone)]
 struct Document {
     path: PathBuf,
-    original: String,
+    content: DocumentContent,
+}
+
+impl Document {
+    fn is_text(&self) -> bool {
+        matches!(self.content, DocumentContent::Text(_))
+    }
+}
+
+#[derive(Clone)]
+enum DocumentContent {
+    Text(String),
+    Image { bytes: u64 },
+    NonText { bytes: u64, reason: NonTextReason },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NonTextReason {
+    Binary,
+    Large,
+    BrokenImage,
 }
 
 struct Entry {
@@ -68,6 +89,8 @@ pub struct Editor {
     mode_stack: gtk4::Stack,
     preview_host: gtk4::Box,
     preview_scroll: gtk4::ScrolledWindow,
+    image_page: gtk4::Box,
+    nontext_page: gtk4::Box,
     surface: RefCell<Option<Rc<MarkdownSurface>>>,
     root_bar: gtk4::Box,
     root_path_label: gtk4::Label,
@@ -186,6 +209,8 @@ impl Editor {
         let mode_stack = gtk4::Stack::new();
         mode_stack.set_vexpand(true);
         mode_stack.set_hexpand(true);
+        mode_stack.set_hhomogeneous(false);
+        mode_stack.set_vhomogeneous(false);
 
         let preview_host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         preview_host.add_css_class("markdown-preview-host");
@@ -222,6 +247,13 @@ impl Editor {
         }
         let source = super::window::scroll(&view);
         mode_stack.add_named(&source, Some("source"));
+        let image_page = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        image_page.add_css_class("file-image-page");
+        mode_stack.add_named(&image_page, Some("image"));
+        let nontext_page = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        nontext_page.add_css_class("file-info-page");
+        nontext_page.set_valign(gtk4::Align::Center);
+        mode_stack.add_named(&super::window::scroll(&nontext_page), Some("nontext"));
         page.append(&mode_stack);
 
         stack.add_named(&page, Some("source"));
@@ -238,6 +270,8 @@ impl Editor {
             mode_stack,
             preview_host,
             preview_scroll,
+            image_page,
+            nontext_page,
             surface: RefCell::new(None),
             root_bar,
             root_path_label,
@@ -266,7 +300,7 @@ impl Editor {
             applying: Cell::new(false),
             poll_source: RefCell::new(None),
         });
-        editor.controls(false, false);
+        editor.controls(false, false, false);
         editor.listing.append(&centered_message(Key::SelectFile));
         editor.apply_theme();
         editor.bind(&reload, &keep);
@@ -333,7 +367,9 @@ impl Editor {
                 if let (Some(latest), Some(document)) =
                     (latest, this.document.borrow_mut().as_mut())
                 {
-                    document.original = latest;
+                    if let DocumentContent::Text(original) = &mut document.content {
+                        *original = latest;
+                    }
                     this.banner.set_visible(false);
                 }
             }
@@ -539,13 +575,103 @@ impl Editor {
         self.reveal.set_visible(self.reveal_target().is_some());
     }
 
-    fn controls(&self, source: bool, previewable: bool) {
-        self.list_button.set_visible(source);
-        self.mode_toggle.set_visible(source && previewable);
-        self.external.set_visible(source);
-        self.save.set_visible(source);
+    fn controls(&self, document: bool, editable: bool, previewable: bool) {
+        self.list_button.set_visible(document);
+        self.mode_toggle.set_visible(previewable);
+        self.external.set_visible(document);
+        self.save.set_visible(editable);
         self.save.set_sensitive(false);
         self.sync_reveal_visibility();
+    }
+
+    fn show_image(&self, path: &Path, bytes: u64, texture: &gdk::Texture) {
+        let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        frame.add_css_class("file-image-frame");
+        frame.set_hexpand(true);
+        frame.set_vexpand(true);
+        let picture = gtk4::Picture::for_paintable(texture);
+        picture.set_content_fit(gtk4::ContentFit::Contain);
+        picture.set_can_shrink(true);
+        picture.set_hexpand(true);
+        picture.set_vexpand(true);
+        frame.append(&picture);
+        let details = gtk4::Label::new(Some(&format!(
+            "{} · {} × {} · {}",
+            file_format(path),
+            texture.width(),
+            texture.height(),
+            format_size(bytes)
+        )));
+        details.add_css_class("dim-label");
+        details.set_wrap(true);
+        details.set_justify(gtk4::Justification::Center);
+        frame.append(&details);
+        self.image_page.append(&frame);
+    }
+
+    fn show_nontext(self: &Rc<Self>, file: &Path, bytes: u64, reason: NonTextReason) {
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        card.add_css_class("file-info-card");
+        card.set_halign(gtk4::Align::Center);
+        card.set_valign(gtk4::Align::Center);
+        card.set_hexpand(true);
+        card.set_margin_top(32);
+        card.set_margin_bottom(32);
+        let icon = gtk4::Image::from_icon_name(file_icon_name(file, false));
+        icon.set_pixel_size(40);
+        card.append(&icon);
+        let title = gtk4::Label::new(Some(
+            &file.file_name().unwrap_or_default().to_string_lossy(),
+        ));
+        title.add_css_class("title-3");
+        title.set_wrap(true);
+        title.set_wrap_mode(pango::WrapMode::WordChar);
+        title.set_xalign(0.5);
+        card.append(&title);
+        let kind = gtk4::Label::new(Some(&format!(
+            "{} · {}",
+            file_format(file),
+            format_size(bytes)
+        )));
+        kind.add_css_class("dim-label");
+        card.append(&kind);
+        let path = gtk4::Label::new(Some(&relative_path_for(
+            self.root.borrow().as_deref(),
+            file,
+        )));
+        path.add_css_class("dim-label");
+        path.set_wrap(true);
+        path.set_wrap_mode(pango::WrapMode::WordChar);
+        path.set_xalign(0.5);
+        card.append(&path);
+        let message = match reason {
+            NonTextReason::Binary => Key::FileBinaryMessage,
+            NonTextReason::Large => Key::FileLargeMessage,
+            NonTextReason::BrokenImage => Key::FileImageErrorMessage,
+        };
+        let description = gtk4::Label::new(Some(text(message)));
+        description.set_wrap(true);
+        description.set_justify(gtk4::Justification::Center);
+        card.append(&description);
+        let actions = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        actions.set_halign(gtk4::Align::Center);
+        let open = gtk4::Button::with_label(text(Key::ExternalBtn));
+        open.add_css_class("suggested-action");
+        open.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.external_open()
+        ));
+        let reveal = gtk4::Button::with_label(text(Key::FileMenuRevealInFiles));
+        reveal.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.reveal.emit_clicked()
+        ));
+        actions.append(&open);
+        actions.append(&reveal);
+        card.append(&actions);
+        self.nontext_page.append(&card);
     }
 
     fn update_mode_toggle(&self) {
@@ -563,6 +689,7 @@ impl Editor {
         self.document
             .borrow()
             .as_ref()
+            .filter(|doc| doc.is_text())
             .and_then(|doc| preview_kind(&doc.path))
     }
 
@@ -629,13 +756,7 @@ impl Editor {
         let (title, subtitle) = header_titles(root.as_deref(), doc_path, dirty);
         self.header_title.set_title(&title);
         self.header_title.set_subtitle(&subtitle);
-        let tooltip = doc_path.map(|path| {
-            root.as_deref()
-                .and_then(|root| path.strip_prefix(root).ok())
-                .unwrap_or(path)
-                .display()
-                .to_string()
-        });
+        let tooltip = doc_path.map(|path| path.to_string_lossy());
         self.header_title.set_tooltip_text(tooltip.as_deref());
     }
 
@@ -656,11 +777,9 @@ impl Editor {
         self.bump();
         self.bump_preview();
         self.release_source_focus();
-        self.release_preview_focus();
         self.document.borrow_mut().take();
-        self.controls(false, false);
-        self.surface.borrow_mut().take();
-        super::window::clear(&self.preview_host);
+        self.controls(false, false, false);
+        self.clear_file_pages();
         self.view_mode.set(ViewMode::Source);
         self.applying.set(true);
         self.buffer.set_modified(false);
@@ -669,6 +788,14 @@ impl Editor {
         self.conflict.borrow_mut().take();
         self.stack.set_visible_child_name("tree");
         self.update_header();
+    }
+
+    fn clear_file_pages(&self) {
+        self.release_preview_focus();
+        self.surface.borrow_mut().take();
+        super::window::clear(&self.preview_host);
+        super::window::clear(&self.image_page);
+        super::window::clear(&self.nontext_page);
     }
 
     fn browse(self: &Rc<Self>, dir: PathBuf) {
@@ -882,7 +1009,11 @@ impl Editor {
                 if let Some(pop) = pop_weak.upgrade() {
                     pop.popdown();
                 }
-                this.external_open_path(ext_path.clone());
+                if is_dir {
+                    this.launch_system_file(ext_path.clone());
+                } else {
+                    this.external_open_entry(ext_path.clone());
+                }
             }
         ));
         body.append(&ext_btn);
@@ -1011,13 +1142,16 @@ impl Editor {
 
     pub fn open(self: &Rc<Self>, location: Location) {
         let normalized = normalize_path(&location.path);
-        if self
+        let same_document = self
             .document
             .borrow()
             .as_ref()
-            .is_some_and(|doc| doc.path == normalized)
+            .and_then(|doc| (doc.path == normalized).then_some(doc.is_text()));
+        if let Some(is_text) = same_document
+            && (!is_svg_path(&normalized) || location.line.is_some() == is_text)
         {
-            if location.line.is_some() {
+            self.bump();
+            if is_text && location.line.is_some() {
                 self.set_view_mode(ViewMode::Source);
             }
             self.locate(location.line, location.col);
@@ -1033,10 +1167,11 @@ impl Editor {
         self.worker.call(
             {
                 let path = location.path.clone();
-                move |state| -> Outcome<Document> {
-                    let path = path.canonicalize().map_err(|error| state.error(error))?;
-                    let original = read_text(&path).map_err(|error| state.error(error))?;
-                    Ok(Document { path, original })
+                let image_allowed = forced_mode.is_none();
+                let line = location.line;
+                move |state| {
+                    read_document(&path, image_allowed && line.is_none())
+                        .map_err(|error| state.error(error))
                 }
             },
             glib::clone!(
@@ -1084,8 +1219,61 @@ impl Editor {
         );
     }
 
-    fn render(self: &Rc<Self>, document: Document, requested_mode: ViewMode) {
+    fn render(self: &Rc<Self>, mut document: Document, requested_mode: ViewMode) {
         self.dismiss_context_popover();
+        if !document.is_text() {
+            let page = match document.content {
+                DocumentContent::Image { bytes } => {
+                    match gdk::Texture::from_file(&gio::File::for_path(&document.path)) {
+                        Ok(texture) => {
+                            self.clear_file_pages();
+                            self.show_image(&document.path, bytes, &texture);
+                            "image"
+                        }
+                        Err(error)
+                            if error.domain() == gio::IOErrorEnum::domain()
+                                || error.domain() == glib::FileError::domain() =>
+                        {
+                            self.error(Key::FileError, &error.to_string());
+                            return;
+                        }
+                        Err(_) => {
+                            let reason = NonTextReason::BrokenImage;
+                            document.content = DocumentContent::NonText { bytes, reason };
+                            self.clear_file_pages();
+                            self.show_nontext(&document.path, bytes, reason);
+                            "nontext"
+                        }
+                    }
+                }
+                DocumentContent::NonText { bytes, reason } => {
+                    self.clear_file_pages();
+                    self.show_nontext(&document.path, bytes, reason);
+                    "nontext"
+                }
+                DocumentContent::Text(_) => unreachable!(),
+            };
+            self.bump_preview();
+            self.applying.set(true);
+            self.buffer.set_text("");
+            self.buffer.set_modified(false);
+            self.applying.set(false);
+            self.conflict.borrow_mut().take();
+            self.banner.set_visible(false);
+            self.view_mode.set(ViewMode::Source);
+            *self.document.borrow_mut() = Some(document);
+            self.controls(true, false, false);
+            self.release_source_focus();
+            self.update_header();
+            self.mode_stack.set_visible_child_name(page);
+            self.stack.set_visible_child_name("source");
+            return;
+        }
+        let DocumentContent::Text(original) = &document.content else {
+            unreachable!();
+        };
+        super::window::clear(&self.image_page);
+        super::window::clear(&self.nontext_page);
         let previewable = preview_kind(&document.path).is_some();
         let mode = if previewable && requested_mode == ViewMode::Preview {
             ViewMode::Preview
@@ -1098,7 +1286,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|existing| existing.path == document.path);
         self.applying.set(true);
-        self.buffer.set_text(&document.original);
+        self.buffer.set_text(original);
         self.buffer.set_modified(false);
         self.applying.set(false);
         self.conflict.borrow_mut().take();
@@ -1108,7 +1296,7 @@ impl Editor {
             self.preview_scroll.vadjustment().set_value(0.0);
         }
         self.stack.set_visible_child_name("source");
-        self.controls(true, previewable);
+        self.controls(true, true, previewable);
         self.save.set_tooltip_text(Some(text(Key::SaveBtn)));
         self.update_header();
         self.highlight();
@@ -1267,6 +1455,14 @@ impl Editor {
     }
 
     fn locate(&self, line: Option<usize>, col: Option<usize>) {
+        if self
+            .document
+            .borrow()
+            .as_ref()
+            .is_none_or(|document| !document.is_text())
+        {
+            return;
+        }
         let Some(line) = line else {
             return;
         };
@@ -1309,6 +1505,9 @@ impl Editor {
         let Some(document) = self.document.borrow().clone() else {
             return;
         };
+        let DocumentContent::Text(original) = document.content else {
+            return;
+        };
         if self.watching.replace(true) {
             return;
         }
@@ -1317,7 +1516,7 @@ impl Editor {
             move |_| {
                 read_text(&document.path)
                     .ok()
-                    .filter(|current| *current != document.original)
+                    .filter(|current| *current != original)
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -1343,7 +1542,10 @@ impl Editor {
         let document = self.document.borrow().clone();
         if let Some(mut document) = document {
             let keep_mode = self.view_mode.get();
-            document.original = current;
+            let DocumentContent::Text(original) = &mut document.content else {
+                return;
+            };
+            *original = current;
             let cursor = self.buffer.cursor_position();
             self.render(document, keep_mode);
             self.buffer.place_cursor(
@@ -1359,7 +1561,11 @@ impl Editor {
     }
 
     pub fn save_with_callback(self: &Rc<Self>, done: impl FnOnce(bool) + 'static) {
-        let Some(document) = self.document.borrow().clone() else {
+        let Some(Document {
+            path,
+            content: DocumentContent::Text(original),
+        }) = self.document.borrow().clone()
+        else {
             done(true);
             return;
         };
@@ -1374,7 +1580,7 @@ impl Editor {
         self.worker.call(
             {
                 let saved = saved.clone();
-                move |_| write_if_current(&document.path, &document.original, &saved)
+                move |_| write_if_current(&path, &original, &saved)
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -1391,8 +1597,12 @@ impl Editor {
                     }
                     let ok = match result {
                         Ok(None) => {
-                            if let Some(document) = this.document.borrow_mut().as_mut() {
-                                document.original.clone_from(&saved);
+                            if let Some(Document {
+                                content: DocumentContent::Text(original),
+                                ..
+                            }) = this.document.borrow_mut().as_mut()
+                            {
+                                original.clone_from(&saved);
                             }
                             this.conflict.borrow_mut().take();
                             this.banner.set_visible(false);
@@ -1423,13 +1633,61 @@ impl Editor {
     }
 
     fn external_open(self: &Rc<Self>) {
-        let Some(document) = self.document.borrow().clone() else {
+        let target = self
+            .document
+            .borrow()
+            .as_ref()
+            .map(|doc| (doc.path.clone(), doc.is_text()));
+        let Some((path, is_text)) = target else {
             return;
         };
-        self.external_open_path(document.path);
+        if is_text {
+            self.external_open_text(path);
+        } else {
+            self.launch_system_file(path);
+        }
     }
 
-    pub fn external_open_path(self: &Rc<Self>, path: PathBuf) {
+    fn external_open_entry(self: &Rc<Self>, path: PathBuf) {
+        self.worker.call(
+            {
+                let path = path.clone();
+                move |state| {
+                    read_document(&path, true)
+                        .map(|doc| doc.is_text())
+                        .map_err(|error| state.error(error))
+                }
+            },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| match result {
+                    Ok(true) => this.external_open_text(path),
+                    Ok(false) => this.launch_system_file(path),
+                    Err(error) => this.error(Key::FileError, &error),
+                }
+            ),
+        );
+    }
+
+    fn launch_system_file(self: &Rc<Self>, path: PathBuf) {
+        let launcher = gtk4::FileLauncher::new(Some(&gio::File::for_path(path)));
+        launcher.launch(
+            self.window.root().and_downcast::<gtk4::Window>().as_ref(),
+            gio::Cancellable::NONE,
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    if let Err(error) = result {
+                        this.error(Key::OpenError, &error.to_string());
+                    }
+                }
+            ),
+        );
+    }
+
+    fn external_open_text(self: &Rc<Self>, path: PathBuf) {
         self.worker.call(
             {
                 let path = path.clone();
@@ -1444,23 +1702,7 @@ impl Editor {
                 move |result| {
                     match result {
                         Ok(true) => {}
-                        Ok(false) => {
-                            let launcher =
-                                gtk4::FileLauncher::new(Some(&gio::File::for_path(path)));
-                            launcher.launch(
-                                this.window.root().and_downcast::<gtk4::Window>().as_ref(),
-                                gio::Cancellable::NONE,
-                                glib::clone!(
-                                    #[weak]
-                                    this,
-                                    move |result| {
-                                        if let Err(error) = result {
-                                            this.error(Key::OpenError, &error.to_string());
-                                        }
-                                    }
-                                ),
-                            );
-                        }
+                        Ok(false) => this.launch_system_file(path),
                         Err(error) => this.error(Key::OpenError, &error),
                     }
                 }
@@ -1600,7 +1842,7 @@ pub fn preview_kind(path: &Path) -> Option<PreviewKind> {
 }
 
 pub fn initial_view_mode(path: &Path, line: Option<usize>) -> ViewMode {
-    if preview_kind(path).is_some() && line.is_none() {
+    if (preview_kind(path).is_some() || is_image_path(path)) && line.is_none() {
         ViewMode::Preview
     } else {
         ViewMode::Source
@@ -1653,11 +1895,51 @@ pub fn file_icon_name(path: &Path, is_dir: bool) -> &'static str {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" => {
+            "image-x-generic-symbolic"
+        }
+        "pdf" => "application-pdf-symbolic",
+        "zip" | "gz" | "tar" | "7z" | "rar" => "package-x-generic-symbolic",
+        "mp4" | "mkv" | "mov" | "webm" => "video-x-generic-symbolic",
+        "mp3" | "wav" | "ogg" | "flac" => "audio-x-generic-symbolic",
         "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "sh" | "bash" | "zsh" | "c" | "h" | "cc"
         | "cpp" | "hpp" | "go" | "java" | "kt" | "swift" | "rb" | "lua" | "nix" | "css"
         | "scss" | "html" | "htm" | "xml" | "sql" | "toml" | "yaml" | "yml" | "json" | "jsonc"
         | "jsonl" | "ini" | "cfg" | "conf" | "env" | "lock" => "document-properties-symbolic",
         _ => "text-x-generic-symbolic",
+    }
+}
+
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg"
+            )
+        })
+}
+
+fn file_format(path: &Path) -> String {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| text(Key::FileTypeLabel).to_owned())
+}
+
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut amount = bytes as f64;
+    let mut unit = 0;
+    while amount >= 1024.0 && unit < UNITS.len() - 1 {
+        amount /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{amount:.1} {}", UNITS[unit])
     }
 }
 
@@ -1713,6 +1995,49 @@ fn read_directory(dir: &Path) -> io::Result<Vec<Entry>> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(entries)
+}
+
+fn read_document(path: &Path, svg_preview: bool) -> io::Result<Document> {
+    let path = path.canonicalize()?;
+    if !fs::metadata(&path)?.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // Open even oversized files to check permissions before offering a preview card.
+    let file = fs::File::open(&path)?;
+    let bytes = file.metadata()?.len();
+    let image = is_image_path(&path) && (!is_svg_path(&path) || svg_preview);
+    let limit = if image { IMAGE_LIMIT } else { LIMIT };
+    let content = if bytes > limit {
+        DocumentContent::NonText {
+            bytes,
+            reason: NonTextReason::Large,
+        }
+    } else if image {
+        DocumentContent::Image { bytes }
+    } else {
+        let mut data = Vec::new();
+        (&file).take(LIMIT + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > LIMIT {
+            DocumentContent::NonText {
+                bytes: file.metadata()?.len().max(data.len() as u64),
+                reason: NonTextReason::Large,
+            }
+        } else {
+            match String::from_utf8(data) {
+                Ok(value) if !value.contains('\0') => DocumentContent::Text(value),
+                _ => DocumentContent::NonText {
+                    bytes,
+                    reason: NonTextReason::Binary,
+                },
+            }
+        }
+    };
+    Ok(Document { path, content })
+}
+
+fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
 }
 
 fn read_text(path: &Path) -> io::Result<String> {
@@ -1777,4 +2102,303 @@ pub fn launch_external(command: Option<&[String]>, path: &Path) -> io::Result<bo
         let _ = child.wait();
     });
     Ok(true)
+}
+
+#[cfg(test)]
+mod anl_lnx_07_tests {
+    use super::*;
+
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "editor did not finish opening file"
+            );
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn opens_native_file_previews_on_x11() {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+        assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+        assert_eq!(
+            std::env::var("ANULUS_GTK_ISOLATED_TEST").as_deref(),
+            Ok("1")
+        );
+        // This module cannot share the private GTK thread in tests.rs.
+        const CHILD: &str = "ANULUS_FILE_PREVIEW_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(module_path!(), "::opens_native_file_previews_on_x11")
+                        .split_once("::")
+                        .unwrap()
+                        .1,
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("G_DEBUG", "fatal-warnings")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        libadwaita::init().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let png = root.join("sample.PNG");
+        let pixels =
+            gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 32, 16)
+                .unwrap();
+        pixels.fill(0x589cd8ff);
+        pixels.savev(&png, "png", &[]).unwrap();
+        let jpg = root.join("sample.jpg");
+        pixels.savev(&jpg, "jpeg", &[]).unwrap();
+        let bmp = root.join("sample.bmp");
+        pixels.savev(&bmp, "bmp", &[]).unwrap();
+        let broken = root.join("broken.png");
+        fs::write(&broken, b"invalid image").unwrap();
+        let binary = root.join("sample.bin");
+        fs::write(&binary, b"\0\xff").unwrap();
+        let nul = root.join("nul.txt");
+        fs::write(&nul, b"text\0with a NUL").unwrap();
+        let large = root.join("large.txt");
+        fs::write(&large, vec![b'x'; LIMIT as usize + 1]).unwrap();
+        let large_image = root.join("large.png");
+        fs::File::create(&large_image)
+            .unwrap()
+            .set_len(IMAGE_LIMIT + 1)
+            .unwrap();
+        let svg = root.join("sample.svg");
+        let svg_source = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"16\">\n<rect width=\"32\" height=\"16\" fill=\"blue\"/>\n</svg>";
+        fs::write(&svg, svg_source).unwrap();
+
+        let window = adw::Window::new();
+        window.set_default_size(300, 480);
+        let editor = Editor::new(&Worker::new(), &window, &gtk4::ToggleButton::new());
+        window.set_content(Some(&editor.widget));
+        window.present();
+        editor.initialize_root(root.clone());
+
+        let open = |path: &Path, line, page: &str| {
+            editor.open(Location {
+                path: path.to_owned(),
+                line,
+                col: None,
+            });
+            wait_for(|| {
+                editor.test_document_path().as_deref() == Some(path)
+                    && editor.mode_stack.visible_child_name().as_deref() == Some(page)
+                    || window.visible_dialog().is_some()
+            });
+            assert!(
+                window.visible_dialog().is_none(),
+                "unexpected alert opening {}",
+                path.display()
+            );
+        };
+        let check_controls = || {
+            assert!(editor.list_button.is_visible());
+            assert!(editor.reveal.is_visible());
+            assert!(editor.external.is_visible());
+            assert!(!editor.save.is_visible());
+            assert!(!editor.mode_toggle.is_visible());
+            assert!(!editor.is_dirty());
+            assert_eq!(editor.value(), "");
+            editor.poll_file();
+            assert!(!editor.watching.get());
+        };
+        let gif = root.join("sample.gif");
+        fs::write(&gif, b"GIF89a\x02\0\x01\0\xf0\0\0\0\0\xff\0\0\0!\xf9\x04\0\0\0\0\0,\0\0\0\0\x02\0\x01\0\0\x02\x02\x04\x0a\0;").unwrap();
+        let webp = root.join("sample.webp");
+        fs::write(&webp, b"RIFF\x1c\0\0\0WEBPVP8L\x0f\0\0\0\x2f\x01\0\0\0\x07\x10\xd1\xff\xfe\x07\x22\xa2\xff\x01\0").unwrap();
+        for (path, dimensions) in [
+            (&png, (32, 16)),
+            (&jpg, (32, 16)),
+            (&bmp, (32, 16)),
+            (&gif, (2, 1)),
+            (&webp, (2, 1)),
+            (&svg, (32, 16)),
+        ] {
+            open(path, None, "image");
+            check_controls();
+            let frame = editor.image_page.first_child().unwrap();
+            let picture = frame
+                .first_child()
+                .unwrap()
+                .downcast::<gtk4::Picture>()
+                .unwrap();
+            let texture = picture.paintable().unwrap();
+            assert_eq!(
+                (texture.intrinsic_width(), texture.intrinsic_height()),
+                dimensions
+            );
+            assert!(picture.can_shrink());
+            assert_eq!(picture.content_fit(), gtk4::ContentFit::Contain);
+            let details = frame
+                .last_child()
+                .unwrap()
+                .downcast::<gtk4::Label>()
+                .unwrap();
+            assert!(
+                details
+                    .text()
+                    .contains(&format!("{} × {}", dimensions.0, dimensions.1))
+            );
+            assert!(
+                details
+                    .text()
+                    .contains(&format_size(fs::metadata(path).unwrap().len()))
+            );
+            assert_eq!(
+                editor.header_title.title(),
+                path.file_name().unwrap().to_str().unwrap()
+            );
+            assert_eq!(editor.header_title.tooltip_text().as_deref(), path.to_str());
+        }
+        open(&svg, Some(1), "source");
+        assert_eq!(editor.value(), svg_source);
+        assert_eq!(editor.buffer.cursor_position(), 0);
+        assert!(editor.save.is_visible());
+        open(&svg, None, "image");
+        editor.list_button.emit_clicked();
+        assert_eq!(editor.stack.visible_child_name().as_deref(), Some("tree"));
+
+        for (path, reason, message) in [
+            (
+                &broken,
+                NonTextReason::BrokenImage,
+                Key::FileImageErrorMessage,
+            ),
+            (&binary, NonTextReason::Binary, Key::FileBinaryMessage),
+            (&nul, NonTextReason::Binary, Key::FileBinaryMessage),
+            (&large, NonTextReason::Large, Key::FileLargeMessage),
+            (&large_image, NonTextReason::Large, Key::FileLargeMessage),
+        ] {
+            open(path, None, "nontext");
+            check_controls();
+            assert!(
+                matches!(editor.document.borrow().as_ref().unwrap().content, DocumentContent::NonText { reason: actual, .. } if actual == reason)
+            );
+            let card = editor.nontext_page.first_child().unwrap();
+            let mut child = card.first_child();
+            let labels: Vec<_> = std::iter::from_fn(|| {
+                let widget = child.take()?;
+                child = widget.next_sibling();
+                Some(widget)
+            })
+            .filter_map(|widget| {
+                widget
+                    .downcast::<gtk4::Label>()
+                    .ok()
+                    .map(|label| label.text())
+            })
+            .collect();
+            assert!(labels.iter().any(|label| label == text(message)));
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == path.file_name().unwrap().to_str().unwrap())
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.contains(&format_size(fs::metadata(path).unwrap().len())))
+            );
+            let actions = card.last_child().unwrap();
+            let external = actions
+                .first_child()
+                .unwrap()
+                .downcast::<gtk4::Button>()
+                .unwrap();
+            let reveal = actions
+                .last_child()
+                .unwrap()
+                .downcast::<gtk4::Button>()
+                .unwrap();
+            assert_eq!(external.label().as_deref(), Some(text(Key::ExternalBtn)));
+            assert_eq!(
+                reveal.label().as_deref(),
+                Some(text(Key::FileMenuRevealInFiles))
+            );
+            editor.locate(Some(1), None);
+            editor.save_with_callback(|ok| assert!(ok));
+        }
+        for path in [root.join("missing.txt"), root] {
+            editor.open(Location {
+                path,
+                line: None,
+                col: None,
+            });
+            wait_for(|| window.visible_dialog().is_some());
+            let dialog = window
+                .visible_dialog()
+                .unwrap()
+                .downcast::<adw::AlertDialog>()
+                .unwrap();
+            assert_eq!(dialog.heading().as_deref(), Some(text(Key::FileError)));
+            dialog.force_close();
+        }
+        window.close();
+    }
+
+    #[test]
+    fn recognizes_supported_image_extensions_without_case_sensitivity() {
+        for extension in ["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"] {
+            assert!(is_image_path(&Path::new("image").with_extension(extension)));
+            assert!(is_image_path(
+                &Path::new("IMAGE").with_extension(extension.to_ascii_uppercase())
+            ));
+        }
+        assert!(!is_image_path(Path::new("document.pdf")));
+    }
+
+    #[test]
+    fn formats_file_sizes_with_readable_units() {
+        assert_eq!(format_size(17), "17 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_size(1024 * 1024 * 1024), "1.0 GB");
+    }
+
+    #[test]
+    fn chooses_image_and_source_modes_for_svg_locations() {
+        let svg = Path::new("diagram.svg");
+        assert_eq!(initial_view_mode(svg, None), ViewMode::Preview);
+        assert_eq!(initial_view_mode(svg, Some(1)), ViewMode::Source);
+    }
+
+    #[test]
+    fn recognizes_common_non_text_file_icons() {
+        assert_eq!(
+            file_icon_name(Path::new("image.png"), false),
+            "image-x-generic-symbolic"
+        );
+        assert_eq!(
+            file_icon_name(Path::new("document.pdf"), false),
+            "application-pdf-symbolic"
+        );
+        assert_eq!(
+            file_icon_name(Path::new("archive.zip"), false),
+            "package-x-generic-symbolic"
+        );
+        assert_eq!(
+            file_icon_name(Path::new("movie.mp4"), false),
+            "video-x-generic-symbolic"
+        );
+    }
 }
