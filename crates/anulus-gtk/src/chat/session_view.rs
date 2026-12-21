@@ -1091,20 +1091,42 @@ impl ChatSessionView {
         if controls.models.is_empty() && controls.thought_levels.is_empty() {
             return;
         }
-        let Some(pref) = self.ui_prefs.engine_controls(&engine) else {
+        let engine_pref = self.ui_prefs.engine_controls(&engine);
+        let session_pref = self.ui_prefs.session_controls(&self.session_id);
+        if engine_pref.is_none() && session_pref.is_none() {
             self.applied_engine_prefs.set(true);
             self.pending_pref_restore.set(false);
             return;
-        };
+        }
 
         let explicit_model = self.explicit_requested_model.borrow().clone();
-        let allow_engine_model = explicit_model.is_none() && !self.is_resumed.get();
-        let saved_model = if allow_engine_model {
-            pref.model_id.as_deref()
-        } else {
-            None
-        };
-        let saved_thought = pref.thought_level_id.as_deref();
+        let resumed = self.is_resumed.get() || self.restored_history.get();
+        let allow_engine_model = explicit_model.is_none() && !resumed;
+        let saved_model = session_pref
+            .as_ref()
+            .and_then(|pref| pref.model_id.as_deref())
+            .or_else(|| {
+                allow_engine_model
+                    .then(|| engine_pref.as_ref().and_then(|pref| pref.model_id.as_deref()))
+                    .flatten()
+            });
+        let use_engine_thought = resumed
+            || allow_engine_model
+            || (explicit_model.is_some()
+                && explicit_model.as_deref()
+                    == engine_pref.as_ref().and_then(|pref| pref.model_id.as_deref()));
+        let saved_thought = session_pref
+            .as_ref()
+            .and_then(|pref| pref.thought_level_id.as_deref())
+            .or_else(|| {
+                use_engine_thought
+                    .then(|| {
+                        engine_pref
+                            .as_ref()
+                            .and_then(|pref| pref.thought_level_id.as_deref())
+                    })
+                    .flatten()
+            });
 
         let target_model = saved_model
             .filter(|id| {
@@ -1878,11 +1900,17 @@ impl ChatSessionView {
                                 .current_model_id
                                 .as_deref()
                                 .unwrap_or(model_id.as_str());
+                            let saved_thought = controls.current_thought_level_id.as_deref();
                             this.ui_prefs.save_engine_model(
                                 &engine,
                                 saved_model,
-                                controls.current_thought_level_id.as_deref(),
+                                saved_thought,
                                 controls.thought_levels.is_empty(),
+                            );
+                            this.ui_prefs.save_session_controls(
+                                &this.session_id,
+                                Some(saved_model),
+                                saved_thought,
                             );
                         }
                         (this.callbacks.on_toast)(text(Key::ChatSwitchedModelToast).to_owned());
@@ -1926,10 +1954,13 @@ impl ChatSessionView {
                                 .current_thought_level_id
                                 .as_deref()
                                 .unwrap_or(level_id.as_str());
-                            this.ui_prefs.save_engine_thought(
-                                &engine,
-                                saved_level,
-                                controls.current_model_id.as_deref(),
+                            let saved_model = controls.current_model_id.as_deref();
+                            this.ui_prefs
+                                .save_engine_thought(&engine, saved_level, saved_model);
+                            this.ui_prefs.save_session_controls(
+                                &this.session_id,
+                                saved_model,
+                                Some(saved_level),
                             );
                         }
                         (this.callbacks.on_toast)(text(Key::ChatSwitchedThoughtToast).to_owned());
@@ -2188,6 +2219,7 @@ impl ChatSessionView {
         );
     }
 
+    #[cfg(test)]
     fn persist_transcript_on_teardown(self: &Rc<Self>) {
         let Some((id, save_version, json)) = self.transcript_save_payload() else {
             return;
@@ -2286,6 +2318,36 @@ impl ChatSessionView {
         self.composer.focus();
     }
 
+    pub fn take_teardown_transcript_payload(&self) -> Option<(String, u64, String)> {
+        if self.transcript_dirty.get() || !self.timeline.borrow().is_empty() {
+            self.transcript_save_payload()
+        } else {
+            None
+        }
+    }
+
+    pub fn mark_missing_from_overview(self: &Rc<Self>) {
+        if let Some(source) = self.poll_source.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.resize_source.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.scroll_confirm_source.borrow_mut().take() {
+            source.remove();
+        }
+        if !self.exited.get() {
+            self.live_stream_state.set(LiveStreamState::Exited);
+            self.mark_exited(ExitOutcome {
+                code: None,
+                signal: None,
+                requested: true,
+                group_reaped: false,
+            });
+        }
+    }
+
+    #[cfg(test)]
     pub fn teardown(self: &Rc<Self>) {
         if self.transcript_dirty.get() || !self.timeline.borrow().is_empty() {
             self.persist_transcript_on_teardown();

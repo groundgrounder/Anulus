@@ -10,6 +10,7 @@ use std::{
 };
 
 const PREFS_VERSION: u64 = 1;
+pub const MAX_SESSION_PREFS: usize = 200;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EngineControlPref {
@@ -18,9 +19,17 @@ pub struct EngineControlPref {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct SessionControlRecord {
+    pref: EngineControlPref,
+    seq: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct UiPrefsFile {
     last_manual_engine: Option<String>,
     engines: BTreeMap<String, EngineControlPref>,
+    sessions: BTreeMap<String, SessionControlRecord>,
+    next_session_seq: u64,
 }
 
 pub fn resolve_ui_prefs_path(env: &LaunchEnv, is_test_build: bool) -> Option<PathBuf> {
@@ -98,6 +107,64 @@ impl UiPrefsStore {
             return None;
         }
         self.state.borrow().engines.get(trimmed).cloned()
+    }
+
+    pub fn session_controls(&self, session_id: &str) -> Option<EngineControlPref> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.state
+            .borrow()
+            .sessions
+            .get(trimmed)
+            .map(|record| record.pref.clone())
+    }
+
+    pub fn save_session_controls(
+        &self,
+        session_id: &str,
+        model_id: Option<&str>,
+        thought_level_id: Option<&str>,
+    ) {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return;
+        }
+        let model_id = model_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let thought_level_id = thought_level_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if model_id.is_none() && thought_level_id.is_none() {
+            return;
+        }
+        let next_pref = EngineControlPref {
+            model_id,
+            thought_level_id,
+        };
+        let mut state = self.state.borrow_mut();
+        if state
+            .sessions
+            .get(session_id)
+            .is_some_and(|existing| existing.pref == next_pref)
+        {
+            return;
+        }
+        state.next_session_seq = state.next_session_seq.saturating_add(1);
+        let seq = state.next_session_seq;
+        state.sessions.insert(
+            session_id.to_owned(),
+            SessionControlRecord {
+                pref: next_pref,
+                seq,
+            },
+        );
+        trim_sessions(&mut state.sessions);
+        self.persist_locked(&state);
     }
 
     pub fn save_engine_model(
@@ -202,10 +269,57 @@ fn decode_prefs(raw: &[u8]) -> Option<UiPrefsFile> {
             }
         }
     }
+    let mut sessions = BTreeMap::new();
+    let mut next_session_seq = 0u64;
+    if let Some(map) = value.get("sessions").and_then(Value::as_object) {
+        for (session_id, entry) in map {
+            let key = session_id.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let model_id = nonblank_str(entry.get("model_id"));
+            let thought_level_id = nonblank_str(entry.get("thought_level_id"));
+            if model_id.is_some() || thought_level_id.is_some() {
+                let seq = entry.get("seq").and_then(Value::as_u64).unwrap_or_else(|| {
+                    next_session_seq = next_session_seq.saturating_add(1);
+                    next_session_seq
+                });
+                next_session_seq = next_session_seq.max(seq);
+                sessions.insert(
+                    key.to_owned(),
+                    SessionControlRecord {
+                        pref: EngineControlPref {
+                            model_id,
+                            thought_level_id,
+                        },
+                        seq,
+                    },
+                );
+            }
+        }
+    }
+    trim_sessions(&mut sessions);
     Some(UiPrefsFile {
         last_manual_engine,
         engines,
+        sessions,
+        next_session_seq,
     })
+}
+
+fn trim_sessions(sessions: &mut BTreeMap<String, SessionControlRecord>) {
+    if sessions.len() <= MAX_SESSION_PREFS {
+        return;
+    }
+    let mut ordered: Vec<(u64, String)> = sessions
+        .iter()
+        .map(|(id, record)| (record.seq, id.clone()))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let overflow = sessions.len() - MAX_SESSION_PREFS;
+    for (_, id) in ordered.into_iter().take(overflow) {
+        sessions.remove(&id);
+    }
 }
 
 fn encode_prefs(prefs: &UiPrefsFile) -> Value {
@@ -231,6 +345,28 @@ fn encode_prefs(prefs: &UiPrefsFile) -> Value {
         }
     }
     root.insert("engines".into(), Value::Object(engines));
+    if !prefs.sessions.is_empty() {
+        let mut sessions = Map::new();
+        for (session_id, record) in &prefs.sessions {
+            let mut obj = Map::new();
+            if let Some(model_id) = &record.pref.model_id {
+                obj.insert("model_id".into(), Value::String(model_id.clone()));
+            }
+            if let Some(thought_level_id) = &record.pref.thought_level_id {
+                obj.insert(
+                    "thought_level_id".into(),
+                    Value::String(thought_level_id.clone()),
+                );
+            }
+            if !obj.is_empty() {
+                obj.insert("seq".into(), json!(record.seq));
+                sessions.insert(session_id.clone(), Value::Object(obj));
+            }
+        }
+        if !sessions.is_empty() {
+            root.insert("sessions".into(), Value::Object(sessions));
+        }
+    }
     Value::Object(root)
 }
 

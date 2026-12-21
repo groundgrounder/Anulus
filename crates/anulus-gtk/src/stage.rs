@@ -97,10 +97,46 @@ impl SessionStage {
         self.sessions.borrow_mut().insert(id, view);
     }
 
-    pub fn replace_session_view(&self, id: &str) {
+    pub fn flush_and_remove_session_view(&self, worker: &Worker, id: &str) {
         if let Some(old) = self.sessions.borrow_mut().remove(id) {
-            old.teardown();
+            let was_visible = self.stack.visible_child_name().as_deref() == Some(id);
+            if let Some((flush_id, _version, json)) = old.take_teardown_transcript_payload() {
+                worker.post(move |state| {
+                    let _ = state.save_session_transcript_bounded(&flush_id, &json);
+                });
+            }
+            old.teardown_resources();
             self.stack.remove(&old.widget);
+            if was_visible {
+                self.stack.set_visible_child_name("welcome");
+            }
+        }
+    }
+
+    pub fn session_ids(&self) -> Vec<String> {
+        self.sessions.borrow().keys().cloned().collect()
+    }
+
+    pub fn mark_session_missing_from_overview(&self, id: &str) {
+        if let Some(view) = self.sessions.borrow().get(id).cloned() {
+            view.mark_missing_from_overview();
+        }
+    }
+
+    pub fn evict_missing_session(&self, worker: &Worker, id: &str) {
+        if let Some(old) = self.sessions.borrow_mut().remove(id) {
+            let was_visible = self.stack.visible_child_name().as_deref() == Some(id);
+            old.mark_missing_from_overview();
+            if let Some((flush_id, _version, json)) = old.take_teardown_transcript_payload() {
+                worker.post(move |state| {
+                    let _ = state.save_session_transcript_bounded(&flush_id, &json);
+                });
+            }
+            old.teardown_resources();
+            self.stack.remove(&old.widget);
+            if was_visible {
+                self.stack.set_visible_child_name("welcome");
+            }
         }
     }
 
