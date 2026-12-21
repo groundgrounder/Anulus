@@ -202,7 +202,7 @@ struct WindowPolicyAndLayoutTests {
         #expect(narrow.leftWidth + narrow.centerWidth + narrow.rightWidth + 2 <= 960.5)
     }
 
-    @Test("A2-A4: Pure AppKit MainWindowController owns MainSplitViewController, non-full-height detail, exact divider hit-test, mirrored toolbar & title inset, and narrow 960pt fit")
+    @Test("A2-A4: Pure AppKit MainWindowController owns MainSplitViewController, native visible titlebar, non-full-height detail, exact divider hit-test, mirrored toolbar, and narrow 960pt fit")
     func nativeSplitShellLifecycleAndInvariants() async throws {
         TestWindowSupport.ensureBackgroundHost()
         let suite = "anulus.split-shell.test.\(UUID().uuidString)"
@@ -237,6 +237,9 @@ struct WindowPolicyAndLayoutTests {
         #expect(window.contentViewController is MainSplitViewController)
         #expect(window.contentViewController === windowController.splitController)
         #expect(window.delegate === windowController)
+        #expect(window.titleVisibility == .visible)
+        #expect(window.title == L10n.string("app.title"))
+        #expect(window.subtitle.isEmpty)
         #expect(window.titlebarAppearsTransparent == false)
         #expect(window.titlebarSeparatorStyle == .none)
         #expect(window.toolbarStyle == .unified)
@@ -276,29 +279,34 @@ struct WindowPolicyAndLayoutTests {
         #expect(splitController.inspectorItem.automaticallyAdjustsSafeAreaInsets)
         #expect(splitController.inspectorItem.titlebarSeparatorStyle == .none)
 
-        // All 3 embedded NSHostingControllers and both toolbar title hosting views disable SwiftUI constraint publishing.
+        // All 3 embedded NSHostingControllers and inspector toolbar title hosting view disable SwiftUI constraint publishing.
         #expect(splitController.sidebarHostingController.sizingOptions == [])
         #expect(splitController.centerHostingController.sizingOptions == [])
         #expect(splitController.inspectorHostingController.sizingOptions == [])
 
-        let centerTitleContainer = try #require(splitController.toolbarController.centerTitleContainer)
         let inspectorTitleContainer = try #require(splitController.toolbarController.inspectorFileTitleContainer)
-        #expect(centerTitleContainer.hostingView.sizingOptions == [])
         #expect(inspectorTitleContainer.hostingView.sizingOptions == [])
-        #expect(splitController.toolbarController.centerTitleItem?.isBordered == false)
-        #expect(splitController.toolbarController.centerTitleItem?.isNavigational == false)
         #expect(splitController.toolbarController.inspectorFileTitleItem?.isBordered == false)
         #expect(splitController.toolbarController.inspectorFileTitleItem?.isNavigational == false)
+        #expect(
+            window.toolbar?.items.contains { $0.itemIdentifier.rawValue == "anulus.toolbar.centerTitle" } == false
+        )
 
-        // Center toolbar title keeps left alignment with >= 12pt clearance (14-16pt target) from the left divider.
+        // Native AppKit titlebar NSTextField stays clear of the left divider seam and right inspector seam.
         let initialSidebarMaxX = splitController.splitView.arrangedSubviews[0].convert(
             splitController.splitView.arrangedSubviews[0].bounds, to: nil
         ).maxX
-        let centerTitleRect = centerTitleContainer.hostingView.convert(
-            centerTitleContainer.hostingView.bounds, to: nil
+        let initialInspectorMinX = splitController.splitView.arrangedSubviews[2].convert(
+            splitController.splitView.arrangedSubviews[2].bounds, to: nil
+        ).minX
+        let nativeTitleField = try #require(findNativeTitlebarTextField(in: window, matching: window.title))
+        let nativeTitleRect = nativeTitleField.convert(nativeTitleField.bounds, to: nil)
+        let titleLeadingGap = nativeTitleRect.minX - initialSidebarMaxX
+        #expect(
+            titleLeadingGap >= 10,
+            "Expected native titlebar NSTextField to keep clear leading margin from left divider, measured \(titleLeadingGap)pt"
         )
-        let titleLeadingGap = centerTitleRect.minX - initialSidebarMaxX
-        #expect(titleLeadingGap >= 12 && titleLeadingGap <= 18, "Expected center title left inset within 14–16pt target (>= 12pt), measured \(titleLeadingGap)pt")
+        #expect(nativeTitleRect.maxX <= initialInspectorMinX + 1)
 
         // Native titlebar background & scroll pocket remain active without hover.
         if let titlebarBg = findViewByClassName(containing: "NSTitlebarBackgroundView", in: window.contentView?.superview) {
@@ -425,11 +433,10 @@ struct WindowPolicyAndLayoutTests {
                     #expect(revealRect.minX > inspectorToggleRect.maxX)
                 }
             }
-            if let centerTitleView = splitController.toolbarController.centerTitleHostingView,
-               let superview = centerTitleView.superview, !superview.isHidden {
-                let rect = centerTitleView.convert(centerTitleView.bounds, to: nil)
+            if let titleField = findNativeTitlebarTextField(in: window, matching: window.title) {
+                let rect = titleField.convert(titleField.bounds, to: nil)
                 if rect.width > 0 {
-                    #expect(rect.minX >= sidebarMaxX + 12)
+                    #expect(rect.minX >= sidebarMaxX + 10)
                     #expect(rect.maxX <= inspectorMinX + 1)
                 }
             }
@@ -441,7 +448,8 @@ struct WindowPolicyAndLayoutTests {
             }
         }
 
-        // Bidirectional collapse/reopen cycles stay synchronized, keep both toggle buttons visible, and never trap toolbar focus.
+        // Bidirectional collapse/reopen cycles stay synchronized, keep both toggle buttons visible,
+        // keep native titlebar NSTextField clear of the collapsed sidebar toggle, and never trap toolbar focus.
         for _ in 0..<2 {
             app.leftSidebarVisible = false
             app.rightInspectorVisible = false
@@ -452,6 +460,16 @@ struct WindowPolicyAndLayoutTests {
             #expect(splitController.toolbarController.inspectorToggleItem?.isHidden == false)
             #expect(splitController.toolbarController.inspectorRevealFinderItem?.isHidden == true)
             #expect(!windowController.focusGuard.isInToolbarOrTitlebar(window.firstResponder, of: window))
+
+            if let collapsedTitleField = findNativeTitlebarTextField(in: window, matching: window.title) {
+                let collapsedTitleRect = collapsedTitleField.convert(collapsedTitleField.bounds, to: nil)
+                let collapsedToggleRect = sidebarToggleButton.convert(sidebarToggleButton.bounds, to: nil)
+                let collapsedInspectorToggleRect = inspectorToggleButton.convert(inspectorToggleButton.bounds, to: nil)
+                if collapsedTitleRect.width > 0 && collapsedToggleRect.width > 0 {
+                    #expect(collapsedTitleRect.minX >= collapsedToggleRect.maxX + 4)
+                    #expect(collapsedTitleRect.maxX <= collapsedInspectorToggleRect.minX + 1)
+                }
+            }
 
             app.leftSidebarVisible = true
             app.rightInspectorVisible = true
@@ -505,6 +523,14 @@ struct WindowPolicyAndLayoutTests {
             let narrowToggleRect = narrowToggleBtn.convert(narrowToggleBtn.bounds, to: nil)
             if narrowToggleRect.width > 0 {
                 #expect(sidebarWindowFrame.maxX - narrowToggleRect.maxX >= 4)
+            }
+        }
+        #expect(narrowWindow.titleVisibility == .visible)
+        if let narrowTitleField = findNativeTitlebarTextField(in: narrowWindow, matching: narrowWindow.title) {
+            let narrowTitleRect = narrowTitleField.convert(narrowTitleField.bounds, to: nil)
+            if narrowTitleRect.width > 0 {
+                #expect(narrowTitleRect.minX >= sidebarWindowFrame.maxX + 8)
+                #expect(narrowTitleRect.maxX <= inspectorWindowFrame.minX + 1)
             }
         }
 
@@ -977,6 +1003,415 @@ struct WindowPolicyAndLayoutTests {
             app.dismissSheet(id: diagID)
         }
         try await waitForSheetDismissal(in: window, store: app)
+    }
+
+    @Test("Native window.title and window.subtitle synchronize across session states, roles, child sessions, and sidebar collapse")
+    func nativeWindowTitleSubtitleSynchronization() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        func makeSession(
+            id: String,
+            label: String?,
+            role: RoleInfo,
+            parentId: String? = nil,
+            taskId: String? = nil,
+            state: SessionStateInfo,
+            pendingApprovals: [UInt64] = [],
+            waitingReply: Bool = false,
+            exit: SessionExitInfo? = nil
+        ) -> SessionOverviewInfo {
+            SessionOverviewInfo(
+                sessionId: id,
+                label: label,
+                title: nil,
+                briefVersion: nil,
+                role: role,
+                workspace: "workspace-app",
+                cwd: "/tmp/ws",
+                engine: "sample",
+                model: "sample-v2",
+                requestedModel: nil,
+                jobId: nil,
+                taskId: taskId,
+                governanceWorkspace: nil,
+                parentSessionId: parentId,
+                parentJobId: nil,
+                handoffOrigin: nil,
+                batchId: nil,
+                waitingReply: waitingReply,
+                protocol: ProtocolSessionOverviewInfo(
+                    protocol: .acp,
+                    state: state,
+                    pendingApprovals: pendingApprovals,
+                    pendingInboxCount: 0,
+                    queuedUserTurns: [],
+                    permissionMode: .interactive,
+                    accessMode: role == .verify ? .readOnly : .write,
+                    permissionLocked: false,
+                    canSwitchPermissionLive: role != .verify,
+                    controls: SessionControlsInfo(
+                        models: [],
+                        thoughtLevels: [],
+                        currentModelId: nil,
+                        currentThoughtLevelId: nil,
+                        modelConfigId: nil,
+                        thoughtLevelConfigId: nil
+                    ),
+                    activeTurn: state == .running ? 1 : nil,
+                    capabilities: nil,
+                    engineSessionId: nil,
+                    exit: exit
+                )
+            )
+        }
+
+        let runningMain = makeSession(id: "s-run", label: "主开发会话", role: .l2Interactive, state: .running)
+        let approvalMain = makeSession(
+            id: "s-approval",
+            label: "审批确认会话",
+            role: .l2Interactive,
+            state: .awaitingApproval,
+            pendingApprovals: [42]
+        )
+        let waitingMain = makeSession(
+            id: "s-wait",
+            label: "等待回复会话",
+            role: .l2Interactive,
+            state: .ready,
+            waitingReply: true
+        )
+        let readyMain = makeSession(id: "s-ready", label: "空闲就绪会话", role: .l2Interactive, state: .ready)
+        let exitedMain = makeSession(
+            id: "s-exit",
+            label: "已退出会话",
+            role: .l2Interactive,
+            state: .exited,
+            exit: SessionExitInfo(exitCode: 0, signal: nil)
+        )
+        let verifyRunning = makeSession(
+            id: "s-verify",
+            label: nil,
+            role: .verify,
+            parentId: "s-run",
+            taskId: "T-88",
+            state: .awaitingApproval,
+            pendingApprovals: [7]
+        )
+        let childRunning = makeSession(
+            id: "s-child",
+            label: nil,
+            role: .l3,
+            parentId: "s-run",
+            taskId: "ANL-MAC-06C-Long-Title-Check",
+            state: .running
+        )
+
+        var overview = HostOverviewInfo(
+            workspaces: [WorkspaceOverviewInfo(id: "workspace-app", path: "/tmp/ws", role: .l2Interactive, parent: nil)],
+            tasks: [],
+            sessions: [runningMain, approvalMain, waitingMain, readyMain, exitedMain, verifyRunning, childRunning],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        )
+
+        let app = AppStore(
+            launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp")
+        )
+        defer { app.shutdown() }
+        app.isLoading = false
+
+        let controller = mountMainWindowController(store: app, size: NSSize(width: 1280, height: 780))
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
+        await pumpTestWindow(window)
+
+        // No active session falls back to app.title with empty subtitle.
+        #expect(window.titleVisibility == .visible)
+        #expect(window.title == L10n.string("app.title"))
+        #expect(window.subtitle.isEmpty)
+
+        app.applyOverview(overview)
+        await pumpTestWindow(window)
+
+        // Running / approval / waitingReply / ready / exited / verify / child transitions.
+        app.selectSession("s-run")
+        await pumpTestWindow(window)
+        #expect(window.title == SidebarProjection.sessionDisplayName(runningMain, isChild: false))
+        #expect(window.subtitle == L10n.string("status.running"))
+
+        app.selectSession("s-approval")
+        await pumpTestWindow(window)
+        #expect(window.title == SidebarProjection.sessionDisplayName(approvalMain, isChild: false))
+        #expect(window.subtitle == L10n.string("status.approval"))
+
+        app.selectSession("s-wait")
+        await pumpTestWindow(window)
+        #expect(window.title == SidebarProjection.sessionDisplayName(waitingMain, isChild: false))
+        #expect(window.subtitle == L10n.string("status.waiting_reply"))
+
+        app.selectSession("s-ready")
+        await pumpTestWindow(window)
+        #expect(window.title == SidebarProjection.sessionDisplayName(readyMain, isChild: false))
+        #expect(window.subtitle.isEmpty)
+
+        app.selectSession("s-exit")
+        await pumpTestWindow(window)
+        #expect(window.title == SidebarProjection.sessionDisplayName(exitedMain, isChild: false))
+        #expect(window.subtitle.isEmpty)
+
+        app.selectSession("s-verify")
+        await pumpTestWindow(window)
+        #expect(window.title == SidebarProjection.sessionDisplayName(verifyRunning, isChild: true))
+        #expect(window.subtitle.isEmpty)
+
+        // Child session shows return-to-parent button; native titlebar NSTextField must stay clear of it
+        // in both expanded and left-collapsed layouts.
+        app.selectSession("s-child")
+        await pumpTestWindow(window)
+        #expect(window.title == SidebarProjection.sessionDisplayName(childRunning, isChild: true))
+        #expect(window.subtitle == L10n.string("status.running"))
+        let returnButton = try #require(controller.splitController.toolbarController.returnParentButton)
+        #expect(controller.splitController.toolbarController.returnParentItem?.isHidden == false)
+        let titleFieldExpanded = try #require(findNativeTitlebarTextField(in: window, matching: window.title))
+        let titleRectExpanded = titleFieldExpanded.convert(titleFieldExpanded.bounds, to: nil)
+        let returnRectExpanded = returnButton.convert(returnButton.bounds, to: nil)
+        let sidebarMaxX = controller.splitController.splitView.arrangedSubviews[0].convert(
+            controller.splitController.splitView.arrangedSubviews[0].bounds, to: nil
+        ).maxX
+        #expect(titleRectExpanded.minX >= sidebarMaxX + 10)
+        #expect(titleRectExpanded.maxX <= returnRectExpanded.minX + 1)
+
+        app.leftSidebarVisible = false
+        await pumpTestWindow(window)
+        let sidebarToggle = try #require(controller.splitController.toolbarController.sidebarToggleButton)
+        let titleFieldCollapsed = try #require(findNativeTitlebarTextField(in: window, matching: window.title))
+        let titleRectCollapsed = titleFieldCollapsed.convert(titleFieldCollapsed.bounds, to: nil)
+        let toggleRectCollapsed = sidebarToggle.convert(sidebarToggle.bounds, to: nil)
+        let returnRectCollapsed = returnButton.convert(returnButton.bounds, to: nil)
+        #expect(titleRectCollapsed.minX >= toggleRectCollapsed.maxX + 4)
+        #expect(titleRectCollapsed.maxX <= returnRectCollapsed.minX + 1)
+
+        // Live state update on the already-active session propagates to window.subtitle via ObservationBridge.
+        let childCompleted = makeSession(
+            id: "s-child",
+            label: nil,
+            role: .l3,
+            parentId: "s-run",
+            taskId: "ANL-MAC-06C-Long-Title-Check",
+            state: .ready
+        )
+        overview.sessions = overview.sessions.map { $0.sessionId == "s-child" ? childCompleted : $0 }
+        app.applyOverview(overview)
+        await pumpTestWindow(window)
+        #expect(window.subtitle.isEmpty)
+    }
+
+    @Test("A2: Active key window NSScrollPocket retains permanent non-hover soft blur when center pane is scrolled")
+    func activeKeyWindowScrollPocketRetainsNonHoverSoftBlur() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let sessionInfo = SessionOverviewInfo(
+            sessionId: "sess-pocket",
+            label: "柔雾回归验证",
+            title: nil,
+            briefVersion: nil,
+            role: .l2Interactive,
+            workspace: "workspace-app",
+            cwd: "/tmp/ws",
+            engine: "sample",
+            model: "sample-v2",
+            requestedModel: nil,
+            jobId: nil,
+            taskId: nil,
+            governanceWorkspace: nil,
+            parentSessionId: nil,
+            parentJobId: nil,
+            handoffOrigin: nil,
+            batchId: nil,
+            waitingReply: false,
+            protocol: ProtocolSessionOverviewInfo(
+                protocol: .acp,
+                state: .running,
+                pendingApprovals: [],
+                pendingInboxCount: 0,
+                queuedUserTurns: [],
+                permissionMode: .interactive,
+                accessMode: .write,
+                permissionLocked: false,
+                canSwitchPermissionLive: true,
+                controls: SessionControlsInfo(
+                    models: [],
+                    thoughtLevels: [],
+                    currentModelId: nil,
+                    currentThoughtLevelId: nil,
+                    modelConfigId: nil,
+                    thoughtLevelConfigId: nil
+                ),
+                activeTurn: 1,
+                capabilities: nil,
+                engineSessionId: nil,
+                exit: nil
+            )
+        )
+
+        let overview = HostOverviewInfo(
+            workspaces: [WorkspaceOverviewInfo(id: "workspace-app", path: "/tmp/ws", role: .l2Interactive, parent: nil)],
+            tasks: [],
+            sessions: [sessionInfo],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        )
+
+        let app = AppStore(
+            launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp")
+        )
+        defer { app.shutdown() }
+        app.isLoading = false
+        app.applyOverview(overview)
+        app.selectSession("sess-pocket")
+
+        let sessionStore = try #require(app.activeSession)
+        for turn in 1...24 {
+            let turnID = UInt64(turn)
+            sessionStore.applyEvent(.turnSubmitted(
+                turnId: turnID,
+                text: "Turn \(turn): Verify top scroll pocket soft blur remains permanently active under the titlebar without pointer hover.",
+                origin: .user
+            ))
+            sessionStore.applyEvent(.turnStarted(turnId: turnID))
+            sessionStore.applyEvent(.textDelta(
+                turnId: turnID,
+                itemId: turnID * 10,
+                text: "Detailed response block \(turn).\n\nParagraph content ensuring the center pane ScrollView overflows vertically so scrolled messages pass beneath the unified titlebar pocket."
+            ))
+            sessionStore.applyEvent(.turnFinished(
+                turnId: turnID,
+                status: .completed,
+                usage: nil,
+                resolvedModel: "sample-v2"
+            ))
+        }
+
+        let keyWindow = NonIntrusiveTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        keyWindow.simulatesKeyWindow = true
+
+        let controller = mountMainWindowController(
+            store: app,
+            size: NSSize(width: 1280, height: 760),
+            customWindow: keyWindow
+        )
+        defer { controller.teardown() }
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: keyWindow)
+        await pumpTestWindow(keyWindow)
+        await pumpTestWindow(keyWindow)
+
+        #expect(keyWindow.isKeyWindow)
+        #expect(keyWindow.titleVisibility == .visible)
+
+        // Scroll the center pane ScrollView into the middle so content is scrolled beneath the titlebar.
+        let centerPaneView = controller.splitController.centerHostingController.view
+        let centerScrollViews = collectAppKitViews(NSScrollView.self, in: centerPaneView)
+            .filter { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height + 100 }
+        let primaryScrollView = try #require(
+            centerScrollViews.max(by: {
+                ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height)
+            })
+        )
+        let docHeight = primaryScrollView.documentView?.bounds.height ?? 0
+        let visibleHeight = primaryScrollView.contentView.bounds.height
+        #expect(docHeight > visibleHeight + 100)
+        let scrollOffset: CGFloat = primaryScrollView.documentView?.isFlipped == true
+            ? min(260, max(120, docHeight - visibleHeight - 60))
+            : max(0, docHeight - visibleHeight - 260)
+        primaryScrollView.contentView.scroll(to: NSPoint(x: 0, y: scrollOffset))
+        primaryScrollView.reflectScrolledClipView(primaryScrollView.contentView)
+        keyWindow.contentView?.layoutSubtreeIfNeeded()
+        keyWindow.displayIfNeeded()
+        await pumpTestWindow(keyWindow)
+        keyWindow.displayIfNeeded()
+        await pumpTestWindow(keyWindow)
+
+        // Locate NSScrollPocket views overlapping the center pane and inspect their CABackdropLayer subtree.
+        let sidebarMaxX = controller.splitController.splitView.arrangedSubviews[0].convert(
+            controller.splitController.splitView.arrangedSubviews[0].bounds, to: nil
+        ).maxX
+        let inspectorMinX = controller.splitController.splitView.arrangedSubviews[2].convert(
+            controller.splitController.splitView.arrangedSubviews[2].bounds, to: nil
+        ).minX
+
+        let centerPockets = collectAppKitViews(NSView.self, in: keyWindow.contentView?.superview) { view in
+            guard NSStringFromClass(type(of: view)).contains("NSScrollPocket"),
+                  !view.isHidden else {
+                return false
+            }
+            let rect = view.convert(view.bounds, to: nil)
+            return rect.width > 40 && rect.midX > sidebarMaxX && rect.midX < inspectorMinX
+        }
+        #expect(!centerPockets.isEmpty, "Expected visible center-pane NSScrollPocket")
+
+        let activeBackdropLayers = centerPockets.flatMap { pocket in
+            collectActiveBlurBackdropLayers(in: pocket.layer)
+        }
+        #expect(
+            !activeBackdropLayers.isEmpty,
+            "Expected active key window center NSScrollPocket to retain non-zero CABackdropLayer opacity and blur filter without pointer hover"
+        )
+    }
+
+    private func findNativeTitlebarTextField(in window: NSWindow, matching text: String) -> NSTextField? {
+        guard let root = window.contentView?.superview else { return nil }
+        let titlebarContainer = findViewByClassName(containing: "NSTitlebarContainerView", in: root) ?? root
+        return collectAppKitViews(NSTextField.self, in: titlebarContainer) { field in
+            !field.isHidden && field.alphaValue > 0.01 && field.stringValue == text
+        }.first
+    }
+
+    private func collectActiveBlurBackdropLayers(in root: CALayer?) -> [CALayer] {
+        guard let root else { return [] }
+        var matches: [CALayer] = []
+
+        func walk(_ layer: CALayer, effectiveOpacity: Float) {
+            guard !layer.isHidden else { return }
+            let combinedOpacity = effectiveOpacity * layer.opacity
+            if combinedOpacity <= 0.01 { return }
+
+            let className = NSStringFromClass(type(of: layer))
+            if className.contains("CABackdropLayer"), let filters = layer.filters, !filters.isEmpty {
+                let hasPositiveBlur = filters.contains { filter in
+                    let obj = filter as AnyObject
+                    let description = String(describing: obj).lowercased()
+                    guard description.contains("blur") else { return false }
+                    if let radius = obj.value(forKey: "inputRadius") as? NSNumber {
+                        return radius.doubleValue > 0.01
+                    }
+                    return true
+                }
+                if hasPositiveBlur {
+                    matches.append(layer)
+                }
+            }
+            for sublayer in layer.sublayers ?? [] {
+                walk(sublayer, effectiveOpacity: combinedOpacity)
+            }
+        }
+
+        walk(root, effectiveOpacity: 1.0)
+        return matches
     }
 
     private func waitForSheetDismissal(in window: NSWindow, store: AppStore) async throws {

@@ -40,7 +40,7 @@ struct MarkdownEditorSettingsStatsTests {
 
     // MARK: - 1. V1-ui Native AppKit Toolbar, Plan A Stats Button, Inactive Dimming & Context Menu Termination
 
-    @Test("Pure AppKit toolbar keeps mirrored sidebar toggles, Finder reveal button, center title inset, uniform inactive dimming, and context menu termination")
+    @Test("Pure AppKit toolbar keeps mirrored sidebar toggles, Finder reveal button, native visible window title, uniform inactive dimming, and context menu termination")
     func topBarSymmetryAndContextMenuTermination() async throws {
         TestWindowSupport.ensureBackgroundHost()
         L10n.configure(language: "zh-Hans")
@@ -150,6 +150,9 @@ struct MarkdownEditorSettingsStatsTests {
         let toolbar = try #require(customWindow.toolbar)
         #expect(customWindow.contentViewController === splitController)
         #expect(toolbar.delegate === splitController.toolbarController)
+        #expect(customWindow.titleVisibility == .visible)
+        #expect(customWindow.title == SidebarProjection.sessionDisplayName(runningMain, isChild: false))
+        #expect(customWindow.subtitle == L10n.string("status.running"))
         #expect(customWindow.titlebarAppearsTransparent == false)
         #expect(customWindow.titlebarSeparatorStyle == .none)
         #expect(customWindow.toolbarStyle == .unified)
@@ -199,9 +202,10 @@ struct MarkdownEditorSettingsStatsTests {
             #expect(button.image?.isTemplate == true)
         }
 
-        // Toolbar never mounts a chart.bar stats button; sidebar.left sits at left-pane trailing edge
-        // and mirrors sidebar.right at right-pane leading edge.
+        // Toolbar never mounts a chart.bar stats button or custom centerTitle item;
+        // sidebar.left sits at left-pane trailing edge and mirrors sidebar.right at right-pane leading edge.
         let allIDs = toolbar.items.map(\.itemIdentifier)
+        #expect(!allIDs.contains { $0.rawValue == "anulus.toolbar.centerTitle" })
         #expect(!toolbar.items.contains { $0.view?.accessibilityIdentifier() == "toolbar-stats-button" })
         let leftFlexIdx = try #require(allIDs.firstIndex(of: .flexibleSpace))
         let toggleIdx = try #require(allIDs.firstIndex(of: MainToolbarController.ItemID.sidebarToggle))
@@ -293,15 +297,20 @@ struct MarkdownEditorSettingsStatsTests {
         // Single MainWindowController focus guard invariant across activation, session switch, and pane toggles.
         #expect(!controller.focusGuard.isInToolbarOrTitlebar(customWindow.firstResponder, of: customWindow))
 
-        // Selecting a child session surfaces only return-to-parent in center toolbar (still no stop button).
+        // Selecting a child session surfaces only return-to-parent in center toolbar (still no stop button)
+        // and updates native window.title / window.subtitle.
         appStore.rightInspectorVisible = true
         appStore.selectSession("sess-child")
         await pumpTestWindow(customWindow)
         #expect(!returnItem.isHidden)
+        #expect(customWindow.title == SidebarProjection.sessionDisplayName(runningChild, isChild: true))
+        #expect(customWindow.subtitle == L10n.string("status.running"))
         #expect(!controller.focusGuard.isInToolbarOrTitlebar(customWindow.firstResponder, of: customWindow))
 
-        // Uniform inactive-window dimming (with bitmap pixel falsification: removing dimming fails this check).
-        let centerTitleView = try #require(splitController.toolbarController.centerTitleHostingView)
+        // Uniform inactive-window dimming on custom right-pane inspectorFileTitleHostingView
+        // (with bitmap pixel falsification: removing dimming fails this check).
+        #expect(!fileTitleItem.isHidden)
+        let inspectorTitleView = try #require(splitController.toolbarController.inspectorFileTitleHostingView)
         func meanInkAlpha(of view: NSView) -> Double {
             view.layoutSubtreeIfNeeded()
             let bounds = view.bounds
@@ -330,13 +339,13 @@ struct MarkdownEditorSettingsStatsTests {
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: customWindow)
         await pumpTestWindow(customWindow)
         #expect(splitController.toolbarController.activityState.isWindowActive)
-        let activeAlpha = meanInkAlpha(of: centerTitleView)
+        let activeAlpha = meanInkAlpha(of: inspectorTitleView)
 
         customWindow.simulatesKeyWindow = false
         NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: customWindow)
         await pumpTestWindow(customWindow)
         #expect(!splitController.toolbarController.activityState.isWindowActive)
-        let inactiveAlpha = meanInkAlpha(of: centerTitleView)
+        let inactiveAlpha = meanInkAlpha(of: inspectorTitleView)
 
         #expect(activeAlpha > 0.20)
         #expect(inactiveAlpha > 0.04)
@@ -345,7 +354,7 @@ struct MarkdownEditorSettingsStatsTests {
         customWindow.simulatesKeyWindow = true
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: customWindow)
         await pumpTestWindow(customWindow)
-        let restoredAlpha = meanInkAlpha(of: centerTitleView)
+        let restoredAlpha = meanInkAlpha(of: inspectorTitleView)
         #expect(restoredAlpha >= activeAlpha * 0.90)
 
         // Exercise a host refresh before triggering sidebar context menu termination.
