@@ -1269,13 +1269,19 @@ struct DesktopPolishAndWorkspacesTests {
         await settings.load()
 
         #expect(SettingsTab.allCases == [.general, .workspaces, .tools, .routing])
-        #expect(settings.profiles.prefix(6).map(\.name) == ["fast", "general", "code", "writing", "deep", "verify"])
+        #expect(settings.profiles.map(\.name) == ["general", "cheap", "verify", "verify_cross"])
+        #expect(settings.profiles.filter(\.isRequired).map(\.name) == ["general", "verify"])
+        #expect(settings.profiles.first { $0.name == "cheap" }?.isRequired == false)
+        #expect(settings.profiles.first { $0.name == "verify_cross" }?.isRequired == false)
         #expect(settings.profiles.first { $0.name == "cheap" }?.section == .execution)
         #expect(settings.profiles.first { $0.name == "verify_cross" }?.section == .verification)
 
         let sample = try #require(settings.drafts.first)
         let general = try #require(settings.profiles.firstIndex { $0.name == "general" })
         let verify = try #require(settings.profiles.firstIndex { $0.name == "verify" })
+        settings.deleteProfile(settings.profiles[general].id)
+        settings.deleteProfile(settings.profiles[verify].id)
+        #expect(settings.profiles.filter(\.isRequired).map(\.name) == ["general", "verify"])
         #expect(settings.profilesReferencingTool(sample.id) == ["general", "cheap", "verify_cross"])
         let secondary = settings.addCustomTool()
         settings.updateSelectedDraft { $0.program = sample.program }

@@ -664,7 +664,7 @@ public struct SettingsView: View {
         let current = profile.wrappedValue
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                if current.isBuiltIn {
+                if current.isRequired {
                     Text(current.name)
                         .font(.system(size: 15, weight: .semibold, design: .monospaced))
                         .accessibilityAddTraits(.isHeader)
@@ -683,7 +683,7 @@ public struct SettingsView: View {
                 .disabled(model.drafts.isEmpty)
             }
 
-            if !current.isBuiltIn {
+            if !current.isRequired {
                 Text(L10n.string("settings.route.custom_hint"))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -708,7 +708,7 @@ public struct SettingsView: View {
                                 model.errorMessage = nil
                             }
                         ),
-                        prompt: Text(current.builtInDescription ?? L10n.string("settings.route.description_placeholder"))
+                        prompt: Text(current.defaultDescription ?? L10n.string("settings.route.description_placeholder"))
                     )
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12))

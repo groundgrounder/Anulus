@@ -3356,7 +3356,7 @@ struct MarkdownEditorSettingsStatsTests {
         await store.load()
         let generalIndex = try #require(store.profiles.firstIndex { $0.name == "general" })
         #expect(store.profiles[generalIndex].customDescription.isEmpty)
-        #expect(store.profiles[generalIndex].builtInDescription == L10n.string("settings.route.desc.general"))
+        #expect(store.profiles[generalIndex].defaultDescription == L10n.string("settings.route.desc.general"))
         #expect(store.profiles[generalIndex].displayDescription == L10n.string("settings.route.desc.general"))
 
         // Add custom verification route `verify_light` and verify displayDescription behavior.
@@ -3364,7 +3364,7 @@ struct MarkdownEditorSettingsStatsTests {
         let customIndex = try #require(store.selectedProfileIndex)
         store.profiles[customIndex].name = "verify_light"
         #expect(store.profiles[customIndex].section == .verification)
-        #expect(store.profiles[customIndex].builtInDescription == nil)
+        #expect(store.profiles[customIndex].defaultDescription == nil)
         #expect(store.profiles[customIndex].displayDescription == nil)
 
         // Validation: reject newlines and >280 Unicode scalar descriptions without touching disk.
@@ -3473,6 +3473,196 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(await reloaded.save() != nil)
         #expect(try host.configuredProfiles().allSatisfy { $0.description == nil })
         #expect(!(try String(contentsOf: fixture.config, encoding: .utf8)).contains("[profile_descriptions]"))
+    }
+
+    @Test("Routing tab enforces required-only lock, Linux-aligned sorting, deletion cleanup, analysis/deep alias, and exact bilingual default descriptions")
+    func routingRequiredLockSortingDeletionAndBilingualDefaults() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let expectedZh: [String: String] = [
+            "fast": "1–4 文件小改动、文案配置、定向返工与轻量杂务",
+            "general": "多模态核查、非代码或跨领域事务、跨区交接与兜底",
+            "code": "跨文件功能实现、模块重构、复杂调试与完整测试回归",
+            "writing": "长文起草、方案文档、编辑与文风润色",
+            "analysis": "架构设计、根因定位、只读审计与深度分析（不用于常规写代码）",
+            "verify": "独立异构只读验收",
+        ]
+        let expectedEn: [String: String] = [
+            "fast": "Small localized tasks (1-4 files, copy/config tweaks, targeted reworks, quick chores)",
+            "general": "Multimodal checks, non-code/cross-domain tasks, handoffs, and system fallback",
+            "code": "Multi-file feature implementation, refactoring, complex debugging, and full test suites",
+            "writing": "Long-form drafting, documentation, editing, and prose polish",
+            "analysis": "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)",
+            "verify": "Independent heterogeneous read-only verification",
+        ]
+        for (id, text) in expectedZh {
+            #expect(L10n.string("settings.route.desc.\(id)") == text)
+        }
+        L10n.configure(language: "en")
+        for (id, text) in expectedEn {
+            #expect(L10n.string("settings.route.desc.\(id)") == text)
+        }
+        L10n.configure(language: "zh-Hans")
+
+        let fixture = try SettingsAndStatsHostFixture()
+        let engineId: String
+        do {
+            let initialHost = try fixture.open()
+            defer { initialHost.closeHost() }
+
+            // First verify unconfigured recommended profiles are not fabricated on load.
+            let initialStore = SettingsStore(
+                host: initialHost,
+                pathEnv: fixture.pathEnv,
+                discoverProvider: { _ in [] },
+                probeProvider: { _, _ in CommandProbeInfo(executable: true, resolvedPath: "/usr/bin/example-agent") }
+            )
+            defer { initialStore.teardown() }
+            await initialStore.load()
+            for absent in ["fast", "code", "writing", "analysis", "deep"] {
+                #expect(!initialStore.profiles.contains { $0.name == absent })
+            }
+            engineId = try #require(initialStore.drafts.first?.engineId)
+        }
+
+        // Seed all recommended profiles, legacy deep, and custom execution/verification routes.
+        let baseConfig = try String(contentsOf: fixture.config, encoding: .utf8)
+        let proxySplit = baseConfig.components(separatedBy: "\n[proxy]\n")
+        let beforeProfiles = (proxySplit.first ?? baseConfig).components(separatedBy: "[profiles]").first ?? baseConfig
+        let proxySection = proxySplit.count > 1 ? "\n\n[proxy]\n" + proxySplit[1] : ""
+        let updatedConfig = beforeProfiles + """
+        [profiles]
+        general = [{engine = "\(engineId)"}]
+        fast = [{engine = "\(engineId)"}]
+        code = [{engine = "\(engineId)"}]
+        writing = [{engine = "\(engineId)"}]
+        analysis = [{engine = "\(engineId)"}]
+        deep = [{engine = "\(engineId)"}]
+        cheap = [{engine = "\(engineId)"}]
+        custom_a = [{engine = "\(engineId)"}]
+        verify = [{engine = "\(engineId)"}]
+        verify_zeta = [{engine = "\(engineId)"}]
+        verify_alpha = [{engine = "\(engineId)"}]
+
+        [profile_descriptions]
+        fast = "custom fast"
+        analysis = "custom analysis"
+        deep = "custom legacy deep"
+        """ + proxySection
+        try Data(updatedConfig.utf8).write(to: fixture.config)
+
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let store = SettingsStore(
+            host: host,
+            pathEnv: fixture.pathEnv,
+            discoverProvider: { _ in [] },
+            probeProvider: { _, _ in CommandProbeInfo(executable: true, resolvedPath: "/usr/bin/example-agent") }
+        )
+        defer { store.teardown() }
+        await store.load()
+
+        // Sort order matches Linux RouteProfileDraft::from_profiles exactly.
+        #expect(store.profiles.map(\.name) == [
+            "general",
+            "fast",
+            "code",
+            "writing",
+            "analysis",
+            "cheap",
+            "custom_a",
+            "deep",
+            "verify",
+            "verify_alpha",
+            "verify_zeta",
+        ])
+
+        // Only general and verify are required and protected from deletion.
+        #expect(store.profiles.filter(\.isRequired).map(\.name) == ["general", "verify"])
+        for requiredName in ["general", "verify"] {
+            let requiredId = try #require(store.profiles.first { $0.name == requiredName }?.id)
+            store.deleteProfile(requiredId)
+        }
+        #expect(store.profiles.filter(\.isRequired).map(\.name) == ["general", "verify"])
+
+        // Both analysis and legacy deep resolve to settings.route.desc.analysis.
+        let analysisIdx = try #require(store.profiles.firstIndex { $0.name == "analysis" })
+        let deepIdx = try #require(store.profiles.firstIndex { $0.name == "deep" })
+        #expect(store.profiles[analysisIdx].defaultDescription == expectedZh["analysis"])
+        #expect(store.profiles[deepIdx].defaultDescription == expectedZh["analysis"])
+
+        // Mount SettingsView and confirm renaming a custom route to "analysis"/"deep" updates placeholder live.
+        let controller = SettingsWindowController()
+        defer { controller.teardown() }
+        let customIdx = try #require(store.profiles.firstIndex { $0.name == "custom_a" })
+        store.activeTab = .routing
+        store.selectedProfileId = store.profiles[customIdx].id
+        controller.present(
+            store: store,
+            autoLoad: false,
+            colorScheme: .light,
+            onReloadConfig: {},
+            onSaved: { _, _, _ in }
+        )
+        let win = try #require(controller.window)
+        await pumpTestWindow(win)
+        await pumpTestWindow(win)
+
+        store.profiles[customIdx].name = "analysis_tmp"
+        await pumpTestWindow(win)
+        #expect(store.profiles[customIdx].defaultDescription == nil)
+        #expect(collectAppKitViews(NSTextField.self, in: win.contentView).contains {
+            $0.isEditable && $0.placeholderString == L10n.string("settings.route.description_placeholder")
+        })
+
+        store.profiles[customIdx].name = "analysis"
+        await pumpTestWindow(win)
+        await pumpTestWindow(win)
+        #expect(store.profiles[customIdx].defaultDescription == expectedZh["analysis"])
+        #expect(store.profiles[customIdx].displayDescription == expectedZh["analysis"])
+        #expect(collectAppKitViews(NSTextField.self, in: win.contentView).contains {
+            $0.isEditable && $0.placeholderString == expectedZh["analysis"]
+        })
+
+        store.profiles[customIdx].name = "deep"
+        await pumpTestWindow(win)
+        #expect(store.profiles[customIdx].defaultDescription == expectedZh["analysis"])
+        store.profiles[customIdx].name = "custom_a"
+        await pumpTestWindow(win)
+        #expect(store.profiles[customIdx].defaultDescription == nil)
+
+        // Delete all non-required recommended + legacy deep routes, save, reload, and verify complete removal.
+        for removable in ["fast", "code", "writing", "analysis", "deep"] {
+            let id = try #require(store.profiles.first { $0.name == removable }?.id)
+            store.deleteProfile(id)
+        }
+        #expect(await store.save() != nil)
+
+        let rawAfterSave = try String(contentsOf: fixture.config, encoding: .utf8)
+        for removable in ["fast", "code", "writing", "analysis", "deep"] {
+            #expect(!rawAfterSave.contains("\n\(removable) ="))
+        }
+        #expect(!rawAfterSave.contains("[profile_descriptions]"))
+
+        let reloaded = SettingsStore(
+            host: host,
+            pathEnv: fixture.pathEnv,
+            discoverProvider: { _ in [] },
+            probeProvider: { _, _ in CommandProbeInfo(executable: true, resolvedPath: "/usr/bin/example-agent") }
+        )
+        defer { reloaded.teardown() }
+        await reloaded.load()
+        #expect(reloaded.profiles.map(\.name) == [
+            "general",
+            "cheap",
+            "custom_a",
+            "verify",
+            "verify_alpha",
+            "verify_zeta",
+        ])
     }
 
     @Test("A4: Independent non-modal Settings window, zero focus ring, and external config.toml detection")

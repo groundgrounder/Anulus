@@ -1397,40 +1397,40 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "默认" } }
       }
     },
-    "settings.route.desc.code": {
+    "settings.route.desc.analysis": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Code and engineering tasks" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "代码工程" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "架构设计、根因定位、只读审计与深度分析（不用于常规写代码）" } }
       }
     },
-    "settings.route.desc.deep": {
+    "settings.route.desc.code": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Analysis and architecture" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "架构分析" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Multi-file feature implementation, refactoring, complex debugging, and full test suites" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跨文件功能实现、模块重构、复杂调试与完整测试回归" } }
       }
     },
     "settings.route.desc.fast": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Quick, lightweight tasks" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "轻量任务" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Small localized tasks (1-4 files, copy/config tweaks, targeted reworks, quick chores)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "1–4 文件小改动、文案配置、定向返工与轻量杂务" } }
       }
     },
     "settings.route.desc.general": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "General tasks" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "通用任务" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Multimodal checks, non-code/cross-domain tasks, handoffs, and system fallback" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "多模态核查、非代码或跨领域事务、跨区交接与兜底" } }
       }
     },
     "settings.route.desc.verify": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Independent review" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "独立验收" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Independent heterogeneous read-only verification" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "独立异构只读验收" } }
       }
     },
     "settings.route.desc.writing": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Writing and editing" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文稿编辑" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Long-form drafting, documentation, editing, and prose polish" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "长文起草、方案文档、编辑与文风润色" } }
       }
     },
     "settings.route.description_label": {

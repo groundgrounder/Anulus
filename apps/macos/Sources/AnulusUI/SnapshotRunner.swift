@@ -1087,7 +1087,7 @@ public enum SnapshotRunner {
             .init(id: "general", candidates: [defaultCandidate, writingCandidate], description: nil),
             .init(id: "code", candidates: [codeCandidate, writingCandidate, defaultCandidate], description: nil),
             .init(id: "writing", candidates: [writingCandidate], description: nil),
-            .init(id: "deep", candidates: [codeCandidate, writingCandidate], description: nil),
+            .init(id: "analysis", candidates: [codeCandidate, writingCandidate], description: nil),
             .init(id: "verify", candidates: [writingCandidate, codeCandidate], description: nil),
             .init(
                 id: "verify_light",

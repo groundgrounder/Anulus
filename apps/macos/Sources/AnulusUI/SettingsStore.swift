@@ -256,6 +256,13 @@ enum RoutingSection: CaseIterable {
     case execution
     case verification
 
+    var sortOrder: Int {
+        switch self {
+        case .execution: 0
+        case .verification: 1
+        }
+    }
+
     var title: String {
         switch self {
         case .execution: L10n.string("settings.route.execution")
@@ -310,24 +317,25 @@ struct RouteCandidateDraft: Identifiable {
 }
 
 struct RouteProfileDraft: Identifiable {
-    static let builtInIDs = ["fast", "general", "code", "writing", "deep", "verify"]
+    static let requiredIDs = ["general", "verify"]
+    static let recommendedIDs = ["fast", "general", "code", "writing", "analysis", "verify"]
     static let maxDescriptionLength = 280
 
     let id = UUID()
     var name: String
-    let isBuiltIn: Bool
+    let isRequired: Bool
     var candidates: [RouteCandidateDraft]
     var customDescription: String = ""
 
     var section: RoutingSection { RoutingSection.section(for: name) }
 
-    var builtInDescription: String? {
-        switch name {
+    var defaultDescription: String? {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines) {
         case "fast": L10n.string("settings.route.desc.fast")
         case "general": L10n.string("settings.route.desc.general")
         case "code": L10n.string("settings.route.desc.code")
         case "writing": L10n.string("settings.route.desc.writing")
-        case "deep": L10n.string("settings.route.desc.deep")
+        case "analysis", "deep": L10n.string("settings.route.desc.analysis")
         case "verify": L10n.string("settings.route.desc.verify")
         default: nil
         }
@@ -335,7 +343,7 @@ struct RouteProfileDraft: Identifiable {
 
     var displayDescription: String? {
         let trimmed = customDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? builtInDescription : trimmed
+        return trimmed.isEmpty ? defaultDescription : trimmed
     }
 
     var descriptionValidationError: String? {
@@ -857,11 +865,11 @@ public final class SettingsStore {
             _ name: String,
             candidates: [ProfileCandidateConfigInfo],
             description: String?,
-            isBuiltIn: Bool
+            isRequired: Bool
         ) -> RouteProfileDraft {
             RouteProfileDraft(
                 name: name,
-                isBuiltIn: isBuiltIn,
+                isRequired: isRequired,
                 candidates: candidates.map {
                     RouteCandidateDraft(toolId: engineIDs[$0.engine], model: $0.model ?? "",
                                         thoughtLevel: $0.thoughtLevel ?? "", modelFamily: $0.modelFamily)
@@ -869,18 +877,30 @@ public final class SettingsStore {
                 customDescription: description ?? ""
             )
         }
-        let builtIns = RouteProfileDraft.builtInIDs
-        self.profiles = builtIns.map { name in
+        let requiredIDs = RouteProfileDraft.requiredIDs
+        let requiredSet = Set(requiredIDs)
+        var loadedProfiles = requiredIDs.map { name in
             let existing = profiles.first(where: { $0.id == name })
             return makeProfile(
                 name,
                 candidates: existing?.candidates ?? [],
                 description: existing?.description,
-                isBuiltIn: true
+                isRequired: true
             )
-        } + profiles.filter { !builtIns.contains($0.id) }.map {
-            makeProfile($0.id, candidates: $0.candidates, description: $0.description, isBuiltIn: false)
         }
+        loadedProfiles.append(contentsOf: profiles.filter { !requiredSet.contains($0.id) }.map {
+            makeProfile($0.id, candidates: $0.candidates, description: $0.description, isRequired: false)
+        })
+        let recommendedRank = Dictionary(
+            uniqueKeysWithValues: RouteProfileDraft.recommendedIDs.enumerated().map { ($1, $0) }
+        )
+        let fallbackRank = RouteProfileDraft.recommendedIDs.count
+        loadedProfiles.sort { lhs, rhs in
+            let lhsKey = (lhs.section.sortOrder, lhs.isRequired ? 0 : 1, recommendedRank[lhs.name] ?? fallbackRank, lhs.name)
+            let rhsKey = (rhs.section.sortOrder, rhs.isRequired ? 0 : 1, recommendedRank[rhs.name] ?? fallbackRank, rhs.name)
+            return lhsKey < rhsKey
+        }
+        self.profiles = loadedProfiles
         selectedProfileId = self.profiles.first?.id
         errorMessage = nil
         scheduleCommandProbe(immediate: true)
@@ -1265,14 +1285,14 @@ public final class SettingsStore {
         let used = Set(profiles.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) })
         let name = SettingsValidation.uniqueWorkspaceId(base: section.defaultProfileID, existing: used)
         let candidates = drafts.first.map { [RouteCandidateDraft(toolId: $0.id)] } ?? []
-        let profile = RouteProfileDraft(name: name, isBuiltIn: false, candidates: candidates)
+        let profile = RouteProfileDraft(name: name, isRequired: false, candidates: candidates)
         profiles.append(profile)
         selectedProfileId = profile.id
         errorMessage = nil
     }
 
     func deleteProfile(_ id: UUID) {
-        guard let index = profiles.firstIndex(where: { $0.id == id }), !profiles[index].isBuiltIn else { return }
+        guard let index = profiles.firstIndex(where: { $0.id == id }), !profiles[index].isRequired else { return }
         let section = profiles.remove(at: index).section
         if selectedProfileId == id { selectedProfileId = profiles.first(where: { $0.section == section })?.id }
         errorMessage = nil
@@ -1440,8 +1460,8 @@ public final class SettingsStore {
                 guard SettingsValidation.isValidEngineId(id) else { throw SettingsLocalValidationError.invalidRouteID }
                 guard seenRouteIds.insert(id).inserted else { throw SettingsLocalValidationError.duplicateRouteID }
                 let validatedDescription = try profile.validatedDescription()
-                // An absent built-in leaves the host's existing alias and fallback rules in effect.
-                if profile.isBuiltIn && profile.candidates.isEmpty {
+                // An absent required route leaves the host's existing alias and fallback rules in effect.
+                if profile.isRequired && profile.candidates.isEmpty {
                     guard validatedDescription == nil else { throw SettingsLocalValidationError.emptyRoute }
                     continue
                 }
