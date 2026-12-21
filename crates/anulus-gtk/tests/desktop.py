@@ -9,10 +9,14 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
+from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parents[3]
 BASE_MOCK = REPO / "crates/anulus-cli/tests/fixtures/mock_protocol_engine.py"
@@ -379,10 +383,302 @@ general = [{{engine = "acp-mock"}}]
     return config
 
 
+class MockFileManager1:
+    """Lightweight pure-Python org.freedesktop.FileManager1 mock on the isolated session D-Bus."""
+
+    def __init__(self):
+        self.calls = []
+        self._lock = threading.Lock()
+        self._serial = 0
+        self._closed = False
+        self._sock = self._connect_session_bus()
+        self._authenticate()
+        self._hello_and_claim()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _connect_session_bus():
+        addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+        if not addr.startswith("unix:"):
+            raise RuntimeError(f"unsupported DBUS_SESSION_BUS_ADDRESS: {addr!r}")
+        params = {}
+        for part in addr.split(";", 1)[0][5:].split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                params[k] = unquote(v)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if "path" in params:
+            sock.connect(params["path"])
+        elif "abstract" in params:
+            sock.connect("\0" + params["abstract"])
+        else:
+            raise RuntimeError(f"missing unix path/abstract in {addr!r}")
+        return sock
+
+    def _next_serial(self):
+        self._serial += 1
+        return self._serial
+
+    def _authenticate(self):
+        uid_hex = str(os.getuid()).encode("ascii").hex().encode("ascii")
+        self._sock.sendall(b"\0AUTH EXTERNAL " + uid_hex + b"\r\n")
+        buf = b""
+        while b"\r\n" not in buf:
+            chunk = self._sock.recv(1024)
+            if not chunk:
+                raise RuntimeError("D-Bus closed during SASL auth")
+            buf += chunk
+        line = buf.split(b"\r\n", 1)[0]
+        if not line.startswith(b"OK "):
+            raise RuntimeError(f"D-Bus SASL auth rejected: {line!r}")
+        self._sock.sendall(b"BEGIN\r\n")
+
+    @staticmethod
+    def _pad(buf, align):
+        rem = len(buf) % align
+        if rem:
+            buf.extend(b"\0" * (align - rem))
+
+    @classmethod
+    def _pack_string(cls, buf, value):
+        cls._pad(buf, 4)
+        encoded = value.encode("utf-8")
+        buf.extend(struct.pack("<I", len(encoded)))
+        buf.extend(encoded)
+        buf.append(0)
+
+    @classmethod
+    def _pack_sig(cls, buf, sig):
+        encoded = sig.encode("ascii")
+        buf.append(len(encoded))
+        buf.extend(encoded)
+        buf.append(0)
+
+    @classmethod
+    def _pack_field(cls, buf, code, sig, value):
+        cls._pad(buf, 8)
+        buf.append(code)
+        cls._pack_sig(buf, sig)
+        if sig in ("s", "o"):
+            cls._pack_string(buf, value)
+        elif sig == "g":
+            cls._pack_sig(buf, value)
+        elif sig == "u":
+            cls._pad(buf, 4)
+            buf.extend(struct.pack("<I", value))
+        else:
+            raise ValueError(sig)
+
+    def _build_message(self, msg_type, fields, body=b"", serial=None):
+        if serial is None:
+            serial = self._next_serial()
+        fbuf = bytearray()
+        for code, sig, val in fields:
+            self._pack_field(fbuf, code, sig, val)
+        header = bytearray(struct.pack("<BBBBIII", ord("l"), msg_type, 0, 1, len(body), serial, len(fbuf)))
+        header.extend(fbuf)
+        self._pad(header, 8)
+        header.extend(body)
+        return serial, bytes(header)
+
+    def _recv_exact(self, n):
+        out = bytearray()
+        while len(out) < n:
+            chunk = self._sock.recv(n - len(out))
+            if not chunk:
+                return None
+            out.extend(chunk)
+        return bytes(out)
+
+    @staticmethod
+    def _align(pos, align):
+        rem = pos % align
+        return pos + (align - rem) if rem else pos
+
+    def _recv_message(self):
+        fixed = self._recv_exact(16)
+        if fixed is None:
+            return None
+        endian = "<" if fixed[0] == ord("l") else ">"
+        msg_type, _flags, _ver = fixed[1], fixed[2], fixed[3]
+        body_len, serial, fields_len = struct.unpack(endian + "III", fixed[4:16])
+        padded_fields = self._align(fields_len, 8)
+        rest = self._recv_exact(padded_fields + body_len)
+        if rest is None:
+            return None
+        fbytes = rest[:fields_len]
+        body = rest[padded_fields:]
+        headers = {}
+        pos = 0
+        while pos < fields_len:
+            pos = self._align(pos, 8)
+            code = fbytes[pos]
+            pos += 1
+            sig_len = fbytes[pos]
+            pos += 1
+            sig = fbytes[pos : pos + sig_len].decode("ascii")
+            pos += sig_len + 1
+            if sig in ("s", "o"):
+                pos = self._align(pos, 4)
+                slen = struct.unpack(endian + "I", fbytes[pos : pos + 4])[0]
+                pos += 4
+                val = fbytes[pos : pos + slen].decode("utf-8")
+                pos += slen + 1
+            elif sig == "g":
+                glen = fbytes[pos]
+                pos += 1
+                val = fbytes[pos : pos + glen].decode("ascii")
+                pos += glen + 1
+            elif sig == "u":
+                pos = self._align(pos, 4)
+                val = struct.unpack(endian + "I", fbytes[pos : pos + 4])[0]
+                pos += 4
+            else:
+                break
+            headers[code] = val
+        return {
+            "endian": endian,
+            "type": msg_type,
+            "serial": serial,
+            "headers": headers,
+            "body": body,
+        }
+
+    def _hello_and_claim(self):
+        hello_serial, msg = self._build_message(
+            1,
+            [
+                (1, "o", "/org/freedesktop/DBus"),
+                (2, "s", "org.freedesktop.DBus"),
+                (3, "s", "Hello"),
+                (6, "s", "org.freedesktop.DBus"),
+            ],
+        )
+        self._sock.sendall(msg)
+        while True:
+            reply = self._recv_message()
+            assert reply is not None, "D-Bus disconnected waiting for Hello reply"
+            if reply["type"] == 2 and reply["headers"].get(5) == hello_serial:
+                break
+
+        body = bytearray()
+        self._pack_string(body, "org.freedesktop.FileManager1")
+        self._pad(body, 4)
+        body.extend(struct.pack("<I", 4))  # DBUS_NAME_FLAG_DO_NOT_QUEUE
+        req_serial, msg = self._build_message(
+            1,
+            [
+                (1, "o", "/org/freedesktop/DBus"),
+                (2, "s", "org.freedesktop.DBus"),
+                (3, "s", "RequestName"),
+                (6, "s", "org.freedesktop.DBus"),
+                (8, "g", "su"),
+            ],
+            bytes(body),
+        )
+        self._sock.sendall(msg)
+        while True:
+            reply = self._recv_message()
+            assert reply is not None, "D-Bus disconnected waiting for RequestName reply"
+            if reply["type"] == 2 and reply["headers"].get(5) == req_serial:
+                code = struct.unpack(reply["endian"] + "I", reply["body"][:4])[0]
+                assert code == 1, f"failed to claim org.freedesktop.FileManager1: code={code}"
+                break
+
+    @classmethod
+    def _parse_show_items_body(cls, endian, body):
+        arr_len = struct.unpack(endian + "I", body[0:4])[0]
+        pos = 4
+        end = 4 + arr_len
+        uris = []
+        while pos < end:
+            pos = cls._align(pos, 4)
+            slen = struct.unpack(endian + "I", body[pos : pos + 4])[0]
+            pos += 4
+            uris.append(body[pos : pos + slen].decode("utf-8"))
+            pos += slen + 1
+        startup_id = ""
+        pos = cls._align(pos, 4)
+        if pos + 4 <= len(body):
+            slen = struct.unpack(endian + "I", body[pos : pos + 4])[0]
+            pos += 4
+            startup_id = body[pos : pos + slen].decode("utf-8")
+        return uris, startup_id
+
+    def _serve(self):
+        while not self._closed:
+            try:
+                msg = self._recv_message()
+            except OSError:
+                break
+            if msg is None:
+                break
+            if msg["type"] != 1:
+                continue
+            headers = msg["headers"]
+            member = headers.get(3)
+            sender = headers.get(7)
+            reply_fields = [(5, "u", msg["serial"])]
+            if sender:
+                reply_fields.append((6, "s", sender))
+            if member in ("ShowItems", "ShowFolders"):
+                uris, startup_id = self._parse_show_items_body(msg["endian"], msg["body"])
+                with self._lock:
+                    self.calls.append({"method": member, "uris": uris, "startup_id": startup_id})
+                _, reply = self._build_message(2, reply_fields)
+                try:
+                    self._sock.sendall(reply)
+                except OSError:
+                    break
+            elif member == "Ping":
+                _, reply = self._build_message(2, reply_fields)
+                try:
+                    self._sock.sendall(reply)
+                except OSError:
+                    break
+            elif member == "Introspect":
+                xml = (
+                    '<node><interface name="org.freedesktop.FileManager1">'
+                    '<method name="ShowItems"><arg type="as" direction="in"/><arg type="s" direction="in"/></method>'
+                    '<method name="ShowFolders"><arg type="as" direction="in"/><arg type="s" direction="in"/></method>'
+                    '</interface></node>'
+                )
+                body = bytearray()
+                self._pack_string(body, xml)
+                reply_fields.append((8, "g", "s"))
+                _, reply = self._build_message(2, reply_fields, bytes(body))
+                try:
+                    self._sock.sendall(reply)
+                except OSError:
+                    break
+
+    def snapshot(self):
+        with self._lock:
+            return list(self.calls)
+
+    def clear(self):
+        with self._lock:
+            self.calls.clear()
+
+    def close(self):
+        self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+
 class Desktop:
-    def __init__(self, root, scheme, output, fallback=False, handoff=False, preview=False, reuse_root=False, lang="zh"):
+    def __init__(self, root, scheme, output, fallback=False, handoff=False, preview=False, reuse_root=False, lang="zh", mock_file_manager=False):
         self.root = root
         self.output = output
+        self.file_manager = MockFileManager1() if mock_file_manager else None
         if reuse_root:
             self.reports = root / "area/reports"
             self.config = root / "config.toml"
@@ -642,6 +938,9 @@ class Desktop:
             assert not Path(f"/proc/{pid}").exists(), pid
 
     def close(self):
+        if self.file_manager is not None:
+            self.file_manager.close()
+            self.file_manager = None
         if self.proc.poll() is None:
             self.proc.terminate()
             self.proc.wait(timeout=8)
@@ -1299,6 +1598,16 @@ def run(desktop, scheme):
     )
     source.write_text(original, encoding="utf-8")
     time.sleep(0.9)
+    # File-mode reveal in file manager button (right-pane header, left of external editor button).
+    if desktop.file_manager is not None:
+        desktop.file_manager.clear()
+        expected_file_uri = source.resolve().as_uri()
+        click(1098, 26)
+        file_reveal = wait(
+            lambda: next((c for c in desktop.file_manager.snapshot() if expected_file_uri in c["uris"]), None),
+            f"right-pane File Manager reveal (file mode) did not send {expected_file_uri}",
+        )
+        assert file_reveal["method"] == "ShowItems", file_reveal
     click(1130, 26)
     target = desktop.root / "external-argv"
     wait(lambda: target.exists() and target.read_text() == str(source), "external editor argv differed")
@@ -1324,6 +1633,20 @@ def run(desktop, scheme):
     source.write_text(original, encoding="utf-8")
     time.sleep(0.8)
     click(956, 26)  # Back to file tree
+    # Directory-browse-mode reveal in file manager button (right-pane header, left of right toggle).
+    if desktop.file_manager is not None:
+        desktop.file_manager.clear()
+        expected_dir_uri = (desktop.root / "area").resolve().as_uri()
+        click(1130, 26)
+        dir_reveal = wait(
+            lambda: next((c for c in desktop.file_manager.snapshot() if expected_dir_uri in c["uris"]), None),
+            f"right-pane File Manager reveal (directory mode) did not send {expected_dir_uri}",
+        )
+        assert dir_reveal["method"] == "ShowItems", dir_reveal
+        print(
+            f"{scheme}: right-pane File Manager reveal verified for file ({source.name}) and workspace dir (area)",
+            flush=True,
+        )
     # Right-click 01-preview.md in right-pane directory tree -> capture native context menu.
     desktop.right_click(1020, 173)
     time.sleep(0.35)
@@ -1474,12 +1797,13 @@ def run(desktop, scheme):
         desktop.click_in(swid, 88, 110)
         desktop.capture_settings(swid, "settings-workspaces-light.png")
 
-        # Tools tab: capture, probe `codex-mock` available models, quick-add discovered `omp`, inspect detail + catalog
+        # Tools tab: capture, scroll to collapsed Available Models card, probe `codex-mock`, quick-add `omp`
         desktop.click_in(swid, 88, 148)
         time.sleep(0.35)
         desktop.capture_settings(swid, "settings-engines-light.png")
         desktop.click_in(swid, 420, 198)  # Select `codex-mock` (2nd configured tool)
         desktop.scroll_in(swid, 520, 420, clicks=12)
+        desktop.capture_settings(swid, "settings-engines-catalog-collapsed-light.png")
         desktop.click_in(swid, 745, 535)  # Click '探测可用模型' on Available Models card
         time.sleep(1.0)
         desktop.scroll_in(swid, 520, 420, clicks=6)
@@ -1490,7 +1814,7 @@ def run(desktop, scheme):
         desktop.click_in(swid, 776, 372)  # Quick-add `Oh My Pi` (`omp`) from discovered local CLIs
         time.sleep(0.35)
 
-        # Routing tab: select `general`, enter custom description, verify quick-pick popover
+        # Routing tab: select `general` for custom description, then `verify_cross` for model + thought quick-pick
         desktop.click_in(swid, 88, 186)
         time.sleep(0.3)
         desktop.click_in(swid, 280, 195)  # Select `general`
@@ -1499,6 +1823,18 @@ def run(desktop, scheme):
         desktop.type("Daily dev route")
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-light.png")
+
+        desktop.click_in(swid, 280, 530)  # Select `verify_cross` (Verification section)
+        time.sleep(0.25)
+        desktop.click_in(swid, 618, 242)  # Open Model quick-pick popover
+        time.sleep(0.3)
+        desktop.capture_settings(swid, "settings-routing-quickpick-light.png", include_popups=True)
+        desktop.click_in(swid, 580, 385)  # Pick `review-pro`
+        time.sleep(0.25)
+        desktop.click_in(swid, 726, 242)  # Open Thought level quick-pick popover
+        time.sleep(0.3)
+        desktop.click_in(swid, 680, 422)  # Pick `xhigh` (model-specific to `review-pro`)
+        time.sleep(0.25)
 
         desktop.click_in(swid, 830, 614)  # Save (auto-closes independent settings window)
         desktop.wait_settings_closed()
@@ -1516,7 +1852,14 @@ def run(desktop, scheme):
         assert settings["engines"]["omp"]["protocol"] == "acp"
         assert settings["engines"]["acp-mock"]["default_family"] == "sample"
         assert settings.get("profile_descriptions", {}).get("general") == "Daily dev route", settings
-        print("light: independent 4-tab settings, model probe, discovered CLI add, routing description, and joint atomic save passed", flush=True)
+        verify_cand = settings["profiles"]["verify_cross"][0]
+        assert verify_cand.get("model") == "review-pro", settings["profiles"]["verify_cross"]
+        assert verify_cand.get("thought_level") == "xhigh", settings["profiles"]["verify_cross"]
+        print(
+            "light: independent 4-tab settings, model probe, discovered CLI add, routing description, "
+            "quick-pick persistence (verify_cross -> review-pro / xhigh), and joint atomic save passed",
+            flush=True,
+        )
 
         # Verify hot-refreshed New Session dialog immediately offers newly added `omp` (index 3) without restart!
         before_omp = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L1")}
@@ -1588,6 +1931,7 @@ def run(desktop, scheme):
         desktop.capture_settings(swid, "settings-engines-dark.png")
         desktop.click_in(swid, 420, 198)  # Select `codex-mock`
         desktop.scroll_in(swid, 520, 420, clicks=12)
+        desktop.capture_settings(swid, "settings-engines-catalog-collapsed-dark.png")
         desktop.click_in(swid, 745, 535)  # Probe available models
         time.sleep(1.0)
         desktop.scroll_in(swid, 520, 420, clicks=6)
@@ -1636,6 +1980,7 @@ def run_settings_only(desktop, scheme):
     desktop.capture_settings(swid, f"settings-engines-{scheme}.png")
     desktop.click_in(swid, 420, 198)  # Select `codex-mock`
     desktop.scroll_in(swid, 520, 420, clicks=12)
+    desktop.capture_settings(swid, f"settings-engines-catalog-collapsed-{scheme}.png")
     desktop.click_in(swid, 745, 535)  # Probe available models
     time.sleep(1.0)
     desktop.scroll_in(swid, 520, 420, clicks=6)
@@ -1653,6 +1998,17 @@ def run_settings_only(desktop, scheme):
         desktop.type("Daily dev route")
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-light.png")
+        desktop.click_in(swid, 280, 530)  # Select `verify_cross`
+        time.sleep(0.25)
+        desktop.click_in(swid, 618, 242)  # Open Model quick-pick popover
+        time.sleep(0.3)
+        desktop.capture_settings(swid, "settings-routing-quickpick-light.png", include_popups=True)
+        desktop.click_in(swid, 580, 385)  # Pick `review-pro`
+        time.sleep(0.25)
+        desktop.click_in(swid, 726, 242)  # Open Thought level quick-pick popover
+        time.sleep(0.3)
+        desktop.click_in(swid, 680, 422)  # Pick `xhigh`
+        time.sleep(0.25)
         desktop.click_in(swid, 830, 614)
         desktop.wait_settings_closed()
         wait(
@@ -1667,6 +2023,9 @@ def run_settings_only(desktop, scheme):
         assert settings["engines"]["omp"]["program"] == "omp"
         assert settings["engines"]["acp-mock"]["default_family"] == "sample"
         assert settings.get("profile_descriptions", {}).get("general") == "Daily dev route", settings
+        verify_cand = settings["profiles"]["verify_cross"][0]
+        assert verify_cand.get("model") == "review-pro", settings["profiles"]["verify_cross"]
+        assert verify_cand.get("thought_level") == "xhigh", settings["profiles"]["verify_cross"]
         before_omp = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L1")}
         click(250, 108)
         click(640, 325)
@@ -1715,6 +2074,16 @@ def run_english(desktop, scheme):
 
     click(45, 775)
     swid = desktop.wait_settings_window()
+    # Tools tab: probe `codex-mock` and capture English model catalog.
+    desktop.click_in(swid, 88, 148)
+    time.sleep(0.35)
+    desktop.click_in(swid, 420, 198)  # Select `codex-mock`
+    desktop.scroll_in(swid, 520, 420, clicks=12)
+    desktop.click_in(swid, 745, 535)  # Probe Available Models
+    time.sleep(1.0)
+    desktop.scroll_in(swid, 520, 420, clicks=6)
+    desktop.capture_settings(swid, f"english-settings-tools-{scheme}.png")
+
     desktop.click_in(swid, 88, 186)
     time.sleep(0.3)
     desktop.click_in(swid, 280, 195)
@@ -1795,7 +2164,7 @@ def main():
                 run_chat_v2(Path(root), scheme, args.output)
         for scheme in ("light", "dark"):
             with tempfile.TemporaryDirectory() as root:
-                desktop = Desktop(Path(root), scheme, args.output)
+                desktop = Desktop(Path(root), scheme, args.output, mock_file_manager=True)
                 try:
                     run(desktop, scheme)
                 finally:

@@ -907,6 +907,46 @@ impl Editor {
     }
 
     fn reveal_in_file_manager(self: &Rc<Self>, path: PathBuf, is_dir: bool) {
+        let uri = gio::File::for_path(&path).uri().to_string();
+        gio::bus_get(
+            gio::BusType::Session,
+            gio::Cancellable::NONE,
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |bus_res| match bus_res {
+                    Ok(connection) => {
+                        let params = (vec![uri.as_str()], "").to_variant();
+                        connection.call(
+                            Some("org.freedesktop.FileManager1"),
+                            "/org/freedesktop/FileManager1",
+                            "org.freedesktop.FileManager1",
+                            "ShowItems",
+                            Some(&params),
+                            None,
+                            gio::DBusCallFlags::NONE,
+                            5_000,
+                            gio::Cancellable::NONE,
+                            glib::clone!(
+                                #[weak]
+                                this,
+                                move |call_res| {
+                                    if call_res.is_err() {
+                                        this.reveal_with_file_launcher(path, is_dir);
+                                    }
+                                }
+                            ),
+                        );
+                    }
+                    Err(_) => {
+                        this.reveal_with_file_launcher(path, is_dir);
+                    }
+                }
+            ),
+        );
+    }
+
+    fn reveal_with_file_launcher(self: &Rc<Self>, path: PathBuf, is_dir: bool) {
         let parent_win = self.window.root().and_downcast::<gtk4::Window>();
         let fallback_dir = if is_dir {
             path.clone()
