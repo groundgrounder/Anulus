@@ -97,14 +97,51 @@ impl SessionStage {
         self.sessions.borrow_mut().insert(id, view);
     }
 
-    pub fn flush_and_remove_session_view(&self, worker: &Worker, id: &str) {
+    pub fn flush_session_view<F>(&self, worker: &Worker, id: &str, only_if_dirty: bool, on_done: F)
+    where
+        F: FnOnce(Result<(), String>) + 'static,
+    {
+        let Some(view) = self.sessions.borrow().get(id).cloned() else {
+            on_done(Ok(()));
+            return;
+        };
+        let payload = if only_if_dirty {
+            if view.has_dirty_transcript() {
+                view.transcript_save_payload()
+            } else {
+                None
+            }
+        } else {
+            view.take_teardown_transcript_payload()
+        };
+        let Some((flush_id, version, json)) = payload else {
+            on_done(Ok(()));
+            return;
+        };
+        let weak = Rc::downgrade(&view);
+        worker.call::<crate::worker::Outcome<Option<bool>>>(
+            move |state| state.save_session_transcript_bounded(&flush_id, &json),
+            move |result| match result {
+                Ok(Some(_truncated)) => {
+                    if let Some(view) = weak.upgrade() {
+                        view.mark_transcript_saved(version);
+                    }
+                    on_done(Ok(()));
+                }
+                Ok(None) => on_done(Ok(())),
+                Err(error) => {
+                    if let Some(view) = weak.upgrade() {
+                        view.handle_transcript_save_error(&error);
+                    }
+                    on_done(Err(error));
+                }
+            },
+        );
+    }
+
+    pub fn remove_session_view(&self, id: &str) {
         if let Some(old) = self.sessions.borrow_mut().remove(id) {
             let was_visible = self.stack.visible_child_name().as_deref() == Some(id);
-            if let Some((flush_id, _version, json)) = old.take_teardown_transcript_payload() {
-                worker.post(move |state| {
-                    let _ = state.save_session_transcript_bounded(&flush_id, &json);
-                });
-            }
             old.teardown_resources();
             self.stack.remove(&old.widget);
             if was_visible {

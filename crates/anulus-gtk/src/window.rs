@@ -38,6 +38,12 @@ struct SessionLaunchMeta {
     permission_mode: Option<ProtocolPermissionMode>,
 }
 
+enum RestartPrep {
+    Resume(SessionHistoryEntry),
+    Reopen,
+    Rejected(Key),
+}
+
 #[derive(Clone)]
 struct RestartRequestSpec {
     role: Role,
@@ -1236,8 +1242,18 @@ impl Window {
             label,
             permission_mode,
         };
+        let engine_forbids_resume = live_overview
+            .as_ref()
+            .and_then(|s| s.protocol.capabilities.as_ref())
+            .is_some_and(|cap| !cap.load_session && !cap.resume_session);
         let session_id = entry.session_id.clone();
-        self.restart_session(session_id, spec, Some(entry), true, thought_level);
+        self.restart_session(
+            session_id,
+            spec,
+            external_id,
+            engine_forbids_resume,
+            thought_level,
+        );
     }
 
     fn refresh(self: &Rc<Self>) {
@@ -1528,12 +1544,16 @@ impl Window {
             .as_ref()
             .and_then(|pref| nonblank_owned(pref.thought_level_id.as_deref()))
             .or_else(|| live_thought.clone());
+        let memory_external_id = target
+            .external_id
+            .as_ref()
+            .and_then(|ext| nonblank_owned(Some(ext.0.as_str())))
+            .or_else(|| nonblank_owned(session.protocol.engine_session_id.as_deref()));
         let engine_forbids_resume = session
             .protocol
             .capabilities
             .as_ref()
             .is_some_and(|cap| !cap.load_session && !cap.resume_session);
-        let may_resume = target.can_resume || !engine_forbids_resume;
 
         let spec = RestartRequestSpec {
             role: session.role,
@@ -1546,7 +1566,13 @@ impl Window {
             label: session.label.clone(),
             permission_mode,
         };
-        self.restart_session(target.session_id, spec, None, may_resume, live_thought);
+        self.restart_session(
+            target.session_id,
+            spec,
+            memory_external_id,
+            engine_forbids_resume,
+            live_thought,
+        );
     }
 
     fn resume_session(
@@ -1568,8 +1594,8 @@ impl Window {
         self: &Rc<Self>,
         session_id: String,
         base_spec: RestartRequestSpec,
-        history: Option<SessionHistoryEntry>,
-        may_resume: bool,
+        memory_external_id: Option<String>,
+        engine_forbids_resume: bool,
         live_thought: Option<String>,
     ) {
         if self.closing.get()
@@ -1585,27 +1611,44 @@ impl Window {
         let workspace_for_lookup = base_spec.workspace.clone();
         let lookup_id = session_id.clone();
 
-        self.worker.call::<Outcome<(Option<SessionHistoryEntry>, bool)>>(
+        self.worker.call::<Outcome<RestartPrep>>(
             move |state| {
                 let host = state.host()?;
-                let saved = if let Some(entry) = history {
-                    Some(entry)
-                } else if may_resume {
-                    host.list_session_history(Some(&workspace_for_lookup))
-                        .map_err(|error| state.error(error))?
-                        .into_iter()
-                        .find(|entry| entry.session_id == lookup_id)
-                } else {
-                    None
-                };
-                let recoverable = saved
+                let protocol = host.session_protocol(&lookup_id);
+                let protocol_external_id = protocol
                     .as_ref()
-                    .and_then(|entry| entry.external_session_id.as_deref())
-                    .map(str::trim)
-                    .is_some_and(|value| !value.is_empty());
-                close_for_resume_with_timeout(host, &lookup_id, RESTART_TIMEOUT)
-                    .map_err(|error| state.error(error))?;
-                Ok((saved, recoverable))
+                    .and_then(|proto| nonblank_owned(proto.engine_session_id.as_deref()));
+                let protocol_forbids_resume = protocol
+                    .as_ref()
+                    .and_then(|proto| proto.capabilities.as_ref())
+                    .is_some_and(|cap| !cap.load_session && !cap.resume_session);
+                let effective_forbids_resume = engine_forbids_resume || protocol_forbids_resume;
+
+                let saved = host
+                    .list_session_history(Some(&workspace_for_lookup))
+                    .map_err(|error| state.error(error))?
+                    .into_iter()
+                    .find(|entry| entry.session_id == lookup_id);
+                let history_external_id = saved
+                    .as_ref()
+                    .and_then(|entry| nonblank_owned(entry.external_session_id.as_deref()));
+                let known_external_id = memory_external_id
+                    .or(protocol_external_id)
+                    .or_else(|| history_external_id.clone());
+
+                if known_external_id.is_none() {
+                    return Ok(RestartPrep::Reopen);
+                }
+                if effective_forbids_resume {
+                    return Ok(RestartPrep::Rejected(Key::ChatErrResumeUnavailable));
+                }
+                match (saved, history_external_id) {
+                    (Some(entry), Some(_)) => Ok(RestartPrep::Resume(entry)),
+                    (Some(_), None) => {
+                        Ok(RestartPrep::Rejected(Key::ChatHistoryResumeNoExternalError))
+                    }
+                    (None, _) => Ok(RestartPrep::Rejected(Key::ChatErrResumeUnavailable)),
+                }
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -1615,7 +1658,7 @@ impl Window {
                         this.restarting_sessions.borrow_mut().remove(&session_id);
                         return;
                     }
-                    let (saved, recoverable) = match prep_result {
+                    let prep = match prep_result {
                         Ok(prepared) => prepared,
                         Err(error) => {
                             this.restarting_sessions.borrow_mut().remove(&session_id);
@@ -1625,171 +1668,280 @@ impl Window {
                         }
                     };
 
-                    if let Some(entry) = saved.as_ref().filter(|_| recoverable) {
-                        let missing_engine = this
-                            .choices
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|choices| !choices.engines.iter().any(|e| e == &entry.engine));
-                        if missing_engine {
+                    let (recoverable, next_spec, next_meta) = match prep {
+                        RestartPrep::Rejected(error_key) => {
                             this.restarting_sessions.borrow_mut().remove(&session_id);
-                            alert(
-                                &this.widget,
-                                Key::ChatHistoryResumeMissingEngineError,
-                                Some(&entry.engine),
-                            );
+                            alert(&this.widget, error_key, None);
                             this.refresh();
                             return;
                         }
-                    }
-
-                    // Flush and tear down the old view synchronously on the main thread
-                    // (posting any dirty transcript save onto the FIFO worker before restart)
-                    // so its teardown can never race with or overwrite the restarted session.
-                    this.stage
-                        .flush_and_remove_session_view(&this.worker, &session_id);
-
-                    let (next_spec, next_meta) = if let Some(entry) = saved.filter(|_| recoverable) {
-                        let model = inherited_session_pref
-                            .as_ref()
-                            .and_then(|pref| nonblank_owned(pref.model_id.as_deref()))
-                            .or_else(|| nonblank_owned(entry.model.as_deref()))
-                            .or_else(|| nonblank_owned(base_spec.model.as_deref()));
-                        let thought_level = inherited_session_pref
-                            .as_ref()
-                            .and_then(|pref| nonblank_owned(pref.thought_level_id.as_deref()))
-                            .or_else(|| live_thought.clone())
-                            .or_else(|| nonblank_owned(base_spec.thought_level.as_deref()));
-                        let label = entry
-                            .label
-                            .clone()
-                            .or_else(|| nonblank_owned(Some(entry.title.as_str())))
-                            .or_else(|| base_spec.label.clone());
-                        let spec = RestartRequestSpec {
-                            role: entry.role,
-                            workspace: entry.workspace,
-                            profile: base_spec.profile.clone(),
-                            engine: entry.engine,
-                            model,
-                            thought_level,
-                            proxy_override: base_spec.proxy_override.clone(),
-                            label,
-                            permission_mode: base_spec.permission_mode,
-                        };
-                        let meta = SessionLaunchMeta {
-                            profile: spec.profile.clone(),
-                            proxy_override: spec.proxy_override.clone(),
-                            permission_mode: spec.permission_mode,
-                        };
-                        (spec, meta)
-                    } else {
-                        let meta = SessionLaunchMeta {
-                            profile: base_spec.profile.clone(),
-                            proxy_override: base_spec.proxy_override.clone(),
-                            permission_mode: base_spec.permission_mode,
-                        };
-                        (base_spec, meta)
+                        RestartPrep::Resume(entry) => {
+                            let missing_engine = this.choices.borrow().as_ref().is_some_and(
+                                |choices| !choices.engines.iter().any(|e| e == &entry.engine),
+                            );
+                            if missing_engine {
+                                this.restarting_sessions.borrow_mut().remove(&session_id);
+                                alert(
+                                    &this.widget,
+                                    Key::ChatHistoryResumeMissingEngineError,
+                                    Some(&entry.engine),
+                                );
+                                this.refresh();
+                                return;
+                            }
+                            let model = inherited_session_pref
+                                .as_ref()
+                                .and_then(|pref| nonblank_owned(pref.model_id.as_deref()))
+                                .or_else(|| nonblank_owned(entry.model.as_deref()))
+                                .or_else(|| nonblank_owned(base_spec.model.as_deref()));
+                            let thought_level = inherited_session_pref
+                                .as_ref()
+                                .and_then(|pref| nonblank_owned(pref.thought_level_id.as_deref()))
+                                .or_else(|| live_thought.clone())
+                                .or_else(|| nonblank_owned(base_spec.thought_level.as_deref()));
+                            let label = entry
+                                .label
+                                .clone()
+                                .or_else(|| nonblank_owned(Some(entry.title.as_str())))
+                                .or_else(|| base_spec.label.clone());
+                            let spec = RestartRequestSpec {
+                                role: entry.role,
+                                workspace: entry.workspace,
+                                profile: base_spec.profile.clone(),
+                                engine: entry.engine,
+                                model,
+                                thought_level,
+                                proxy_override: base_spec.proxy_override.clone(),
+                                label,
+                                permission_mode: base_spec.permission_mode,
+                            };
+                            let meta = SessionLaunchMeta {
+                                profile: spec.profile.clone(),
+                                proxy_override: spec.proxy_override.clone(),
+                                permission_mode: spec.permission_mode,
+                            };
+                            (true, spec, meta)
+                        }
+                        RestartPrep::Reopen => {
+                            let meta = SessionLaunchMeta {
+                                profile: base_spec.profile.clone(),
+                                proxy_override: base_spec.proxy_override.clone(),
+                                permission_mode: base_spec.permission_mode,
+                            };
+                            (false, base_spec, meta)
+                        }
                     };
 
-                    let worker_spec = next_spec.clone();
-                    let restart_id = session_id.clone();
-                    this.worker.call::<Outcome<String>>(
-                        move |state| {
-                            state.refresh_inherited_proxy_env()?;
-                            let host = state.host()?;
-                            if recoverable {
-                                resume_after_exit_with_timeout(
-                                    host,
-                                    &restart_id,
-                                    || worker_spec.build_request(),
-                                    RESTART_TIMEOUT,
-                                )
-                                .map_err(|error| state.error(error))
-                            } else {
-                                host.open_session(worker_spec.build_request())
-                                    .map_err(|error| state.error(error))
-                            }
-                        },
+                    // Flush dirty/pending transcript via worker.call and verify it succeeds
+                    // BEFORE closing the session, removing the old view, or launching a new engine.
+                    let pre_flush_id = session_id.clone();
+                    this.stage.flush_session_view(
+                        &this.worker,
+                        &pre_flush_id,
+                        false,
                         glib::clone!(
                             #[weak]
                             this,
-                            move |result| {
-                                this.restarting_sessions.borrow_mut().remove(&session_id);
+                            move |flush_result| {
                                 if this.closing.get() {
+                                    this.restarting_sessions.borrow_mut().remove(&session_id);
                                     return;
                                 }
-                                match result {
-                                    Ok(next_id) => {
-                                        if let Some(pref) = inherited_session_pref.as_ref() {
-                                            if next_id != session_id
-                                                || this.ui_prefs.session_controls(&next_id).is_none()
-                                            {
-                                                this.ui_prefs.save_session_controls(
-                                                    &next_id,
-                                                    pref.model_id.as_deref(),
-                                                    pref.thought_level_id.as_deref(),
-                                                );
+                                if let Err(error) = flush_result {
+                                    this.restarting_sessions.borrow_mut().remove(&session_id);
+                                    alert(
+                                        &this.widget,
+                                        Key::ChatTranscriptSaveError,
+                                        Some(&error),
+                                    );
+                                    this.refresh();
+                                    return;
+                                }
+
+                                let close_id = session_id.clone();
+                                this.worker.call::<Outcome<()>>(
+                                    move |state| {
+                                        let host = state.host()?;
+                                        close_for_resume_with_timeout(
+                                            host,
+                                            &close_id,
+                                            RESTART_TIMEOUT,
+                                        )
+                                        .map_err(|error| state.error(error))
+                                    },
+                                    glib::clone!(
+                                        #[weak]
+                                        this,
+                                        move |close_result| {
+                                            if this.closing.get() {
+                                                this.restarting_sessions
+                                                    .borrow_mut()
+                                                    .remove(&session_id);
+                                                return;
                                             }
-                                        } else if let Some(thought) = live_thought.as_deref().or_else(
-                                            || {
-                                                inherited_engine_pref
-                                                    .as_ref()
-                                                    .and_then(|pref| pref.thought_level_id.as_deref())
-                                            },
-                                        ) {
-                                            if this.ui_prefs.session_controls(&next_id).is_none() {
-                                                let carry_model = next_spec
-                                                    .model
-                                                    .as_deref()
-                                                    .or_else(|| {
-                                                        (!recoverable)
-                                                            .then(|| {
-                                                                inherited_engine_pref
-                                                                    .as_ref()
-                                                                    .and_then(|pref| {
-                                                                        pref.model_id.as_deref()
-                                                                    })
-                                                            })
-                                                            .flatten()
-                                                    });
-                                                this.ui_prefs.save_session_controls(
-                                                    &next_id,
-                                                    carry_model,
-                                                    Some(thought),
+                                            if let Err(error) = close_result {
+                                                this.restarting_sessions
+                                                    .borrow_mut()
+                                                    .remove(&session_id);
+                                                alert(
+                                                    &this.widget,
+                                                    Key::StartError,
+                                                    Some(&error),
                                                 );
+                                                this.refresh();
+                                                return;
                                             }
-                                        } else if next_id != session_id
-                                            && let Some(model) = next_spec.model.as_deref()
-                                            && this.ui_prefs.session_controls(&next_id).is_none()
-                                        {
-                                            this.ui_prefs.save_session_controls(
-                                                &next_id,
-                                                Some(model),
-                                                None,
+
+                                            // Flush any final dirty delta emitted while the old session closed.
+                                            let post_flush_id = session_id.clone();
+                                            this.stage.flush_session_view(
+                                                &this.worker,
+                                                &post_flush_id,
+                                                true,
+                                                glib::clone!(
+                                                    #[weak]
+                                                    this,
+                                                    move |final_flush_result| {
+                                                        if this.closing.get() {
+                                                            this.restarting_sessions
+                                                                .borrow_mut()
+                                                                .remove(&session_id);
+                                                            return;
+                                                        }
+                                                        if let Err(error) = final_flush_result {
+                                                            this.restarting_sessions
+                                                                .borrow_mut()
+                                                                .remove(&session_id);
+                                                            alert(
+                                                                &this.widget,
+                                                                Key::ChatTranscriptSaveError,
+                                                                Some(&error),
+                                                            );
+                                                            this.refresh();
+                                                            return;
+                                                        }
+
+                                                        this.stage.remove_session_view(&session_id);
+                                                        this.launch_restarted_session(
+                                                            session_id,
+                                                            recoverable,
+                                                            next_spec,
+                                                            next_meta,
+                                                            inherited_session_pref,
+                                                            inherited_engine_pref,
+                                                            live_thought,
+                                                        );
+                                                    }
+                                                ),
                                             );
                                         }
-
-                                        if next_id != session_id {
-                                            this.launch_meta.borrow_mut().remove(&session_id);
-                                            this.resumed_sessions.borrow_mut().remove(&session_id);
-                                        }
-                                        this.launch_meta
-                                            .borrow_mut()
-                                            .insert(next_id.clone(), next_meta);
-                                        if recoverable {
-                                            this.resumed_sessions.borrow_mut().insert(next_id.clone());
-                                        }
-                                        *this.selecting.borrow_mut() = Some(next_id);
-                                        this.refresh();
-                                    }
-                                    Err(error) => {
-                                        alert(&this.widget, Key::StartError, Some(&error));
-                                        this.refresh();
-                                    }
-                                }
+                                    ),
+                                );
                             }
                         ),
                     );
+                }
+            ),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_restarted_session(
+        self: &Rc<Self>,
+        session_id: String,
+        recoverable: bool,
+        next_spec: RestartRequestSpec,
+        next_meta: SessionLaunchMeta,
+        inherited_session_pref: Option<crate::prefs::EngineControlPref>,
+        inherited_engine_pref: Option<crate::prefs::EngineControlPref>,
+        live_thought: Option<String>,
+    ) {
+        let worker_spec = next_spec.clone();
+        let restart_id = session_id.clone();
+        self.worker.call::<Outcome<String>>(
+            move |state| {
+                state.refresh_inherited_proxy_env()?;
+                let host = state.host()?;
+                if recoverable {
+                    resume_after_exit_with_timeout(
+                        host,
+                        &restart_id,
+                        || worker_spec.build_request(),
+                        RESTART_TIMEOUT,
+                    )
+                    .map_err(|error| state.error(error))
+                } else {
+                    host.open_session(worker_spec.build_request())
+                        .map_err(|error| state.error(error))
+                }
+            },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    this.restarting_sessions.borrow_mut().remove(&session_id);
+                    if this.closing.get() {
+                        return;
+                    }
+                    match result {
+                        Ok(next_id) => {
+                            if let Some(pref) = inherited_session_pref.as_ref() {
+                                if next_id != session_id
+                                    || this.ui_prefs.session_controls(&next_id).is_none()
+                                {
+                                    this.ui_prefs.save_session_controls(
+                                        &next_id,
+                                        pref.model_id.as_deref(),
+                                        pref.thought_level_id.as_deref(),
+                                    );
+                                }
+                            } else if let Some(thought) = live_thought.as_deref().or_else(|| {
+                                inherited_engine_pref
+                                    .as_ref()
+                                    .and_then(|pref| pref.thought_level_id.as_deref())
+                            }) {
+                                if this.ui_prefs.session_controls(&next_id).is_none() {
+                                    let carry_model = next_spec.model.as_deref().or_else(|| {
+                                        (!recoverable)
+                                            .then(|| {
+                                                inherited_engine_pref
+                                                    .as_ref()
+                                                    .and_then(|pref| pref.model_id.as_deref())
+                                            })
+                                            .flatten()
+                                    });
+                                    this.ui_prefs.save_session_controls(
+                                        &next_id,
+                                        carry_model,
+                                        Some(thought),
+                                    );
+                                }
+                            } else if next_id != session_id
+                                && let Some(model) = next_spec.model.as_deref()
+                                && this.ui_prefs.session_controls(&next_id).is_none()
+                            {
+                                this.ui_prefs
+                                    .save_session_controls(&next_id, Some(model), None);
+                            }
+
+                            if next_id != session_id {
+                                this.launch_meta.borrow_mut().remove(&session_id);
+                                this.resumed_sessions.borrow_mut().remove(&session_id);
+                            }
+                            this.launch_meta
+                                .borrow_mut()
+                                .insert(next_id.clone(), next_meta);
+                            if recoverable {
+                                this.resumed_sessions.borrow_mut().insert(next_id.clone());
+                            }
+                            *this.selecting.borrow_mut() = Some(next_id);
+                            this.refresh();
+                        }
+                        Err(error) => {
+                            alert(&this.widget, Key::StartError, Some(&error));
+                            this.refresh();
+                        }
+                    }
                 }
             ),
         );
