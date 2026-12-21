@@ -19,15 +19,15 @@ else
   destination="$repo_root/build/Anulus.app/Contents/Resources"
 fi
 
-cd "$repo_root"
-mkdir -p "$destination" build/app-icon
+mkdir -p "$destination" "$repo_root/build/app-icon"
+destination="$(cd "$destination" && pwd)"
 
-xcrun actool apps/macos/Resources/AppIcon/Anulus.icon \
+xcrun actool "$repo_root/apps/macos/Resources/AppIcon/Anulus.icon" \
   --compile "$destination" \
   --platform macosx \
   --minimum-deployment-target 26.0 \
   --app-icon Anulus \
-  --output-partial-info-plist build/app-icon/Info.plist \
+  --output-partial-info-plist "$repo_root/build/app-icon/Info.plist" \
   --warnings \
   --errors \
   --output-format human-readable-text
