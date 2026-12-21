@@ -578,12 +578,30 @@ resources! {
     SettingsRoutePickThoughtTooltip => ("选择思考档位", "Choose Thought Level"),
     SettingsRouteExecutionHint => ("默认选用首位有效候选；留空时使用工具默认值。", "Uses the first valid candidate. Leave fields blank to use tool defaults."),
     SettingsRouteVerificationHint => ("按顺序选择首个与执行模型不同家族的候选；留空时使用工具默认值。", "Selects the first candidate from a different model family in order. Leave fields blank to use tool defaults."),
-    SettingsRouteDescFast => ("轻量任务", "Quick, lightweight tasks"),
-    SettingsRouteDescGeneral => ("通用任务", "General tasks"),
-    SettingsRouteDescCode => ("代码工程", "Code and engineering"),
-    SettingsRouteDescWriting => ("文稿编辑", "Writing and editing"),
-    SettingsRouteDescAnalysis => ("深度分析", "Architecture, root-cause diagnosis, and auditing"),
-    SettingsRouteDescVerify => ("独立验收", "Independent verification"),
+    SettingsRouteDescFast => (
+        "1–4 文件小改动、文案配置、定向返工与轻量杂务",
+        "Small localized tasks (1-4 files, copy/config tweaks, targeted reworks, quick chores)"
+    ),
+    SettingsRouteDescGeneral => (
+        "多模态核查、非代码或跨领域事务、跨区交接与兜底",
+        "Multimodal checks, non-code/cross-domain tasks, handoffs, and system fallback"
+    ),
+    SettingsRouteDescCode => (
+        "跨文件功能实现、模块重构、复杂调试与完整测试回归",
+        "Multi-file feature implementation, refactoring, complex debugging, and full test suites"
+    ),
+    SettingsRouteDescWriting => (
+        "长文起草、方案文档、编辑与文风润色",
+        "Long-form drafting, documentation, editing, and prose polish"
+    ),
+    SettingsRouteDescAnalysis => (
+        "架构设计、根因定位、只读审计与深度分析（不用于常规写代码）",
+        "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)"
+    ),
+    SettingsRouteDescVerify => (
+        "独立异构只读验收",
+        "Independent heterogeneous read-only verification"
+    ),
     SettingsRouteIdError => ("档位标识仅允许字母、数字、点、下划线或连字符。", "Profile ID may only use letters, digits, dots, underscores, or hyphens."),
     SettingsRouteDuplicateError => ("存在重复的档位标识，请使用唯一名称。", "Duplicate profile ID. Use a unique name."),
     SettingsRouteEmptyError => ("自定义档位至少需要一个候选，请添加候选或删除该档位。", "Custom profiles require at least one candidate. Add one or remove the profile."),

@@ -61,12 +61,14 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 | `profile` | 默认适用场景 |
 |---|---|
-| `fast` | 范围小、规则清晰、自动化检查齐全的任务 |
-| `general` | 常规开发、交互调试、多模态与实机核验 |
-| `code` | 代码实现、调试重构与自动化测试 |
-| `writing` | 创作、长文编辑与文风打磨 |
-| `analysis` | 架构设计、复杂根因定位、只读审计与跨模块研判 |
+| `fast` | 局部小改动（1–4 文件、文案/配置调整、定向小返工、轻量杂务） |
+| `general` | 多模态核查、非代码/跨领域事务、跨区 Handoff 与系统兜底 |
+| `code` | 跨文件功能实现、模块重构、复杂调试与完整测试回归 |
+| `writing` | 长文起草、方案文档、编辑与文风润色 |
+| `analysis` | 架构设计、根因定位、只读审计与深度分析（不用于常规写代码） |
 | `verify` | 独立异构只读验收 |
+
+默认选型边界遵循“能用轻档不用重档”：范围清晰的局部小改动与明确差距的小返工且本机配置了 `fast` 时优先派 `fast`；跨文件工程实现与完整测试回归用 `code`；`analysis` 仅用于架构、根因定位、只读审计与深度分析，不用于常规写代码；`general` 归位多模态核查、非代码/跨领域事务、跨区 Handoff 与未归类兜底。实际派发仍以 `anulus_status` 返回的本机 `available_stacks` 与 `profile_descriptions` 为准。
 
 宿主先查找同名配置。执行画像兼容 `fast` ↔ `cheap`、`general` ↔ `default`、`code` ↔ `code_strict`，以及 `analysis` ↔ `deep` ↔ `hardcore`。三种分析名称缺配时依次尝试另外两种名称、`general` 与 `default`。其他已知执行画像缺配时尝试 `general`，再尝试 `default`。L2 依据 `anulus_status` 返回的 `available_stacks` 与 `profile_descriptions` 选路。
 

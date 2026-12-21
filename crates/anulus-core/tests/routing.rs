@@ -364,24 +364,27 @@ fn builtin_and_effective_profile_descriptions_resolve_defaults_and_overrides() {
     for (id, expected) in [
         (
             "fast",
-            "Small, well-scoped tasks with clear rules and automated checks",
+            "Small localized tasks (1-4 files, copy/config tweaks, targeted reworks, quick chores)",
         ),
         (
             "general",
-            "Routine development, interactive debugging, and multimodal checks",
+            "Multimodal checks, non-code/cross-domain tasks, handoffs, and system fallback",
         ),
         (
             "code",
-            "Implementation, debugging, refactoring, and automated testing",
+            "Multi-file feature implementation, refactoring, complex debugging, and full test suites",
         ),
-        ("writing", "Long-form drafting, editing, and prose polish"),
+        (
+            "writing",
+            "Long-form drafting, documentation, editing, and prose polish",
+        ),
         (
             "analysis",
-            "Architecture design, root-cause diagnosis, auditing, and cross-module analysis",
+            "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)",
         ),
         (
             "deep",
-            "Architecture design, root-cause diagnosis, auditing, and cross-module analysis",
+            "Architecture design, root-cause diagnosis, read-only auditing, and deep analysis (not routine coding)",
         ),
         ("verify", "Independent heterogeneous read-only verification"),
     ] {
