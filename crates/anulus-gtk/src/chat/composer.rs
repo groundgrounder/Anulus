@@ -154,7 +154,7 @@ impl ChatComposer {
         let input_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(26)
+            .min_content_height(24)
             .max_content_height(132)
             .propagate_natural_height(true)
             .hexpand(true)

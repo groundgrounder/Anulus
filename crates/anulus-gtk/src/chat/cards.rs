@@ -7,7 +7,7 @@ use crate::{
     location::{self, Location},
     markdown::{
         self, MarkdownCallbacks, MarkdownSurface, RenderOptions, RenderStyle,
-        theme::MarkdownPalette,
+        theme::link_foreground,
     },
     views::format_grouped,
     window::clear,
@@ -177,10 +177,6 @@ fn connect_path_links(
     });
 }
 
-fn current_link_fg(dark: bool) -> &'static str {
-    MarkdownPalette::for_theme(dark).link_fg
-}
-
 struct OpenCodeFence<'a> {
     fence_char: char,
     fence_len: usize,
@@ -300,7 +296,7 @@ impl UserBubble {
         label.set_markup(&location::linkify_plain_text(
             content,
             Some(&cwd),
-            current_link_fg(dark),
+            &link_foreground(dark),
         ));
         label.set_wrap(true);
         label.set_wrap_mode(pango::WrapMode::WordChar);
@@ -324,7 +320,7 @@ impl UserBubble {
         self.label.set_markup(&location::linkify_plain_text(
             &self.raw,
             Some(&self.cwd),
-            current_link_fg(dark),
+            &link_foreground(dark),
         ));
     }
 }
@@ -407,7 +403,7 @@ impl GovernanceCard {
         body_label.set_markup(&location::linkify_plain_text(
             content,
             Some(&cwd),
-            current_link_fg(dark),
+            &link_foreground(dark),
         ));
         body_label.set_wrap(true);
         body_label.set_wrap_mode(pango::WrapMode::WordChar);
@@ -454,7 +450,7 @@ impl GovernanceCard {
         self.body_label.set_markup(&location::linkify_plain_text(
             &self.raw,
             Some(&self.cwd),
-            current_link_fg(dark),
+            &link_foreground(dark),
         ));
     }
 }
@@ -1093,7 +1089,7 @@ impl ToolRow {
         self.output_label.set_markup(&location::linkify_plain_text(
             &raw,
             Some(&self.cwd),
-            current_link_fg(self.dark.get()),
+            &link_foreground(self.dark.get()),
         ));
     }
 }
@@ -1413,13 +1409,13 @@ impl SubagentCard {
     }
 
     fn refresh_linkified_details(&self) {
-        let fg = current_link_fg(self.dark.get());
+        let fg = link_foreground(self.dark.get());
         let prompt = self.subagent.borrow().prompt.clone();
         if let Some(prompt) = nonblank(prompt.as_deref()) {
             self.prompt_label.set_markup(&location::linkify_plain_text(
                 prompt,
                 Some(&self.cwd),
-                fg,
+                &fg,
             ));
             self.prompt_section.set_visible(true);
         } else {
@@ -1431,7 +1427,7 @@ impl SubagentCard {
             self.output_label.set_markup(&location::linkify_plain_text(
                 &output,
                 Some(&self.cwd),
-                fg,
+                &fg,
             ));
             self.output_section.set_visible(true);
         } else {
@@ -2762,6 +2758,10 @@ impl AssistantTurnCard {
         }
 
         let meta = format_turn_metadata(status, resolved_model, usage);
+        let exact_tokens = usage
+            .and_then(turn_usage_tokens)
+            .map(|tokens| format!("{} {}", text(Key::TokensLabel), format_grouped(tokens)));
+        self.meta_label.set_tooltip_text(exact_tokens.as_deref());
         let has_text = !self.combined_text().trim().is_empty();
         if !meta.is_empty() || has_text {
             self.meta_label.set_text(&meta);
@@ -2927,17 +2927,11 @@ fn format_turn_metadata(
         parts.push(model.to_owned());
     }
     if let Some(usage) = usage {
-        let tokens = usage.total.or_else(|| match (usage.input, usage.output) {
-            (Some(i), Some(o)) => Some(i.saturating_add(o)),
-            (Some(i), None) => Some(i),
-            (None, Some(o)) => Some(o),
-            (None, None) => None,
-        });
-        if let Some(tokens) = tokens {
+        if let Some(tokens) = turn_usage_tokens(usage) {
             parts.push(format!(
                 "{} {}",
                 text(Key::TokensLabel),
-                format_grouped(tokens)
+                crate::stats::format_compact_tokens(u128::from(tokens))
             ));
         }
         if let Some(cost) = &usage.cost
@@ -2948,4 +2942,13 @@ fn format_turn_metadata(
         }
     }
     parts.join(" · ")
+}
+
+fn turn_usage_tokens(usage: &TurnUsage) -> Option<u64> {
+    usage.total.or_else(|| match (usage.input, usage.output) {
+        (Some(input), Some(output)) => Some(input.saturating_add(output)),
+        (Some(input), None) => Some(input),
+        (None, Some(output)) => Some(output),
+        (None, None) => None,
+    })
 }

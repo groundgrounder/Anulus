@@ -50,19 +50,9 @@ impl ChartTone {
             (Self::Muted, true) => (0.604, 0.600, 0.588, 1.0),   // #9a9996
         }
     }
-
-    pub fn css_class(self) -> &'static str {
-        match self {
-            Self::Accent => "stats-tone-accent",
-            Self::Success => "stats-tone-success",
-            Self::Amber => "stats-tone-amber",
-            Self::Danger => "stats-tone-danger",
-            Self::Indigo => "stats-tone-indigo",
-            Self::Purple => "stats-tone-purple",
-            Self::Muted => "stats-tone-muted",
-        }
-    }
 }
+
+const LEGEND_DOT_SIZE: i32 = 8;
 
 #[derive(Clone, Debug)]
 pub struct DonutSlice {
@@ -135,6 +125,9 @@ pub struct VerticalBarData {
 #[derive(Clone, Debug)]
 pub enum ChartSpec {
     Empty,
+    LegendDot {
+        tone: ChartTone,
+    },
     Donut {
         slices: Vec<DonutSlice>,
         size: i32,
@@ -194,6 +187,7 @@ mod imp {
             let (min_sz, nat_sz) = match (&*spec, orientation) {
                 (ChartSpec::Empty, gtk4::Orientation::Horizontal) => (80, 120),
                 (ChartSpec::Empty, gtk4::Orientation::Vertical) => (48, 48),
+                (ChartSpec::LegendDot { .. }, _) => (LEGEND_DOT_SIZE, LEGEND_DOT_SIZE),
                 (ChartSpec::Donut { size, .. }, _) => {
                     let s = (*size).max(48);
                     (s, s)
@@ -251,6 +245,16 @@ mod imp {
             let spec = self.spec.borrow();
             match &*spec {
                 ChartSpec::Empty => {}
+                ChartSpec::LegendDot { tone } => {
+                    let size = LEGEND_DOT_SIZE as f32;
+                    let bounds = graphene::Rect::new(0.0, 0.0, size, size);
+                    let cr = snapshot.append_cairo(&bounds);
+                    let (r, g, b, a) = tone.rgba(dark);
+                    let radius = f64::from(size) / 2.0;
+                    cr.set_source_rgba(r, g, b, a);
+                    cr.arc(radius, radius, radius, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
+                }
                 ChartSpec::Donut { slices, .. } => {
                     draw_donut(snapshot, w, h, slices, dark);
                 }

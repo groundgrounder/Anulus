@@ -1167,6 +1167,24 @@ impl StatsController {
         canvas
     }
 
+    fn tone_dot(&self, tone: ChartTone) -> StatsChartCanvas {
+        let dot = self.register_chart(ChartSpec::LegendDot { tone });
+        dot.add_css_class("stats-legend-dot");
+        dot.set_valign(gtk4::Align::Center);
+        dot
+    }
+
+    fn legend_pill(&self, tone: ChartTone, title: &str) -> gtk4::Box {
+        let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        pill.append(&self.tone_dot(tone));
+        let label = gtk4::Label::new(Some(title));
+        label.add_css_class("caption");
+        label.add_css_class("dim-label");
+        label.set_ellipsize(pango::EllipsizeMode::End);
+        pill.append(&label);
+        pill
+    }
+
     fn time_zone(&self) -> glib::TimeZone {
         self.tz_override
             .clone()
@@ -1529,7 +1547,6 @@ impl StatsController {
 
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         row.set_valign(gtk4::Align::Center);
-        row.set_vexpand(true);
 
         let donut_slices: Vec<DonutSlice> = slices
             .iter()
@@ -1540,7 +1557,7 @@ impl StatsController {
             .collect();
         let donut = self.register_chart(ChartSpec::Donut {
             slices: donut_slices,
-            size: 132,
+            size: 148,
         });
         donut.set_valign(gtk4::Align::Center);
         row.append(&donut);
@@ -1551,7 +1568,7 @@ impl StatsController {
         for slice in slices {
             let item = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             item.add_css_class("stats-legend-row");
-            item.append(&tone_dot(token_kind_tone(slice.kind)));
+            item.append(&self.tone_dot(token_kind_tone(slice.kind)));
 
             let name = gtk4::Label::new(Some(text(token_kind_key(slice.kind))));
             name.add_css_class("stats-legend-label");
@@ -1610,7 +1627,7 @@ impl StatsController {
         for slice in slices {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
             row.add_css_class("stats-legend-row");
-            row.append(&tone_dot(role_kind_tone(slice.role)));
+            row.append(&self.tone_dot(role_kind_tone(slice.role)));
 
             let name = gtk4::Label::new(Some(text(role_kind_key(slice.role))));
             name.add_css_class("stats-legend-label");
@@ -1672,7 +1689,7 @@ impl StatsController {
             let cell = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
 
             let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            top.append(&tone_dot(outcome_kind_tone(slice.kind)));
+            top.append(&self.tone_dot(outcome_kind_tone(slice.kind)));
             let title = gtk4::Label::new(Some(text(outcome_kind_key(slice.kind))));
             title.add_css_class("caption");
             title.add_css_class("dim-label");
@@ -2189,10 +2206,7 @@ impl StatsController {
             StatsOutcomeKind::SpecRework,
             StatsOutcomeKind::TechRework,
         ] {
-            legend.append(&legend_pill(
-                outcome_kind_tone(kind),
-                text(outcome_kind_key(kind)),
-            ));
+            legend.append(&self.legend_pill(outcome_kind_tone(kind), text(outcome_kind_key(kind))));
         }
         card.append(&legend);
         card
@@ -2272,7 +2286,7 @@ impl StatsController {
         legend.set_max_children_per_line(3);
         for (idx, pt) in plotted.iter().take(6).enumerate() {
             legend.insert(
-                &legend_pill(ChartTone::series(idx), &point_display_name(pt, &duplicates)),
+                &self.legend_pill(ChartTone::series(idx), &point_display_name(pt, &duplicates)),
                 -1,
             );
         }
@@ -3000,32 +3014,12 @@ fn chart_card_shell(title: &str, trailing: Option<gtk4::Widget>) -> gtk4::Box {
     card
 }
 
-fn tone_dot(tone: ChartTone) -> gtk4::Box {
-    let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    dot.add_css_class("stats-legend-dot");
-    dot.add_css_class(tone.css_class());
-    dot.set_valign(gtk4::Align::Center);
-    dot
-}
-
-fn legend_pill(tone: ChartTone, title: &str) -> gtk4::Box {
-    let bx = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    bx.append(&tone_dot(tone));
-    let lbl = gtk4::Label::new(Some(title));
-    lbl.add_css_class("caption");
-    lbl.add_css_class("dim-label");
-    lbl.set_ellipsize(pango::EllipsizeMode::End);
-    bx.append(&lbl);
-    bx
-}
-
 fn empty_chart_placeholder() -> gtk4::Label {
     let lbl = gtk4::Label::new(Some(text(Key::NoStats)));
     lbl.add_css_class("dim-label");
     lbl.add_css_class("stats-empty-chart");
     lbl.set_halign(gtk4::Align::Center);
     lbl.set_valign(gtk4::Align::Center);
-    lbl.set_vexpand(true);
     lbl
 }
 
@@ -3790,7 +3784,17 @@ impl StatsController {
         self.charts
             .borrow()
             .iter()
-            .filter(|w| w.upgrade().is_some())
+            .filter_map(glib::WeakRef::upgrade)
+            .filter(|canvas| !canvas.has_css_class("stats-legend-dot"))
+            .count()
+    }
+
+    pub(crate) fn legend_dot_count(&self) -> usize {
+        self.charts
+            .borrow()
+            .iter()
+            .filter_map(glib::WeakRef::upgrade)
+            .filter(|canvas| canvas.has_css_class("stats-legend-dot"))
             .count()
     }
 }

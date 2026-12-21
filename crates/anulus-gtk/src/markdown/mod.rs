@@ -135,7 +135,7 @@ impl MarkdownSurface {
             card.apply_theme(dark);
         }
         for table in &self.tables {
-            table.apply_theme(dark);
+            table.apply_palette(&palette);
         }
         for diagram in &self.diagrams {
             diagram.apply_theme(dark);
@@ -604,12 +604,12 @@ fn paragraph_vertical_margins(meta: &ParagraphMeta, style: RenderStyle) -> (i32,
     if meta.is_list_item {
         return match style {
             RenderStyle::Document => (1, 4),
-            RenderStyle::Compact => (1, 2),
+            RenderStyle::Compact => (2, 4),
         };
     }
     match style {
         RenderStyle::Document => (2, 7),
-        RenderStyle::Compact => (1, 5),
+        RenderStyle::Compact => (2, 6),
     }
 }
 
@@ -721,35 +721,31 @@ fn paragraph_to_pango_markup(
             (None, false) => None,
         };
 
-        let (fg, bg) = if code {
-            (Some(palette.inline_code_fg), Some(palette.inline_code_bg))
-        } else if link_styled {
-            (Some(palette.link_fg), None)
+        let fg = if link_styled {
+            Some(palette.link_fg.as_str())
         } else if task_checked {
-            (Some(palette.task_checked_fg), None)
+            Some(palette.task_checked_fg)
         } else if task_unchecked || muted {
-            (Some(palette.muted_fg), None)
+            Some(palette.muted_fg)
         } else if quote {
-            (Some(palette.quote_fg), None)
+            Some(palette.quote_fg)
         } else if heading.is_some() {
-            (Some(palette.heading_fg), None)
+            Some(palette.heading_fg)
         } else {
-            (None, None)
+            None
         };
 
-        if code || scale_pct.is_some() || fg.is_some() || bg.is_some() {
+        if code || scale_pct.is_some() || fg.is_some() {
             let mut attrs = String::new();
             if code {
-                attrs.push_str(" font_family=\"monospace\"");
+                attrs.push(' ');
+                attrs.push_str(palette.inline_code_attrs);
             }
             if let Some(pct) = scale_pct {
                 attrs.push_str(&format!(" size=\"{pct}%\""));
             }
             if let Some(color) = fg {
                 attrs.push_str(&format!(" foreground=\"{color}\""));
-            }
-            if let Some(color) = bg {
-                attrs.push_str(&format!(" background=\"{color}\""));
             }
             rendered = format!("<span{attrs}>{rendered}</span>");
         }

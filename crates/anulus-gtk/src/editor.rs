@@ -112,7 +112,7 @@ impl Editor {
         header.set_show_start_title_buttons(false);
         header.set_show_end_title_buttons(true);
 
-        let header_title = adw::WindowTitle::new(text(Key::FilesTitle), "");
+        let header_title = adw::WindowTitle::new("", "");
         header.set_title_widget(Some(&header_title));
 
         let list_button = super::window::icon_button("go-previous-symbolic", Key::BackBtn);
@@ -126,7 +126,7 @@ impl Editor {
         end_actions.append(&save);
         end_actions.append(&reveal);
         end_actions.append(&external);
-        end_actions.append(right_toggle);
+        header.pack_start(right_toggle);
         header.pack_start(&list_button);
         header.pack_end(&end_actions);
         widget.add_top_bar(&header);
@@ -712,8 +712,17 @@ impl Editor {
     }
 
     fn file_entry(self: &Rc<Self>, entry: Entry, target: &gtk4::Box) {
+        let row = gtk4::Button::new();
+        row.add_css_class("flat");
+        row.add_css_class("file-entry");
         let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let disclosure = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        disclosure.set_width_request(16);
+        disclosure.set_hexpand(false);
+        content.append(&disclosure);
+
         let icon = gtk4::Image::from_icon_name(file_icon_name(&entry.path, entry.is_dir));
+        icon.set_pixel_size(14);
         icon.add_css_class("tree-icon");
         if entry.is_dir {
             icon.add_css_class("tree-icon-folder");
@@ -726,43 +735,59 @@ impl Editor {
         label.set_xalign(0.0);
         label.set_hexpand(true);
         content.append(&label);
+        row.set_child(Some(&content));
+        self.attach_context_menu(&row, entry.path.clone(), entry.is_dir);
 
         if entry.is_dir {
-            let branch = gtk4::Expander::new(None);
-            branch.add_css_class("folder-entry");
-            branch.set_label_widget(Some(&content));
-            self.attach_context_menu(&content, entry.path.clone(), true);
+            row.add_css_class("folder-row");
+            row.update_state(&[gtk4::accessible::State::Expanded(Some(false))]);
+            let arrow = gtk4::Image::from_icon_name("pan-end-symbolic");
+            arrow.set_pixel_size(12);
+            arrow.set_hexpand(true);
+            arrow.set_halign(gtk4::Align::Center);
+            arrow.add_css_class("file-disclosure-arrow");
+            disclosure.append(&arrow);
+
+            let branch = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            branch.append(&row);
             let children = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             children.add_css_class("folder-children");
-            branch.set_child(Some(&children));
-            branch.connect_expanded_notify(glib::clone!(
+            children.set_visible(false);
+            branch.append(&children);
+            row.connect_clicked(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |branch| {
-                    if branch.is_expanded() {
-                        this.load_directory(entry.path.clone(), &children);
+                #[weak]
+                children,
+                #[weak]
+                arrow,
+                move |row| {
+                    let expanded = !children.is_visible();
+                    this.dismiss_context_popover();
+                    children.set_visible(expanded);
+                    row.update_state(&[gtk4::accessible::State::Expanded(Some(expanded))]);
+                    arrow.set_icon_name(Some(if expanded {
+                        "pan-down-symbolic"
                     } else {
-                        this.dismiss_context_popover();
+                        "pan-end-symbolic"
+                    }));
+                    if expanded {
+                        this.load_directory(entry.path.clone(), &children);
                     }
                 }
             ));
             target.append(&branch);
         } else {
-            let row = gtk4::Button::new();
-            row.add_css_class("flat");
-            row.add_css_class("file-entry");
-            row.set_child(Some(&content));
-            let open_path = entry.path.clone();
+            disclosure.add_css_class("file-disclosure-spacer");
             row.connect_clicked(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |_| this.open(Location {
-                    path: open_path.clone(),
+                    path: entry.path.clone(),
                     line: None,
                     col: None,
                 })
             ));
-            self.attach_context_menu(&row, entry.path, false);
             target.append(&row);
         }
     }
@@ -1587,16 +1612,13 @@ pub fn header_titles(
     document: Option<&Path>,
     dirty: bool,
 ) -> (String, String) {
+    let Some(doc) = document else {
+        return (String::new(), String::new());
+    };
     let root_name = root
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty());
-    let Some(doc) = document else {
-        return (
-            root_name.unwrap_or_else(|| text(Key::FilesTitle).to_owned()),
-            String::new(),
-        );
-    };
     let filename = doc
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

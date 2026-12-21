@@ -99,10 +99,9 @@ impl TableBlock {
         }
     }
 
-    pub fn apply_theme(&self, dark: bool) {
-        let palette = MarkdownPalette::for_theme(dark);
+    pub fn apply_palette(&self, palette: &MarkdownPalette) {
         for (label, cell, is_header) in &self.cells {
-            label.set_markup(&cell_to_pango_markup(cell, *is_header, &palette));
+            label.set_markup(&cell_to_pango_markup(cell, *is_header, palette));
         }
     }
 }
@@ -185,10 +184,7 @@ fn cell_to_pango_markup(cell: &TableCell, is_header: bool, palette: &MarkdownPal
             .find(|link| link.start <= start && link.end >= end);
 
         if code {
-            rendered = format!(
-                "<span font_family=\"monospace\" foreground=\"{}\" background=\"{}\">{}</span>",
-                palette.inline_code_fg, palette.inline_code_bg, rendered
-            );
+            rendered = format!("<span {}>{rendered}</span>", palette.inline_code_attrs);
         }
         if bold {
             rendered = format!("<b>{rendered}</b>");

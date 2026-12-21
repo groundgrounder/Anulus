@@ -247,36 +247,34 @@ impl Window {
         left.set_content(Some(&right));
         toast.set_child(Some(&left));
 
-        // Left pane: integrated HeaderBar + workspace tree + icon+label footer.
+        // Left pane: integrated header, workspace tree, and centered footer.
         let left_pane = adw::ToolbarView::new();
         left_pane.add_css_class("workspaces-pane");
         let left_header = adw::HeaderBar::new();
         left_header.add_css_class("pane-header");
         left_header.set_show_start_title_buttons(true);
         left_header.set_show_end_title_buttons(false);
-        let left_title = adw::WindowTitle::new(text(Key::WorkspaceTitle), "");
-        left_header.set_title_widget(Some(&left_title));
+        left_header.set_show_title(false);
         let left_collapse = toggle(&left, "sidebar-show-symbolic", Key::WorkspaceTitle);
-        left_header.pack_start(&left_collapse);
+        left_header.pack_end(&left_collapse);
         left_pane.add_top_bar(&left_header);
 
         let tree = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         tree.add_css_class("workspace-tree");
         left_pane.set_content(Some(&scroll(&tree)));
 
-        let bottom = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let bottom = gtk4::CenterBox::new();
         bottom.add_css_class("workspace-footer");
-        let settings = footer_button("preferences-system-symbolic", Key::SettingsTitle);
-        let stats = footer_button("x-office-spreadsheet-symbolic", Key::StatsTitle);
+        let footer_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let settings = footer_button(Key::SettingsTitle);
+        let stats = footer_button(Key::StatsTitle);
+        footer_actions.append(&settings);
+        footer_actions.append(&stats);
+        bottom.set_center_widget(Some(&footer_actions));
         let diagnostics = icon_button("dialog-warning-symbolic", Key::DiagnosticsTitle);
         diagnostics.add_css_class("warning-icon");
         diagnostics.set_visible(false);
-        bottom.append(&settings);
-        bottom.append(&stats);
-        let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        bottom.append(&spacer);
-        bottom.append(&diagnostics);
+        bottom.set_end_widget(Some(&diagnostics));
         left_pane.add_bottom_bar(&bottom);
 
         // Right pane: Editor with integrated HeaderBar and collapse button.
@@ -428,6 +426,14 @@ impl Window {
                 window.stage.apply_theme();
                 window.editor.apply_theme();
                 window.apply_stats_theme();
+            }
+        ));
+        theme.connect_accent_color_rgba_notify(glib::clone!(
+            #[weak]
+            window,
+            move |_| {
+                window.stage.apply_theme();
+                window.editor.apply_theme();
             }
         ));
         window.widget.connect_destroy(glib::clone!(
@@ -2747,8 +2753,9 @@ fn icon_text_button(icon: &str, name: Key) -> gtk4::Button {
     button
 }
 
-fn footer_button(icon: &str, name: Key) -> gtk4::Button {
-    let button = icon_text_button(icon, name);
+fn footer_button(name: Key) -> gtk4::Button {
+    let button = gtk4::Button::with_label(text(name));
+    button.add_css_class("flat");
     button.add_css_class("footer-btn");
     button
 }

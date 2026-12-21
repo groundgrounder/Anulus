@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import csv
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,18 @@ from urllib.parse import unquote
 REPO = Path(__file__).resolve().parents[3]
 BASE_MOCK = REPO / "crates/anulus-cli/tests/fixtures/mock_protocol_engine.py"
 DEADLINE = 14
+SETTINGS_X = 108
+STATS_X = 169
+FOOTER_Y = 774
+LEFT_COLLAPSE_X = 247
+RIGHT_COLLAPSE_X = 958
+LEFT_EXPAND_X = 30
+RIGHT_EXPAND_X = 1162
+FILE_LIST_X = 994
+FILE_EDIT_X = 1067
+FILE_SAVE_X = 1099
+FILE_REVEAL_X = 1132
+FILE_EXTERNAL_X = 1165
 
 
 def wait(check, description):
@@ -1108,6 +1121,27 @@ class Desktop:
     def capture_stats(self, stwid, filename, include_popups=False):
         return self.capture_window(stwid, filename, expected_size="1040x720", include_popups=include_popups)
 
+    def capture_wide_overview(self, stwid, filename):
+        command("xdotool", "windowmove", stwid, "0", "0")
+        command("xdotool", "windowsize", "--sync", stwid, "1600", "1000")
+        shot = self.capture_window(stwid, filename, expected_size="1600x1000")
+        for title, x in (("Token composition", 864), ("Role share", 1571)):
+            # Read each card along its inner right margin, clear of the chart and legend.
+            column = command(
+                "magick", str(shot), "-crop", f"1x1000+{x}+0",
+                "+repage", "-depth", "8", "txt:",
+            ).splitlines()[1:]
+            colors = [line.split("#", 1)[1].split()[0] for line in column]
+            y = 250
+            color = colors[y]
+            top = next(i + 1 for i in range(y - 1, -1, -1) if colors[i] != color)
+            bottom = next(i for i in range(y + 1, len(colors)) if colors[i] != color)
+            height = bottom - top
+            assert 148 <= height <= 320, (filename, title, top, bottom)
+            print(f"{filename} {title}: {height}px", flush=True)
+        command("xdotool", "windowsize", "--sync", stwid, "1040", "720")
+        self.pause()
+
     def window_geometry(self, wid):
         geom = command("xdotool", "getwindowgeometry", "--shell", wid)
         vals = dict(line.split("=", 1) for line in geom.splitlines() if "=" in line)
@@ -1252,13 +1286,13 @@ def install_default_editor(root):
 
 def default_editor(desktop):
     desktop.click(1020, 173)
-    desktop.click(1130, 26)
+    desktop.click(FILE_EXTERNAL_X, 26)
     target = desktop.root / "fallback-argv"
     wait(
         lambda: target.exists() and target.read_text() == str(desktop.root / "root/src.rs"),
         "desktop default file launcher did not invoke the isolated MIME handler",
     )
-    desktop.click(1162, 26)
+    desktop.click(RIGHT_COLLAPSE_X, 26)
     desktop.click(1251, 26)
     wait(
         lambda: desktop.proc.poll() is not None,
@@ -1434,13 +1468,13 @@ def run_preview(desktop, scheme):
     assert_compact_preview_bands(preview_shot, scheme)
 
     # Toggle Preview -> Source, prepend heading, verify unsaved dirty preview toggle.
-    click(1036, 26)
+    click(FILE_EDIT_X, 26)
     click(980, 140)
     key("ctrl+Home")
     desktop.type("# LIVE_EDIT_HEADING", submit=True)
     assert md_path.read_text(encoding="utf-8") == original_md
 
-    click(1036, 26)
+    click(FILE_EDIT_X, 26)
     time.sleep(0.7)
     edited_shot = desktop.capture(f"preview-dirty-{scheme}.png")
     assert preview_shot.read_bytes() != edited_shot.read_bytes()
@@ -1453,11 +1487,11 @@ def run_preview(desktop, scheme):
     )
 
     # Return to file tree and preview standalone .mmd.
-    click(814, 26)
+    click(FILE_LIST_X - 140, 26)
     click(920, 174)
     time.sleep(0.8)
     desktop.capture(f"preview-mmd-{scheme}.png")
-    click(814, 26)
+    click(FILE_LIST_X - 140, 26)
 
     # Restore clean fixture and verify clicking a path link inside the chat assistant reply jumps to source line 9!
     md_path.write_text(original_md, encoding="utf-8")
@@ -1548,7 +1582,7 @@ def run_handoff(desktop, scheme):
     click(110, 352)
     desktop.pause()
     click(1020, 173)
-    click(1130, 26)
+    click(FILE_EXTERNAL_X, 26)
     ext = desktop.root / "external-argv"
     wait(
         lambda: ext.exists() and ext.read_text() == str(desktop.root / "target/src.rs"),
@@ -1561,7 +1595,7 @@ def run_handoff(desktop, scheme):
     click(884, 26)
     desktop.pause()
     click(1020, 173)
-    click(1130, 26)
+    click(FILE_EXTERNAL_X, 26)
     wait(
         lambda: ext.exists() and ext.read_text() == str(desktop.root / "origin/src.rs"),
         "ReturnBtn from L2_HANDOFF did not jump back to origin L2_INTERACTIVE",
@@ -1873,13 +1907,13 @@ def run(desktop, scheme):
     if desktop.file_manager is not None:
         desktop.file_manager.clear()
         expected_file_uri = source.resolve().as_uri()
-        click(1098, 26)
+        click(FILE_REVEAL_X, 26)
         file_reveal = wait(
             lambda: next((c for c in desktop.file_manager.snapshot() if expected_file_uri in c["uris"]), None),
             f"right-pane File Manager reveal (file mode) did not send {expected_file_uri}",
         )
         assert file_reveal["method"] == "ShowItems", file_reveal
-    click(1130, 26)
+    click(FILE_EXTERNAL_X, 26)
     target = desktop.root / "external-argv"
     wait(lambda: target.exists() and target.read_text() == str(source), "external editor argv differed")
 
@@ -1896,19 +1930,19 @@ def run(desktop, scheme):
         conflict_shot = desktop.capture("file-conflict.png")
         assert_chat_code_card_unclipped(conflict_shot, scheme)
     click(1078, 125)  # Keep current
-    click(1066, 26)   # Save
+    click(FILE_SAVE_X, 26)   # Save
     wait(
         lambda: "read_note" in source.read_text(encoding="utf-8") and "// local" in source.read_text(encoding="utf-8"),
         "keeping and saving conflict edit did not preserve refreshed baseline",
     )
     source.write_text(original, encoding="utf-8")
     time.sleep(0.8)
-    click(956, 26)  # Back to file tree
-    # Directory-browse-mode reveal in file manager button (right-pane header, left of right toggle).
+    click(FILE_LIST_X, 26)  # Back to file tree
+    # In directory mode the file manager button borders the window controls.
     if desktop.file_manager is not None:
         desktop.file_manager.clear()
         expected_dir_uri = (desktop.root / "area").resolve().as_uri()
-        click(1130, 26)
+        click(FILE_EXTERNAL_X, 26)
         dir_reveal = wait(
             lambda: next((c for c in desktop.file_manager.snapshot() if expected_dir_uri in c["uris"]), None),
             f"right-pane File Manager reveal (directory mode) did not send {expected_dir_uri}",
@@ -1918,6 +1952,13 @@ def run(desktop, scheme):
             f"{scheme}: right-pane File Manager reveal verified for file ({source.name}) and workspace dir (area)",
             flush=True,
         )
+    # Right-click the folder and a file using the full row, then capture the expanded tree.
+    desktop.right_click(1180, 102)
+    desktop.capture(f"folder-context-menu-{scheme}.png", include_popups=True)
+    key("Escape")
+    click(1180, 102)
+    desktop.capture(f"tree-expanded-{scheme}.png")
+    click(1180, 102)
     # Right-click 01-preview.md in right-pane directory tree -> capture native context menu.
     desktop.right_click(1020, 173)
     time.sleep(0.35)
@@ -1930,17 +1971,17 @@ def run(desktop, scheme):
     sidebar_bg = desktop.pixel(50, 500)
     view_bg = desktop.pixel(640, 650)
     assert sidebar_bg != view_bg, (sidebar_bg, view_bg)
-    assert desktop.pixel(942, 40) == sidebar_bg
-    click(30, 26)
+    assert desktop.pixel(1000, 650) == sidebar_bg
+    click(LEFT_COLLAPSE_X, 26)
     assert desktop.pixel(50, 650) == view_bg, "left sidebar did not collapse"
-    click(1162, 26)
-    assert desktop.pixel(942, 40) == view_bg, "right sidebar did not collapse"
+    click(RIGHT_COLLAPSE_X, 26)
+    assert desktop.pixel(1000, 650) == view_bg, "right sidebar did not collapse"
     if scheme == "light":
         desktop.capture("collapsed-sidebars-light.png")
-    click(30, 26)
+    click(LEFT_EXPAND_X, 26)
     assert desktop.pixel(50, 650) == sidebar_bg, "left sidebar did not restore"
-    click(1162, 26)
-    assert desktop.pixel(942, 40) == sidebar_bg, "right sidebar did not restore"
+    click(RIGHT_EXPAND_X, 26)
+    assert desktop.pixel(1000, 650) == sidebar_bg, "right sidebar did not restore"
     desktop.drag(274, 610, 306)
     desktop.drag(934, 610, 908)
     desktop.drag(306, 610, 274)
@@ -1983,6 +2024,10 @@ def run(desktop, scheme):
     wait(
         lambda: any(item.get("approval") == "yes" for item in desktop.turns(parent)),
         "clicking inline AllowOnce did not resolve approval with allow_once",
+    )
+    wait(
+        lambda: (row := desktop.session_row(parent)) and row["protocol"]["state"] == "ready",
+        "session did not return to Ready after AllowOnce",
     )
     print(f"{scheme}: inline hairline approval Deny + AllowOnce and collapse", flush=True)
 
@@ -2043,7 +2088,7 @@ def run(desktop, scheme):
     click(110, 430)  # Select child b (live gap_blocked child in batch).
     desktop.pause()
     click(1020, 97)  # Open src.rs inside checkout/b (below root path hint bar).
-    click(1130, 26)
+    click(FILE_EXTERNAL_X, 26)
     wait(
         lambda: target.exists() and target.read_text().startswith(str(desktop.root / "checkout")),
         "child shortcut did not switch the source workspace",
@@ -2055,10 +2100,10 @@ def run(desktop, scheme):
     # 8. Independent non-modal 4-Tab Settings window (General / Workspaces / Tools+Probe / Routing+Description+QuickPick),
     #    New Time-Window Stats Dashboard + 3-format export, and proxy overrides.
     if scheme == "light":
-        click(45, 775)
+        click(SETTINGS_X, FOOTER_Y)
         swid = desktop.wait_settings_window()
         # Repeated Settings click reuses the existing window rather than opening a duplicate.
-        click(45, 775)
+        click(SETTINGS_X, FOOTER_Y)
         assert len(desktop.settings_windows()) == 1, desktop.settings_windows()
         desktop.capture_settings(swid, "settings.png")
         desktop.click_in(swid, 780, 118)  # confirm_before_dispatch toggle
@@ -2161,7 +2206,7 @@ def run(desktop, scheme):
         # Independent Five-Module Statistics Window: capture all 5 modules in light,
         # exercise family drill-down, runs status filters & search/expand, 3-format export + redaction,
         # popover Escape priority, SearchEntry-focused Escape close, and shortcuts.
-        click(118, 775)
+        click(STATS_X, FOOTER_Y)
         stwid = desktop.wait_stats_window()
         assert len(desktop.stats_windows()) == 1, desktop.stats_windows()
         verify_stats_light(desktop, stwid)
@@ -2183,7 +2228,7 @@ def run(desktop, scheme):
         assert hot["ok"] and hot["status"] == "running", hot
         print("light: existing host applied dispatch confirmation change without restart", flush=True)
     else:
-        click(45, 775)
+        click(SETTINGS_X, FOOTER_Y)
         swid = desktop.wait_settings_window()
         desktop.capture_settings(swid, "settings-dark.png")
         desktop.click_in(swid, 88, 110)
@@ -2205,10 +2250,11 @@ def run(desktop, scheme):
         desktop.capture_settings(swid, "settings-routing-dark.png")
         desktop.click_in(swid, 756, 614)  # Cancel
         desktop.wait_settings_closed()
-        click(118, 775)
+        click(STATS_X, FOOTER_Y)
         stwid = desktop.wait_stats_window()
         time.sleep(0.5)
         desktop.capture_stats(stwid, "stats-overview-dark.png")
+        desktop.capture_wide_overview(stwid, "stats-overview-wide-dark.png")
         key("ctrl+alt+3")
         time.sleep(0.35)
         desktop.capture_stats(stwid, "stats-quality-dark.png")
@@ -2220,7 +2266,7 @@ def run(desktop, scheme):
     click(1252, 26)
     click(573, 452)  # Cancel exit
     assert desktop.proc.poll() is None
-    click(1162, 26)  # Collapse right sidebar
+    click(RIGHT_COLLAPSE_X, 26)  # Collapse right sidebar
     click(1251, 26)  # Click migrated close
     click(705, 452)  # Confirm exit
     wait(lambda: desktop.proc.poll() is not None, "application did not confirm exit via migrated close button")
@@ -2231,7 +2277,7 @@ def run(desktop, scheme):
 
 def run_settings_only(desktop, scheme):
     click, key = desktop.click, desktop.key
-    click(45, 775)
+    click(SETTINGS_X, FOOTER_Y)
     swid = desktop.wait_settings_window()
     if scheme == "light":
         desktop.capture_settings(swid, "settings.png")
@@ -2323,10 +2369,11 @@ def run_settings_only(desktop, scheme):
         desktop.capture_settings(swid, "settings-routing-dark.png")
         desktop.click_in(swid, 756, 614)
         desktop.wait_settings_closed()
-    click(118, 775)
+    click(STATS_X, FOOTER_Y)
     stwid = desktop.wait_stats_window()
     time.sleep(0.5)
     desktop.capture_stats(stwid, f"stats-overview-{scheme}.png")
+    desktop.capture_wide_overview(stwid, f"stats-overview-wide-{scheme}.png")
     if scheme == "light":
         key("ctrl+alt+2")
         time.sleep(0.35)
@@ -2356,6 +2403,7 @@ def verify_stats_light(desktop, stwid):
     key = desktop.key
     time.sleep(0.5)
     desktop.capture_stats(stwid, "stats-overview-light.png")
+    desktop.capture_wide_overview(stwid, "stats-overview-wide-light.png")
 
     # Switch to Usage via Ctrl+Alt+2, capture, toggle family expansion, export JSON/CSV/MD
     key("ctrl+alt+2")
@@ -2488,7 +2536,7 @@ def run_english(desktop, scheme):
     click, key = desktop.click, desktop.key
     desktop.capture(f"english-main-{scheme}.png")
 
-    click(45, 775)
+    click(SETTINGS_X, FOOTER_Y)
     swid = desktop.wait_settings_window()
     # Tools tab: probe `codex-mock` and capture English model catalog.
     desktop.click_in(swid, 88, 148)
@@ -2509,10 +2557,11 @@ def run_english(desktop, scheme):
     key("ctrl+w")
     desktop.wait_settings_closed()
 
-    click(118, 775)
+    click(STATS_X, FOOTER_Y)
     stwid = desktop.wait_stats_window()
     time.sleep(0.5)
     desktop.capture_stats(stwid, f"english-stats-overview-{scheme}.png")
+    desktop.capture_wide_overview(stwid, f"english-stats-overview-wide-{scheme}.png")
 
     # Switch to English Usage, capture at 1040x720, then resize to 840x560 and verify zero rebound across all 5 modules
     key("ctrl+alt+2")
@@ -2660,13 +2709,14 @@ def main():
             with tempfile.TemporaryDirectory() as root:
                 desktop = Desktop(Path(root), scheme, args.output)
                 try:
-                    desktop.click(118, 775)
+                    desktop.click(STATS_X, FOOTER_Y)
                     stwid = desktop.wait_stats_window()
                     if scheme == "light":
                         verify_stats_light(desktop, stwid)
                     else:
                         time.sleep(0.5)
                         desktop.capture_stats(stwid, "stats-overview-dark.png")
+                        desktop.capture_wide_overview(stwid, "stats-overview-wide-dark.png")
                         desktop.key("ctrl+alt+3")
                         time.sleep(0.35)
                         desktop.capture_stats(stwid, "stats-quality-dark.png")
@@ -2759,6 +2809,12 @@ def main():
             default_editor(desktop)
         finally:
             desktop.close()
+    if not args.default_editor_only:
+        screenshots = sorted(args.output.glob("*.png"))
+        (args.output / "evidence.sha256").write_text(
+            "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in screenshots),
+            encoding="ascii",
+        )
 
 
 if __name__ == "__main__":

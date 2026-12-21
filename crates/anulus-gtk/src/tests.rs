@@ -809,11 +809,11 @@ fn paths_syntax_and_external_editing() {
     let ws_root = Path::new("/ws/area");
     assert_eq!(
         editor::header_titles(None, None, false),
-        (text(Key::FilesTitle).to_owned(), String::new())
+        (String::new(), String::new())
     );
     assert_eq!(
         editor::header_titles(Some(ws_root), None, false),
-        ("area".to_owned(), String::new())
+        (String::new(), String::new())
     );
     assert_eq!(
         editor::header_titles(Some(ws_root), Some(Path::new("/ws/area/src.rs")), false),
@@ -2139,6 +2139,364 @@ fn xvfb_markdown_dynamic_mount_height_regression_light_and_dark() {
             editor_totals[1]
         );
         style_mgr.set_color_scheme(libadwaita::ColorScheme::Default);
+    });
+}
+
+#[test]
+fn anl_lnx_06_link_color_tracks_accent_and_preserves_contrast() {
+    use gtk4::gdk;
+    use markdown::theme::{MarkdownPalette, link_foreground_for_accent};
+
+    run_on_test_gtk(|| {
+        let coral = gdk::RGBA::new(0.91, 0.61, 0.54, 1.0);
+        let blue = gdk::RGBA::new(0.38, 0.63, 0.92, 1.0);
+        let dark_coral = link_foreground_for_accent(true, coral);
+        let dark_blue = link_foreground_for_accent(true, blue);
+        let light_coral = link_foreground_for_accent(false, coral);
+        let light_blue = link_foreground_for_accent(false, blue);
+
+        assert_ne!(dark_coral, dark_blue);
+        assert_ne!(light_coral, light_blue);
+
+        let contrast = |foreground: &str, background: f64| {
+            let channels = [
+                u8::from_str_radix(&foreground[1..3], 16).unwrap(),
+                u8::from_str_radix(&foreground[3..5], 16).unwrap(),
+                u8::from_str_radix(&foreground[5..7], 16).unwrap(),
+            ];
+            let luminance =
+                markdown::theme::relative_luminance(channels.map(|v| f64::from(v) / 255.0));
+            (luminance.max(background) + 0.05) / (luminance.min(background) + 0.05)
+        };
+        assert!(contrast(&dark_coral, 0.06) >= 4.5);
+        assert!(contrast(&dark_blue, 0.06) >= 4.5);
+        assert!(contrast(&light_coral, 0.90) >= 4.5);
+        assert!(contrast(&light_blue, 0.90) >= 4.5);
+        assert!(
+            !MarkdownPalette::for_theme(true)
+                .inline_code_attrs
+                .contains("#2f3642")
+        );
+    });
+}
+
+#[test]
+fn anl_lnx_06_markdown_inline_code_and_chat_links_refresh() {
+    use anulus_core::TurnOrigin;
+    use chat::cards::{GovernanceCard, UserBubble};
+    use markdown::theme::link_foreground;
+
+    run_on_test_gtk(|| {
+        let source = "Use `example` or [docs](https://example.test/docs).\n\n| Sample | Docs |\n| --- | --- |\n| `example` | [docs](https://example.test/docs) |";
+        let prepared = markdown::prepare_markdown(
+            source,
+            false,
+            markdown::RenderOptions {
+                style: markdown::RenderStyle::Compact,
+                dark: false,
+                content_width: 820.0,
+                base_dir: None,
+            },
+            None,
+        );
+        let surface = markdown::mount_prepared(prepared, None, Default::default());
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_path_buf();
+        let path = "src/main.rs:5";
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/main.rs"), "").unwrap();
+        let user = UserBubble::new(path, cwd.clone(), cwd.clone(), false, Rc::new(|_| {}));
+        let gov = GovernanceCard::new(
+            TurnOrigin::User,
+            path,
+            cwd.clone(),
+            cwd,
+            false,
+            Rc::new(|_| {}),
+        );
+
+        for (dark, attrs) in [
+            (false, r##"background="#000000" bgalpha="7%""##),
+            (true, r##"background="#ffffff" bgalpha="10%""##),
+        ] {
+            surface.apply_theme(dark);
+            user.apply_theme(dark);
+            gov.apply_theme(dark);
+            let color = link_foreground(dark);
+            let mut labels = Vec::new();
+            collect_labels_in_widget(surface.widget.upcast_ref(), &mut labels);
+            let code_spans: Vec<_> = labels
+                .iter()
+                .filter_map(|label| {
+                    label
+                        .label()
+                        .split("</span>")
+                        .find(|s| s.contains(attrs))
+                        .map(str::to_owned)
+                })
+                .collect();
+            assert_eq!(code_spans.len(), 2, "{code_spans:?}");
+            for span in code_spans {
+                assert!(!span.contains("foreground"), "{span}");
+            }
+            assert_eq!(
+                labels
+                    .iter()
+                    .filter(|label| label.label().contains(&color))
+                    .count(),
+                2
+            );
+            for widget in [&user.widget, &gov.widget] {
+                let mut labels = Vec::new();
+                collect_labels_in_widget(widget.upcast_ref(), &mut labels);
+                assert!(labels.iter().any(|label| label.label().contains(&color)));
+            }
+        }
+    });
+}
+
+#[test]
+fn anl_lnx_06_reply_usage_uses_compact_text_and_exact_tooltip() {
+    use anulus_core::agent::{TurnStatus, TurnUsage, UsageScope};
+    use chat::cards::AssistantTurnCard;
+    use i18n::{Locale, LocaleGuard};
+
+    run_on_test_gtk(|| {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_path_buf();
+        for (locale, prefix) in [(Locale::En, "Usage"), (Locale::ZhHans, "用量")] {
+            let _locale = LocaleGuard::enter(locale);
+            let card = AssistantTurnCard::new(
+                cwd.clone(),
+                cwd.clone(),
+                false,
+                820.0,
+                Rc::new(|_| {}),
+                Rc::new(|_, _| {}),
+            );
+            let usage = TurnUsage {
+                input: Some(1_600_000),
+                output: Some(69_855),
+                cache_read: None,
+                cache_write: None,
+                reasoning: None,
+                total: None,
+                cost: None,
+                scope: UsageScope::Turn,
+            };
+            card.finalize(TurnStatus::Completed, Some("demo"), Some(&usage));
+            let mut labels = Vec::new();
+            collect_labels_in_widget(card.widget.upcast_ref(), &mut labels);
+            let meta = labels
+                .iter()
+                .find(|lbl| lbl.has_css_class("chat-reply-meta"))
+                .unwrap();
+            assert_eq!(meta.text(), format!("demo · {prefix} 1.67M"));
+            assert_eq!(meta.tooltip_text().unwrap(), format!("{prefix} 1,669,855"));
+        }
+    });
+}
+
+fn find_widget_with_class(root: &gtk4::Widget, class: &str) -> Option<gtk4::Widget> {
+    if root.has_css_class(class) {
+        return Some(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = find_widget_with_class(&widget, class) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+#[test]
+fn anl_lnx_06_footer_stays_centered_with_diagnostics() {
+    use i18n::{Locale, LocaleGuard};
+
+    run_on_test_gtk(|| {
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestFooter")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for locale in [Locale::En, Locale::ZhHans] {
+            let _locale = LocaleGuard::enter(locale);
+            let window = window::Window::new(
+                &app,
+                Options {
+                    config: root.path().join("config.toml"),
+                    home: root.path().to_path_buf(),
+                    color: libadwaita::ColorScheme::Default,
+                },
+            );
+            window.present();
+            let footer = find_widget_with_class(window.widget.upcast_ref(), "workspace-footer")
+                .unwrap()
+                .downcast::<gtk4::CenterBox>()
+                .unwrap();
+            let controls = footer.center_widget().unwrap();
+            let diagnostics = footer.end_widget().unwrap();
+            let mut buttons = Vec::new();
+            collect_buttons_in_widget(&controls, &mut buttons);
+            assert_eq!(buttons.len(), 2);
+            for (button, key) in buttons.iter().zip([Key::SettingsTitle, Key::StatsTitle]) {
+                assert_eq!(button.label().unwrap(), text(key));
+                assert!(button.child().unwrap().is::<gtk4::Label>());
+            }
+            for visible in [false, true] {
+                diagnostics.set_visible(visible);
+                pump_gtk_for(std::time::Duration::from_millis(60));
+                let bounds = controls.compute_bounds(&footer).unwrap();
+                assert!(bounds.width() > 0.0);
+                let center = bounds.x() + bounds.width() / 2.0;
+                let footer_center = footer.width() as f32 / 2.0;
+                assert!(
+                    (center - footer_center).abs() <= 2.0,
+                    "{center} vs {footer_center}"
+                );
+                if visible {
+                    let warning = diagnostics.compute_bounds(&footer).unwrap();
+                    assert!(warning.x() > bounds.x() + bounds.width());
+                }
+            }
+            window.widget.close();
+        }
+    });
+}
+
+#[test]
+fn anl_lnx_06_file_tree_aligns_root_and_nested_rows() {
+    run_on_test_gtk(|| {
+        use libadwaita::prelude::AdwApplicationWindowExt;
+        install_test_css_once();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("folder/nested")).unwrap();
+        std::fs::write(root.path().join("root.md"), "# Root").unwrap();
+        std::fs::write(root.path().join("folder/nested.md"), "# Nested").unwrap();
+
+        let worker = worker::Worker::new();
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(480)
+            .default_height(600)
+            .build();
+        let toggle = gtk4::ToggleButton::new();
+        let editor = editor::Editor::new(&worker, &win, &toggle);
+        win.set_content(Some(&editor.widget));
+        win.present();
+        editor.set_root(root.path().to_path_buf(), || {});
+
+        let find_row = |name: &str| {
+            let mut buttons = Vec::new();
+            collect_buttons_in_widget(editor.widget.upcast_ref(), &mut buttons);
+            buttons.into_iter().find(|button| {
+                if !button.has_css_class("file-entry") {
+                    return false;
+                }
+                let mut labels = Vec::new();
+                collect_labels_in_widget(&button.child().unwrap(), &mut labels);
+                labels.iter().any(|label| label.text() == name)
+            })
+        };
+        let assert_pair = |dir: &gtk4::Button, file: &gtk4::Button| {
+            let column_origins = |row: &gtk4::Button| {
+                let icon = find_widget_with_class(row.upcast_ref(), "tree-icon").unwrap();
+                let label = icon.next_sibling().unwrap();
+                [icon, label].map(|widget| widget.compute_bounds(&editor.widget).unwrap().x())
+            };
+            for (a, b) in column_origins(dir).into_iter().zip(column_origins(file)) {
+                assert!((a - b).abs() <= 1.0, "{a} vs {b}");
+            }
+            assert_eq!(dir.height(), file.height());
+        };
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            find_row("root.md").is_some_and(|row| row.width() > 0)
+        });
+        let folder = find_row("folder").unwrap();
+        let root_file = find_row("root.md").unwrap();
+        assert_pair(&folder, &root_file);
+        let arrow = find_widget_with_class(folder.upcast_ref(), "file-disclosure-arrow")
+            .unwrap()
+            .downcast::<gtk4::Image>()
+            .unwrap();
+        assert_eq!(arrow.icon_name().as_deref(), Some("pan-end-symbolic"));
+        assert!(find_row("nested.md").is_none());
+        if std::env::var("GTK_A11Y").as_deref() == Ok("test") {
+            assert!(gtk4::test_accessible_has_state(
+                &folder,
+                gtk4::AccessibleState::Expanded
+            ));
+            assert!(!gtk4::test_accessible_has_state(
+                &root_file,
+                gtk4::AccessibleState::Expanded
+            ));
+        }
+        folder.emit_clicked();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            find_row("nested.md").is_some_and(|row| row.width() > 0)
+        });
+        let nested_file = find_row("nested.md").unwrap();
+        assert_pair(&find_row("nested").unwrap(), &nested_file);
+        assert_eq!(arrow.icon_name().as_deref(), Some("pan-down-symbolic"));
+        folder.emit_clicked();
+        assert!(!nested_file.is_mapped());
+        assert_eq!(arrow.icon_name().as_deref(), Some("pan-end-symbolic"));
+        std::fs::write(root.path().join("folder/added.md"), "# Added").unwrap();
+        folder.emit_clicked();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            find_row("added.md").is_some_and(|row| row.is_mapped())
+        });
+        win.close();
+    });
+}
+
+#[test]
+fn anl_lnx_06_legend_dots_use_chart_palette_in_both_schemes() {
+    use gtk4::cairo::{Context, Format, ImageSurface};
+    use gtk4::gdk::prelude::PaintableExt;
+    use stats_charts::{ChartSpec, ChartTone, StatsChartCanvas};
+
+    run_on_test_gtk(|| {
+        let style = libadwaita::StyleManager::default();
+        let previous = style.color_scheme();
+        let tone = ChartTone::Accent;
+        let dot = StatsChartCanvas::new(ChartSpec::LegendDot { tone });
+        dot.set_halign(gtk4::Align::Center);
+        dot.set_valign(gtk4::Align::Center);
+        let win = gtk4::Window::builder().child(&dot).build();
+        win.present();
+        let paintable = gtk4::WidgetPaintable::new(Some(&dot));
+        for (dark, scheme) in [
+            (false, libadwaita::ColorScheme::ForceLight),
+            (true, libadwaita::ColorScheme::ForceDark),
+        ] {
+            style.set_color_scheme(scheme);
+            dot.queue_draw();
+            pump_gtk_for(std::time::Duration::from_millis(60));
+            assert_eq!((dot.width(), dot.height()), (8, 8));
+            let snapshot = gtk4::Snapshot::new();
+            paintable.snapshot(&snapshot, 8.0, 8.0);
+            let node = snapshot.to_node().unwrap();
+            let mut pixels = ImageSurface::create(Format::ARgb32, 8, 8).unwrap();
+            node.draw(&Context::new(&pixels).unwrap());
+            let stride = pixels.stride() as usize;
+            let offset = 4 * stride + 4 * 4;
+            let data = pixels.data().unwrap();
+            let center = u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
+            let (r, g, b, a) = tone.rgba(dark);
+            for (shift, expected) in [(16, r), (8, g), (0, b), (24, a)] {
+                let actual = ((center >> shift) & 255) as f64;
+                assert!((actual - expected * 255.0).abs() <= 1.0);
+            }
+            assert_eq!(data[0..4], [0; 4]);
+        }
+        win.close();
+        style.set_color_scheme(previous);
     });
 }
 
@@ -11591,6 +11949,25 @@ general = [{{ engine = "eng-a" }}]
         assert!(all_report.overall.cache_hit_rate.is_some());
         let mut labels = Vec::new();
         collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let stats_win = handle.window().unwrap();
+        stats_win.set_default_size(1600, 1000);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            stats_win
+                .surface()
+                .is_some_and(|surface| surface.width() == 1600 && surface.height() == 1000)
+        });
+        for key in [Key::StatsTokenCompositionTitle, Key::StatsRoleShareTitle] {
+            let title = labels
+                .iter()
+                .find(|label| label.text() == text(key))
+                .unwrap();
+            let card = title.parent().unwrap().parent().unwrap();
+            let height = card.height();
+            assert!((148..=320).contains(&height), "{}: {height}px", text(key));
+        }
+        stats_win.set_default_size(1040, 720);
+        drop(stats_win);
         let label_texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
         assert!(label_texts.iter().any(|t| t == "50.0%"), "{label_texts:?}");
         assert!(
@@ -19523,6 +19900,7 @@ code = [{{ engine = "eng-a" }}]
         let ctrl = handle.controller().unwrap();
         // Module 1: Overview (3 charts: Donut, Role HorizontalBar, Outcome SegmentedBar)
         assert_eq!(ctrl.chart_count(), 3);
+        assert!(ctrl.legend_dot_count() >= 10);
         let mut labels = Vec::new();
         collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
         let texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
@@ -19549,6 +19927,7 @@ code = [{{ engine = "eng-a" }}]
         ctrl.select_section(StatsSection::Quality);
         pump_gtk_for(std::time::Duration::from_millis(20));
         assert_eq!(ctrl.chart_count(), 2);
+        assert!(ctrl.legend_dot_count() >= 4);
         labels.clear();
         collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
         let q_texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();

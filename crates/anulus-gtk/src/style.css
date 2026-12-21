@@ -2,13 +2,13 @@
 .workspaces-pane {
   background-color: @sidebar_bg_color;
   color: @sidebar_fg_color;
-  border-right: 1px solid alpha(currentColor, 0.08);
+  border-right: 1px solid alpha(currentColor, 0.06);
 }
 
 .files-pane {
   background-color: @sidebar_bg_color;
   color: @sidebar_fg_color;
-  border-left: 1px solid alpha(currentColor, 0.08);
+  border-left: 1px solid alpha(currentColor, 0.06);
 }
 
 .chat-pane,
@@ -27,7 +27,7 @@ headerbar.pane-header {
   padding: 0 6px;
   background-color: transparent;
   box-shadow: none;
-  border-bottom: 1px solid alpha(currentColor, 0.08);
+  border-bottom: 1px solid alpha(currentColor, 0.06);
 }
 
 headerbar.pane-header button,
@@ -140,8 +140,8 @@ button.stop-action:hover {
 }
 
 .tree-icon-folder {
-  color: @accent_color;
-  opacity: 0.92;
+  color: @sidebar_fg_color;
+  opacity: 0.54;
 }
 
 .tree-icon-file {
@@ -150,7 +150,6 @@ button.stop-action:hover {
 
 .file-root-bar {
   padding: 5px 12px;
-  border-bottom: 1px solid alpha(currentColor, 0.08);
   background-color: alpha(currentColor, 0.025);
 }
 
@@ -199,20 +198,27 @@ button.workspace-collapse-btn:focus-visible {
   min-width: 20px;
 }
 
-button.workspace-add-btn,
-button.workspace-history-btn {
+.workspace-head button.workspace-add-btn,
+.workspace-head button.workspace-history-btn {
   min-width: 28px;
   min-height: 28px;
   padding: 2px;
   border-radius: 7px;
-  opacity: 0.60;
+  opacity: 0.16;
   transition: opacity 120ms ease, background-color 120ms ease;
 }
 
-button.workspace-add-btn:hover,
-button.workspace-add-btn:focus-visible,
-button.workspace-history-btn:hover,
-button.workspace-history-btn:focus-visible {
+.workspace-head:hover button.workspace-add-btn,
+.workspace-head:hover button.workspace-history-btn,
+.workspace-head:focus-within button.workspace-add-btn,
+.workspace-head:focus-within button.workspace-history-btn {
+  opacity: 0.92;
+}
+
+.workspace-head button.workspace-add-btn:hover,
+.workspace-head button.workspace-add-btn:focus-visible,
+.workspace-head button.workspace-history-btn:hover,
+.workspace-head button.workspace-history-btn:focus-visible {
   opacity: 1.0;
   background-color: alpha(currentColor, 0.07);
 }
@@ -273,12 +279,12 @@ button.history-pop-item:hover {
 }
 
 .session-row.selected-session {
-  background-color: alpha(@accent_bg_color, 0.14);
-  color: @accent_color;
+  background-color: alpha(currentColor, 0.105);
+  color: @sidebar_fg_color;
 }
 
 .session-row.selected-session:hover {
-  background-color: alpha(@accent_bg_color, 0.19);
+  background-color: alpha(currentColor, 0.14);
 }
 
 .session-row.selected-session .session-name {
@@ -348,7 +354,7 @@ button.history-pop-item:hover {
 
 .lamp.ready {
   background-color: transparent;
-  border: 1.5px solid alpha(currentColor, 0.48);
+  border: 1.5px solid alpha(@sidebar_fg_color, 0.45);
 }
 
 .lamp.attention {
@@ -356,7 +362,7 @@ button.history-pop-item:hover {
 }
 
 .lamp.inactive {
-  background-color: alpha(@window_fg_color, 0.30);
+  background-color: alpha(@sidebar_fg_color, 0.30);
 }
 
 .inbox-badge {
@@ -376,8 +382,8 @@ button.history-pop-item:hover {
 
 button.footer-btn {
   border-radius: 7px;
-  padding: 5px 10px;
-  min-height: 30px;
+  padding: 3px 9px;
+  min-height: 26px;
   font-size: 0.92em;
   transition: background-color 120ms ease;
 }
@@ -438,19 +444,14 @@ button.compact-btn {
 }
 
 /* Right pane file browser */
-.folder-entry {
-  border-radius: 7px;
-  padding: 4px 6px;
-  transition: background-color 120ms ease;
+button.file-entry {
+  min-height: 24px;
+  padding: 4px 8px;
+  font-weight: normal;
 }
 
-.folder-entry > title {
-  border-radius: 7px;
-  padding: 3px 4px;
-}
-
-.folder-entry > title:hover {
-  background-color: alpha(currentColor, 0.055);
+.file-disclosure-arrow {
+  opacity: 0.55;
 }
 
 .folder-children {
@@ -505,11 +506,11 @@ button.compact-btn {
 
 .markdown-rich-label {
   color: @view_fg_color;
-  line-height: 1.42;
+  line-height: 1.56;
 }
 
 .markdown-rich-compact .markdown-rich-label {
-  line-height: 1.35;
+  line-height: 1.54;
 }
 
 .markdown-rich-heading {
@@ -761,14 +762,14 @@ button.chat-dismiss-btn {
 }
 
 .chat-user-bubble {
-  background-color: alpha(@accent_bg_color, 0.13);
-  border: 1px solid alpha(@accent_bg_color, 0.22);
-  border-radius: 14px 14px 4px 14px;
+  background-color: @card_bg_color;
+  border: 1px solid alpha(currentColor, 0.08);
+  border-radius: 12px 12px 4px 12px;
   padding: 8px 13px;
 }
 
 .chat-user-text {
-  line-height: 1.40;
+  line-height: 1.48;
 }
 
 /* Governance event cards (dispatch, receipt, batch summary, clarification reply) */
@@ -847,7 +848,7 @@ button.chat-gov-toggle:hover {
 
 .chat-stream-label {
   color: @view_fg_color;
-  line-height: 1.42;
+  line-height: 1.54;
 }
 
 /* Collapsible trace group, thought rows, tool rows, subagent cards, plan bar */
@@ -1274,16 +1275,15 @@ button.chat-retry-btn {
 }
 
 .chat-composer-card {
-  background-color: alpha(currentColor, 0.042);
-  border: 1px solid alpha(currentColor, 0.12);
-  border-radius: 14px;
-  padding: 8px 10px 7px 12px;
+  background-color: @card_bg_color;
+  border: 1px solid alpha(currentColor, 0.08);
+  border-radius: 13px;
+  padding: 7px 10px 6px 12px;
   transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .chat-composer-card:focus-within {
-  border-color: alpha(@accent_bg_color, 0.62);
-  background-color: alpha(currentColor, 0.032);
+  border-color: alpha(currentColor, 0.24);
 }
 
 .chat-composer-card.disabled {
@@ -1291,7 +1291,7 @@ button.chat-retry-btn {
 }
 
 .chat-input-scroll {
-  min-height: 26px;
+  min-height: 24px;
 }
 
 /* Override libadwaita default 40px vertical scrollbar slider so single-line inputs stay compact. */
@@ -1353,8 +1353,8 @@ menubutton.chat-perm-btn > button:disabled {
 }
 
 menubutton.chat-perm-btn.perm-auto > button {
-  color: @accent_color;
-  opacity: 0.92;
+  color: @view_fg_color;
+  opacity: 0.74;
 }
 
 menubutton.chat-perm-btn.perm-readonly > button {
@@ -1801,40 +1801,6 @@ menubutton.stats-export-btn > button {
 .stats-chart-title {
   font-size: 0.90em;
   font-weight: 600;
-}
-
-.stats-legend-dot {
-  min-width: 8px;
-  min-height: 8px;
-  border-radius: 999px;
-}
-
-.stats-tone-accent {
-  background-color: @accent_bg_color;
-}
-
-.stats-tone-success {
-  background-color: @success_color;
-}
-
-.stats-tone-amber {
-  background-color: @warning_color;
-}
-
-.stats-tone-danger {
-  background-color: @destructive_color;
-}
-
-.stats-tone-indigo {
-  background-color: #6a68f0;
-}
-
-.stats-tone-purple {
-  background-color: #b45ec2;
-}
-
-.stats-tone-muted {
-  background-color: alpha(currentColor, 0.45);
 }
 
 .stats-legend-row {
