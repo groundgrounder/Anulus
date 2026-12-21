@@ -15681,77 +15681,31 @@ fn anl_lnx_03b_tools_catalog_passive_cache_unsaved_guard_nonblocking_probe_and_f
         fs::create_dir_all(&data_dir).unwrap();
 
         let probe_log = root.join("probe.log");
-        let mock_probe = root.join("mock_probe_acp.py");
+        let mock_probe = root.join("mock_probe_acp.sh");
         fs::write(
             &mock_probe,
-            r#"#!/usr/bin/env python3
-import json, sys, time
-
-log_path = sys.argv[1]
-mode = sys.argv[2]
-with open(log_path, "a", encoding="utf-8") as fh:
-    fh.write(f"probe:{mode}\n")
-if mode == "slow":
-    time.sleep(0.75)
-if mode == "fail":
-    sys.stderr.write("Authorization: Bearer sk-secret-probe-999 https://bob:pass999@proxy.invalid\n")
-    sys.exit(2)
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    req_id = msg.get("id")
-    method = msg.get("method")
-    if method == "initialize":
-        resp = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": 1,
-                "agentCapabilities": {},
-                "agentInfo": {"name": "mock", "version": "1.0"},
-            },
-        }
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
-    elif method == "session/new":
-        resp = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "sessionId": "probe-sess-1",
-                "models": {
-                    "availableModels": [
-                        {
-                            "modelId": "alpha-pro",
-                            "name": "Alpha Pro Bearer sk-model-leak-777",
-                            "description": "api_key=model_secret_888"
-                        },
-                        {
-                            "modelId": "alpha-lite",
-                            "name": "Alpha Lite"
-                        }
-                    ],
-                    "currentModelId": "alpha-pro"
-                },
-                "configOptions": [
-                    {
-                        "id": "thought_level",
-                        "name": "Thought",
-                        "category": "thought_level",
-                        "currentValue": "high",
-                        "options": [
-                            {"value": "low", "name": "Low"},
-                            {"value": "high", "name": "High"}
-                        ]
-                    }
-                ]
-            },
-        }
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
+            r#"#!/bin/sh
+log_path="$1"
+mode="$2"
+printf 'probe:%s\n' "$mode" >> "$log_path"
+if [ "$mode" = "slow" ]; then
+    sleep 0.75
+fi
+if [ "$mode" = "fail" ]; then
+    printf 'Authorization: Bearer sk-secret-probe-999 https://bob:pass999@proxy.invalid\n' >&2
+    exit 2
+fi
+while IFS= read -r line; do
+    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"mock","version":"1.0"}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"probe-sess-1","models":{"availableModels":[{"modelId":"alpha-pro","name":"Alpha Pro Bearer sk-model-leak-777","description":"api_key=model_secret_888"},{"modelId":"alpha-lite","name":"Alpha Lite"}],"currentModelId":"alpha-pro"},"configOptions":[{"id":"thought_level","name":"Thought","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]}}\n' "$id"
+            ;;
+    esac
+done
 "#,
         )
         .unwrap();
@@ -15795,16 +15749,16 @@ id = "daily"
 path = "l1"
 
 [engines.sloweng]
-program = "python3"
+program = "/bin/sh"
 protocol = "acp"
 enforce_landlock = false
-protocol_args = ["-u", {}, {}, "slow"]
+protocol_args = [{}, {}, "slow"]
 
 [engines.flaky]
-program = "python3"
+program = "/bin/sh"
 protocol = "acp"
 enforce_landlock = false
-protocol_args = ["-u", {}, {}, "fail"]
+protocol_args = [{}, {}, "fail"]
 
 [profiles]
 general = [{{ engine = "sloweng" }}]
