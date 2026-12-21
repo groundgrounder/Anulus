@@ -519,6 +519,7 @@ impl Worker {
                 self.timeouts.opening,
                 Control::Model,
                 None,
+                false,
             )? {
                 Ok(result) => {
                     self.acp_controls.read(&result);
@@ -537,12 +538,10 @@ impl Worker {
                 self.timeouts.opening,
                 Control::Model,
                 None,
+                true,
             )? {
                 Ok(result) => {
                     self.acp_controls.read(&result);
-                    if self.acp_controls.controls().current_model_id.is_none() {
-                        self.acp_controls.set_probed_model("model", model);
-                    }
                     return Ok(());
                 }
                 Err(error) => {
@@ -561,7 +560,14 @@ impl Worker {
         let method = "session/set_model";
         let params = json!({"sessionId":self.session().0,"modelId":model});
         let result = self
-            .acp_control_response(method, params, self.timeouts.opening, Control::Model, None)?
+            .acp_control_response(
+                method,
+                params,
+                self.timeouts.opening,
+                Control::Model,
+                None,
+                false,
+            )?
             .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
         self.acp_controls.read_legacy_response(&result);
         Ok(())
@@ -651,7 +657,7 @@ impl Worker {
             return Ok(());
         };
         let result = self
-            .acp_control_response(method, params, self.timeouts.opening, control, None)?
+            .acp_control_response(method, params, self.timeouts.opening, control, None, false)?
             .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
         self.acp_controls.read(&result);
         Ok(())
@@ -664,23 +670,34 @@ impl Worker {
         timeout: Duration,
         control: Control,
         commands: Option<&Receiver<Command>>,
+        probe_model: bool,
     ) -> RuntimeResult<Result<Value, wire::RemoteError>> {
         let config_id = params["configId"].as_str().map(str::to_owned);
         let requested = params["value"].as_str().map(str::to_owned);
         let id = self.request(method, params)?;
         let mut notified = false;
+        let expected_category = match control {
+            Control::Model => "model",
+            Control::ThoughtLevel => "thought_level",
+        };
         let mode = commands.map_or(WaitMode::Open, WaitMode::Control);
         let result = self.wait_response(id, timeout, method, mode, |worker, name, params| {
             if worker.acp_controls_notification(name, params)
                 && let Some(config_id) = &config_id
             {
-                notified |= params["update"]["configOptions"]
+                let update = &params["update"];
+                notified |= update["configOptions"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .any(|option| {
-                        option["id"] == config_id.as_str() && option["currentValue"].is_string()
-                    });
+                        (option["id"] == config_id.as_str()
+                            || option["category"] == expected_category)
+                            && option["currentValue"].is_string()
+                    })
+                    || (matches!(control, Control::Model)
+                        && (update["currentModelId"].is_string()
+                            || update["models"]["currentModelId"].is_string()));
             }
         });
         if !notified
@@ -688,8 +705,12 @@ impl Worker {
             && !response["configOptions"].is_array()
             && let (Some(config_id), Some(requested)) = (config_id, requested)
         {
-            self.acp_controls
-                .set_current(control, &config_id, requested);
+            if probe_model {
+                self.acp_controls.set_probed_model(&config_id, requested);
+            } else {
+                self.acp_controls
+                    .set_current(control, &config_id, requested);
+            }
         }
         if self.state() != SessionState::Opening
             && result
@@ -828,6 +849,7 @@ impl Worker {
                         self.timeouts.handshake,
                         control,
                         Some(commands),
+                        false,
                     )?
                     .map_err(|error| {
                         let kind = if error.code == -32601 {
@@ -1860,7 +1882,6 @@ fn is_acp_model_unsupported(error: &RuntimeError) -> bool {
         || lower.contains("not supported")
         || lower.contains("not implemented")
         || lower.contains("unknown config")
-        || lower.contains("invalid config")
         || lower.contains("method not found")
 }
 

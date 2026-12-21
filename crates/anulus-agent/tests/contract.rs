@@ -3406,7 +3406,17 @@ fn acp_opening_waits_for_trailing_config_option_update_and_applies_model_and_tho
 
 #[test]
 fn acp_opening_probes_set_config_option_after_grace_and_enters_ready() {
-    for return_options in [true, false] {
+    for (opening_current_model, return_options, notify_model, expected_model) in [
+        (None, true, None, "probed-model"),
+        (None, false, None, "probed-model"),
+        (Some("default-model"), false, None, "probed-model"),
+        (
+            Some("default-model"),
+            false,
+            Some("notified-model"),
+            "notified-model",
+        ),
+    ] {
         let (engine, peer) = mock(Handshake::Silent);
         let clock = ManualClock::new();
         let runtime = runtime([engine]).with_clock(clock.clone());
@@ -3419,7 +3429,11 @@ fn acp_opening_probes_set_config_option_after_grace_and_enters_ready() {
         let init = peer.call("initialize");
         peer.frame(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}));
         let open = peer.call("session/new");
-        peer.frame(json!({"jsonrpc":"2.0","id":open["id"],"result":{"sessionId":"acp-engine"}}));
+        let open_result = match opening_current_model {
+            Some(current) => json!({"sessionId":"acp-engine","currentModelId":current}),
+            None => json!({"sessionId":"acp-engine"}),
+        };
+        peer.frame(json!({"jsonrpc":"2.0","id":open["id"],"result":open_result}));
         peer.frame(json!({"jsonrpc":"2.0","id":"barrier","method":"fixture/ping","params":{}}));
         assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], "barrier");
         assert!(
@@ -3434,6 +3448,14 @@ fn acp_opening_probes_set_config_option_after_grace_and_enters_ready() {
             probe["params"],
             json!({"sessionId":"acp-engine","configId":"model","value":"probed-model"})
         );
+        if let Some(notified) = notify_model {
+            peer.update(
+                "acp-engine",
+                json!({"sessionUpdate":"config_option_update","configOptions":[
+                    {"id":"model","category":"model","currentValue":notified}
+                ]}),
+            );
+        }
         if return_options {
             let model_opt = json!({
                 "id":"model","category":"model","currentValue":"probed-model",
@@ -3460,7 +3482,11 @@ fn acp_opening_probes_set_config_option_after_grace_and_enters_ready() {
         let (identity, _) = ready(&session);
         assert_eq!(
             identity.model.session_confirmed,
-            Some(ModelId("probed-model".into()))
+            Some(ModelId(expected_model.into()))
+        );
+        assert_eq!(
+            session.controls().current_model_id.as_deref(),
+            Some(expected_model)
         );
         if return_options {
             assert_eq!(
@@ -3486,6 +3512,18 @@ fn acp_opening_probe_maps_unsupported_errors_and_preserves_other_protocol_errors
             "Unknown configId: model",
             ErrorCode::UnsupportedCapability,
             "acp_model",
+        ),
+        (
+            -32000,
+            "Unknown configId: model",
+            ErrorCode::UnsupportedCapability,
+            "acp_model",
+        ),
+        (
+            -32000,
+            "Invalid configuration value: model is unavailable for your account",
+            ErrorCode::ProtocolError,
+            "session/set_config_option",
         ),
         (
             429,

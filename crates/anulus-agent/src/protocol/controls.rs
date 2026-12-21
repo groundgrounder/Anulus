@@ -152,14 +152,21 @@ impl AcpControls {
     }
 
     pub(crate) fn set_probed_model(&mut self, config_id: &str, value: String) {
-        if self.model.is_none() {
-            self.model = Some(AcpOption {
-                id: Some(config_id.to_owned()),
-                current: Some(value),
-                choices: Vec::new(),
-            });
-        } else {
-            self.set_current(Control::Model, config_id, value);
+        self.legacy_current_model = None;
+        match &mut self.model {
+            Some(option) => {
+                if option.id.is_none() {
+                    option.id = Some(config_id.to_owned());
+                }
+                option.current = Some(value);
+            }
+            None => {
+                self.model = Some(AcpOption {
+                    id: Some(config_id.to_owned()),
+                    current: Some(value),
+                    choices: Vec::new(),
+                });
+            }
         }
     }
 
