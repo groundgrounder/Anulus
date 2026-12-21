@@ -505,6 +505,12 @@ impl Worker {
         if self.acp_controls.prefer_confirmed_model(&model) {
             return Ok(());
         }
+        if self.acp_controls.model_config_id().is_none() && !opening["models"].is_object() {
+            self.wait_acp_opening_controls(&model)?;
+            if self.acp_controls.prefer_confirmed_model(&model) {
+                return Ok(());
+            }
+        }
         if let Some(config_id) = self.acp_controls.model_config_id() {
             let params = json!({"sessionId":self.session().0,"configId":config_id,"value":model});
             match self.acp_control_response(
@@ -524,10 +530,33 @@ impl Worker {
                 }
             }
         } else if !opening["models"].is_object() {
-            return Err(RuntimeError::new(
-                ErrorCode::UnsupportedCapability,
-                "acp_model",
-            ));
+            let params = json!({"sessionId":self.session().0,"configId":"model","value":model});
+            match self.acp_control_response(
+                "session/set_config_option",
+                params,
+                self.timeouts.opening,
+                Control::Model,
+                None,
+            )? {
+                Ok(result) => {
+                    self.acp_controls.read(&result);
+                    if self.acp_controls.controls().current_model_id.is_none() {
+                        self.acp_controls.set_probed_model("model", model);
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    let runtime_error =
+                        error.at(ErrorCode::ProtocolError, "session/set_config_option");
+                    if is_acp_model_unsupported(&runtime_error) {
+                        return Err(RuntimeError::new(
+                            ErrorCode::UnsupportedCapability,
+                            "acp_model",
+                        ));
+                    }
+                    return Err(runtime_error);
+                }
+            }
         }
         let method = "session/set_model";
         let params = json!({"sessionId":self.session().0,"modelId":model});
@@ -536,6 +565,72 @@ impl Worker {
             .map_err(|error| error.at(ErrorCode::ProtocolError, method))?;
         self.acp_controls.read_legacy_response(&result);
         Ok(())
+    }
+
+    fn wait_acp_opening_controls(&mut self, requested_model: &str) -> RuntimeResult<()> {
+        let grace = self.timeouts.opening.min(Duration::from_secs(3));
+        let start = self.clock.now();
+        loop {
+            if self.shared.closing.load(Ordering::Acquire) {
+                return Err(closed("acp_model"));
+            }
+            if self.events.overflow {
+                return Err(RuntimeError::new(ErrorCode::QueueFull, "events"));
+            }
+            if self.incoming.is_empty()
+                && (self.acp_controls.prefer_confirmed_model(requested_model)
+                    || self.acp_controls.model_config_id().is_some())
+            {
+                return Ok(());
+            }
+            let elapsed = self.clock.now().duration_since(start);
+            let message = if !self.incoming.is_empty() {
+                self.receive(Duration::ZERO)?
+            } else if elapsed >= grace {
+                return Ok(());
+            } else {
+                self.receive(POLL.min(grace.saturating_sub(elapsed)))?
+            };
+            if let Some(message) = message {
+                match message {
+                    Ok(Message::Response {
+                        id: Some(response),
+                        result,
+                    }) if self.late_controls.contains_key(&response) => {
+                        self.response(response, result)?;
+                    }
+                    Ok(Message::Response {
+                        id: None,
+                        result: Err(error),
+                    }) => {
+                        self.events.emit(AgentEvent::Error(
+                            error.at(ErrorCode::ProtocolError, "acp_model"),
+                        ));
+                    }
+                    Ok(Message::Request { id, method, .. }) => {
+                        self.refuse_opening_request(&id, &method)?;
+                    }
+                    Ok(Message::Notification { method, params }) => {
+                        self.acp_controls_notification(&method, &params);
+                    }
+                    Ok(_) => {}
+                    Err(error) => self.events.emit(AgentEvent::Error(error)),
+                }
+            }
+            self.events.flush();
+        }
+    }
+
+    fn refuse_opening_request(&mut self, id: &Value, method: &str) -> RuntimeResult<()> {
+        let refusal = match method {
+            "elicitation/create" => ApprovalRoute::AcpForm,
+            "session/request_permission" => ApprovalRoute::AcpPermission,
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                ApprovalRoute::Codex
+            }
+            _ => return self.unsupported(id),
+        };
+        self.respond(id, refusal.result(None))
     }
 
     fn configure_acp_thought_level(&mut self) -> RuntimeResult<()> {
@@ -1660,17 +1755,7 @@ impl Worker {
                             .emit(AgentEvent::Error(error.at(ErrorCode::ProtocolError, stage)));
                     }
                     Ok(Message::Request { id, method, .. }) => {
-                        let refusal = match method.as_str() {
-                            "elicitation/create" => ApprovalRoute::AcpForm,
-                            "session/request_permission" => ApprovalRoute::AcpPermission,
-                            "item/commandExecution/requestApproval"
-                            | "item/fileChange/requestApproval" => ApprovalRoute::Codex,
-                            _ => {
-                                self.unsupported(&id)?;
-                                continue;
-                            }
-                        };
-                        self.respond(&id, refusal.result(None))?;
+                        self.refuse_opening_request(&id, &method)?;
                     }
                     Ok(Message::Notification { method, params }) => {
                         on_notification(self, &method, &params);
@@ -1761,6 +1846,22 @@ fn closed(stage: &'static str) -> RuntimeError {
 }
 fn expired() -> RuntimeError {
     RuntimeError::new(ErrorCode::ApprovalExpired, "decision")
+}
+
+fn is_acp_model_unsupported(error: &RuntimeError) -> bool {
+    if matches!(error.protocol_code, Some(-32601 | -32602)) {
+        return true;
+    }
+    let Some(detail) = error.detail.as_deref() else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.contains("not implemented")
+        || lower.contains("unknown config")
+        || lower.contains("invalid config")
+        || lower.contains("method not found")
 }
 
 fn option(choices: &[Choice], kind: ApprovalOptionKind) -> RuntimeResult<&Choice> {

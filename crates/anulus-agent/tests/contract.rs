@@ -3328,3 +3328,204 @@ fn codex_live_and_replayed_tools_share_titles_and_bounded_content() {
     finished(&session, turn, TurnStatus::Completed);
     session.close().unwrap();
 }
+
+#[test]
+fn acp_opening_waits_for_trailing_config_option_update_and_applies_model_and_thought_level() {
+    let (engine, peer) = mock(Handshake::Silent);
+    let clock = ManualClock::new();
+    let runtime = runtime([engine]).with_clock(clock);
+    let run = std::thread::spawn(move || {
+        let mut cfg = config(Adapter::Acp);
+        cfg.model = Some("target-model".into());
+        cfg.thought_level = Some("high".into());
+        runtime.start(cfg).unwrap()
+    });
+    let init = peer.call("initialize");
+    peer.frame(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}));
+    let open = peer.call("session/new");
+    peer.frame(json!({"jsonrpc":"2.0","id":open["id"],"result":{
+        "sessionId":"acp-engine","configOptions":[]
+    }}));
+    // Confirm the worker is inside the opening grace loop and pumps client callbacks.
+    peer.frame(json!({"jsonrpc":"2.0","id":"grace-ping","method":"fixture/ping","params":{}}));
+    let ping_reply = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(ping_reply["id"], "grace-ping");
+    assert_eq!(ping_reply["error"]["code"], -32601);
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(25))
+            .is_err()
+    );
+
+    let model_opt = json!({
+        "id":"model-choice","category":"model","currentValue":"default-model",
+        "options":[{"name":"Default","value":"default-model"},{"name":"Target","value":"target-model"}]
+    });
+    let effort_opt = json!({
+        "id":"effort-choice","category":"thought_level","currentValue":"low",
+        "options":[{"name":"Low","value":"low"},{"name":"High","value":"high"}]
+    });
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"config_option_update","configOptions":[model_opt.clone(), effort_opt.clone()]}),
+    );
+
+    let set_model = peer.call("session/set_config_option");
+    assert_eq!(
+        set_model["params"],
+        json!({"sessionId":"acp-engine","configId":"model-choice","value":"target-model"})
+    );
+    let mut updated_model = model_opt;
+    updated_model["currentValue"] = json!("target-model");
+    peer.frame(json!({"jsonrpc":"2.0","id":set_model["id"],"result":{
+        "configOptions":[updated_model.clone(), effort_opt.clone()]
+    }}));
+
+    let set_effort = peer.call("session/set_config_option");
+    assert_eq!(
+        set_effort["params"],
+        json!({"sessionId":"acp-engine","configId":"effort-choice","value":"high"})
+    );
+    let mut updated_effort = effort_opt;
+    updated_effort["currentValue"] = json!("high");
+    peer.frame(json!({"jsonrpc":"2.0","id":set_effort["id"],"result":{
+        "configOptions":[updated_model, updated_effort]
+    }}));
+
+    let session = run.join().unwrap();
+    let (identity, _) = ready(&session);
+    assert_eq!(
+        identity.model.session_confirmed,
+        Some(ModelId("target-model".into()))
+    );
+    let controls = session.controls();
+    assert_eq!(controls.current_model_id.as_deref(), Some("target-model"));
+    assert_eq!(controls.current_thought_level_id.as_deref(), Some("high"));
+    session.close().unwrap();
+}
+
+#[test]
+fn acp_opening_probes_set_config_option_after_grace_and_enters_ready() {
+    for return_options in [true, false] {
+        let (engine, peer) = mock(Handshake::Silent);
+        let clock = ManualClock::new();
+        let runtime = runtime([engine]).with_clock(clock.clone());
+        let run = std::thread::spawn(move || {
+            let mut cfg = config(Adapter::Acp);
+            cfg.model = Some("probed-model".into());
+            cfg.thought_level = Some("high".into());
+            runtime.start(cfg).unwrap()
+        });
+        let init = peer.call("initialize");
+        peer.frame(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}));
+        let open = peer.call("session/new");
+        peer.frame(json!({"jsonrpc":"2.0","id":open["id"],"result":{"sessionId":"acp-engine"}}));
+        peer.frame(json!({"jsonrpc":"2.0","id":"barrier","method":"fixture/ping","params":{}}));
+        assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], "barrier");
+        assert!(
+            peer.outbound
+                .recv_timeout(Duration::from_millis(25))
+                .is_err()
+        );
+
+        clock.advance_by(3);
+        let probe = peer.call("session/set_config_option");
+        assert_eq!(
+            probe["params"],
+            json!({"sessionId":"acp-engine","configId":"model","value":"probed-model"})
+        );
+        if return_options {
+            let model_opt = json!({
+                "id":"model","category":"model","currentValue":"probed-model",
+                "options":[{"name":"Probed","value":"probed-model"}]
+            });
+            let effort_opt = json!({
+                "id":"effort","category":"thought_level","currentValue":"low",
+                "options":[{"name":"Low","value":"low"},{"name":"High","value":"high"}]
+            });
+            peer.frame(json!({"jsonrpc":"2.0","id":probe["id"],"result":{
+                "configOptions":[model_opt, effort_opt]
+            }}));
+            let set_effort = peer.call("session/set_config_option");
+            assert_eq!(
+                set_effort["params"],
+                json!({"sessionId":"acp-engine","configId":"effort","value":"high"})
+            );
+            peer.frame(json!({"jsonrpc":"2.0","id":set_effort["id"],"result":{}}));
+        } else {
+            peer.frame(json!({"jsonrpc":"2.0","id":probe["id"],"result":{}}));
+        }
+
+        let session = run.join().unwrap();
+        let (identity, _) = ready(&session);
+        assert_eq!(
+            identity.model.session_confirmed,
+            Some(ModelId("probed-model".into()))
+        );
+        if return_options {
+            assert_eq!(
+                session.controls().current_thought_level_id.as_deref(),
+                Some("high")
+            );
+        }
+        session.close().unwrap();
+    }
+}
+
+#[test]
+fn acp_opening_probe_maps_unsupported_errors_and_preserves_other_protocol_errors() {
+    for (code, message, expected_code, expected_stage) in [
+        (
+            -32601,
+            "Method not found",
+            ErrorCode::UnsupportedCapability,
+            "acp_model",
+        ),
+        (
+            -32602,
+            "Unknown configId: model",
+            ErrorCode::UnsupportedCapability,
+            "acp_model",
+        ),
+        (
+            429,
+            "Quota exhausted",
+            ErrorCode::ProtocolError,
+            "session/set_config_option",
+        ),
+    ] {
+        let (engine, peer) = mock(Handshake::Silent);
+        let clock = ManualClock::new();
+        let runtime = runtime([engine]).with_clock(clock.clone());
+        let started_at = Instant::now();
+        let run = std::thread::spawn(move || {
+            let mut cfg = config(Adapter::Acp);
+            cfg.model = Some("target-model".into());
+            runtime.start(cfg)
+        });
+        let init = peer.call("initialize");
+        peer.frame(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}));
+        let open = peer.call("session/new");
+        peer.frame(json!({"jsonrpc":"2.0","id":open["id"],"result":{"sessionId":"acp-engine"}}));
+        peer.frame(json!({"jsonrpc":"2.0","id":"barrier","method":"fixture/ping","params":{}}));
+        assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], "barrier");
+
+        clock.advance_by(3);
+        let probe = peer.call("session/set_config_option");
+        assert_eq!(
+            probe["params"],
+            json!({"sessionId":"acp-engine","configId":"model","value":"target-model"})
+        );
+        peer.frame(json!({
+            "jsonrpc":"2.0","id":probe["id"],"error":{"code":code,"message":message}
+        }));
+
+        let error = run.join().unwrap().err().unwrap();
+        assert_eq!((error.code, error.stage), (expected_code, expected_stage));
+        if expected_code == ErrorCode::ProtocolError {
+            assert_eq!(error.protocol_code, Some(code));
+            assert_eq!(error.detail.as_deref(), Some(message));
+        }
+        assert!(started_at.elapsed() < WAIT);
+    }
+}

@@ -151,6 +151,18 @@ impl AcpControls {
         }
     }
 
+    pub(crate) fn set_probed_model(&mut self, config_id: &str, value: String) {
+        if self.model.is_none() {
+            self.model = Some(AcpOption {
+                id: Some(config_id.to_owned()),
+                current: Some(value),
+                choices: Vec::new(),
+            });
+        } else {
+            self.set_current(Control::Model, config_id, value);
+        }
+    }
+
     pub(crate) fn controls(&self) -> SessionControls {
         let mut controls = SessionControls {
             models: self.legacy_models.clone(),
