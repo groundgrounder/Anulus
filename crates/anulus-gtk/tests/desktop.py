@@ -168,6 +168,9 @@ def install_mock_discovered_cli(root, mock, reports):
     return bin_dir
 
 
+SYNTHETIC_STATS_SECRET = "sk-anulus-test-secret-04"
+
+
 def prepare(root):
     for folder in ("root/runs", "area/prompts", "area/reports", "checkout/a", "checkout/b"):
         (root / folder).mkdir(parents=True)
@@ -263,7 +266,7 @@ def prepare(root):
               reason_code="spec_gap", duration_sec=14,
               usage={"input_tokens": 9500, "output_tokens": 1800, "cost_usd": 0.02}),
         event("PROBE", "failed", "j-probe", 11, days_ago=2, hour=22, minute=5, host="laptop-b",
-              brief_version="v1", engine="acp-mock", model="fast-v1", model_family="fast",
+              brief_version="v1", engine=f"probe-{SYNTHETIC_STATS_SECRET}", model="fast-v1", model_family="fast",
               profile="fast", reason_code="env_issue", duration_sec=8,
               usage={"input_tokens": 4200, "output_tokens": 600, "cost_usd": 0.006},
               summary="Transient network timeout during probe"),
@@ -284,7 +287,7 @@ def prepare(root):
               profile="code", duration_sec=28,
               usage={"input_tokens": 44000, "cache_read_tokens": 31000, "cache_write_tokens": 4500,
                      "output_tokens": 11200, "reasoning_tokens": 2800, "cost_usd": 0.11},
-              summary="Completed DST boundary audit across timezones"),
+              summary=f"Completed DST boundary audit across timezones (token={SYNTHETIC_STATS_SECRET})"),
         event("REVIEW", "needs_human", "review-v", 15, role="VERIFY", parent_job_id="j-audit",
               days_ago=1, hour=16, minute=30, host="laptop-b", brief_version="v1",
               engine="codex-mock", model="review-v1", model_family="review", profile="verify_cross",
@@ -318,6 +321,8 @@ program = "python3"
 protocol = "acp"
 protocol_args = ["-u", {json.dumps(str(mock))}, "acp", "desktop", "--cred-dir", {json.dumps(str(reports))}, "--model", "sample-v2"]
 default_family = "sample"
+[engines.acp-mock.protocol_env]
+SYNTHETIC_API_KEY = {json.dumps(SYNTHETIC_STATS_SECRET)}
 
 [engines.codex-mock]
 program = "python3"
@@ -973,6 +978,23 @@ class Desktop:
     def capture_stats(self, stwid, filename, include_popups=False):
         return self.capture_window(stwid, filename, expected_size="1040x720", include_popups=include_popups)
 
+    def window_geometry(self, wid):
+        geom = command("xdotool", "getwindowgeometry", "--shell", wid)
+        vals = dict(line.split("=", 1) for line in geom.splitlines() if "=" in line)
+        return int(vals["WIDTH"]), int(vals["HEIGHT"])
+
+    def region_signature(self, wid, x, y, width, height):
+        command("xdotool", "mousemove", "1520", "900")
+        time.sleep(0.1)
+        with tempfile.NamedTemporaryFile(suffix=".png") as shot:
+            command("magick", "import", "-window", wid, shot.name)
+            out = command(
+                "magick", shot.name, "-crop", f"{width}x{height}+{x}+{y}", "+repage",
+                "-format", "%# %[fx:standard_deviation]", "info:",
+            ).strip()
+            sig, var = out.split()
+            return sig, float(var)
+
     def pixel(self, x, y):
         with tempfile.NamedTemporaryFile(suffix=".png") as shot:
             command("magick", "import", "-window", self.wid, shot.name)
@@ -1072,7 +1094,11 @@ class Desktop:
         if details:
             print(details, end="")
         self.log.close()
-        assert "Gtk-WARNING" not in details and "Gtk-CRITICAL" not in details, details
+        assert (
+            "Gtk-WARNING" not in details
+            and "Gtk-CRITICAL" not in details
+            and "GLib-CRITICAL" not in details
+        ), details
 
 
 def install_default_editor(root):
@@ -2003,68 +2029,18 @@ def run(desktop, scheme):
         print("light: hot-refreshed New Session launched newly added omp engine without restart", flush=True)
 
         # Independent Five-Module Statistics Window: capture all 5 modules in light,
-        # exercise family drill-down, runs search/expand, 3-format export, and shortcuts.
+        # exercise family drill-down, runs status filters & search/expand, 3-format export + redaction,
+        # popover Escape priority, SearchEntry-focused Escape close, and shortcuts.
         click(118, 775)
         stwid = desktop.wait_stats_window()
         assert len(desktop.stats_windows()) == 1, desktop.stats_windows()
-        time.sleep(0.5)
-        desktop.capture_stats(stwid, "stats-overview-light.png")
-
-        # Switch to Usage via Ctrl+Alt+2, capture, toggle family expansion, export JSON/CSV/MD
-        key("ctrl+alt+2")
-        time.sleep(0.35)
-        desktop.capture_stats(stwid, "stats-usage-light.png")
-        desktop.click_in(stwid, 300, 560)  # Toggle model family row
-        time.sleep(0.25)
-        for item_y, suffix in [(120, "json"), (150, "csv"), (180, "md")]:
-            desktop.click_in(stwid, 990, 70)  # Open Export popover
-            time.sleep(0.25)
-            desktop.click_in(stwid, 960, item_y)  # Pick JSON / CSV / Markdown
-            time.sleep(0.45)
-            destination = desktop.root / f"report.{suffix}"
-            key("ctrl+a")
-            desktop.type(destination.name)
-            key("Return")
-            wait(
-                lambda: destination.exists() and destination.stat().st_size > 0,
-                f"{suffix} was not exported",
-            )
-            subprocess.run(["xdotool", "windowfocus", "--sync", stwid], check=False, capture_output=True)
-            time.sleep(0.2)
-        data = json.loads((desktop.root / "report.json").read_text())
-        assert any(q["tech_bug"] == 1 for q in data["l3_attributed_quality"]), data["l3_attributed_quality"]
-        assert len(list(csv.reader((desktop.root / "report.csv").open()))) > 4
-        assert "sample-v2" in (desktop.root / "report.md").read_text()
-
-        # Switch to Quality (Ctrl+Alt+3), Rhythm (Ctrl+Alt+4), Runs (Ctrl+Alt+5)
+        verify_stats_light(desktop, stwid)
         key("ctrl+alt+3")
-        time.sleep(0.35)
-        desktop.capture_stats(stwid, "stats-quality-light.png")
-
-        key("ctrl+alt+4")
-        time.sleep(0.35)
-        desktop.capture_stats(stwid, "stats-rhythm-light.png")
-
-        key("ctrl+alt+5")
-        time.sleep(0.35)
-        desktop.capture_stats(stwid, "stats-runs-light.png")
-        # Search AUDIT and expand row to verify scrubbed summary display
-        desktop.click_in(stwid, 640, 126)  # Focus Runs search entry
-        desktop.type("AUDIT")
-        time.sleep(0.25)
-        desktop.click_in(stwid, 460, 212)  # Expand filtered AUDIT row
-        time.sleep(0.25)
-        desktop.capture_stats(stwid, "stats-runs-search-light.png")
-
-        # Close via Escape, then verify main window Ctrl+Alt+3 shortcut opens directly on Quality
-        key("Escape")
-        desktop.wait_stats_closed()
-        key("ctrl+alt+3")
-        stwid2 = desktop.wait_stats_window()
+        desktop.wait_stats_window()
         assert len(desktop.stats_windows()) == 1, desktop.stats_windows()
         key("ctrl+w")
         desktop.wait_stats_closed()
-        print("light: independent 5-module statistics dashboard, charts, runs search, shortcuts, and exports passed", flush=True)
+        print("light: independent 5-module statistics dashboard, charts, runs filters/search, redaction, Escape, shortcuts, and 3-format exports passed", flush=True)
 
         launch_override(desktop, "L1", force=1, engine_index=0, expected="http://127.0.0.1:9", label="proxy-on")
         launch_override(desktop, "L1", force=2, engine_index=1, expected=None, label="proxy-off")
@@ -2246,6 +2222,138 @@ def run_settings_only(desktop, scheme):
     print(f"{scheme}: independent 4-tab settings and stats verification passed", flush=True)
 
 
+def verify_stats_light(desktop, stwid):
+    key = desktop.key
+    time.sleep(0.5)
+    desktop.capture_stats(stwid, "stats-overview-light.png")
+
+    # Switch to Usage via Ctrl+Alt+2, capture, toggle family expansion, export JSON/CSV/MD
+    key("ctrl+alt+2")
+    time.sleep(0.35)
+    desktop.capture_stats(stwid, "stats-usage-light.png")
+    desktop.click_in(stwid, 300, 560)  # Toggle model family row
+    time.sleep(0.25)
+
+    # Export JSON / CSV / Markdown via Export popover keyboard navigation (avoids fragile item-Y coords)
+    for item_idx, suffix in [(0, "json"), (1, "csv"), (2, "md")]:
+        desktop.click_in(stwid, 990, 68)  # Open Export popover
+        time.sleep(0.25)
+        for _ in range(item_idx):
+            key("Down")
+        key("Return")
+        time.sleep(0.45)
+        destination = desktop.root / f"report.{suffix}"
+        if destination.exists():
+            destination.unlink()
+        key("ctrl+a")
+        desktop.type(destination.name)
+        key("Return")
+        wait(
+            lambda: destination.exists() and destination.stat().st_size > 0,
+            f"{suffix} was not exported",
+        )
+        subprocess.run(["xdotool", "windowfocus", "--sync", stwid], check=False, capture_output=True)
+        time.sleep(0.25)
+
+    # Strict format structure & synthetic credential redaction assertions across all 3 formats
+    raw_json = (desktop.root / "report.json").read_text(encoding="utf-8")
+    assert SYNTHETIC_STATS_SECRET not in raw_json, "synthetic secret leaked in report.json"
+    assert "[redacted]" in raw_json, "expected [redacted] marker in report.json"
+    data = json.loads(raw_json)
+    assert isinstance(data, dict), type(data)
+    assert {"overall", "runs", "l3_attributed_quality"} <= set(data), sorted(data)
+    assert any(q["tech_bug"] == 1 for q in data["l3_attributed_quality"]), data["l3_attributed_quality"]
+    audit_runs = [r for r in data["runs"] if r.get("task_id") == "AUDIT"]
+    assert audit_runs and "[redacted]" in (audit_runs[0].get("summary") or ""), audit_runs
+
+    raw_csv = (desktop.root / "report.csv").read_text(encoding="utf-8")
+    assert not raw_csv.lstrip().startswith("{"), raw_csv[:80]
+    assert SYNTHETIC_STATS_SECRET not in raw_csv, "synthetic secret leaked in report.csv"
+    assert "[redacted]" in raw_csv, "expected [redacted] marker in report.csv"
+    csv_rows = list(csv.reader(raw_csv.splitlines()))
+    assert len(csv_rows) > 4, len(csv_rows)
+    assert csv_rows[0][:4] == ["view", "group", "family", "is_trial"], csv_rows[0]
+    assert all(len(r) == len(csv_rows[0]) for r in csv_rows[1:]), "inconsistent CSV column counts"
+    assert any(r[0] == "overall" for r in csv_rows[1:]), "CSV missing overall row"
+    assert any(r[0] == "run" for r in csv_rows[1:]), "CSV missing run rows"
+
+    raw_md = (desktop.root / "report.md").read_text(encoding="utf-8")
+    first_md_line = next((line.strip() for line in raw_md.splitlines() if line.strip()), "")
+    assert first_md_line.startswith("#") and not first_md_line.startswith("{"), first_md_line
+    assert "\n## " in raw_md and "| --- |" in raw_md, raw_md[:240]
+    assert "sample-v2" in raw_md, "report.md missing sample-v2"
+    assert SYNTHETIC_STATS_SECRET not in raw_md, "synthetic secret leaked in report.md"
+    assert r"\[redacted\]" in raw_md or "[redacted]" in raw_md, "expected redacted marker in report.md"
+    print(
+        "light: verified JSON/CSV/Markdown structure & [redacted] scrubbing "
+        f"(json={len(raw_json)}B csv={len(csv_rows)} rows md={len(raw_md)}B)",
+        flush=True,
+    )
+
+    # Switch to Quality (Ctrl+Alt+3), Rhythm (Ctrl+Alt+4), Runs (Ctrl+Alt+5)
+    key("ctrl+alt+3")
+    time.sleep(0.35)
+    desktop.capture_stats(stwid, "stats-quality-light.png")
+
+    key("ctrl+alt+4")
+    time.sleep(0.35)
+    desktop.capture_stats(stwid, "stats-rhythm-light.png")
+
+    key("ctrl+alt+5")
+    time.sleep(0.35)
+    desktop.capture_stats(stwid, "stats-runs-light.png")
+
+    # Click through all 5 Runs status filter buttons (全部 / 通过 / 返工 / 阻塞 / 失败) and verify view changes
+    status_clicks = [
+        ("all", 197),
+        ("passed", 235),
+        ("rework", 273),
+        ("blocked", 311),
+        ("failed", 349),
+    ]
+    filter_sigs = {}
+    filter_vars = {}
+    for label, x in status_clicks:
+        desktop.click_in(stwid, x, 130)
+        time.sleep(0.25)
+        sig, var = desktop.region_signature(stwid, 175, 175, 800, 490)
+        filter_sigs[label] = sig
+        filter_vars[label] = var
+    assert len(set(filter_sigs.values())) == 5, f"status filter clicks did not produce 5 distinct views: {filter_sigs}"
+    assert (
+        filter_vars["all"] > filter_vars["passed"] > filter_vars["rework"] > filter_vars["blocked"]
+    ), f"unexpected row-density trend across filters: {filter_vars}"
+    # Return to 全部 (All) and verify full table is restored
+    desktop.click_in(stwid, 197, 130)
+    time.sleep(0.25)
+    restored_all_sig, restored_all_var = desktop.region_signature(stwid, 175, 175, 800, 490)
+    assert restored_all_sig != filter_sigs["failed"], "clicking 全部 did not leave 失败 view"
+    assert abs(restored_all_var - filter_vars["all"]) < 0.003, (restored_all_var, filter_vars["all"])
+    print(f"light: verified Runs status filter switching (全部/通过/返工/阻塞/失败): {filter_vars}", flush=True)
+
+    # Search AUDIT and expand row to verify scrubbed summary display in UI screenshot
+    desktop.click_in(stwid, 640, 130)  # Focus Runs search entry
+    desktop.type("AUDIT")
+    time.sleep(0.25)
+    desktop.click_in(stwid, 460, 212)  # Expand filtered AUDIT row
+    time.sleep(0.25)
+    desktop.capture_stats(stwid, "stats-runs-search-light.png")
+
+    # Verify Escape dismisses an open Export popover first without closing the stats window
+    desktop.click_in(stwid, 990, 68)  # Open Export popover
+    time.sleep(0.25)
+    key("Escape")
+    time.sleep(0.25)
+    assert len(desktop.stats_windows()) == 1, "Escape on open Export popover must not close stats window"
+
+    # Re-focus Runs SearchEntry (with "AUDIT" still populated) and verify Escape closes stats window directly
+    desktop.click_in(stwid, 640, 130)
+    time.sleep(0.2)
+    key("Escape")
+    desktop.wait_stats_closed()
+    print("light: verified Export popover Escape priority and SearchEntry-focused Escape window close", flush=True)
+
+
 def run_english(desktop, scheme):
     click, key = desktop.click, desktop.key
     desktop.capture(f"english-main-{scheme}.png")
@@ -2275,6 +2383,23 @@ def run_english(desktop, scheme):
     stwid = desktop.wait_stats_window()
     time.sleep(0.5)
     desktop.capture_stats(stwid, f"english-stats-overview-{scheme}.png")
+
+    # Switch to English Usage, capture at 1040x720, then resize to 840x560 and verify zero rebound across all 5 modules
+    key("ctrl+alt+2")
+    time.sleep(0.35)
+    desktop.capture_stats(stwid, f"english-stats-usage-{scheme}.png")
+    command("xdotool", "windowsize", "--sync", stwid, "840", "560")
+    time.sleep(0.35)
+    for mod_idx in (2, 1, 3, 4, 5, 2):
+        key(f"ctrl+alt+{mod_idx}")
+        time.sleep(0.25)
+        w, h = desktop.window_geometry(stwid)
+        assert (w, h) == (840, 560), f"English stats module {mod_idx} rebounded to {w}x{h} (expected 840x560)"
+    print(f"{scheme}: English stats 840x560 min-size check passed across all 5 modules with zero rebound", flush=True)
+
+    # Restore 1040x720 before capturing English Quality
+    command("xdotool", "windowsize", "--sync", stwid, "1040", "720")
+    time.sleep(0.35)
     key("ctrl+alt+3")
     time.sleep(0.35)
     desktop.capture_stats(stwid, f"english-stats-quality-{scheme}.png")
@@ -2307,27 +2432,16 @@ def main():
                 try:
                     desktop.click(118, 775)
                     stwid = desktop.wait_stats_window()
-                    time.sleep(0.5)
-                    desktop.capture_stats(stwid, f"stats-overview-{scheme}.png")
                     if scheme == "light":
-                        desktop.key("ctrl+alt+2")
-                        time.sleep(0.35)
-                        desktop.capture_stats(stwid, "stats-usage-light.png")
-                        desktop.key("ctrl+alt+3")
-                        time.sleep(0.35)
-                        desktop.capture_stats(stwid, "stats-quality-light.png")
-                        desktop.key("ctrl+alt+4")
-                        time.sleep(0.35)
-                        desktop.capture_stats(stwid, "stats-rhythm-light.png")
-                        desktop.key("ctrl+alt+5")
-                        time.sleep(0.35)
-                        desktop.capture_stats(stwid, "stats-runs-light.png")
+                        verify_stats_light(desktop, stwid)
                     else:
+                        time.sleep(0.5)
+                        desktop.capture_stats(stwid, "stats-overview-dark.png")
                         desktop.key("ctrl+alt+3")
                         time.sleep(0.35)
                         desktop.capture_stats(stwid, "stats-quality-dark.png")
-                    desktop.key("Escape")
-                    desktop.wait_stats_closed()
+                        desktop.key("Escape")
+                        desktop.wait_stats_closed()
                     desktop.click(1252, 26)
                     wait(lambda: desktop.proc.poll() is not None, "stats-only window did not exit")
                     assert desktop.proc.returncode == 0

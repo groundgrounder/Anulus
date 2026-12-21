@@ -19641,3 +19641,690 @@ code = [{{ engine = "eng-a" }}]
         });
     });
 }
+
+#[test]
+fn anl_lnx_04_xvfb_runs_search_escape_closes_window_and_respects_popover() {
+    use anulus_core::ledger::Timestamp;
+    use gtk4::prelude::*;
+    use stats::{StatsSection, StatsTestHandle};
+    use std::{cell::Cell, fs};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+        fs::write(
+            home.join("root/runs/all.jsonl"),
+            serde_json::json!({
+                "ts": "2026-12-20T10:15:00Z",
+                "event_id": "ev-audit-1",
+                "host": "laptop-b",
+                "task_id": "AUDIT",
+                "job_id": "job-audit-1",
+                "brief_version": "v1",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "eng-a",
+                "model": "sample-v2",
+                "model_family": "sample",
+                "profile": "code",
+                "duration_sec": 28,
+                "usage": {"input_tokens": 12000, "output_tokens": 3000, "cost_usd": 0.05},
+                "summary": "Audit run summary"
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "home/root"
+
+[engines.eng-a]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+code = [{ engine = "eng-a" }]
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+
+        // Case 1: Popover visible -> Escape / stop-search must NOT close window; after popdown,
+        // Escape with non-empty text in focused SearchEntry closes stats window immediately.
+        let handle = StatsTestHandle::open_with_options(
+            worker.clone(),
+            vec!["daily".into()],
+            StatsSection::Runs,
+            now_secs,
+            Some(glib::TimeZone::utc()),
+            |_| {},
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+        });
+
+        let ctrl = handle.controller().unwrap();
+        let search = ctrl.runs_search_entry().clone();
+        let pop = ctrl.export_popover().clone();
+        search.grab_focus();
+        search.set_text("AUDIT");
+        pump_gtk_for(std::time::Duration::from_millis(25));
+
+        pop.popup();
+        pump_gtk_for(std::time::Duration::from_millis(25));
+        assert!(pop.is_visible(), "export popover should be visible");
+        search.emit_by_name::<()>("stop-search", &[]);
+        pump_gtk_for(std::time::Duration::from_millis(25));
+        assert!(
+            handle.window().is_some() && handle.controller().is_some(),
+            "stats window must remain open while export popover is visible"
+        );
+
+        pop.popdown();
+        pump_gtk_for(std::time::Duration::from_millis(25));
+        assert!(!pop.is_visible(), "export popover should close on popdown");
+
+        search.grab_focus();
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        drop(pop);
+        drop(ctrl);
+        search.emit_by_name::<()>("stop-search", &[]);
+        drop(search);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle.controller().is_none() && handle.window().is_none()
+        });
+
+        // Case 2: Empty SearchEntry focused -> Escape / stop-search also closes stats window.
+        let handle2 = StatsTestHandle::open_with_options(
+            worker.clone(),
+            vec!["daily".into()],
+            StatsSection::Runs,
+            now_secs,
+            Some(glib::TimeZone::utc()),
+            |_| {},
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle2
+                .controller()
+                .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+        });
+        let ctrl2 = handle2.controller().unwrap();
+        let search2 = ctrl2.runs_search_entry().clone();
+        search2.grab_focus();
+        assert_eq!(search2.text(), "");
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        drop(ctrl2);
+        search2.emit_by_name::<()>("stop-search", &[]);
+        drop(search2);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle2.controller().is_none() && handle2.window().is_none()
+        });
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+    });
+}
+
+#[test]
+fn anl_lnx_04_xvfb_english_five_modules_min_width_within_840x560() {
+    use anulus_core::ledger::Timestamp;
+    use gtk4::prelude::*;
+    use stats::{BreakdownTab, StatsSection, StatsTestHandle};
+    use std::{cell::Cell, fs};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let _en = i18n::LocaleGuard::enter(Locale::En);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+
+        let events = [
+            serde_json::json!({
+                "ts": "2026-12-18T09:10:00Z",
+                "event_id": "ev-1",
+                "host": "workstation-primary-linux",
+                "task_id": "ANL-LNX-04",
+                "job_id": "job-1",
+                "brief_version": "v1",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "acp-mock",
+                "model": "sample-v2",
+                "model_family": "sample",
+                "profile": "code",
+                "duration_sec": 34,
+                "usage": {
+                    "input_tokens": 52000,
+                    "cache_read_tokens": 38000,
+                    "cache_write_tokens": 6000,
+                    "output_tokens": 14000,
+                    "reasoning_tokens": 3600,
+                    "cost_usd": 0.14
+                },
+                "summary": "Delivered actual-cost run"
+            }),
+            serde_json::json!({
+                "ts": "2026-12-19T14:20:00Z",
+                "event_id": "ev-2",
+                "host": "laptop-secondary",
+                "task_id": "ANL-LNX-04",
+                "job_id": "job-2",
+                "brief_version": "v1",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "acp-mock",
+                "model": "sample-v1",
+                "model_family": "sample",
+                "profile": "code",
+                "duration_sec": 62,
+                "usage": {
+                    "input_tokens": 64000,
+                    "cache_read_tokens": 28000,
+                    "output_tokens": 19000,
+                    "cost_usd": 0.18,
+                    "cost_estimated": true
+                },
+                "summary": "Delivered estimated-cost run"
+            }),
+            serde_json::json!({
+                "ts": "2026-12-19T14:40:00Z",
+                "event_id": "ev-3",
+                "host": "laptop-secondary",
+                "task_id": "ANL-LNX-04",
+                "job_id": "job-3",
+                "parent_job_id": "job-2",
+                "brief_version": "v1",
+                "event": "verify_passed",
+                "role": "VERIFY",
+                "reason_code": "ok",
+                "engine": "codex-mock",
+                "model": "review-v1",
+                "model_family": "review",
+                "profile": "verify_cross",
+                "duration_sec": 19,
+                "usage": {"input_tokens": 11000, "output_tokens": 1900, "cost_usd": 0.025}
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T22:15:00Z",
+                "event_id": "ev-4",
+                "host": "workstation-primary-linux",
+                "task_id": "ANL-LNX-04",
+                "job_id": "job-4",
+                "brief_version": "v2",
+                "event": "needs_human",
+                "role": "VERIFY",
+                "reason_code": "human_gate",
+                "engine": "codex-mock",
+                "model": "fast-v1",
+                "model_family": "fast",
+                "profile": "fast",
+                "duration_sec": 12,
+                "usage": {"input_tokens": 8000, "output_tokens": 1200, "cost_usd": 0.01, "cost_estimated": true}
+            }),
+        ];
+        fs::write(
+            home.join("root/runs/all.jsonl"),
+            events.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "very-long-workspace-identifier-for-narrow-check"
+path = "home/root"
+
+[engines.acp-mock]
+program = "/bin/sh"
+protocol = "acp"
+
+[engines.codex-mock]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+code = [{ engine = "acp-mock" }]
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let handle = StatsTestHandle::open_with_options(
+            worker.clone(),
+            vec!["very-long-workspace-identifier-for-narrow-check".into()],
+            StatsSection::Overview,
+            now_secs,
+            Some(glib::TimeZone::utc()),
+            |_| {},
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+        });
+
+        let win = handle.window().unwrap();
+        let ctrl = handle.controller().unwrap();
+
+        // Check default 1040x720 has zero unneeded horizontal scrollbar on Usage breakdown table.
+        ctrl.select_section(StatsSection::Usage);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        let mut table_scrollers = Vec::new();
+        fn collect_table_scrollers(w: &gtk4::Widget, out: &mut Vec<gtk4::ScrolledWindow>) {
+            if let Some(sw) = w.downcast_ref::<gtk4::ScrolledWindow>()
+                && sw.has_css_class("stats-table-scroller")
+            {
+                out.push(sw.clone());
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                collect_table_scrollers(&c, out);
+                child = c.next_sibling();
+            }
+        }
+        collect_table_scrollers(ctrl.page_widget().upcast_ref(), &mut table_scrollers);
+        assert!(
+            !table_scrollers.is_empty(),
+            "Usage table should be wrapped in horizontal ScrolledWindow"
+        );
+        for sw in &table_scrollers {
+            let hadj = sw.hadjustment();
+            assert!(
+                hadj.upper() <= hadj.page_size() + 1.0,
+                "Usage table should not overflow horizontally at default 1040x720: upper={} page_size={}",
+                hadj.upper(),
+                hadj.page_size()
+            );
+        }
+
+        // Now measure minimum width across all 5 English modules (and all Usage breakdown tabs)
+        // and verify 840x560 allocation has zero horizontal overflow.
+        win.set_default_size(840, 560);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        for section in StatsSection::ALL {
+            ctrl.select_section(section);
+            pump_gtk_for(std::time::Duration::from_millis(30));
+            let (min_w, _, _, _) = win.measure(gtk4::Orientation::Horizontal, -1);
+            let (min_h, _, _, _) = win.measure(gtk4::Orientation::Vertical, 840);
+            assert!(
+                min_w <= 840,
+                "English {section:?} minimum width {min_w}px exceeds 840px"
+            );
+            assert!(
+                min_h <= 560,
+                "English {section:?} minimum height {min_h}px exceeds 560px"
+            );
+            if section == StatsSection::Usage {
+                for tab in BreakdownTab::ALL {
+                    ctrl.set_breakdown_tab(tab);
+                    pump_gtk_for(std::time::Duration::from_millis(25));
+                    let (tab_min_w, _, _, _) = win.measure(gtk4::Orientation::Horizontal, -1);
+                    assert!(
+                        tab_min_w <= 840,
+                        "English Usage/{tab:?} minimum width {tab_min_w}px exceeds 840px"
+                    );
+                }
+                ctrl.set_breakdown_tab(BreakdownTab::ModelFamily);
+            }
+        }
+
+        drop(ctrl);
+        win.close();
+        drop(win);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle.controller().is_none()
+        });
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+    });
+}
+
+#[test]
+fn anl_lnx_04_xvfb_usage_table_mixed_estimated_columns_align_pixel_exact() {
+    use anulus_core::ledger::Timestamp;
+    use gtk4::prelude::*;
+    use stats::{StatsSection, StatsTestHandle};
+    use std::{cell::Cell, fs};
+
+    fn collect_boxes_by_class(w: &gtk4::Widget, css: &str, out: &mut Vec<gtk4::Box>) {
+        if let Some(bx) = w.downcast_ref::<gtk4::Box>()
+            && bx.has_css_class(css)
+        {
+            out.push(bx.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            collect_boxes_by_class(&c, css, out);
+            child = c.next_sibling();
+        }
+    }
+
+    fn direct_children(bx: &gtk4::Box) -> Vec<gtk4::Widget> {
+        let mut out = Vec::new();
+        let mut child = bx.first_child();
+        while let Some(c) = child {
+            out.push(c.clone());
+            child = c.next_sibling();
+        }
+        out
+    }
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+
+        let events = [
+            // Family "alpha": actual cost only (ordinary row, no badge)
+            serde_json::json!({
+                "ts": "2026-12-18T10:00:00Z",
+                "event_id": "ev-alpha-1",
+                "host": "h1",
+                "task_id": "T1",
+                "job_id": "j1",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "eng-a",
+                "model": "alpha-v1",
+                "model_family": "alpha",
+                "profile": "code",
+                "duration_sec": 20,
+                "usage": {"input_tokens": 40000, "cache_read_tokens": 20000, "output_tokens": 8000, "cost_usd": 0.12}
+            }),
+            // Family "beta": estimated cost only ("Estimated" / "估算" badge)
+            serde_json::json!({
+                "ts": "2026-12-19T10:00:00Z",
+                "event_id": "ev-beta-1",
+                "host": "h1",
+                "task_id": "T2",
+                "job_id": "j2",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "eng-a",
+                "model": "beta-v1",
+                "model_family": "beta",
+                "profile": "code",
+                "duration_sec": 30,
+                "usage": {"input_tokens": 30000, "cache_read_tokens": 10000, "output_tokens": 6000, "cost_usd": 0.09, "cost_estimated": true}
+            }),
+            // Family "sample": actual + estimated ("Mixed" / "混合" badge) + 2 child models
+            serde_json::json!({
+                "ts": "2026-12-20T10:00:00Z",
+                "event_id": "ev-sample-1",
+                "host": "h1",
+                "task_id": "T3",
+                "job_id": "j3",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "eng-a",
+                "model": "sample-actual",
+                "model_family": "sample",
+                "profile": "code",
+                "duration_sec": 25,
+                "usage": {"input_tokens": 80000, "cache_read_tokens": 40000, "output_tokens": 16000, "cost_usd": 0.25}
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T11:00:00Z",
+                "event_id": "ev-sample-2",
+                "host": "h1",
+                "task_id": "T4",
+                "job_id": "j4",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "eng-a",
+                "model": "sample-est",
+                "model_family": "sample",
+                "profile": "code",
+                "duration_sec": 45,
+                "usage": {"input_tokens": 60000, "cache_read_tokens": 25000, "output_tokens": 14000, "cost_usd": 0.19, "cost_estimated": true}
+            }),
+        ];
+        fs::write(
+            home.join("root/runs/all.jsonl"),
+            events.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "home/root"
+
+[engines.eng-a]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+code = [{ engine = "eng-a" }]
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+
+        for locale in [Locale::ZhHans, Locale::En] {
+            let _guard = i18n::LocaleGuard::enter(locale);
+            let handle = StatsTestHandle::open_with_options(
+                worker.clone(),
+                vec!["daily".into()],
+                StatsSection::Usage,
+                now_secs,
+                Some(glib::TimeZone::utc()),
+                |_| {},
+            );
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                handle
+                    .controller()
+                    .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+            });
+
+            let ctrl = handle.controller().unwrap();
+            // Ensure the Mixed family ("sample") is expanded so parent + child rows are both measured.
+            if !ctrl.expanded_families().contains("sample") {
+                ctrl.toggle_family("sample");
+            }
+            pump_gtk_for(std::time::Duration::from_millis(40));
+
+            let mut headers = Vec::new();
+            let mut rows = Vec::new();
+            collect_boxes_by_class(
+                ctrl.page_widget().upcast_ref(),
+                "stats-table-header",
+                &mut headers,
+            );
+            collect_boxes_by_class(
+                ctrl.page_widget().upcast_ref(),
+                "stats-table-row",
+                &mut rows,
+            );
+            assert_eq!(headers.len(), 1, "expected 1 Usage breakdown header");
+            assert!(
+                rows.len() >= 5,
+                "expected >= 5 rows (3 families + >=2 expanded children), got {}",
+                rows.len()
+            );
+
+            // Verify both Mixed and Estimated badges are actually present in the rendered table.
+            let mut all_labels = Vec::new();
+            collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut all_labels);
+            let label_texts: Vec<String> = all_labels.iter().map(|l| l.text().into()).collect();
+            assert!(
+                label_texts
+                    .iter()
+                    .any(|t| t == text(Key::StatsCostMixedLabel)),
+                "{locale:?}: expected Mixed badge in Usage table"
+            );
+            assert!(
+                label_texts
+                    .iter()
+                    .any(|t| t == text(Key::StatsCostEstimatedLabel)),
+                "{locale:?}: expected Estimated badge in Usage table"
+            );
+
+            let table_root = ctrl.page_widget();
+            let hdr_cells = direct_children(&headers[0]);
+            assert_eq!(hdr_cells.len(), 8);
+            let hdr_bounds: Vec<_> = hdr_cells
+                .iter()
+                .map(|c| c.compute_bounds(table_root).expect("header cell bounds"))
+                .collect();
+
+            for (row_idx, row) in rows.iter().enumerate() {
+                let row_cells = direct_children(row);
+                assert_eq!(
+                    row_cells.len(),
+                    8,
+                    "{locale:?}: row {row_idx} cell count mismatch"
+                );
+                for col in 1..8 {
+                    let rb = row_cells[col]
+                        .compute_bounds(table_root)
+                        .expect("row cell bounds");
+                    let hb = &hdr_bounds[col];
+                    assert!(
+                        (rb.x() - hb.x()).abs() <= 1.0,
+                        "{locale:?}: row {row_idx} col {col} X misaligned: row_x={} vs hdr_x={} (row_w={}, hdr_w={})\n  hdr={hdr_bounds:?}\n  row={:?}",
+                        rb.x(),
+                        hb.x(),
+                        rb.width(),
+                        hb.width(),
+                        row_cells
+                            .iter()
+                            .map(|c| c.compute_bounds(table_root))
+                            .collect::<Vec<_>>()
+                    );
+                    assert!(
+                        (rb.width() - hb.width()).abs() <= 1.0,
+                        "{locale:?}: row {row_idx} col {col} width misaligned: row_w={} vs hdr_w={}",
+                        rb.width(),
+                        hb.width()
+                    );
+                }
+            }
+
+            drop(ctrl);
+            if let Some(w) = handle.window() {
+                w.close();
+            }
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                handle.controller().is_none()
+            });
+        }
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+    });
+}
