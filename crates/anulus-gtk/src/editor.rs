@@ -2,10 +2,11 @@ use crate::{
     i18n::{Key, text},
     location::Location,
     markdown::{self, MarkdownCallbacks, MarkdownSurface, RenderOptions, RenderStyle},
+    settings::model::abbreviate_home_path,
     syntax::{self, Token},
     worker::{Outcome, Worker, problem},
 };
-use gtk4::{gdk, gio, glib, prelude::*};
+use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -17,6 +18,23 @@ use std::{
 };
 
 const LIMIT: u64 = 2_000_000;
+
+#[derive(Clone)]
+pub struct EditorCallbacks {
+    pub can_insert_path: Rc<dyn Fn() -> bool>,
+    pub on_insert_path: Rc<dyn Fn(PathBuf) -> bool>,
+    pub on_toast: Rc<dyn Fn(Key)>,
+}
+
+impl Default for EditorCallbacks {
+    fn default() -> Self {
+        Self {
+            can_insert_path: Rc::new(|| false),
+            on_insert_path: Rc::new(|_| false),
+            on_toast: Rc::new(|_| {}),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreviewKind {
@@ -51,7 +69,12 @@ pub struct Editor {
     preview_host: gtk4::Box,
     preview_scroll: gtk4::ScrolledWindow,
     surface: RefCell<Option<Rc<MarkdownSurface>>>,
+    root_bar: gtk4::Box,
+    root_path_label: gtk4::Label,
     listing: gtk4::Box,
+    active_context_popover: RefCell<Option<gtk4::Popover>>,
+    callbacks: RefCell<EditorCallbacks>,
+    home: RefCell<PathBuf>,
     header_title: adw::WindowTitle,
     list_button: gtk4::Button,
     mode_toggle: gtk4::Button,
@@ -107,10 +130,26 @@ impl Editor {
 
         let stack = gtk4::Stack::new();
         stack.set_vexpand(true);
+        let tree_page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        tree_page.set_vexpand(true);
+        let root_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        root_bar.add_css_class("file-root-bar");
+        root_bar.set_visible(false);
+        let root_path_label = gtk4::Label::new(None);
+        root_path_label.add_css_class("file-root-label");
+        root_path_label.add_css_class("dim-label");
+        root_path_label.set_xalign(0.0);
+        root_path_label.set_hexpand(true);
+        root_path_label.set_single_line_mode(true);
+        root_path_label.set_ellipsize(pango::EllipsizeMode::Middle);
+        root_bar.append(&root_path_label);
+        tree_page.append(&root_bar);
+
         let listing = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         listing.add_css_class("file-list");
         let browser = super::window::scroll(&listing);
-        stack.add_named(&browser, Some("tree"));
+        tree_page.append(&browser);
+        stack.add_named(&tree_page, Some("tree"));
 
         let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         page.add_css_class("source-page");
@@ -158,9 +197,9 @@ impl Editor {
         view.set_bottom_margin(14);
         view.set_left_margin(16);
         view.set_right_margin(16);
-        view.set_pixels_above_lines(2);
-        view.set_pixels_below_lines(2);
-        view.set_pixels_inside_wrap(2);
+        view.set_pixels_above_lines(3);
+        view.set_pixels_below_lines(3);
+        view.set_pixels_inside_wrap(3);
         view.set_wrap_mode(gtk4::WrapMode::WordChar);
         view.add_css_class("source-view");
         let buffer = view.buffer();
@@ -185,6 +224,9 @@ impl Editor {
         stack.add_named(&page, Some("source"));
         widget.set_content(Some(&stack));
 
+        let default_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
         let editor = Rc::new(Self {
             widget,
             worker: worker.clone(),
@@ -194,7 +236,12 @@ impl Editor {
             preview_host,
             preview_scroll,
             surface: RefCell::new(None),
+            root_bar,
+            root_path_label,
             listing,
+            active_context_popover: RefCell::new(None),
+            callbacks: RefCell::new(EditorCallbacks::default()),
+            home: RefCell::new(default_home),
             header_title,
             list_button,
             mode_toggle,
@@ -372,6 +419,41 @@ impl Editor {
         );
     }
 
+    pub fn set_callbacks(&self, callbacks: EditorCallbacks) {
+        *self.callbacks.borrow_mut() = callbacks;
+    }
+
+    pub fn set_home(&self, home: PathBuf) {
+        *self.home.borrow_mut() = home;
+        self.update_root_path_hint();
+    }
+
+    pub fn dismiss_context_popover(&self) {
+        let popover = self.active_context_popover.borrow_mut().take();
+        if let Some(popover) = popover {
+            popover.popdown();
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
+        }
+    }
+
+    fn update_root_path_hint(&self) {
+        let root = self.root.borrow();
+        let Some(root_path) = root.as_deref() else {
+            self.root_bar.set_visible(false);
+            self.root_path_label.set_text("");
+            self.root_path_label.set_tooltip_text(None);
+            return;
+        };
+        let home = self.home.borrow();
+        let display = abbreviate_home_path(root_path, &home);
+        let full = root_path.display().to_string();
+        self.root_path_label.set_text(&display);
+        self.root_path_label.set_tooltip_text(Some(&full));
+        self.root_bar.set_visible(true);
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.document.borrow().is_some() && self.buffer.is_modified()
     }
@@ -389,6 +471,7 @@ impl Editor {
         }
         self.confirm_discard(move |this| {
             *this.root.borrow_mut() = Some(root.clone());
+            this.update_root_path_hint();
             this.browse(root);
             then();
         });
@@ -532,6 +615,7 @@ impl Editor {
     }
 
     fn show_tree(&self) {
+        self.dismiss_context_popover();
         self.bump();
         self.bump_preview();
         self.release_source_focus();
@@ -557,6 +641,7 @@ impl Editor {
     }
 
     fn load_directory(self: &Rc<Self>, dir: PathBuf, target: &gtk4::Box) {
+        self.dismiss_context_popover();
         super::window::clear(target);
         target.append(&centered_message(Key::Loading));
         let revision = self.tree_revision.get();
@@ -571,6 +656,7 @@ impl Editor {
                     if this.tree_revision.get() != revision {
                         return;
                     }
+                    this.dismiss_context_popover();
                     super::window::clear(&target);
                     match result {
                         Ok(entries) => {
@@ -592,6 +678,11 @@ impl Editor {
         let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let icon = gtk4::Image::from_icon_name(file_icon_name(&entry.path, entry.is_dir));
         icon.add_css_class("tree-icon");
+        if entry.is_dir {
+            icon.add_css_class("tree-icon-folder");
+        } else {
+            icon.add_css_class("tree-icon-file");
+        }
         content.append(&icon);
         let label = gtk4::Label::new(Some(&entry.name));
         label.set_ellipsize(pango::EllipsizeMode::Middle);
@@ -603,6 +694,7 @@ impl Editor {
             let branch = gtk4::Expander::new(None);
             branch.add_css_class("folder-entry");
             branch.set_label_widget(Some(&content));
+            self.attach_context_menu(&content, entry.path.clone(), true);
             let children = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             children.add_css_class("folder-children");
             branch.set_child(Some(&children));
@@ -612,6 +704,8 @@ impl Editor {
                 move |branch| {
                     if branch.is_expanded() {
                         this.load_directory(entry.path.clone(), &children);
+                    } else {
+                        this.dismiss_context_popover();
                     }
                 }
             ));
@@ -621,17 +715,196 @@ impl Editor {
             row.add_css_class("flat");
             row.add_css_class("file-entry");
             row.set_child(Some(&content));
+            let open_path = entry.path.clone();
             row.connect_clicked(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |_| this.open(Location {
-                    path: entry.path.clone(),
+                    path: open_path.clone(),
                     line: None,
                     col: None,
                 })
             ));
+            self.attach_context_menu(&row, entry.path, false);
             target.append(&row);
         }
+    }
+
+    fn attach_context_menu(
+        self: &Rc<Self>,
+        widget: &impl IsA<gtk4::Widget>,
+        path: PathBuf,
+        is_dir: bool,
+    ) {
+        let click = gtk4::GestureClick::builder().button(3).build();
+        click.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+        let anchor_widget = widget.upcast_ref::<gtk4::Widget>().downgrade();
+        click.connect_pressed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |gesture, _, x, y| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                if let Some(anchor) = anchor_widget.upgrade() {
+                    this.show_entry_context_menu(&anchor, path.clone(), is_dir, x, y);
+                }
+            }
+        ));
+        widget.add_controller(click);
+    }
+
+    fn show_entry_context_menu(
+        self: &Rc<Self>,
+        anchor: &gtk4::Widget,
+        path: PathBuf,
+        is_dir: bool,
+        x: f64,
+        y: f64,
+    ) {
+        self.dismiss_context_popover();
+        let callbacks = self.callbacks.borrow().clone();
+        let can_insert = (callbacks.can_insert_path)();
+
+        let popover = gtk4::Popover::new();
+        popover.add_css_class("file-context-popover");
+        popover.set_autohide(true);
+        popover.set_has_arrow(false);
+        popover.set_position(gtk4::PositionType::Bottom);
+        popover.set_parent(anchor);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        body.add_css_class("file-ctx-body");
+
+        // 1. Insert path into active composer
+        let insert_btn = context_menu_button("insert-text-symbolic", Key::FileMenuInsertPath);
+        insert_btn.set_sensitive(can_insert);
+        let insert_path = path.clone();
+        let on_insert = callbacks.on_insert_path.clone();
+        let pop_weak = popover.downgrade();
+        insert_btn.connect_clicked(move |_| {
+            if let Some(pop) = pop_weak.upgrade() {
+                pop.popdown();
+            }
+            let _ = on_insert(insert_path.clone());
+        });
+        body.append(&insert_btn);
+
+        // 2. Copy relative path
+        let copy_btn = context_menu_button("edit-copy-symbolic", Key::FileMenuCopyRelativePath);
+        let copy_path = path.clone();
+        let pop_weak = popover.downgrade();
+        copy_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                this.copy_relative_path(&copy_path);
+            }
+        ));
+        body.append(&copy_btn);
+
+        let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+        sep.add_css_class("chat-pop-sep");
+        body.append(&sep);
+
+        // 3. Open externally
+        let ext_btn = context_menu_button("document-open-symbolic", Key::ExternalBtn);
+        let ext_path = path.clone();
+        let pop_weak = popover.downgrade();
+        ext_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                this.external_open_path(ext_path.clone());
+            }
+        ));
+        body.append(&ext_btn);
+
+        // 4. Reveal in file manager
+        let reveal_btn = context_menu_button("folder-open-symbolic", Key::FileMenuRevealInFiles);
+        let reveal_path = path;
+        let pop_weak = popover.downgrade();
+        reveal_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                this.reveal_in_file_manager(reveal_path.clone(), is_dir);
+            }
+        ));
+        body.append(&reveal_btn);
+
+        popover.set_child(Some(&body));
+        popover.connect_closed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |pop| {
+                if let Ok(mut slot) = this.active_context_popover.try_borrow_mut()
+                    && slot.as_ref().is_some_and(|current| current == pop)
+                {
+                    slot.take();
+                }
+                if pop.parent().is_some() {
+                    pop.unparent();
+                }
+            }
+        ));
+        *self.active_context_popover.borrow_mut() = Some(popover.clone());
+        popover.popup();
+    }
+
+    pub fn copy_relative_path(&self, path: &Path) -> String {
+        let relative = relative_path_for(self.root.borrow().as_deref(), path);
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(&relative);
+        }
+        (self.callbacks.borrow().on_toast)(Key::CopiedMessage);
+        relative
+    }
+
+    fn reveal_in_file_manager(self: &Rc<Self>, path: PathBuf, is_dir: bool) {
+        let parent_win = self.window.root().and_downcast::<gtk4::Window>();
+        let fallback_dir = if is_dir {
+            path.clone()
+        } else {
+            path.parent().unwrap_or(&path).to_path_buf()
+        };
+        let launcher = gtk4::FileLauncher::new(Some(&gio::File::for_path(&path)));
+        launcher.open_containing_folder(
+            parent_win.as_ref(),
+            gio::Cancellable::NONE,
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    if result.is_err() {
+                        let fallback_win = this.window.root().and_downcast::<gtk4::Window>();
+                        let fallback_launcher =
+                            gtk4::FileLauncher::new(Some(&gio::File::for_path(&fallback_dir)));
+                        fallback_launcher.launch(
+                            fallback_win.as_ref(),
+                            gio::Cancellable::NONE,
+                            glib::clone!(
+                                #[weak]
+                                this,
+                                move |fallback_res| {
+                                    if let Err(error) = fallback_res {
+                                        this.error(Key::OpenError, &error.to_string());
+                                    }
+                                }
+                            ),
+                        );
+                    }
+                }
+            ),
+        );
     }
 
     pub fn open(self: &Rc<Self>, location: Location) {
@@ -710,6 +983,7 @@ impl Editor {
     }
 
     fn render(self: &Rc<Self>, document: Document, requested_mode: ViewMode) {
+        self.dismiss_context_popover();
         let previewable = preview_kind(&document.path).is_some();
         let mode = if previewable && requested_mode == ViewMode::Preview {
             ViewMode::Preview
@@ -1050,7 +1324,10 @@ impl Editor {
         let Some(document) = self.document.borrow().clone() else {
             return;
         };
-        let path = document.path;
+        self.external_open_path(document.path);
+    }
+
+    pub fn external_open_path(self: &Rc<Self>, path: PathBuf) {
         self.worker.call(
             {
                 let path = path.clone();
@@ -1087,6 +1364,22 @@ impl Editor {
                 }
             ),
         );
+    }
+
+    #[cfg(test)]
+    pub fn test_root_path_text(&self) -> String {
+        self.root_path_label.text().into()
+    }
+
+    #[cfg(test)]
+    pub fn test_open_entry_context_menu(self: &Rc<Self>, path: PathBuf, is_dir: bool) {
+        let anchor: gtk4::Widget = self.listing.clone().upcast();
+        self.show_entry_context_menu(&anchor, path, is_dir, 12.0, 12.0);
+    }
+
+    #[cfg(test)]
+    pub fn test_context_popover(&self) -> Option<gtk4::Popover> {
+        self.active_context_popover.borrow().clone()
     }
 
     #[cfg(test)]
@@ -1144,6 +1437,39 @@ impl Editor {
         let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
         iter.line().max(0) as usize + 1
     }
+}
+
+fn context_menu_button(icon_name: &str, label_key: Key) -> gtk4::Button {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("flat");
+    btn.add_css_class("file-ctx-item");
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    row.set_valign(gtk4::Align::Center);
+    let icon = gtk4::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(14);
+    let lbl = gtk4::Label::new(Some(text(label_key)));
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    row.append(&icon);
+    row.append(&lbl);
+    btn.set_child(Some(&row));
+    btn
+}
+
+pub fn relative_path_for(root: Option<&Path>, path: &Path) -> String {
+    if let Some(root) = root {
+        if let Ok(rel) = path.strip_prefix(root) {
+            let text = rel.display().to_string();
+            return if text.is_empty() { ".".to_owned() } else { text };
+        }
+        let norm_root = normalize_path(root);
+        let norm_path = normalize_path(path);
+        if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
+            let text = rel.display().to_string();
+            return if text.is_empty() { ".".to_owned() } else { text };
+        }
+    }
+    path.display().to_string()
 }
 
 pub fn preview_kind(path: &Path) -> Option<PreviewKind> {

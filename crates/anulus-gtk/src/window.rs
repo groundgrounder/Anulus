@@ -1,7 +1,7 @@
 use crate::{
     Options,
     chat::{ChatSessionCallbacks, ChatSessionInit, RetryTarget},
-    editor::Editor,
+    editor::{Editor, EditorCallbacks},
     i18n::{self, Key, text},
     location::Location,
     prefs::UiPrefsStore,
@@ -136,6 +136,7 @@ impl Window {
         // Right pane: Editor with integrated HeaderBar and collapse button.
         let right_collapse = toggle(&right, "sidebar-show-right-symbolic", Key::FilesTitle);
         let editor = Editor::new(&worker, &widget, &right_collapse);
+        editor.set_home(options.home.clone());
 
         split_pane(&left, &left_pane, gtk4::Align::End, 272.0, 1.0);
         split_pane(&right, &editor.widget, gtk4::Align::Start, 344.0, -1.0);
@@ -237,6 +238,27 @@ impl Window {
             closing: Cell::new(false),
             home: options.home.clone(),
         });
+        window.editor.set_callbacks(EditorCallbacks {
+            can_insert_path: Rc::new(glib::clone!(
+                #[weak]
+                window,
+                #[upgrade_or]
+                false,
+                move || window.can_insert_path_into_active_session()
+            )),
+            on_insert_path: Rc::new(glib::clone!(
+                #[weak]
+                window,
+                #[upgrade_or]
+                false,
+                move |path| window.insert_path_into_active_session(&path)
+            )),
+            on_toast: Rc::new(glib::clone!(
+                #[weak]
+                window,
+                move |key| window.notice(key)
+            )),
+        });
         settings.connect_clicked(glib::clone!(
             #[weak]
             window,
@@ -295,11 +317,46 @@ impl Window {
         self.widget.present();
     }
 
-    pub fn refresh_engine_choices(&self, engines: Vec<String>) {
-        if let Some(choices) = self.choices.borrow_mut().as_mut() {
-            choices.engines = engines;
-        }
+    pub fn home_dir(&self) -> &std::path::Path {
+        &self.home
+    }
+
+    pub fn known_workspace_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .overview
+            .borrow()
+            .as_ref()
+            .map(|overview| overview.workspaces.iter().map(|ws| ws.id.clone()).collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    pub fn refresh_choices(self: &Rc<Self>, next: Choices) {
+        *self.choices.borrow_mut() = Some(next);
         self.stage.refresh_controls_display();
+        self.refresh();
+    }
+
+    pub fn can_insert_path_into_active_session(&self) -> bool {
+        let active = self.active.borrow();
+        let Some(id) = active.as_deref() else {
+            return false;
+        };
+        self.stage.can_insert_path(id)
+    }
+
+    pub fn insert_path_into_active_session(&self, path: &std::path::Path) -> bool {
+        let active = self.active.borrow();
+        let Some(id) = active.as_deref() else {
+            return false;
+        };
+        let inserted = self.stage.insert_path(id, path);
+        if inserted {
+            self.notice(Key::FilePathInsertedToast);
+        }
+        inserted
     }
 
     #[cfg(test)]
@@ -710,6 +767,7 @@ impl Window {
         self.deferred_tree_render.set(false);
         self.refresh_pending.set(false);
         self.dismiss_history_popover();
+        self.editor.dismiss_context_popover();
         self.stage.teardown_after_flush();
         self.worker.call(
             |state| state.clear_host(),

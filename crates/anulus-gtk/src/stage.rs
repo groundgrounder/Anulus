@@ -115,6 +115,20 @@ impl SessionStage {
         }
     }
 
+    pub fn can_insert_path(&self, id: &str) -> bool {
+        self.sessions
+            .borrow()
+            .get(id)
+            .is_some_and(|view| view.can_insert_path())
+    }
+
+    pub fn insert_path(&self, id: &str, path: &std::path::Path) -> bool {
+        self.sessions
+            .borrow()
+            .get(id)
+            .is_some_and(|view| view.insert_path(path))
+    }
+
     pub fn sync_overview(&self, session: &SessionOverview) {
         if let Some(view) = self.sessions.borrow().get(&session.session_id) {
             view.sync_overview(session);

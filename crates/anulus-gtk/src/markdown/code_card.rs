@@ -45,11 +45,13 @@ impl CodeBlockCard {
             if let Some(display) = gdk::Display::default() {
                 display.clipboard().set_text(&code_for_copy);
             }
+            button.add_css_class("copied");
             button.set_icon_name("object-select-symbolic");
             button.set_tooltip_text(Some(text(Key::CopiedMessage)));
             let weak = button.downgrade();
             glib::timeout_add_local_once(Duration::from_millis(1600), move || {
                 if let Some(btn) = weak.upgrade() {
+                    btn.remove_css_class("copied");
                     btn.set_icon_name("edit-copy-symbolic");
                     btn.set_tooltip_text(Some(text(Key::CopyCodeBtn)));
                 }

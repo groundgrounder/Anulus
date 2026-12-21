@@ -556,6 +556,9 @@ impl ChatComposer {
     }
 
     pub fn insert_paths(&self, paths: &[PathBuf]) -> bool {
+        if !self.enabled.get() {
+            return false;
+        }
         let quoted = location::quoted_files(paths.iter().map(PathBuf::as_path));
         if quoted.is_empty() {
             return false;
@@ -661,6 +664,10 @@ impl ChatComposer {
             self.sync_state();
             self.sync_controls_ui();
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.get()
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -881,7 +888,7 @@ impl ChatComposer {
             if mode == PermissionMode::AutoApprove {
                 self.perm_btn.add_css_class("perm-auto");
             }
-            format!("{}：{perm_text}", text(Key::ChatPermissionLabel))
+            crate::i18n::colon_pair(Key::ChatPermissionLabel, perm_text)
         };
         self.perm_icon.set_icon_name(Some(icon_name));
         self.perm_label.set_text(perm_text);

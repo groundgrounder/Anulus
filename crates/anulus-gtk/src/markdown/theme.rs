@@ -76,8 +76,8 @@ impl MarkdownPalette {
         if dark {
             Self {
                 link_fg: "#7eb6f6",
-                inline_code_fg: "#e8b482",
-                inline_code_bg: "#2d323b",
+                inline_code_fg: "#f4c28e",
+                inline_code_bg: "#2f3642",
                 quote_fg: "#a8b2be",
                 heading_fg: "#f2f4f8",
                 muted_fg: "#9aa4b2",
@@ -103,8 +103,8 @@ impl MarkdownPalette {
         } else {
             Self {
                 link_fg: "#1a5fb4",
-                inline_code_fg: "#8b3e17",
-                inline_code_bg: "#eef1f6",
+                inline_code_fg: "#7c2d12",
+                inline_code_bg: "#e8edf4",
                 quote_fg: "#56606d",
                 heading_fg: "#1c2128",
                 muted_fg: "#606a77",

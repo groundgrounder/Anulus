@@ -712,12 +712,12 @@ fn paragraph_to_pango_markup(
         }
 
         let scale_pct = match (heading, code) {
-            (Some(level), true) => Some((heading_scale_pct(style, level) * 92) / 100),
+            (Some(level), true) => Some((heading_scale_pct(style, level) * 94) / 100),
             (Some(level), false) => {
                 let pct = heading_scale_pct(style, level);
                 (pct != 100).then_some(pct)
             }
-            (None, true) => Some(92),
+            (None, true) => Some(94),
             (None, false) => None,
         };
 

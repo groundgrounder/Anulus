@@ -2318,6 +2318,17 @@ impl ChatSessionView {
         self.timeline.borrow_mut().clear();
     }
 
+    pub fn can_insert_path(&self) -> bool {
+        !self.exited.get() && !self.abnormal_exit.get() && self.composer.is_enabled()
+    }
+
+    pub fn insert_path(&self, path: &std::path::Path) -> bool {
+        if !self.can_insert_path() {
+            return false;
+        }
+        self.composer.insert_paths(&[path.to_path_buf()])
+    }
+
     #[cfg(test)]
     pub fn composer(&self) -> &Rc<ChatComposer> {
         &self.composer
