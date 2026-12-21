@@ -167,6 +167,11 @@ impl UiPrefsStore {
         self.persist_locked(&state);
     }
 
+    #[cfg(test)]
+    pub fn session_controls_len(&self) -> usize {
+        self.state.borrow().sessions.len()
+    }
+
     pub fn save_engine_model(
         &self,
         engine: &str,

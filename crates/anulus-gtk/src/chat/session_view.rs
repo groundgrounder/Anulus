@@ -2823,6 +2823,31 @@ impl ChatSessionView {
     pub fn test_session_state(&self) -> SessionState {
         self.session_state.get()
     }
+
+    #[cfg(test)]
+    pub fn test_has_poll_source(&self) -> bool {
+        self.poll_source.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn test_restoring_prefs_in_flight(&self) -> bool {
+        self.restoring_prefs_in_flight.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_pending_submit_count(&self) -> usize {
+        self.pending_submits.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub fn test_permission_mode(&self) -> PermissionMode {
+        self.permission_mode.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_permission_in_flight(&self) -> bool {
+        self.permission_in_flight.get()
+    }
 }
 
 fn align_transcript_with_backlog(

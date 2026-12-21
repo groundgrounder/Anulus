@@ -12107,3 +12107,1634 @@ general = [{ engine = "acp" }]
         });
     });
 }
+
+
+#[test]
+fn sys_env_proxy_priority_kioslaverc_login_shell_timeout_and_redaction() {
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    // 1. GSettings value mapping: mode != manual -> None; manual maps https->http, socks->socks5 + IPv6 brackets.
+    assert!(
+        sys_env::desktop_proxy_from_gsettings_values(
+            "none",
+            Some(("127.0.0.1", 18080)),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .is_none()
+    );
+    let gs = sys_env::desktop_proxy_from_gsettings_values(
+        "manual",
+        Some(("127.0.0.1", 18080)),
+        Some(("127.0.0.1", 18081)),
+        Some(("::1", 11080)),
+        Some(("proxy.example.test", 2121)),
+        &[
+            "*.local".into(),
+            "LocalHost".into(),
+            "dirty\nentry".into(),
+            "   ".into(),
+        ],
+    )
+    .expect("manual GSettings proxy");
+    assert_eq!(gs.http.as_deref(), Some("http://127.0.0.1:18080"));
+    assert_eq!(gs.https.as_deref(), Some("http://127.0.0.1:18081"));
+    assert_eq!(gs.socks.as_deref(), Some("socks5://[::1]:11080"));
+    assert_eq!(gs.ftp.as_deref(), Some("http://proxy.example.test:2121"));
+    assert_eq!(gs.ignore_hosts, vec!["*.local", "LocalHost"]);
+
+    // Invalid host/port rejected cleanly.
+    assert!(sys_env::format_host_port_proxy("http", "127.0.0.1", 0).is_none());
+    assert!(sys_env::format_host_port_proxy("http", "127.0.0.1", 70000).is_none());
+    assert!(sys_env::format_host_port_proxy("http", "bad host", 18080).is_none());
+    assert_eq!(
+        sys_env::format_host_port_proxy("socks5", "[::1]", 11080).as_deref(),
+        Some("socks5://[::1]:11080")
+    );
+
+    // SOCKS-only desktop config falls back HTTP_PROXY and HTTPS_PROXY to socks5.
+    let socks_only = sys_env::desktop_proxy_from_gsettings_values(
+        "manual",
+        None,
+        None,
+        Some(("::1", 11080)),
+        None,
+        &[],
+    )
+    .unwrap();
+    let empty_map = BTreeMap::new();
+    let socks_resolved = sys_env::resolve_proxy_env(Some(&socks_only), &empty_map, &empty_map);
+    assert_eq!(
+        socks_resolved.get("HTTP_PROXY").map(String::as_str),
+        Some("socks5://[::1]:11080")
+    );
+    assert_eq!(
+        socks_resolved.get("http_proxy").map(String::as_str),
+        Some("socks5://[::1]:11080")
+    );
+    assert_eq!(
+        socks_resolved.get("HTTPS_PROXY").map(String::as_str),
+        Some("socks5://[::1]:11080")
+    );
+    assert_eq!(
+        socks_resolved.get("https_proxy").map(String::as_str),
+        Some("socks5://[::1]:11080")
+    );
+    assert_eq!(
+        socks_resolved.get("ALL_PROXY").map(String::as_str),
+        Some("socks5://[::1]:11080")
+    );
+    assert_eq!(
+        socks_resolved.get("all_proxy").map(String::as_str),
+        Some("socks5://[::1]:11080")
+    );
+
+    // 2. KDE kioslaverc fallback parser.
+    assert!(
+        sys_env::parse_kioslaverc_proxy(
+            "[Proxy Settings]\nProxyType=0\nhttpProxy=http://127.0.0.1 18080\n",
+        )
+        .is_none()
+    );
+    let kde_text = "\
+[Other]
+ProxyType=1
+
+[Proxy Settings]
+ProxyType=1
+httpProxy=http://127.0.0.1 18080
+httpsProxy=https://127.0.0.1 18081
+socksProxy=socks://::1 11080
+ftpProxy=proxy.example.test:2121
+NoProxyFor=intranet.test,LOCALHOST,127.0.0.1,.corp.test
+";
+    let kde = sys_env::parse_kioslaverc_proxy(kde_text).expect("manual KDE proxy");
+    assert_eq!(kde.http.as_deref(), Some("http://127.0.0.1:18080"));
+    assert_eq!(kde.https.as_deref(), Some("http://127.0.0.1:18081"));
+    assert_eq!(kde.socks.as_deref(), Some("socks5://[::1]:11080"));
+    assert_eq!(kde.ftp.as_deref(), Some("http://proxy.example.test:2121"));
+    assert_eq!(
+        kde.ignore_hosts,
+        vec!["intranet.test", "LOCALHOST", "127.0.0.1", ".corp.test"]
+    );
+
+    let kde_reversed = sys_env::parse_kioslaverc_proxy(
+        "[Proxy Settings]\nProxyType=1\nReversedException=true\nhttpProxy=127.0.0.1 18080\nNoProxyFor=only.example\n",
+    )
+    .unwrap();
+    assert!(kde_reversed.ignore_hosts.is_empty());
+
+    // 3. Precedence: Desktop > Process > Login + NO_PROXY dedup + loopback protection + dirty filtering.
+    let desktop_partial = sys_env::DesktopProxyConfig {
+        http: Some("http://127.0.0.1:18080".into()),
+        https: None,
+        socks: None,
+        ftp: None,
+        ignore_hosts: vec!["Desk.Local".into(), "127.0.0.1".into()],
+    };
+    let mut process = BTreeMap::new();
+    process.insert("HTTP_PROXY".into(), "http://127.0.0.1:19001".into());
+    process.insert("https_proxy".into(), "http://127.0.0.1:19002".into());
+    process.insert("NO_PROXY".into(), "desk.local,Proc.Local".into());
+    process.insert("no_proxy".into(), "bad\0entry".into());
+
+    let mut login = BTreeMap::new();
+    login.insert("HTTP_PROXY".into(), "http://127.0.0.1:19991".into());
+    login.insert("HTTPS_PROXY".into(), "http://127.0.0.1:19992".into());
+    login.insert("FTP_PROXY".into(), "http://127.0.0.1:19993".into());
+    login.insert("NO_PROXY".into(), "proc.local,Login.Local,::1".into());
+
+    let merged = sys_env::resolve_proxy_env(Some(&desktop_partial), &process, &login);
+    assert_eq!(
+        merged.get("HTTP_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:18080")
+    );
+    assert_eq!(
+        merged.get("http_proxy").map(String::as_str),
+        Some("http://127.0.0.1:18080")
+    );
+    assert_eq!(
+        merged.get("HTTPS_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:19002")
+    );
+    assert_eq!(
+        merged.get("https_proxy").map(String::as_str),
+        Some("http://127.0.0.1:19002")
+    );
+    assert_eq!(
+        merged.get("FTP_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:19993")
+    );
+    assert_eq!(
+        merged.get("ftp_proxy").map(String::as_str),
+        Some("http://127.0.0.1:19993")
+    );
+    assert!(!merged.contains_key("ALL_PROXY"));
+    assert_eq!(
+        merged.get("NO_PROXY").map(String::as_str),
+        Some("Desk.Local,127.0.0.1,Proc.Local,Login.Local,::1,localhost")
+    );
+    assert_eq!(merged.get("no_proxy"), merged.get("NO_PROXY"));
+
+    // 4. PATH merging preserves process order and appends unique login entries.
+    let merged_path = sys_env::merge_path_env(
+        Some(OsStr::new("/usr/bin:/bin")),
+        Some("/bin:/opt/tools/bin:/opt/bun/bin"),
+    )
+    .unwrap();
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&merged_path).collect();
+    assert_eq!(
+        dirs,
+        vec![
+            std::path::PathBuf::from("/usr/bin"),
+            std::path::PathBuf::from("/bin"),
+            std::path::PathBuf::from("/opt/tools/bin"),
+            std::path::PathBuf::from("/opt/bun/bin"),
+        ]
+    );
+
+    // 5. Login shell allowlist, fish/POSIX command + sentinel parsing, and timeout reaping.
+    assert_eq!(sys_env::resolve_login_shell(Some("/bin/zsh")), "/bin/zsh");
+    assert_eq!(
+        sys_env::resolve_login_shell(Some("/usr/bin/fish")),
+        "/usr/bin/fish"
+    );
+    assert_eq!(sys_env::resolve_login_shell(Some("bash")), "/bin/sh");
+    assert_eq!(
+        sys_env::resolve_login_shell(Some("/usr/bin/python3")),
+        "/bin/sh"
+    );
+    assert_eq!(sys_env::resolve_login_shell(None), "/bin/sh");
+    assert_eq!(sys_env::resolve_login_shell(Some("/bin/sh\nrm")), "/bin/sh");
+
+    let fish_cmd = sys_env::build_login_shell_command("/usr/bin/fish");
+    assert!(fish_cmd.contains("string join : -- $PATH"));
+    assert!(fish_cmd.contains("__ANULUS_LOGIN_ENV_BEGIN__"));
+    assert!(fish_cmd.contains("__ANULUS_LOGIN_ENV_END__"));
+
+    let noisy_fish_output = "\
+motd banner
+__ANULUS_LOGIN_ENV_BEGIN__\0PATH=/stale/bin\0__ANULUS_LOGIN_ENV_END__
+__ANULUS_LOGIN_ENV_BEGIN__\0PATH=/opt/local/bin:/opt/bun/bin\0HTTP_PROXY=http://127.0.0.1:18080\0no_proxy=localhost\0IGNORED=secret\0__ANULUS_LOGIN_ENV_END__
+";
+    let parsed_fish = sys_env::parse_login_env_output(noisy_fish_output);
+    assert_eq!(
+        parsed_fish.path.as_deref(),
+        Some("/opt/local/bin:/opt/bun/bin")
+    );
+    assert_eq!(
+        parsed_fish.proxy_env.get("HTTP_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:18080")
+    );
+    assert_eq!(
+        parsed_fish.proxy_env.get("no_proxy").map(String::as_str),
+        Some("localhost")
+    );
+    assert!(!parsed_fish.proxy_env.contains_key("IGNORED"));
+
+    // Live /bin/sh sentinel execution.
+    let posix_cmd = sys_env::build_login_shell_command("/bin/sh");
+    let mut sh_cmd = Command::new("/bin/sh");
+    sh_cmd
+        .arg("-c")
+        .arg(&posix_cmd)
+        .env("PATH", "/usr/bin:/opt/custom/bin")
+        .env("HTTP_PROXY", "http://127.0.0.1:18082")
+        .env("NO_PROXY", "internal.test");
+    let live_out = sys_env::probe_command_with_timeout(&mut sh_cmd, Duration::from_secs(2))
+        .expect("sh probe output");
+    let parsed_posix = sys_env::parse_login_env_output(&live_out);
+    assert_eq!(
+        parsed_posix.path.as_deref(),
+        Some("/usr/bin:/opt/custom/bin")
+    );
+    assert_eq!(
+        parsed_posix.proxy_env.get("HTTP_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:18082")
+    );
+    assert_eq!(
+        parsed_posix.proxy_env.get("NO_PROXY").map(String::as_str),
+        Some("internal.test")
+    );
+
+    // Timeout enforcement kills hung child cleanly without blocking.
+    let mut hung = Command::new("/bin/sh");
+    hung.arg("-c").arg("sleep 10");
+    let start = Instant::now();
+    let timed_out = sys_env::probe_command_with_timeout(&mut hung, Duration::from_millis(120));
+    assert!(timed_out.is_none());
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "timed-out login shell probe took too long: {:?}",
+        start.elapsed()
+    );
+
+    // 6. Inherited proxy credential URL is redacted by host RuntimeOutputFilter and GTK error sanitizer.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let l1_dir = root.join("l1");
+    let l2_dir = root.join("l2");
+    std::fs::create_dir_all(&l1_dir).unwrap();
+    std::fs::create_dir_all(&l2_dir).unwrap();
+    let config_path = root.join("config.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.dummy]
+program = "/bin/true"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "dummy" }]
+"#,
+    )
+    .unwrap();
+    let cfg = anulus_core::Config::load(&config_path, root).unwrap();
+    let host = anulus_core::AnulusHost::new(
+        cfg,
+        anulus_core::orchestrator::HostOptions::new(
+            "proxy-redact-host",
+            std::path::PathBuf::from("/bin/true"),
+            root.to_path_buf(),
+        ),
+    )
+    .unwrap();
+    let cred_proxy = "http://proxyuser:SuperSecretPass99@127.0.0.1:18080";
+    let mut cred_env = BTreeMap::new();
+    cred_env.insert("HTTP_PROXY".into(), cred_proxy.into());
+    cred_env.insert("http_proxy".into(), cred_proxy.into());
+    cred_env.insert("NO_PROXY".into(), "127.0.0.1,localhost,::1".into());
+    cred_env.insert("no_proxy".into(), "127.0.0.1,localhost,::1".into());
+    host.set_inherited_proxy_env(cred_env).unwrap();
+    let filter = host.runtime_output_filter();
+    let scrubbed = filter.text(format!(
+        "proxy failed via {cred_proxy} with password SuperSecretPass99"
+    ));
+    assert!(!scrubbed.contains("SuperSecretPass99"), "{scrubbed}");
+    assert!(!scrubbed.contains("proxyuser"), "{scrubbed}");
+    let sanitized = worker::sanitize_credentials_in_error(format!("connect {cred_proxy} failed"));
+    assert!(!sanitized.contains("SuperSecretPass99"), "{sanitized}");
+    assert!(!sanitized.contains("proxyuser"), "{sanitized}");
+}
+
+#[test]
+fn prefs_sessions_backward_compat_and_bounded_eviction() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-prefs.json");
+
+    // 1. Legacy v1 ui-prefs.json without `sessions` loads cleanly with zero data loss.
+    std::fs::write(
+        &path,
+        r#"{
+  "version": 1,
+  "last_manual_engine": "alpha",
+  "engines": {
+    "alpha": {
+      "model_id": "model-a",
+      "thought_level_id": "high"
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let store = prefs::UiPrefsStore::open_path(Some(path.clone()));
+    assert_eq!(store.last_manual_engine().as_deref(), Some("alpha"));
+    let eng = store.engine_controls("alpha").unwrap();
+    assert_eq!(eng.model_id.as_deref(), Some("model-a"));
+    assert_eq!(eng.thought_level_id.as_deref(), Some("high"));
+    assert_eq!(store.session_controls("sess_legacy"), None);
+
+    // 2. Saving > MAX_SESSION_PREFS evicts oldest entries while keeping newest 200 across reload.
+    for idx in 0..(prefs::MAX_SESSION_PREFS + 15) {
+        let sid = format!("sess_{idx:03}");
+        let model = format!("m-{idx}");
+        let thought = if idx % 2 == 0 { "high" } else { "low" };
+        store.save_session_controls(&sid, Some(&model), Some(thought));
+    }
+    assert_eq!(store.session_controls_len(), prefs::MAX_SESSION_PREFS);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let reloaded = prefs::UiPrefsStore::open_path(Some(path));
+    assert_eq!(reloaded.last_manual_engine().as_deref(), Some("alpha"));
+    assert_eq!(reloaded.session_controls_len(), prefs::MAX_SESSION_PREFS);
+    assert_eq!(reloaded.session_controls("sess_000"), None);
+    assert_eq!(reloaded.session_controls("sess_014"), None);
+    let kept_first = reloaded.session_controls("sess_015").unwrap();
+    assert_eq!(kept_first.model_id.as_deref(), Some("m-15"));
+    assert_eq!(kept_first.thought_level_id.as_deref(), Some("low"));
+    let kept_last = reloaded
+        .session_controls(&format!("sess_{:03}", prefs::MAX_SESSION_PREFS + 14))
+        .unwrap();
+    assert_eq!(
+        kept_last.model_id.as_deref(),
+        Some(format!("m-{}", prefs::MAX_SESSION_PREFS + 14).as_str())
+    );
+}
+
+#[test]
+fn xvfb_in_place_reconnect_resume_retry_lock_prefs_and_no_duplicate_on_failure() {
+    use anulus_core::{
+        Role,
+        agent::{EngineSessionId, SessionState},
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt};
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        let data_dir = root.join("data");
+        for folder in [&home, &l1_dir, &l2_dir, &data_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let spawn_log = root.join("spawns.log");
+        let fail_load_flag = root.join("fail-load.flag");
+        let mock_sh = root.join("mock-acp-inplace.sh");
+        std::fs::write(
+            &mock_sh,
+            format!(
+                r#"#!/bin/sh
+echo "spawn" >> {spawn_log:?}
+model="sample-v2"
+thought="medium"
+while IFS= read -r line; do
+  rest=${{line#*\"id\":}}
+  id=${{rest%%,*}}
+  id=${{id%%\}}*}}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      model="sample-v2"
+      thought="medium"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sh-inplace-1","models":{{"currentModelId":"%s"}},"configOptions":[{{"id":"model","category":"model","currentValue":"%s","options":[{{"value":"sample-v2","name":"sample-v2"}},{{"value":"sample-pro","name":"sample-pro"}}]}},{{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{{"value":"low","name":"low"}},{{"value":"medium","name":"medium"}},{{"value":"high","name":"high"}}]}}]}}}}\n' "$id" "$model" "$model" "$thought"
+      ;;
+    *\"method\":\"session/load\"*)
+      if [ -f {fail_load_flag:?} ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"simulated load failure"}}}}\n' "$id"
+        continue
+      fi
+      model="sample-v2"
+      thought="medium"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"models":{{"currentModelId":"%s"}},"configOptions":[{{"id":"model","category":"model","currentValue":"%s","options":[{{"value":"sample-v2","name":"sample-v2"}},{{"value":"sample-pro","name":"sample-pro"}}]}},{{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{{"value":"low","name":"low"}},{{"value":"medium","name":"medium"}},{{"value":"high","name":"high"}}]}}]}}}}\n' "$id" "$model" "$model" "$thought"
+      ;;
+    *\"method\":\"session/set_config_option\"*)
+      case "$line" in
+        *\"sample-pro\"*) model="sample-pro" ;;
+        *\"sample-v2\"*) model="sample-v2" ;;
+      esac
+      case "$line" in
+        *\"high\"*) thought="high" ;;
+        *\"low\"*) thought="low" ;;
+        *\"medium\"*) thought="medium" ;;
+      esac
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"model","category":"model","currentValue":"%s","options":[{{"value":"sample-v2","name":"sample-v2"}},{{"value":"sample-pro","name":"sample-pro"}}]}},{{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{{"value":"low","name":"low"}},{{"value":"medium","name":"medium"}},{{"value":"high","name":"high"}}]}}]}}}}\n' "$id" "$model" "$thought"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.acp-inplace]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_sh:?}]
+
+[profiles]
+general = [{{ engine = "acp-inplace" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "inplace-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                )
+                .with_data_dir(data_dir),
+            )
+            .unwrap(),
+        );
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestInPlaceReconnect")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        let attached = Rc::new(Cell::new(false));
+        window.worker.call(
+            {
+                let host = host.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        // Open initial live session and switch it to sample-pro / high.
+        let mut req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req.stack_override.push(StackCandidate {
+            engine: "acp-inplace".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid = host.open_session(req).unwrap();
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some_and(|ov| {
+                ov.sessions
+                    .iter()
+                    .any(|s| s.session_id == sid && s.protocol.state == SessionState::Ready)
+            })
+        });
+        window.select(&sid);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window
+                .test_stage()
+                .test_session_view(&sid)
+                .is_some_and(|v| v.test_session_state() == SessionState::Ready)
+        });
+        let initial_view = window.test_stage().test_session_view(&sid).unwrap();
+        initial_view.select_model("sample-pro".into());
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            initial_view.composer().model_label_text() == "sample-pro"
+        });
+        initial_view.select_thought_level("high".into());
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            initial_view.composer().thought_label_text() == "high"
+        });
+        // Mutate global engine prefs as if another session chose sample-v2 / low.
+        window
+            .ui_prefs
+            .save_engine_model("acp-inplace", "sample-v2", Some("low"), false);
+        assert_eq!(
+            window.ui_prefs.session_controls(&sid),
+            Some(prefs::EngineControlPref {
+                model_id: Some("sample-pro".into()),
+                thought_level_id: Some("high".into()),
+            })
+        );
+
+        // A. Retry while STILL RUNNING with external_id=None (tests list_session_history fallback,
+        //    close_for_resume + resume_after_exit, double-click lock, and session prefs carry-over).
+        let live_ov = host
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.session_id == sid)
+            .unwrap();
+        let spawns_before = std::fs::read_to_string(&spawn_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        window.test_retry_session(
+            &live_ov,
+            chat::RetryTarget {
+                session_id: sid.clone(),
+                external_id: None,
+                can_resume: true,
+            },
+        );
+        assert!(
+            window.test_is_restarting(&sid),
+            "restarting_sessions lock must be held immediately"
+        );
+        // Immediate duplicate click must be ignored by restarting_sessions lock.
+        window.test_retry_session(
+            &live_ov,
+            chat::RetryTarget {
+                session_id: sid.clone(),
+                external_id: None,
+                can_resume: true,
+            },
+        );
+
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            !window.test_is_restarting(&sid)
+                && window
+                    .test_stage()
+                    .test_session_view(&sid)
+                    .is_some_and(|v| {
+                        v.test_session_state() == SessionState::Ready
+                            && v.composer().model_label_text() == "sample-pro"
+                            && v.composer().thought_label_text() == "high"
+                    })
+        });
+        let spawns_after_retry = std::fs::read_to_string(&spawn_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            spawns_after_retry,
+            spawns_before + 1,
+            "double-click lock must prevent duplicate restarts"
+        );
+        let all_sessions_after_retry = host.overview_status().unwrap().sessions;
+        assert_eq!(
+            all_sessions_after_retry.len(),
+            1,
+            "in-place retry must never create a duplicate session"
+        );
+        assert_eq!(all_sessions_after_retry[0].session_id, sid);
+
+        // B. Kill session, then click Resume -> reuses exact same session_id and keeps sample-pro / high.
+        host.kill_session(&sid).unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            host.session_protocol(&sid)
+                .is_none_or(|p| p.state == SessionState::Exited || p.exit.is_some())
+        });
+        let exited_ov = host
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.session_id == sid)
+            .unwrap();
+        window.test_resume_session(&exited_ov, EngineSessionId("sh-inplace-1".into()));
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            !window.test_is_restarting(&sid)
+                && window
+                    .test_stage()
+                    .test_session_view(&sid)
+                    .is_some_and(|v| {
+                        v.test_session_state() == SessionState::Ready
+                            && v.composer().model_label_text() == "sample-pro"
+                            && v.composer().thought_label_text() == "high"
+                    })
+        });
+        let all_sessions_after_resume = host.overview_status().unwrap().sessions;
+        assert_eq!(all_sessions_after_resume.len(), 1);
+        assert_eq!(all_sessions_after_resume[0].session_id, sid);
+
+        // B2. Directly exercise resume_after_exit_with_timeout retrying "history session is already running".
+        let kill_host = host.clone();
+        let kill_sid = sid.clone();
+        let delayed_kill = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _ = kill_host.kill_session(&kill_sid);
+        });
+        let resumed_after_retry_id = window::resume_after_exit_with_timeout(
+            &host,
+            &sid,
+            || {
+                let mut r = SessionRequest::new(Role::L2Interactive, "studio", "general");
+                r.model_override = Some("sample-pro".into());
+                r.stack_override.push(StackCandidate {
+                    engine: "acp-inplace".into(),
+                    model: Some("sample-pro".into()),
+                    model_family: None,
+                    thought_level: Some("high".into()),
+                });
+                r
+            },
+            std::time::Duration::from_secs(6),
+        )
+        .expect("resume_after_exit_with_timeout must retry past 'history session is already running'");
+        delayed_kill.join().unwrap();
+        assert_eq!(resumed_after_retry_id, sid);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            host.session_protocol(&sid)
+                .is_some_and(|p| p.state == SessionState::Ready)
+        });
+
+        // C1. When session/load fails asynchronously, reuse same session_id and surface error banner (zero duplicate sess_...).
+        std::fs::write(&fail_load_flag, "1").unwrap();
+        let before_fail_ov = host
+            .overview_status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.session_id == sid)
+            .unwrap();
+        window.test_retry_session(
+            &before_fail_ov,
+            chat::RetryTarget {
+                session_id: sid.clone(),
+                external_id: Some(EngineSessionId("sh-inplace-1".into())),
+                can_resume: true,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            !window.test_is_restarting(&sid)
+                && window
+                    .test_stage()
+                    .test_session_view(&sid)
+                    .is_some_and(|v| v.error_banner_visible())
+        });
+        let sessions_after_async_failure = host.overview_status().unwrap().sessions;
+        assert!(
+            sessions_after_async_failure
+                .iter()
+                .all(|s| s.session_id == sid),
+            "failed load must never create a duplicate session: {:?}",
+            sessions_after_async_failure
+                .iter()
+                .map(|s| &s.session_id)
+                .collect::<Vec<_>>()
+        );
+
+        // C2. When resume_history_session fails synchronously, NEVER fall back to resume_session to create a duplicate sess_...
+        let mut stale_history_entry = host
+            .list_session_history(Some("studio"))
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.session_id == sid)
+            .expect("existing history entry for template");
+        stale_history_entry.session_id = "sess_missing_from_store".into();
+        stale_history_entry.status = anulus_core::HistorySessionStatus::Exited;
+        stale_history_entry.external_session_id = Some("sh-inplace-1".into());
+        window.test_activate_history_entry(stale_history_entry);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            !window.test_is_restarting("sess_missing_from_store")
+                && window.widget.visible_dialog().is_some()
+        });
+        let sessions_after_sync_failure = host.overview_status().unwrap().sessions;
+        assert!(
+            sessions_after_sync_failure
+                .iter()
+                .all(|s| s.session_id == sid),
+            "synchronous resume_history_session error must never create a duplicate session: {:?}",
+            sessions_after_sync_failure
+                .iter()
+                .map(|s| &s.session_id)
+                .collect::<Vec<_>>()
+        );
+        if let Some(dialog) = window.widget.visible_dialog() {
+            dialog.force_close();
+        }
+
+        let cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_missing_overview_sessions_marked_exited_stopped_and_evicted() {
+    use anulus_core::{
+        AccessMode, HostOverview, ProtocolKind, ProtocolSessionOverview, Role, SessionOverview,
+        WorkspaceOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        for folder in [&home, &l1_dir, &l2_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mock_sh = root.join("mock-acp-evict.sh");
+        std::fs::write(
+            &mock_sh,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  rest=${line#*\"id\":}
+  id=${rest%%,*}
+  id=${id%%\}*}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"evict-ext","models":{"currentModelId":"m1"}}}\n' "$id"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.acp-evict]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_sh:?}]
+
+[profiles]
+general = [{{ engine = "acp-evict" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "evict-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                ),
+            )
+            .unwrap(),
+        );
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestMissingOverviewCleanup")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        let attached = Rc::new(Cell::new(false));
+        window.worker.call(
+            {
+                let host = host.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let open_one = || {
+            let mut req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+            req.stack_override.push(StackCandidate {
+                engine: "acp-evict".into(),
+                model: None,
+                model_family: None,
+                thought_level: None,
+            });
+            host.open_session(req).unwrap()
+        };
+        let sid_active = open_one();
+        let sid_inactive = open_one();
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some_and(|ov| {
+                ov.sessions.iter().any(|s| s.session_id == sid_active)
+                    && ov.sessions.iter().any(|s| s.session_id == sid_inactive)
+            })
+        });
+        window.select(&sid_inactive);
+        window.select(&sid_active);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window
+                .test_stage()
+                .test_session_view(&sid_active)
+                .is_some_and(|v| v.test_has_poll_source())
+                && window
+                    .test_stage()
+                    .test_session_view(&sid_inactive)
+                    .is_some_and(|v| v.test_has_poll_source())
+        });
+
+        // Render an overview where both sid_active and sid_inactive disappeared and only sess-survivor exists.
+        let survivor = SessionOverview {
+            session_id: "sess-survivor".into(),
+            label: Some("Survivor".into()),
+            title: None,
+            brief_version: None,
+            role: Role::L2Interactive,
+            workspace: "studio".into(),
+            cwd: l2_dir.clone(),
+            engine: "acp-evict".into(),
+            model: Some("m1".into()),
+            requested_model: None,
+            job_id: None,
+            task_id: None,
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state: SessionState::Ready,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::Interactive,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: SessionControls::default(),
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: None,
+                exit: None,
+            },
+        };
+        window.test_render_overview(HostOverview {
+            workspaces: vec![
+                WorkspaceOverview {
+                    id: "daily".into(),
+                    path: l1_dir,
+                    role: Role::L1,
+                    parent: None,
+                },
+                WorkspaceOverview {
+                    id: "studio".into(),
+                    path: l2_dir,
+                    role: Role::L2Interactive,
+                    parent: None,
+                },
+            ],
+            tasks: Vec::new(),
+            sessions: vec![survivor],
+            pending_dispatches: Vec::new(),
+            batches: Vec::new(),
+            locks: Vec::new(),
+            undelivered_receipts: Vec::new(),
+            diagnostics: Default::default(),
+        });
+
+        assert!(
+            window.test_stage().test_session_view(&sid_inactive).is_none(),
+            "disappeared non-active session view must be torn down and removed"
+        );
+        let active_view = window
+            .test_stage()
+            .test_session_view(&sid_active)
+            .expect("disappeared active view stays readable until deselected");
+        assert!(
+            active_view.test_is_exited(),
+            "disappeared active view must be marked exited"
+        );
+        assert!(
+            !active_view.test_has_poll_source(),
+            "disappeared active view must stop polling"
+        );
+
+        // Switching to survivor immediately evicts the previously active disappeared view.
+        window.select("sess-survivor");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            window.test_stage().test_session_view(&sid_active).is_none()
+        });
+
+        let cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn xvfb_auto_approve_hidden_approvals_and_session_usage_isolation() {
+    use anulus_core::{
+        AccessMode, HostSessionEvent, ProtocolKind, ProtocolSessionOverview, Role, SessionOverview,
+        agent::{
+            AgentEvent, ApprovalDisposition, ApprovalId, ApprovalOption, ApprovalOptionKind,
+            ApprovalRequest, PermissionMode, SessionControls, SessionState, TurnId, TurnStatus,
+            TurnUsage, UsageScope,
+        },
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let worker = worker::Worker::new();
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-auto-usage".into(),
+            ws.clone(),
+            ws.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        let auto_overview = SessionOverview {
+            session_id: "sess-auto-usage".into(),
+            label: None,
+            title: None,
+            brief_version: None,
+            role: Role::L2Interactive,
+            workspace: "studio".into(),
+            cwd: ws,
+            engine: "acp-mock".into(),
+            model: Some("m1".into()),
+            requested_model: None,
+            job_id: None,
+            task_id: None,
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state: SessionState::Ready,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::AutoApprove,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: SessionControls::default(),
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: None,
+                exit: None,
+            },
+        };
+        view.sync_overview(&auto_overview);
+        assert_eq!(view.test_permission_mode(), PermissionMode::AutoApprove);
+
+        // 1. AutoApprove + AllowOnce: hidden silently, does not enter AwaitingApproval, Allowed leaves no row or dirty transcript.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnStarted {
+            turn: TurnId(1),
+        }));
+        assert!(!view.test_transcript_dirty());
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalRequested(
+            ApprovalRequest {
+                id: ApprovalId(101),
+                turn: TurnId(1),
+                item: None,
+                title: Some("run echo ok".into()),
+                options: vec![
+                    ApprovalOption {
+                        kind: ApprovalOptionKind::AllowOnce,
+                        label: "Allow once".into(),
+                    },
+                    ApprovalOption {
+                        kind: ApprovalOptionKind::RejectOnce,
+                        label: "Deny".into(),
+                    },
+                ],
+            },
+        )));
+        assert_eq!(
+            view.test_session_state(),
+            SessionState::Running,
+            "AutoApprove AllowOnce request must not enter AwaitingApproval"
+        );
+        assert!(
+            view.turn_card(TurnId(1))
+                .unwrap()
+                .approval_row(ApprovalId(101))
+                .is_none()
+        );
+        assert!(!view.test_transcript_dirty());
+
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+            id: ApprovalId(101),
+            disposition: ApprovalDisposition::Allowed,
+        }));
+        assert!(
+            view.turn_card(TurnId(1))
+                .unwrap()
+                .approval_row(ApprovalId(101))
+                .is_none()
+        );
+        assert!(!view.test_transcript_dirty());
+
+        // 2. AutoApprove + AllowOnce resolved as Denied: reveals resolved terminal row and marks transcript dirty.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalRequested(
+            ApprovalRequest {
+                id: ApprovalId(102),
+                turn: TurnId(1),
+                item: None,
+                title: Some("blocked tool".into()),
+                options: vec![ApprovalOption {
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow once".into(),
+                }],
+            },
+        )));
+        assert!(
+            view.turn_card(TurnId(1))
+                .unwrap()
+                .approval_row(ApprovalId(102))
+                .is_none()
+        );
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+            id: ApprovalId(102),
+            disposition: ApprovalDisposition::Denied,
+        }));
+        assert!(
+            view.turn_card(TurnId(1))
+                .unwrap()
+                .approval_row(ApprovalId(102))
+                .is_some(),
+            "non-Allowed terminal disposition must reveal approval row"
+        );
+        assert!(view.test_transcript_dirty());
+        assert!(view.transcript_json_snapshot().contains("blocked tool"));
+
+        // 3. AutoApprove + ONLY AllowAlways (no AllowOnce): shown visibly and enters AwaitingApproval.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalRequested(
+            ApprovalRequest {
+                id: ApprovalId(103),
+                turn: TurnId(1),
+                item: None,
+                title: Some("permanent permission".into()),
+                options: vec![ApprovalOption {
+                    kind: ApprovalOptionKind::AllowAlways,
+                    label: "Always allow".into(),
+                }],
+            },
+        )));
+        assert_eq!(view.test_session_state(), SessionState::AwaitingApproval);
+        assert!(
+            view.turn_card(TurnId(1))
+                .unwrap()
+                .approval_row(ApprovalId(103))
+                .is_some()
+        );
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+            id: ApprovalId(103),
+            disposition: ApprovalDisposition::Allowed,
+        }));
+        assert_eq!(view.test_session_state(), SessionState::Running);
+
+        // 4. UsageScope::Session must NOT overwrite per-turn usage in UsageUpdated or TurnFinished.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::UsageUpdated {
+            turn: Some(TurnId(1)),
+            usage: TurnUsage {
+                input: Some(100),
+                output: Some(50),
+                cache_read: None,
+                cache_write: None,
+                reasoning: None,
+                total: Some(150),
+                cost: None,
+                scope: UsageScope::Turn,
+            },
+        }));
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::UsageUpdated {
+            turn: Some(TurnId(1)),
+            usage: TurnUsage {
+                input: Some(90_000),
+                output: Some(8_765),
+                cache_read: None,
+                cache_write: None,
+                reasoning: None,
+                total: Some(98_765),
+                cost: None,
+                scope: UsageScope::Session,
+            },
+        }));
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnFinished {
+            turn: TurnId(1),
+            status: TurnStatus::Completed,
+            usage: Some(TurnUsage {
+                input: Some(91_000),
+                output: Some(8_999),
+                cache_read: None,
+                cache_write: None,
+                reasoning: None,
+                total: Some(99_999),
+                cost: None,
+                scope: UsageScope::Session,
+            }),
+            resolved_model: Some(anulus_core::agent::ModelId("m1".into())),
+        }));
+        let snap1 = view.turn_card(TurnId(1)).unwrap().snapshot();
+        assert_eq!(snap1.usage.as_ref().and_then(|u| u.total), Some(150));
+
+        // Turn 2 with ONLY Session-scoped usage keeps per-turn footer usage empty.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnStarted {
+            turn: TurnId(2),
+        }));
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::UsageUpdated {
+            turn: Some(TurnId(2)),
+            usage: TurnUsage {
+                input: Some(50_000),
+                output: Some(5_555),
+                cache_read: None,
+                cache_write: None,
+                reasoning: None,
+                total: Some(55_555),
+                cost: None,
+                scope: UsageScope::Session,
+            },
+        }));
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnFinished {
+            turn: TurnId(2),
+            status: TurnStatus::Completed,
+            usage: Some(TurnUsage {
+                input: Some(50_000),
+                output: Some(5_555),
+                cache_read: None,
+                cache_write: None,
+                reasoning: None,
+                total: Some(55_555),
+                cost: None,
+                scope: UsageScope::Session,
+            }),
+            resolved_model: Some(anulus_core::agent::ModelId("m1".into())),
+        }));
+        let snap2 = view.turn_card(TurnId(2)).unwrap().snapshot();
+        assert!(
+            snap2.usage.is_none(),
+            "session-scoped cumulative usage must not populate per-turn footer"
+        );
+
+        view.teardown();
+    });
+}
+
+#[test]
+fn xvfb_control_restore_and_permission_switch_serialize_before_submit_turn() {
+    use anulus_core::{
+        HostSessionEvent, ProtocolPermissionMode, Role,
+        agent::{AgentEvent, ExitOutcome, PermissionMode, SessionState},
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use std::cell::Cell;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1_dir = root.join("l1");
+        let l2_dir = root.join("l2");
+        for folder in [&home, &l1_dir, &l2_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let rpc_log = root.join("rpc-order.log");
+        let mock_sh = root.join("mock-acp-serial.sh");
+        std::fs::write(
+            &mock_sh,
+            format!(
+                r#"#!/bin/sh
+model="sample-v2"
+thought="medium"
+while IFS= read -r line; do
+  rest=${{line#*\"id\":}}
+  id=${{rest%%,*}}
+  id=${{id%%\}}*}}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":false}}}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sh-serial-1","models":{{"currentModelId":"%s"}},"configOptions":[{{"id":"model","category":"model","currentValue":"%s","options":[{{"value":"sample-v2","name":"sample-v2"}},{{"value":"sample-pro","name":"sample-pro"}}]}},{{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{{"value":"low","name":"low"}},{{"value":"medium","name":"medium"}},{{"value":"high","name":"high"}}]}}]}}}}\n' "$id" "$model" "$model" "$thought"
+      ;;
+    *\"method\":\"session/set_config_option\"*)
+      sleep 0.12
+      case "$line" in
+        *\"sample-pro\"*) model="sample-pro"; echo "set_model:sample-pro" >> {rpc_log:?} ;;
+        *\"sample-v2\"*) model="sample-v2"; echo "set_model:sample-v2" >> {rpc_log:?} ;;
+      esac
+      case "$line" in
+        *\"high\"*) thought="high"; echo "set_thought:high" >> {rpc_log:?} ;;
+        *\"low\"*) thought="low"; echo "set_thought:low" >> {rpc_log:?} ;;
+        *\"medium\"*) thought="medium"; echo "set_thought:medium" >> {rpc_log:?} ;;
+      esac
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"model","category":"model","currentValue":"%s","options":[{{"value":"sample-v2","name":"sample-v2"}},{{"value":"sample-pro","name":"sample-pro"}}]}},{{"id":"thought_level","category":"thought_level","currentValue":"%s","options":[{{"value":"low","name":"low"}},{{"value":"medium","name":"medium"}},{{"value":"high","name":"high"}}]}}]}}}}\n' "$id" "$model" "$thought"
+      ;;
+    *\"method\":\"session/prompt\"*)
+      echo "prompt:$model:$thought" >> {rpc_log:?}
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sh-serial-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ack"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+    *\"method\":\"session/close\"*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[engines.acp-serial]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_sh:?}]
+
+[profiles]
+general = [{{ engine = "acp-serial" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+        let host = Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "serial-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                ),
+            )
+            .unwrap(),
+        );
+        let worker = worker::Worker::new();
+        let attached = Rc::new(Cell::new(false));
+        worker.call(
+            {
+                let host = host.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let prefs_store = Rc::new(prefs::UiPrefsStore::in_memory());
+        prefs_store.save_engine_model("acp-serial", "sample-pro", Some("high"), false);
+
+        let mut req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        req.stack_override.push(StackCandidate {
+            engine: "acp-serial".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid = host.open_session(req).unwrap();
+
+        let view = chat::ChatSessionView::new_with_init(
+            &worker,
+            chat::ChatSessionInit {
+                session_id: sid.clone(),
+                engine: "acp-serial".into(),
+                cwd: l2_dir,
+                home,
+                job_id: None,
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: prefs_store,
+            },
+            chat::ChatSessionCallbacks::noop(),
+        );
+
+        // Wait until model preference restoration is actively in flight, then submit immediately.
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            view.test_restoring_prefs_in_flight()
+        });
+        view.composer().set_text_and_focus_end("hello serialized");
+        assert!(view.composer().submit_current());
+        assert_eq!(
+            view.test_pending_submit_count(),
+            1,
+            "submit while control restore is in flight must queue in pending_submits"
+        );
+
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            std::fs::read_to_string(&rpc_log)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line.starts_with("prompt:"))
+                && view.test_session_state() == SessionState::Ready
+        });
+        let lines: Vec<String> = std::fs::read_to_string(&rpc_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "set_model:sample-pro",
+                "set_thought:high",
+                "prompt:sample-pro:high",
+            ],
+            "model and thought restore must strictly complete before submit_turn"
+        );
+
+        // B. Rapid ordered permission switching + submit serialization while worker is temporarily gated.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let gate = gate.clone();
+            let entered = entered.clone();
+            worker.post(move |_| {
+                {
+                    let mut e = entered.0.lock().unwrap();
+                    *e = true;
+                    entered.1.notify_all();
+                }
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
+            });
+        }
+        {
+            let mut e = entered.0.lock().unwrap();
+            while !*e {
+                e = entered.1.wait(e).unwrap();
+            }
+        }
+        view.select_permission_mode(ProtocolPermissionMode::AutoApprove);
+        view.select_permission_mode(ProtocolPermissionMode::Interactive);
+        view.select_permission_mode(ProtocolPermissionMode::AutoApprove);
+        assert!(view.test_permission_in_flight());
+        view.composer().set_text_and_focus_end("after perm queue");
+        assert!(view.composer().submit_current());
+        assert_eq!(view.test_pending_submit_count(), 1);
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !view.test_permission_in_flight()
+                && view.test_pending_submit_count() == 0
+                && std::fs::read_to_string(&rpc_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|l| l.starts_with("prompt:"))
+                    .count()
+                    == 2
+                && view.test_session_state() == SessionState::Ready
+        });
+        assert_eq!(
+            view.test_permission_mode(),
+            PermissionMode::AutoApprove,
+            "ordered permission queue must settle on final requested mode"
+        );
+        assert_eq!(
+            host.session_protocol(&sid).unwrap().permission_mode,
+            PermissionMode::AutoApprove
+        );
+
+        // C. Session exit while a submit is queued recovers draft and shows error banner.
+        let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered2 = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let gate2 = gate2.clone();
+            let entered2 = entered2.clone();
+            worker.post(move |_| {
+                {
+                    let mut e = entered2.0.lock().unwrap();
+                    *e = true;
+                    entered2.1.notify_all();
+                }
+                let mut open = gate2.0.lock().unwrap();
+                while !*open {
+                    open = gate2.1.wait(open).unwrap();
+                }
+            });
+        }
+        {
+            let mut e = entered2.0.lock().unwrap();
+            while !*e {
+                e = entered2.1.wait(e).unwrap();
+            }
+        }
+        view.select_permission_mode(ProtocolPermissionMode::Interactive);
+        assert!(view.test_permission_in_flight());
+        view.composer()
+            .set_text_and_focus_end("recover pending draft on exit");
+        assert!(view.composer().submit_current());
+        assert_eq!(view.test_pending_submit_count(), 1);
+        assert!(view.composer().text().is_empty());
+
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::Exited(ExitOutcome {
+            code: Some(1),
+            signal: None,
+            requested: false,
+            group_reaped: false,
+        })));
+        assert_eq!(view.test_pending_submit_count(), 0);
+        assert!(view.error_banner_visible());
+        assert_eq!(
+            view.composer().text(),
+            "recover pending draft on exit",
+            "exiting while submit is queued must recover unedited draft"
+        );
+        {
+            let mut open = gate2.0.lock().unwrap();
+            *open = true;
+            gate2.1.notify_all();
+        }
+
+        view.teardown();
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+    });
+}

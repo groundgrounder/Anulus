@@ -537,6 +537,29 @@ impl Window {
     }
 
     #[cfg(test)]
+    pub fn test_retry_session(
+        self: &Rc<Self>,
+        session: &anulus_core::SessionOverview,
+        target: RetryTarget,
+    ) {
+        self.retry_session(session, target);
+    }
+
+    #[cfg(test)]
+    pub fn test_resume_session(
+        self: &Rc<Self>,
+        session: &anulus_core::SessionOverview,
+        external_id: anulus_core::agent::EngineSessionId,
+    ) {
+        self.resume_session(session, external_id);
+    }
+
+    #[cfg(test)]
+    pub fn test_is_restarting(&self, session_id: &str) -> bool {
+        self.restarting_sessions.borrow().contains(session_id)
+    }
+
+    #[cfg(test)]
     pub fn test_build_new_session_dialog(
         self: &Rc<Self>,
         workspace: WorkspaceOverview,
