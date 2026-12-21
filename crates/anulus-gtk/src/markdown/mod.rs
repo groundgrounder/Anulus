@@ -774,10 +774,7 @@ fn paragraph_to_pango_markup(
 
 pub fn resolve_link_target(destination: &str, base_dir: Option<&Path>) -> Option<LinkTarget> {
     let trimmed = destination.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('#')
-        || trimmed.chars().any(char::is_control)
-    {
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.chars().any(char::is_control) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();

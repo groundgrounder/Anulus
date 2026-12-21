@@ -155,9 +155,7 @@ pub fn deserialize_transcript(raw: &str) -> Vec<TranscriptEntry> {
                 if let Some(meta) = meta {
                     let extends = current_turn_key.as_deref() == Some(meta.turn.as_str())
                         && matches!(out.last(), Some(TranscriptEntry::Assistant(_)));
-                    if extends
-                        && let Some(TranscriptEntry::Assistant(prev)) = out.last_mut()
-                    {
+                    if extends && let Some(TranscriptEntry::Assistant(prev)) = out.last_mut() {
                         merge_assistant_segment(prev, parsed);
                     } else {
                         out.push(TranscriptEntry::Assistant(Box::new(parsed)));

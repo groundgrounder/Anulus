@@ -512,11 +512,7 @@ impl ChatComposer {
         self.restore_draft_if_unedited(draft, None)
     }
 
-    pub fn restore_draft_if_unedited(
-        &self,
-        draft: &str,
-        expected_generation: Option<u64>,
-    ) -> bool {
+    pub fn restore_draft_if_unedited(&self, draft: &str, expected_generation: Option<u64>) -> bool {
         if !self.text().is_empty() || self.ime_preediting.get() {
             return false;
         }

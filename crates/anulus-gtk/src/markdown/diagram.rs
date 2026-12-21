@@ -177,7 +177,13 @@ impl DiagramCanvas {
         let scene = self.imp().scene.borrow();
         scene
             .as_ref()
-            .map(|scene| scene.hit_regions.iter().map(DiagramHit::from_region).collect())
+            .map(|scene| {
+                scene
+                    .hit_regions
+                    .iter()
+                    .map(DiagramHit::from_region)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -768,14 +774,7 @@ fn set_color(cr: &cairo::Context, color: Color) {
     cr.set_source_rgba(color.r, color.g, color.b, color.a);
 }
 
-pub(crate) fn draw_rounded_rect(
-    cr: &cairo::Context,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    radius: f64,
-) {
+pub(crate) fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
     if !x.is_finite()
         || !y.is_finite()
         || !w.is_finite()

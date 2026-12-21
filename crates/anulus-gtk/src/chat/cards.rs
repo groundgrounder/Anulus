@@ -71,9 +71,10 @@ pub fn localize_tool_status(raw: &str) -> ToolStatusDisplay {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     let (label, tone) = match lower.as_str() {
-        "completed" | "done" | "succeeded" | "success" | "ok" => {
-            (text(Key::CompletedLabel).to_owned(), ToolStatusTone::Neutral)
-        }
+        "completed" | "done" | "succeeded" | "success" | "ok" => (
+            text(Key::CompletedLabel).to_owned(),
+            ToolStatusTone::Neutral,
+        ),
         "in_progress" | "inprogress" | "running" | "working" => {
             (text(Key::RunningLabel).to_owned(), ToolStatusTone::Running)
         }
@@ -107,10 +108,7 @@ pub fn localize_tool_status(raw: &str) -> ToolStatusDisplay {
     }
 }
 
-pub fn format_tool_output(
-    content: &[String],
-    structured_content: &[StructuredContent],
-) -> String {
+pub fn format_tool_output(content: &[String], structured_content: &[StructuredContent]) -> String {
     let mut seen = BTreeSet::new();
     let mut parts = Vec::new();
     for item in content {
@@ -1395,8 +1393,8 @@ impl SubagentCard {
         self.status_label.remove_css_class("running");
         self.status_label.remove_css_class("error");
         let tool_status = self.tool_status.borrow();
-        if let Some(raw_status) = nonblank(meta.agent_status.as_deref())
-            .or_else(|| nonblank(tool_status.as_deref()))
+        if let Some(raw_status) =
+            nonblank(meta.agent_status.as_deref()).or_else(|| nonblank(tool_status.as_deref()))
         {
             let localized = localize_tool_status(raw_status);
             self.status_label.set_text(&localized.label);
@@ -1663,7 +1661,11 @@ impl TraceGroup {
         let mut after = steps.split_off(pos);
         let removed = after.remove(0);
         let before = std::mem::take(&mut *steps);
-        for step in before.iter().chain(std::iter::once(&removed)).chain(after.iter()) {
+        for step in before
+            .iter()
+            .chain(std::iter::once(&removed))
+            .chain(after.iter())
+        {
             let widget = step.widget();
             if widget.parent().as_ref() == Some(self.steps_box.upcast_ref()) {
                 self.steps_box.remove(&widget);
@@ -1675,7 +1677,12 @@ impl TraceGroup {
         Some((before, row, after))
     }
 
-    fn from_steps(steps: Vec<TraceStep>, is_active: bool, expanded: bool, user_toggled: bool) -> Rc<Self> {
+    fn from_steps(
+        steps: Vec<TraceStep>,
+        is_active: bool,
+        expanded: bool,
+        user_toggled: bool,
+    ) -> Rc<Self> {
         let group = Self::new();
         group.is_active.set(is_active);
         group.user_toggled.set(user_toggled);
@@ -2113,7 +2120,8 @@ impl TextSegmentBlock {
                 self.stream_label.set_visible(true);
             }
         }
-        self.text_version.set(self.text_version.get().wrapping_add(1));
+        self.text_version
+            .set(self.text_version.get().wrapping_add(1));
         if !self.finalized.get() {
             self.schedule_stream_render();
         }

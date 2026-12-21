@@ -486,10 +486,7 @@ pub fn probe_command_with_timeout(command: &mut Command, timeout: Duration) -> O
     }
 }
 
-pub fn probe_login_shell_env(
-    shell_override: Option<&str>,
-    timeout: Duration,
-) -> LoginEnvSnapshot {
+pub fn probe_login_shell_env(shell_override: Option<&str>, timeout: Duration) -> LoginEnvSnapshot {
     let shell = resolve_login_shell(shell_override);
     let script = build_login_shell_command(&shell);
     let mut command = Command::new(&shell);

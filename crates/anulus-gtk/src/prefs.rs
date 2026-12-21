@@ -208,7 +208,12 @@ impl UiPrefsStore {
         }
     }
 
-    pub fn save_engine_thought(&self, engine: &str, thought_level_id: &str, model_id: Option<&str>) {
+    pub fn save_engine_thought(
+        &self,
+        engine: &str,
+        thought_level_id: &str,
+        model_id: Option<&str>,
+    ) {
         let engine = engine.trim();
         let thought_level_id = thought_level_id.trim();
         if engine.is_empty() || thought_level_id.is_empty() {

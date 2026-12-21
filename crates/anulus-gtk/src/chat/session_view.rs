@@ -4,9 +4,7 @@ use super::{
         PlanChecklistBar, UserBubble,
     },
     composer::{ChatComposer, ComposerCallbacks, SubmittedDraft, is_unmodified_escape},
-    errors::{
-        LocalizedError, localize_host_error_with_filter, localize_runtime_error_with_filter,
-    },
+    errors::{LocalizedError, localize_host_error_with_filter, localize_runtime_error_with_filter},
     transcript::{self, TranscriptAssistant, TranscriptEntry},
 };
 use crate::{
@@ -23,8 +21,8 @@ use anulus_core::{
     agent::{
         AgentEvent, ApprovalDecision, ApprovalDisposition, ApprovalId, ApprovalOptionKind,
         ApprovalRequest, Capabilities, EngineSessionId, ExitOutcome, PermissionMode, PlanEntry,
-        ReplayedEntry, RuntimeError, SessionControls, SessionState, ToolUpdate, TurnId,
-        TurnStatus, TurnUsage, UsageScope,
+        ReplayedEntry, RuntimeError, SessionControls, SessionState, ToolUpdate, TurnId, TurnStatus,
+        TurnUsage, UsageScope,
     },
     orchestrator::RuntimeOutputFilter,
 };
@@ -1128,14 +1126,20 @@ impl ChatSessionView {
             .and_then(|pref| pref.model_id.as_deref())
             .or_else(|| {
                 allow_engine_model
-                    .then(|| engine_pref.as_ref().and_then(|pref| pref.model_id.as_deref()))
+                    .then(|| {
+                        engine_pref
+                            .as_ref()
+                            .and_then(|pref| pref.model_id.as_deref())
+                    })
                     .flatten()
             });
         let use_engine_thought = resumed
             || allow_engine_model
             || (explicit_model.is_some()
                 && explicit_model.as_deref()
-                    == engine_pref.as_ref().and_then(|pref| pref.model_id.as_deref()));
+                    == engine_pref
+                        .as_ref()
+                        .and_then(|pref| pref.model_id.as_deref()));
         let saved_thought = session_pref
             .as_ref()
             .and_then(|pref| pref.thought_level_id.as_deref())
@@ -1815,7 +1819,8 @@ impl ChatSessionView {
         }
         self.exited_bar.set_visible(true);
         let dispatched = self.is_dispatched_job.get();
-        let show_retry = !dispatched && (self.abnormal_exit.get() || self.had_retryable_error.get());
+        let show_retry =
+            !dispatched && (self.abnormal_exit.get() || self.had_retryable_error.get());
         let can_resume = !dispatched && self.can_resume_external();
         self.retry_exited_btn.set_visible(show_retry);
         self.resume_btn.set_visible(!show_retry && can_resume);
@@ -1906,7 +1911,9 @@ impl ChatSessionView {
         if !self.permission_in_flight.get() && self.pending_permission_modes.borrow().is_empty() {
             self.confirmed_permission_mode
                 .set(session.protocol.permission_mode);
-            if self.permission_mode.replace(session.protocol.permission_mode)
+            if self
+                .permission_mode
+                .replace(session.protocol.permission_mode)
                 != session.protocol.permission_mode
                 && session.protocol.permission_mode != PermissionMode::AutoApprove
             {
@@ -2154,8 +2161,11 @@ impl ChatSessionView {
                                     .as_deref()
                                     .unwrap_or(level_id.as_str());
                                 let saved_model = controls.current_model_id.as_deref();
-                                this.ui_prefs
-                                    .save_engine_thought(&engine, saved_level, saved_model);
+                                this.ui_prefs.save_engine_thought(
+                                    &engine,
+                                    saved_level,
+                                    saved_model,
+                                );
                                 this.ui_prefs.save_session_controls(
                                     &this.session_id,
                                     saved_model,
@@ -2510,7 +2520,8 @@ impl ChatSessionView {
 
     fn show_transcript_save_error(&self, detail: &str) {
         let safe_detail = sanitize_credentials_in_error(detail.to_owned());
-        self.error_label.set_text(text(Key::ChatTranscriptSaveError));
+        self.error_label
+            .set_text(text(Key::ChatTranscriptSaveError));
         self.error_label.set_tooltip_text(Some(&safe_detail));
         self.error_banner_retryable.set(false);
         self.retry_banner_btn.set_visible(false);
