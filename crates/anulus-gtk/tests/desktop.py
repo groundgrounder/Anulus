@@ -106,7 +106,46 @@ STANDALONE_MMD = (
 
 def install_mock(root):
     mock = root / "mock_protocol_engine.py"
-    mock.write_text(BASE_MOCK.read_text(encoding="utf-8"), encoding="utf-8")
+    source = BASE_MOCK.read_text(encoding="utf-8")
+    # Support probe_engine_catalog (zero MCP servers) for both ACP and Codex mocks.
+    source = source.replace(
+        '            mount = params["mcpServers"][0]\n'
+        '            env = {entry["name"]: entry["value"] for entry in mount["env"]}\n'
+        '            session = params.get("sessionId", "engine-" + (opt("--fixture-session-id") or env["ANULUS_SESSION_ID"]))\n'
+        '            dump_credentials()',
+        '            servers = params.get("mcpServers") or []\n'
+        '            if servers:\n'
+        '                mount = servers[0]\n'
+        '                env = {entry["name"]: entry["value"] for entry in mount["env"]}\n'
+        '                session = params.get("sessionId", "engine-" + (opt("--fixture-session-id") or env["ANULUS_SESSION_ID"]))\n'
+        '                dump_credentials()\n'
+        '            else:\n'
+        '                session = params.get("sessionId", "engine-probe")',
+    )
+    source = source.replace(
+        '            mount = params["config"]["mcp_servers"]["anulus"]\n'
+        '            assert mount["required"] and mount["default_tools_approval_mode"] == "approve"\n'
+        '            assert params["config"]["projects"][os.getcwd()]["trust_level"] == "trusted"\n'
+        '            env = mount["env"]\n'
+        '            session = params.get("threadId", "engine-" + env["ANULUS_SESSION_ID"])',
+        '            mcp_servers = params.get("config", {}).get("mcp_servers") or {}\n'
+        '            if "anulus" in mcp_servers:\n'
+        '                mount = mcp_servers["anulus"]\n'
+        '                assert mount["required"] and mount["default_tools_approval_mode"] == "approve"\n'
+        '                assert params["config"]["projects"][os.getcwd()]["trust_level"] == "trusted"\n'
+        '                env = mount["env"]\n'
+        '                session = params.get("threadId", "engine-" + env["ANULUS_SESSION_ID"])\n'
+        '            else:\n'
+        '                session = params.get("threadId", "engine-probe")',
+    )
+    source = source.replace(
+        '            dump_credentials()\n'
+        '            reply(frame, {"thread": {"id": session}, "model": confirmed_model("confirmed-codex")})',
+        '            if env:\n'
+        '                dump_credentials()\n'
+        '            reply(frame, {"thread": {"id": session}, "model": confirmed_model("confirmed-codex")})',
+    )
+    mock.write_text(source, encoding="utf-8")
     return mock
 
 
@@ -167,6 +206,9 @@ def prepare(root):
               reason_code="tech_bug", duration_sec=13),
         event("DOC", "delivered", "doc", 3, engine="acp-mock", model="sample-v1",
               model_family="sample", profile="general", duration_sec=48),
+        event("REVIEW", "needs_human", "review-v", 4, role="VERIFY", engine="codex-mock",
+              model="review-v1", model_family="review", profile="verify_cross",
+              reason_code="human_gate", duration_sec=9),
     ]
     (root / "root/runs/fixture.jsonl").write_text(
         "".join(json.dumps(row) + "\n" for row in stats), encoding="utf-8"
@@ -417,13 +459,57 @@ class Desktop:
             raise RuntimeError(self.log.read().decode())
         return None
 
+    def settings_windows(self):
+        result = subprocess.run(
+            [
+                "xdotool", "search", "--all", "--pid", str(self.proc.pid),
+                "--onlyvisible", "--name", "^(设置|Settings)$",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return [w for w in result.stdout.split() if w != self.wid]
+        if self.proc.poll() is not None:
+            self.log.seek(0)
+            raise RuntimeError(self.log.read().decode())
+        return []
+
+    def wait_settings_window(self):
+        wid = wait(
+            lambda: (wins := self.settings_windows()) and wins[0],
+            "independent settings window did not map",
+        )
+        subprocess.run(["xdotool", "windowfocus", "--sync", wid], check=False, capture_output=True)
+        self.pause()
+        return wid
+
+    def wait_settings_closed(self):
+        wait(
+            lambda: not self.settings_windows(),
+            "independent settings window did not close",
+        )
+        subprocess.run(["xdotool", "windowfocus", "--sync", self.wid], check=False, capture_output=True)
+        self.pause()
+
     @staticmethod
     def pause():
         time.sleep(0.35)
 
-    def click(self, x, y):
-        command("xdotool", "mousemove", "--window", self.wid, str(x), str(y), "click", "1")
+    def click_in(self, wid, x, y):
+        command("xdotool", "mousemove", "--window", wid, str(x), str(y), "click", "1")
         self.pause()
+
+    def scroll_in(self, wid, x, y, clicks=6):
+        command(
+            "xdotool", "mousemove", "--window", wid, str(x), str(y),
+            "click", "--repeat", str(clicks), "--delay", "30", "5",
+        )
+        self.pause()
+
+    def click(self, x, y):
+        self.click_in(self.wid, x, y)
 
     def right_click(self, x, y):
         command("xdotool", "mousemove", "--window", self.wid, str(x), str(y), "click", "3")
@@ -451,22 +537,30 @@ class Desktop:
         self.click(560, 728)
         self.type(message, submit=True)
 
-    def capture(self, filename, include_popups=False):
+    def capture_window(self, wid, filename, expected_size=None, include_popups=False):
         self.pause()
         command("xdotool", "mousemove", "1520", "900")
         path = self.output / filename
         if include_popups:
-            geom = command("xdotool", "getwindowgeometry", "--shell", self.wid)
+            geom = command("xdotool", "getwindowgeometry", "--shell", wid)
             vals = dict(line.split("=", 1) for line in geom.splitlines() if "=" in line)
             crop = f"{vals['WIDTH']}x{vals['HEIGHT']}+{vals['X']}+{vals['Y']}"
             command("magick", "import", "-window", "root", "-crop", crop, "+repage", str(path))
         else:
-            command("magick", "import", "-window", self.wid, str(path))
+            command("magick", "import", "-window", wid, str(path))
         geometry = command("magick", "identify", "-format", "%wx%h %[fx:standard_deviation]", str(path))
         size, variance = geometry.split()
-        assert size == "1280x800" and float(variance) > 0.02, geometry
+        if expected_size is not None:
+            assert size == expected_size, (filename, size, expected_size)
+        assert float(variance) > 0.02, (filename, geometry)
         print(f"{filename} {geometry}", flush=True)
         return path
+
+    def capture(self, filename, include_popups=False):
+        return self.capture_window(self.wid, filename, expected_size="1280x800", include_popups=include_popups)
+
+    def capture_settings(self, swid, filename, include_popups=False):
+        return self.capture_window(swid, filename, expected_size="880x640", include_popups=include_popups)
 
     def pixel(self, x, y):
         with tempfile.NamedTemporaryFile(suffix=".png") as shot:
@@ -770,13 +864,13 @@ def run_preview(desktop, scheme):
     assert_compact_preview_bands(preview_shot, scheme)
 
     # Toggle Preview -> Source, prepend heading, verify unsaved dirty preview toggle.
-    click(1066, 26)
+    click(1036, 26)
     click(980, 140)
     key("ctrl+Home")
     desktop.type("# LIVE_EDIT_HEADING", submit=True)
     assert md_path.read_text(encoding="utf-8") == original_md
 
-    click(1066, 26)
+    click(1036, 26)
     time.sleep(0.7)
     edited_shot = desktop.capture(f"preview-dirty-{scheme}.png")
     assert preview_shot.read_bytes() != edited_shot.read_bytes()
@@ -894,7 +988,7 @@ def run_handoff(desktop, scheme):
     desktop.capture(f"chat-handoff-{scheme}.png")
 
     # 5. Click top '返回上级' -> jumps back to origin L2_INTERACTIVE.
-    click(832, 26)
+    click(884, 26)
     desktop.pause()
     click(1020, 173)
     click(1130, 26)
@@ -1222,7 +1316,7 @@ def run(desktop, scheme):
         conflict_shot = desktop.capture("file-conflict.png")
         assert_chat_code_card_unclipped(conflict_shot, scheme)
     click(1078, 125)  # Keep current
-    click(1096, 26)   # Save
+    click(1066, 26)   # Save
     wait(
         lambda: "read_note" in source.read_text(encoding="utf-8") and "// local" in source.read_text(encoding="utf-8"),
         "keeping and saving conflict edit did not preserve refreshed baseline",
@@ -1360,42 +1454,54 @@ def run(desktop, scheme):
         lambda: target.exists() and target.read_text().startswith(str(desktop.root / "checkout")),
         "child shortcut did not switch the source workspace",
     )
-    click(750, 26)  # ReturnBtn -> back to parent L2.
+    click(884, 26)  # ReturnBtn -> back to parent L2.
     desktop.pause()
     print(f"{scheme}: parallel batch 1/2, automatic structured receipt, gap_blocked and L2 <-> L3 jump", flush=True)
 
-    # 8. 4-Tab Settings (General / Workspaces / Tools / Routing + atomic save + hot-refresh New Session),
+    # 8. Independent non-modal 4-Tab Settings window (General / Workspaces / Tools+Probe / Routing+Description+QuickPick),
     #    New Time-Window Stats Dashboard + 3-format export, and proxy overrides.
     if scheme == "light":
         click(45, 775)
-        time.sleep(0.4)
-        desktop.capture("settings.png")
-        click(964, 226)  # confirm_before_dispatch toggle
-        click(964, 345)  # strict_direct toggle
+        swid = desktop.wait_settings_window()
+        # Repeated Settings click reuses the existing window rather than opening a duplicate.
+        click(45, 775)
+        assert len(desktop.settings_windows()) == 1, desktop.settings_windows()
+        desktop.capture_settings(swid, "settings.png")
+        desktop.click_in(swid, 780, 118)  # confirm_before_dispatch toggle
+        desktop.click_in(swid, 780, 238)  # strict_direct toggle
 
         # Workspaces tab
-        click(280, 215)
-        time.sleep(0.35)
-        desktop.capture("settings-workspaces-light.png")
+        desktop.click_in(swid, 88, 110)
+        desktop.capture_settings(swid, "settings-workspaces-light.png")
 
-        # Tools tab: capture, quick-add discovered `omp`, inspect detail form
-        click(280, 255)
-        time.sleep(0.45)
-        desktop.capture("settings-engines-light.png")
-        click(964, 460)  # Quick-add `Oh My Pi` (`omp`) from discovered local CLIs
-        time.sleep(0.45)
-        command("xdotool", "mousemove", "--window", desktop.wid, "720", "500", "click", "--repeat", "6", "--delay", "30", "5")
+        # Tools tab: capture, probe `codex-mock` available models, quick-add discovered `omp`, inspect detail + catalog
+        desktop.click_in(swid, 88, 148)
         time.sleep(0.35)
-        desktop.capture("settings-engines-detail-light.png")
-
-        # Routing tab: select `general` to display builtin profiles + ordered candidates
-        click(280, 295)
-        time.sleep(0.35)
-        click(470, 276)
+        desktop.capture_settings(swid, "settings-engines-light.png")
+        desktop.click_in(swid, 420, 198)  # Select `codex-mock` (2nd configured tool)
+        desktop.scroll_in(swid, 520, 420, clicks=12)
+        desktop.click_in(swid, 745, 535)  # Click '探测可用模型' on Available Models card
+        time.sleep(1.0)
+        desktop.scroll_in(swid, 520, 420, clicks=6)
+        desktop.capture_settings(swid, "settings-engines-detail-light.png")
+        # Scroll back up and quick-add discovered `Oh My Pi` (`omp`)
+        command("xdotool", "mousemove", "--window", swid, "520", "300", "click", "--repeat", "16", "--delay", "25", "4")
         time.sleep(0.3)
-        desktop.capture("settings-routing-light.png")
+        desktop.click_in(swid, 776, 372)  # Quick-add `Oh My Pi` (`omp`) from discovered local CLIs
+        time.sleep(0.35)
 
-        click(1025, 682)  # Save (auto-closes dialog)
+        # Routing tab: select `general`, enter custom description, verify quick-pick popover
+        desktop.click_in(swid, 88, 186)
+        time.sleep(0.3)
+        desktop.click_in(swid, 280, 195)  # Select `general`
+        time.sleep(0.25)
+        desktop.click_in(swid, 660, 118)  # Purpose description input
+        desktop.type("Daily dev route")
+        time.sleep(0.25)
+        desktop.capture_settings(swid, "settings-routing-light.png")
+
+        desktop.click_in(swid, 830, 614)  # Save (auto-closes independent settings window)
+        desktop.wait_settings_closed()
         wait(
             lambda: (
                 not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"]
@@ -1409,7 +1515,8 @@ def run(desktop, scheme):
         assert settings["engines"]["omp"]["program"] == "omp"
         assert settings["engines"]["omp"]["protocol"] == "acp"
         assert settings["engines"]["acp-mock"]["default_family"] == "sample"
-        print("light: 4-tab settings, discovered CLI add, routing tab, and joint atomic save passed", flush=True)
+        assert settings.get("profile_descriptions", {}).get("general") == "Daily dev route", settings
+        print("light: independent 4-tab settings, model probe, discovered CLI add, routing description, and joint atomic save passed", flush=True)
 
         # Verify hot-refreshed New Session dialog immediately offers newly added `omp` (index 3) without restart!
         before_omp = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L1")}
@@ -1472,30 +1579,32 @@ def run(desktop, scheme):
         print("light: existing host applied dispatch confirmation change without restart", flush=True)
     else:
         click(45, 775)
-        time.sleep(0.4)
-        desktop.capture("settings-dark.png")
-        click(280, 215)
+        swid = desktop.wait_settings_window()
+        desktop.capture_settings(swid, "settings-dark.png")
+        desktop.click_in(swid, 88, 110)
+        desktop.capture_settings(swid, "settings-workspaces-dark.png")
+        desktop.click_in(swid, 88, 148)
         time.sleep(0.35)
-        desktop.capture("settings-workspaces-dark.png")
-        click(280, 255)
-        time.sleep(0.45)
-        desktop.capture("settings-engines-dark.png")
-        command("xdotool", "mousemove", "--window", desktop.wid, "720", "500", "click", "--repeat", "7", "--delay", "30", "5")
-        time.sleep(0.35)
-        desktop.capture("settings-engines-detail-dark.png")
-        click(280, 295)
-        time.sleep(0.35)
-        click(470, 276)
+        desktop.capture_settings(swid, "settings-engines-dark.png")
+        desktop.click_in(swid, 420, 198)  # Select `codex-mock`
+        desktop.scroll_in(swid, 520, 420, clicks=12)
+        desktop.click_in(swid, 745, 535)  # Probe available models
+        time.sleep(1.0)
+        desktop.scroll_in(swid, 520, 420, clicks=6)
+        desktop.capture_settings(swid, "settings-engines-detail-dark.png")
+        desktop.click_in(swid, 88, 186)
         time.sleep(0.3)
-        desktop.capture("settings-routing-dark.png")
-        click(955, 682)  # Cancel
-        time.sleep(0.3)
+        desktop.click_in(swid, 280, 195)
+        time.sleep(0.25)
+        desktop.capture_settings(swid, "settings-routing-dark.png")
+        desktop.click_in(swid, 756, 614)  # Cancel
+        desktop.wait_settings_closed()
         click(118, 775)
         time.sleep(0.6)
         desktop.capture("stats-dark.png")
         key("Escape")
         time.sleep(0.25)
-        print("dark: 4-tab settings and time-window stats dashboard captured cleanly", flush=True)
+        print("dark: independent 4-tab settings and time-window stats dashboard captured cleanly", flush=True)
 
     # 9. Active-session close protection and clean teardown.
     click(1252, 26)
@@ -1513,31 +1622,39 @@ def run(desktop, scheme):
 def run_settings_only(desktop, scheme):
     click, key = desktop.click, desktop.key
     click(45, 775)
-    time.sleep(0.4)
+    swid = desktop.wait_settings_window()
     if scheme == "light":
-        desktop.capture("settings.png")
-        click(964, 226)
-        click(964, 345)
+        desktop.capture_settings(swid, "settings.png")
+        desktop.click_in(swid, 780, 118)
+        desktop.click_in(swid, 780, 238)
     else:
-        desktop.capture("settings-dark.png")
-    click(280, 215)
+        desktop.capture_settings(swid, "settings-dark.png")
+    desktop.click_in(swid, 88, 110)
+    desktop.capture_settings(swid, f"settings-workspaces-{scheme}.png")
+    desktop.click_in(swid, 88, 148)
     time.sleep(0.35)
-    desktop.capture(f"settings-workspaces-{scheme}.png")
-    click(280, 255)
-    time.sleep(0.45)
-    desktop.capture(f"settings-engines-{scheme}.png")
+    desktop.capture_settings(swid, f"settings-engines-{scheme}.png")
+    desktop.click_in(swid, 420, 198)  # Select `codex-mock`
+    desktop.scroll_in(swid, 520, 420, clicks=12)
+    desktop.click_in(swid, 745, 535)  # Probe available models
+    time.sleep(1.0)
+    desktop.scroll_in(swid, 520, 420, clicks=6)
+    desktop.capture_settings(swid, f"settings-engines-detail-{scheme}.png")
     if scheme == "light":
-        click(964, 460)
-        time.sleep(0.45)
-        command("xdotool", "mousemove", "--window", desktop.wid, "720", "500", "click", "--repeat", "6", "--delay", "30", "5")
-        time.sleep(0.35)
-        desktop.capture("settings-engines-detail-light.png")
-        click(280, 295)
-        time.sleep(0.35)
-        click(470, 276)
+        command("xdotool", "mousemove", "--window", swid, "520", "300", "click", "--repeat", "16", "--delay", "25", "4")
         time.sleep(0.3)
-        desktop.capture("settings-routing-light.png")
-        click(1025, 682)
+        desktop.click_in(swid, 776, 372)
+        time.sleep(0.35)
+        desktop.click_in(swid, 88, 186)
+        time.sleep(0.3)
+        desktop.click_in(swid, 280, 195)
+        time.sleep(0.25)
+        desktop.click_in(swid, 660, 118)
+        desktop.type("Daily dev route")
+        time.sleep(0.25)
+        desktop.capture_settings(swid, "settings-routing-light.png")
+        desktop.click_in(swid, 830, 614)
+        desktop.wait_settings_closed()
         wait(
             lambda: (
                 not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"]
@@ -1549,6 +1666,7 @@ def run_settings_only(desktop, scheme):
         assert settings["proxy"]["strict_direct"] is False
         assert settings["engines"]["omp"]["program"] == "omp"
         assert settings["engines"]["acp-mock"]["default_family"] == "sample"
+        assert settings.get("profile_descriptions", {}).get("general") == "Daily dev route", settings
         before_omp = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L1")}
         click(250, 108)
         click(640, 325)
@@ -1573,16 +1691,13 @@ def run_settings_only(desktop, scheme):
         launched_args = (desktop.root / "omp-launched").read_text(encoding="utf-8").strip()
         assert launched_args.startswith("--mode=acp"), repr(launched_args)
     else:
-        command("xdotool", "mousemove", "--window", desktop.wid, "720", "500", "click", "--repeat", "7", "--delay", "30", "5")
-        time.sleep(0.35)
-        desktop.capture("settings-engines-detail-dark.png")
-        click(280, 295)
-        time.sleep(0.35)
-        click(470, 276)
+        desktop.click_in(swid, 88, 186)
         time.sleep(0.3)
-        desktop.capture("settings-routing-dark.png")
-        click(955, 682)
+        desktop.click_in(swid, 280, 195)
         time.sleep(0.25)
+        desktop.capture_settings(swid, "settings-routing-dark.png")
+        desktop.click_in(swid, 756, 614)
+        desktop.wait_settings_closed()
     click(118, 775)
     time.sleep(0.6)
     desktop.capture(f"stats-{scheme}.png")
@@ -1591,7 +1706,7 @@ def run_settings_only(desktop, scheme):
     click(1252, 26)
     wait(lambda: desktop.proc.poll() is not None, "settings-only window did not exit cleanly")
     assert desktop.proc.returncode == 0
-    print(f"{scheme}: 4-tab settings and stats verification passed", flush=True)
+    print(f"{scheme}: independent 4-tab settings and stats verification passed", flush=True)
 
 
 def run_english(desktop, scheme):
@@ -1599,14 +1714,15 @@ def run_english(desktop, scheme):
     desktop.capture(f"english-main-{scheme}.png")
 
     click(45, 775)
-    time.sleep(0.4)
-    click(280, 295)
-    time.sleep(0.35)
-    click(470, 276)
+    swid = desktop.wait_settings_window()
+    desktop.click_in(swid, 88, 186)
     time.sleep(0.3)
-    desktop.capture(f"english-settings-{scheme}.png")
-    click(955, 682)
-    time.sleep(0.3)
+    desktop.click_in(swid, 280, 195)
+    time.sleep(0.25)
+    desktop.capture_settings(swid, f"english-settings-{scheme}.png")
+    # Close independent settings window via Ctrl+W
+    key("ctrl+w")
+    desktop.wait_settings_closed()
 
     click(118, 775)
     time.sleep(0.6)
