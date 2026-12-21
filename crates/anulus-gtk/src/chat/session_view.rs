@@ -822,26 +822,23 @@ impl ChatSessionView {
                     _ => None,
                 })
                 .collect();
-            let mut overlap = stored.len().min(backlog.len());
-            while overlap > 0 {
-                let stored_tail = &stored[stored.len() - overlap..];
-                let backlog_head = &backlog[..overlap];
-                if stored_tail
-                    .iter()
-                    .zip(backlog_head.iter())
-                    .all(|((s_sub, _), (_, b_sub))| s_sub == b_sub)
-                {
-                    break;
-                }
-                overlap -= 1;
-            }
-            for ((_, has_reply), (turn_id, _)) in stored[stored.len() - overlap..]
-                .iter()
-                .zip(backlog[..overlap].iter())
+            if let Some((stored_start, offset, matched)) =
+                align_transcript_with_backlog(&stored, &backlog)
             {
-                self.applied_submitted_turns.borrow_mut().insert(*turn_id);
-                if *has_reply {
-                    self.completed_turns.borrow_mut().insert(*turn_id);
+                let mut applied = self.applied_submitted_turns.borrow_mut();
+                let mut completed = self.completed_turns.borrow_mut();
+                for (turn_id, _) in &backlog[..offset] {
+                    applied.insert(*turn_id);
+                    completed.insert(*turn_id);
+                }
+                for ((_, has_reply), (turn_id, _)) in stored[stored_start..stored_start + matched]
+                    .iter()
+                    .zip(backlog[offset..offset + matched].iter())
+                {
+                    applied.insert(*turn_id);
+                    if *has_reply {
+                        completed.insert(*turn_id);
+                    }
                 }
             }
         }
@@ -1095,7 +1092,7 @@ impl ChatSessionView {
         };
 
         let explicit_model = self.explicit_requested_model.borrow().clone();
-        let allow_engine_model = explicit_model.is_none();
+        let allow_engine_model = explicit_model.is_none() && !self.is_resumed.get();
         let saved_model = if allow_engine_model {
             pref.model_id.as_deref()
         } else {
@@ -1375,6 +1372,7 @@ impl ChatSessionView {
                 entries,
             } => {
                 if self.exited.get()
+                    || self.completed_turns.borrow().contains(&turn)
                     || self.latest_plan_turn.get().is_some_and(|last| turn < last)
                 {
                     return;
@@ -1427,7 +1425,9 @@ impl ChatSessionView {
                 turn: Some(turn),
                 usage,
             } => {
-                self.turn_usage.borrow_mut().insert(turn, usage);
+                if !self.completed_turns.borrow().contains(&turn) {
+                    self.turn_usage.borrow_mut().insert(turn, usage);
+                }
             }
             AgentEvent::UsageUpdated { turn: None, .. } => {}
             AgentEvent::TurnFinished {
@@ -1729,6 +1729,16 @@ impl ChatSessionView {
             && self.engine_session_id.borrow().is_none()
         {
             *self.engine_session_id.borrow_mut() = Some(EngineSessionId(ext.clone()));
+        }
+
+        if self.explicit_requested_model.borrow().is_none()
+            && let Some(req_model) = session
+                .requested_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+        {
+            *self.explicit_requested_model.borrow_mut() = Some(req_model.to_owned());
         }
 
         let fallback = session
@@ -2441,6 +2451,48 @@ impl ChatSessionView {
     pub fn test_session_state(&self) -> SessionState {
         self.session_state.get()
     }
+}
+
+fn align_transcript_with_backlog(
+    stored: &[((TurnOrigin, String), bool)],
+    backlog: &[(TurnId, (TurnOrigin, String))],
+) -> Option<(usize, usize, usize)> {
+    if stored.is_empty() || backlog.is_empty() {
+        return None;
+    }
+
+    // Prefer aligning the full stored sequence at the latest (rightmost) offset
+    // in backlog. This covers exact overlap, trailing new turns, and front-trimmed
+    // transcripts (`truncated: true`) while avoiding early false alignment when
+    // earlier turns repeat the same prompt text.
+    if stored.len() <= backlog.len() {
+        for offset in (0..=backlog.len() - stored.len()).rev() {
+            if stored
+                .iter()
+                .zip(backlog[offset..offset + stored.len()].iter())
+                .all(|((s_sub, _), (_, b_sub))| s_sub == b_sub)
+            {
+                return Some((0, offset, stored.len()));
+            }
+        }
+    }
+
+    // Fall back to matching the longest suffix of `stored` against a prefix of `backlog`
+    // when the host event buffer has already evicted earlier turns still in the transcript.
+    let mut overlap = stored.len().min(backlog.len());
+    while overlap > 0 {
+        let stored_start = stored.len() - overlap;
+        if stored[stored_start..]
+            .iter()
+            .zip(backlog[..overlap].iter())
+            .all(|((s_sub, _), (_, b_sub))| s_sub == b_sub)
+        {
+            return Some((stored_start, 0, overlap));
+        }
+        overlap -= 1;
+    }
+
+    None
 }
 
 fn redact_text(value: &str, filter: Option<&RuntimeOutputFilter>) -> String {

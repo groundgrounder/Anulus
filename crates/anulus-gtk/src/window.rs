@@ -1021,6 +1021,12 @@ impl Window {
 
         let mut request = SessionRequest::new(entry.role, entry.workspace.clone(), profile.clone());
         request.label = entry.label.clone();
+        request.model_override = entry
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned);
         request.stack_override.push(StackCandidate {
             engine: entry.engine.clone(),
             model: None,
@@ -1310,7 +1316,7 @@ impl Window {
             let mut request =
                 SessionRequest::new(session.role, session.workspace.clone(), profile.clone());
             request.label = session.label.clone();
-            request.model_override = session.requested_model.clone();
+            request.model_override = resolve_session_model_override(session);
             request.proxy_override = proxy_override.clone();
             request.permission_mode = permission_mode;
             request.stack_override.push(StackCandidate {
@@ -1407,7 +1413,7 @@ impl Window {
         let permission_mode = resolve_latest_permission_mode(session);
         let mut request = SessionRequest::new(session.role, session.workspace.clone(), profile);
         request.label = session.label.clone();
-        request.model_override = session.requested_model.clone();
+        request.model_override = resolve_session_model_override(session);
         request.proxy_override = proxy_override;
         request.permission_mode = permission_mode;
         request.stack_override.push(StackCandidate {
@@ -1785,6 +1791,21 @@ pub(crate) fn resolve_session_profile(
     choices_profiles
         .map(default_profile)
         .unwrap_or_else(|| "general".to_owned())
+}
+
+pub(crate) fn resolve_session_model_override(
+    session: &anulus_core::SessionOverview,
+) -> Option<String> {
+    session
+        .protocol
+        .controls
+        .current_model_id
+        .as_deref()
+        .or(session.model.as_deref())
+        .or(session.requested_model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
 }
 
 pub(crate) fn resolve_latest_permission_mode(
