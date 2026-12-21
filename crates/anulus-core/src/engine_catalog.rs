@@ -32,6 +32,7 @@ pub struct EngineCatalogEntry {
 /// Thread-safe cache storing engine model/thought catalogs with atomic `0o600` persistence.
 pub struct EngineCatalogStore {
     path: Option<PathBuf>,
+    io_lock: Mutex<()>,
     entries: Mutex<BTreeMap<String, EngineCatalogEntry>>,
     next_probe_epoch: AtomicU64,
     active_probe_epochs: Mutex<BTreeMap<String, u64>>,
@@ -47,6 +48,7 @@ impl EngineCatalogStore {
         let entries = path.as_deref().map(load_catalog).unwrap_or_default();
         Self {
             path,
+            io_lock: Mutex::new(()),
             entries: Mutex::new(entries),
             next_probe_epoch: AtomicU64::new(1),
             active_probe_epochs: Mutex::new(BTreeMap::new()),
@@ -169,9 +171,10 @@ impl EngineCatalogStore {
 
     /// Record an explicit probe's controls for `engine` only if `epoch` is still current.
     ///
-    /// Re-verifies the probe epoch atomically under the file lock and epoch mutex before
-    /// writing to disk or memory; stale or invalidated probes return a cancellation error
-    /// without touching the persisted or in-memory cache.
+    /// Serializes disk persistence via `io_lock` and the catalog `.lock` file without holding
+    /// in-memory mutexes across filesystem I/O, re-verifying the probe epoch before reading and
+    /// again after staging/`sync_all` prior to atomic persistence. Stale or invalidated probes
+    /// return a cancellation error without touching the persisted or in-memory cache.
     pub fn record_probe(
         &self,
         engine: &str,
@@ -224,6 +227,7 @@ impl EngineCatalogStore {
             updated_at_ms: DateTime::<Utc>::from(SystemTime::now()).timestamp_millis(),
         };
         if let Some(path) = &self.path {
+            let _io_guard = self.io_lock.lock().unwrap();
             let directory = path.parent().expect("catalog storage directory");
             fs::create_dir_all(directory).map_err(HostError::operation)?;
             let lock = fs::OpenOptions::new()
@@ -235,18 +239,22 @@ impl EngineCatalogStore {
                 .open(path.with_extension("lock"))
                 .map_err(HostError::operation)?;
             lock.lock().map_err(HostError::operation)?;
-            let _epoch_guard = if let Some(epoch) = probe_epoch {
-                let epochs = self.active_probe_epochs.lock().unwrap();
-                if epochs.get(engine).copied() != Some(epoch) {
-                    return Err(HostError::operation("engine catalog probe cancelled"));
-                }
-                Some(epochs)
-            } else {
-                None
-            };
+            if let Some(epoch) = probe_epoch
+                && !self.is_probe_current(engine, epoch)
+            {
+                return Err(HostError::operation("engine catalog probe cancelled"));
+            }
             let mut merged = load_catalog(path);
             merged.insert(entry.engine.clone(), entry.clone());
-            write_atomic(path, directory, &merged)?;
+            let staged = stage_catalog_file(directory, &merged)?;
+            if let Some(epoch) = probe_epoch
+                && !self.is_probe_current(engine, epoch)
+            {
+                return Err(HostError::operation("engine catalog probe cancelled"));
+            }
+            staged
+                .persist(path)
+                .map_err(|error| HostError::operation(error.error))?;
             *self.entries.lock().unwrap() = merged;
         } else {
             let _epoch_guard = if let Some(epoch) = probe_epoch {
@@ -276,11 +284,10 @@ fn load_catalog(path: &Path) -> BTreeMap<String, EngineCatalogEntry> {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn write_atomic(
-    path: &Path,
+fn stage_catalog_file(
     directory: &Path,
     entries: &BTreeMap<String, EngineCatalogEntry>,
-) -> Result<()> {
+) -> Result<tempfile::NamedTempFile> {
     let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(HostError::operation)?;
     staged
         .as_file()
@@ -289,10 +296,7 @@ fn write_atomic(
     serde_json::to_writer(&mut staged, entries).map_err(HostError::operation)?;
     staged.write_all(b"\n").map_err(HostError::operation)?;
     staged.as_file().sync_all().map_err(HostError::operation)?;
-    staged
-        .persist(path)
-        .map_err(|error| HostError::operation(error.error))?;
-    Ok(())
+    Ok(staged)
 }
 
 fn scrub_thought_level(

@@ -7,10 +7,11 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
+    io::Write,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
     process::Command,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -1257,5 +1258,300 @@ general = [{{engine = "fifo_eng"}}]
     assert_eq!(
         host.active_engine_catalog_probe_epoch("does-not-exist"),
         None
+    );
+}
+
+fn minimal_filter(root: &std::path::Path) -> Arc<anulus_core::orchestrator::RuntimeOutputFilter> {
+    let l1_dir = root.join("l1");
+    fs::create_dir_all(&l1_dir).unwrap();
+    let config_path = root.join("filter_config.toml");
+    fs::write(&config_path, "[level1]\nid = \"root\"\npath = \"l1\"\n").unwrap();
+    let host = AnulusHost::new(
+        Config::load(&config_path, root).unwrap(),
+        HostOptions::new(
+            "catalog-fifo-test",
+            PathBuf::from("/usr/bin/false"),
+            root.join("skills"),
+        ),
+    )
+    .unwrap();
+    host.runtime_output_filter()
+}
+
+fn make_fifo(path: &std::path::Path) {
+    assert!(
+        Command::new("mkfifo").arg(path).status().unwrap().success(),
+        "mkfifo failed for {}",
+        path.display()
+    );
+}
+
+#[test]
+fn probe_registration_and_invalidation_do_not_block_on_catalog_disk_io() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let filter = minimal_filter(&root);
+
+    // Part 1: begin_probe("second") returns immediately while record_probe("first") is stalled in
+    // FIFO load_catalog, and releasing the FIFO lets the non-invalidated first probe persist.
+    let dir1 = root.join("nonblocking-register");
+    fs::create_dir_all(&dir1).unwrap();
+    let store1 = Arc::new(EngineCatalogStore::open(Some(&dir1)));
+    let catalog1 = dir1.join("engine_catalog.json");
+    make_fifo(&catalog1);
+
+    let e1 = store1.begin_probe("first");
+    let writer_store1 = store1.clone();
+    let writer_filter1 = filter.clone();
+    let recorder1 = thread::spawn(move || {
+        writer_store1.record_probe(
+            "first",
+            e1,
+            &sample_controls("first-ok", "First OK"),
+            &writer_filter1,
+        )
+    });
+
+    // Blocking write-open rendezvous proves recorder1 has entered load_catalog(path).
+    let mut fifo1 = fs::OpenOptions::new().write(true).open(&catalog1).unwrap();
+
+    let worker_store1 = store1.clone();
+    let worker_filter1 = filter.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker1 = thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let begin_start = Instant::now();
+        let e2 = worker_store1.begin_probe("second");
+        let begin_elapsed = begin_start.elapsed();
+        let listed = worker_store1.list(&worker_filter1);
+        done_tx.send((e2, begin_elapsed, listed.len())).unwrap();
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (e2, begin_elapsed, listed_len) = done_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("begin_probe blocked while catalog disk I/O was stalled");
+    assert!(
+        begin_elapsed < Duration::from_millis(250),
+        "begin_probe unexpectedly waited {begin_elapsed:?}"
+    );
+    assert_eq!(listed_len, 0);
+    assert!(store1.is_probe_current("second", e2));
+    assert!(store1.is_probe_current("first", e1));
+    worker1.join().unwrap();
+
+    fifo1.write_all(b"{}").unwrap();
+    drop(fifo1);
+
+    let saved1 = recorder1.join().unwrap().unwrap().unwrap();
+    assert_eq!(saved1.engine, "first");
+    assert_eq!(saved1.models[0].id, "first-ok");
+    assert!(
+        !fs::symlink_metadata(&catalog1)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+
+    // Part 2: both begin_probe("second") and invalidate_probes() return immediately while
+    // record_probe("first") is stalled in FIFO load_catalog (FIFO still open).
+    let dir2 = root.join("nonblocking-invalidate");
+    fs::create_dir_all(&dir2).unwrap();
+    let store2 = Arc::new(EngineCatalogStore::open(Some(&dir2)));
+    let catalog2 = dir2.join("engine_catalog.json");
+    make_fifo(&catalog2);
+
+    let e3 = store2.begin_probe("first");
+    let writer_store2 = store2.clone();
+    let writer_filter2 = filter.clone();
+    let recorder2 = thread::spawn(move || {
+        writer_store2.record_probe(
+            "first",
+            e3,
+            &sample_controls("first-inv", "First Inv"),
+            &writer_filter2,
+        )
+    });
+
+    let mut fifo2 = fs::OpenOptions::new().write(true).open(&catalog2).unwrap();
+
+    let worker_store2 = store2.clone();
+    let (started2_tx, started2_rx) = mpsc::channel();
+    let (done2_tx, done2_rx) = mpsc::channel();
+    let worker2 = thread::spawn(move || {
+        started2_tx.send(()).unwrap();
+        let t0 = Instant::now();
+        let e4 = worker_store2.begin_probe("second");
+        let after_begin = t0.elapsed();
+        worker_store2.invalidate_probes();
+        let total_elapsed = t0.elapsed();
+        done2_tx.send((e4, after_begin, total_elapsed)).unwrap();
+    });
+
+    started2_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (e4, after_begin, total_elapsed) = done2_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("begin_probe / invalidate_probes blocked while catalog disk I/O was stalled");
+    assert!(e4 > e3);
+    assert!(
+        after_begin < Duration::from_millis(250) && total_elapsed < Duration::from_millis(250),
+        "epoch operations waited for disk I/O: begin={after_begin:?}, total={total_elapsed:?}"
+    );
+    assert_eq!(store2.active_probe_epoch("first"), None);
+    assert_eq!(store2.active_probe_epoch("second"), None);
+    worker2.join().unwrap();
+
+    fifo2.write_all(b"{}").unwrap();
+    drop(fifo2);
+
+    let cancelled = recorder2.join().unwrap();
+    assert!(
+        matches!(&cancelled, Err(HostError::Operation(msg)) if msg.contains("engine catalog probe cancelled")),
+        "expected cancelled error after invalidate during I/O, got {cancelled:?}"
+    );
+}
+
+#[test]
+fn probe_invalidated_or_superseded_during_catalog_io_does_not_persist_or_update_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let filter = minimal_filter(&root);
+
+    // Case 1: invalidate_probes() during load_catalog prevents persist and memory update.
+    let dir_inv = root.join("io-invalidate");
+    fs::create_dir_all(&dir_inv).unwrap();
+    let store_inv = Arc::new(EngineCatalogStore::open(Some(&dir_inv)));
+    let catalog_inv = dir_inv.join("engine_catalog.json");
+    make_fifo(&catalog_inv);
+    let fifo_inv_ino = fs::symlink_metadata(&catalog_inv).unwrap().ino();
+
+    let e_inv = store_inv.begin_probe("first");
+    let writer_store = store_inv.clone();
+    let writer_filter = filter.clone();
+    let recorder = thread::spawn(move || {
+        writer_store.record_probe(
+            "first",
+            e_inv,
+            &sample_controls("stale-invalidated", "Stale Invalidated"),
+            &writer_filter,
+        )
+    });
+
+    let mut fifo = fs::OpenOptions::new()
+        .write(true)
+        .open(&catalog_inv)
+        .unwrap();
+
+    let inv_store = store_inv.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let inv_thread = thread::spawn(move || {
+        inv_store.invalidate_probes();
+        done_tx.send(()).unwrap();
+    });
+    done_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("invalidate_probes blocked on FIFO load_catalog");
+    inv_thread.join().unwrap();
+
+    fifo.write_all(b"{}").unwrap();
+    drop(fifo);
+
+    let inv_result = recorder.join().unwrap();
+    assert!(
+        matches!(&inv_result, Err(HostError::Operation(msg)) if msg.contains("engine catalog probe cancelled")),
+        "expected cancelled error, got {inv_result:?}"
+    );
+    let meta_after_inv = fs::symlink_metadata(&catalog_inv).unwrap();
+    assert!(
+        meta_after_inv.file_type().is_fifo() && meta_after_inv.ino() == fifo_inv_ino,
+        "cancelled probe must not replace target catalog file"
+    );
+    assert!(
+        store_inv
+            .list(&filter)
+            .iter()
+            .all(|entry| entry.engine != "first"),
+        "cancelled probe must not populate in-memory catalog"
+    );
+    let mut entries_inv: Vec<_> = fs::read_dir(&dir_inv)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries_inv.sort();
+    assert_eq!(
+        entries_inv,
+        vec!["engine_catalog.json", "engine_catalog.lock"],
+        "staged temp file should be cleaned up on cancellation"
+    );
+
+    // Case 2: begin_probe("first") supersedes epoch during load_catalog and prevents persist.
+    let dir_sup = root.join("io-superseded");
+    fs::create_dir_all(&dir_sup).unwrap();
+    let store_sup = Arc::new(EngineCatalogStore::open(Some(&dir_sup)));
+    let catalog_sup = dir_sup.join("engine_catalog.json");
+    make_fifo(&catalog_sup);
+    let fifo_sup_ino = fs::symlink_metadata(&catalog_sup).unwrap().ino();
+
+    let e_old = store_sup.begin_probe("first");
+    let writer_store = store_sup.clone();
+    let writer_filter = filter.clone();
+    let recorder = thread::spawn(move || {
+        writer_store.record_probe(
+            "first",
+            e_old,
+            &sample_controls("stale-superseded", "Stale Superseded"),
+            &writer_filter,
+        )
+    });
+
+    let mut fifo = fs::OpenOptions::new()
+        .write(true)
+        .open(&catalog_sup)
+        .unwrap();
+
+    let sup_store = store_sup.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let sup_thread = thread::spawn(move || {
+        let e_new = sup_store.begin_probe("first");
+        done_tx.send(e_new).unwrap();
+    });
+    let e_new = done_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("begin_probe(\"first\") blocked on FIFO load_catalog");
+    sup_thread.join().unwrap();
+    assert!(e_new > e_old);
+    assert!(!store_sup.is_probe_current("first", e_old));
+    assert!(store_sup.is_probe_current("first", e_new));
+
+    fifo.write_all(b"{}").unwrap();
+    drop(fifo);
+
+    let sup_result = recorder.join().unwrap();
+    assert!(
+        matches!(&sup_result, Err(HostError::Operation(msg)) if msg.contains("engine catalog probe cancelled")),
+        "expected cancelled error when superseded during I/O, got {sup_result:?}"
+    );
+    let meta_after_sup = fs::symlink_metadata(&catalog_sup).unwrap();
+    assert!(
+        meta_after_sup.file_type().is_fifo() && meta_after_sup.ino() == fifo_sup_ino,
+        "superseded probe must not replace target catalog file"
+    );
+    assert!(
+        store_sup
+            .list(&filter)
+            .iter()
+            .all(|entry| entry.engine != "first"),
+        "superseded probe must not populate in-memory catalog"
+    );
+    let mut entries_sup: Vec<_> = fs::read_dir(&dir_sup)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries_sup.sort();
+    assert_eq!(
+        entries_sup,
+        vec!["engine_catalog.json", "engine_catalog.lock"],
+        "staged temp file should be cleaned up when superseded"
     );
 }
