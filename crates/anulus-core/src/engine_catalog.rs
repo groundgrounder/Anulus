@@ -71,6 +71,23 @@ impl EngineCatalogStore {
             == Some(epoch)
     }
 
+    /// Return the current active probe epoch for `engine`, if any.
+    pub fn active_probe_epoch(&self, engine: &str) -> Option<u64> {
+        self.active_probe_epochs
+            .lock()
+            .unwrap()
+            .get(engine)
+            .copied()
+    }
+
+    /// Clear the active probe epoch for `engine` only if it still matches `epoch`.
+    pub fn clear_probe_epoch(&self, engine: &str, epoch: u64) {
+        let mut epochs = self.active_probe_epochs.lock().unwrap();
+        if epochs.get(engine).copied() == Some(epoch) {
+            epochs.remove(engine);
+        }
+    }
+
     /// Permanently invalidate all in-flight explicit catalog probes.
     pub fn invalidate_probes(&self) {
         let mut epochs = self.active_probe_epochs.lock().unwrap();

@@ -159,6 +159,11 @@ impl AnulusHost {
             .collect()
     }
 
+    /// Allocate a strictly increasing epoch for an explicit engine catalog probe.
+    pub fn begin_engine_catalog_probe(&self, engine_id: &str) -> u64 {
+        self.catalog.begin_probe(engine_id)
+    }
+
     /// Explicitly probe an engine's available models and thought levels via its official protocol.
     ///
     /// Runs in an isolated auto-cleaned temporary directory with zero MCP servers, zero prompts,
@@ -167,9 +172,27 @@ impl AnulusHost {
         self.probe_engine_catalog_with_timeout(engine_id, structured::PROBE_TIMEOUT)
     }
 
+    /// Run an explicit engine catalog probe bound to a pre-registered `probe_epoch`.
+    pub fn probe_engine_catalog_with_epoch(
+        &self,
+        engine_id: &str,
+        probe_epoch: u64,
+    ) -> Result<EngineCatalogEntry> {
+        self.probe_engine_catalog_with_epoch_and_timeout(
+            engine_id,
+            probe_epoch,
+            structured::PROBE_TIMEOUT,
+        )
+    }
+
     /// Permanently invalidate all in-flight explicit engine catalog probes.
     pub fn invalidate_engine_catalog_probes(&self) {
         self.catalog.invalidate_probes();
+    }
+
+    #[doc(hidden)]
+    pub fn active_engine_catalog_probe_epoch(&self, engine_id: &str) -> Option<u64> {
+        self.catalog.active_probe_epoch(engine_id)
     }
 
     #[doc(hidden)]
@@ -182,18 +205,88 @@ impl AnulusHost {
         {
             return Err(HostError::operation("host is shutting down"));
         }
+        let probe_epoch = self.catalog.begin_probe(engine_id);
+        self.probe_engine_catalog_with_epoch_and_timeout(engine_id, probe_epoch, timeout)
+    }
+
+    #[doc(hidden)]
+    pub fn probe_engine_catalog_with_epoch_and_timeout(
+        &self,
+        engine_id: &str,
+        probe_epoch: u64,
+        timeout: Duration,
+    ) -> Result<EngineCatalogEntry> {
+        let cancelled = |filter: Option<&RuntimeOutputFilter>| {
+            let message = "engine catalog probe cancelled".to_owned();
+            HostError::operation(match filter {
+                Some(filter) => filter.text(message),
+                None => message,
+            })
+        };
+        if self.stopping.load(Ordering::Acquire) || self.shutdown_requested.load(Ordering::Acquire)
+        {
+            self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+            return Err(HostError::operation("host is shutting down"));
+        }
+        if !self.catalog.is_probe_current(engine_id, probe_epoch) {
+            return Err(cancelled(None));
+        }
+        let output_filter = {
+            let state = self.state.lock().unwrap();
+            if self.stopping.load(Ordering::Acquire)
+                || self.shutdown_requested.load(Ordering::Acquire)
+            {
+                self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+                return Err(HostError::operation("host is shutting down"));
+            }
+            if !self.catalog.is_probe_current(engine_id, probe_epoch) {
+                return Err(cancelled(Some(&state.output_filter)));
+            }
+            if !state.config.engines.contains_key(engine_id) {
+                self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+                return Err(HostError::invalid(format!("unknown engine: {engine_id}")));
+            }
+            state.output_filter.clone()
+        };
+        if self.stopping.load(Ordering::Acquire) || self.shutdown_requested.load(Ordering::Acquire)
+        {
+            self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+            return Err(HostError::operation("host is shutting down"));
+        }
+        if !self.catalog.is_probe_current(engine_id, probe_epoch) {
+            return Err(cancelled(Some(&output_filter)));
+        }
         let temp_cwd = tempfile::Builder::new()
             .prefix("anulus-probe-")
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()
-            .map_err(HostError::operation)?;
+            .map_err(|error| {
+                self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+                HostError::operation(error)
+            })?;
+        if self.stopping.load(Ordering::Acquire) || self.shutdown_requested.load(Ordering::Acquire)
+        {
+            self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+            return Err(HostError::operation("host is shutting down"));
+        }
+        if !self.catalog.is_probe_current(engine_id, probe_epoch) {
+            return Err(cancelled(Some(&output_filter)));
+        }
         let (mut launch, agent_runtime, output_filter) = {
             let state = self.state.lock().unwrap();
-            let engine = state
-                .config
-                .engines
-                .get(engine_id)
-                .ok_or_else(|| HostError::invalid(format!("unknown engine: {engine_id}")))?;
+            if self.stopping.load(Ordering::Acquire)
+                || self.shutdown_requested.load(Ordering::Acquire)
+            {
+                self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+                return Err(HostError::operation("host is shutting down"));
+            }
+            if !self.catalog.is_probe_current(engine_id, probe_epoch) {
+                return Err(cancelled(Some(&state.output_filter)));
+            }
+            let Some(engine) = state.config.engines.get(engine_id) else {
+                self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+                return Err(HostError::invalid(format!("unknown engine: {engine_id}")));
+            };
             let proxy = resolve_proxy_plan(
                 &state.config.proxy,
                 engine_id,
@@ -202,15 +295,23 @@ impl AnulusHost {
                 engine.default_family.as_deref(),
                 &ProxyOverride::FollowRules,
             )
-            .map_err(HostError::operation)?;
-            let launch = ProtocolLaunch::for_probe(&state, engine_id, temp_cwd.path(), &proxy)?;
+            .map_err(|error| {
+                self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+                HostError::operation(error)
+            })?;
+            let launch = ProtocolLaunch::for_probe(&state, engine_id, temp_cwd.path(), &proxy)
+                .inspect_err(|_| {
+                    self.catalog.clear_probe_epoch(engine_id, probe_epoch);
+                })?;
             (
                 launch,
                 state.agent_runtime.clone(),
                 state.output_filter.clone(),
             )
         };
-        let probe_epoch = self.catalog.begin_probe(engine_id);
+        if !self.catalog.is_probe_current(engine_id, probe_epoch) {
+            return Err(cancelled(Some(&output_filter)));
+        }
         let entry = structured::run_probe(
             engine_id,
             probe_epoch,
@@ -222,6 +323,7 @@ impl AnulusHost {
             &self.shutdown_requested,
             timeout,
         );
+        self.catalog.clear_probe_epoch(engine_id, probe_epoch);
         drop(temp_cwd);
         entry
     }
