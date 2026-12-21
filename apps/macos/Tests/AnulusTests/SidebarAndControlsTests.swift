@@ -304,7 +304,11 @@ struct SidebarAndControlsTests {
         #expect(inspector.mode == .preview)
 
         await inspector.openFile(at: hugeFile, line: nil, preferredMode: .source)
-        #expect(inspector.errorMessage == "仅支持 2 MB 以内的文本文件")
+        #expect(inspector.document?.content == .nonText(FileNonTextInfo(
+            byteSize: FileInspectorStore.maxFileSizeBytes + 64, formatLabel: "TXT", reason: .tooLargeText
+        )))
+        #expect(inspector.errorMessage == nil)
+        #expect(!inspector.isEditableDocument)
 
         inspector.navigateBack()
         #expect(inspector.mode == .files)

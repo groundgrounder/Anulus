@@ -2,8 +2,8 @@ import AnulusCore
 import AppKit
 import SwiftUI
 
-/// Right pane: single-file workspace browser, native Core Text/Mermaid preview, and lightweight
-/// AppKit source editor. Top-bar navigation and actions are owned by the native AppKit `NSToolbar`.
+/// Right pane for workspace browsing, native file previews, and source editing.
+/// Top-bar navigation and actions are owned by the native AppKit `NSToolbar`.
 public struct RightPaneView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var systemContrast
@@ -67,20 +67,32 @@ public struct RightPaneView: View {
             }
 
             Group {
-                switch inspector.mode {
-                case .files:
+                if inspector.mode == .files {
                     fileListView
-                case .preview:
-                    filePreviewSlotView
-                case .source:
-                    fileSourceSlotView
+                } else if let error = inspector.errorMessage {
+                    inspectorErrorPlaceholder(error)
+                } else if let doc = inspector.document {
+                    switch doc.content {
+                    case .text:
+                        if inspector.mode == .source {
+                            fileSourceView(doc)
+                        } else {
+                            textPreviewView(doc)
+                        }
+                    case let .image(metadata):
+                        if let image = inspector.previewImage {
+                            imagePreview(image, metadata: metadata, name: doc.displayName)
+                        }
+                    case let .nonText(info):
+                        nonTextCard(doc, info: info)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: inspector.document?.url) {
-            guard inspector.document != nil else { return }
+        .task(id: inspector.isTextDocument ? inspector.document?.url : nil) {
+            guard inspector.isTextDocument else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 if Task.isCancelled { break }
@@ -88,9 +100,11 @@ public struct RightPaneView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard inspector.isTextDocument else { return }
             Task { await inspector.checkForExternalChanges() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            guard inspector.isTextDocument else { return }
             Task { await inspector.checkForExternalChanges() }
         }
         .alert(
@@ -114,6 +128,114 @@ public struct RightPaneView: View {
             }
         } message: { _ in
             Text(L10n.string("inspector.unsaved.message"))
+        }
+    }
+
+    private func imagePreview(_ image: NSImage, metadata: FileImageMetadata, name: String) -> some View {
+        let canvas = RoundedRectangle(cornerRadius: 10)
+        return VStack(spacing: 10) {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.primary.opacity(dark ? 0.08 : 0.04), in: canvas)
+                .overlay {
+                    canvas.strokeBorder(Color.primary.opacity(increasedContrast ? 0.65 : 0.2))
+                }
+                .accessibilityLabel(name)
+                .accessibilityIdentifier("inspector-image-preview")
+
+            Text(L10n.format(
+                "inspector.image_summary",
+                metadata.formatLabel,
+                Int64(metadata.pixelWidth),
+                Int64(metadata.pixelHeight),
+                FileInspectorStore.formatByteSize(metadata.byteSize)
+            ))
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+        }
+        .padding(16)
+        .background(ChromePalette.canvasBackground(dark: dark))
+    }
+
+    private func nonTextCard(_ doc: FileDocumentSnapshot, info: FileNonTextInfo) -> some View {
+        let card = RoundedRectangle(cornerRadius: 12)
+        return ScrollView {
+            VStack(spacing: 12) {
+                Image(systemName: nonTextSymbol(for: doc.url, reason: info.reason))
+                    .font(.system(size: 28, weight: .light))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+
+                VStack(spacing: 4) {
+                    Text(doc.displayName)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    Text(L10n.format("inspector.file_summary", info.formatLabel, FileInspectorStore.formatByteSize(info.byteSize)))
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                    Text(inspector.relativePath(for: doc.url))
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+                .foregroundStyle(.secondary)
+
+                Text(nonTextExplanation(info.reason))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { nonTextActions(doc.url) }
+                    VStack(spacing: 6) { nonTextActions(doc.url) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .multilineTextAlignment(.center)
+            .padding(18)
+            .frame(maxWidth: 330)
+            .background(Color.primary.opacity(dark ? 0.06 : 0.03), in: card)
+            .overlay {
+                card.strokeBorder(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity)
+        }
+        .defaultScrollAnchor(.center, for: .alignment)
+        .background(ChromePalette.canvasBackground(dark: dark))
+    }
+
+    @ViewBuilder
+    private func nonTextActions(_ url: URL) -> some View {
+        Button(L10n.string("inspector.external_open"), action: onExternalOpen)
+            .accessibilityIdentifier("inspector-card-external-open")
+        Button(L10n.string("inspector.menu.reveal_in_finder")) { onRevealInFinder(url) }
+            .accessibilityIdentifier("inspector-card-reveal-finder")
+    }
+
+    private func nonTextExplanation(_ reason: FileNonTextReason) -> String {
+        switch reason {
+        case .binary: L10n.string("inspector.binary_file")
+        case .tooLargeText: L10n.string("inspector.file_too_large")
+        case .tooLargeImage: L10n.string("inspector.image_too_large")
+        case .brokenImage: L10n.string("inspector.image_decode_error")
+        }
+    }
+
+    private func nonTextSymbol(for url: URL, reason: FileNonTextReason) -> String {
+        if reason == .brokenImage { return "photo.badge.exclamationmark" }
+        if FileInspectorStore.isImagePath(url) { return "photo" }
+        switch url.pathExtension.lowercased() {
+        case "pdf": return "doc.richtext"
+        case "zip", "tar", "gz", "bz2", "xz", "7z", "rar", "zst": return "doc.zipper"
+        default: return "doc"
         }
     }
 
@@ -196,124 +318,112 @@ public struct RightPaneView: View {
 
     var previewText: String { inspector.draftText }
 
-    private var filePreviewSlotView: some View {
-        Group {
-            if let error = inspector.errorMessage {
-                inspectorErrorPlaceholder(error)
-            } else if let doc = inspector.document {
-                let text = previewText
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if inspector.hasExternalConflict {
-                            externalConflictBanner
-                        }
-                        if !text.isEmpty && (doc.isMarkdown || doc.isMermaid) {
-                            MarkdownSurfaceView(
-                                source: text,
-                                mmd: doc.isMermaid,
-                                dark: dark,
-                                increasedContrast: increasedContrast || reduceTransparency,
-                                compact: false,
-                                baseDir: doc.url.deletingLastPathComponent().path,
-                                onOpenLink: onOpenLink,
-                                onCopiedCode: onCopiedCode
-                            )
-                        } else if !text.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: true) {
-                                SourcePreviewText(
-                                    source: text,
-                                    language: doc.language,
-                                    dark: dark,
-                                    increasedContrast: increasedContrast || reduceTransparency
-                                )
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 12)
-                    .padding(.bottom, 28)
+    private func textPreviewView(_ doc: FileDocumentSnapshot) -> some View {
+        let text = previewText
+        return ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 12) {
+                if inspector.hasExternalConflict {
+                    externalConflictBanner
                 }
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
-                .background(ChromePalette.canvasBackground(dark: dark))
+                if !text.isEmpty && (doc.isMarkdown || doc.isMermaid) {
+                    MarkdownSurfaceView(
+                        source: text,
+                        mmd: doc.isMermaid,
+                        dark: dark,
+                        increasedContrast: increasedContrast || reduceTransparency,
+                        compact: false,
+                        baseDir: doc.url.deletingLastPathComponent().path,
+                        onOpenLink: onOpenLink,
+                        onCopiedCode: onCopiedCode
+                    )
+                } else if !text.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        SourcePreviewText(
+                            source: text,
+                            language: doc.language,
+                            dark: dark,
+                            increasedContrast: increasedContrast || reduceTransparency
+                        )
+                    }
+                }
             }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 28)
         }
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .background(ChromePalette.canvasBackground(dark: dark))
     }
 
     // MARK: - View 3: Lightweight AppKit Source Editor & Conflict Banner
 
-    private var fileSourceSlotView: some View {
-        Group {
-            if let error = inspector.errorMessage {
-                inspectorErrorPlaceholder(error)
-            } else if let doc = inspector.document {
-                VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        Text(L10n.format("inspector.source_meta", Int64(inspector.draftLineCount)))
-                            .font(.system(size: 11))
-                            .monospacedDigit()
-                            .foregroundStyle(.tertiary)
+    private func fileSourceView(_ doc: FileDocumentSnapshot) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(L10n.format("inspector.source_meta", Int64(inspector.draftLineCount)))
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
 
-                        if let line = doc.highlightedLine {
-                            Text(L10n.format("inspector.line_indicator", Int64(line)))
-                                .font(.system(size: 11, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundStyle(Color.accentColor)
-                        }
+                if let line = doc.highlightedLine {
+                    Text(L10n.format("inspector.line_indicator", Int64(line)))
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.accentColor)
+                }
 
-                        Spacer(minLength: 4)
+                Spacer(minLength: 4)
 
-                        Button(L10n.string("action.save")) {
-                            Task { await inspector.saveCurrentDocument() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled(!inspector.canSave)
-                        .accessibilityIdentifier("inspector-save-button")
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                Button(L10n.string("action.save")) {
+                    Task { await inspector.saveCurrentDocument() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(!inspector.canSave)
+                .accessibilityIdentifier("inspector-save-button")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                    .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+            }
+
+            if inspector.hasExternalConflict {
+                externalConflictBanner
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                     .overlay(alignment: .bottom) {
                         Rectangle()
                             .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
                             .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
                     }
-
-                    if inspector.hasExternalConflict {
-                        externalConflictBanner
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .overlay(alignment: .bottom) {
-                                Rectangle()
-                                    .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                                    .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
-                            }
-                    }
-
-                    SourceEditorTextView(
-                        text: $inspector.draftText,
-                        language: doc.language,
-                        highlightedLine: doc.highlightedLine,
-                        documentLoadToken: inspector.documentLoadToken,
-                        scrollRequestCounter: inspector.scrollRequestCounter,
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        onCompositionChanged: { token, composing in
-                            if inspector.documentLoadToken == token {
-                                inspector.isComposingText = composing
-                                if !composing && inspector.hasExternalConflict {
-                                    Task { await inspector.checkForExternalChanges() }
-                                }
-                            }
-                        },
-                        onSave: {
-                            Task { await inspector.saveCurrentDocument() }
-                        }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .background(ChromePalette.canvasBackground(dark: dark))
             }
+
+            SourceEditorTextView(
+                text: $inspector.draftText,
+                language: doc.language,
+                highlightedLine: doc.highlightedLine,
+                documentLoadToken: inspector.documentLoadToken,
+                scrollRequestCounter: inspector.scrollRequestCounter,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                onCompositionChanged: { token, composing in
+                    if inspector.documentLoadToken == token {
+                        inspector.isComposingText = composing
+                        if !composing && inspector.hasExternalConflict {
+                            Task { await inspector.checkForExternalChanges() }
+                        }
+                    }
+                },
+                onSave: {
+                    Task { await inspector.saveCurrentDocument() }
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(ChromePalette.canvasBackground(dark: dark))
     }
 
     private func inspectorInlineErrorBar(_ message: String) -> some View {

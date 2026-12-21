@@ -5,6 +5,7 @@ import Foundation
 import SwiftUI
 import Synchronization
 import Testing
+import Vision
 @testable import AnulusUI
 
 @Suite("Topbar Symmetry, Markdown/Mermaid Engine, Editor Conflict, Settings & Stats")
@@ -273,6 +274,22 @@ struct MarkdownEditorSettingsStatsTests {
 
         #expect(revealButton.sendAction(revealButton.action, to: revealButton.target))
         #expect(revealedURLs.last?.standardizedFileURL == sampleFile.standardizedFileURL)
+
+        let png = tempDir.appending(path: "preview.PNG")
+        try Self.pngFixture().write(to: png)
+        let svg = tempDir.appending(path: "diagram.svg")
+        try Self.svgFixture.write(to: svg)
+        let binary = tempDir.appending(path: "payload.bin")
+        try Data([0]).write(to: binary)
+        for (url, showsModeToggle) in [(png, false), (svg, true), (binary, false), (sampleFile, true)] {
+            await appStore.inspector.requestOpenFile(at: url, line: nil, preferredMode: nil)
+            await pumpTestWindow(customWindow)
+            #expect(modeToggleItem.isHidden == !showsModeToggle)
+            #expect(toolbar.items[backIndex + 1].isHidden == !showsModeToggle)
+            #expect(!toolbar.items[backIndex].isHidden)
+            #expect(!revealFinderItem.isHidden)
+            #expect(!externalOpenItem.isHidden)
+        }
 
         // Collapse right inspector: tracking separators remain permanent, all inspector actions & right flexibleSpace hide, sidebar.right stays visible.
         appStore.rightInspectorVisible = false
@@ -946,12 +963,240 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(inspector.mode == .files)
         #expect(!inspector.isDirty)
 
-        // 5. 2 MB size cap and non-UTF-8 read-only error fallback.
-        await inspector.openFile(at: hugeFile, line: nil, preferredMode: .source)
-        #expect(inspector.errorMessage == L10n.string("inspector.file_too_large"))
+        for (url, reason) in [(hugeFile, FileNonTextReason.tooLargeText), (binaryFile, .binary)] {
+            await inspector.openFile(at: url, line: nil, preferredMode: .source)
+            try assertNonText(inspector, reason: reason)
+            #expect(!inspector.canTogglePreviewAndSource)
+        }
+    }
 
-        await inspector.openFile(at: binaryFile, line: nil, preferredMode: .source)
-        #expect(inspector.errorMessage == L10n.string("inspector.file_read_error"))
+    @Test("Native PNG, WebP, and SVG use image metadata and skip editor operations")
+    func inspectorNativeImages() async throws {
+        let directory = try makeInspectorFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let webp = try #require(Data(base64Encoded: "UklGRigAAABXRUJQVlA4TBsAAAAvAQAAAA9wLzwFaRuwWEO7c8fj+Y/soAIR/Q8A"))
+        let fixtures = [
+            ("PNG", try Self.pngFixture(), 3, 2),
+            ("webp", webp, 2, 1),
+            ("svg", Self.svgFixture, 32, 16),
+        ]
+        let inspector = FileInspectorStore()
+        for (ext, data, width, height) in fixtures {
+            let url = directory.appending(path: "image.\(ext)")
+            try data.write(to: url)
+            await inspector.requestOpenFile(at: url, line: nil, preferredMode: nil)
+            let document = try #require(inspector.document)
+            let isSVG = ext == "svg"
+            #expect(document.content == .image(FileImageMetadata(
+                byteSize: Int64(data.count), pixelWidth: width, pixelHeight: height,
+                formatLabel: ext.uppercased(), isSVG: isSVG
+            )))
+            #expect(inspector.errorMessage == nil)
+            #expect(inspector.mode == .preview)
+            #expect(inspector.previewImage != nil)
+            #expect(inspector.canTogglePreviewAndSource == isSVG)
+            #expect(!inspector.isTextDocument && !inspector.isEditableDocument)
+            inspector.draftText = "ignored"
+            #expect(!inspector.isDirty && !inspector.canSave)
+            #expect(await inspector.checkForExternalChanges() == .unavailable)
+            #expect(!(await inspector.overwriteSave()))
+            #expect(try Data(contentsOf: url) == data)
+        }
+        inspector.navigateBack()
+        #expect(inspector.mode == .files && inspector.previewImage == nil)
+    }
+
+    @Test("Non-text cards distinguish decode failure, size limits, and NUL bytes from I/O errors")
+    func inspectorClassifiesNonText() async throws {
+        let directory = try makeInspectorFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let png = directory.appending(path: "image.png")
+        let pngData = try Self.pngFixture()
+        try pngData.write(to: png)
+        let inspector = FileInspectorStore()
+        await inspector.openFile(at: png, line: 2, preferredMode: .source)
+        #expect(inspector.previewImage != nil && inspector.mode == .preview)
+
+        let badData = Data([0, 1, 2, 3])
+        try badData.write(to: png)
+        await inspector.requestOpenFile(at: png, line: nil, preferredMode: nil)
+        try assertNonText(inspector, reason: .brokenImage, size: Int64(badData.count))
+
+        let oversized = FileInspectorStore.maxImageFileSizeBytes + 1
+        let file = try FileHandle(forWritingTo: png)
+        try file.truncate(atOffset: UInt64(oversized))
+        try file.close()
+        await inspector.requestOpenFile(at: png, line: nil, preferredMode: nil)
+        try assertNonText(inspector, reason: .tooLargeImage, size: oversized)
+
+        let binary = directory.appending(path: "data")
+        try Data("text\0with NUL".utf8).write(to: binary)
+        await inspector.requestOpenFile(at: binary, line: nil, preferredMode: nil)
+        try assertNonText(inspector, reason: .binary, size: 13)
+        #expect(inspector.document?.content == .nonText(FileNonTextInfo(
+            byteSize: 13, formatLabel: L10n.string("inspector.file_type"), reason: .binary
+        )))
+
+        let missing = directory.appending(path: "missing.png")
+        for url in [missing, directory] {
+            await inspector.requestOpenFile(at: url, line: nil, preferredMode: nil)
+            #expect(inspector.errorMessage == L10n.string("inspector.file_read_error"))
+            #expect(inspector.previewImage == nil && !inspector.canTogglePreviewAndSource)
+        }
+    }
+
+    @Test("SVG source and image modes round-trip, including oversized source cards")
+    func inspectorSVGRoundTrip() async throws {
+        let directory = try makeInspectorFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "diagram.svg")
+        try Self.svgFixture.write(to: url)
+        let inspector = FileInspectorStore()
+        await inspector.requestOpenFile(at: url, line: nil, preferredMode: nil)
+        #expect(inspector.mode == .preview && inspector.previewImage != nil)
+
+        await inspector.togglePreviewAndSource()
+        #expect(inspector.mode == .source && inspector.isEditableDocument)
+        #expect(inspector.previewImage == nil)
+        let edited = String(decoding: Self.svgFixture, as: UTF8.self) + "\n<!-- edited -->"
+        inspector.draftText = edited
+        await inspector.togglePreviewAndSource()
+        #expect(inspector.pendingUnsavedAction == .openFile(url: url.standardizedFileURL, line: nil, preferredMode: .preview))
+        #expect(inspector.isDirty && inspector.draftText == edited)
+        await inspector.resolvePendingAction(saveFirst: true)
+        #expect(inspector.mode == .preview && inspector.previewImage != nil && !inspector.isDirty)
+        #expect(try String(contentsOf: url, encoding: .utf8) == edited)
+
+        await inspector.requestOpenFile(at: url, line: 2, preferredMode: .preview)
+        #expect(inspector.mode == .source && inspector.isTextDocument)
+        #expect(inspector.document?.highlightedLine == 2)
+        #expect(inspector.previewImage == nil)
+        await inspector.requestOpenFile(at: url, line: nil, preferredMode: nil)
+        #expect(inspector.mode == .preview && inspector.previewImage != nil)
+
+        var largeSVG = Self.svgFixture
+        largeSVG.append(Data("\n<!--".utf8))
+        largeSVG.append(Data(repeating: 0x20, count: Int(FileInspectorStore.maxFileSizeBytes)))
+        largeSVG.append(Data("-->".utf8))
+        try largeSVG.write(to: url, options: .atomic)
+        await inspector.requestOpenFile(at: url, line: 2, preferredMode: nil)
+        try assertNonText(inspector, reason: .tooLargeText, size: Int64(largeSVG.count))
+        #expect(inspector.mode == .source && inspector.canTogglePreviewAndSource)
+        await inspector.togglePreviewAndSource()
+        #expect(inspector.mode == .preview && inspector.previewImage != nil)
+        await inspector.togglePreviewAndSource()
+        try assertNonText(inspector, reason: .tooLargeText)
+        await inspector.requestOpenFile(at: url, line: nil, preferredMode: nil)
+        #expect(inspector.mode == .preview && inspector.previewImage != nil)
+        #expect(inspector.errorMessage == nil)
+    }
+
+    @Test("Right pane shows image and card actions in offscreen light and dark captures")
+    func inspectorRetinaCaptures() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "en")
+        defer { L10n.resetConfigurationForTesting() }
+        let directory = try makeInspectorFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let samples = directory.appending(path: "samples", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: samples, withIntermediateDirectories: false)
+        let png = samples.appending(path: "ridge.png")
+        let binary = samples.appending(path: "payload.bin")
+        try Data(repeating: 0, count: 12 * 1024).write(to: binary)
+
+        let fixture = ImageRenderer(content:
+            Image(systemName: "mountain.2.fill")
+                .resizable()
+                .scaledToFit()
+                .foregroundStyle(.linearGradient(colors: [.cyan, .blue], startPoint: .top, endPoint: .bottom))
+                .padding(32)
+                .frame(width: 640, height: 360)
+        )
+        let pixels = try #require(fixture.cgImage)
+        let pngData = try #require(NSBitmapImageRep(cgImage: pixels).representation(using: .png, properties: [:]))
+        try pngData.write(to: png)
+
+        let inspector = FileInspectorStore()
+        inspector.browseWorkspace(path: directory.path, displayName: "Preview samples")
+        let pane = RightPaneView(inspector: inspector, onExternalOpen: {}, onRevealInFinder: { _ in })
+        let size = NSSize(width: 430, height: 460)
+        let window = mountTestWindow(pane, size: size)
+        defer { window.close() }
+
+        let outputPath = ProcessInfo.processInfo.environment["ANULUS_INSPECTOR_EVIDENCE_DIR"]
+        let appearances: [(String, NSAppearance.Name)] = [("light", .aqua), ("dark", .darkAqua)]
+        for (name, url) in [("image-preview", png), ("non-text-card", binary)] {
+            await inspector.requestOpenFile(at: url, line: nil, preferredMode: nil)
+            for (appearance, appearanceName) in appearances {
+                window.appearance = NSAppearance(named: appearanceName)
+                _ = window.makeFirstResponder(nil)
+                await pumpTestWindow(window)
+                let content = try #require(window.contentView)
+                #expect(collectAppKitViews(SourceEditorNSTextView.self, in: content).isEmpty)
+                #expect(!window.isKeyWindow)
+
+                let bounds = content.bounds
+                let bitmap = try #require(NSBitmapImageRep(
+                    bitmapDataPlanes: nil, pixelsWide: Int(bounds.width * 2), pixelsHigh: Int(bounds.height * 2),
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0, bitsPerPixel: 0
+                ))
+                bitmap.size = bounds.size
+                content.cacheDisplay(in: bounds, to: bitmap)
+                let capture = try #require(bitmap.cgImage)
+                #expect(capture.width == 860 && capture.height == 920)
+                if let outputPath {
+                    let output = URL(fileURLWithPath: outputPath, isDirectory: true)
+                    let data = try #require(bitmap.representation(using: .png, properties: [:]))
+                    try data.write(to: output.appending(path: "\(name)-\(appearance)@2x.png"), options: .atomic)
+                }
+
+                // Check the visible output since SwiftUI buttons can be virtual accessibility elements.
+                let request = VNRecognizeTextRequest()
+                request.recognitionLanguages = ["en-US"]
+                try VNImageRequestHandler(cgImage: capture).perform([request])
+                let recognized = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+                if url == png {
+                    #expect(recognized.contains("PNG"))
+                    #expect(recognized.contains("640"))
+                } else {
+                    #expect(recognized.contains("payload.bin"))
+                    #expect(recognized.contains(L10n.string("inspector.external_open")))
+                    #expect(recognized.contains(L10n.string("inspector.menu.reveal_in_finder")))
+                }
+            }
+        }
+    }
+
+    private static func pngFixture() throws -> Data {
+        try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAFUlEQVR4nGP4z1D+H4YZGFb9b4BhALaEDdvKd/jpAAAAAElFTkSuQmCC"))
+    }
+
+    private static let svgFixture = Data("""
+        <svg xmlns="http://www.w3.org/2000/svg" width="32" height="16" viewBox="0 0 32 16">
+          <rect width="32" height="16" fill="#2796bd"/>
+        </svg>
+        """.utf8)
+
+    private func makeInspectorFixtureDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "anulus-inspector-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        return directory
+    }
+
+    private func assertNonText(
+        _ inspector: FileInspectorStore, reason: FileNonTextReason, size: Int64? = nil
+    ) throws {
+        let doc = try #require(inspector.document)
+        guard case let .nonText(info) = doc.content else {
+            Issue.record("Expected a non-text card for \(doc.displayName)")
+            return
+        }
+        #expect(info.reason == reason)
+        if let size { #expect(info.byteSize == size) }
+        #expect(inspector.errorMessage == nil && inspector.previewImage == nil)
+        #expect(!inspector.isTextDocument && !inspector.isEditableDocument)
+        #expect(!inspector.isDirty && !inspector.canSave)
     }
 
     // MARK: - 4. Master-Detail Settings (Real Host, Discovery, Probe, Validation, Round-Trip & Redaction)

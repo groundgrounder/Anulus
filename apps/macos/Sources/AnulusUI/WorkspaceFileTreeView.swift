@@ -780,7 +780,12 @@ public final class WorkspaceFileTreeCellView: NSTableCellView {
     func configure(node: WorkspaceFileTreeNode, selected: Bool, hovered: Bool) {
         isDirectoryEntry = node.entry.isDirectory
         nameField.stringValue = node.entry.name
-        let symbolName = node.entry.isDirectory ? "folder" : "doc.text"
+        let symbolName: String
+        if node.entry.isDirectory {
+            symbolName = "folder"
+        } else {
+            symbolName = FileInspectorStore.isImagePath(node.entry.url) ? "photo" : "doc.text"
+        }
         let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(symbolConfig)

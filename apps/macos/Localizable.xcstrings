@@ -691,6 +691,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "返回文件夹" } }
       }
     },
+    "inspector.binary_file": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Text preview unavailable" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "此文件不支持文本预览" } }
+      }
+    },
     "inspector.conflict.message": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "This file changed on disk. Reload from disk or overwrite with your edits." } },
@@ -745,10 +751,22 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存文件。请检查文件权限。" } }
       }
     },
+    "inspector.file_summary": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@ · %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ · %@" } }
+      }
+    },
     "inspector.file_too_large": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Only text files up to 2 MB are supported" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仅支持 2 MB 以内的文本文件" } }
+        "en": { "stringUnit": { "state": "translated", "value": "This file exceeds the 2 MB text limit." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "此文件超过 2 MB 的文本加载上限。" } }
+      }
+    },
+    "inspector.file_type": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "File" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件" } }
       }
     },
     "inspector.files.title": {
@@ -761,6 +779,24 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "This folder is empty" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "此文件夹为空" } }
+      }
+    },
+    "inspector.image_decode_error": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Could not decode image" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法解码此图片" } }
+      }
+    },
+    "inspector.image_summary": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@ · %lld × %lld · %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ · %lld × %lld · %@" } }
+      }
+    },
+    "inspector.image_too_large": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This image exceeds the 25 MB preview limit." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "此图片超过 25 MB 的预览上限。" } }
       }
     },
     "inspector.line_indicator": {

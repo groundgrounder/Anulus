@@ -1,6 +1,7 @@
 import AnulusCore
 import AppKit
 import Foundation
+import ImageIO
 
 public enum InspectorViewMode: Equatable, Sendable {
     case files
@@ -63,7 +64,34 @@ public enum PendingInspectorAction: Equatable, Sendable {
     case browseWorkspace(path: String, displayName: String, switchToFiles: Bool)
 }
 
-/// Snapshot of an inspected file with baseline disk fingerprint for external-change detection.
+public struct FileImageMetadata: Equatable, Sendable {
+    public let byteSize: Int64
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let formatLabel: String
+    public let isSVG: Bool
+}
+
+public enum FileNonTextReason: Equatable, Sendable {
+    case binary
+    case tooLargeText
+    case tooLargeImage
+    case brokenImage
+}
+
+public struct FileNonTextInfo: Equatable, Sendable {
+    public let byteSize: Int64
+    public let formatLabel: String
+    public let reason: FileNonTextReason
+}
+
+public enum FileDocumentContent: Equatable, Sendable {
+    case text
+    case image(FileImageMetadata)
+    case nonText(FileNonTextInfo)
+}
+
+/// Snapshot of an inspected file. Text documents include a baseline for external-change detection.
 public struct FileDocumentSnapshot: Equatable, Sendable {
     public let url: URL
     public let displayName: String
@@ -74,6 +102,7 @@ public struct FileDocumentSnapshot: Equatable, Sendable {
     public let isMarkdown: Bool
     public let isMermaid: Bool
     public let fingerprint: FileDiskFingerprint?
+    public let content: FileDocumentContent
 
     public init(
         url: URL,
@@ -84,7 +113,8 @@ public struct FileDocumentSnapshot: Equatable, Sendable {
         highlightedLine: Int?,
         isMarkdown: Bool,
         isMermaid: Bool = false,
-        fingerprint: FileDiskFingerprint? = nil
+        fingerprint: FileDiskFingerprint? = nil,
+        content: FileDocumentContent = .text
     ) {
         self.url = url
         self.displayName = displayName
@@ -95,6 +125,7 @@ public struct FileDocumentSnapshot: Equatable, Sendable {
         self.isMarkdown = isMarkdown
         self.isMermaid = isMermaid
         self.fingerprint = fingerprint
+        self.content = content
     }
 }
 
@@ -102,6 +133,10 @@ public struct FileDocumentSnapshot: Equatable, Sendable {
 @MainActor
 public final class FileInspectorStore {
     public nonisolated static let maxFileSizeBytes: Int64 = 2 * 1024 * 1024
+    public nonisolated static let maxImageFileSizeBytes: Int64 = 25 * 1024 * 1024
+    private nonisolated static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "heic", "heif", "tif", "tiff", "svg",
+    ]
     public nonisolated static let skippedDirectoryNames: Set<String> = [".git", ".DS_Store", "target", ".build"]
 
     public var mode: InspectorViewMode = .files
@@ -112,6 +147,7 @@ public final class FileInspectorStore {
     public var expandedDirectoryPaths: Set<String> = []
     public var treeReloadToken: Int = 0
     public var document: FileDocumentSnapshot?
+    public private(set) var previewImage: NSImage?
     public var draftText: String = ""
     public var isComposingText = false
     private var isSaving = false
@@ -129,16 +165,23 @@ public final class FileInspectorStore {
 
     public init() {}
 
-    public var isEditableDocument: Bool {
-        document != nil && errorMessage == nil
+    public var isTextDocument: Bool {
+        errorMessage == nil && document?.content == .text
     }
 
-    public var isDirty: Bool {
+    public var canTogglePreviewAndSource: Bool {
         guard let document, errorMessage == nil else { return false }
+        return isTextDocument || Self.isSVG(document.url)
+    }
+
+    public var isEditableDocument: Bool { isTextDocument }
+
+    public var isDirty: Bool {
+        guard isTextDocument, let document else { return false }
         return !draftText.utf8.elementsEqual(document.text.utf8)
     }
 
-    public var hasUnsavedEdits: Bool { isDirty || isComposingText }
+    public var hasUnsavedEdits: Bool { isTextDocument && (isDirty || isComposingText) }
 
     public var hasExternalConflict: Bool {
         externalConflictText != nil
@@ -216,7 +259,9 @@ public final class FileInspectorStore {
 
     public func requestOpenFile(at url: URL, line: Int?, preferredMode: InspectorViewMode?) async {
         let stdURL = url.standardizedFileURL
-        if let current = document, current.url.standardizedFileURL == stdURL, errorMessage == nil {
+        let svgMode = Self.svgMode(for: stdURL, line: line, preferredMode: preferredMode)
+        if let current = document, current.url == stdURL, isTextDocument, svgMode != .preview {
+            documentOpenRequest = UUID()
             if let line {
                 let clamped = min(max(1, line), max(1, draftLineCount))
                 document = FileDocumentSnapshot(
@@ -230,12 +275,17 @@ public final class FileInspectorStore {
                     isMermaid: current.isMermaid,
                     fingerprint: current.fingerprint
                 )
-                mode = preferredMode ?? .source
+                mode = svgMode ?? preferredMode ?? .source
                 scrollRequestCounter += 1
             } else if let preferredMode {
                 mode = preferredMode
             }
             _ = await checkForExternalChanges()
+            return
+        }
+        if svgMode == .preview, let current = document, current.url == stdURL,
+           case .image = current.content, errorMessage == nil {
+            documentOpenRequest = UUID()
             return
         }
         if hasUnsavedEdits {
@@ -372,9 +422,12 @@ public final class FileInspectorStore {
     }
 
     public func togglePreviewAndSource() async {
-        guard document != nil else { return }
-        let url = document?.url
+        guard canTogglePreviewAndSource, let url = document?.url else { return }
         let next: InspectorViewMode = mode == .source ? .preview : .source
+        if Self.isSVG(url) {
+            await requestOpenFile(at: url, line: nil, preferredMode: next)
+            return
+        }
         _ = await checkForExternalChanges()
         guard document?.url == url else { return }
         mode = next
@@ -430,11 +483,15 @@ public final class FileInspectorStore {
         preferredMode: InspectorViewMode?
     ) async {
         let stdURL = url.standardizedFileURL
+        let svgMode = Self.svgMode(for: stdURL, line: line, preferredMode: preferredMode)
+        let loadsImage = Self.isImagePath(stdURL) && svgMode != .source
         let request = UUID()
         documentOpenRequest = request
         let previousDraft = draftText
         let wasComposing = isComposingText
-        let result = await Task.detached(priority: .userInitiated) { Self.readDisk(stdURL) }.value
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.readDisk(stdURL, loadsImage: loadsImage)
+        }.value
         guard documentOpenRequest == request else { return }
         if !draftText.utf8.elementsEqual(previousDraft.utf8) || (isComposingText && !wasComposing) {
             pendingUnsavedAction = .openFile(url: stdURL, line: line, preferredMode: preferredMode)
@@ -448,18 +505,24 @@ public final class FileInspectorStore {
         let ext = stdURL.pathExtension.lowercased()
         let isMermaid = ext == "mmd" || ext == "mermaid"
         let isMarkdown = ext == "md" || ext == "markdown" || isMermaid
-        let text: String
-        let lines: [String]
-        let fingerprint: FileDiskFingerprint?
+        var text = ""
+        var lines: [String] = []
+        var fingerprint: FileDiskFingerprint?
+        let content: FileDocumentContent
+        previewImage = nil
+        errorMessage = nil
         switch result {
         case let .file(loaded, loadedLines, loadedFingerprint):
             (text, lines, fingerprint) = (loaded, loadedLines, loadedFingerprint)
-            errorMessage = nil
-        case .tooLarge:
-            (text, lines, fingerprint) = ("", [], nil)
-            errorMessage = L10n.string("inspector.file_too_large")
+            content = .text
+        case let .image(metadata, image):
+            previewImage = image
+            content = .image(metadata)
+        case let .nonText(size, reason):
+            let format = ext.isEmpty ? L10n.string("inspector.file_type") : ext.uppercased()
+            content = .nonText(FileNonTextInfo(byteSize: size, formatLabel: format, reason: reason))
         case .unavailable, .matches:
-            (text, lines, fingerprint) = ("", [], nil)
+            content = .text
             errorMessage = L10n.string("inspector.file_read_error")
         }
         document = FileDocumentSnapshot(
@@ -471,14 +534,17 @@ public final class FileInspectorStore {
             highlightedLine: line.flatMap { lines.isEmpty ? nil : min(max(1, $0), lines.count) },
             isMarkdown: isMarkdown,
             isMermaid: isMermaid,
-            fingerprint: fingerprint
+            fingerprint: fingerprint,
+            content: content
         )
         draftText = text
         isComposingText = false
         externalConflictText = nil
         externalConflictFingerprint = nil
         saveErrorMessage = nil
-        mode = preferredMode ?? (isMarkdown && errorMessage == nil ? .preview : .source)
+        mode = svgMode ?? (loadsImage && errorMessage == nil
+            ? .preview
+            : preferredMode ?? (isMarkdown && errorMessage == nil ? .preview : .source))
         documentLoadToken = UUID()
         scrollRequestCounter += 1
     }
@@ -487,7 +553,7 @@ public final class FileInspectorStore {
 
     @discardableResult
     public func saveCurrentDocument(forceOverwrite: Bool = false) async -> Bool {
-        guard let doc = document, errorMessage == nil, !isSaving, !isComposingText else { return false }
+        guard isEditableDocument, let doc = document, !isSaving, !isComposingText else { return false }
         isSaving = true
         defer { isSaving = false }
         let token = documentLoadToken
@@ -552,6 +618,7 @@ public final class FileInspectorStore {
     /// Clean local state reloads silently. A draft or marked text stays in the editor.
     @discardableResult
     public func checkForExternalChanges() async -> ExternalFileChangeResult {
+        guard isTextDocument else { return .unavailable }
         guard !isSaving else { return .unchanged }
         if let passiveCheck { return await passiveCheck.value }
         let pass = Task { await checkForExternalChanges(forceRead: false) }
@@ -562,7 +629,7 @@ public final class FileInspectorStore {
     }
 
     private func checkForExternalChanges(forceRead: Bool) async -> ExternalFileChangeResult {
-        guard let doc = document, errorMessage == nil else { return .unavailable }
+        guard isTextDocument, let doc = document else { return .unavailable }
         let token = documentLoadToken
         let request = UUID()
         diskCheckRequest = request
@@ -576,7 +643,7 @@ public final class FileInspectorStore {
         switch result {
         case .matches:
             return conflict == nil ? .unchanged : .conflictDetected
-        case .tooLarge, .unavailable:
+        case .image, .nonText, .unavailable:
             externalConflictText = nil
             externalConflictFingerprint = nil
             return .unavailable
@@ -636,7 +703,8 @@ public final class FileInspectorStore {
     private enum DiskRead: Sendable {
         case matches
         case file(String, [String], FileDiskFingerprint)
-        case tooLarge
+        case image(FileImageMetadata, NSImage)
+        case nonText(Int64, FileNonTextReason)
         case unavailable
     }
 
@@ -668,25 +736,95 @@ public final class FileInspectorStore {
         fingerprint.modificationDate == metadata.date && fingerprint.sizeBytes == metadata.size
     }
 
-    private nonisolated static func readDisk(_ url: URL, matching known: FileDiskFingerprint? = nil) -> DiskRead {
+    private nonisolated static func readDisk(
+        _ url: URL,
+        loadsImage: Bool = false,
+        matching known: FileDiskFingerprint? = nil
+    ) -> DiskRead {
         let resolved = url.resolvingSymlinksInPath()
         guard let before = diskMetadata(resolved) else { return .unavailable }
-        guard before.size <= maxFileSizeBytes else { return .tooLarge }
         if let known, matches(known, metadata: before) {
             return .matches
         }
+        let limit = loadsImage ? maxImageFileSizeBytes : maxFileSizeBytes
+        let tooLarge: FileNonTextReason = loadsImage ? .tooLargeImage : .tooLargeText
         do {
             let handle = try FileHandle(forReadingFrom: resolved)
             defer { try? handle.close() }
-            let data = try handle.read(upToCount: Int(maxFileSizeBytes) + 1) ?? Data()
-            guard data.count <= maxFileSizeBytes else { return .tooLarge }
-            guard let after = diskMetadata(resolved), before == after,
-                  data.count == after.size,
-                  let text = String(data: data, encoding: .utf8) else { return .unavailable }
+            guard before.size <= limit else { return .nonText(before.size, tooLarge) }
+            let data = try handle.read(upToCount: Int(limit) + 1) ?? Data()
+            guard let after = diskMetadata(resolved) else { return .unavailable }
+            guard after.size <= limit, data.count <= limit else {
+                return .nonText(max(after.size, Int64(data.count)), tooLarge)
+            }
+            guard before == after, data.count == after.size else { return .unavailable }
+            if loadsImage {
+                return decodeImage(data, at: url)
+            }
+            guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+                return .nonText(after.size, .binary)
+            }
             return .file(text, lines(in: text), FileDiskFingerprint.compute(data: data, modificationDate: after.date))
         } catch {
             return .unavailable
         }
+    }
+
+    private nonisolated static func decodeImage(_ data: Data, at url: URL) -> DiskRead {
+        let byteSize = Int64(data.count)
+        let svg = isSVG(url)
+        guard let image = NSImage(data: data), image.isValid else { return .nonText(byteSize, .brokenImage) }
+
+        let dimensions: (width: Int, height: Int)
+        if svg {
+            let size = image.size
+            guard let width = Int(exactly: size.width.rounded(.up)), width > 0,
+                  let height = Int(exactly: size.height.rounded(.up)), height > 0 else {
+                return .nonText(byteSize, .brokenImage)
+            }
+            dimensions = (width, height)
+        } else {
+            guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                return .nonText(byteSize, .brokenImage)
+            }
+            let properties = CGImageSourceCreateWithData(data as CFData, nil)
+                .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
+            dimensions = (
+                properties?[kCGImagePropertyPixelWidth] as? Int ?? pixels.width,
+                properties?[kCGImagePropertyPixelHeight] as? Int ?? pixels.height
+            )
+        }
+        return .image(FileImageMetadata(
+            byteSize: byteSize,
+            pixelWidth: dimensions.width,
+            pixelHeight: dimensions.height,
+            formatLabel: url.pathExtension.uppercased(),
+            isSVG: svg
+        ), image)
+    }
+
+    public nonisolated static func isImagePath(_ url: URL) -> Bool {
+        imageExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    private nonisolated static func isSVG(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "svg"
+    }
+
+    private nonisolated static func svgMode(for url: URL, line: Int?, preferredMode: InspectorViewMode?) -> InspectorViewMode? {
+        guard isSVG(url) else { return nil }
+        return line != nil || preferredMode == .source ? .source : .preview
+    }
+
+    public nonisolated static func formatByteSize(_ byteSize: Int64) -> String {
+        let units = ["B", "KB", "MB", "GB"]
+        var amount = Double(byteSize)
+        var unit = 0
+        while amount >= 1024 && unit < units.count - 1 {
+            amount /= 1024
+            unit += 1
+        }
+        return "\(amount.formatted(.number.precision(.fractionLength(0...1)))) \(units[unit])"
     }
 
     public func dismissSaveError() {
@@ -698,6 +836,7 @@ public final class FileInspectorStore {
         documentLoadToken = UUID()
         isComposingText = false
         document = nil
+        previewImage = nil
         draftText = ""
         externalConflictText = nil
         externalConflictFingerprint = nil
@@ -712,6 +851,7 @@ public final class FileInspectorStore {
         homeDir: String = NSHomeDirectory()
     ) -> Bool {
         guard let url = document?.url else { return false }
+        if !isTextDocument, errorMessage == nil { return NSWorkspace.shared.open(url) }
         return openEntryExternally(at: url, externalEditor: externalEditor, pathEnv: pathEnv, homeDir: homeDir)
     }
 

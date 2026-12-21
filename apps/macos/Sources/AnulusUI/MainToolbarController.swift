@@ -280,6 +280,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         _ = store.inspector.rootURL
         _ = store.inspector.isDirty
         _ = store.inspector.showsBackButton
+        _ = store.inspector.canTogglePreviewAndSource
         _ = store.inspectIncreasedContrastOverride
         _ = store.inspectReduceTransparencyOverride
         _ = store.inspectForceInactiveToolbar
@@ -549,6 +550,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         let rightVisible = store.rightInspectorVisible
         let isChildSession = store.activeSessionOverview?.parentSessionId != nil
         let hasOpenDocument = rightVisible && store.inspector.toolbarDocumentTitle != nil
+        let showsModeToggle = hasOpenDocument && store.inspector.canTogglePreviewAndSource
         let showsBack = rightVisible && store.inspector.showsBackButton
         let hasRevealTarget = rightVisible && store.currentInspectorRevealURL != nil
 
@@ -585,7 +587,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         )
         inspectorModeToggleItem?.label = modeLabel
         inspectorModeToggleItem?.toolTip = modeLabel
-        inspectorModeToggleItem?.isHidden = !hasOpenDocument
+        inspectorModeToggleItem?.isHidden = !showsModeToggle
 
         let revealLabel = L10n.string("inspector.menu.reveal_in_finder")
         inspectorRevealFinderButton?.update(
@@ -612,7 +614,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         let spaceItems = toolbar.items.filter { $0.itemIdentifier == .space }
         if spaceItems.count >= 3 {
             spaceItems[0].isHidden = !(rightVisible && (showsBack || hasOpenDocument))
-            spaceItems[1].isHidden = !(showsBack && hasOpenDocument)
+            spaceItems[1].isHidden = !(showsBack && showsModeToggle)
             spaceItems[2].isHidden = !(hasRevealTarget && hasOpenDocument)
         }
 
@@ -638,11 +640,15 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         hasRevealTarget: Bool = false
     ) {
         if hasOpenDocument, let docTitle = store.inspector.toolbarDocumentTitle {
-            // Fixed inspector chrome: toggle (36) + mode (36) + external (36) + optional back (36)
-            // + optional revealFinder (36) + inter-item spaces + margins + >= 8pt seam clearance.
-            var reserved: CGFloat = ChromeMetrics.toolbarButtonSize * 3 + 64
+            // Reserve space for the file controls, margins, and seam clearance.
+            let showsModeToggle = store.inspector.canTogglePreviewAndSource
+            var reserved: CGFloat = ChromeMetrics.toolbarButtonSize * 2 + 64
+            if showsModeToggle {
+                reserved += ChromeMetrics.toolbarButtonSize
+            }
             if showsBack {
-                reserved += ChromeMetrics.toolbarButtonSize + 18
+                reserved += ChromeMetrics.toolbarButtonSize
+                if showsModeToggle { reserved += 18 }
             }
             if hasRevealTarget {
                 reserved += ChromeMetrics.toolbarButtonSize + 18
