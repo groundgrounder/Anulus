@@ -176,10 +176,6 @@ public final class AppStore {
         SidebarProjection.buildSections(from: overview)
     }
 
-    public var pendingSignOffTasks: [SidebarTaskNode] {
-        SidebarProjection.pendingSignOffTasks(from: overview)
-    }
-
     public var preferredSwiftUIColorScheme: ColorScheme? {
         switch colorSchemePreference {
         case .system: return nil
@@ -757,52 +753,6 @@ public final class AppStore {
         inspector.requestBrowseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
     }
 
-    public func openTaskInInspector(_ task: SidebarTaskNode) {
-        Task { @MainActor [weak self] in
-            await self?.openTaskInInspectorAsync(task)
-        }
-    }
-
-    func openTaskInInspectorAsync(_ task: SidebarTaskNode) async {
-        rightInspectorVisible = true
-        guard let workspace = overview.workspaces.first(where: { $0.id == task.workspace }) else {
-            return
-        }
-        guard let planPath = task.planPath, !planPath.isEmpty else {
-            inspector.requestBrowseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
-            return
-        }
-        let workspaceRoot = URL(fileURLWithPath: workspace.path, isDirectory: true)
-            .resolvingSymlinksInPath()
-            .standardizedFileURL
-        let candidate = workspaceRoot
-            .appendingPathComponent(planPath)
-            .resolvingSymlinksInPath()
-            .standardizedFileURL
-        let rootPrefix = workspaceRoot.path.hasSuffix("/") ? workspaceRoot.path : workspaceRoot.path + "/"
-        var isDir: ObjCBool = false
-        guard candidate.path.hasPrefix(rootPrefix),
-              FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir),
-              !isDir.boolValue else {
-            inspector.requestBrowseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
-            return
-        }
-        let targetLine = task.planLine.map { Int($0) }
-        let needsFileSwitch = inspector.document?.url.standardizedFileURL != candidate
-        if inspector.hasUnsavedEdits && needsFileSwitch {
-            inspector.pendingUnsavedAction = .openFile(
-                url: candidate,
-                line: targetLine,
-                preferredMode: .source
-            )
-            return
-        }
-        if inspector.rootURL?.resolvingSymlinksInPath().standardizedFileURL != workspaceRoot {
-            inspector.browseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: false)
-        }
-        await inspector.requestOpenFile(at: candidate, line: targetLine, preferredMode: .source)
-    }
-
     public func toggleWorkspaceCollapsed(_ workspaceId: String) {
         if collapsedWorkspaces.contains(workspaceId) {
             collapsedWorkspaces.remove(workspaceId)
@@ -875,8 +825,22 @@ public final class AppStore {
         pasteboard.setString(relative, forType: .string)
     }
 
+    public var currentInspectorRevealURL: URL? {
+        if inspector.mode != .files, let documentURL = inspector.document?.url {
+            return documentURL
+        }
+        return inspector.currentDirectoryURL ?? inspector.rootURL
+    }
+
     public func revealFileInFinder(_ url: URL) {
         revealInFinderHandler(url)
+    }
+
+    @discardableResult
+    public func revealCurrentInspectorTargetInFinder() -> Bool {
+        guard let target = currentInspectorRevealURL else { return false }
+        revealFileInFinder(target)
+        return true
     }
 
     // MARK: - History Popover & New Session Sheet

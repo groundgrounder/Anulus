@@ -2,7 +2,7 @@ import AnulusCore
 import SwiftUI
 
 /// Left pane: minimalist unified three-tier workspace tree, on-demand diagnostics,
-/// pending dispatch and sign-off strips, semantic multi-agent batch disclosure, and history popover.
+/// transient receipt and pending dispatch strips, semantic multi-agent batch disclosure, and history popover.
 public struct SidebarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var systemContrast
@@ -23,12 +23,11 @@ public struct SidebarView: View {
     public var body: some View {
         let diagnostics = store.overview.diagnostics
         let pendingDispatches = store.overview.pendingDispatches
-        let pendingSignOffs = store.pendingSignOffTasks
         let receipts = store.overview.undeliveredReceipts
 
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 12) {
-                if !diagnostics.isEmpty || !pendingDispatches.isEmpty || !pendingSignOffs.isEmpty || !receipts.isEmpty {
+                if !diagnostics.isEmpty || !pendingDispatches.isEmpty || !receipts.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         if !diagnostics.isEmpty {
                             SidebarDiagnosticsStrip(
@@ -68,17 +67,6 @@ public struct SidebarView: View {
                                 reduceTransparency: reduceTransparency,
                                 onAllow: { store.confirmDispatch(jobId: pending.jobId, allow: true) },
                                 onDeny: { store.confirmDispatch(jobId: pending.jobId, allow: false) }
-                            )
-                        }
-
-                        ForEach(pendingSignOffs) { task in
-                            PendingSignOffStrip(
-                                task: task,
-                                dark: dark,
-                                increasedContrast: increasedContrast,
-                                reduceTransparency: reduceTransparency,
-                                onSignOff: { store.signOffTask(workspace: task.workspace, taskId: task.taskId) },
-                                onOpenPlan: { store.openTaskInInspector(task) }
                             )
                         }
                     }
@@ -273,33 +261,6 @@ private struct CompactStripButtonStyle: ButtonStyle {
                         )
                 }
             }
-    }
-}
-
-private struct PendingSignOffStrip: View {
-    let task: SidebarTaskNode
-    let dark: Bool
-    let increasedContrast: Bool
-    let reduceTransparency: Bool
-    let onSignOff: () -> Void
-    let onOpenPlan: () -> Void
-
-    var body: some View {
-        let location = task.project.map { "\(task.workspace) · \($0)" } ?? task.workspace
-        SidebarNotice(
-            title: task.title,
-            subtitle: "\(L10n.string("status.needs_human")) · \(location)",
-            tooltip: task.tooltip,
-            dark: dark,
-            increasedContrast: increasedContrast,
-            reduceTransparency: reduceTransparency
-        ) {
-            Button(L10n.string("task.sign_off"), action: onSignOff)
-                .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-            Button(L10n.string("task.view_plan"), action: onOpenPlan)
-                .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-                .help(L10n.string("task.open_plan_hint"))
-        }
     }
 }
 

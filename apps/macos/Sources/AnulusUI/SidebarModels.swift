@@ -95,22 +95,6 @@ public struct SidebarBatchNode: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct SidebarTaskNode: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let workspace: String
-    public let taskId: String
-    public let title: String
-    public let status: TaskStatusInfo
-    public let awaitingApproval: Bool
-    public let canSignOff: Bool
-    public let needsAttention: Bool
-    public let project: String?
-    public let planPath: String?
-    public let planLine: UInt32?
-    public let statusLabel: String
-    public let tooltip: String
-}
-
 public struct SidebarWorkspaceNode: Identifiable, Equatable, Sendable {
     public var id: String { workspace.id }
     public let workspace: WorkspaceOverviewInfo
@@ -138,8 +122,7 @@ public struct SidebarTierSection: Identifiable, Equatable, Sendable {
     public let workspaces: [SidebarWorkspaceNode]
 }
 
-/// Projects `HostOverviewInfo` into the minimalist unified three-tier sidebar tree
-/// and top-level pending sign-off notifications.
+/// Projects `HostOverviewInfo` into the minimalist unified three-tier sidebar tree.
 public enum SidebarProjection {
     public static func buildSections(from overview: HostOverviewInfo) -> [SidebarTierSection] {
         let tiers: [(RoleInfo, String)] = [
@@ -153,41 +136,6 @@ public enum SidebarProjection {
                 .map { buildWorkspace($0, overview: overview) }
             return SidebarTierSection(role: role, title: title, workspaces: workspaces)
         }
-    }
-
-    public static func pendingSignOffTasks(from overview: HostOverviewInfo) -> [SidebarTaskNode] {
-        var idCounts: [String: Int] = [:]
-        return overview.tasks
-            .filter { $0.derived.status == .needsHuman }
-            .map { task -> SidebarTaskNode in
-                let label = task.derived.awaitingApproval
-                    ? L10n.string("status.approval")
-                    : localizedTaskStatus(task.derived.status)
-                var tipParts = [task.taskId, task.title, label]
-                if let planPath = task.planPath, !planPath.isEmpty {
-                    tipParts.append(L10n.string("task.open_plan_hint"))
-                }
-                let tip = tipParts.joined(separator: " · ")
-                let baseId = "\(task.workspace)::\(task.project ?? "")::\(task.planPath ?? "")::\(task.planLine.map(String.init) ?? "")::\(task.taskId)"
-                let seq = idCounts[baseId, default: 0]
-                idCounts[baseId] = seq + 1
-                let nodeId = seq == 0 ? baseId : "\(baseId)#\(seq)"
-                return SidebarTaskNode(
-                    id: nodeId,
-                    workspace: task.workspace,
-                    taskId: task.taskId,
-                    title: task.title,
-                    status: task.derived.status,
-                    awaitingApproval: task.derived.awaitingApproval,
-                    canSignOff: true,
-                    needsAttention: true,
-                    project: task.project,
-                    planPath: task.planPath,
-                    planLine: task.planLine,
-                    statusLabel: label,
-                    tooltip: tip
-                )
-            }
     }
 
     private static func buildWorkspace(
@@ -354,18 +302,6 @@ public enum SidebarProjection {
             return title
         }
         return session.engine
-    }
-
-    public static func localizedTaskStatus(_ status: TaskStatusInfo) -> String {
-        switch status {
-        case .pending: return L10n.string("status.pending")
-        case .running: return L10n.string("status.running")
-        case .pendingVerification: return L10n.string("status.pending_verification")
-        case .rework: return L10n.string("status.rework")
-        case .needsHuman: return L10n.string("status.needs_human")
-        case .blocked: return L10n.string("status.blocked")
-        case .completed: return L10n.string("status.completed")
-        }
     }
 
     public static func localizedRole(_ role: RoleInfo) -> String {

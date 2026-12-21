@@ -352,14 +352,14 @@ struct InspectorToolbarFileTitleView: View {
 public final class MainToolbarController: NSObject, NSToolbarDelegate {
     public enum ItemID {
         public static let sidebarToggle = NSToolbarItem.Identifier("anulus.toolbar.sidebarToggle")
-        public static let stats = NSToolbarItem.Identifier("anulus.toolbar.stats")
         public static let centerTitle = NSToolbarItem.Identifier("anulus.toolbar.centerTitle")
         public static let returnParent = NSToolbarItem.Identifier("anulus.toolbar.returnParent")
+        public static let inspectorToggle = NSToolbarItem.Identifier("anulus.toolbar.inspectorToggle")
         public static let inspectorBack = NSToolbarItem.Identifier("anulus.toolbar.inspectorBack")
         public static let inspectorModeToggle = NSToolbarItem.Identifier("anulus.toolbar.inspectorModeToggle")
         public static let inspectorFileTitle = NSToolbarItem.Identifier("anulus.toolbar.inspectorFileTitle")
+        public static let inspectorRevealFinder = NSToolbarItem.Identifier("anulus.toolbar.inspectorRevealFinder")
         public static let inspectorExternalOpen = NSToolbarItem.Identifier("anulus.toolbar.inspectorExternalOpen")
-        public static let inspectorToggle = NSToolbarItem.Identifier("anulus.toolbar.inspectorToggle")
     }
 
     public let toolbar: NSToolbar
@@ -371,22 +371,22 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
 
     private(set) var sidebarToggleItem: NSToolbarItem?
     private(set) var sidebarToggleButton: ToolbarActionButton?
-    private(set) var statsItem: NSToolbarItem?
-    private(set) var statsButton: ToolbarActionButton?
     private(set) var centerTitleItem: NSToolbarItem?
     private(set) var centerTitleContainer: ToolbarTitleContainerView<CenterToolbarTitleView>?
     private(set) var returnParentItem: NSToolbarItem?
     private(set) var returnParentButton: ToolbarActionButton?
+    private(set) var inspectorToggleItem: NSToolbarItem?
+    private(set) var inspectorToggleButton: ToolbarActionButton?
     private(set) var inspectorBackItem: NSToolbarItem?
     private(set) var inspectorBackButton: ToolbarActionButton?
     private(set) var inspectorModeToggleItem: NSToolbarItem?
     private(set) var inspectorModeToggleButton: ToolbarActionButton?
     private(set) var inspectorFileTitleItem: NSToolbarItem?
     private(set) var inspectorFileTitleContainer: ToolbarTitleContainerView<InspectorToolbarFileTitleView>?
+    private(set) var inspectorRevealFinderItem: NSToolbarItem?
+    private(set) var inspectorRevealFinderButton: ToolbarActionButton?
     private(set) var inspectorExternalOpenItem: NSToolbarItem?
     private(set) var inspectorExternalOpenButton: ToolbarActionButton?
-    private(set) var inspectorToggleItem: NSToolbarItem?
-    private(set) var inspectorToggleButton: ToolbarActionButton?
 
     public private(set) var sidebarTrackingSeparatorItem: NSTrackingSeparatorToolbarItem?
     public private(set) var inspectorTrackingSeparatorItem: NSTrackingSeparatorToolbarItem?
@@ -415,6 +415,8 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         _ = store.activeSessionOverview
         _ = store.inspector.mode
         _ = store.inspector.document?.url
+        _ = store.inspector.currentDirectoryURL
+        _ = store.inspector.rootURL
         _ = store.inspector.isDirty
         _ = store.inspector.showsBackButton
         _ = store.inspectIncreasedContrastOverride
@@ -488,21 +490,23 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
 
     public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
+            .flexibleSpace,
             ItemID.sidebarToggle,
-            ItemID.stats,
             .sidebarTrackingSeparator,
             ItemID.centerTitle,
             .flexibleSpace,
             ItemID.returnParent,
             .inspectorTrackingSeparator,
+            ItemID.inspectorToggle,
+            .space,
             ItemID.inspectorBack,
             .space,
             ItemID.inspectorModeToggle,
             ItemID.inspectorFileTitle,
             .flexibleSpace,
-            ItemID.inspectorExternalOpen,
+            ItemID.inspectorRevealFinder,
             .space,
-            ItemID.inspectorToggle,
+            ItemID.inspectorExternalOpen,
         ]
     }
 
@@ -550,20 +554,6 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             let item = makeActionItem(identifier: itemIdentifier, button: button, label: label)
             sidebarToggleButton = button
             sidebarToggleItem = item
-            return item
-
-        case ItemID.stats:
-            let label = L10n.string("sidebar.stats")
-            let button = ToolbarActionButton(
-                symbolName: "chart.bar",
-                label: label,
-                accessibilityID: "toolbar-stats-button",
-                target: self,
-                action: #selector(handleOpenStats(_:))
-            )
-            let item = makeActionItem(identifier: itemIdentifier, button: button, label: label)
-            statsButton = button
-            statsItem = item
             return item
 
         case ItemID.centerTitle:
@@ -642,6 +632,20 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             inspectorFileTitleItem = item
             return item
 
+        case ItemID.inspectorRevealFinder:
+            let label = L10n.string("inspector.menu.reveal_in_finder")
+            let button = ToolbarActionButton(
+                symbolName: "folder",
+                label: label,
+                accessibilityID: "inspector-reveal-finder",
+                target: self,
+                action: #selector(handleInspectorRevealFinder(_:))
+            )
+            let item = makeActionItem(identifier: itemIdentifier, button: button, label: label)
+            inspectorRevealFinderButton = button
+            inspectorRevealFinderItem = item
+            return item
+
         case ItemID.inspectorExternalOpen:
             let label = L10n.string("inspector.external_open")
             let button = ToolbarActionButton(
@@ -702,17 +706,13 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         let isChildSession = store.activeSessionOverview?.parentSessionId != nil
         let hasOpenDocument = rightVisible && store.inspector.toolbarDocumentTitle != nil
         let showsBack = rightVisible && store.inspector.showsBackButton
+        let hasRevealTarget = rightVisible && store.currentInspectorRevealURL != nil
 
         let sidebarLabel = leftVisible ? L10n.string("sidebar.collapse") : L10n.string("sidebar.expand")
         sidebarToggleButton?.update(symbolName: "sidebar.left", label: sidebarLabel, accessibilityID: "sidebar-toggle-button")
         sidebarToggleItem?.label = sidebarLabel
         sidebarToggleItem?.toolTip = sidebarLabel
-
-        let statsLabel = L10n.string("sidebar.stats")
-        statsButton?.update(symbolName: "chart.bar", label: statsLabel, accessibilityID: "toolbar-stats-button")
-        statsItem?.label = statsLabel
-        statsItem?.toolTip = statsLabel
-        statsItem?.isHidden = false
+        sidebarToggleItem?.isHidden = false
 
         let inspectorLabel = rightVisible ? L10n.string("inspector.collapse") : L10n.string("inspector.expand")
         inspectorToggleButton?.update(symbolName: "sidebar.right", label: inspectorLabel, accessibilityID: "inspector-toggle-button")
@@ -743,6 +743,16 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         inspectorModeToggleItem?.toolTip = modeLabel
         inspectorModeToggleItem?.isHidden = !hasOpenDocument
 
+        let revealLabel = L10n.string("inspector.menu.reveal_in_finder")
+        inspectorRevealFinderButton?.update(
+            symbolName: "folder",
+            label: revealLabel,
+            accessibilityID: "inspector-reveal-finder"
+        )
+        inspectorRevealFinderItem?.label = revealLabel
+        inspectorRevealFinderItem?.toolTip = revealLabel
+        inspectorRevealFinderItem?.isHidden = !hasRevealTarget
+
         let externalLabel = L10n.string("inspector.external_open")
         inspectorExternalOpenButton?.update(
             symbolName: "arrow.up.forward.square",
@@ -753,11 +763,20 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         inspectorExternalOpenItem?.toolTip = externalLabel
         inspectorExternalOpenItem?.isHidden = !hasOpenDocument
 
-        // Hide spacer items alongside hidden inspector controls so no ghost gap remains.
+        // Hide spacer items alongside hidden inspector controls so buttons never merge into shared
+        // pills and collapsed panes leave zero ghost gaps.
         let spaceItems = toolbar.items.filter { $0.itemIdentifier == .space }
-        if spaceItems.count >= 2 {
-            spaceItems[0].isHidden = !(showsBack && hasOpenDocument)
-            spaceItems[1].isHidden = !hasOpenDocument
+        if spaceItems.count >= 3 {
+            spaceItems[0].isHidden = !(rightVisible && (showsBack || hasOpenDocument))
+            spaceItems[1].isHidden = !(showsBack && hasOpenDocument)
+            spaceItems[2].isHidden = !(hasRevealTarget && hasOpenDocument)
+        }
+
+        let flexItems = toolbar.items.filter { $0.itemIdentifier == .flexibleSpace }
+        if flexItems.count >= 3 {
+            flexItems[0].isHidden = !leftVisible
+            flexItems[1].isHidden = false
+            flexItems[2].isHidden = !rightVisible
         }
 
         updateTitleWidthBudgets(
@@ -765,7 +784,8 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             inspectorWidth: inspectorWidth,
             showsReturnParent: isChildSession,
             showsBack: showsBack,
-            hasOpenDocument: hasOpenDocument
+            hasOpenDocument: hasOpenDocument,
+            hasRevealTarget: hasRevealTarget
         )
     }
 
@@ -774,7 +794,8 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         inspectorWidth: CGFloat,
         showsReturnParent: Bool,
         showsBack: Bool,
-        hasOpenDocument: Bool
+        hasOpenDocument: Bool,
+        hasRevealTarget: Bool = false
     ) {
         let effectiveCenter = max(ChromeMetrics.centerMinWidth, centerWidth)
         let centerReserved: CGFloat = (showsReturnParent ? 68 : 24) + 28
@@ -797,9 +818,13 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         )
 
         if hasOpenDocument, let docTitle = store.inspector.toolbarDocumentTitle {
-            // Fixed inspector chrome: back (36) + space + mode (36) + external (36) + space + toggle (36) + margins + >= 8pt seam clearance.
-            var reserved: CGFloat = ChromeMetrics.toolbarButtonSize * 3 + 56
+            // Fixed inspector chrome: toggle (36) + mode (36) + external (36) + optional back (36)
+            // + optional revealFinder (36) + inter-item spaces + margins + >= 8pt seam clearance.
+            var reserved: CGFloat = ChromeMetrics.toolbarButtonSize * 3 + 64
             if showsBack {
+                reserved += ChromeMetrics.toolbarButtonSize + 18
+            }
+            if hasRevealTarget {
                 reserved += ChromeMetrics.toolbarButtonSize + 18
             }
             let titleBudget = inspectorWidth - reserved
@@ -838,10 +863,6 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         splitController?.requestSync()
     }
 
-    @objc private func handleOpenStats(_ sender: Any?) {
-        store.openStatsSheet()
-    }
-
     @objc private func handleReturnParent(_ sender: Any?) {
         store.returnToParentSession()
     }
@@ -855,6 +876,10 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             await self?.store.inspector.togglePreviewAndSource()
             self?.splitController?.requestSync()
         }
+    }
+
+    @objc private func handleInspectorRevealFinder(_ sender: Any?) {
+        store.revealCurrentInspectorTargetInFinder()
     }
 
     @objc private func handleInspectorExternalOpen(_ sender: Any?) {

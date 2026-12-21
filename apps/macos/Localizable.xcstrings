@@ -1997,12 +1997,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "设置" } }
       }
     },
-    "sidebar.stats": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Statistics" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "统计" } }
-      }
-    },
     "sidebar.tier.l1": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Level 1" } },
@@ -2591,12 +2585,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "待确认" } }
       }
     },
-    "status.blocked": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Blocked" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "受阻" } }
-      }
-    },
     "status.completed": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Completed" } },
@@ -2615,34 +2603,16 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "已过期" } }
       }
     },
-    "status.needs_human": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Needs Sign-Off" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "待人工签收" } }
-      }
-    },
     "status.pending": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Pending" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "待执行" } }
       }
     },
-    "status.pending_verification": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Pending Verification" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "待验收" } }
-      }
-    },
     "status.ready": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Ready" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "就绪" } }
-      }
-    },
-    "status.rework": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Rework" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "返工" } }
       }
     },
     "status.running": {
@@ -2693,28 +2663,10 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "后台运行中（%lld 项活跃）" } }
       }
     },
-    "task.open_plan_hint": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Open plan.yaml" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "打开 plan.yaml" } }
-      }
-    },
-    "task.sign_off": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Sign Off" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "签收" } }
-      }
-    },
     "task.sign_off_summary": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "User confirmed task completion" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "用户确认任务已完成" } }
-      }
-    },
-    "task.view_plan": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "View Plan" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "查看计划" } }
       }
     }
   },
