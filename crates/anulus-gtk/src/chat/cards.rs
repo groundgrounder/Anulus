@@ -183,26 +183,87 @@ fn current_link_fg(dark: bool) -> &'static str {
     MarkdownPalette::for_theme(dark).link_fg
 }
 
-fn has_unclosed_code_fence(markdown: &str) -> bool {
-    let mut fence_char: Option<char> = None;
-    let mut fence_len = 0usize;
-    for line in markdown.lines() {
-        let trimmed = line.trim_start();
-        if let Some(active) = fence_char {
-            let count = trimmed.chars().take_while(|ch| *ch == active).count();
-            if count >= fence_len && trimmed[count..].trim().is_empty() {
-                fence_char = None;
-                fence_len = 0;
+struct OpenCodeFence<'a> {
+    fence_char: char,
+    fence_len: usize,
+    info_start: usize,
+    info_end: usize,
+    lang: &'a str,
+}
+
+fn is_diagram_fence_language(lang: &str) -> bool {
+    matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "mermaid" | "mmd" | "dot" | "graphviz" | "d2" | "plantuml" | "puml"
+    )
+}
+
+fn find_unclosed_code_fence(markdown: &str) -> Option<OpenCodeFence<'_>> {
+    let mut open: Option<OpenCodeFence<'_>> = None;
+    let mut offset = 0usize;
+    for segment in markdown.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let line_start = offset;
+        let line_end = line_start + line.len();
+        offset += segment.len();
+
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        if indent > 3 {
+            continue;
+        }
+        let rest = &line[indent..];
+        let first = rest.chars().next();
+        if let Some(active) = &open {
+            if first == Some(active.fence_char) {
+                let run = rest.chars().take_while(|c| *c == active.fence_char).count();
+                if run >= active.fence_len && rest[run..].trim().is_empty() {
+                    open = None;
+                }
             }
-        } else if let Some(first) = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~')) {
-            let count = trimmed.chars().take_while(|ch| *ch == first).count();
-            if count >= 3 {
-                fence_char = Some(first);
-                fence_len = count;
+        } else if matches!(first, Some('`' | '~')) {
+            let fence_char = first.unwrap();
+            let run = rest.chars().take_while(|c| *c == fence_char).count();
+            if run >= 3 {
+                let info = &rest[run..];
+                if fence_char == '`' && info.contains('`') {
+                    continue;
+                }
+                let lang = info
+                    .split(|ch: char| ch.is_whitespace() || ch == ',')
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or("");
+                open = Some(OpenCodeFence {
+                    fence_char,
+                    fence_len: run,
+                    info_start: line_start + indent + run,
+                    info_end: line_end,
+                    lang,
+                });
             }
         }
     }
-    fence_char.is_some()
+    open
+}
+
+pub(crate) fn streaming_markdown_source(raw: &str) -> String {
+    let Some(open) = find_unclosed_code_fence(raw) else {
+        return raw.to_owned();
+    };
+    let closing: String = std::iter::repeat_n(open.fence_char, open.fence_len).collect();
+    let needs_newline = !raw.ends_with('\n');
+    let mut out = String::with_capacity(raw.len() + open.fence_len + 2);
+    if is_diagram_fence_language(open.lang) {
+        out.push_str(&raw[..open.info_start]);
+        out.push_str(&raw[open.info_end..]);
+    } else {
+        out.push_str(raw);
+    }
+    if needs_newline {
+        out.push('\n');
+    }
+    out.push_str(&closing);
+    out
 }
 
 pub struct UserBubble {
@@ -1984,6 +2045,7 @@ pub struct TextSegmentBlock {
     cwd: PathBuf,
     dark: Cell<bool>,
     content_width: Cell<f64>,
+    text_version: Cell<u64>,
     render_gen: Cell<u64>,
     finalized: Cell<bool>,
     stream_timer: RefCell<Option<glib::SourceId>>,
@@ -2029,6 +2091,7 @@ impl TextSegmentBlock {
             cwd,
             dark: Cell::new(dark),
             content_width: Cell::new(content_width.max(240.0)),
+            text_version: Cell::new(0),
             render_gen: Cell::new(0),
             finalized: Cell::new(false),
             stream_timer: RefCell::new(None),
@@ -2041,14 +2104,16 @@ impl TextSegmentBlock {
         if delta.is_empty() {
             return;
         }
+        let show_plain = self.surface.borrow().is_none();
         {
             let mut raw = self.raw_text.borrow_mut();
             raw.push_str(delta);
-            self.stream_label.set_text(&raw);
+            if show_plain {
+                self.stream_label.set_text(&raw);
+                self.stream_label.set_visible(true);
+            }
         }
-        if self.surface.borrow().is_none() {
-            self.stream_label.set_visible(true);
-        }
+        self.text_version.set(self.text_version.get().wrapping_add(1));
         if !self.finalized.get() {
             self.schedule_stream_render();
         }
@@ -2068,12 +2133,10 @@ impl TextSegmentBlock {
                     if this.finalized.get() {
                         return;
                     }
-                    let raw = this.raw_text.borrow();
-                    if raw.trim().is_empty() || has_unclosed_code_fence(&raw) {
+                    if this.raw_text.borrow().trim().is_empty() {
                         return;
                     }
-                    drop(raw);
-                    this.render_markdown_async();
+                    this.render_markdown_async(false);
                 }
             ),
         );
@@ -2086,14 +2149,22 @@ impl TextSegmentBlock {
             timer.remove();
         }
         if !self.raw_text.borrow().trim().is_empty() {
-            self.render_markdown_async();
+            self.render_markdown_async(true);
         }
     }
 
-    fn render_markdown_async(self: &Rc<Self>) {
+    fn render_markdown_async(self: &Rc<Self>, is_final: bool) {
         let generation = self.render_gen.get().wrapping_add(1);
         self.render_gen.set(generation);
-        let source = self.raw_text.borrow().clone();
+        let snapshot_version = self.text_version.get();
+        let source = {
+            let raw = self.raw_text.borrow();
+            if is_final {
+                raw.clone()
+            } else {
+                streaming_markdown_source(&raw)
+            }
+        };
         let dark = self.dark.get();
         let content_width = self.content_width.get().max(240.0);
         let base_dir = Some(self.cwd.clone());
@@ -2153,6 +2224,13 @@ impl TextSegmentBlock {
                 *this.surface.borrow_mut() = Some(surface);
                 if let Some(cb) = this.on_rendered.borrow().as_ref() {
                     cb();
+                }
+                if !is_final
+                    && !this.finalized.get()
+                    && this.text_version.get() != snapshot_version
+                    && this.stream_timer.borrow().is_none()
+                {
+                    this.schedule_stream_render();
                 }
             }
         ));

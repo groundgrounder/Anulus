@@ -85,7 +85,7 @@ impl ChatSessionCallbacks {
 #[derive(Clone, Copy, Debug)]
 pub struct TimelineBottomTracking {
     stick_to_bottom: bool,
-    last_value: f64,
+    anchor_value: f64,
     last_upper: f64,
 }
 
@@ -93,7 +93,7 @@ impl Default for TimelineBottomTracking {
     fn default() -> Self {
         Self {
             stick_to_bottom: true,
-            last_value: 0.0,
+            anchor_value: 0.0,
             last_upper: 0.0,
         }
     }
@@ -109,7 +109,7 @@ impl TimelineBottomTracking {
     }
 
     pub fn on_programmatic_scroll(&mut self, val: f64, upper: f64) {
-        self.last_value = val;
+        self.anchor_value = val;
         self.last_upper = upper;
     }
 
@@ -118,15 +118,26 @@ impl TimelineBottomTracking {
     }
 
     pub fn on_value_changed(&mut self, val: f64, page: f64, upper: f64) {
+        if upper < self.last_upper {
+            let shrink = self.last_upper - upper;
+            self.anchor_value = (self.anchor_value - shrink).max(0.0);
+        }
         if Self::is_at_bottom(val, page, upper) {
             self.stick_to_bottom = true;
-        } else if val < self.last_value - 1.0 {
-            // Only disengage sticky-bottom when the viewport actually scrolled upward away from bottom.
-            // Content growth (upper increases while val is unchanged) and collapsing cards (upper shrinks
-            // while val+page stays at upper) will not falsely disengage sticky-bottom.
+            self.anchor_value = val;
+        } else if !self.stick_to_bottom {
+            self.anchor_value = val;
+        } else if val > self.anchor_value {
+            self.anchor_value = val;
+        } else if val < self.anchor_value - 1.0 {
+            // Only disengage sticky-bottom when cumulative upward scrolling away from
+            // the bottom/downward anchor exceeds 1 px beyond the bottom threshold.
+            // Content growth (upper increases while val is unchanged) and collapsing
+            // cards (upper shrinks, lowering anchor alongside GTK clamping) will not
+            // falsely disengage sticky-bottom.
             self.stick_to_bottom = false;
+            self.anchor_value = val;
         }
-        self.last_value = val;
         self.last_upper = upper;
     }
 }
