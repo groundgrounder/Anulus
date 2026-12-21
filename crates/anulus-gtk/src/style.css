@@ -1766,25 +1766,25 @@ menubutton.settings-route-picker-btn > button:hover {
 }
 
 .stats-filter-bar {
-  padding: 8px 16px;
+  padding: 8px 12px;
   border-bottom: 1px solid alpha(currentColor, 0.08);
   background-color: alpha(currentColor, 0.02);
 }
 
 .stats-page {
-  padding: 18px;
+  padding: 16px;
 }
 
 .stats-seg-btn {
   min-height: 28px;
-  padding: 2px 10px;
-  font-size: 0.86em;
+  padding: 2px 8px;
+  font-size: 0.85em;
 }
 
 menubutton.stats-export-btn > button {
   min-height: 28px;
-  padding: 2px 10px;
-  font-size: 0.86em;
+  padding: 2px 8px;
+  font-size: 0.85em;
 }
 
 .stats-export-error-banner {
@@ -1875,7 +1875,11 @@ menubutton.stats-export-btn > button {
 
 button.stats-run-row-btn {
   padding: 0;
+  margin: 0;
+  border-width: 0;
   border-radius: 0;
+  min-width: 0;
+  min-height: 0;
 }
 
 button.stats-run-row-btn:hover {
@@ -1928,6 +1932,10 @@ button.stats-run-row-btn:hover {
   padding: 0;
 }
 
+.stats-table-scroller {
+  background-color: transparent;
+}
+
 .stats-table-header {
   padding: 7px 12px;
   background-color: alpha(currentColor, 0.03);
@@ -1944,7 +1952,11 @@ button.stats-run-row-btn:hover {
 
 button.stats-family-row-btn {
   padding: 0;
+  margin: 0;
+  border-width: 0;
   border-radius: 0;
+  min-width: 0;
+  min-height: 0;
 }
 
 button.stats-family-row-btn:hover {
@@ -1960,7 +1972,7 @@ button.stats-family-row-btn:hover {
 }
 
 progressbar.stats-share-bar trough {
-  min-width: 56px;
+  min-width: 54px;
   min-height: 6px;
   border-radius: 999px;
   background-color: alpha(currentColor, 0.10);

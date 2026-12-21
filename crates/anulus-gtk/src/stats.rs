@@ -621,7 +621,7 @@ fn present_window(
     toolbar.set_top_bar_style(adw::ToolbarStyle::Raised);
     toolbar.add_top_bar(&header);
 
-    // Two-pane body: Left compact navigation sidebar (176px) + separator + Right content column
+    // Two-pane body: Left compact navigation sidebar (156px) + separator + Right content column
     let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     body.set_hexpand(true);
     body.set_vexpand(true);
@@ -631,7 +631,7 @@ fn present_window(
     nav_list.add_css_class("stats-nav-sidebar");
     nav_list.set_selection_mode(gtk4::SelectionMode::Single);
     nav_list.set_vexpand(true);
-    nav_list.set_width_request(176);
+    nav_list.set_width_request(156);
 
     let mut nav_rows = Vec::with_capacity(StatsSection::ALL.len());
     for section in StatsSection::ALL {
@@ -642,6 +642,7 @@ fn present_window(
         let label = gtk4::Label::new(Some(text(section_title_key(section))));
         label.set_xalign(0.0);
         label.set_hexpand(true);
+        label.set_ellipsize(pango::EllipsizeMode::End);
         row_box.append(&icon);
         row_box.append(&label);
         let row = gtk4::ListBoxRow::builder().child(&row_box).build();
@@ -653,7 +654,7 @@ fn present_window(
 
     let nav_scroll = scroll(&nav_list);
     nav_scroll.set_hexpand(false);
-    nav_scroll.set_width_request(176);
+    nav_scroll.set_width_request(156);
     nav_scroll.add_css_class("stats-nav-pane");
     body.append(&nav_scroll);
 
@@ -665,7 +666,7 @@ fn present_window(
     right_col.set_hexpand(true);
     right_col.set_vexpand(true);
 
-    let filter_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let filter_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     filter_bar.add_css_class("stats-filter-bar");
 
     let range_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -689,25 +690,29 @@ fn present_window(
     }
     filter_bar.append(&range_box);
 
-    let filter_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    filter_spacer.set_hexpand(true);
-    filter_bar.append(&filter_spacer);
+    let filter_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    filter_actions.set_hexpand(true);
+    filter_actions.set_halign(gtk4::Align::End);
 
     let workspace_dd = gtk4::DropDown::from_strings(&[text(Key::StatsAllWorkspaces)]);
+    workspace_dd.set_factory(Some(&build_dropdown_button_factory()));
+    workspace_dd.set_list_factory(Some(&build_dropdown_list_factory()));
     workspace_dd.set_tooltip_text(Some(text(Key::StatsWorkspaceFilterTooltip)));
-    workspace_dd.set_width_request(132);
-    filter_bar.append(&workspace_dd);
+    workspace_dd.set_width_request(104);
+    filter_actions.append(&workspace_dd);
 
     let host_dd = gtk4::DropDown::from_strings(&[text(Key::StatsAllHosts)]);
+    host_dd.set_factory(Some(&build_dropdown_button_factory()));
+    host_dd.set_list_factory(Some(&build_dropdown_list_factory()));
     host_dd.set_tooltip_text(Some(text(Key::StatsHostFilterTooltip)));
-    host_dd.set_width_request(112);
-    filter_bar.append(&host_dd);
+    host_dd.set_width_request(88);
+    filter_actions.append(&host_dd);
 
     let refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
     refresh_btn.add_css_class("flat");
     refresh_btn.set_tooltip_text(Some(text(Key::ReloadBtn)));
     refresh_btn.update_property(&[gtk4::accessible::Property::Label(text(Key::ReloadBtn))]);
-    filter_bar.append(&refresh_btn);
+    filter_actions.append(&refresh_btn);
 
     let export_popover = gtk4::Popover::new();
     export_popover.add_css_class("chat-control-popover");
@@ -728,8 +733,9 @@ fn present_window(
     export_btn.set_popover(Some(&export_popover));
     export_btn.set_tooltip_text(Some(text(Key::ExportTitle)));
     export_btn.set_sensitive(false);
-    filter_bar.append(&export_btn);
+    filter_actions.append(&export_btn);
 
+    filter_bar.append(&filter_actions);
     right_col.append(&filter_bar);
 
     // Inline closable export error banner
@@ -779,6 +785,7 @@ fn present_window(
     let runs_search_entry = gtk4::SearchEntry::new();
     runs_search_entry.add_css_class("stats-runs-search");
     runs_search_entry.set_hexpand(true);
+    runs_search_entry.set_width_chars(10);
     runs_search_entry.set_placeholder_text(Some(text(Key::StatsRunsSearchPlaceholder)));
     runs_toolbar.append(&runs_search_entry);
 
@@ -914,12 +921,17 @@ fn present_window(
     close_keys.connect_key_pressed(glib::clone!(
         #[weak]
         stats_win,
+        #[weak]
+        controller,
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, key, _, state| {
             let is_escape = key == gdk::Key::Escape;
             let is_ctrl_w = matches!(key, gdk::Key::w | gdk::Key::W)
                 && state.contains(gdk::ModifierType::CONTROL_MASK);
+            if is_escape && controller.has_visible_popover() {
+                return glib::Propagation::Proceed;
+            }
             if is_escape || is_ctrl_w {
                 stats_win.close();
                 glib::Propagation::Stop
@@ -1090,6 +1102,26 @@ impl StatsController {
                 }
             }
         ));
+
+        self.runs_search_entry.connect_stop_search(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if !this.has_visible_popover()
+                    && let Some(win) = this.window.upgrade()
+                {
+                    win.close();
+                }
+            }
+        ));
+    }
+
+    fn has_visible_popover(&self) -> bool {
+        if self.export_popover.is_visible() {
+            return true;
+        }
+        has_visible_popover_descendant(self.workspace_dd.upcast_ref())
+            || has_visible_popover_descendant(self.host_dd.upcast_ref())
     }
 
     pub fn select_section(self: &Rc<Self>, section: StatsSection) {
@@ -1489,7 +1521,7 @@ impl StatsController {
             return card;
         }
 
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         row.set_valign(gtk4::Align::Center);
         row.set_vexpand(true);
 
@@ -1502,7 +1534,7 @@ impl StatsController {
             .collect();
         let donut = self.register_chart(ChartSpec::Donut {
             slices: donut_slices,
-            size: 148,
+            size: 132,
         });
         donut.set_valign(gtk4::Align::Center);
         row.append(&donut);
@@ -1511,7 +1543,7 @@ impl StatsController {
         legend.set_hexpand(true);
         legend.set_valign(gtk4::Align::Center);
         for slice in slices {
-            let item = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            let item = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             item.add_css_class("stats-legend-row");
             item.append(&tone_dot(token_kind_tone(slice.kind)));
 
@@ -1533,7 +1565,7 @@ impl StatsController {
             pct.add_css_class("dim-label");
             pct.add_css_class("numeric");
             pct.set_xalign(1.0);
-            pct.set_width_request(46);
+            pct.set_width_request(42);
             item.append(&pct);
 
             legend.append(&item);
@@ -1888,10 +1920,10 @@ impl StatsController {
             section.append(&bar_card);
         }
 
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        card.add_css_class("card");
-        card.add_css_class("stats-table");
-        card.append(&build_breakdown_header());
+        let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        inner.set_hexpand(true);
+        let cols = BreakdownColumns::new();
+        inner.append(&build_breakdown_header(&cols));
 
         let overall_tokens = total_tokens(&report.overall.tokens);
         let empty = match active {
@@ -1903,31 +1935,33 @@ impl StatsController {
         };
 
         if empty {
-            card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-            card.append(&empty_table_row());
+            inner.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+            inner.append(&empty_table_row());
         } else {
             match active {
                 BreakdownTab::ModelFamily => {
                     for family in &report.by_model_family {
-                        self.append_family_rows(&card, family, overall_tokens);
+                        self.append_family_rows(&inner, family, overall_tokens, &cols);
                     }
                 }
                 BreakdownTab::Model => {
                     for model in &report.by_model {
-                        append_model_row(&card, model, overall_tokens, false);
+                        append_model_row(&inner, model, overall_tokens, false, &cols);
                     }
                 }
-                BreakdownTab::Engine => append_group_rows(&card, &report.by_engine, overall_tokens),
+                BreakdownTab::Engine => {
+                    append_group_rows(&inner, &report.by_engine, overall_tokens, &cols)
+                }
                 BreakdownTab::Profile => {
-                    append_group_rows(&card, &report.by_profile, overall_tokens)
+                    append_group_rows(&inner, &report.by_profile, overall_tokens, &cols)
                 }
                 BreakdownTab::Workspace => {
-                    append_group_rows(&card, &report.by_workspace, overall_tokens)
+                    append_group_rows(&inner, &report.by_workspace, overall_tokens, &cols)
                 }
             }
         }
 
-        section.append(&card);
+        section.append(&wrap_table_in_card(&inner));
         section
     }
 
@@ -1936,6 +1970,7 @@ impl StatsController {
         card: &gtk4::Box,
         family: &FamilyStats,
         overall_tokens: u128,
+        cols: &BreakdownColumns,
     ) {
         let expanded = self.expanded_families.borrow().contains(&family.name);
         card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
@@ -1955,7 +1990,7 @@ impl StatsController {
         name_box.append(&chevron);
         name_box.append(&name_lbl);
 
-        let row_content = build_breakdown_row(&name_box, &family.metrics, overall_tokens);
+        let row_content = build_breakdown_row(&name_box, &family.metrics, overall_tokens, cols);
         let toggle_btn = gtk4::Button::new();
         toggle_btn.add_css_class("flat");
         toggle_btn.add_css_class("stats-family-row-btn");
@@ -1972,7 +2007,7 @@ impl StatsController {
 
         if expanded {
             for model in &family.models {
-                append_model_row(card, model, overall_tokens, true);
+                append_model_row(card, model, overall_tokens, true, cols);
             }
         }
     }
@@ -2142,7 +2177,7 @@ impl StatsController {
         chart.set_hexpand(true);
         card.append(&chart);
 
-        let legend = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+        let legend = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         for kind in [
             StatsOutcomeKind::Passed,
             StatsOutcomeKind::SpecRework,
@@ -2455,73 +2490,59 @@ impl StatsController {
         self.runs_count_badge
             .set_text(&format_runs_count_badge(filtered.len()));
 
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        card.add_css_class("card");
-        card.add_css_class("stats-table");
+        let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        inner.set_hexpand(true);
+        let cols = RunsColumns::new();
 
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         header.add_css_class("stats-table-header");
         let chevron_pad = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         chevron_pad.set_width_request(14);
+        cols.chevron.add_widget(&chevron_pad);
         header.append(&chevron_pad);
-        header.append(&table_header_label(
-            text(Key::StatsTimeColumn),
-            0.0,
-            false,
-            Some(82),
-        ));
-        header.append(&table_header_label(
-            text(Key::StatsTaskColumn),
-            0.0,
-            false,
-            Some(118),
-        ));
-        header.append(&table_header_label(
-            text(Key::StatsWorkspaceColumn),
-            0.0,
-            false,
-            Some(86),
-        ));
-        header.append(&table_header_label(
-            text(Key::StatsHostColumn),
-            0.0,
-            false,
-            Some(74),
-        ));
+        let time_hdr = table_header_label(text(Key::StatsTimeColumn), 0.0, false, Some(82));
+        cols.time.add_widget(&time_hdr);
+        header.append(&time_hdr);
+        let task_hdr = table_header_label(text(Key::StatsTaskColumn), 0.0, false, Some(112));
+        cols.task.add_widget(&task_hdr);
+        header.append(&task_hdr);
+        let ws_hdr = table_header_label(text(Key::StatsWorkspaceColumn), 0.0, false, Some(80));
+        cols.workspace.add_widget(&ws_hdr);
+        header.append(&ws_hdr);
+        let host_hdr = table_header_label(text(Key::StatsHostColumn), 0.0, false, Some(74));
+        cols.host.add_widget(&host_hdr);
+        header.append(&host_hdr);
         header.append(&table_header_label(text(Key::ModelLabel), 0.0, true, None));
-        header.append(&table_header_label(
-            text(Key::StatsResultColumn),
-            1.0,
-            false,
-            Some(84),
-        ));
-        header.append(&table_header_label(
-            text(Key::StatsTokensColumn),
-            1.0,
-            false,
-            Some(56),
-        ));
-        header.append(&table_header_label(
-            text(Key::StatsDurationColumn),
-            1.0,
-            false,
-            Some(54),
-        ));
-        card.append(&header);
+        let result_hdr = table_header_label(text(Key::StatsResultColumn), 1.0, false, Some(84));
+        cols.result.add_widget(&result_hdr);
+        header.append(&result_hdr);
+        let tok_hdr = table_header_label(text(Key::StatsTokensColumn), 1.0, false, Some(56));
+        cols.tokens.add_widget(&tok_hdr);
+        header.append(&tok_hdr);
+        let dur_hdr = table_header_label(text(Key::StatsDurationColumn), 1.0, false, Some(54));
+        cols.duration.add_widget(&dur_hdr);
+        header.append(&dur_hdr);
+        inner.append(&header);
 
         let tz = self.time_zone();
         if filtered.is_empty() {
-            card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-            card.append(&empty_table_row());
+            inner.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+            inner.append(&empty_table_row());
         } else {
             for run in filtered {
-                self.append_run_log_row(&card, run, &tz);
+                self.append_run_log_row(&inner, run, &tz, &cols);
             }
         }
-        self.runs_table_host.append(&card);
+        self.runs_table_host.append(&wrap_table_in_card(&inner));
     }
 
-    fn append_run_log_row(self: &Rc<Self>, card: &gtk4::Box, run: &Run, tz: &glib::TimeZone) {
+    fn append_run_log_row(
+        self: &Rc<Self>,
+        card: &gtk4::Box,
+        run: &Run,
+        tz: &glib::TimeZone,
+        cols: &RunsColumns,
+    ) {
         let expanded = self.expanded_run_ids.borrow().contains(&run.event_id);
         card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
@@ -2537,6 +2558,7 @@ impl StatsController {
         chevron.set_pixel_size(12);
         chevron.set_width_request(14);
         chevron.add_css_class("dim-label");
+        cols.chevron.add_widget(&chevron);
         row.append(&chevron);
 
         let ts_text = stats_analytics::format_short_timestamp(run.ts, tz)
@@ -2547,6 +2569,7 @@ impl StatsController {
         time_lbl.set_xalign(0.0);
         time_lbl.set_width_request(82);
         time_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        cols.time.add_widget(&time_lbl);
         row.append(&time_lbl);
 
         let safe_task = sanitize_credentials_in_error(run.task_id.clone());
@@ -2557,16 +2580,18 @@ impl StatsController {
         let task_lbl = gtk4::Label::new(Some(&task_display));
         task_lbl.add_css_class("stats-mono");
         task_lbl.set_xalign(0.0);
-        task_lbl.set_width_request(118);
+        task_lbl.set_width_request(112);
         task_lbl.set_ellipsize(pango::EllipsizeMode::End);
         task_lbl.set_tooltip_text(Some(&task_display));
+        cols.task.add_widget(&task_lbl);
         row.append(&task_lbl);
 
         let ws_lbl = gtk4::Label::new(Some(display_optional(Some(&run.workspace))));
         ws_lbl.add_css_class("dim-label");
         ws_lbl.set_xalign(0.0);
-        ws_lbl.set_width_request(86);
+        ws_lbl.set_width_request(80);
         ws_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        cols.workspace.add_widget(&ws_lbl);
         row.append(&ws_lbl);
 
         let host_lbl = gtk4::Label::new(Some(display_optional(Some(&run.host))));
@@ -2574,6 +2599,7 @@ impl StatsController {
         host_lbl.set_xalign(0.0);
         host_lbl.set_width_request(74);
         host_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        cols.host.add_widget(&host_lbl);
         row.append(&host_lbl);
 
         let model_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
@@ -2601,11 +2627,13 @@ impl StatsController {
         row.append(&model_box);
 
         let (event_key, tone) = localize_event_kind(run.latest_event);
-        let status_slot = gtk4::CenterBox::new();
+        let status_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         status_slot.set_width_request(84);
         status_slot.set_hexpand(false);
         status_slot.set_valign(gtk4::Align::Center);
         let status_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+        status_box.set_hexpand(true);
+        status_box.set_halign(gtk4::Align::End);
         status_box.set_valign(gtk4::Align::Center);
         let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         dot.add_css_class("stats-event-dot");
@@ -2624,7 +2652,8 @@ impl StatsController {
         } else if let Some(reason) = run.reason_code {
             status_box.set_tooltip_text(Some(text(localize_reason_code(reason))));
         }
-        status_slot.set_end_widget(Some(&status_box));
+        status_slot.append(&status_box);
+        cols.result.add_widget(&status_slot);
         row.append(&status_slot);
 
         let tok = stats_analytics::run_tokens(run);
@@ -2633,8 +2662,12 @@ impl StatsController {
         } else {
             text(Key::StatsUnavailable).to_owned()
         };
-        row.append(&numeric_cell(&tok_text, 56));
-        row.append(&numeric_cell(&format_duration_u64(run.duration_sec), 54));
+        let tok_cell = numeric_cell(&tok_text, 56);
+        cols.tokens.add_widget(&tok_cell);
+        row.append(&tok_cell);
+        let dur_cell = numeric_cell(&format_duration_u64(run.duration_sec), 54);
+        cols.duration.add_widget(&dur_cell);
+        row.append(&dur_cell);
 
         let row_btn = gtk4::Button::new();
         row_btn.add_css_class("flat");
@@ -2774,6 +2807,154 @@ impl StatsController {
 
 // MARK: - Shared UI Helpers
 
+fn has_visible_popover_descendant(widget: &gtk4::Widget) -> bool {
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(pop) = current.downcast_ref::<gtk4::Popover>()
+            && pop.is_visible()
+        {
+            return true;
+        }
+        if has_visible_popover_descendant(&current) {
+            return true;
+        }
+        child = current.next_sibling();
+    }
+    false
+}
+
+fn build_dropdown_button_factory() -> gtk4::SignalListItemFactory {
+    let factory = gtk4::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let label = gtk4::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_ellipsize(pango::EllipsizeMode::End);
+        list_item.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, item| {
+        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(label) = list_item
+            .child()
+            .and_then(|c| c.downcast::<gtk4::Label>().ok())
+        else {
+            return;
+        };
+        let value = list_item
+            .item()
+            .and_then(|o| o.downcast::<gtk4::StringObject>().ok())
+            .map(|s| s.string())
+            .unwrap_or_default();
+        label.set_text(&value);
+    });
+    factory
+}
+
+fn build_dropdown_list_factory() -> gtk4::SignalListItemFactory {
+    let factory = gtk4::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let label = gtk4::Label::new(None);
+        label.set_xalign(0.0);
+        list_item.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, item| {
+        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(label) = list_item
+            .child()
+            .and_then(|c| c.downcast::<gtk4::Label>().ok())
+        else {
+            return;
+        };
+        let value = list_item
+            .item()
+            .and_then(|o| o.downcast::<gtk4::StringObject>().ok())
+            .map(|s| s.string())
+            .unwrap_or_default();
+        label.set_text(&value);
+    });
+    factory
+}
+
+fn wrap_table_in_card(inner: &gtk4::Box) -> gtk4::Box {
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    card.add_css_class("card");
+    card.add_css_class("stats-table");
+    card.set_hexpand(true);
+    let scroller = gtk4::ScrolledWindow::builder()
+        .child(inner)
+        .hexpand(true)
+        .vexpand(false)
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_width(false)
+        .propagate_natural_height(true)
+        .build();
+    scroller.add_css_class("stats-table-scroller");
+    card.append(&scroller);
+    card
+}
+
+struct BreakdownColumns {
+    runs: gtk4::SizeGroup,
+    rework: gtk4::SizeGroup,
+    token_share: gtk4::SizeGroup,
+    cache_hit: gtk4::SizeGroup,
+    unit_cost: gtk4::SizeGroup,
+    cost: gtk4::SizeGroup,
+    duration: gtk4::SizeGroup,
+}
+
+impl BreakdownColumns {
+    fn new() -> Self {
+        let sg = || gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        Self {
+            runs: sg(),
+            rework: sg(),
+            token_share: sg(),
+            cache_hit: sg(),
+            unit_cost: sg(),
+            cost: sg(),
+            duration: sg(),
+        }
+    }
+}
+
+struct RunsColumns {
+    chevron: gtk4::SizeGroup,
+    time: gtk4::SizeGroup,
+    task: gtk4::SizeGroup,
+    workspace: gtk4::SizeGroup,
+    host: gtk4::SizeGroup,
+    result: gtk4::SizeGroup,
+    tokens: gtk4::SizeGroup,
+    duration: gtk4::SizeGroup,
+}
+
+impl RunsColumns {
+    fn new() -> Self {
+        let sg = || gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        Self {
+            chevron: sg(),
+            time: sg(),
+            task: sg(),
+            workspace: sg(),
+            host: sg(),
+            result: sg(),
+            tokens: sg(),
+            duration: sg(),
+        }
+    }
+}
+
 fn homogeneous_kpi_grid() -> gtk4::Grid {
     let grid = gtk4::Grid::new();
     grid.set_column_spacing(10);
@@ -2880,6 +3061,7 @@ fn build_kpi_card(
         pill.add_css_class("kpi-badge");
         pill.add_css_class(badge_class);
         pill.add_css_class("numeric");
+        pill.set_ellipsize(pango::EllipsizeMode::End);
         pill.set_valign(gtk4::Align::Center);
         top.append(&pill);
     }
@@ -2937,7 +3119,7 @@ fn numeric_cell(value: &str, width: i32) -> gtk4::Label {
     lbl
 }
 
-fn build_breakdown_header() -> gtk4::Box {
+fn build_breakdown_header(cols: &BreakdownColumns) -> gtk4::Box {
     let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     header.add_css_class("stats-table-header");
 
@@ -2947,47 +3129,35 @@ fn build_breakdown_header() -> gtk4::Box {
         true,
         None,
     ));
-    header.append(&table_header_label(
-        text(Key::StatsRunsColumn),
-        1.0,
-        false,
-        Some(46),
-    ));
+
+    let runs_hdr = table_header_label(text(Key::StatsRunsColumn), 1.0, false, Some(44));
+    cols.runs.add_widget(&runs_hdr);
+    header.append(&runs_hdr);
 
     let rework_hdr = table_header_label(text(Key::StatsVerifyReworkColumn), 1.0, false, Some(74));
     rework_hdr.set_tooltip_text(Some(text(Key::StatsVerifyReworkTooltip)));
+    cols.rework.add_widget(&rework_hdr);
     header.append(&rework_hdr);
 
-    header.append(&table_header_label(
-        text(Key::StatsTokenShareColumn),
-        1.0,
-        false,
-        Some(114),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsCacheHitLabel),
-        1.0,
-        false,
-        Some(58),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsUnitCostColumn),
-        1.0,
-        false,
-        Some(74),
-    ));
-    header.append(&table_header_label(
-        text(Key::CostLabel),
-        1.0,
-        false,
-        Some(88),
-    ));
-    header.append(&table_header_label(
-        text(Key::DurationLabel),
-        1.0,
-        false,
-        Some(64),
-    ));
+    let share_hdr = table_header_label(text(Key::StatsTokenShareColumn), 1.0, false, Some(112));
+    cols.token_share.add_widget(&share_hdr);
+    header.append(&share_hdr);
+
+    let cache_hdr = table_header_label(text(Key::StatsCacheHitLabel), 1.0, false, Some(58));
+    cols.cache_hit.add_widget(&cache_hdr);
+    header.append(&cache_hdr);
+
+    let unit_hdr = table_header_label(text(Key::StatsUnitCostColumn), 1.0, false, Some(72));
+    cols.unit_cost.add_widget(&unit_hdr);
+    header.append(&unit_hdr);
+
+    let cost_hdr = table_header_label(text(Key::CostLabel), 1.0, false, Some(88));
+    cols.cost.add_widget(&cost_hdr);
+    header.append(&cost_hdr);
+
+    let dur_hdr = table_header_label(text(Key::DurationLabel), 1.0, false, Some(62));
+    cols.duration.add_widget(&dur_hdr);
+    header.append(&dur_hdr);
     header
 }
 
@@ -2995,6 +3165,7 @@ fn build_breakdown_row(
     name_widget: &impl IsA<gtk4::Widget>,
     metrics: &Metrics,
     overall_tokens: u128,
+    cols: &BreakdownColumns,
 ) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     row.add_css_class("stats-table-row");
@@ -3003,10 +3174,9 @@ fn build_breakdown_row(
     name_widget.set_hexpand(true);
     row.append(name_widget);
 
-    row.append(&numeric_cell(
-        &format_grouped(metrics.total_runs as u64),
-        46,
-    ));
+    let runs_lbl = numeric_cell(&format_grouped(metrics.total_runs as u64), 44);
+    cols.runs.add_widget(&runs_lbl);
+    row.append(&runs_lbl);
 
     let rate_lbl = numeric_cell(&format_percent(metrics.rework_rate), 74);
     rate_lbl.set_tooltip_text(Some(text(Key::StatsVerifyReworkTooltip)));
@@ -3017,6 +3187,7 @@ fn build_breakdown_row(
             "stats-rate-warn"
         });
     }
+    cols.rework.add_widget(&rate_lbl);
     row.append(&rate_lbl);
 
     let row_tokens = total_tokens(&metrics.tokens);
@@ -3026,39 +3197,46 @@ fn build_breakdown_row(
         0.0
     };
     let share_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    share_box.set_width_request(114);
+    share_box.set_width_request(112);
+    share_box.set_hexpand(false);
     share_box.set_valign(gtk4::Align::Center);
     let bar = gtk4::ProgressBar::new();
     bar.add_css_class("stats-share-bar");
     bar.set_fraction(share);
-    bar.set_width_request(56);
+    bar.set_width_request(54);
     bar.set_hexpand(false);
     bar.set_valign(gtk4::Align::Center);
     let tok_lbl = numeric_cell(&format_compact_tokens(row_tokens), 52);
+    tok_lbl.set_hexpand(true);
     share_box.append(&bar);
     share_box.append(&tok_lbl);
     share_box.set_tooltip_text(Some(&format_percent((overall_tokens > 0).then_some(share))));
+    cols.token_share.add_widget(&share_box);
     row.append(&share_box);
 
     let cache_lbl = numeric_cell(&format_percent(metrics.cache_hit_rate), 58);
     if metrics.cache_hit_rate.is_none() {
         cache_lbl.add_css_class("dim-label");
     }
+    cols.cache_hit.add_widget(&cache_lbl);
     row.append(&cache_lbl);
 
     let cost = total_cost_usd(metrics);
     let unit = cost_per_million(cost, row_tokens);
-    let unit_lbl = numeric_cell(&format_unit_cost(unit), 74);
+    let unit_lbl = numeric_cell(&format_unit_cost(unit), 72);
     if unit.is_none() {
         unit_lbl.add_css_class("dim-label");
     }
+    cols.unit_cost.add_widget(&unit_lbl);
     row.append(&unit_lbl);
 
-    let cost_slot = gtk4::CenterBox::new();
+    let cost_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     cost_slot.set_width_request(88);
     cost_slot.set_hexpand(false);
     cost_slot.set_valign(gtk4::Align::Center);
     let cost_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    cost_box.set_hexpand(true);
+    cost_box.set_halign(gtk4::Align::End);
     cost_box.set_valign(gtk4::Align::Center);
     match stats_analytics::cost_source(&metrics.cost) {
         StatsCostSource::Estimated => {
@@ -3081,17 +3259,23 @@ fn build_breakdown_row(
     cost_box.append(&cost_val);
     let tip = cost_breakdown_tooltip(&metrics.cost);
     cost_box.set_tooltip_text(Some(&tip));
-    cost_slot.set_end_widget(Some(&cost_box));
+    cost_slot.append(&cost_box);
+    cols.cost.add_widget(&cost_slot);
     row.append(&cost_slot);
 
-    row.append(&numeric_cell(
-        &format_duration_f64(metrics.mean_duration_sec),
-        64,
-    ));
+    let dur_lbl = numeric_cell(&format_duration_f64(metrics.mean_duration_sec), 62);
+    cols.duration.add_widget(&dur_lbl);
+    row.append(&dur_lbl);
     row
 }
 
-fn append_model_row(card: &gtk4::Box, model: &ModelStats, overall_tokens: u128, indented: bool) {
+fn append_model_row(
+    card: &gtk4::Box,
+    model: &ModelStats,
+    overall_tokens: u128,
+    indented: bool,
+    cols: &BreakdownColumns,
+) {
     card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
     let name_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     if indented {
@@ -3108,20 +3292,25 @@ fn append_model_row(card: &gtk4::Box, model: &ModelStats, overall_tokens: u128, 
         trial.set_valign(gtk4::Align::Center);
         name_box.append(&trial);
     }
-    let row = build_breakdown_row(&name_box, &model.metrics, overall_tokens);
+    let row = build_breakdown_row(&name_box, &model.metrics, overall_tokens, cols);
     if indented {
         row.add_css_class("stats-sub-row");
     }
     card.append(&row);
 }
 
-fn append_group_rows(card: &gtk4::Box, groups: &[GroupStats], overall_tokens: u128) {
+fn append_group_rows(
+    card: &gtk4::Box,
+    groups: &[GroupStats],
+    overall_tokens: u128,
+    cols: &BreakdownColumns,
+) {
     for group in groups {
         card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         let name_lbl = gtk4::Label::new(Some(display_optional(group.name.as_deref())));
         name_lbl.set_xalign(0.0);
         name_lbl.set_ellipsize(pango::EllipsizeMode::End);
-        let row = build_breakdown_row(&name_lbl, &group.metrics, overall_tokens);
+        let row = build_breakdown_row(&name_lbl, &group.metrics, overall_tokens, cols);
         card.append(&row);
     }
 }
@@ -3175,49 +3364,38 @@ fn build_model_comparison_table(matrix: &StatsEfficiencyMatrix) -> gtk4::Box {
     title.set_xalign(0.0);
     section.append(&title);
 
+    let sg = || gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+    let sg_samples = sg();
+    let sg_first_pass = sg();
+    let sg_tech = sg();
+    let sg_dur = sg();
+    let sg_cache = sg();
+    let sg_unit = sg();
+
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    card.add_css_class("card");
-    card.add_css_class("stats-table");
+    card.set_hexpand(true);
 
     let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     header.add_css_class("stats-table-header");
     header.append(&table_header_label(text(Key::ModelLabel), 0.0, true, None));
-    header.append(&table_header_label(
-        text(Key::StatsSamplesColumn),
-        1.0,
-        false,
-        Some(52),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsFirstPassLabel),
-        1.0,
-        false,
-        Some(120),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsTechReworkRateLabel),
-        1.0,
-        false,
-        Some(104),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsMedianDurationColumn),
-        1.0,
-        false,
-        Some(96),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsCacheHitLabel),
-        1.0,
-        false,
-        Some(64),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsUnitCostColumn),
-        1.0,
-        false,
-        Some(76),
-    ));
+    let samples_hdr = table_header_label(text(Key::StatsSamplesColumn), 1.0, false, Some(52));
+    sg_samples.add_widget(&samples_hdr);
+    header.append(&samples_hdr);
+    let fp_hdr = table_header_label(text(Key::StatsFirstPassLabel), 1.0, false, Some(120));
+    sg_first_pass.add_widget(&fp_hdr);
+    header.append(&fp_hdr);
+    let tech_hdr = table_header_label(text(Key::StatsTechReworkRateLabel), 1.0, false, Some(104));
+    sg_tech.add_widget(&tech_hdr);
+    header.append(&tech_hdr);
+    let dur_hdr = table_header_label(text(Key::StatsMedianDurationColumn), 1.0, false, Some(96));
+    sg_dur.add_widget(&dur_hdr);
+    header.append(&dur_hdr);
+    let cache_hdr = table_header_label(text(Key::StatsCacheHitLabel), 1.0, false, Some(64));
+    sg_cache.add_widget(&cache_hdr);
+    header.append(&cache_hdr);
+    let unit_hdr = table_header_label(text(Key::StatsUnitCostColumn), 1.0, false, Some(76));
+    sg_unit.add_widget(&unit_hdr);
+    header.append(&unit_hdr);
     card.append(&header);
 
     if points.is_empty() {
@@ -3251,10 +3429,13 @@ fn build_model_comparison_table(matrix: &StatsEfficiencyMatrix) -> gtk4::Box {
             }
             row.append(&name_box);
 
-            row.append(&numeric_cell(&format_grouped(pt.sample_count as u64), 52));
+            let samples_cell = numeric_cell(&format_grouped(pt.sample_count as u64), 52);
+            sg_samples.add_widget(&samples_cell);
+            row.append(&samples_cell);
 
             let fp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             fp_box.set_width_request(120);
+            fp_box.set_hexpand(false);
             fp_box.set_valign(gtk4::Align::Center);
             let bar = gtk4::ProgressBar::new();
             bar.add_css_class("stats-share-bar");
@@ -3267,8 +3448,10 @@ fn build_model_comparison_table(matrix: &StatsEfficiencyMatrix) -> gtk4::Box {
             bar.set_width_request(56);
             bar.set_valign(gtk4::Align::Center);
             let fp_lbl = numeric_cell(&format_percent(Some(pt.first_pass_rate)), 54);
+            fp_lbl.set_hexpand(true);
             fp_box.append(&bar);
             fp_box.append(&fp_lbl);
+            sg_first_pass.add_widget(&fp_box);
             row.append(&fp_box);
 
             let tech_lbl = numeric_cell(&format_percent(Some(pt.tech_bug_rework_rate)), 104);
@@ -3277,30 +3460,32 @@ fn build_model_comparison_table(matrix: &StatsEfficiencyMatrix) -> gtk4::Box {
             } else {
                 "stats-rate-warn"
             });
+            sg_tech.add_widget(&tech_lbl);
             row.append(&tech_lbl);
 
-            row.append(&numeric_cell(
-                &format_duration_f64(pt.median_duration_sec),
-                96,
-            ));
+            let dur_cell = numeric_cell(&format_duration_f64(pt.median_duration_sec), 96);
+            sg_dur.add_widget(&dur_cell);
+            row.append(&dur_cell);
 
             let cache_lbl = numeric_cell(&format_percent(pt.cache_hit_rate), 64);
             if pt.cache_hit_rate.is_none() {
                 cache_lbl.add_css_class("dim-label");
             }
+            sg_cache.add_widget(&cache_lbl);
             row.append(&cache_lbl);
 
             let unit_lbl = numeric_cell(&format_unit_cost(pt.cost_per_million_usd), 76);
             if pt.cost_per_million_usd.is_none() {
                 unit_lbl.add_css_class("dim-label");
             }
+            sg_unit.add_widget(&unit_lbl);
             row.append(&unit_lbl);
 
             card.append(&row);
         }
     }
 
-    section.append(&card);
+    section.append(&wrap_table_in_card(&card));
     section
 }
 
@@ -3311,9 +3496,13 @@ fn build_period_summary_table(periods: &[StatsPeriodBucket], has_data: bool) -> 
     title.set_xalign(0.0);
     section.append(&title);
 
+    let sg = || gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+    let sg_runs = sg();
+    let sg_share = sg();
+    let sg_tok = sg();
+
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    card.add_css_class("card");
-    card.add_css_class("stats-table");
+    card.set_hexpand(true);
 
     let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     header.add_css_class("stats-table-header");
@@ -3323,24 +3512,15 @@ fn build_period_summary_table(periods: &[StatsPeriodBucket], has_data: bool) -> 
         true,
         None,
     ));
-    header.append(&table_header_label(
-        text(Key::StatsRunsColumn),
-        1.0,
-        false,
-        Some(46),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsShareColumn),
-        1.0,
-        false,
-        Some(56),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsTokensColumn),
-        1.0,
-        false,
-        Some(64),
-    ));
+    let runs_hdr = table_header_label(text(Key::StatsRunsColumn), 1.0, false, Some(46));
+    sg_runs.add_widget(&runs_hdr);
+    header.append(&runs_hdr);
+    let share_hdr = table_header_label(text(Key::StatsShareColumn), 1.0, false, Some(56));
+    sg_share.add_widget(&share_hdr);
+    header.append(&share_hdr);
+    let tok_hdr = table_header_label(text(Key::StatsTokensColumn), 1.0, false, Some(64));
+    sg_tok.add_widget(&tok_hdr);
+    header.append(&tok_hdr);
     card.append(&header);
 
     if !has_data {
@@ -3356,19 +3536,21 @@ fn build_period_summary_table(periods: &[StatsPeriodBucket], has_data: bool) -> 
             name.set_hexpand(true);
             name.set_ellipsize(pango::EllipsizeMode::End);
             row.append(&name);
-            row.append(&numeric_cell(
-                &format_grouped(row_data.run_count as u64),
-                46,
-            ));
+            let runs_cell = numeric_cell(&format_grouped(row_data.run_count as u64), 46);
+            sg_runs.add_widget(&runs_cell);
+            row.append(&runs_cell);
             let share = numeric_cell(&format_percent(Some(row_data.share)), 56);
             share.add_css_class("dim-label");
+            sg_share.add_widget(&share);
             row.append(&share);
-            row.append(&numeric_cell(&format_compact_tokens(row_data.tokens), 64));
+            let tok_cell = numeric_cell(&format_compact_tokens(row_data.tokens), 64);
+            sg_tok.add_widget(&tok_cell);
+            row.append(&tok_cell);
             card.append(&row);
         }
     }
 
-    section.append(&card);
+    section.append(&wrap_table_in_card(&card));
     section
 }
 
@@ -3379,9 +3561,14 @@ fn build_host_distribution_table(hosts: &[StatsHostSummary]) -> gtk4::Box {
     title.set_xalign(0.0);
     section.append(&title);
 
+    let sg = || gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+    let sg_runs = sg();
+    let sg_share = sg();
+    let sg_tok = sg();
+    let sg_dur = sg();
+
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    card.add_css_class("card");
-    card.add_css_class("stats-table");
+    card.set_hexpand(true);
 
     let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     header.add_css_class("stats-table-header");
@@ -3391,30 +3578,18 @@ fn build_host_distribution_table(hosts: &[StatsHostSummary]) -> gtk4::Box {
         true,
         None,
     ));
-    header.append(&table_header_label(
-        text(Key::StatsRunsColumn),
-        1.0,
-        false,
-        Some(42),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsShareColumn),
-        1.0,
-        false,
-        Some(52),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsTokensColumn),
-        1.0,
-        false,
-        Some(60),
-    ));
-    header.append(&table_header_label(
-        text(Key::StatsMedianDurationColumn),
-        1.0,
-        false,
-        Some(62),
-    ));
+    let runs_hdr = table_header_label(text(Key::StatsRunsColumn), 1.0, false, Some(42));
+    sg_runs.add_widget(&runs_hdr);
+    header.append(&runs_hdr);
+    let share_hdr = table_header_label(text(Key::StatsShareColumn), 1.0, false, Some(52));
+    sg_share.add_widget(&share_hdr);
+    header.append(&share_hdr);
+    let tok_hdr = table_header_label(text(Key::StatsTokensColumn), 1.0, false, Some(60));
+    sg_tok.add_widget(&tok_hdr);
+    header.append(&tok_hdr);
+    let dur_hdr = table_header_label(text(Key::StatsMedianDurationColumn), 1.0, false, Some(62));
+    sg_dur.add_widget(&dur_hdr);
+    header.append(&dur_hdr);
     card.append(&header);
 
     if hosts.is_empty() {
@@ -3431,19 +3606,25 @@ fn build_host_distribution_table(hosts: &[StatsHostSummary]) -> gtk4::Box {
             name.set_hexpand(true);
             name.set_ellipsize(pango::EllipsizeMode::End);
             row.append(&name);
-            row.append(&numeric_cell(&format_grouped(host.run_count as u64), 42));
+            let runs_cell = numeric_cell(&format_grouped(host.run_count as u64), 42);
+            sg_runs.add_widget(&runs_cell);
+            row.append(&runs_cell);
             let share = numeric_cell(&format_percent(Some(host.run_share)), 52);
             share.add_css_class("dim-label");
+            sg_share.add_widget(&share);
             row.append(&share);
-            row.append(&numeric_cell(&format_compact_tokens(host.tokens), 60));
+            let tok_cell = numeric_cell(&format_compact_tokens(host.tokens), 60);
+            sg_tok.add_widget(&tok_cell);
+            row.append(&tok_cell);
             let dur = numeric_cell(&format_duration_f64(host.median_duration_sec), 62);
             dur.add_css_class("dim-label");
+            sg_dur.add_widget(&dur);
             row.append(&dur);
             card.append(&row);
         }
     }
 
-    section.append(&card);
+    section.append(&wrap_table_in_card(&card));
     section
 }
 
@@ -3588,6 +3769,14 @@ impl StatsController {
 
     pub(crate) fn page_widget(&self) -> &gtk4::Box {
         &self.page
+    }
+
+    pub(crate) fn runs_search_entry(&self) -> &gtk4::SearchEntry {
+        &self.runs_search_entry
+    }
+
+    pub(crate) fn export_popover(&self) -> &gtk4::Popover {
+        &self.export_popover
     }
 
     pub(crate) fn chart_count(&self) -> usize {
