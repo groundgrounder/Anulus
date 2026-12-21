@@ -2110,6 +2110,100 @@ struct MarkdownEditorSettingsStatsTests {
                 )
             }
 
+            // Helper verifying both AppKit cell geometry and rendered bitmap pixel height stay strictly
+            // single-line (never wrapping onto two lines inside the 36 pt toolbar capsule).
+            func renderedTextInkHeightPt(of popup: NSPopUpButton) -> Double {
+                popup.layoutSubtreeIfNeeded()
+                let bounds = popup.bounds
+                guard bounds.width >= 16, bounds.height >= 16,
+                      let rep = popup.bitmapImageRepForCachingDisplay(in: bounds) else {
+                    return 0
+                }
+                popup.cacheDisplay(in: bounds, to: rep)
+                let width = rep.pixelsWide
+                let height = rep.pixelsHigh
+                let xStart = Int(Double(width) * 0.10)
+                let xEnd = Int(Double(width) * 0.68)
+                let yStart = Int(Double(height) * 0.08)
+                let yEnd = Int(Double(height) * 0.92)
+                var minY = height
+                var maxY = -1
+                for y in yStart..<yEnd {
+                    var darkCount = 0
+                    for x in xStart..<xEnd {
+                        if let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                            let lum = 0.299 * color.redComponent
+                                + 0.587 * color.greenComponent
+                                + 0.114 * color.blueComponent
+                            if color.alphaComponent > 0.18 && lum < 0.78 {
+                                darkCount += 1
+                            }
+                        }
+                    }
+                    if darkCount >= 2 {
+                        minY = min(minY, y)
+                        maxY = max(maxY, y)
+                    }
+                }
+                let scale = bounds.height > 0 ? Double(height) / Double(bounds.height) : 1.0
+                return maxY >= minY ? Double(maxY - minY + 1) / scale : 0
+            }
+
+            func assertSingleLinePopup(
+                _ popup: NSPopUpButton,
+                toolbarItem: NSToolbarItem?,
+                name: String,
+                expectedFullTitle: String,
+                expectTruncated: Bool,
+                scenario: String
+            ) throws {
+                #expect(popup.selectedItem?.title == expectedFullTitle, "\(name) selectedItem mismatch (\(scenario), \(lang))")
+                #expect(popup.titleOfSelectedItem == expectedFullTitle, "\(name) titleOfSelectedItem mismatch (\(scenario), \(lang))")
+                #expect(
+                    popup.menu?.items.contains { $0.title == expectedFullTitle } == true,
+                    "\(name) dropdown menu must preserve full title (\(scenario), \(lang))"
+                )
+                #expect(popup.toolTip == expectedFullTitle, "\(name) toolTip must expose full title (\(scenario), \(lang))")
+                #expect(toolbarItem?.toolTip == expectedFullTitle, "\(name) toolbarItem toolTip must expose full title (\(scenario), \(lang))")
+
+                let popupCell = try #require(popup.cell as? NSPopUpButtonCell)
+                #expect(!popupCell.wraps && popupCell.usesSingleLineMode && popupCell.lineBreakMode == .byTruncatingTail)
+                let attrTitle = try #require(popup.selectedItem?.attributedTitle)
+                let para = attrTitle.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+                #expect(para?.lineBreakMode == .byTruncatingTail, "\(name) menu item must carry single-line tail-truncating paragraphStyle (\(scenario), \(lang))")
+
+                let displayTitle = popupCell.menuItem?.title ?? popup.title
+                if expectTruncated {
+                    #expect(
+                        displayTitle.hasSuffix("…") && displayTitle.count < expectedFullTitle.count,
+                        "\(name) expected tail-truncated face title for '\(expectedFullTitle)' but got '\(displayTitle)' (\(scenario), \(lang))"
+                    )
+                } else {
+                    #expect(
+                        displayTitle == expectedFullTitle && !displayTitle.hasSuffix("…"),
+                        "\(name) default title should not truncate: got '\(displayTitle)' (\(scenario), \(lang))"
+                    )
+                }
+
+                let popupFont = try #require(popup.font)
+                let singleLineHeight = ceil(popupFont.ascender - popupFont.descender + popupFont.leading)
+                let titleRect = popupCell.titleRect(forBounds: popup.bounds)
+                #expect(
+                    titleRect.height > 0 && titleRect.height <= singleLineHeight * 1.45,
+                    "\(name) titleRect wrapped onto multiple lines (\(scenario), \(lang)): titleRect=\(titleRect) singleLineH=\(singleLineHeight)"
+                )
+                for textField in collectAppKitViews(NSTextField.self, in: popup) {
+                    #expect(textField.maximumNumberOfLines == 1, "\(name) internal NSTextField must clamp maximumNumberOfLines == 1 (\(scenario), \(lang))")
+                    #expect(textField.usesSingleLineMode, "\(name) internal NSTextField must enforce usesSingleLineMode (\(scenario), \(lang))")
+                    #expect(textField.frame.height <= singleLineHeight * 1.45, "\(name) internal NSTextField wrapped (\(scenario), \(lang))")
+                }
+                let inkHeightPt = renderedTextInkHeightPt(of: popup)
+                #expect(
+                    inkHeightPt > 4.0 && inkHeightPt <= Double(singleLineHeight) * 1.35,
+                    "\(name) rendered bitmap wrapped onto multiple lines (\(scenario), \(lang)): inkHeightPt=\(inkHeightPt) singleLineH=\(singleLineHeight)"
+                )
+            }
+
             // Assert single-line non-wrapping capacity for default workspace & host pop-up labels.
             let wsDefault = L10n.string("stats.filter.all_workspaces")
             let hostDefault = L10n.string("stats.filter.all_hosts")
@@ -2130,26 +2224,69 @@ struct MarkdownEditorSettingsStatsTests {
             for (name, popup) in [("workspace", workspacePopUp), ("host", hostPopUp)] {
                 #expect(popup.usesSingleLineMode, "\(name) must enforce usesSingleLineMode in \(lang)")
                 #expect(popup.lineBreakMode == .byTruncatingTail, "\(name) must tail-truncate in \(lang)")
-                let popupCell = try #require(popup.cell as? NSPopUpButtonCell)
-                #expect(!popupCell.wraps && popupCell.usesSingleLineMode && popupCell.lineBreakMode == .byTruncatingTail)
-                let attrTitle = try #require(popup.selectedItem?.attributedTitle)
-                let para = attrTitle.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
-                #expect(para?.lineBreakMode == .byTruncatingTail, "\(name) menu item must carry single-line tail-truncating paragraphStyle in \(lang)")
             }
+            try assertSingleLinePopup(
+                workspacePopUp,
+                toolbarItem: toolbarCtrl.workspaceFilterItem,
+                name: "workspace",
+                expectedFullTitle: wsDefault,
+                expectTruncated: false,
+                scenario: "default"
+            )
+            try assertSingleLinePopup(
+                hostPopUp,
+                toolbarItem: toolbarCtrl.hostFilterItem,
+                name: "host",
+                expectedFullTitle: hostDefault,
+                expectTruncated: false,
+                scenario: "default"
+            )
 
-            // Selecting an arbitrarily long custom workspace name at 840x560 must stay single-line
-            // with tail truncation and never overflow toolbar items.
+            // Selecting arbitrarily long custom workspace and/or host names at 840x560 must stay
+            // strictly single-line with tail ellipsis, preserve full menu names & toolTips, and
+            // never overflow any of the 5 toolbar items.
             let longWorkspace = "extremely-long-custom-workspace-name-for-narrow-toolbar-truncation"
-            store.selectedWorkspace = longWorkspace
-            toolbarCtrl.syncItems()
-            window.layoutIfNeeded()
-            window.displayIfNeeded()
-            let visibleWithLongWs = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier) ?? [])
-            #expect(visibleWithLongWs.contains(StatsToolbarController.ItemID.exportMenu), "exportMenu overflowed with long workspace in \(lang)")
-            #expect(workspacePopUp.selectedItem?.title == longWorkspace)
-            let longAttr = try #require(workspacePopUp.selectedItem?.attributedTitle)
-            let longPara = longAttr.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
-            #expect(longPara?.lineBreakMode == .byTruncatingTail)
+            let longHost = "continuous-integration-build-host-for-macos-statistics-verification"
+            let longScenarios: [(name: String, ws: String?, host: String?)] = [
+                ("long-workspace", longWorkspace, nil),
+                ("long-host", nil, longHost),
+                ("long-both", longWorkspace, longHost),
+            ]
+            for scenario in longScenarios {
+                store.selectedWorkspace = scenario.ws
+                store.selectedHost = scenario.host
+                toolbarCtrl.syncItems()
+                window.layoutIfNeeded()
+                window.displayIfNeeded()
+
+                let visibleSet = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier) ?? [])
+                for requiredID in [
+                    StatsToolbarController.ItemID.timeRange,
+                    StatsToolbarController.ItemID.workspaceFilter,
+                    StatsToolbarController.ItemID.hostFilter,
+                    StatsToolbarController.ItemID.refresh,
+                    StatsToolbarController.ItemID.exportMenu,
+                ] {
+                    #expect(visibleSet.contains(requiredID), "\(requiredID.rawValue) overflowed in \(scenario.name) (\(lang))")
+                }
+
+                try assertSingleLinePopup(
+                    workspacePopUp,
+                    toolbarItem: toolbarCtrl.workspaceFilterItem,
+                    name: "workspace",
+                    expectedFullTitle: scenario.ws ?? wsDefault,
+                    expectTruncated: scenario.ws != nil,
+                    scenario: scenario.name
+                )
+                try assertSingleLinePopup(
+                    hostPopUp,
+                    toolbarItem: toolbarCtrl.hostFilterItem,
+                    name: "host",
+                    expectedFullTitle: scenario.host ?? hostDefault,
+                    expectTruncated: scenario.host != nil,
+                    scenario: scenario.name
+                )
+            }
         }
     }
 

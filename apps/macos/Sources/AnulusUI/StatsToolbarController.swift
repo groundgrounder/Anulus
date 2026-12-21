@@ -273,14 +273,32 @@ final class ToolbarSegmentedControl: NSSegmentedControl {
 
 /// Native toolbar pop-up button refusing first responder and truncating long option titles cleanly
 /// on a single line without wrapping.
+///
+/// On macOS 27.3 unified toolbars, `NSPopUpButton` renders its face through a Liquid Glass view
+/// whose 36 pt height wraps overflowing titles onto two lines even when `usesSingleLineMode`,
+/// `wraps = false`, and `.byTruncatingTail` are set. Keeping full original titles in the `NSMenu`
+/// while displaying a width-fitted single-line item via `NSPopUpButtonCell.usesItemFromMenu = false`
+/// preserves native Liquid Glass chrome, full menu labels, checkmarks, and strict 1-line truncation.
 @MainActor
 final class ToolbarPopUpButton: NSPopUpButton {
     override var acceptsFirstResponder: Bool { false }
     private var widthConstraint: NSLayoutConstraint?
+    private var preferredFont: NSFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+    private var lastDisplayKey: DisplayKey?
+
+    private struct DisplayKey: Equatable {
+        let rawTitle: String
+        let widthBucket: Int
+        let boundsWidthBucket: Int
+        let fontSizeTenths: Int
+        let inWindow: Bool
+    }
 
     /// Horizontal chrome budget (leading/trailing bezel inset + pull-up/down indicator arrows).
     nonisolated static let regularChromePadding: CGFloat = 36
     nonisolated static let compactChromePadding: CGFloat = 34
+    /// Minimum horizontal chrome reserved for capsule inset and chevron when fitting a single-line face title.
+    nonisolated static let minimumDisplayChromeInset: CGFloat = 28
 
     private static let singleLineParagraphStyle: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
@@ -300,7 +318,7 @@ final class ToolbarPopUpButton: NSPopUpButton {
         bezelStyle = .toolbar
         isBordered = true
         controlSize = .regular
-        font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        font = preferredFont
         lineBreakMode = .byTruncatingTail
         usesSingleLineMode = true
         refusesFirstResponder = true
@@ -312,6 +330,7 @@ final class ToolbarPopUpButton: NSPopUpButton {
             popupCell.usesSingleLineMode = true
             popupCell.wraps = false
             popupCell.truncatesLastVisibleLine = true
+            popupCell.usesItemFromMenu = false
         }
         let widthConstraint = widthAnchor.constraint(equalToConstant: initialWidth)
         widthConstraint.isActive = true
@@ -331,10 +350,14 @@ final class ToolbarPopUpButton: NSPopUpButton {
         return textWidth + (compact ? compactChromePadding : regularChromePadding)
     }
 
+    static func singleLineHeight(for font: NSFont) -> CGFloat {
+        ceil(font.ascender - font.descender + font.leading)
+    }
+
     func makeSingleLineMenuItem(title: String, representedObject: String) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.representedObject = representedObject
-        applySingleLineTitle(to: item, font: font ?? NSFont.systemFont(ofSize: 12, weight: .regular))
+        applySingleLineTitle(to: item, font: preferredFont)
         return item
     }
 
@@ -348,9 +371,143 @@ final class ToolbarPopUpButton: NSPopUpButton {
         )
     }
 
+    private func applyDisplayItem(title: String, font: NSFont, to cell: NSPopUpButtonCell) {
+        let displayItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        displayItem.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: font,
+                .paragraphStyle: Self.singleLineParagraphStyle,
+            ]
+        )
+        cell.usesItemFromMenu = false
+        cell.lineBreakMode = .byTruncatingTail
+        cell.usesSingleLineMode = true
+        cell.wraps = false
+        cell.truncatesLastVisibleLine = true
+        cell.menuItem = displayItem
+    }
+
+    private func fittedSingleLineTitle(
+        _ source: String,
+        in probeBounds: NSRect,
+        font: NSFont,
+        cell: NSPopUpButtonCell
+    ) -> String {
+        guard !source.isEmpty else { return "" }
+        let maxTextWidth = max(probeBounds.width - Self.minimumDisplayChromeInset, 12)
+        let singleLineMaxHeight = Self.singleLineHeight(for: font) * 1.45
+        // AppKit's toolbar NSPopUpButtonCell consults controlView.bounds when computing titleRect;
+        // only trust live titleRect probing once bounds have caught up to probeBounds.
+        let canProbeLiveTitleRect = bounds.width > 0 && abs(bounds.width - probeBounds.width) < 1.0
+
+        func fits(_ candidate: String) -> Bool {
+            let textWidth = ceil((candidate as NSString).size(withAttributes: [.font: font]).width)
+            guard textWidth <= maxTextWidth else { return false }
+            guard canProbeLiveTitleRect else { return true }
+            applyDisplayItem(title: candidate, font: font, to: cell)
+            let titleRect = cell.titleRect(forBounds: bounds)
+            return titleRect.height <= singleLineMaxHeight
+        }
+
+        if fits(source) {
+            return source
+        }
+
+        let chars = Array(source)
+        var low = 0
+        var high = max(chars.count - 1, 0)
+        var best = "…"
+        while low <= high {
+            let mid = (low + high) / 2
+            var end = mid
+            while end > 0 && chars[end - 1].isWhitespace {
+                end -= 1
+            }
+            let candidate = String(chars.prefix(end)) + "…"
+            if fits(candidate) {
+                best = candidate
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return best
+    }
+
+    private func enforceSingleLineOnTextFieldSubviews(in root: NSView? = nil) {
+        let container = root ?? self
+        for subview in container.subviews {
+            if let textField = subview as? NSTextField {
+                textField.maximumNumberOfLines = 1
+                textField.usesSingleLineMode = true
+                textField.lineBreakMode = .byTruncatingTail
+                textField.cell?.wraps = false
+                textField.cell?.truncatesLastVisibleLine = true
+            }
+            enforceSingleLineOnTextFieldSubviews(in: subview)
+        }
+    }
+
+    func refreshSingleLineDisplayTitle(targetWidth: CGFloat? = nil, force: Bool = false) {
+        let displayFont = preferredFont
+        if font != displayFont {
+            font = displayFont
+        }
+        let rawTitle = selectedItem?.title ?? ""
+        let expectedToolTip = rawTitle.isEmpty ? nil : rawTitle
+        if toolTip != expectedToolTip {
+            toolTip = expectedToolTip
+        }
+
+        let effectiveWidth: CGFloat
+        if let targetWidth, targetWidth > 0 {
+            effectiveWidth = ceil(targetWidth)
+        } else if bounds.width > 0 {
+            effectiveWidth = ceil(bounds.width)
+        } else if let constraintWidth = widthConstraint?.constant, constraintWidth > 0 {
+            effectiveWidth = ceil(constraintWidth)
+        } else {
+            effectiveWidth = 100
+        }
+
+        let key = DisplayKey(
+            rawTitle: rawTitle,
+            widthBucket: Int(effectiveWidth.rounded()),
+            boundsWidthBucket: Int(bounds.width.rounded()),
+            fontSizeTenths: Int((displayFont.pointSize * 10).rounded()),
+            inWindow: window != nil
+        )
+        if !force, lastDisplayKey == key {
+            return
+        }
+
+        guard let popupCell = cell as? NSPopUpButtonCell else { return }
+        let singleLineSource = rawTitle
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        let probeBounds = NSRect(
+            x: 0,
+            y: 0,
+            width: effectiveWidth,
+            height: max(bounds.height, ChromeMetrics.toolbarButtonSize)
+        )
+        let fitted = fittedSingleLineTitle(
+            singleLineSource,
+            in: probeBounds,
+            font: displayFont,
+            cell: popupCell
+        )
+        applyDisplayItem(title: fitted, font: displayFont, to: popupCell)
+        enforceSingleLineOnTextFieldSubviews()
+        lastDisplayKey = key
+    }
+
     func updateWidth(_ width: CGFloat, compact: Bool = false) {
         let targetFont = NSFont.systemFont(ofSize: compact ? 11.0 : 12.0, weight: .regular)
-        let fontChanged = font != targetFont
+        let fontChanged = preferredFont != targetFont || font != targetFont
+        preferredFont = targetFont
         if fontChanged {
             font = targetFont
             for item in itemArray {
@@ -362,6 +519,54 @@ final class ToolbarPopUpButton: NSPopUpButton {
             widthConstraint?.constant = clamped
             invalidateIntrinsicContentSize()
         }
+        refreshSingleLineDisplayTitle(targetWidth: clamped, force: fontChanged)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshSingleLineDisplayTitle(force: true)
+    }
+
+    override func layout() {
+        refreshSingleLineDisplayTitle()
+        super.layout()
+        enforceSingleLineOnTextFieldSubviews()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        refreshSingleLineDisplayTitle(targetWidth: newSize.width)
+    }
+
+    override func select(_ item: NSMenuItem?) {
+        super.select(item)
+        refreshSingleLineDisplayTitle()
+    }
+
+    override func selectItem(at index: Int) {
+        super.selectItem(at: index)
+        refreshSingleLineDisplayTitle()
+    }
+
+    override func selectItem(withTitle title: String) {
+        super.selectItem(withTitle: title)
+        refreshSingleLineDisplayTitle()
+    }
+
+    override func selectItem(withTag tag: Int) -> Bool {
+        let result = super.selectItem(withTag: tag)
+        refreshSingleLineDisplayTitle()
+        return result
+    }
+
+    override func removeAllItems() {
+        super.removeAllItems()
+        lastDisplayKey = nil
+    }
+
+    override func sendAction(_ action: Selector?, to target: Any?) -> Bool {
+        refreshSingleLineDisplayTitle()
+        return super.sendAction(action, to: target)
     }
 }
 
@@ -724,9 +929,12 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
            popup.indexOfSelectedItem != matchIndex {
             popup.selectItem(at: matchIndex)
         }
+        (popup as? ToolbarPopUpButton)?.refreshSingleLineDisplayTitle()
+        let fullTitle = popup.selectedItem?.title ?? allLabel
         let label = L10n.string("stats.filter.workspace")
         workspaceFilterItem?.label = label
-        workspaceFilterItem?.toolTip = label
+        workspaceFilterItem?.toolTip = fullTitle
+        popup.toolTip = fullTitle
         popup.setAccessibilityLabel(label)
     }
 
@@ -763,9 +971,12 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
            popup.indexOfSelectedItem != matchIndex {
             popup.selectItem(at: matchIndex)
         }
+        (popup as? ToolbarPopUpButton)?.refreshSingleLineDisplayTitle()
+        let fullTitle = popup.selectedItem?.title ?? allLabel
         let label = L10n.string("stats.filter.host")
         hostFilterItem?.label = label
-        hostFilterItem?.toolTip = label
+        hostFilterItem?.toolTip = fullTitle
+        popup.toolTip = fullTitle
         popup.setAccessibilityLabel(label)
     }
 
@@ -847,6 +1058,11 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     @objc private func handleWorkspaceChanged(_ sender: NSPopUpButton) {
+        (sender as? ToolbarPopUpButton)?.refreshSingleLineDisplayTitle()
+        if let fullTitle = sender.selectedItem?.title {
+            workspaceFilterItem?.toolTip = fullTitle
+            sender.toolTip = fullTitle
+        }
         guard let store = state.store else { return }
         let raw = (sender.selectedItem?.representedObject as? String) ?? ""
         let next: String? = raw.isEmpty ? nil : raw
@@ -858,6 +1074,11 @@ public final class StatsToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     @objc private func handleHostChanged(_ sender: NSPopUpButton) {
+        (sender as? ToolbarPopUpButton)?.refreshSingleLineDisplayTitle()
+        if let fullTitle = sender.selectedItem?.title {
+            hostFilterItem?.toolTip = fullTitle
+            sender.toolTip = fullTitle
+        }
         guard let store = state.store else { return }
         let raw = (sender.selectedItem?.representedObject as? String) ?? ""
         let next: String? = raw.isEmpty ? nil : raw
