@@ -2008,10 +2008,13 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(emptyQuality.techBugReworkRate == nil)
         #expect(StatsAnalytics.efficiencyMatrix(from: emptyReport).points.isEmpty)
 
-        // 2. Token composition (5 slices sum to 100%)
-        let tokens = StatsTokenTotalsInfo(input: "100", output: "50", cacheRead: "700", cacheWrite: "100", reasoning: "50")
+        // 2. Token composition (5 non-overlapping slices sum to StatsFormatter.totalTokens)
+        let tokens = StatsTokenTotalsInfo(input: "100", output: "100", cacheRead: "700", cacheWrite: "100", reasoning: "50")
         let comp = StatsAnalytics.tokenComposition(from: tokens)
         #expect(comp.map(\.kind) == [.input, .cacheRead, .cacheWrite, .output, .reasoning])
+        #expect(abs(comp.reduce(0.0) { $0 + $1.tokens } - StatsFormatter.totalTokens(tokens)) < 0.0001)
+        #expect(abs(comp[3].tokens - 50.0) < 0.0001)
+        #expect(abs(comp[4].tokens - 50.0) < 0.0001)
         #expect(abs(comp[0].share - 0.10) < 0.0001)
         #expect(abs(comp[1].share - 0.70) < 0.0001)
         #expect(abs(comp[2].share - 0.10) < 0.0001)
@@ -2084,12 +2087,12 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(abs(hosts[0].runShare - (5.0 / 8.0)) < 0.0001)
 
         // 6. Quality summary (briefFirstStartRate, verifyInterceptRate) & Four-Quadrant Efficiency Matrix
-        // Each attributed (modelFamily, model) cohort aggregates strictly from its own L3 runs (no cross-family/VERIFY fallback).
+        // Each attributed (modelFamily, model) cohort aggregates strictly from its own `.delivered` L3 runs.
         let cohortRuns: [StatsRunInfo] = runs + [
             makeRun(id: "q1", ts: "2026-12-30T10:35:00Z", event: .delivered, model: "m-fast-good", family: "A", duration: 100, input: 100_000, output: 100_000, cacheRead: 1_800_000, cacheWrite: 0, costUsd: 4.0),
             makeRun(id: "q2", ts: "2026-12-30T10:40:00Z", event: .delivered, model: "m-slow-good", family: "B", duration: 400, input: 300_000, output: 100_000, cacheRead: 1_600_000, cacheWrite: 0, costUsd: 8.0),
-            makeRun(id: "q3", ts: "2026-12-30T10:45:00Z", event: .failed, reason: .envIssue, model: "m-fast-bad", family: "C", duration: 90, input: 400_000, output: 0, cacheRead: 600_000, cacheWrite: 0, costUsd: 1.0),
-            makeRun(id: "q4", ts: "2026-12-30T10:50:00Z", event: .gapBlocked, reason: .specGap, model: "m-slow-bad", family: "D", duration: 300, input: 300_000, output: 0, cacheRead: 700_000, cacheWrite: 0, costUsd: 5.0),
+            makeRun(id: "q3", ts: "2026-12-30T10:45:00Z", event: .delivered, model: "m-fast-bad", family: "C", duration: 90, input: 400_000, output: 0, cacheRead: 600_000, cacheWrite: 0, costUsd: 1.0),
+            makeRun(id: "q4", ts: "2026-12-30T10:50:00Z", event: .delivered, model: "m-slow-bad", family: "D", duration: 300, input: 300_000, output: 0, cacheRead: 700_000, cacheWrite: 0, costUsd: 5.0),
         ]
         func sampleMetrics(median: Double, tokens: UInt64, cost: Double, cacheHit: Double) -> StatsMetricsInfo {
             StatsMetricsInfo(
@@ -2126,8 +2129,8 @@ struct MarkdownEditorSettingsStatsTests {
             ]
         )
         let qSummary = StatsAnalytics.qualitySummary(from: qualityReport)
-        // delivered = 3 (e1, q1, q2), gapBlocked = 2 (e6, q4) -> briefFirstStartRate = 0.6
-        #expect(abs((qSummary.briefFirstStartRate ?? -1) - 0.6) < 0.0001)
+        // delivered = 5 (e1, q1, q2, q3, q4), gapBlocked = 1 (e6) -> briefFirstStartRate = 5/6
+        #expect(abs((qSummary.briefFirstStartRate ?? -1) - (5.0 / 6.0)) < 0.0001)
         // verifyPassed = 2, verifyRework = 2 -> verifyInterceptRate = 0.5
         #expect(abs((qSummary.verifyInterceptRate ?? -1) - 0.5) < 0.0001)
         // techBug = 1 (e4), specRework = 1 (e5), matches overall.techBugReworkRate = 0.25
@@ -2163,15 +2166,17 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "nonexistent-xyz").isEmpty)
     }
 
-    @Test("A3 regression: midnight DST bucketing, unlinked tech-bug KPI parity, and (family, model) L3-only efficiency isolation")
+    @Test("A3 regression: midnight DST bucketing, unlinked tech-bug KPI parity, L3-only efficiency isolation, and non-overlapping token composition")
     func a3StatsAnalyticsDstQualityAndFamilyIsolationRegressions() throws {
         func makeRun(
             _ id: String,
             _ ts: String,
+            host: String = "sample-host",
             event: EventKindInfo = .delivered,
             reason: ReasonCodeInfo? = .ok,
             model: String? = "shared",
             family: String? = "A",
+            profile: String? = "sample",
             duration: UInt64? = 100,
             input: UInt64 = 100,
             cacheRead: UInt64? = 0,
@@ -2179,7 +2184,7 @@ struct MarkdownEditorSettingsStatsTests {
         ) -> StatsRunInfo {
             StatsRunInfo(
                 workspace: "sample",
-                host: "sample-host",
+                host: host,
                 taskId: "T",
                 jobId: id,
                 briefVersion: "v1",
@@ -2189,7 +2194,7 @@ struct MarkdownEditorSettingsStatsTests {
                 engine: "sample",
                 model: model,
                 modelFamily: family,
-                profile: "sample",
+                profile: profile,
                 durationSec: duration,
                 reasonCode: reason,
                 usage: LedgerUsageInfo(
@@ -2358,7 +2363,122 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(abs((pointA.costPerMillionUsd ?? 0) - 10_000.0) < 0.001)
         #expect(abs((pointB.costPerMillionUsd ?? 0) - 20_000.0) < 0.001)
 
-        // 4. Showcase stats report derives every dimension from a single runs source of truth.
+        // 4. Failed VERIFY run (same family/model, profile="general") must never leak into L3 efficiency metrics
+        // under either all-host or verify-host-only filtering.
+        let l3DeliveredRun = makeRun(
+            "l3-delivery",
+            eventDate,
+            host: "l3-host",
+            event: .delivered,
+            reason: .ok,
+            model: "shared",
+            family: "A",
+            profile: "general",
+            duration: 100,
+            input: 100,
+            cacheRead: 0,
+            cost: 1.0
+        )
+        let verifyPassRun = makeRun(
+            "verify-pass",
+            eventDate,
+            host: "verify-host",
+            event: .verifyPassed,
+            reason: .ok,
+            model: "shared",
+            family: "A",
+            profile: "general",
+            duration: 250,
+            input: 0,
+            cacheRead: nil,
+            cost: nil
+        )
+        let verifyFailedRun = makeRun(
+            "verify-fail",
+            eventDate,
+            host: "verify-host",
+            event: .failed,
+            reason: .envIssue,
+            model: "shared",
+            family: "A",
+            profile: "general",
+            duration: 900,
+            input: 100,
+            cacheRead: 900,
+            cost: 20.0
+        )
+        let allHostsFailedVerifyReport = StatsReportInfo(
+            overall: makeMetrics(count: 3, tokens: 200, cache: 900, cost: 21.0, pass: 1, duration: 250),
+            byModelFamily: [],
+            byModel: [],
+            byEngine: [],
+            byProfile: [],
+            byWorkspace: [],
+            runs: [l3DeliveredRun, verifyPassRun, verifyFailedRun],
+            l3AttributedQuality: [makeAttributed("A", pass: 1, rework: 0, tech: 0)]
+        )
+        let allHostsFailedVerifyMatrix = StatsAnalytics.efficiencyMatrix(from: allHostsFailedVerifyReport)
+        #expect(allHostsFailedVerifyMatrix.points.count == 1)
+        #expect(allHostsFailedVerifyMatrix.plottedPoints.count == 1)
+        #expect(allHostsFailedVerifyMatrix.points[0].medianDurationSec == 100.0)
+        #expect(allHostsFailedVerifyMatrix.points[0].cacheHitRate == 0.0)
+        #expect(abs((allHostsFailedVerifyMatrix.points[0].costPerMillionUsd ?? 0) - 10_000.0) < 0.001)
+
+        let verifyHostOnlyFailedReport = StatsReportInfo(
+            overall: makeMetrics(count: 2, tokens: 100, cache: 900, cost: 20.0, pass: 1, duration: 575),
+            byModelFamily: [],
+            byModel: [],
+            byEngine: [],
+            byProfile: [],
+            byWorkspace: [],
+            runs: [verifyPassRun, verifyFailedRun],
+            l3AttributedQuality: [makeAttributed("A", pass: 1, rework: 0, tech: 0)]
+        )
+        let verifyHostOnlyFailedMatrix = StatsAnalytics.efficiencyMatrix(from: verifyHostOnlyFailedReport)
+        #expect(verifyHostOnlyFailedMatrix.points.count == 1)
+        #expect(verifyHostOnlyFailedMatrix.plottedPoints.isEmpty)
+        #expect(verifyHostOnlyFailedMatrix.points[0].medianDurationSec == nil)
+        #expect(verifyHostOnlyFailedMatrix.points[0].cacheHitRate == nil)
+        #expect(verifyHostOnlyFailedMatrix.points[0].costPerMillionUsd == nil)
+
+        // Role breakdown classifies failed/aborted runs with a verify* profile into .verify while keeping general compatible.
+        let verifyProfileFailed = makeRun("vf", eventDate, event: .failed, reason: .envIssue, profile: "verify_light")
+        let generalProfileFailed = makeRun("gf", eventDate, event: .failed, reason: .envIssue, profile: "general")
+        let roleSlices = StatsAnalytics.roleBreakdown(from: [verifyProfileFailed, generalProfileFailed])
+        #expect(roleSlices.first(where: { $0.role == .verify })?.runCount == 1)
+        #expect(roleSlices.first(where: { $0.role == .l3 })?.runCount == 1)
+
+        // 5. Token composition splits non-reasoning text output (output - reasoning) from reasoning without double counting,
+        // matches StatsFormatter.totalTokens exactly when reasoning <= output, and clamps to 0 when reasoning > output.
+        let normalTotals = StatsTokenTotalsInfo(
+            input: "1000",
+            output: "400",
+            cacheRead: "5000",
+            cacheWrite: "600",
+            reasoning: "150"
+        )
+        let normalSlices = StatsAnalytics.tokenComposition(from: normalTotals)
+        let normalSum = normalSlices.reduce(0.0) { $0 + $1.tokens }
+        #expect(abs(normalSum - StatsFormatter.totalTokens(normalTotals)) < 0.0001)
+        #expect(abs(normalSum - 7_000.0) < 0.0001)
+        #expect(abs((normalSlices.first { $0.kind == .output }?.tokens ?? -1) - 250.0) < 0.0001)
+        #expect(abs((normalSlices.first { $0.kind == .reasoning }?.tokens ?? -1) - 150.0) < 0.0001)
+        #expect(abs(normalSlices.reduce(0.0) { $0 + $1.share } - 1.0) < 0.0001)
+
+        let clampedTotals = StatsTokenTotalsInfo(
+            input: "100",
+            output: "30",
+            cacheRead: "200",
+            cacheWrite: "50",
+            reasoning: "80"
+        )
+        let clampedSlices = StatsAnalytics.tokenComposition(from: clampedTotals)
+        #expect(abs((clampedSlices.first { $0.kind == .output }?.tokens ?? -1) - 0.0) < 0.0001)
+        #expect(abs((clampedSlices.first { $0.kind == .reasoning }?.tokens ?? -1) - 80.0) < 0.0001)
+        #expect(abs(clampedSlices.reduce(0.0) { $0 + $1.tokens } - 430.0) < 0.0001)
+        #expect(abs(clampedSlices.reduce(0.0) { $0 + $1.share } - 1.0) < 0.0001)
+
+        // 6. Showcase stats report derives every dimension from a single runs source of truth and matches ring denominator.
         let showcase = SnapshotRunner.makeShowcaseStatsReport().report
         let runTotal = UInt64(showcase.runs.count)
         #expect(runTotal == 49)
@@ -2374,7 +2494,13 @@ struct MarkdownEditorSettingsStatsTests {
         let showcaseQuality = StatsAnalytics.qualitySummary(from: showcase)
         #expect(showcaseQuality.techBugCount + showcaseQuality.specReworkCount == showcase.overall.verifyRework)
         #expect(showcaseQuality.techBugCount == showcase.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.techBug })
-        #expect(StatsAnalytics.tokenComposition(from: showcase.overall.tokens).allSatisfy { $0.tokens > 0 })
+        let showcaseComposition = StatsAnalytics.tokenComposition(from: showcase.overall.tokens)
+        #expect(showcaseComposition.allSatisfy { $0.tokens > 0 })
+        #expect(abs(showcaseComposition.reduce(0.0) { $0 + $1.tokens } - StatsFormatter.totalTokens(showcase.overall.tokens)) < 0.0001)
+        #expect(abs(showcaseComposition.reduce(0.0) { $0 + $1.tokens } - 2_733_000_000.0) < 0.0001)
+        #expect(abs((showcaseComposition.first { $0.kind == .output }?.tokens ?? -1) - 32_034_700.0) < 0.0001)
+        #expect(abs((showcaseComposition.first { $0.kind == .reasoning }?.tokens ?? -1) - 16_251_300.0) < 0.0001)
+        #expect(StatsFormatter.formatPercent(showcaseComposition.first { $0.kind == .cacheRead }?.share) == "88.4%")
         #expect(StatsAnalytics.efficiencyMatrix(from: showcase).plottedPoints.count == 5)
     }
 
