@@ -320,14 +320,11 @@ impl Backend {
         entries
     }
 
-    pub fn host_arc_with_filter(&self) -> Outcome<(Arc<AnulusHost>, Arc<RuntimeOutputFilter>)> {
-        let host = self
-            .host
+    pub fn host_arc(&self) -> Outcome<Arc<AnulusHost>> {
+        self.host
             .as_ref()
             .cloned()
-            .ok_or_else(|| "host unavailable".to_owned())?;
-        let filter = host.runtime_output_filter();
-        Ok((host, filter))
+            .ok_or_else(|| "host unavailable".to_owned())
     }
 
     pub fn session_replayed_entries(&self, session_id: &str) -> Vec<ReplayedEntry> {
@@ -1436,10 +1433,22 @@ impl Worker {
             .name("anulus-desktop".into())
             .spawn(move || {
                 let mut state = Backend::empty();
+                let mut cached_host: Option<std::sync::Weak<AnulusHost>> = None;
                 for request in jobs_rx {
                     request(&mut state);
-                    let next_filter = state.host.as_ref().map(|host| host.runtime_output_filter());
-                    *worker_filter.lock().unwrap() = next_filter;
+                    let same_host = match (&state.host, &cached_host) {
+                        (None, None) => true,
+                        (Some(host), Some(prev)) => {
+                            prev.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, host))
+                        }
+                        _ => false,
+                    };
+                    if !same_host {
+                        let next_filter =
+                            state.host.as_ref().map(|host| host.runtime_output_filter());
+                        *worker_filter.lock().unwrap() = next_filter;
+                        cached_host = state.host.as_ref().map(Arc::downgrade);
+                    }
                 }
             })
             .expect("start desktop worker");
@@ -1522,15 +1531,17 @@ impl Worker {
         });
     }
 
-    pub fn call_detached<T: Send + 'static>(
+    pub fn probe_engine_catalog_detached<T: Send + 'static>(
         &self,
-        job: impl FnOnce(Arc<AnulusHost>, Arc<RuntimeOutputFilter>) -> T + Send + 'static,
+        engine_id: String,
+        job: impl FnOnce(Arc<AnulusHost>, Arc<RuntimeOutputFilter>, u64) -> T + Send + 'static,
         done: impl FnOnce(Outcome<T>) + 'static,
     ) {
         let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
         let owner = thread::current().id();
         let context = glib::MainContext::ref_thread_default();
         let completed = self.completed.clone();
+        let output_filter = self.output_filter.clone();
         let Ok(owner_alive) = OWNER_CALLBACKS.try_with(|state| {
             state.pending.borrow_mut().insert(
                 id,
@@ -1577,14 +1588,18 @@ impl Worker {
             }
         })
             as Box<dyn FnOnce(Outcome<T>) + Send>)));
-        self.post(move |state| match state.host_arc_with_filter() {
-            Ok((host, filter)) => {
+        self.post(move |state| match state.host_arc() {
+            Ok(host) => {
+                let probe_epoch = host.begin_engine_catalog_probe(&engine_id);
+                let cached_filter = output_filter.lock().unwrap().clone();
                 let thread_deliver = deliver.clone();
                 if let Err(error) =
                     thread::Builder::new()
                         .name("anulus-probe".into())
                         .spawn(move || {
-                            let value = job(host, filter);
+                            let filter =
+                                cached_filter.unwrap_or_else(|| host.runtime_output_filter());
+                            let value = job(host, filter, probe_epoch);
                             if let Some(send) = thread_deliver.lock().unwrap().take() {
                                 send(Ok(value));
                             }

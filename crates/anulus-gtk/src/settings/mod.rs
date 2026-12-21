@@ -1076,11 +1076,14 @@ impl SettingsController {
             .set(self.probe_generation.get().wrapping_add(1));
         self.catalog_probe_generations.borrow_mut().clear();
         self.probing_drafts.borrow_mut().clear();
-        self.worker.post(|state| {
-            if let Ok(host) = state.host() {
-                host.invalidate_engine_catalog_probes();
-            }
-        });
+        self.worker.call(
+            |state| {
+                if let Ok(host) = state.host() {
+                    host.invalidate_engine_catalog_probes();
+                }
+            },
+            |()| {},
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1542,11 +1545,14 @@ impl SettingsController {
         self.probing_drafts.borrow_mut().clear();
         self.catalog_errors.borrow_mut().clear();
         self.catalog_probe_generations.borrow_mut().clear();
-        self.worker.post(|state| {
-            if let Ok(host) = state.host() {
-                host.invalidate_engine_catalog_probes();
-            }
-        });
+        self.worker.call(
+            |state| {
+                if let Ok(host) = state.host() {
+                    host.invalidate_engine_catalog_probes();
+                }
+            },
+            |()| {},
+        );
         self.selected_key.set(drafts.first().map(|d| d.key));
         *self.drafts.borrow_mut() = drafts;
         self.selected_profile_key
@@ -2439,8 +2445,11 @@ impl SettingsController {
 
         let probe_id = engine_id.clone();
         self.worker
-            .call_detached::<Result<EngineCatalogEntry, (Key, String)>>(
-                move |host, filter| match host.probe_engine_catalog(&probe_id) {
+            .probe_engine_catalog_detached::<Result<EngineCatalogEntry, (Key, String)>>(
+                probe_id.clone(),
+                move |host, filter, probe_epoch| match host
+                    .probe_engine_catalog_with_epoch(&probe_id, probe_epoch)
+                {
                     Ok(mut entry) => {
                         scrub_engine_catalog_entry(&mut entry, &filter);
                         Ok(entry)

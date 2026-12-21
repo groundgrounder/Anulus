@@ -18118,3 +18118,266 @@ general = [{{ engine = "multiline-env" }}]
         pump_gtk_for(Duration::from_millis(30));
     });
 }
+
+#[test]
+fn anl_lnx_03b_v4_immediate_reload_and_close_invalidate_probe_via_worker_fifo() {
+    use anulus_core::{AnulusHost, Config, orchestrator::HostOptions};
+    use settings::SettingsTestHandle;
+    use std::{
+        cell::Cell, fs, os::unix::fs::PermissionsExt, process::Command, rc::Rc, sync::Arc, thread,
+        time::Duration,
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1 = root.join("l1");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&l1).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let spawn_marker = root.join("spawned.log");
+        let mock_probe = root.join("mock_fifo_gtk_probe.sh");
+        fs::write(
+            &mock_probe,
+            r#"#!/bin/sh
+marker="$1"
+printf '%s\n' "$$" >> "$marker"
+while IFS= read -r line; do
+    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"mock","version":"1.0"}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"gtk-fifo-sess","models":{"availableModels":[{"modelId":"escaped-gtk-model","name":"Escaped GTK"}],"currentModelId":"escaped-gtk-model"},"configOptions":[]}}\n' "$id"
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_probe).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_probe, perms).unwrap();
+
+        let config_path = root.join("config.toml");
+        let config_body = |confirm: bool| {
+            format!(
+                r#"
+confirm_before_dispatch = {confirm}
+
+[level1]
+id = "daily"
+path = "l1"
+
+[engines.acp-mock]
+program = "/bin/sh"
+protocol = "acp"
+enforce_landlock = false
+protocol_args = [{}, {}]
+
+[profiles]
+general = [{{ engine = "acp-mock" }}]
+"#,
+                serde_json::to_string(mock_probe.to_str().unwrap()).unwrap(),
+                serde_json::to_string(spawn_marker.to_str().unwrap()).unwrap(),
+            )
+        };
+        fs::write(&config_path, config_body(false)).unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new("test-host", root.join("anulus"), root.join("skills"))
+            .with_data_dir(data_dir.clone());
+        let host = Arc::new(AnulusHost::new(cfg, options).unwrap());
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let worker = worker::Worker::new();
+        {
+            let h = host.clone();
+            let p = config_path.clone();
+            let ready = Rc::new(Cell::new(false));
+            worker.call(
+                move |state| {
+                    *state = worker::Backend::with_host(Some(h), p);
+                },
+                {
+                    let ready = ready.clone();
+                    move |()| ready.set(true)
+                },
+            );
+            wait_until(|| {
+                pump_gtk_for(Duration::from_millis(16));
+                ready.get()
+            });
+        }
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(640)
+            .build();
+        win.present();
+
+        let handle = SettingsTestHandle::open_full_with_host_and_extras(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            cfg.runtime_settings(),
+            cfg.configured_workspaces().clone(),
+            cfg.engines.clone(),
+            cfg.profiles.clone(),
+            cfg.profile_descriptions.clone(),
+            Vec::new(),
+            |_| {},
+            false,
+        );
+        pump_gtk_for(Duration::from_millis(40));
+
+        // 1. Probe -> Reload while state.lock() is held via FIFO (zero subprocess spawn).
+        let fifo_reload = root.join("reload_lock.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo_reload)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let engines = host.configured_engines();
+        let locker_host = host.clone();
+        let locker_fifo = fifo_reload.clone();
+        let reload_locker =
+            thread::spawn(move || locker_host.update_engines(engines, Some(&locker_fifo)));
+        let reload_writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo_reload)
+            .unwrap();
+
+        fs::write(&config_path, config_body(true)).unwrap();
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.set_visible_page("tools");
+            let key = ctrl.find_key_by_id("acp-mock").unwrap();
+            ctrl.select_engine(key);
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.is_probing_selected_catalog());
+        }
+        // Confirm begin_engine_catalog_probe registered on Worker FIFO before state.lock() is free.
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            host.active_engine_catalog_probe_epoch("acp-mock").is_some()
+        });
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.reload_from_disk();
+        }
+        // Reload runs on the same FIFO Worker thread strictly after begin_engine_catalog_probe,
+        // invalidating the probe epoch before state.lock() is released.
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            host.active_engine_catalog_probe_epoch("acp-mock").is_none()
+        });
+        drop(reload_writer);
+        let _ = reload_locker.join().unwrap();
+
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| c.confirm_active() && !c.is_probing_selected_catalog())
+        });
+        pump_gtk_for(Duration::from_millis(150));
+
+        assert!(
+            !spawn_marker.exists(),
+            "probe invalidated by immediate reload must not spawn engine subprocess"
+        );
+        assert!(host.cached_engine_catalog().is_empty());
+        assert!(
+            !data_dir.join("engine_catalog.json").exists(),
+            "probe invalidated by immediate reload must not create engine_catalog.json"
+        );
+        assert!(
+            handle
+                .controller()
+                .unwrap()
+                .catalog_entry_for("acp-mock")
+                .is_none()
+        );
+
+        // 2. Back-to-back immediate Probe -> Close while state.lock() is held via FIFO.
+        let fifo_close = root.join("close_lock.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo_close)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let engines = host.configured_engines();
+        let locker_host = host.clone();
+        let locker_fifo = fifo_close.clone();
+        let close_locker =
+            thread::spawn(move || locker_host.update_engines(engines, Some(&locker_fifo)));
+        let close_writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo_close)
+            .unwrap();
+
+        {
+            let ctrl = handle.controller().unwrap();
+            let key = ctrl.find_key_by_id("acp-mock").unwrap();
+            ctrl.select_engine(key);
+            ctrl.probe_selected_engine_catalog();
+            assert!(ctrl.is_probing_selected_catalog());
+        }
+        if let Some(w) = handle.window() {
+            w.close();
+        }
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            handle.controller().is_none()
+        });
+        // A FIFO sentinel on Worker proves both begin_engine_catalog_probe and mark_closed's
+        // invalidate_engine_catalog_probes ran in order without blocking on state.lock().
+        let fifo_flushed = Rc::new(Cell::new(false));
+        worker.call(|_| (), {
+            let fifo_flushed = fifo_flushed.clone();
+            move |()| fifo_flushed.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            fifo_flushed.get()
+        });
+        assert_eq!(host.active_engine_catalog_probe_epoch("acp-mock"), None);
+
+        drop(close_writer);
+        let _ = close_locker.join().unwrap();
+        pump_gtk_for(Duration::from_millis(150));
+
+        assert!(
+            !spawn_marker.exists(),
+            "probe invalidated by immediate close must not spawn engine subprocess"
+        );
+        assert!(host.cached_engine_catalog().is_empty());
+        assert!(
+            !data_dir.join("engine_catalog.json").exists(),
+            "probe invalidated by immediate close must not create engine_catalog.json"
+        );
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            cleared.get()
+        });
+        drop(host);
+        win.destroy();
+        pump_gtk_for(Duration::from_millis(30));
+    });
+}
