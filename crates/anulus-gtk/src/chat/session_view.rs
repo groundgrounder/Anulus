@@ -686,10 +686,11 @@ impl ChatSessionView {
     }
 
     pub fn can_cancel_with_escape(&self) -> bool {
-        matches!(
-            self.session_state.get(),
-            SessionState::Running | SessionState::AwaitingApproval
-        )
+        !self.exited.get()
+            && (matches!(
+                self.session_state.get(),
+                SessionState::Running | SessionState::AwaitingApproval
+            ) || !self.pending_submits.borrow().is_empty())
     }
 
     pub fn has_visible_popover(&self) -> bool {
@@ -1087,6 +1088,12 @@ impl ChatSessionView {
             )
     }
 
+    fn sync_composer_busy(&self) {
+        let turn_busy = self.is_busy();
+        let has_pending_submits = !self.exited.get() && !self.pending_submits.borrow().is_empty();
+        self.composer.set_busy(turn_busy || has_pending_submits);
+    }
+
     pub fn maybe_restore_preferred_controls(self: &Rc<Self>) {
         if self.exited.get()
             || self.is_dispatched_job.get()
@@ -1319,7 +1326,7 @@ impl ChatSessionView {
                 self.active_turn.set(Some(turn));
                 self.session_state.set(SessionState::Running);
                 self.composer.set_ready(true);
-                self.composer.set_busy(true);
+                self.sync_composer_busy();
                 self.mark_transcript_dirty();
                 self.persist_transcript();
                 self.force_scroll_to_bottom();
@@ -1362,6 +1369,7 @@ impl ChatSessionView {
                 }
                 self.composer.set_enabled(true);
                 self.composer.set_ready(true);
+                self.sync_composer_busy();
                 self.welcome_label.set_text(text(Key::ChatWelcomeHint));
                 self.refresh_exited_bar();
                 self.refresh_queued_visibility();
@@ -1382,7 +1390,7 @@ impl ChatSessionView {
                 self.active_turn.set(Some(turn));
                 self.session_state.set(SessionState::Running);
                 self.composer.set_ready(true);
-                self.composer.set_busy(true);
+                self.sync_composer_busy();
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::TextDelta { turn, item, text } => {
@@ -1454,11 +1462,22 @@ impl ChatSessionView {
                     self.hidden_auto_approvals
                         .borrow_mut()
                         .insert(request.id, request);
+                    if self.session_state.get() == SessionState::AwaitingApproval
+                        && self.pending_approvals.borrow().is_empty()
+                    {
+                        self.session_state.set(if self.active_turn.get().is_some() {
+                            SessionState::Running
+                        } else {
+                            SessionState::Ready
+                        });
+                        self.sync_composer_busy();
+                    }
                     return;
                 }
                 self.welcome_box.set_visible(false);
                 self.pending_approvals.borrow_mut().insert(request.id);
                 self.session_state.set(SessionState::AwaitingApproval);
+                self.sync_composer_busy();
                 let card = self.ensure_turn_card(request.turn);
                 card.add_approval(&request);
                 self.mark_transcript_dirty();
@@ -1475,6 +1494,16 @@ impl ChatSessionView {
                         self.persist_transcript();
                         self.scroll_to_bottom_if_sticky();
                     }
+                    if self.session_state.get() == SessionState::AwaitingApproval
+                        && self.pending_approvals.borrow().is_empty()
+                    {
+                        self.session_state.set(if self.active_turn.get().is_some() {
+                            SessionState::Running
+                        } else {
+                            SessionState::Ready
+                        });
+                        self.sync_composer_busy();
+                    }
                     return;
                 }
                 self.pending_approvals.borrow_mut().remove(&id);
@@ -1486,6 +1515,7 @@ impl ChatSessionView {
                     } else {
                         SessionState::Ready
                     });
+                    self.sync_composer_busy();
                 }
                 for card in self.turns.borrow().values() {
                     if card.resolve_approval(id, disposition) {
@@ -1568,7 +1598,7 @@ impl ChatSessionView {
                 if !self.exited.get() {
                     self.session_state.set(SessionState::Ready);
                 }
-                self.composer.set_busy(false);
+                self.sync_composer_busy();
                 if self.pending_pref_restore.get() {
                     self.maybe_restore_preferred_controls();
                 }
@@ -1741,7 +1771,7 @@ impl ChatSessionView {
         self.queued_user_turns.borrow_mut().clear();
         self.pending_inbox_count.set(0);
         self.refresh_queued_visibility();
-        self.abort_pending_submits("session is no longer active");
+        self.abort_pending_submits(Some("session is no longer active"));
 
         let detail = if let Some(signal) = exit.signal {
             format!(
@@ -1914,7 +1944,25 @@ impl ChatSessionView {
         }
 
         if !self.exited.get() {
-            let next_state = session.protocol.state;
+            let mut next_state = session.protocol.state;
+            if next_state == SessionState::AwaitingApproval
+                && self.pending_approvals.borrow().is_empty()
+            {
+                let hidden = self.hidden_auto_approvals.borrow();
+                let only_hidden_approvals = !hidden.is_empty()
+                    && session
+                        .protocol
+                        .pending_approvals
+                        .iter()
+                        .all(|id| hidden.contains_key(&ApprovalId(*id)));
+                if only_hidden_approvals {
+                    next_state = if self.active_turn.get().is_some() {
+                        SessionState::Running
+                    } else {
+                        SessionState::Ready
+                    };
+                }
+            }
             if !(self.session_state.get() == SessionState::Cancelling
                 && matches!(
                     next_state,
@@ -1931,12 +1979,8 @@ impl ChatSessionView {
                     | SessionState::Closing
                     | SessionState::Exited
             );
-            let busy = matches!(
-                next_state,
-                SessionState::Running | SessionState::AwaitingApproval | SessionState::Cancelling
-            );
             self.composer.set_ready(ready);
-            self.composer.set_busy(busy);
+            self.sync_composer_busy();
         }
 
         self.pending_inbox_count
@@ -1980,6 +2024,7 @@ impl ChatSessionView {
         if revealed_any {
             if !self.exited.get() && self.session_state.get() != SessionState::Cancelling {
                 self.session_state.set(SessionState::AwaitingApproval);
+                self.sync_composer_busy();
             }
             self.mark_transcript_dirty();
             self.scroll_to_bottom_if_sticky();
@@ -2254,6 +2299,7 @@ impl ChatSessionView {
         }
         if self.has_blocking_control_rpc() || !self.pending_submits.borrow().is_empty() {
             self.pending_submits.borrow_mut().push_back(draft);
+            self.sync_composer_busy();
             return;
         }
         self.dispatch_submit_draft(draft);
@@ -2296,10 +2342,12 @@ impl ChatSessionView {
             };
             self.dispatch_submit_draft(draft);
         }
+        self.sync_composer_busy();
     }
 
-    fn abort_pending_submits(&self, error: &str) {
+    fn abort_pending_submits(&self, error: Option<&str>) {
         let pending: Vec<SubmittedDraft> = self.pending_submits.borrow_mut().drain(..).collect();
+        self.sync_composer_busy();
         if pending.is_empty() {
             return;
         }
@@ -2309,7 +2357,14 @@ impl ChatSessionView {
             .map(|draft| draft.raw)
             .collect::<Vec<_>>()
             .join("\n\n");
-        self.handle_submit_rejected_at(&combined_raw, last_generation, error);
+        if let Some(error) = error {
+            self.handle_submit_rejected_at(&combined_raw, last_generation, error);
+        } else if !self
+            .composer
+            .restore_draft_if_unedited(&combined_raw, last_generation)
+        {
+            (self.callbacks.on_toast)(text(Key::ChatDraftPreservedToast).to_owned());
+        }
     }
 
     #[cfg(test)]
@@ -2333,17 +2388,24 @@ impl ChatSessionView {
     }
 
     fn cancel_turn(self: &Rc<Self>) {
-        if !self.pending_submits.borrow().is_empty() {
-            self.abort_pending_submits("turn cancelled");
-        }
-        if matches!(
+        let backend_active = matches!(
             self.session_state.get(),
             SessionState::Running | SessionState::AwaitingApproval
-        ) {
-            self.session_state.set(SessionState::Cancelling);
+        );
+        let had_pending_submits = !self.pending_submits.borrow().is_empty();
+        if had_pending_submits {
+            self.abort_pending_submits(None);
         }
         #[cfg(test)]
-        self.cancel_count.set(self.cancel_count.get() + 1);
+        if backend_active || had_pending_submits {
+            self.cancel_count.set(self.cancel_count.get() + 1);
+        }
+        if !backend_active {
+            self.sync_composer_busy();
+            return;
+        }
+        self.session_state.set(SessionState::Cancelling);
+        self.sync_composer_busy();
         let id = self.session_id.clone();
         self.worker.call::<Outcome<()>>(
             move |state| {
