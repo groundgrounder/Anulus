@@ -551,7 +551,7 @@ struct WindowPolicyAndLayoutTests {
         }
     }
 
-    @Test("A5: Anulus.icon defines top-level gradient, system-dark specialization, and 3 glass IconGroups without 1-background.svg")
+    @Test("A5: Anulus.icon uses mutually exclusive fill-specializations, system-dark backdrop, and 3 closed-fill glass IconGroups")
     func anulusIconMultilayerLiquidGlassStructure() throws {
         let repoRoot = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
             url.deletingLastPathComponent()
@@ -563,15 +563,19 @@ struct WindowPolicyAndLayoutTests {
         let jsonData = try Data(contentsOf: iconDir.appending(path: "icon.json"))
         let root = try #require(try JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
 
-        let fill = try #require(root["fill"] as? [String: Any])
+        // Apple Icon Composer/ictool ignores fill-specializations whenever "fill" coexists on the same object.
+        #expect(root["fill"] == nil)
+        let topSpecializations = try #require(root["fill-specializations"] as? [[String: Any]])
+        let topDefaultEntries = topSpecializations.filter { $0["appearance"] == nil }
+        #expect(topDefaultEntries.count == 1)
+        let topDefaultEntry = try #require(topDefaultEntries.first)
+        let fill = try #require(topDefaultEntry["value"] as? [String: Any])
         let stops = try #require(fill["linear-gradient"] as? [String])
         #expect(stops.count == 2)
         let orientation = try #require(fill["orientation"] as? [String: [String: Double]])
         #expect(orientation["start"]?["x"] == 0.5 && orientation["start"]?["y"] == 0.0)
         #expect(orientation["stop"]?["x"] == 0.5 && orientation["stop"]?["y"] == 1.0)
-
-        let topSpecializations = try #require(root["fill-specializations"] as? [[String: Any]])
-        #expect(topSpecializations.contains { ($0["appearance"] as? String) == "dark" && ($0["value"] as? String) == "system-dark" })
+        #expect(topSpecializations.filter { ($0["appearance"] as? String) == "dark" && ($0["value"] as? String) == "system-dark" }.count == 1)
 
         let groups = try #require(root["groups"] as? [[String: Any]])
         #expect(groups.compactMap { $0["name"] as? String } == ["Beacon", "Core", "Rings"])
@@ -584,13 +588,17 @@ struct WindowPolicyAndLayoutTests {
             #expect(!layers.isEmpty)
             for layer in layers {
                 #expect(layer["glass"] as? Bool == true)
+                #expect(layer["fill"] == nil)
                 let specs = try #require(layer["fill-specializations"] as? [[String: Any]])
-                #expect(specs.contains { ($0["appearance"] as? String) == "dark" })
+                #expect(specs.filter { $0["appearance"] == nil && $0["value"] is [String: Any] }.count == 1)
+                #expect(specs.filter { ($0["appearance"] as? String) == "dark" && $0["value"] is [String: Any] }.count == 1)
                 let imageName = try #require(layer["image-name"] as? String)
                 let svgURL = assetsDir.appending(path: imageName)
                 #expect(FileManager.default.fileExists(atPath: svgURL.path))
                 let svg = try String(contentsOf: svgURL, encoding: .utf8)
                 #expect(!svg.contains("<rect"))
+                #expect(!svg.contains("fill=\"none\""))
+                #expect(!svg.contains("stroke="))
             }
         }
     }
