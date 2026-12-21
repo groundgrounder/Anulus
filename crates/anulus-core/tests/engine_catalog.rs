@@ -1,0 +1,830 @@
+use anulus_core::{
+    AnulusHost, Config, EngineCatalogStore, Role,
+    agent::{ModelOption, SessionControls, ThoughtLevelOption},
+    orchestrator::{HostError, HostOptions, SessionRequest},
+};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::Command,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+const ENGINE_SECRET: &str = "catalog-engine-secret-123";
+const PROXY_URL: &str = "http://catalog-user:catalog-proxy-pass@127.0.0.1:9";
+const FALLBACK_PROXY: &str = "http://fallback-user:fallback-secret@127.0.0.1:9";
+
+const MOCK_CATALOG_PEER: &str = r#"
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+args = sys.argv[1:]
+mode = args[0]
+def opt(flag, default=None):
+    if flag in args:
+        idx = args.index(flag)
+        if idx + 1 < len(args):
+            return args[idx + 1]
+    return default
+
+report_path = opt("--report")
+delay_ms = int(opt("--delay-ms", "0"))
+init_delay_ms = int(opt("--init-delay-ms", str(delay_ms)))
+init_marker = opt("--init-marker")
+empty_models = "--empty" in args
+fail_init = opt("--fail-init")
+spawn_marker = opt("--spawn-marker")
+
+if spawn_marker:
+    with open(spawn_marker, "a", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\n")
+
+acp = mode == "acp"
+mcp_count = None
+prompt_count = 0
+
+def emit(obj):
+    if acp:
+        obj["jsonrpc"] = "2.0"
+    print(json.dumps(obj), flush=True)
+
+def write_report():
+    if not report_path:
+        return
+    Path(report_path).write_text(json.dumps({
+        "pid": os.getpid(),
+        "cwd": os.getcwd(),
+        "mcp_count": mcp_count,
+        "prompt_count": prompt_count,
+        "http_proxy": os.environ.get("HTTP_PROXY"),
+        "no_proxy": os.environ.get("NO_PROXY"),
+    }), encoding="utf-8")
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    params = req.get("params", {})
+    if method == "initialize":
+        if init_marker:
+            Path(init_marker).write_text(str(os.getpid()), encoding="utf-8")
+        if fail_init:
+            emit({"id": req["id"], "error": {"code": -32000, "message": fail_init}})
+            continue
+        if init_delay_ms > 0:
+            time.sleep(init_delay_ms / 1000.0)
+        if acp:
+            emit({"id": req["id"], "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}},
+            }})
+        else:
+            emit({"id": req["id"], "result": {}})
+    elif method == "session/new":
+        mcp_count = len(params.get("mcpServers", []))
+        write_report()
+        config_options = [] if empty_models else [
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": "acp-alpha",
+                "options": [
+                    {"value": "acp-alpha", "name": "ACP Alpha", "description": "Primary"},
+                    {"value": "acp-beta", "name": "ACP Beta"},
+                ],
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "currentValue": "medium",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                ],
+            },
+        ]
+        result = {"sessionId": "acp-sess-1"}
+        if config_options:
+            result["models"] = {"currentModelId": "acp-alpha"}
+            result["configOptions"] = config_options
+        emit({"id": req["id"], "result": result})
+    elif method == "thread/start":
+        mcp_servers = params.get("config", {}).get("mcp_servers", {})
+        mcp_count = len(mcp_servers)
+        write_report()
+        emit({"id": req["id"], "result": {"thread": {"id": "codex-thread-1"}, "model": "codex-m1"}})
+    elif method == "model/list":
+        if empty_models:
+            emit({"id": req["id"], "result": {"data": []}})
+            continue
+        cursor = params.get("cursor")
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+        if cursor is None:
+            emit({"id": req["id"], "result": {
+                "data": [
+                    {
+                        "model": "codex-m1",
+                        "displayName": "Codex M1",
+                        "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}],
+                        "defaultReasoningEffort": "medium",
+                    }
+                ],
+                "nextCursor": "page-2",
+            }})
+        else:
+            time.sleep(0.02)
+            emit({"id": req["id"], "result": {
+                "data": [
+                    {
+                        "model": "codex-m2",
+                        "displayName": "Codex M2",
+                        "supportedReasoningEfforts": [{"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}],
+                        "defaultReasoningEffort": "high",
+                    }
+                ],
+            }})
+    elif method in ("session/prompt", "turn/start"):
+        prompt_count += 1
+        write_report()
+        if acp:
+            emit({"id": req["id"], "result": {"stopReason": "end_turn"}})
+        else:
+            emit({"id": req["id"], "result": {"turn": {"id": "t1", "status": "inProgress"}}})
+    elif method == "session/close":
+        emit({"id": req["id"], "result": {}})
+    elif method == "initialized":
+        pass
+"#;
+
+fn eventually(timeout: Duration, mut predicate: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !predicate() {
+        assert!(Instant::now() < deadline, "condition timed out");
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn process_alive(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn sample_controls(model_id: &str, model_name: &str) -> SessionControls {
+    SessionControls {
+        models: vec![ModelOption {
+            id: model_id.into(),
+            name: model_name.into(),
+            description: Some(format!("desc {model_name}")),
+            thought_levels: vec![ThoughtLevelOption {
+                id: "high".into(),
+                name: "High".into(),
+                description: Some("Deep".into()),
+            }],
+            default_thought_level_id: Some("high".into()),
+        }],
+        thought_levels: vec![ThoughtLevelOption {
+            id: "medium".into(),
+            name: "Medium".into(),
+            description: None,
+        }],
+        current_model_id: Some(model_id.into()),
+        current_thought_level_id: Some("high".into()),
+        model_config_id: None,
+        thought_level_config_id: None,
+    }
+}
+
+#[test]
+fn catalog_store_persists_with_0600_scrubs_secrets_preserves_non_empty_and_recovers_corrupt_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("root")).unwrap();
+
+    let data_dir = root.join("data");
+    let config = Config::parse(
+        &format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[engines.zeta]
+program = "python3"
+protocol = "acp"
+
+[engines.zeta.protocol_env]
+EXAMPLE_API_KEY = "{ENGINE_SECRET}"
+
+[proxy.profiles.p.env]
+HTTP_PROXY = "{PROXY_URL}"
+
+[profiles]
+general = [{{engine = "zeta"}}]
+"#
+        ),
+        &root,
+        &root,
+    )
+    .unwrap();
+    let host = AnulusHost::new(
+        config,
+        HostOptions::new("store-host", PathBuf::from("/usr/bin/false"), root.clone())
+            .with_data_dir(data_dir.clone()),
+    )
+    .unwrap();
+    let filter = host.runtime_output_filter();
+
+    // Missing file starts empty without creating anything on disk.
+    let store = EngineCatalogStore::open(Some(&data_dir));
+    assert!(store.list(&filter).is_empty());
+    assert!(!data_dir.join("engine_catalog.json").exists());
+
+    let leaky = SessionControls {
+        models: vec![ModelOption {
+            id: format!("model-{ENGINE_SECRET}"),
+            name: format!("Name {PROXY_URL}"),
+            description: Some(format!("Desc {ENGINE_SECRET} {PROXY_URL}")),
+            thought_levels: vec![ThoughtLevelOption {
+                id: format!("lvl-{ENGINE_SECRET}"),
+                name: "High".into(),
+                description: Some(format!("Level {PROXY_URL}")),
+            }],
+            default_thought_level_id: Some(format!("lvl-{ENGINE_SECRET}")),
+        }],
+        thought_levels: vec![ThoughtLevelOption {
+            id: format!("top-{ENGINE_SECRET}"),
+            name: format!("Top {PROXY_URL}"),
+            description: Some(format!("TopDesc {ENGINE_SECRET}")),
+        }],
+        ..SessionControls::default()
+    };
+    let saved = store.record("zeta", &leaky, &filter).unwrap().unwrap();
+    let raw = fs::read_to_string(data_dir.join("engine_catalog.json")).unwrap();
+    let mode = fs::metadata(data_dir.join("engine_catalog.json"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    for secret in [
+        ENGINE_SECRET,
+        PROXY_URL,
+        "catalog-proxy-pass",
+        "catalog-user",
+    ] {
+        assert!(!raw.contains(secret), "disk catalog leaked {secret}");
+        assert!(
+            !format!("{saved:?}").contains(secret),
+            "returned entry leaked {secret}"
+        );
+    }
+    assert!(saved.models[0].id.contains("[redacted]"));
+    assert!(saved.models[0].name.contains("[redacted]"));
+    assert!(
+        saved.models[0]
+            .default_thought_level_id
+            .as_deref()
+            .unwrap()
+            .contains("[redacted]")
+    );
+    assert!(saved.thought_levels[0].id.contains("[redacted]"));
+
+    // Empty models never overwrite existing entry.
+    assert_eq!(
+        store
+            .record("zeta", &SessionControls::default(), &filter)
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.list(&filter).len(), 1);
+    assert_eq!(store.list(&filter)[0], saved);
+
+    // Lexicographical ordering by engine ID.
+    let alpha = store
+        .record("alpha", &sample_controls("a-1", "Alpha"), &filter)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .list(&filter)
+            .into_iter()
+            .map(|e| e.engine)
+            .collect::<Vec<_>>(),
+        vec!["alpha", "zeta"]
+    );
+
+    // Reopen reads persisted entries.
+    let reopened = EngineCatalogStore::open(Some(&data_dir));
+    assert_eq!(reopened.list(&filter), vec![alpha, saved]);
+
+    // Corrupt JSON does not block startup and recovers on subsequent write.
+    fs::write(data_dir.join("engine_catalog.json"), b"{corrupt json").unwrap();
+    let recovered = EngineCatalogStore::open(Some(&data_dir));
+    assert!(recovered.list(&filter).is_empty());
+    recovered
+        .record("alpha", &sample_controls("a-2", "Alpha 2"), &filter)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.list(&filter)[0].models[0].id, "a-2");
+
+    // In-memory store works without disk path.
+    let mem = EngineCatalogStore::open(None);
+    assert!(mem.list(&filter).is_empty());
+    mem.record("mem", &sample_controls("m-1", "Mem"), &filter)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mem.list(&filter).len(), 1);
+}
+
+#[test]
+fn cached_engine_catalog_filters_removed_engines_but_keeps_disk_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in ["root", "area", "skills"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let peer = root.join("mock_catalog.py");
+    fs::write(&peer, MOCK_CATALOG_PEER).unwrap();
+    let config_path = root.join("config.toml");
+    let data_dir = root.join("data");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.alpha]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {peer:?}, "acp"]
+enforce_landlock = false
+
+[engines.beta]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {peer:?}, "acp"]
+enforce_landlock = false
+
+[profiles]
+general = [{{engine = "alpha"}}]
+"#
+        ),
+    )
+    .unwrap();
+    let host = AnulusHost::new(
+        Config::load(&config_path, &root).unwrap(),
+        HostOptions::new(
+            "filter-test",
+            PathBuf::from("/usr/bin/false"),
+            root.join("skills"),
+        )
+        .with_data_dir(data_dir.clone()),
+    )
+    .unwrap();
+    host.probe_engine_catalog("alpha").unwrap();
+    host.probe_engine_catalog("beta").unwrap();
+    assert_eq!(
+        host.cached_engine_catalog()
+            .into_iter()
+            .map(|e| e.engine)
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    let mut engines = host.configured_engines();
+    engines.remove("beta");
+    host.update_engines(engines, Some(&config_path)).unwrap();
+    assert_eq!(
+        host.cached_engine_catalog()
+            .into_iter()
+            .map(|e| e.engine)
+            .collect::<Vec<_>>(),
+        vec!["alpha"]
+    );
+    let on_disk: Value =
+        serde_json::from_slice(&fs::read(data_dir.join("engine_catalog.json")).unwrap()).unwrap();
+    assert!(on_disk.get("beta").is_some());
+}
+
+#[test]
+fn passive_cache_records_acp_ready_and_codex_paginated_model_list_without_spawning_on_startup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in ["root", "area", "skills"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let peer = root.join("mock_catalog.py");
+    fs::write(&peer, MOCK_CATALOG_PEER).unwrap();
+    let spawn_marker = root.join("spawns.log");
+    let config_path = root.join("config.toml");
+    let data_dir = root.join("data");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.acp_eng]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {peer:?}, "acp", "--spawn-marker", {spawn_marker:?}]
+enforce_landlock = false
+
+[engines.codex_eng]
+program = "python3"
+protocol = "codex"
+protocol_args = ["-u", {peer:?}, "codex", "--spawn-marker", {spawn_marker:?}]
+
+[profiles]
+acp_p = [{{engine = "acp_eng"}}]
+codex_p = [{{engine = "codex_eng"}}]
+"#
+        ),
+    )
+    .unwrap();
+    let options = HostOptions::new(
+        "passive-test",
+        PathBuf::from("/usr/bin/false"),
+        root.join("skills"),
+    )
+    .with_data_dir(data_dir.clone());
+    let host =
+        AnulusHost::new(Config::load(&config_path, &root).unwrap(), options.clone()).unwrap();
+
+    // Opening the host must not spawn any engine or create engine_catalog.json.
+    assert!(!spawn_marker.exists());
+    assert!(!data_dir.join("engine_catalog.json").exists());
+    assert!(host.cached_engine_catalog().is_empty());
+
+    // Normal ACP session caches immediately on Ready.
+    let acp_session = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "acp_p"))
+        .unwrap();
+    eventually(Duration::from_secs(5), || {
+        host.cached_engine_catalog()
+            .iter()
+            .any(|e| e.engine == "acp_eng")
+    });
+    let acp_entry = host
+        .cached_engine_catalog()
+        .into_iter()
+        .find(|e| e.engine == "acp_eng")
+        .unwrap();
+    assert_eq!(
+        acp_entry
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["acp-alpha", "acp-beta"]
+    );
+    assert_eq!(acp_entry.thought_levels.len(), 3);
+    host.kill_session(&acp_session).unwrap();
+
+    // Normal Codex session caches asynchronously via paginated model/list.
+    let codex_session = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "codex_p"))
+        .unwrap();
+    eventually(Duration::from_secs(5), || {
+        host.cached_engine_catalog()
+            .iter()
+            .any(|e| e.engine == "codex_eng" && e.models.len() == 2)
+    });
+    let codex_entry = host
+        .cached_engine_catalog()
+        .into_iter()
+        .find(|e| e.engine == "codex_eng")
+        .unwrap();
+    assert_eq!(
+        codex_entry
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["codex-m1", "codex-m2"]
+    );
+    host.kill_session(&codex_session).unwrap();
+    drop(host);
+
+    // Reopen reads persisted cache without spawning anything.
+    let spawns_before = fs::read_to_string(&spawn_marker).unwrap();
+    let reopened = AnulusHost::new(Config::load(&config_path, &root).unwrap(), options).unwrap();
+    assert_eq!(
+        reopened
+            .cached_engine_catalog()
+            .into_iter()
+            .map(|e| e.engine)
+            .collect::<Vec<_>>(),
+        vec!["acp_eng", "codex_eng"]
+    );
+    assert_eq!(fs::read_to_string(&spawn_marker).unwrap(), spawns_before);
+}
+
+#[test]
+fn probe_acp_and_codex_use_zero_mcp_zero_history_isolated_cwd_proxy_and_clean_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in ["root", "area", "skills", "reports"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let peer = root.join("mock_catalog.py");
+    fs::write(&peer, MOCK_CATALOG_PEER).unwrap();
+    let acp_report = root.join("reports/acp.json");
+    let codex_report = root.join("reports/codex.json");
+    let config_path = root.join("config.toml");
+    let data_dir = root.join("data");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.acp_proxied]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {peer:?}, "acp", "--report", {acp_report:?}]
+enforce_landlock = false
+
+[engines.codex_inherited]
+program = "python3"
+protocol = "codex"
+protocol_args = ["-u", {peer:?}, "codex", "--report", {codex_report:?}]
+
+[profiles]
+general = [{{engine = "acp_proxied"}}]
+
+[proxy]
+strict_direct = false
+
+[proxy.profiles.proxied.env]
+HTTP_PROXY = "{PROXY_URL}"
+
+[[proxy.rules]]
+engines = ["acp_proxied"]
+profile = "proxied"
+enabled = true
+"#
+        ),
+    )
+    .unwrap();
+    let inherited = BTreeMap::from([
+        ("HTTP_PROXY".into(), FALLBACK_PROXY.into()),
+        ("NO_PROXY".into(), "probe-fallback.invalid".into()),
+    ]);
+    let host = AnulusHost::new(
+        Config::load(&config_path, &root).unwrap(),
+        HostOptions::new(
+            "probe-test",
+            PathBuf::from("/usr/bin/false"),
+            root.join("skills"),
+        )
+        .with_data_dir(data_dir.clone())
+        .with_inherited_proxy_env(inherited),
+    )
+    .unwrap();
+
+    let acp_entry = host.probe_engine_catalog("acp_proxied").unwrap();
+    assert_eq!(acp_entry.models.len(), 2);
+    assert_eq!(acp_entry.thought_levels.len(), 3);
+    let acp_meta: Value = serde_json::from_slice(&fs::read(&acp_report).unwrap()).unwrap();
+    assert_eq!(acp_meta["mcp_count"].as_u64(), Some(0));
+    assert_eq!(acp_meta["prompt_count"].as_u64(), Some(0));
+    assert_eq!(acp_meta["http_proxy"].as_str(), Some(PROXY_URL));
+    let acp_cwd = PathBuf::from(acp_meta["cwd"].as_str().unwrap());
+    assert!(
+        acp_cwd
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("anulus-probe-")
+    );
+    assert!(!acp_cwd.exists(), "temp probe cwd was not cleaned up");
+    assert!(
+        !process_alive(acp_meta["pid"].as_u64().unwrap()),
+        "acp probe process remained alive"
+    );
+
+    let codex_entry = host.probe_engine_catalog("codex_inherited").unwrap();
+    assert_eq!(
+        codex_entry
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["codex-m1", "codex-m2"]
+    );
+    assert!(!codex_entry.thought_levels.is_empty());
+    let codex_meta: Value = serde_json::from_slice(&fs::read(&codex_report).unwrap()).unwrap();
+    assert_eq!(codex_meta["mcp_count"].as_u64(), Some(0));
+    assert_eq!(codex_meta["prompt_count"].as_u64(), Some(0));
+    assert_eq!(codex_meta["http_proxy"].as_str(), Some(FALLBACK_PROXY));
+    assert!(
+        codex_meta["no_proxy"]
+            .as_str()
+            .unwrap()
+            .split(',')
+            .any(|item| item == "probe-fallback.invalid")
+    );
+    let codex_cwd = PathBuf::from(codex_meta["cwd"].as_str().unwrap());
+    assert!(
+        !codex_cwd.exists(),
+        "temp codex probe cwd was not cleaned up"
+    );
+    assert!(
+        !process_alive(codex_meta["pid"].as_u64().unwrap()),
+        "codex probe process remained alive"
+    );
+
+    // Zero history entries created by probes.
+    assert!(host.list_session_history(None).unwrap().is_empty());
+    let mode = fs::metadata(data_dir.join("engine_catalog.json"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn probe_does_not_hold_state_lock_and_handles_errors_without_overwriting_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in ["root", "area", "skills"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let peer = root.join("mock_catalog.py");
+    fs::write(&peer, MOCK_CATALOG_PEER).unwrap();
+    let init_marker = root.join("slow.init");
+    let shutdown_marker = root.join("shutdown.init");
+    let config_path = root.join("config.toml");
+    let data_dir = root.join("data");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.slow]
+program = "python3"
+protocol = "codex"
+protocol_args = ["-u", {peer:?}, "codex", "--init-delay-ms", "200", "--init-marker", {init_marker:?}]
+
+[engines.empty]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {peer:?}, "acp", "--empty"]
+enforce_landlock = false
+
+[engines.timeout_eng]
+program = "python3"
+protocol = "codex"
+protocol_args = ["-u", {peer:?}, "codex", "--delay-ms", "2000"]
+
+[engines.fail_secret]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {peer:?}, "acp", "--fail-init", "boom {ENGINE_SECRET}"]
+enforce_landlock = false
+
+[engines.fail_secret.protocol_env]
+EXAMPLE_API_KEY = "{ENGINE_SECRET}"
+
+[engines.shutdown_eng]
+program = "python3"
+protocol = "codex"
+protocol_args = ["-u", {peer:?}, "codex", "--delay-ms", "5000", "--init-marker", {shutdown_marker:?}]
+
+[profiles]
+general = [{{engine = "slow"}}]
+"#
+        ),
+    )
+    .unwrap();
+    let host = Arc::new(
+        AnulusHost::new(
+            Config::load(&config_path, &root).unwrap(),
+            HostOptions::new(
+                "probe-err-test",
+                PathBuf::from("/usr/bin/false"),
+                root.join("skills"),
+            )
+            .with_data_dir(data_dir.clone()),
+        )
+        .unwrap(),
+    );
+
+    // Unknown engine returns HostError::Invalid.
+    assert!(matches!(
+        host.probe_engine_catalog("does-not-exist"),
+        Err(HostError::Invalid(_))
+    ));
+
+    // Seed cache entries so we can verify failure modes never overwrite existing entries.
+    let store = EngineCatalogStore::open(Some(&data_dir));
+    let filter = host.runtime_output_filter();
+    for eng in ["empty", "timeout_eng", "fail_secret"] {
+        store
+            .record(eng, &sample_controls("kept-model", "Kept"), &filter)
+            .unwrap();
+    }
+    // Reopen host so its in-memory store has the seeded entries.
+    drop(host);
+    let host = Arc::new(
+        AnulusHost::new(
+            Config::load(&config_path, &root).unwrap(),
+            HostOptions::new(
+                "probe-err-test",
+                PathBuf::from("/usr/bin/false"),
+                root.join("skills"),
+            )
+            .with_data_dir(data_dir),
+        )
+        .unwrap(),
+    );
+
+    // Concurrency check: overview_status must not block while slow probe runs.
+    let probe_host = host.clone();
+    let worker = thread::spawn(move || probe_host.probe_engine_catalog("slow"));
+    eventually(Duration::from_secs(3), || init_marker.exists());
+    let started = Instant::now();
+    let _overview = host.overview_status().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "overview_status was blocked by probe"
+    );
+    let slow_entry = worker.join().unwrap().unwrap();
+    assert_eq!(slow_entry.models.len(), 2);
+
+    // Empty models fails and preserves cache.
+    assert!(matches!(
+        host.probe_engine_catalog_with_timeout("empty", Duration::from_millis(250)),
+        Err(HostError::Operation(_))
+    ));
+    // Timeout fails and preserves cache.
+    assert!(matches!(
+        host.probe_engine_catalog_with_timeout("timeout_eng", Duration::from_millis(200)),
+        Err(HostError::Operation(_))
+    ));
+    // Secret in handshake error is redacted and preserves cache.
+    let err = host.probe_engine_catalog("fail_secret").unwrap_err();
+    assert!(matches!(err, HostError::Operation(_)));
+    assert!(!err.to_string().contains(ENGINE_SECRET));
+
+    for eng in ["empty", "timeout_eng", "fail_secret"] {
+        let kept = host
+            .cached_engine_catalog()
+            .into_iter()
+            .find(|e| e.engine == eng)
+            .unwrap();
+        assert_eq!(kept.models[0].id, "kept-model");
+    }
+
+    // Shutdown signal cancels an in-flight probe promptly without hanging.
+    let shutdown_host = host.clone();
+    let start = Instant::now();
+    let cancel_worker = thread::spawn(move || shutdown_host.probe_engine_catalog("shutdown_eng"));
+    eventually(Duration::from_secs(3), || shutdown_marker.exists());
+    host.request_session_shutdown();
+    let cancelled = cancel_worker.join().unwrap();
+    assert!(matches!(cancelled, Err(HostError::Operation(_))));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "shutdown did not cancel probe promptly"
+    );
+}

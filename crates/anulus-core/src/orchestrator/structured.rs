@@ -104,6 +104,131 @@ impl ProtocolLaunch {
         read_only: bool,
     ) -> Result<Self> {
         let engine_id = &launch.stack.engine;
+        let spec = launch
+            .stack
+            .protocol_launch_spec(&state.config, read_only)
+            .map_err(HostError::operation)?;
+        identity_env.insert("ANULUS_EXECUTION_CWD".into(), path_value(launch.cwd)?);
+        identity_env.insert(
+            "ANULUS_MCP_PROGRAM".into(),
+            path_value(&state.options.mcp_program)?,
+        );
+        let secret_token = identity_env.get("ANULUS_SESSION_TOKEN").cloned();
+        let mut error_secrets = BTreeSet::new();
+        for value in identity_env.values() {
+            super::remember_secret(&mut error_secrets, value);
+        }
+        let mcp = McpServer::Stdio {
+            name: "anulus".into(),
+            command: state.options.mcp_program.clone(),
+            args: vec!["mcp".into()],
+            env: identity_env
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+            auto_approve: true,
+        };
+        let writable_roots = launch
+            .job
+            .filter(|job| job.role != Role::L2Handoff)
+            .map(|job| {
+                let report = dispatch::result_path(job.role, &job.paths);
+                vec![
+                    report
+                        .parent()
+                        .expect("resolved report has a parent")
+                        .into(),
+                    job.paths.evidence.clone(),
+                ]
+            })
+            .unwrap_or_default();
+        let engine = &state.config.engines[engine_id];
+        let permission_mode = launch
+            .permission_mode
+            .or(engine.protocol_permission_mode)
+            .unwrap_or_default()
+            .into();
+        let clear_never_approval =
+            launch.permission_mode == Some(ProtocolPermissionMode::Interactive);
+        Self::build(
+            state,
+            engine_id,
+            spec,
+            launch.cwd,
+            proxy,
+            vec![mcp],
+            error_secrets,
+            secret_token,
+            launch.stack.model.clone(),
+            launch.stack.thought_level.clone(),
+            launch.external_id.cloned(),
+            initial_prompt,
+            read_only,
+            permission_mode,
+            clear_never_approval,
+            writable_roots,
+        )
+    }
+
+    pub fn for_probe(
+        state: &State,
+        engine_id: &str,
+        cwd: &Path,
+        proxy: &crate::config::ProxyPlan,
+    ) -> Result<Self> {
+        let engine = state
+            .config
+            .engines
+            .get(engine_id)
+            .ok_or_else(|| HostError::invalid(format!("unknown engine: {engine_id}")))?;
+        let stack = SelectedStack {
+            engine: engine_id.into(),
+            model: None,
+            model_family: engine.default_family.clone().unwrap_or_default(),
+            thought_level: None,
+        };
+        let spec = stack
+            .protocol_launch_spec(&state.config, true)
+            .map_err(HostError::operation)?;
+        Self::build(
+            state,
+            engine_id,
+            spec,
+            cwd,
+            proxy,
+            Vec::new(),
+            BTreeSet::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            PermissionMode::Interactive,
+            true,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        state: &State,
+        engine_id: &str,
+        spec: crate::routing::LaunchSpec,
+        cwd: &Path,
+        proxy: &crate::config::ProxyPlan,
+        mcp: Vec<McpServer>,
+        mut error_secrets: BTreeSet<String>,
+        secret_token: Option<String>,
+        model: Option<String>,
+        thought_level: Option<String>,
+        external_id: Option<EngineSessionId>,
+        initial_prompt: Option<String>,
+        read_only: bool,
+        permission_mode: PermissionMode,
+        clear_never_approval: bool,
+        writable_roots: Vec<PathBuf>,
+    ) -> Result<Self> {
         let engine = &state.config.engines[engine_id];
         let kind = state.config.effective_protocol(engine_id);
         let adapter = match kind {
@@ -116,11 +241,7 @@ impl ProtocolLaunch {
                 "enforce_landlock is only supported on Linux",
             ));
         }
-        let spec = launch
-            .stack
-            .protocol_launch_spec(&state.config, read_only)
-            .map_err(HostError::operation)?;
-        let program_path = launch_program(&spec.program, launch.cwd);
+        let program_path = launch_program(&spec.program, cwd);
         if program_path.components().count() > 1 && !program_path.is_file() {
             return Err(HostError::operation(format!(
                 "engine executable not found: {}",
@@ -148,26 +269,6 @@ impl ProtocolLaunch {
                 .iter()
                 .map(|key| (key.into(), None)),
         );
-        identity_env.insert("ANULUS_EXECUTION_CWD".into(), path_value(launch.cwd)?);
-        identity_env.insert(
-            "ANULUS_MCP_PROGRAM".into(),
-            path_value(&state.options.mcp_program)?,
-        );
-        let secret_token = identity_env.get("ANULUS_SESSION_TOKEN").cloned();
-        let mut error_secrets = BTreeSet::new();
-        for value in identity_env.values() {
-            super::remember_secret(&mut error_secrets, value);
-        }
-        let mcp = McpServer::Stdio {
-            name: "anulus".into(),
-            command: state.options.mcp_program.clone(),
-            args: vec!["mcp".into()],
-            env: identity_env
-                .into_iter()
-                .map(|(key, value)| (key.into(), value.into()))
-                .collect(),
-            auto_approve: true,
-        };
         let command = crate::config::apply_proxy_to_protocol_with_inherited(
             program_path,
             spec.args.into_iter().map(OsString::from).collect(),
@@ -186,11 +287,6 @@ impl ProtocolLaunch {
         let error_filter = RuntimeOutputFilter {
             secrets: RwLock::new(error_secrets),
         };
-        let permission_mode = launch
-            .permission_mode
-            .or(engine.protocol_permission_mode)
-            .unwrap_or_default()
-            .into();
         let access_scope = if read_only {
             AccessScope::ReadOnly
         } else {
@@ -198,29 +294,15 @@ impl ProtocolLaunch {
         };
         let mut codex_approval_policy = engine.codex_approval_policy.clone();
         if adapter == Adapter::Codex
-            && launch.permission_mode == Some(ProtocolPermissionMode::Interactive)
+            && clear_never_approval
             && codex_approval_policy.as_deref() == Some("never")
         {
             codex_approval_policy = None;
         }
-        let writable_roots = launch
-            .job
-            .filter(|job| job.role != Role::L2Handoff)
-            .map(|job| {
-                let report = dispatch::result_path(job.role, &job.paths);
-                vec![
-                    report
-                        .parent()
-                        .expect("resolved report has a parent")
-                        .into(),
-                    job.paths.evidence.clone(),
-                ]
-            })
-            .unwrap_or_default();
         let mut codex_extra_config = BTreeMap::new();
         if adapter == Adapter::Codex {
             let mut projects = serde_json::Map::new();
-            projects.insert(path_value(launch.cwd)?, json!({"trust_level":"trusted"}));
+            projects.insert(path_value(cwd)?, json!({"trust_level":"trusted"}));
             codex_extra_config.insert("projects".into(), Value::Object(projects));
         }
         Ok(Self {
@@ -229,21 +311,21 @@ impl ProtocolLaunch {
                 adapter,
                 command: command.program,
                 args: command.args,
-                cwd: launch.cwd.into(),
+                cwd: cwd.into(),
                 env: command.env,
                 proxy: anulus_agent::ProxyPolicy::Follow,
                 home_mode: anulus_agent::HomeMode::Native,
                 permission_mode,
                 access_scope,
                 writable_roots,
-                mcp: vec![mcp],
-                model: launch.stack.model.clone(),
-                thought_level: launch.stack.thought_level.clone(),
+                mcp,
+                model,
+                thought_level,
                 codex_sandbox: engine.codex_sandbox.clone(),
                 codex_approval_policy,
                 codex_extra_config,
             },
-            external_id: launch.external_id.cloned(),
+            external_id,
             initial_prompt,
             home_mode: state.config.effective_home_mode(engine_id),
             isolate_omp: adapter == Adapter::Acp
@@ -703,6 +785,11 @@ pub(super) struct HistorySession {
     pub id: String,
 }
 
+pub(super) struct CatalogRecorder {
+    pub engine: String,
+    pub store: Arc<EngineCatalogStore>,
+}
+
 impl HistorySession {
     fn record(
         &self,
@@ -748,6 +835,7 @@ impl ProtocolSession {
         runtime: Arc<AgentRuntime>,
         mut launch: ProtocolLaunch,
         history: Option<HistorySession>,
+        catalog: Option<CatalogRecorder>,
         output_filter: Arc<RuntimeOutputFilter>,
     ) -> Result<Self> {
         let permission_mode = launch.config.permission_mode;
@@ -799,7 +887,13 @@ impl ProtocolSession {
                     }
                 };
                 match runtime.start_background(launch.config, launch.external_id) {
-                    Ok(handle) => run_session(handle, &commands, &shared, history.as_ref()),
+                    Ok(handle) => run_session(
+                        handle,
+                        &commands,
+                        &shared,
+                        history.as_ref(),
+                        catalog.as_ref(),
+                    ),
                     Err(error) => fail_start(&shared, history.as_ref(), error),
                 }
                 drop(paths);
@@ -1106,6 +1200,7 @@ fn drain_handle_events(
     handle: &SessionHandle,
     view: &Mutex<SessionView>,
     history: Option<&HistorySession>,
+    catalog: Option<&CatalogRecorder>,
     active: &mut Option<TurnId>,
     usage: &mut UsageAccumulator,
 ) -> bool {
@@ -1137,7 +1232,9 @@ fn drain_handle_events(
         let event = HostSessionEvent::Agent(event);
         let history_event = view.lock().unwrap().redact(event.clone());
         record_history(view, history, &history_event);
-        let mut view = view.lock().unwrap();
+        let view_mutex = view;
+        let mut view = view_mutex.lock().unwrap();
+        let mut catalog_update: Option<(SessionControls, Arc<RuntimeOutputFilter>)> = None;
         if let HostSessionEvent::Agent(event) = &event {
             match event {
                 AgentEvent::Ready {
@@ -1153,6 +1250,9 @@ fn drain_handle_events(
                         .map(|model| model.0.clone());
                     view.session_confirmed_model = view.observed.model.clone();
                     view.controls = handle.controls();
+                    if catalog.is_some() && !view.controls.models.is_empty() {
+                        catalog_update = Some((view.controls.clone(), view.output_filter.clone()));
+                    }
                     let mut replay = handle.replayed_entries();
                     for entry in &mut replay {
                         view.output_filter.scrub(&mut entry.id);
@@ -1198,6 +1298,9 @@ fn drain_handle_events(
                             .clone_from(&controls.current_model_id);
                     }
                     view.controls.clone_from(controls);
+                    if catalog.is_some() && !controls.models.is_empty() {
+                        catalog_update = Some((controls.clone(), view.output_filter.clone()));
+                    }
                 }
                 AgentEvent::ApprovalRequested(request) => {
                     view.approvals.insert(request.id);
@@ -1242,6 +1345,13 @@ fn drain_handle_events(
                 _ => {}
             }
         }
+        if let (Some(recorder), Some((controls, filter))) = (catalog, catalog_update) {
+            drop(view);
+            let _ = recorder
+                .store
+                .record_if_changed(&recorder.engine, &controls, &filter);
+            view = view_mutex.lock().unwrap();
+        }
         view.publish(event);
     }
 }
@@ -1251,13 +1361,14 @@ fn run_session(
     commands: &Receiver<Control>,
     view: &Mutex<SessionView>,
     history: Option<&HistorySession>,
+    catalog: Option<&CatalogRecorder>,
 ) {
     let mut active = None;
     let mut usage = UsageAccumulator::default();
     let mut command = None;
     let mut closing = false;
     loop {
-        if drain_handle_events(&handle, view, history, &mut active, &mut usage) {
+        if drain_handle_events(&handle, view, history, catalog, &mut active, &mut usage) {
             return;
         }
         {
@@ -1286,8 +1397,14 @@ fn run_session(
                         SessionChange::ThoughtLevel(level) => handle.set_thought_level(level),
                         SessionChange::PermissionMode(mode) => handle.set_permission_mode(mode),
                     };
-                    let exited =
-                        drain_handle_events(&handle, view, history, &mut active, &mut usage);
+                    let exited = drain_handle_events(
+                        &handle,
+                        view,
+                        history,
+                        catalog,
+                        &mut active,
+                        &mut usage,
+                    );
                     {
                         let mut view = view.lock().unwrap();
                         view.interrupt_control = None;
@@ -1387,6 +1504,149 @@ fn run_session(
                     },
                 );
                 return;
+            }
+        }
+    }
+}
+
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_POLL: Duration = Duration::from_millis(25);
+const PROBE_AGGREGATE_WINDOW: Duration = Duration::from_millis(150);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_probe(
+    engine_id: &str,
+    launch: &mut ProtocolLaunch,
+    agent_runtime: Arc<AgentRuntime>,
+    output_filter: Arc<RuntimeOutputFilter>,
+    catalog: Arc<EngineCatalogStore>,
+    stopping: &AtomicBool,
+    shutdown_requested: &AtomicBool,
+    timeout: Duration,
+) -> Result<EngineCatalogEntry> {
+    let isolated_paths = launch.prepare().map_err(HostError::operation)?;
+    let redact_err = |mut error: RuntimeError| {
+        launch.error_filter.redact_error(&mut error);
+        output_filter.redact_error(&mut error);
+        HostError::operation(error)
+    };
+    let handle = agent_runtime
+        .start_background(launch.config.clone(), None)
+        .map_err(redact_err)?;
+    let result = collect_probe_controls(
+        engine_id,
+        &handle,
+        launch,
+        &output_filter,
+        stopping,
+        shutdown_requested,
+        timeout,
+    );
+    let _ = handle.close();
+    drop(isolated_paths);
+    let controls = result?;
+    catalog
+        .record(engine_id, &controls, &output_filter)?
+        .ok_or_else(|| {
+            HostError::operation(
+                output_filter.text(format!("engine {engine_id} reported no models")),
+            )
+        })
+}
+
+fn collect_probe_controls(
+    engine_id: &str,
+    handle: &SessionHandle,
+    launch: &ProtocolLaunch,
+    output_filter: &RuntimeOutputFilter,
+    stopping: &AtomicBool,
+    shutdown_requested: &AtomicBool,
+    timeout: Duration,
+) -> Result<SessionControls> {
+    let deadline = Instant::now() + timeout;
+    let mut aggregate_deadline: Option<Instant> = None;
+    let mut captured: Option<SessionControls> = None;
+    let mut last_error: Option<String> = None;
+    let events = handle.events();
+
+    loop {
+        if stopping.load(Ordering::Acquire) || shutdown_requested.load(Ordering::Acquire) {
+            return Err(HostError::operation(
+                output_filter.text("engine catalog probe cancelled".into()),
+            ));
+        }
+        let now = Instant::now();
+        if let Some(agg) = aggregate_deadline
+            && now >= agg
+        {
+            return captured.ok_or_else(|| {
+                HostError::operation(
+                    output_filter.text(format!("engine {engine_id} reported no models")),
+                )
+            });
+        }
+        if now >= deadline {
+            if let Some(controls) = captured {
+                return Ok(controls);
+            }
+            return Err(HostError::operation(output_filter.text(format!(
+                "timed out waiting for model catalog from engine {engine_id}"
+            ))));
+        }
+        let wait = aggregate_deadline
+            .map_or(deadline, |agg| agg.min(deadline))
+            .saturating_duration_since(now)
+            .min(PROBE_POLL);
+        match events.recv_timeout(wait) {
+            Ok(AgentEvent::Ready { .. }) => {
+                let controls = handle.controls();
+                if !controls.models.is_empty() {
+                    return Ok(controls);
+                }
+            }
+            Ok(AgentEvent::ControlsUpdated(controls)) => {
+                if !controls.models.is_empty() {
+                    let grew = captured
+                        .as_ref()
+                        .is_none_or(|prev| controls.models.len() > prev.models.len());
+                    captured = Some(controls);
+                    if grew {
+                        aggregate_deadline =
+                            Some((Instant::now() + PROBE_AGGREGATE_WINDOW).min(deadline));
+                    }
+                }
+            }
+            Ok(AgentEvent::Error(mut error)) => {
+                launch.error_filter.redact_error(&mut error);
+                output_filter.redact_error(&mut error);
+                let message = error.to_string();
+                if captured.is_none() {
+                    return Err(HostError::operation(output_filter.text(message)));
+                }
+                last_error = Some(message);
+            }
+            Ok(AgentEvent::Exited(exit)) => {
+                if let Some(controls) = captured {
+                    return Ok(controls);
+                }
+                let message = last_error.unwrap_or_else(|| {
+                    format!(
+                        "engine {engine_id} exited before reporting models (code: {:?}, signal: {:?})",
+                        exit.code, exit.signal
+                    )
+                });
+                return Err(HostError::operation(output_filter.text(message)));
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(controls) = captured {
+                    return Ok(controls);
+                }
+                let message = last_error.unwrap_or_else(|| {
+                    format!("engine {engine_id} disconnected before reporting models")
+                });
+                return Err(HostError::operation(output_filter.text(message)));
             }
         }
     }
@@ -1724,7 +1984,7 @@ mod tests {
             error_filter: RuntimeOutputFilter::default(),
             path_env: None,
         };
-        ProtocolSession::spawn(runtime, launch, None, Arc::default()).unwrap()
+        ProtocolSession::spawn(runtime, launch, None, None, Arc::default()).unwrap()
     }
 
     #[test]

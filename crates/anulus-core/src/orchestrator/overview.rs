@@ -136,6 +136,80 @@ impl AnulusHost {
         self.state.lock().unwrap().config.engines.clone()
     }
 
+    /// Return cached model/thought catalogs for currently configured engines, sorted by engine ID.
+    pub fn cached_engine_catalog(&self) -> Vec<EngineCatalogEntry> {
+        let (engines, filter) = {
+            let state = self.state.lock().unwrap();
+            let engines: BTreeSet<String> = state.config.engines.keys().cloned().collect();
+            (engines, state.output_filter.clone())
+        };
+        self.catalog
+            .list(&filter)
+            .into_iter()
+            .filter(|entry| engines.contains(&entry.engine))
+            .collect()
+    }
+
+    /// Explicitly probe an engine's available models and thought levels via its official protocol.
+    ///
+    /// Runs in an isolated auto-cleaned temporary directory with zero MCP servers, zero prompts,
+    /// zero history records, and without holding the host state mutex.
+    pub fn probe_engine_catalog(&self, engine_id: &str) -> Result<EngineCatalogEntry> {
+        self.probe_engine_catalog_with_timeout(engine_id, structured::PROBE_TIMEOUT)
+    }
+
+    #[doc(hidden)]
+    pub fn probe_engine_catalog_with_timeout(
+        &self,
+        engine_id: &str,
+        timeout: Duration,
+    ) -> Result<EngineCatalogEntry> {
+        if self.stopping.load(Ordering::Acquire) || self.shutdown_requested.load(Ordering::Acquire)
+        {
+            return Err(HostError::operation("host is shutting down"));
+        }
+        let temp_cwd = tempfile::Builder::new()
+            .prefix("anulus-probe-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .map_err(HostError::operation)?;
+        let (mut launch, agent_runtime, output_filter) = {
+            let state = self.state.lock().unwrap();
+            let engine = state
+                .config
+                .engines
+                .get(engine_id)
+                .ok_or_else(|| HostError::invalid(format!("unknown engine: {engine_id}")))?;
+            let proxy = resolve_proxy_plan(
+                &state.config.proxy,
+                engine_id,
+                None,
+                None,
+                engine.default_family.as_deref(),
+                &ProxyOverride::FollowRules,
+            )
+            .map_err(HostError::operation)?;
+            let launch = ProtocolLaunch::for_probe(&state, engine_id, temp_cwd.path(), &proxy)?;
+            (
+                launch,
+                state.agent_runtime.clone(),
+                state.output_filter.clone(),
+            )
+        };
+        let entry = structured::run_probe(
+            engine_id,
+            &mut launch,
+            agent_runtime,
+            output_filter,
+            self.catalog.clone(),
+            &self.stopping,
+            &self.shutdown_requested,
+            timeout,
+        );
+        drop(temp_cwd);
+        entry
+    }
+
     pub fn update_engines(
         &self,
         engines: BTreeMap<String, crate::config::EngineConfig>,

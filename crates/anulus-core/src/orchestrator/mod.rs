@@ -15,14 +15,14 @@ pub use overview::{
 pub use receipts::UndeliveredReceipt;
 use receipts::{AckReceipt, ReceiptCaller, ReceiptStore};
 pub use status::read_configured_ledgers;
-use structured::{HistorySession, ProtocolLaunch, ProtocolSession, SessionChange};
+use structured::{CatalogRecorder, HistorySession, ProtocolLaunch, ProtocolSession, SessionChange};
 pub use structured::{
     HostSessionEvent, ProtocolSessionOverview, QueuedUserTurn, SessionExit, TurnOrigin,
 };
 
 use crate::{
-    Config, GuardrailError, HistorySessionStatus, ProtocolPermissionMode, Role,
-    SessionHistoryEntry,
+    Config, EngineCatalogEntry, EngineCatalogStore, GuardrailError, HistorySessionStatus,
+    ProtocolPermissionMode, Role, SessionHistoryEntry,
     bus::{Bus, Credentials, Identity, Registry, random_hex, unauthorized},
     config::{ProxyOverride, TaskPaths, resolve_proxy_plan},
     engines::{Observability, build_session_prompt},
@@ -429,8 +429,10 @@ pub struct AnulusHost {
     bus: Option<Bus>,
     state: Arc<Mutex<State>>,
     stopping: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
     supervisor: Option<JoinHandle<()>>,
     history: Option<Arc<HistoryStore>>,
+    catalog: Arc<EngineCatalogStore>,
 }
 
 impl AnulusHost {
@@ -473,6 +475,7 @@ impl AnulusHost {
             .map(HistoryStore::open)
             .transpose()?
             .map(Arc::new);
+        let catalog = Arc::new(EngineCatalogStore::open(data_dir.as_deref()));
         let receipts = ReceiptStore::open(data_dir.as_deref())?;
         let registry = Arc::new(Registry::default());
         let output_filter = Arc::new(RuntimeOutputFilter::default());
@@ -490,6 +493,7 @@ impl AnulusHost {
             protocols: BTreeMap::new(),
             agent_runtime: Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts)),
             history: history.clone(),
+            catalog: catalog.clone(),
             discarded_protocols: Vec::new(),
             pending_outcomes: BTreeMap::new(),
             waiting_handoff_turns: BTreeMap::new(),
@@ -514,6 +518,7 @@ impl AnulusHost {
         .map_err(HostError::operation)?;
         state.lock().unwrap().bus_address = bus.address();
         let stopping = Arc::new(AtomicBool::new(false));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
         let stop_signal = stopping.clone();
         let managed = state.clone();
         let supervisor = thread::Builder::new()
@@ -539,8 +544,10 @@ impl AnulusHost {
             bus: Some(bus),
             state,
             stopping,
+            shutdown_requested,
             supervisor: Some(supervisor),
             history,
+            catalog,
         })
     }
 
@@ -851,6 +858,7 @@ impl AnulusHost {
 
     /// Interrupt session work before a caller joins the host's workers.
     pub fn request_session_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
         for session in self.state.lock().unwrap().protocols.values() {
             session.close(true);
         }
@@ -865,6 +873,7 @@ impl Drop for AnulusHost {
     fn drop(&mut self) {
         drop(self.bus.take());
         self.stopping.store(true, Ordering::Release);
+        self.shutdown_requested.store(true, Ordering::Release);
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.thread().unpark();
             let _ = supervisor.join();
@@ -1004,6 +1013,7 @@ struct State {
     protocols: BTreeMap<String, ProtocolSession>,
     agent_runtime: Arc<anulus_agent::AgentRuntime>,
     history: Option<Arc<HistoryStore>>,
+    catalog: Arc<EngineCatalogStore>,
     discarded_protocols: Vec<ProtocolSession>,
     pending_outcomes: BTreeMap<String, JobResult>,
     waiting_handoff_turns: BTreeMap<String, structured::SessionFeedback>,
@@ -1173,10 +1183,15 @@ impl State {
             id: id.into(),
         });
         let protocol_kind = protocol_launch.kind;
+        let catalog_recorder = Some(CatalogRecorder {
+            engine: stack.engine.clone(),
+            store: self.catalog.clone(),
+        });
         let protocol = ProtocolSession::spawn(
             self.agent_runtime.clone(),
             protocol_launch,
             history_recorder,
+            catalog_recorder,
             self.output_filter.clone(),
         )?;
         if let Some(history) = &self.history
