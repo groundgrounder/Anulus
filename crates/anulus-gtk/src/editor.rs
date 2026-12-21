@@ -1898,7 +1898,7 @@ pub fn file_icon_name(path: &Path, is_dir: bool) -> &'static str {
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" => {
             "image-x-generic-symbolic"
         }
-        "pdf" => "application-pdf-symbolic",
+        "pdf" => "x-office-document-symbolic",
         "zip" | "gz" | "tar" | "7z" | "rar" => "package-x-generic-symbolic",
         "mp4" | "mkv" | "mov" | "webm" => "video-x-generic-symbolic",
         "mp3" | "wav" | "ogg" | "flac" => "audio-x-generic-symbolic",
@@ -2108,13 +2108,14 @@ pub fn launch_external(command: Option<&[String]>, path: &Path) -> io::Result<bo
 mod anl_lnx_07_tests {
     use super::*;
 
-    fn wait_for(mut ready: impl FnMut() -> bool) {
+    fn wait_for(mut ready: impl FnMut() -> bool, path: &Path) {
         let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !ready() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "editor did not finish opening file"
+                "editor did not finish opening {}",
+                path.display()
             );
             context.iteration(false);
             std::thread::sleep(Duration::from_millis(5));
@@ -2195,19 +2196,30 @@ mod anl_lnx_07_tests {
         editor.initialize_root(root.clone());
 
         let open = |path: &Path, line, page: &str| {
+            let was_open = editor.test_document_path().as_deref() == Some(path);
             editor.open(Location {
                 path: path.to_owned(),
                 line,
                 col: None,
             });
-            wait_for(|| {
-                editor.test_document_path().as_deref() == Some(path)
-                    && editor.mode_stack.visible_child_name().as_deref() == Some(page)
-                    || window.visible_dialog().is_some()
-            });
+            wait_for(
+                || {
+                    (editor.test_document_path().as_deref() == Some(path)
+                        && (!was_open
+                            || editor.mode_stack.visible_child_name().as_deref() == Some(page)))
+                        || window.visible_dialog().is_some()
+                },
+                path,
+            );
             assert!(
                 window.visible_dialog().is_none(),
                 "unexpected alert opening {}",
+                path.display()
+            );
+            assert_eq!(
+                editor.mode_stack.visible_child_name().as_deref(),
+                Some(page),
+                "{}",
                 path.display()
             );
         };
@@ -2340,11 +2352,11 @@ mod anl_lnx_07_tests {
         }
         for path in [root.join("missing.txt"), root] {
             editor.open(Location {
-                path,
+                path: path.clone(),
                 line: None,
                 col: None,
             });
-            wait_for(|| window.visible_dialog().is_some());
+            wait_for(|| window.visible_dialog().is_some(), &path);
             let dialog = window
                 .visible_dialog()
                 .unwrap()
@@ -2390,7 +2402,7 @@ mod anl_lnx_07_tests {
         );
         assert_eq!(
             file_icon_name(Path::new("document.pdf"), false),
-            "application-pdf-symbolic"
+            "x-office-document-symbolic"
         );
         assert_eq!(
             file_icon_name(Path::new("archive.zip"), false),

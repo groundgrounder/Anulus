@@ -15,6 +15,11 @@
       ] ++ fonts;
       dataDirs = with pkgs;
         "${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:${adwaita-icon-theme}/share:${hicolor-icon-theme}/share";
+      pixbufLoaders = with pkgs; runCommand "anulus-pixbuf-loaders.cache" { } ''
+        # librsvg's cache already includes the default GdkPixbuf loaders.
+        cat ${lib.getLib librsvg}/${gdk-pixbuf.binaryDir}/loaders.cache \
+          ${webp-pixbuf-loader}/${gdk-pixbuf.binaryDir}/webp-loaders.cache > "$out"
+      '';
       package = name: binary: extra: pkgs.rustPlatform.buildRustPackage ({
         pname = name;
         version = "0.1.0";
@@ -40,6 +45,7 @@
           export XDG_DATA_DIRS="${dataDirs}:''${XDG_DATA_DIRS:-/usr/share}"
           export ANULUS_TEST_DATA_DIRS="${dataDirs}"
           export FONTCONFIG_FILE="${fontsConf}"
+          export GDK_PIXBUF_MODULE_FILE="${pixbufLoaders}"
         '';
       };
       packages.${system} = rec {
@@ -56,6 +62,7 @@
           nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 makeShellWrapper ];
           buildInputs = desktop;
           nativeCheckInputs = with pkgs; [ xvfb xvfb-run dbus git ];
+          env.GDK_PIXBUF_MODULE_FILE = "${pixbufLoaders}";
           dontWrapGApps = true;
           preCheck = ''
             export ANULUS_TEST_DATA_DIRS="${dataDirs}"
