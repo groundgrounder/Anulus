@@ -115,34 +115,55 @@ pub fn desktop_proxy_from_gsettings_values(
     })
 }
 
+fn lookup_fixed_path_schema(
+    source: &gio::SettingsSchemaSource,
+    schema_id: &str,
+) -> Option<gio::SettingsSchema> {
+    let schema = source.lookup(schema_id, true)?;
+    schema
+        .path()
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && p.starts_with('/') && p.ends_with('/'))
+        .then_some(schema)
+}
+
 fn read_gsettings_endpoint(
     source: &gio::SettingsSchemaSource,
     schema_id: &str,
+    backend: Option<&gio::SettingsBackend>,
 ) -> Option<(String, i32)> {
-    let schema = source.lookup(schema_id, true)?;
-    if !schema.has_key("host") || !schema.has_key("port") {
+    let schema = lookup_fixed_path_schema(source, schema_id)?;
+    if !schema.has_key("host")
+        || !schema.has_key("port")
+        || schema.key("host").value_type().as_str() != "s"
+        || schema.key("port").value_type().as_str() != "i"
+    {
         return None;
     }
-    let settings = gio::Settings::new(schema_id);
+    let settings = gio::Settings::new_full(&schema, backend, None);
     Some((settings.string("host").to_string(), settings.int("port")))
 }
 
-pub fn read_gnome_gsettings_proxy() -> Option<DesktopProxyConfig> {
-    let source = gio::SettingsSchemaSource::default()?;
-    let root_schema = source.lookup("org.gnome.system.proxy", true)?;
-    if !root_schema.has_key("mode") {
+fn read_gnome_gsettings_proxy_from_source_with_backend(
+    source: &gio::SettingsSchemaSource,
+    backend: Option<&gio::SettingsBackend>,
+) -> Option<DesktopProxyConfig> {
+    let root_schema = lookup_fixed_path_schema(source, "org.gnome.system.proxy")?;
+    if !root_schema.has_key("mode") || root_schema.key("mode").value_type().as_str() != "s" {
         return None;
     }
-    let root = gio::Settings::new("org.gnome.system.proxy");
+    let root = gio::Settings::new_full(&root_schema, backend, None);
     let mode = root.string("mode").to_string();
     if !mode.trim().eq_ignore_ascii_case("manual") {
         return None;
     }
-    let http = read_gsettings_endpoint(&source, "org.gnome.system.proxy.http");
-    let https = read_gsettings_endpoint(&source, "org.gnome.system.proxy.https");
-    let socks = read_gsettings_endpoint(&source, "org.gnome.system.proxy.socks");
-    let ftp = read_gsettings_endpoint(&source, "org.gnome.system.proxy.ftp");
-    let ignore_hosts = if root_schema.has_key("ignore-hosts") {
+    let http = read_gsettings_endpoint(source, "org.gnome.system.proxy.http", backend);
+    let https = read_gsettings_endpoint(source, "org.gnome.system.proxy.https", backend);
+    let socks = read_gsettings_endpoint(source, "org.gnome.system.proxy.socks", backend);
+    let ftp = read_gsettings_endpoint(source, "org.gnome.system.proxy.ftp", backend);
+    let ignore_hosts = if root_schema.has_key("ignore-hosts")
+        && root_schema.key("ignore-hosts").value_type().as_str() == "as"
+    {
         root.strv("ignore-hosts")
             .iter()
             .map(|item| item.to_string())
@@ -158,6 +179,25 @@ pub fn read_gnome_gsettings_proxy() -> Option<DesktopProxyConfig> {
         ftp.as_ref().map(|(h, p)| (h.as_str(), *p)),
         &ignore_hosts,
     )
+}
+
+pub fn read_gnome_gsettings_proxy_from_source(
+    source: &gio::SettingsSchemaSource,
+) -> Option<DesktopProxyConfig> {
+    read_gnome_gsettings_proxy_from_source_with_backend(source, None)
+}
+
+#[cfg(test)]
+pub fn read_gnome_gsettings_proxy_from_source_with_memory_backend(
+    source: &gio::SettingsSchemaSource,
+) -> Option<DesktopProxyConfig> {
+    let backend = gio::memory_settings_backend_new();
+    read_gnome_gsettings_proxy_from_source_with_backend(source, Some(&backend))
+}
+
+pub fn read_gnome_gsettings_proxy() -> Option<DesktopProxyConfig> {
+    let source = gio::SettingsSchemaSource::default()?;
+    read_gnome_gsettings_proxy_from_source(&source)
 }
 
 fn parse_kioslaverc_endpoint(raw: &str, default_scheme: &str) -> Option<String> {
@@ -281,21 +321,17 @@ pub fn parse_kioslaverc_proxy(content: &str) -> Option<DesktopProxyConfig> {
         }
     }
 
-    if proxy_type != Some(1) {
+    if proxy_type != Some(1) || reversed_exception {
         return None;
     }
-    let ignore_hosts = if reversed_exception {
-        Vec::new()
-    } else {
-        no_proxy
-            .into_iter()
-            .flat_map(|list| {
-                list.split(',')
-                    .filter_map(|part| clean_value(Some(part)))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    };
+    let ignore_hosts = no_proxy
+        .into_iter()
+        .flat_map(|list| {
+            list.split(',')
+                .filter_map(|part| clean_value(Some(part)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     Some(DesktopProxyConfig {
         http,
         https,
@@ -383,9 +419,10 @@ pub fn parse_login_env_output(text: &str) -> LoginEnvSnapshot {
         return snapshot;
     };
     let after_begin = &text[begin_idx + LOGIN_ENV_BEGIN.len()..];
-    let body = after_begin
-        .find(LOGIN_ENV_END)
-        .map_or(after_begin, |end_idx| &after_begin[..end_idx]);
+    let Some(end_idx) = after_begin.find(LOGIN_ENV_END) else {
+        return snapshot;
+    };
+    let body = &after_begin[..end_idx];
     let fields: Vec<&str> = if body.contains('\0') {
         body.split('\0').collect()
     } else {
