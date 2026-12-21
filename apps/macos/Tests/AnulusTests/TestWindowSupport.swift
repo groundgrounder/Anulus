@@ -265,6 +265,7 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     }
 
     override func busAddress() throws -> String { "" }
+    override func cachedEngineCatalog() throws -> [EngineCatalogEntryInfo] { [] }
     override func cancelQueuedTurn(sessionId: String, queuedId: UInt64) throws -> String? { nil }
     override func cancelTurn(sessionId: String) throws {}
     override func choices() throws -> HostChoicesInfo { HostChoicesInfo(profiles: [], engines: []) }
@@ -290,6 +291,9 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
         throw AnulusFfiError.Operation(message: "stub")
     }
     override func overview() throws -> HostOverviewInfo { AppStore.emptyOverview }
+    override func probeEngineCatalog(engine: String) throws -> EngineCatalogEntryInfo {
+        throw AnulusFfiError.Operation(message: "stub")
+    }
     override func recordHumanEvent(
         workspace: String,
         taskId: String,

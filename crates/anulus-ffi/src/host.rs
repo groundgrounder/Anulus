@@ -1,9 +1,10 @@
 use crate::{
-    AnulusFfiError, EngineConfigEntryInfo, EventKindInfo, HostOverviewInfo, ObservabilityInfo,
-    PermissionModeInfo, ProfileConfigEntryInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo,
-    RoleInfo, RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo,
-    SessionEventStream, SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo,
-    WorkspacesConfigInfo, models::brief_version, scrub::scrub_json, settings::load_config, stats,
+    AnulusFfiError, EngineCatalogEntryInfo, EngineConfigEntryInfo, EventKindInfo, HostOverviewInfo,
+    ObservabilityInfo, PermissionModeInfo, ProfileConfigEntryInfo, ProtocolSessionOverviewInfo,
+    ReplayedEntryInfo, RoleInfo, RuntimeSettingsInfo, RuntimeSettingsUpdateInput,
+    SessionControlsInfo, SessionEventStream, SessionHistoryEntryInfo, StatsFilterInput,
+    StatsFormat, StatsReportInfo, WorkspacesConfigInfo, models::brief_version, scrub::scrub_json,
+    settings::load_config, stats,
 };
 use anulus_core::{
     AnulusHost, StackCandidate, StatsReport,
@@ -515,6 +516,29 @@ impl AnulusHostHandle {
                 .into_iter()
                 .map(Into::into)
                 .collect())
+        })
+    }
+
+    pub fn cached_engine_catalog(&self) -> Result<Vec<EngineCatalogEntryInfo>, AnulusFfiError> {
+        self.with_open(|open| {
+            Ok(open
+                .host
+                .cached_engine_catalog()
+                .into_iter()
+                .map(|entry| EngineCatalogEntryInfo::from_core(entry, &open.filter))
+                .collect())
+        })
+    }
+
+    pub fn probe_engine_catalog(
+        &self,
+        engine: String,
+    ) -> Result<EngineCatalogEntryInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .probe_engine_catalog(&engine)
+                .map(|entry| EngineCatalogEntryInfo::from_core(entry, &open.filter))
+                .map_err(|error| open.error(error))
         })
     }
 

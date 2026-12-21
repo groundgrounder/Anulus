@@ -1119,3 +1119,92 @@ old = [{engine = "review"}]"#,
     assert_eq!(fs::read_to_string(&path).unwrap(), external);
     assert_eq!(host.configured_profiles().unwrap(), saved_profiles);
 }
+
+#[test]
+fn engine_catalog_round_trips_probes_scrubs_and_persists_across_reopen() {
+    let fixture = Fixture::new();
+    let probe_peer = fixture.root.join("mock_probe.py");
+    fs::write(
+        &probe_peer,
+        r#"
+import json, sys
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}}}}), flush=True)
+    elif method == "session/new":
+        assert req["params"]["mcpServers"] == []
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {
+            "sessionId": "probe-1",
+            "models": {"currentModelId": "sample-v2"},
+            "configOptions": [
+                {"id": "model", "category": "model", "currentValue": "sample-v2", "options": [
+                    {"value": "sample-v2", "name": "sample-v2"},
+                    {"value": "sample-pro", "name": "sample-pro"}
+                ]},
+                {"id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": [
+                    {"value": "medium", "name": "medium"},
+                    {"value": "high", "name": "high"}
+                ]}
+            ]
+        }}), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}), flush=True)
+"#,
+    )
+    .unwrap();
+    let config_path = fixture.root.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap()
+        + &format!(
+            r#"
+[engines.probe]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {probe_peer:?}]
+enforce_landlock = false
+
+[engines.probe.protocol_env]
+EXAMPLE_API_KEY = "{ENGINE_VALUE}"
+EXAMPLE_MODEL_TOKEN = "sample-v2"
+"#
+        );
+    fs::write(&config_path, config).unwrap();
+    let host = fixture.host();
+    assert!(host.cached_engine_catalog().unwrap().is_empty());
+
+    assert!(matches!(
+        host.probe_engine_catalog("missing".into()),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+
+    let probed = host.probe_engine_catalog("probe".into()).unwrap();
+    assert_eq!(probed.engine, "probe");
+    assert!(probed.updated_at_ms > 0);
+    assert!(
+        probed
+            .models
+            .iter()
+            .any(|model| model.id == "[redacted]" && model.name == "[redacted]")
+    );
+    assert!(
+        probed
+            .models
+            .iter()
+            .any(|model| model.id == "sample-pro" && model.name == "sample-pro")
+    );
+    assert!(!probed.thought_levels.is_empty());
+    let debug = format!("{probed:?}");
+    for secret in [ENGINE_VALUE, PROXY_URL, "offline-proxy-secret", "sample-v2"] {
+        assert!(!debug.contains(secret), "catalog leaked {secret}");
+    }
+    assert!(host.list_session_history(None).unwrap().is_empty());
+    assert_eq!(host.cached_engine_catalog().unwrap(), vec![probed.clone()]);
+    host.close_host();
+
+    let reopened = fixture.host();
+    assert_eq!(reopened.cached_engine_catalog().unwrap(), vec![probed]);
+    reopened.close_host();
+}

@@ -1,8 +1,9 @@
 use crate::{PermissionModeInfo, ProtocolKindInfo, settings::mapped_enum};
 use anulus_core::{
-    AccessMode, BatchOverview, BriefVersion, HistorySessionStatus, HostOverview, PendingDispatch,
-    ProtocolSessionOverview, QueuedUserTurn, Role, SessionExit, SessionHistoryEntry,
-    SessionOverview, TaskOverview, TurnOrigin, UndeliveredReceipt, WorkspaceOverview,
+    AccessMode, BatchOverview, BriefVersion, EngineCatalogEntry, HistorySessionStatus,
+    HostOverview, PendingDispatch, ProtocolSessionOverview, QueuedUserTurn, Role, SessionExit,
+    SessionHistoryEntry, SessionOverview, TaskOverview, TurnOrigin, UndeliveredReceipt,
+    WorkspaceOverview,
     agent::{
         ApprovalDisposition, ApprovalOptionKind, Capabilities, ModelOption, PermissionMode,
         ReplayedEntry, ReplayedEntryKind, SessionControls, SessionState,
@@ -559,6 +560,42 @@ impl ThoughtLevelOptionInfo {
             id: value.id,
             name: filter.text(value.name),
             description: value.description.map(|item| filter.text(item)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct EngineCatalogEntryInfo {
+    pub engine: String,
+    pub models: Vec<ModelOptionInfo>,
+    pub thought_levels: Vec<ThoughtLevelOptionInfo>,
+    pub updated_at_ms: i64,
+}
+
+impl EngineCatalogEntryInfo {
+    pub(crate) fn from_core(value: EngineCatalogEntry, filter: &RuntimeOutputFilter) -> Self {
+        let scrub_level = |item: ThoughtLevelOption| ThoughtLevelOptionInfo {
+            id: filter.text(item.id),
+            name: filter.text(item.name),
+            description: item.description.map(|text| filter.text(text)),
+        };
+        Self {
+            engine: filter.text(value.engine),
+            models: value
+                .models
+                .into_iter()
+                .map(|item| ModelOptionInfo {
+                    id: filter.text(item.id),
+                    name: filter.text(item.name),
+                    description: item.description.map(|text| filter.text(text)),
+                    thought_levels: item.thought_levels.into_iter().map(scrub_level).collect(),
+                    default_thought_level_id: item
+                        .default_thought_level_id
+                        .map(|text| filter.text(text)),
+                })
+                .collect(),
+            thought_levels: value.thought_levels.into_iter().map(scrub_level).collect(),
+            updated_at_ms: value.updated_at_ms,
         }
     }
 }

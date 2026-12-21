@@ -294,6 +294,81 @@ struct AnulusCoreSmokeTests {
     }
 
     @Test
+    func probesAndPersistsRedactedEngineCatalog() throws {
+        let fixture = try HostFixture()
+        let probePeer = fixture.root.appending(path: "mock_probe.py")
+        let script = """
+        import json, sys
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            req = json.loads(line)
+            method = req.get("method")
+            if method == "initialize":
+                print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}}}}), flush=True)
+            elif method == "session/new":
+                assert req["params"]["mcpServers"] == []
+                print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {
+                    "sessionId": "probe-1",
+                    "models": {"currentModelId": "sample-v2"},
+                    "configOptions": [
+                        {"id": "model", "category": "model", "currentValue": "sample-v2", "options": [
+                            {"value": "sample-v2", "name": "sample-v2"},
+                            {"value": "sample-pro", "name": "sample-pro"}
+                        ]},
+                        {"id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": [
+                            {"value": "medium", "name": "medium"},
+                            {"value": "high", "name": "high"}
+                        ]}
+                    ]
+                }}), flush=True)
+            elif method == "session/close":
+                print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}), flush=True)
+        """
+        try Data(script.utf8).write(to: probePeer)
+        let extra = """
+
+        [engines.probe]
+        program = "example-agent"
+        protocol = "acp"
+        protocol_args = ["-u", "\(probePeer.path)"]
+        enforce_landlock = false
+
+        [engines.probe.protocol_env]
+        EXAMPLE_API_KEY = "\(HostFixture.engineValue)"
+        EXAMPLE_MODEL_TOKEN = "sample-v2"
+        """
+        let configText = try String(contentsOf: fixture.config, encoding: .utf8) + extra
+        try Data(configText.utf8).write(to: fixture.config)
+
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        #expect(try host.cachedEngineCatalog().isEmpty)
+        #expect(throws: AnulusFfiError.self) {
+            try host.probeEngineCatalog(engine: "missing")
+        }
+
+        let probed = try host.probeEngineCatalog(engine: "probe")
+        #expect(probed.engine == "probe")
+        #expect(probed.updatedAtMs > 0)
+        #expect(probed.models.contains { $0.id == "[redacted]" && $0.name == "[redacted]" })
+        #expect(probed.models.contains { $0.id == "sample-pro" && $0.name == "sample-pro" })
+        #expect(!probed.thoughtLevels.isEmpty)
+        let description = String(describing: probed)
+        for secret in [HostFixture.engineValue, HostFixture.proxyURL, "fixture-proxy-secret", "sample-v2"] {
+            #expect(!description.contains(secret))
+        }
+        #expect(try host.listSessionHistory(workspace: nil).isEmpty)
+        #expect(try host.cachedEngineCatalog() == [probed])
+        host.closeHost()
+
+        let reopened = try fixture.open()
+        defer { reopened.closeHost() }
+        #expect(try reopened.cachedEngineCatalog() == [probed])
+    }
+
+    @Test
     func exposesRedactedUndeliveredReceiptAndDismissesIt() throws {
         let fixture = try HostFixture()
         let host = try fixture.open()
@@ -547,6 +622,17 @@ struct AnulusCoreSmokeTests {
             return try #require(sessions.first { $0.jobId == job.jobId })
         }
 
+        func finishStartTurn(in sessionId: String) throws {
+            let command = fixture.root.appending(path: "credentials/\(sessionId).command")
+            try Data("FINISH".utf8).write(to: command, options: .atomic)
+            let deadline = ContinuousClock.now + .seconds(8)
+            while FileManager.default.fileExists(atPath: command.path) && ContinuousClock.now < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            try #require(!FileManager.default.fileExists(atPath: command.path))
+            try fixture.waitForState(.ready, host: host, session: sessionId)
+        }
+
         let cases: [(PermissionModeInfo, String, AccessModeInfo)] = [
             (.autoApprove, "write", .write),
             (.interactive, "write", .write),
@@ -568,7 +654,7 @@ struct AnulusCoreSmokeTests {
             #expect(child.protocol.accessMode == expectedAccess)
             #expect(!child.protocol.permissionLocked)
             if expectedAccess == .readOnly {
-                try fixture.waitForState(.ready, host: host, session: child.sessionId)
+                try finishStartTurn(in: child.sessionId)
                 for next in [PermissionModeInfo.interactive, .autoApprove] {
                     try host.setSessionPermissionMode(sessionId: child.sessionId, mode: next)
                     let current = try #require(try host.sessionProtocol(sessionId: child.sessionId))
@@ -588,7 +674,7 @@ struct AnulusCoreSmokeTests {
         ])
         let deliveredId = try #require(delivered.jobId)
         let childStream = try host.subscribeSessionEvents(sessionId: delivered.sessionId)
-        try fixture.waitForState(.ready, host: host, session: delivered.sessionId)
+        try finishStartTurn(in: delivered.sessionId)
         try Data("# Sample delivery\n".utf8).write(to: project.appending(path: "reports/REVIEW-v1.md"))
         try submitMcp("anulus_report_outcome", [
             "job_id": deliveredId, "status": "delivered", "reason_code": "ok",
