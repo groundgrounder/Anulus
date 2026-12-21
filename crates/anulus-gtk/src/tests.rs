@@ -6334,21 +6334,24 @@ fn worker_call_delivers_fifo_callbacks_when_main_context_unheld() {
     use std::sync::{Arc, Condvar, Mutex};
 
     let _ctx_guard = lock_default_main_context();
-    let ctx = glib::MainContext::default();
+    let ctx = glib::MainContext::new();
     assert!(
         !ctx.is_owner(),
-        "calling thread must not hold default MainContext before submitting Worker::call"
+        "calling thread must not hold MainContext before submitting Worker::call"
     );
     let worker = worker::Worker::new();
     let received = Rc::new(RefCell::new(Vec::<usize>::new()));
 
-    for idx in [1usize, 2usize] {
-        let received_cb = received.clone();
-        worker.call(
-            move |_| idx,
-            move |value| received_cb.borrow_mut().push(value),
-        );
-    }
+    ctx.with_thread_default(|| {
+        for idx in [1usize, 2usize] {
+            let received_cb = received.clone();
+            worker.call(
+                move |_| idx,
+                move |value| received_cb.borrow_mut().push(value),
+            );
+        }
+    })
+    .unwrap();
 
     // Wait via Worker queue barrier until both background jobs have finished and attached
     // their idle wakeups while the calling thread still does NOT hold the MainContext.
@@ -6367,7 +6370,7 @@ fn worker_call_delivers_fifo_callbacks_when_main_context_unheld() {
     }
     assert!(
         !ctx.is_owner(),
-        "calling thread must still not hold default MainContext before iterating"
+        "calling thread must still not hold MainContext before iterating"
     );
     assert!(
         received.borrow().is_empty(),
@@ -6377,20 +6380,23 @@ fn worker_call_delivers_fifo_callbacks_when_main_context_unheld() {
     while ctx.iteration(false) {}
     assert_eq!(received.borrow().as_slice(), &[1, 2]);
 
-    // Second burst with staggered durations while default MainContext is again unheld.
+    // Second burst with staggered durations while MainContext is again unheld.
     received.borrow_mut().clear();
-    for (idx, delay_ms) in [(10usize, 20u64), (20, 5), (30, 0), (40, 0)] {
-        let received_cb = received.clone();
-        worker.call(
-            move |_| {
-                if delay_ms > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                }
-                idx
-            },
-            move |value| received_cb.borrow_mut().push(value),
-        );
-    }
+    ctx.with_thread_default(|| {
+        for (idx, delay_ms) in [(10usize, 20u64), (20, 5), (30, 0), (40, 0)] {
+            let received_cb = received.clone();
+            worker.call(
+                move |_| {
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    idx
+                },
+                move |value| received_cb.borrow_mut().push(value),
+            );
+        }
+    })
+    .unwrap();
     let barrier2 = Arc::new((Mutex::new(false), Condvar::new()));
     let barrier2_worker = barrier2.clone();
     worker.post(move |_| {
@@ -6429,31 +6435,32 @@ fn wait_worker_barrier(worker: &worker::Worker) {
 #[test]
 fn worker_call_delivers_fifo_immediately_after_brief_cross_thread_iteration() {
     let _ctx_guard = lock_default_main_context();
-    let ctx = glib::MainContext::default();
+    let ctx = glib::MainContext::new();
     assert!(
         !ctx.is_owner(),
-        "calling thread must not hold default MainContext before submitting Worker::call"
+        "calling thread must not hold MainContext before submitting Worker::call"
     );
 
     let worker = worker::Worker::new();
     let received = Rc::new(RefCell::new(Vec::<usize>::new()));
 
-    for idx in [1usize, 2usize] {
-        let received_cb = received.clone();
-        worker.call(
-            move |_| idx,
-            move |value| received_cb.borrow_mut().push(value),
-        );
-    }
+    ctx.with_thread_default(|| {
+        for idx in [1usize, 2usize] {
+            let received_cb = received.clone();
+            worker.call(
+                move |_| idx,
+                move |value| received_cb.borrow_mut().push(value),
+            );
+        }
+    })
+    .unwrap();
     wait_worker_barrier(&worker);
 
-    // Another non-owner thread briefly iterates the same default MainContext once.
-    let dispatched_on_other = std::thread::spawn(|| {
-        let other_ctx = glib::MainContext::default();
-        other_ctx.iteration(false)
-    })
-    .join()
-    .expect("non-owner iteration thread panicked");
+    // Another non-owner thread briefly iterates the same MainContext once.
+    let other_ctx = ctx.clone();
+    let dispatched_on_other = std::thread::spawn(move || other_ctx.iteration(false))
+        .join()
+        .expect("non-owner iteration thread panicked");
     assert!(dispatched_on_other);
     assert!(
         received.borrow().is_empty(),
@@ -6468,21 +6475,23 @@ fn worker_call_delivers_fifo_immediately_after_brief_cross_thread_iteration() {
 
     // Second burst: two brief non-owner iterations still yield without backoff delay.
     received.borrow_mut().clear();
-    for idx in [3usize, 4usize] {
-        let received_cb = received.clone();
-        worker.call(
-            move |_| idx,
-            move |value| received_cb.borrow_mut().push(value),
-        );
-    }
+    ctx.with_thread_default(|| {
+        for idx in [3usize, 4usize] {
+            let received_cb = received.clone();
+            worker.call(
+                move |_| idx,
+                move |value| received_cb.borrow_mut().push(value),
+            );
+        }
+    })
+    .unwrap();
     wait_worker_barrier(&worker);
 
-    let two_brief_dispatches = std::thread::spawn(|| {
-        let other_ctx = glib::MainContext::default();
-        (other_ctx.iteration(false), other_ctx.iteration(false))
-    })
-    .join()
-    .expect("second non-owner iteration thread panicked");
+    let other_ctx2 = ctx.clone();
+    let two_brief_dispatches =
+        std::thread::spawn(move || (other_ctx2.iteration(false), other_ctx2.iteration(false)))
+            .join()
+            .expect("second non-owner iteration thread panicked");
     assert_eq!(two_brief_dispatches, (true, true));
     assert!(received.borrow().is_empty());
     assert_eq!(worker.test_completed_state(), (2, 1, 0));
@@ -6495,24 +6504,27 @@ fn worker_call_delivers_fifo_immediately_after_brief_cross_thread_iteration() {
 #[test]
 fn worker_call_avoids_spin_on_cross_thread_drain_and_delivers_after_backoff() {
     let _ctx_guard = lock_default_main_context();
-    let ctx = glib::MainContext::default();
+    let ctx = glib::MainContext::new();
     assert!(!ctx.is_owner());
 
     let worker = worker::Worker::new();
     let received = Rc::new(RefCell::new(Vec::<usize>::new()));
 
     // Pass 1: another thread loops `while ctx.iteration(false) {}` until idle.
-    for idx in [1usize, 2usize] {
-        let received_cb = received.clone();
-        worker.call(
-            move |_| idx,
-            move |value| received_cb.borrow_mut().push(value),
-        );
-    }
+    ctx.with_thread_default(|| {
+        for idx in [1usize, 2usize] {
+            let received_cb = received.clone();
+            worker.call(
+                move |_| idx,
+                move |value| received_cb.borrow_mut().push(value),
+            );
+        }
+    })
+    .unwrap();
     wait_worker_barrier(&worker);
 
-    let other_iters = std::thread::spawn(|| {
-        let other_ctx = glib::MainContext::default();
+    let other_ctx = ctx.clone();
+    let other_iters = std::thread::spawn(move || {
         let mut iterations = 0usize;
         while other_ctx.iteration(false) {
             iterations += 1;
@@ -6549,20 +6561,23 @@ fn worker_call_avoids_spin_on_cross_thread_drain_and_delivers_after_backoff() {
 
     // Pass 2: another thread loops `while ctx.pending() { ctx.iteration(false); }`.
     received.borrow_mut().clear();
-    for idx in [10usize, 20usize, 30usize] {
-        let received_cb = received.clone();
-        worker.call(
-            move |_| idx,
-            move |value| received_cb.borrow_mut().push(value),
-        );
-    }
+    ctx.with_thread_default(|| {
+        for idx in [10usize, 20usize, 30usize] {
+            let received_cb = received.clone();
+            worker.call(
+                move |_| idx,
+                move |value| received_cb.borrow_mut().push(value),
+            );
+        }
+    })
+    .unwrap();
     wait_worker_barrier(&worker);
 
-    let pending_iters = std::thread::spawn(|| {
-        let other_ctx = glib::MainContext::default();
+    let other_ctx2 = ctx.clone();
+    let pending_iters = std::thread::spawn(move || {
         let mut iterations = 0usize;
-        while other_ctx.pending() {
-            other_ctx.iteration(false);
+        while other_ctx2.pending() {
+            other_ctx2.iteration(false);
             iterations += 1;
             assert!(
                 iterations < 1_000,
@@ -6615,7 +6630,7 @@ fn worker_call_cleans_up_without_leak_or_panic_when_caller_thread_exits() {
     }
 
     let _ctx_guard = lock_default_main_context();
-    let ctx = glib::MainContext::default();
+    let ctx = glib::MainContext::new();
     assert!(!ctx.is_owner());
 
     let worker = worker::Worker::new();
@@ -6627,22 +6642,27 @@ fn worker_call_cleans_up_without_leak_or_panic_when_caller_thread_exits() {
     let callback_runs_a = Arc::new(AtomicUsize::new(0));
     {
         let worker = worker.clone();
+        let child_ctx = ctx.clone();
         let payload_drops = payload_drops_a.clone();
         let callback_drops = callback_drops_a.clone();
         let callback_runs = callback_runs_a.clone();
         std::thread::spawn(move || {
-            for _ in 0..2 {
-                let p = DropCounter(payload_drops.clone());
-                let c = DropCounter(callback_drops.clone());
-                let runs = callback_runs.clone();
-                worker.call(
-                    move |_| p,
-                    move |_val| {
-                        let _keep = &c;
-                        runs.fetch_add(1, Ordering::SeqCst);
-                    },
-                );
-            }
+            child_ctx
+                .with_thread_default(|| {
+                    for _ in 0..2 {
+                        let p = DropCounter(payload_drops.clone());
+                        let c = DropCounter(callback_drops.clone());
+                        let runs = callback_runs.clone();
+                        worker.call(
+                            move |_| p,
+                            move |_val| {
+                                let _keep = &c;
+                                runs.fetch_add(1, Ordering::SeqCst);
+                            },
+                        );
+                    }
+                })
+                .unwrap();
             wait_worker_barrier(&worker);
         })
         .join()
@@ -6689,17 +6709,22 @@ fn worker_call_cleans_up_without_leak_or_panic_when_caller_thread_exits() {
     let callback_drops_b = Arc::new(AtomicUsize::new(0));
     {
         let worker = worker.clone();
+        let child_ctx = ctx.clone();
         let payload_drops = payload_drops_b.clone();
         let callback_drops = callback_drops_b.clone();
         std::thread::spawn(move || {
-            let p = DropCounter(payload_drops);
-            let c = DropCounter(callback_drops);
-            worker.call(
-                move |_| p,
-                move |_val| {
-                    let _keep = &c;
-                },
-            );
+            child_ctx
+                .with_thread_default(|| {
+                    let p = DropCounter(payload_drops);
+                    let c = DropCounter(callback_drops);
+                    worker.call(
+                        move |_| p,
+                        move |_val| {
+                            let _keep = &c;
+                        },
+                    );
+                })
+                .unwrap();
         })
         .join()
         .expect("child thread B panicked");
@@ -6722,17 +6747,22 @@ fn worker_call_cleans_up_without_leak_or_panic_when_caller_thread_exits() {
     let (exit_tx, exit_rx) = mpsc::channel::<()>();
     let child_c = {
         let worker = worker.clone();
+        let child_ctx = ctx.clone();
         let payload_drops = payload_drops_c.clone();
         let callback_drops = callback_drops_c.clone();
         std::thread::spawn(move || {
-            let p = DropCounter(payload_drops);
-            let c = DropCounter(callback_drops);
-            worker.call(
-                move |_| p,
-                move |_val| {
-                    let _keep = &c;
-                },
-            );
+            child_ctx
+                .with_thread_default(|| {
+                    let p = DropCounter(payload_drops);
+                    let c = DropCounter(callback_drops);
+                    worker.call(
+                        move |_| p,
+                        move |_val| {
+                            let _keep = &c;
+                        },
+                    );
+                })
+                .unwrap();
             wait_worker_barrier(&worker);
             ready_tx.send(()).unwrap();
             let _ = exit_rx.recv();
