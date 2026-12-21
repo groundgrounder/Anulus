@@ -11,7 +11,7 @@ use anulus_core::{
     agent::{ApprovalDecision, ApprovalId, EngineSessionId},
     config::proxy::ProxyOverride,
     orchestrator::{HostError, HostOptions, RuntimeOutputFilter, SessionRequest},
-    routing::Profiles,
+    routing::{ProfileDescriptions, Profiles},
     stats::{export_csv, export_json, export_markdown},
 };
 use std::{
@@ -544,13 +544,18 @@ impl AnulusHostHandle {
 
     pub fn configured_profiles(&self) -> Result<Vec<ProfileConfigEntryInfo>, AnulusFfiError> {
         self.with_open(|open| {
+            let descriptions = open.host.configured_profile_descriptions();
             Ok(open
                 .host
                 .configured_profiles()
                 .into_iter()
-                .map(|(id, candidates)| ProfileConfigEntryInfo {
-                    id,
-                    candidates: candidates.into_iter().map(Into::into).collect(),
+                .map(|(id, candidates)| {
+                    let description = descriptions.get(&id).cloned();
+                    ProfileConfigEntryInfo {
+                        id,
+                        candidates: candidates.into_iter().map(Into::into).collect(),
+                        description,
+                    }
                 })
                 .collect())
         })
@@ -603,12 +608,14 @@ impl AnulusHostHandle {
         profiles: Vec<ProfileConfigEntryInfo>,
     ) -> Result<HostChoicesInfo, AnulusFfiError> {
         self.with_open(|open| {
+            let (profiles, descriptions) = profile_entries(profiles)?;
             open.host
-                .update_full_settings(
+                .update_full_settings_with_descriptions(
                     settings.try_into()?,
                     workspaces.into(),
                     engine_entries(engines)?,
-                    profile_entries(profiles)?,
+                    profiles,
+                    descriptions,
                     &open.config_path,
                 )
                 .map_err(|error| open.settings_error(error))?;
@@ -704,15 +711,28 @@ fn engine_entries(
     Ok(entries)
 }
 
-fn profile_entries(profiles: Vec<ProfileConfigEntryInfo>) -> Result<Profiles, AnulusFfiError> {
+fn profile_entries(
+    profiles: Vec<ProfileConfigEntryInfo>,
+) -> Result<(Profiles, ProfileDescriptions), AnulusFfiError> {
     let mut entries = Profiles::new();
+    let mut descriptions = ProfileDescriptions::new();
     for profile in profiles {
         let candidates = profile.candidates.into_iter().map(Into::into).collect();
-        if entries.insert(profile.id, candidates).is_some() {
+        let id = profile.id;
+        if let Some(description) = profile.description {
+            if description.contains(['\n', '\r', '\0']) {
+                return Err(AnulusFfiError::invalid("invalid profile_descriptions"));
+            }
+            let trimmed = description.trim();
+            if !trimmed.is_empty() {
+                descriptions.insert(id.clone(), trimmed.to_owned());
+            }
+        }
+        if entries.insert(id, candidates).is_some() {
             return Err(AnulusFfiError::invalid("duplicate profiles.id"));
         }
     }
-    Ok(entries)
+    Ok((entries, descriptions))
 }
 
 fn convert_error(error: HostError, filter: &RuntimeOutputFilter) -> AnulusFfiError {
@@ -743,6 +763,8 @@ fn settings_error(error: HostError) -> AnulusFfiError {
         .any(|part| detail.contains(part))
     {
         AnulusFfiError::invalid("invalid proxy_toml")
+    } else if detail.contains("profile description") {
+        AnulusFfiError::invalid("invalid profile_descriptions")
     } else if ["profile", "references", "unknown engine"]
         .iter()
         .any(|part| detail.contains(part))

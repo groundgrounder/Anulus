@@ -244,6 +244,7 @@ pub struct ProfileCandidateConfigInfo {
 pub struct ProfileConfigEntryInfo {
     pub id: String,
     pub candidates: Vec<ProfileCandidateConfigInfo>,
+    pub description: Option<String>,
 }
 
 impl From<anulus_core::StackCandidate> for ProfileCandidateConfigInfo {

@@ -1002,15 +1002,24 @@ old = [{engine = "review"}]"#,
         ProfileConfigEntryInfo {
             id: "general".into(),
             candidates: vec![candidate.clone()],
+            description: Some("  Primary development route  ".into()),
         },
         ProfileConfigEntryInfo {
             id: "deep".into(),
             candidates: vec![candidate],
+            description: None,
         },
     ];
+    let expected_general = ProfileConfigEntryInfo {
+        description: Some("Primary development route".into()),
+        ..profiles[0].clone()
+    };
     let mut disk: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
     let disk_profiles = disk["profiles"].as_table_mut().unwrap();
     disk_profiles.insert("external".into(), disk_profiles["general"].clone());
+    let external_descriptions =
+        toml::from_str::<toml::Value>("external = 'Externally added description'").unwrap();
+    disk.insert("profile_descriptions".into(), external_descriptions);
     let external_rules = toml::Value::Array(vec![
         toml::from_str::<toml::Value>("prefix = 'sample-'\nfamily = 'sample'").unwrap(),
     ]);
@@ -1032,7 +1041,11 @@ old = [{engine = "review"}]"#,
     assert_eq!(choices.profiles, ["deep", "external", "general"]);
     let saved_profiles = host.configured_profiles().unwrap();
     assert_eq!(saved_profiles[0], profiles[1]);
-    assert_eq!(saved_profiles[2], profiles[0]);
+    assert_eq!(
+        saved_profiles[1].description.as_deref(),
+        Some("Externally added description")
+    );
+    assert_eq!(saved_profiles[2], expected_general);
     assert_eq!(host.configured_workspaces().unwrap(), workspaces);
     assert!(host.configured_engines().unwrap() == engines);
     let settings = host.runtime_settings().unwrap();
@@ -1065,6 +1078,14 @@ old = [{engine = "review"}]"#,
                 engine: "review".into(),
                 ..profiles[0].candidates[0].clone()
             }],
+            ..profiles[0].clone()
+        },
+        ProfileConfigEntryInfo {
+            description: Some("line1\nline2".into()),
+            ..profiles[0].clone()
+        },
+        ProfileConfigEntryInfo {
+            description: Some("a".repeat(281)),
             ..profiles[0].clone()
         },
     ] {
@@ -1113,11 +1134,31 @@ old = [{engine = "review"}]"#,
     let mut form = saved_profiles.clone();
     form[2].candidates[0].thought_level = Some("medium".into());
     let error = host
-        .save_full_settings(update, workspaces, engines, form)
+        .save_full_settings(update.clone(), workspaces.clone(), engines.clone(), form)
         .unwrap_err();
     assert!(error.to_string().contains("changed on disk"));
     assert_eq!(fs::read_to_string(&path).unwrap(), external);
     assert_eq!(host.configured_profiles().unwrap(), saved_profiles);
+
+    // Clearing all descriptions removes `[profile_descriptions]` from config.toml.
+    let reopened = fixture.host();
+    let mut cleared = reopened.configured_profiles().unwrap();
+    for entry in &mut cleared {
+        entry.description = Some("   ".into());
+    }
+    reopened
+        .save_full_settings(update, workspaces, engines, cleared)
+        .unwrap();
+    assert!(
+        reopened
+            .configured_profiles()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.description.is_none())
+    );
+    let final_doc: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert!(!final_doc.contains_key("profile_descriptions"));
+    reopened.close_host();
 }
 
 #[test]

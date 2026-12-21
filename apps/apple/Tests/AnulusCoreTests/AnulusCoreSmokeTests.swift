@@ -512,8 +512,12 @@ struct AnulusCoreSmokeTests {
             engine: "sample", model: "sample-pro", modelFamily: "sample-family", thoughtLevel: "high"
         )
         let routes = [
-            ProfileConfigEntryInfo(id: "code", candidates: [candidate]),
-            ProfileConfigEntryInfo(id: "general", candidates: [candidate]),
+            ProfileConfigEntryInfo(id: "code", candidates: [candidate], description: "  Swift implementation route  "),
+            ProfileConfigEntryInfo(id: "general", candidates: [candidate], description: nil),
+        ]
+        let expectedRoutes = [
+            ProfileConfigEntryInfo(id: "code", candidates: [candidate], description: "Swift implementation route"),
+            ProfileConfigEntryInfo(id: "general", candidates: [candidate], description: nil),
         ]
         let externalEdit = try String(contentsOf: fixture.config, encoding: .utf8)
             .replacingOccurrences(of: "[profiles]", with: """
@@ -525,19 +529,37 @@ struct AnulusCoreSmokeTests {
         #expect(choices.profiles == ["code", "deep", "general"])
         #expect(choices.engines == ["extra", "sample"])
         let savedProfiles = try host.configuredProfiles()
-        #expect(savedProfiles.filter { $0.id != "deep" } == routes)
+        #expect(savedProfiles.filter { $0.id != "deep" } == expectedRoutes)
         #expect(try host.configuredWorkspaces() == workspaces)
         #expect(try host.runtimeSettings().confirmBeforeDispatch == update.confirmBeforeDispatch)
-        #expect(try String(contentsOf: fixture.config, encoding: .utf8).contains(#"evidence_root = "artifacts""#))
-        let invalid = ProfileConfigEntryInfo(id: "bad/id", candidates: [])
+        let persistedText = try String(contentsOf: fixture.config, encoding: .utf8)
+        #expect(persistedText.contains(#"evidence_root = "artifacts""#))
+        #expect(persistedText.contains("[profile_descriptions]"))
+        let invalidCases = [
+            ProfileConfigEntryInfo(id: "bad/id", candidates: [], description: nil),
+            ProfileConfigEntryInfo(id: "code", candidates: [candidate], description: "line1\nline2"),
+            ProfileConfigEntryInfo(id: "code", candidates: [candidate], description: String(repeating: "x", count: 281)),
+        ]
         let saved = try Data(contentsOf: fixture.config)
-        #expect(throws: AnulusFfiError.self) {
-            try host.saveFullSettings(settings: update, workspaces: workspaces, engines: engines, profiles: [invalid])
+        for invalid in invalidCases {
+            #expect(throws: AnulusFfiError.self) {
+                try host.saveFullSettings(settings: update, workspaces: workspaces, engines: engines, profiles: [invalid])
+            }
+            #expect(try Data(contentsOf: fixture.config) == saved)
+            #expect(try host.configuredProfiles() == savedProfiles)
         }
-        #expect(try Data(contentsOf: fixture.config) == saved)
-        #expect(try host.configuredProfiles() == savedProfiles)
         #expect(try host.saveAllSettings(settings: update, workspaces: workspaces, engines: engines) == choices)
         #expect(try host.configuredProfiles() == savedProfiles)
+
+        // Clearing descriptions removes the [profile_descriptions] table cleanly.
+        let clearedProfiles = savedProfiles.map {
+            ProfileConfigEntryInfo(id: $0.id, candidates: $0.candidates, description: nil)
+        }
+        _ = try host.saveFullSettings(settings: update, workspaces: workspaces, engines: engines, profiles: clearedProfiles)
+        #expect(try host.configuredProfiles().allSatisfy { $0.description == nil })
+        #expect(!(try String(contentsOf: fixture.config, encoding: .utf8)).contains("[profile_descriptions]"))
+        // Restore savedProfiles for the remaining assertions below.
+        _ = try host.saveFullSettings(settings: update, workspaces: workspaces, engines: engines, profiles: savedProfiles)
 
         let session = try host.openSession(request: fixture.request)
         try fixture.waitForState(.ready, host: host, session: session)
@@ -597,7 +619,7 @@ struct AnulusCoreSmokeTests {
         profiles.removeAll { $0.id == "verify" }
         profiles.append(ProfileConfigEntryInfo(id: "verify", candidates: [
             ProfileCandidateConfigInfo(engine: "verifier", model: nil, modelFamily: nil, thoughtLevel: nil),
-        ]))
+        ], description: nil))
         _ = try host.saveFullSettings(settings: settings, workspaces: workspaces, engines: engines, profiles: profiles)
         try FileManager.default.createDirectory(at: project.appending(path: "reports"), withIntermediateDirectories: true)
 
