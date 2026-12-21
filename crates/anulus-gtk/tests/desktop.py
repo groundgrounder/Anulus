@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import csv
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -42,8 +43,9 @@ def check_x11():
 
 
 def event(task, event_name, job, clock, role="L3", **fields):
+    recent_day = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
     return {
-        "ts": f"2026-01-01T00:00:{clock:02}Z",
+        "ts": f"{recent_day}T00:00:{clock:02}Z",
         "event_id": f"demo-{clock}",
         "host": "fixture",
         "task_id": task,
@@ -158,7 +160,8 @@ def prepare(root):
     stats = [
         event("SAMPLE", "delivered", "delivery", 1, engine="acp-mock", model="sample-v2",
               model_family="sample", profile="general", duration_sec=24,
-              usage={"input_tokens": 84210, "output_tokens": 22249, "cost_usd": 0.004}),
+              usage={"input_tokens": 84210, "cache_read_tokens": 42105,
+                     "output_tokens": 22249, "reasoning_tokens": 3200, "cost_usd": 0.004}),
         event("SAMPLE", "verify_rework", "verify", 2, role="VERIFY", parent_job_id="delivery",
               engine="codex-mock", model="review-v1", model_family="review", profile="verify_cross",
               reason_code="tech_bug", duration_sec=13),
@@ -335,7 +338,7 @@ general = [{{engine = "acp-mock"}}]
 
 
 class Desktop:
-    def __init__(self, root, scheme, output, fallback=False, handoff=False, preview=False, reuse_root=False):
+    def __init__(self, root, scheme, output, fallback=False, handoff=False, preview=False, reuse_root=False, lang="zh"):
         self.root = root
         self.output = output
         if reuse_root:
@@ -387,8 +390,11 @@ class Desktop:
                 if not any((Path(part) / name).is_file() for name in ("agy", "omp", "codex"))
             ]
             env["PATH"] = os.pathsep.join([str(mock_bin), *filtered_parts])
+        cmd = [target / "anulus-gtk", "--config", self.config, "--color-scheme", scheme]
+        if lang:
+            cmd.extend(["--lang", lang])
         self.proc = subprocess.Popen(
-            [target / "anulus-gtk", "--config", self.config, "--color-scheme", scheme],
+            cmd,
             stdout=self.log,
             stderr=subprocess.STDOUT,
             env=env,
@@ -417,6 +423,10 @@ class Desktop:
 
     def click(self, x, y):
         command("xdotool", "mousemove", "--window", self.wid, str(x), str(y), "click", "1")
+        self.pause()
+
+    def right_click(self, x, y):
+        command("xdotool", "mousemove", "--window", self.wid, str(x), str(y), "click", "3")
         self.pause()
 
     def drag(self, x, y, to):
@@ -577,7 +587,7 @@ def install_default_editor(root):
 
 
 def default_editor(desktop):
-    desktop.click(1020, 155)
+    desktop.click(1020, 173)
     desktop.click(1130, 26)
     target = desktop.root / "fallback-argv"
     wait(
@@ -753,8 +763,8 @@ def run_preview(desktop, scheme):
 
     # Widen right pane to ~486px for comfortable document reading & diagram visibility.
     desktop.drag(934, 420, 794)
-    # Click 01-preview.md in file tree (first file entry below reports/ dir).
-    click(920, 112)
+    # Click 01-preview.md in file tree (first file entry below root path hint + reports/ dir).
+    click(920, 138)
     time.sleep(0.9)
     preview_shot = desktop.capture(f"preview-{scheme}.png")
     assert_compact_preview_bands(preview_shot, scheme)
@@ -780,7 +790,7 @@ def run_preview(desktop, scheme):
 
     # Return to file tree and preview standalone .mmd.
     click(814, 26)
-    click(920, 148)
+    click(920, 174)
     time.sleep(0.8)
     desktop.capture(f"preview-mmd-{scheme}.png")
     click(814, 26)
@@ -873,7 +883,7 @@ def run_handoff(desktop, scheme):
     desktop.pause()
     click(110, 352)
     desktop.pause()
-    click(1020, 140)
+    click(1020, 173)
     click(1130, 26)
     ext = desktop.root / "external-argv"
     wait(
@@ -886,7 +896,7 @@ def run_handoff(desktop, scheme):
     # 5. Click top '返回上级' -> jumps back to origin L2_INTERACTIVE.
     click(832, 26)
     desktop.pause()
-    click(1020, 140)
+    click(1020, 173)
     click(1130, 26)
     wait(
         lambda: ext.exists() and ext.read_text() == str(desktop.root / "origin/src.rs"),
@@ -1220,7 +1230,13 @@ def run(desktop, scheme):
     source.write_text(original, encoding="utf-8")
     time.sleep(0.8)
     click(956, 26)  # Back to file tree
-    print(f"{scheme}: chat rich markdown, external editor, non-destructive conflict", flush=True)
+    # Right-click 01-preview.md in right-pane directory tree -> capture native context menu.
+    desktop.right_click(1020, 173)
+    time.sleep(0.35)
+    desktop.capture(f"tree-context-menu-{scheme}.png", include_popups=True)
+    key("Escape")
+    time.sleep(0.2)
+    print(f"{scheme}: chat rich markdown, external editor, non-destructive conflict and file-tree context menu", flush=True)
 
     # 4. Sidebar collapse/restore and resize handles.
     sidebar_bg = desktop.pixel(50, 500)
@@ -1338,7 +1354,7 @@ def run(desktop, scheme):
     click(65, 362)  # Expand parallel batch 1/2 under L3 workspace `studio/sample`.
     click(110, 430)  # Select child b (live gap_blocked child in batch).
     desktop.pause()
-    click(1020, 74)  # Open src.rs inside checkout/b.
+    click(1020, 97)  # Open src.rs inside checkout/b (below root path hint bar).
     click(1130, 26)
     wait(
         lambda: target.exists() and target.read_text().startswith(str(desktop.root / "checkout")),
@@ -1348,25 +1364,38 @@ def run(desktop, scheme):
     desktop.pause()
     print(f"{scheme}: parallel batch 1/2, automatic structured receipt, gap_blocked and L2 <-> L3 jump", flush=True)
 
-    # 8. Dual-page Settings (General + Tools discovery/add/save/auto-close + hot-refresh New Session),
-    #    Stats drill-down + 3-format export, and proxy overrides.
+    # 8. 4-Tab Settings (General / Workspaces / Tools / Routing + atomic save + hot-refresh New Session),
+    #    New Time-Window Stats Dashboard + 3-format export, and proxy overrides.
     if scheme == "light":
         click(45, 775)
-        time.sleep(0.35)
+        time.sleep(0.4)
         desktop.capture("settings.png")
-        click(875, 216)  # confirm_before_dispatch toggle
-        click(875, 336)  # strict_direct toggle
+        click(964, 226)  # confirm_before_dispatch toggle
+        click(964, 345)  # strict_direct toggle
 
-        # Switch to Tools tab in ViewSwitcher, capture light Tools page, quick-add discovered `omp`, and save.
-        click(700, 104)
+        # Workspaces tab
+        click(280, 215)
+        time.sleep(0.35)
+        desktop.capture("settings-workspaces-light.png")
+
+        # Tools tab: capture, quick-add discovered `omp`, inspect detail form
+        click(280, 255)
         time.sleep(0.45)
         desktop.capture("settings-engines-light.png")
-        click(873, 451)  # Quick-add `Oh My Pi` (`omp`) from discovered local CLIs
+        click(964, 460)  # Quick-add `Oh My Pi` (`omp`) from discovered local CLIs
         time.sleep(0.45)
-        command("xdotool", "mousemove", "--window", desktop.wid, "640", "500", "click", "--repeat", "6", "--delay", "30", "5")
+        command("xdotool", "mousemove", "--window", desktop.wid, "720", "500", "click", "--repeat", "6", "--delay", "30", "5")
         time.sleep(0.35)
         desktop.capture("settings-engines-detail-light.png")
-        click(932, 694)  # Save (auto-closes dialog)
+
+        # Routing tab: select `general` to display builtin profiles + ordered candidates
+        click(280, 295)
+        time.sleep(0.35)
+        click(470, 276)
+        time.sleep(0.3)
+        desktop.capture("settings-routing-light.png")
+
+        click(1025, 682)  # Save (auto-closes dialog)
         wait(
             lambda: (
                 not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"]
@@ -1380,7 +1409,7 @@ def run(desktop, scheme):
         assert settings["engines"]["omp"]["program"] == "omp"
         assert settings["engines"]["omp"]["protocol"] == "acp"
         assert settings["engines"]["acp-mock"]["default_family"] == "sample"
-        print("light: dual-page settings, discovered CLI add, and joint atomic save passed", flush=True)
+        print("light: 4-tab settings, discovered CLI add, routing tab, and joint atomic save passed", flush=True)
 
         # Verify hot-refreshed New Session dialog immediately offers newly added `omp` (index 3) without restart!
         before_omp = {info["ANULUS_SESSION_ID"] for info in desktop.creds("L1")}
@@ -1408,11 +1437,14 @@ def run(desktop, scheme):
         assert launched_args.startswith("--mode=acp"), repr(launched_args)
         print("light: hot-refreshed New Session launched newly added omp engine without restart", flush=True)
 
+        # New Time-Window Stats Dashboard: capture light, toggle family expansion, export JSON/CSV/MD
         click(118, 775)
-        desktop.capture("stats.png")
-        click(985, 454)
-        for x, suffix in [(786, "json"), (850, "csv"), (930, "md")]:
-            click(x, 114)
+        time.sleep(0.6)
+        desktop.capture("stats-light.png")
+        click(300, 465)  # Expand `sample` family row
+        time.sleep(0.3)
+        for x, suffix in [(890, "json"), (955, "csv"), (1035, "md")]:
+            click(x, 132)
             destination = desktop.root / f"report.{suffix}"
             key("ctrl+a")
             desktop.type(destination.name)
@@ -1425,7 +1457,7 @@ def run(desktop, scheme):
         assert data["l3_attributed_quality"][0]["tech_bug"] == 1
         assert len(list(csv.reader((desktop.root / "report.csv").open()))) > 4
         assert "sample-v2" in (desktop.root / "report.md").read_text()
-        print("light: statistics family drill-down and JSON, CSV, Markdown exports", flush=True)
+        print("light: time-window statistics family drill-down and JSON, CSV, Markdown exports", flush=True)
         key("Escape")
 
         launch_override(desktop, "L1", force=1, engine_index=0, expected="http://127.0.0.1:9", label="proxy-on")
@@ -1440,16 +1472,30 @@ def run(desktop, scheme):
         print("light: existing host applied dispatch confirmation change without restart", flush=True)
     else:
         click(45, 775)
+        time.sleep(0.4)
+        desktop.capture("settings-dark.png")
+        click(280, 215)
         time.sleep(0.35)
-        click(700, 104)
+        desktop.capture("settings-workspaces-dark.png")
+        click(280, 255)
         time.sleep(0.45)
         desktop.capture("settings-engines-dark.png")
-        command("xdotool", "mousemove", "--window", desktop.wid, "640", "500", "click", "--repeat", "7", "--delay", "30", "5")
+        command("xdotool", "mousemove", "--window", desktop.wid, "720", "500", "click", "--repeat", "7", "--delay", "30", "5")
         time.sleep(0.35)
         desktop.capture("settings-engines-detail-dark.png")
-        click(864, 694)  # Cancel
+        click(280, 295)
+        time.sleep(0.35)
+        click(470, 276)
+        time.sleep(0.3)
+        desktop.capture("settings-routing-dark.png")
+        click(955, 682)  # Cancel
+        time.sleep(0.3)
+        click(118, 775)
+        time.sleep(0.6)
+        desktop.capture("stats-dark.png")
+        key("Escape")
         time.sleep(0.25)
-        print("dark: dual-page settings Tools tab captured cleanly", flush=True)
+        print("dark: 4-tab settings and time-window stats dashboard captured cleanly", flush=True)
 
     # 9. Active-session close protection and clean teardown.
     click(1252, 26)
@@ -1467,21 +1513,31 @@ def run(desktop, scheme):
 def run_settings_only(desktop, scheme):
     click, key = desktop.click, desktop.key
     click(45, 775)
-    time.sleep(0.35)
+    time.sleep(0.4)
     if scheme == "light":
         desktop.capture("settings.png")
-        click(875, 216)
-        click(875, 336)
-    click(700, 104)
+        click(964, 226)
+        click(964, 345)
+    else:
+        desktop.capture("settings-dark.png")
+    click(280, 215)
+    time.sleep(0.35)
+    desktop.capture(f"settings-workspaces-{scheme}.png")
+    click(280, 255)
     time.sleep(0.45)
     desktop.capture(f"settings-engines-{scheme}.png")
     if scheme == "light":
-        click(873, 451)
+        click(964, 460)
         time.sleep(0.45)
-        command("xdotool", "mousemove", "--window", desktop.wid, "640", "500", "click", "--repeat", "6", "--delay", "30", "5")
+        command("xdotool", "mousemove", "--window", desktop.wid, "720", "500", "click", "--repeat", "6", "--delay", "30", "5")
         time.sleep(0.35)
         desktop.capture("settings-engines-detail-light.png")
-        click(932, 694)
+        click(280, 295)
+        time.sleep(0.35)
+        click(470, 276)
+        time.sleep(0.3)
+        desktop.capture("settings-routing-light.png")
+        click(1025, 682)
         wait(
             lambda: (
                 not tomllib.loads(desktop.config.read_text())["confirm_before_dispatch"]
@@ -1517,15 +1573,51 @@ def run_settings_only(desktop, scheme):
         launched_args = (desktop.root / "omp-launched").read_text(encoding="utf-8").strip()
         assert launched_args.startswith("--mode=acp"), repr(launched_args)
     else:
-        command("xdotool", "mousemove", "--window", desktop.wid, "640", "500", "click", "--repeat", "7", "--delay", "30", "5")
+        command("xdotool", "mousemove", "--window", desktop.wid, "720", "500", "click", "--repeat", "7", "--delay", "30", "5")
         time.sleep(0.35)
         desktop.capture("settings-engines-detail-dark.png")
-        click(864, 694)
+        click(280, 295)
+        time.sleep(0.35)
+        click(470, 276)
+        time.sleep(0.3)
+        desktop.capture("settings-routing-dark.png")
+        click(955, 682)
         time.sleep(0.25)
+    click(118, 775)
+    time.sleep(0.6)
+    desktop.capture(f"stats-{scheme}.png")
+    key("Escape")
+    time.sleep(0.25)
     click(1252, 26)
     wait(lambda: desktop.proc.poll() is not None, "settings-only window did not exit cleanly")
     assert desktop.proc.returncode == 0
-    print(f"{scheme}: settings-only verification passed", flush=True)
+    print(f"{scheme}: 4-tab settings and stats verification passed", flush=True)
+
+
+def run_english(desktop, scheme):
+    click, key = desktop.click, desktop.key
+    desktop.capture(f"english-main-{scheme}.png")
+
+    click(45, 775)
+    time.sleep(0.4)
+    click(280, 295)
+    time.sleep(0.35)
+    click(470, 276)
+    time.sleep(0.3)
+    desktop.capture(f"english-settings-{scheme}.png")
+    click(955, 682)
+    time.sleep(0.3)
+
+    click(118, 775)
+    time.sleep(0.6)
+    desktop.capture(f"english-stats-{scheme}.png")
+    key("Escape")
+    time.sleep(0.25)
+
+    click(1252, 26)
+    wait(lambda: desktop.proc.poll() is not None, "english-mode window did not exit cleanly")
+    assert desktop.proc.returncode == 0
+    print(f"{scheme}: English locale (--lang en) UI verification passed", flush=True)
 
 
 def main():
@@ -1536,9 +1628,19 @@ def main():
     parser.add_argument("--preview-only", action="store_true")
     parser.add_argument("--chat-v2-only", action="store_true")
     parser.add_argument("--settings-only", action="store_true")
+    parser.add_argument("--english-only", action="store_true")
     args = parser.parse_args()
     check_x11()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.english_only:
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                desktop = Desktop(Path(root), scheme, args.output, lang="en")
+                try:
+                    run_english(desktop, scheme)
+                finally:
+                    desktop.close()
+        return
     if args.settings_only:
         for scheme in ("light", "dark"):
             with tempfile.TemporaryDirectory() as root:
@@ -1594,6 +1696,13 @@ def main():
                 desktop = Desktop(Path(root), scheme, args.output, preview=True)
                 try:
                     run_preview(desktop, scheme)
+                finally:
+                    desktop.close()
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                desktop = Desktop(Path(root), scheme, args.output, lang="en")
+                try:
+                    run_english(desktop, scheme)
                 finally:
                     desktop.close()
     with tempfile.TemporaryDirectory() as root:

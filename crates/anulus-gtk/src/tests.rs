@@ -147,6 +147,62 @@ fn copy_rules(glossary: &Value, key: &str, value: &str) -> [bool; 4] {
     [terms, point, punct, direction]
 }
 
+fn contains_ascii_word(value: &str, term: &str) -> bool {
+    if term.is_empty() || value.is_empty() {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let needle = term.as_bytes();
+    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'-');
+    let mut start = 0;
+    while let Some(rel) = value[start..].find(term) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
+        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn copy_rules_en(glossary: &Value, key: &str, value: &str) -> [bool; 4] {
+    let exceptions = glossary["key_allowlists"].get(key).is_some();
+    let diagnostic = glossary["diagnostic_scope_prefixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|prefix| key.starts_with(prefix.as_str().unwrap()));
+    let has_cjk = value.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch));
+    let ascii_forbidden = glossary["forbidden"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|term| term.is_ascii())
+        .any(|term| contains_ascii_word(value, term));
+    let ascii_diag = glossary["diagnostic_terms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|term| contains_ascii_word(value, term));
+    let terms = !value.trim().is_empty()
+        && !has_cjk
+        && (exceptions || (!ascii_forbidden && (diagnostic || !ascii_diag)));
+    let units = !["KiB", "MiB", "GiB", "TiB"]
+        .iter()
+        .any(|unit| contains_ascii_word(value, unit));
+    let punct = !value.contains("...");
+    let menu = !key.ends_with("Menu")
+        || !["Ctrl+", "Alt+", "Cmd+", "Shift+"]
+            .iter()
+            .any(|hint| value.contains(hint));
+    [terms, units, punct, menu]
+}
+
 #[test]
 fn copy_lint_checks_terms_labels_punctuation_and_layout_with_negative_cases() {
     let glossary = glossary();
@@ -157,16 +213,22 @@ fn copy_lint_checks_terms_labels_punctuation_and_layout_with_negative_cases() {
                     .as_str()
                     .is_some_and(|reason| !reason.trim().is_empty())
             );
-            assert!(i18n::RESOURCES.iter().any(|(_, actual, _)| key == actual));
+            assert!(i18n::RESOURCES.iter().any(|(_, actual, _, _)| key == actual));
         }
     }
-    for (_, key, value) in i18n::RESOURCES {
+    for (_, key, zh, en) in i18n::RESOURCES {
         assert_eq!(
-            copy_rules(&glossary, key, value),
+            copy_rules(&glossary, key, zh),
             [true; 4],
-            "{key}: {value}"
+            "zh {key}: {zh}"
+        );
+        assert_eq!(
+            copy_rules_en(&glossary, key, en),
+            [true; 4],
+            "en {key}: {en}"
         );
     }
+    // Chinese negative cases
     for (rule, key, value) in [
         (0, "Label", "一键保存"),
         (0, "Label", "工作空间"),
@@ -181,9 +243,33 @@ fn copy_lint_checks_terms_labels_punctuation_and_layout_with_negative_cases() {
         (3, "Message", "请从右上角选择文件。"),
         (3, "Menu", "保存（Ctrl+S）"),
     ] {
-        assert!(!copy_rules(&glossary, key, value)[rule], "{value}");
+        assert!(!copy_rules(&glossary, key, value)[rule], "zh negative: {value}");
     }
     assert!(copy_rules(&glossary, "DiagVersion", "GTK4")[0]);
+
+    // English negative cases
+    for (rule, key, value) in [
+        (0, "Label", ""),
+        (0, "Label", "Settings 设置"),
+        (0, "Label", "Open in IDE"),
+        (0, "Label", "Inspect diff output"),
+        (0, "Info", "Built with GTK4"),
+        (1, "Message", "Limit 128 KiB per message"),
+        (1, "Message", "Max 2 MiB file"),
+        (2, "Message", "Loading..."),
+        (3, "SaveMenu", "Save (Ctrl+S)"),
+    ] {
+        assert!(
+            !copy_rules_en(&glossary, key, value)[rule],
+            "en negative: {key}={value}"
+        );
+    }
+    // English positive cases (diagnostic escape-hatch & word-boundary safety)
+    assert_eq!(copy_rules_en(&glossary, "DiagVersion", "GTK4"), [true; 4]);
+    assert_eq!(
+        copy_rules_en(&glossary, "Label", "Different identifier and guide… (2 MB)"),
+        [true; 4]
+    );
 }
 
 #[derive(Default)]
@@ -376,7 +462,7 @@ fn copy_lint_checks_resources_and_source_with_negative_cases() {
     assert!(visitor.violations.is_empty(), "{:?}", visitor.violations);
     let expected = i18n::RESOURCES
         .iter()
-        .map(|(_, name, _)| (*name).to_string())
+        .map(|(_, name, _, _)| (*name).to_string())
         .collect();
     assert_eq!(visitor.keys, expected);
     let mut fixture = UiLiterals::default();
@@ -558,8 +644,14 @@ fn paths_syntax_and_external_editing() {
         .collect();
     assert_eq!(escaped_strings, vec!["'\\n'", "'\\u{41}'", "\"ok\""]);
 
-    assert_eq!(sidebar::batch_title("DEMO", false), "并行执行 · DEMO");
-    assert_eq!(sidebar::batch_title("DEMO", true), "独立验收 · DEMO");
+    assert_eq!(
+        sidebar::batch_title("DEMO", false),
+        format!("{} · DEMO", text(Key::BatchParallelLabel))
+    );
+    assert_eq!(
+        sidebar::batch_title("DEMO", true),
+        format!("{} · DEMO", text(Key::VerifyLabel))
+    );
     assert!(!sidebar::batch_title("DEMO", false).contains("  "));
 
     let session_base = anulus_core::SessionOverview {
@@ -607,7 +699,7 @@ fn paths_syntax_and_external_editing() {
         window::header_title(&session_base),
         (
             "前端审校".to_owned(),
-            "area · 二级工作区 · custom-cli · model-v1".to_owned()
+            format!("area · {} · custom-cli · model-v1", text(Key::L2Section))
         )
     );
     assert!(!window::can_sign_off(&session_base));
@@ -622,7 +714,7 @@ fn paths_syntax_and_external_editing() {
         window::header_title(&unlabeled),
         (
             "custom-cli".to_owned(),
-            "area · 二级工作区 · custom-cli · model-v1".to_owned()
+            format!("area · {} · custom-cli · model-v1", text(Key::L2Section))
         )
     );
     let mut no_model = unlabeled.clone();
@@ -632,7 +724,7 @@ fn paths_syntax_and_external_editing() {
         window::header_title(&no_model),
         (
             "custom-cli".to_owned(),
-            "area · 二级工作区 · custom-cli".to_owned()
+            format!("area · {} · custom-cli", text(Key::L2Section))
         )
     );
 
@@ -653,14 +745,14 @@ fn paths_syntax_and_external_editing() {
     assert_eq!(
         window::header_title(&verify_task),
         (
-            "独立验收 · TASK-1 · custom-cli".to_owned(),
-            "area · 独立验收 · custom-cli · model-v1".to_owned()
+            format!("{} · TASK-1 · custom-cli", text(Key::VerifyLabel)),
+            format!("area · {} · custom-cli · model-v1", text(Key::VerifyLabel))
         )
     );
     verify_task.brief_version = Some("1".into());
     assert_eq!(
         sidebar::session_display_name(&verify_task, true),
-        "独立验收 · TASK-1 · custom-cli (v1)"
+        format!("{} · TASK-1 · custom-cli (v1)", text(Key::VerifyLabel))
     );
 
     let mut titled_manual = unlabeled.clone();
@@ -675,20 +767,23 @@ fn paths_syntax_and_external_editing() {
     handoff.workspace = "target".into();
     handoff.task_id = Some("HO-1234abcd".into());
     handoff.handoff_origin = Some("origin".into());
-    assert_eq!(i18n::role(anulus_core::Role::L2Handoff), "跨区受理");
+    assert_eq!(
+        i18n::role(anulus_core::Role::L2Handoff),
+        text(Key::HandoffLabel)
+    );
     assert_eq!(
         sidebar::session_display_name(&handoff, false),
-        "跨区受理 · origin"
+        format!("{} · origin", text(Key::HandoffLabel))
     );
     assert_eq!(
         sidebar::session_display_name(&handoff, true),
-        "跨区受理 · target"
+        format!("{} · target", text(Key::HandoffLabel))
     );
     assert_eq!(
         window::header_title(&handoff),
         (
-            "跨区受理 · origin".to_owned(),
-            "target · 跨区受理 · custom-cli · model-v1".to_owned()
+            format!("{} · origin", text(Key::HandoffLabel)),
+            format!("target · {} · custom-cli · model-v1", text(Key::HandoffLabel))
         )
     );
     assert!(!window::can_sign_off(&handoff));
@@ -704,7 +799,7 @@ fn paths_syntax_and_external_editing() {
     let ws_root = Path::new("/ws/area");
     assert_eq!(
         editor::header_titles(None, None, false),
-        ("文件".to_owned(), String::new())
+        (text(Key::FilesTitle).to_owned(), String::new())
     );
     assert_eq!(
         editor::header_titles(Some(ws_root), None, false),
@@ -954,7 +1049,7 @@ fn xvfb_chat_approval_row_trace_group_and_streaming_markdown_convergence() {
         row.resolve(ApprovalDisposition::Allowed);
         assert!(row.is_resolved());
         assert!(!row.actions_visible());
-        assert!(row.label_text().contains("已允许"));
+        assert!(row.label_text().contains(text(Key::ChatApprovalAllowedLabel)));
         assert!(row.label_text().contains("git status --short"));
 
         // 2. ApprovalRow without AllowAlways renders only AllowOnce + Deny (2 buttons).
@@ -1043,7 +1138,14 @@ fn xvfb_chat_approval_row_trace_group_and_streaming_markdown_convergence() {
                 }),
             );
             assert!(!trace.is_expanded());
-            assert_eq!(trace.summary_text(), "已完成 2 步");
+            assert_eq!(
+                trace.summary_text(),
+                format!(
+                    "{} 2 {}",
+                    text(Key::ChatTraceCompletedPrefix),
+                    text(Key::ChatStepUnit)
+                )
+            );
 
             wait_until(|| {
                 pump_gtk_for(std::time::Duration::from_millis(20));
@@ -2428,7 +2530,7 @@ fn xvfb_chat_composer_controls_thought_hide_busy_guard_narrow_merge_and_permissi
         assert!(composer.perm_btn.is_sensitive());
         assert_eq!(
             composer.send_stop_btn.tooltip_text().as_deref(),
-            Some("停止 (Esc)")
+            Some(i18n::text(i18n::Key::ChatStopShortcutTooltip))
         );
         composer.set_busy(false);
         assert!(composer.model_btn.is_sensitive());
@@ -2486,7 +2588,7 @@ fn xvfb_chat_composer_controls_thought_hide_busy_guard_narrow_merge_and_permissi
 
         // 5. Switch approval policies, then check locked and non-live-switchable states.
         composer.set_permission_state(PermissionMode::Interactive, false, true);
-        assert_eq!(composer.perm_label_text(), "询问");
+        assert_eq!(composer.perm_label_text(), text(Key::ChatPermissionAsk));
         assert!(composer.perm_btn.is_sensitive());
         let mut perm_btns = Vec::new();
         collect_buttons_in_widget(&composer.perm_popover().child().unwrap(), &mut perm_btns);
@@ -2500,7 +2602,7 @@ fn xvfb_chat_composer_controls_thought_hide_busy_guard_narrow_merge_and_permissi
         );
 
         composer.set_permission_state(PermissionMode::AutoApprove, false, true);
-        assert_eq!(composer.perm_label_text(), "自动放行");
+        assert_eq!(composer.perm_label_text(), text(Key::ChatPermissionAuto));
         perm_btns.clear();
         collect_buttons_in_widget(&composer.perm_popover().child().unwrap(), &mut perm_btns);
         perm_btns[0].emit_clicked();
@@ -2514,8 +2616,8 @@ fn xvfb_chat_composer_controls_thought_hide_busy_guard_narrow_merge_and_permissi
 
         // A locked approval policy keeps its label and disables the permission button.
         for (mode, label) in [
-            (PermissionMode::Interactive, "询问"),
-            (PermissionMode::AutoApprove, "自动放行"),
+            (PermissionMode::Interactive, text(Key::ChatPermissionAsk)),
+            (PermissionMode::AutoApprove, text(Key::ChatPermissionAuto)),
         ] {
             composer.set_permission_state(mode, true, false);
             assert_eq!(composer.perm_label_text(), label);
@@ -2538,7 +2640,7 @@ fn xvfb_chat_composer_controls_thought_hide_busy_guard_narrow_merge_and_permissi
         assert!(
             perm_labels
                 .iter()
-                .any(|l| l.text().contains("禁止回切询问")),
+                .any(|l| l.text() == text(Key::ChatPermissionCannotAskHint)),
             "hint explaining disabled Ask item must appear"
         );
 
@@ -2600,7 +2702,10 @@ fn xvfb_chat_queued_turns_withdraw_refill_preserve_and_system_hiding() {
         assert_eq!(view.composer().text(), "第一条排队消息");
         assert_eq!(view.queued_user_row_count(), 0);
         assert!(!view.queued_panel_visible());
-        assert_eq!(toasts.borrow().as_slice(), ["已撤回排队消息"]);
+        assert_eq!(
+            toasts.borrow().as_slice(),
+            [text(Key::ChatQueueWithdrawnToast)]
+        );
 
         // 4. Withdrawing an item that already began sending (Ok(None)) silently syncs.
         view.handle_withdraw_result(99, None);
@@ -2930,32 +3035,32 @@ fn xvfb_chat_dual_layer_history_replay_no_duplicate_and_sticky_bottom() {
     assert_eq!(deserialize_transcript(&encoded), sample);
     assert_eq!(
         sidebar::history_status_text(HistorySessionStatus::Running),
-        "运行中"
+        text(Key::RunningLabel)
     );
     assert_eq!(
         sidebar::history_status_text(HistorySessionStatus::Exited),
-        "已退出"
+        text(Key::ExitedLabel)
     );
     assert_eq!(
         sidebar::history_status_text(HistorySessionStatus::Interrupted),
-        "已中断"
+        text(Key::HistoryStatusInterrupted)
     );
     assert_eq!(
         sidebar::history_status_text(HistorySessionStatus::Failed),
-        "失败"
+        text(Key::HistoryStatusFailed)
     );
     let now_ms = 1_766_040_000_000_i64;
     assert_eq!(
         sidebar::format_history_time(now_ms - 15_000, now_ms),
-        "刚刚"
+        text(Key::HistoryTimeJustNow)
     );
     assert_eq!(
         sidebar::format_history_time(now_ms - 10 * 60_000, now_ms),
-        "10 分钟前"
+        format!("10 {}", text(Key::HistoryTimeMinutesAgo))
     );
     assert_eq!(
         sidebar::format_history_time(now_ms - 2 * 3_600_000, now_ms),
-        "2 小时前"
+        format!("2 {}", text(Key::HistoryTimeHoursAgo))
     );
 
     run_on_test_gtk(|| {
@@ -3412,26 +3517,39 @@ fn xvfb_settings_discovery_append_without_overwrite_probe_and_auto_hide() {
             },
         );
 
-        let handle = SettingsTestHandle::open_with_host(
+        let default_ws = anulus_core::WorkspacesConfig {
+            level1: anulus_core::WorkspaceConfigEntry {
+                id: "daily".into(),
+                path: "root".into(),
+            },
+            level2: Vec::new(),
+            level3: Vec::new(),
+        };
+        let handle = SettingsTestHandle::open_full_with_host(
             &win,
             worker,
+            std::path::PathBuf::new(),
+            std::path::PathBuf::new(),
             RuntimeSettings::default(),
+            default_ws,
             engines,
+            anulus_core::routing::Profiles::new(),
             |_| {},
             false,
         );
         pump_gtk_for(std::time::Duration::from_millis(40));
 
         let ctrl = handle.controller().expect("controller alive");
-        ctrl.set_visible_page("engines");
+        ctrl.set_visible_page("tools");
         assert!(ctrl.detail_group_visible());
         assert_eq!(ctrl.detail_group_title(), "primary");
         assert!(!ctrl.env_expanded(), "env section must start collapsed");
         assert_eq!(
             ctrl.perm_option_count(),
-            3,
-            "Codex exposes a default and two approval strategies"
+            2,
+            "Codex exposes Ask and Auto without redundant Default option"
         );
+        assert_eq!(ctrl.perm_selected_index(), 0);
         assert!(
             ctrl.protocol_subtitle().contains("Codex"),
             "Codex tool with codex_* options should advertise clear hint before switching"
@@ -3451,16 +3569,16 @@ fn xvfb_settings_discovery_append_without_overwrite_probe_and_auto_hide() {
             ctrl.probe_is_ok() && !ctrl.probe_text().is_empty()
         });
 
-        // Both protocols expose the same approval strategies.
+        // Both protocols expose the same two approval strategies (Ask / Auto).
         ctrl.set_protocol_index(0);
         assert_eq!(
             ctrl.perm_option_count(),
-            3,
-            "ACP exposes a default and two approval strategies"
+            2,
+            "ACP exposes Ask and Auto without redundant Default option"
         );
         assert!(ctrl.protocol_subtitle().contains("ACP"));
         ctrl.set_protocol_index(1);
-        assert_eq!(ctrl.perm_option_count(), 3);
+        assert_eq!(ctrl.perm_option_count(), 2);
 
         // Inject 2 discovered CLIs -> discovered group becomes visible.
         let agy = DiscoveredProtocolAgent {
@@ -3622,22 +3740,31 @@ profile = "local"
             win.is_mapped()
         });
 
-        let load_pair = || {
+        let load_all = || {
             let loaded = Config::load(&config_path, &root.join("home")).unwrap();
-            (loaded.runtime_settings(), loaded.engines)
+            (
+                loaded.runtime_settings(),
+                loaded.configured_workspaces().clone(),
+                loaded.engines,
+                loaded.profiles,
+            )
         };
 
         // 1. Validation failures keep dialog open, surface errors, and leave disk untouched.
-        let (runtime, engines) = load_pair();
+        let (runtime, workspaces, engines, profiles) = load_all();
         let refreshed = Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
-        let handle = SettingsTestHandle::open_with_host(
+        let handle = SettingsTestHandle::open_full_with_host(
             &win,
             worker.clone(),
+            root.join("home"),
+            config_path.clone(),
             runtime,
+            workspaces,
             engines,
+            profiles,
             {
                 let refreshed = refreshed.clone();
-                move |ids| refreshed.borrow_mut().push(ids)
+                move |choices| refreshed.borrow_mut().push(choices.engines)
             },
             false,
         );
@@ -3646,7 +3773,7 @@ profile = "local"
         let initial_bytes = fs::read(&config_path).unwrap();
         {
             let ctrl = handle.controller().unwrap();
-            ctrl.set_visible_page("engines");
+            ctrl.set_visible_page("tools");
             ctrl.set_env_add_text("ANULUS_BLOCKED=1");
             ctrl.trigger_save();
         }
@@ -3681,6 +3808,7 @@ profile = "local"
                 ctrl.footer_status_text(),
                 text(Key::SettingsEngineProfileRefError)
             );
+            assert_eq!(ctrl.active_tab(), settings::model::SettingsTab::Routing);
             assert_eq!(fs::read(&config_path).unwrap(), initial_bytes);
             assert!(refreshed.borrow().is_empty());
         }
@@ -3694,15 +3822,19 @@ profile = "local"
 
         // 2. Joint save: add `omp` + reference `omp` in proxy rules -> succeeds, preserves advanced fields,
         //    refreshes engine choices, auto-closes dialog, and drops controller+dialog with 0 cycles!
-        let (runtime, engines) = load_pair();
-        let handle = SettingsTestHandle::open_with_host(
+        let (runtime, workspaces, engines, profiles) = load_all();
+        let handle = SettingsTestHandle::open_full_with_host(
             &win,
             worker.clone(),
+            root.join("home"),
+            config_path.clone(),
             runtime,
+            workspaces,
             engines,
+            profiles,
             {
                 let refreshed = refreshed.clone();
-                move |ids| refreshed.borrow_mut().push(ids)
+                move |choices| refreshed.borrow_mut().push(choices.engines)
             },
             false,
         );
@@ -3764,15 +3896,19 @@ profile = "local"
         );
 
         // 3. Joint save: delete `secondary` AND drop its proxy rule in one atomic save!
-        let (runtime, engines) = load_pair();
-        let handle = SettingsTestHandle::open_with_host(
+        let (runtime, workspaces, engines, profiles) = load_all();
+        let handle = SettingsTestHandle::open_full_with_host(
             &win,
             worker.clone(),
+            root.join("home"),
+            config_path.clone(),
             runtime,
+            workspaces,
             engines,
+            profiles,
             {
                 let refreshed = refreshed.clone();
-                move |ids| refreshed.borrow_mut().push(ids)
+                move |choices| refreshed.borrow_mut().push(choices.engines)
             },
             false,
         );
@@ -5234,23 +5370,39 @@ HTTPS_PROXY = "{proxy_url}"
     assert!(!err_out.contains(proxy_pass));
     assert!(!err_out.contains("tok_xyz123"));
 
+    let mut seq = 10u64;
+    let ws_draft = settings::model::WorkspacesDraft::from_config(
+        &host.configured_workspaces(),
+        &mut seq,
+    );
     let mut invalid_draft = crate::settings::model::EngineDraft::from_existing(
         1,
         "primary".into(),
         host.configured_engines()["primary"].clone(),
     );
     invalid_draft.env_add_text = format!("API_KEY={secret_v2}\nBAD_LINE_NO_EQUALS_{secret_v2}");
+    let invalid_profiles = settings::model::RouteProfileDraft::from_profiles(
+        &host.configured_profiles(),
+        std::slice::from_ref(&invalid_draft),
+        &mut seq,
+    );
     let invalid_sub = crate::settings::model::SettingsSubmission {
         confirm: true,
         direct: true,
         proxy: String::new(),
         external: String::new(),
+        workspaces: ws_draft.clone(),
         drafts: vec![invalid_draft],
+        profiles: invalid_profiles,
+        expected_fingerprint: None,
     };
-    let (_, scrubbed_err) = settings::save_settings_submission(&backend, invalid_sub).unwrap_err();
+    let save_err = settings::save_settings_submission(&backend, invalid_sub)
+        .err()
+        .unwrap();
     assert!(
-        !scrubbed_err.contains(secret_v2),
-        "validation error leaked newly submitted secret: {scrubbed_err}"
+        !save_err.detail.contains(secret_v2),
+        "validation error leaked newly submitted secret: {}",
+        save_err.detail
     );
 
     // 4. Hot settings reload updates RuntimeOutputFilter immediately for newly added secrets.
@@ -5260,6 +5412,11 @@ HTTPS_PROXY = "{proxy_url}"
         host.configured_engines()["primary"].clone(),
     );
     updated_draft.env_add_text = format!("OPENAI_API_KEY={secret_v2}");
+    let valid_profiles = settings::model::RouteProfileDraft::from_profiles(
+        &host.configured_profiles(),
+        std::slice::from_ref(&updated_draft),
+        &mut seq,
+    );
     let valid_sub = crate::settings::model::SettingsSubmission {
         confirm: true,
         direct: true,
@@ -5267,7 +5424,10 @@ HTTPS_PROXY = "{proxy_url}"
             "[profiles.corp.env]\nHTTPS_PROXY = \"{proxy_url}\"\n"
         ),
         external: String::new(),
+        workspaces: ws_draft,
         drafts: vec![updated_draft],
+        profiles: valid_profiles,
+        expected_fingerprint: None,
     };
     settings::save_settings_submission(&backend, valid_sub).unwrap();
     let after_hot_reload = backend.redact_text(format!("leaked {secret_v2} and {proxy_url}"));
@@ -8101,12 +8261,16 @@ general = [{ engine = "primary" }]
             "L3 session display name missing: {texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t == "独立验收 · TASK-BATCH"),
+            texts
+                .iter()
+                .any(|t| t == &format!("{} · TASK-BATCH", text(Key::VerifyLabel))),
             "L3 parallel verify batch title missing: {texts:?}"
         );
         assert!(texts.iter().any(|t| t == "1/2"), "batch progress missing: {texts:?}");
         assert!(
-            texts.iter().any(|t| t == "未送达回执 · TASK-R"),
+            texts.iter().any(|t| {
+                t == &format!("{} · TASK-R", text(Key::ReceiptUndeliveredTitle))
+            }),
             "undelivered receipt strip missing: {texts:?}"
         );
         assert!(
@@ -8127,9 +8291,9 @@ general = [{ engine = "primary" }]
         collect_labels_in_widget(expanders[0].upcast_ref(), &mut batch_labels);
         let batch_texts: Vec<String> = batch_labels.iter().map(|l| l.text().to_string()).collect();
         assert!(
-            batch_texts
-                .iter()
-                .any(|t| t == "独立验收 · TASK-BATCH · primary (v1)"),
+            batch_texts.iter().any(|t| {
+                t == &format!("{} · TASK-BATCH · primary (v1)", text(Key::VerifyLabel))
+            }),
             "verify batch member 1 missing: {batch_texts:?}"
         );
 
@@ -8832,14 +8996,14 @@ fn xvfb_interleaved_turn_blocks_plan_checklist_subagent_and_v1_transcript() {
     };
 
     // 1. ToolStatusLocalizer coverage.
-    assert_eq!(localize_tool_status("completed").label, "已完成");
+    assert_eq!(localize_tool_status("completed").label, text(Key::CompletedLabel));
     assert_eq!(localize_tool_status("in_progress").tone, ToolStatusTone::Running);
-    assert_eq!(localize_tool_status("pending").label, "待执行");
+    assert_eq!(localize_tool_status("pending").label, text(Key::PendingLabel));
     assert_eq!(localize_tool_status("failed").tone, ToolStatusTone::Error);
-    assert_eq!(localize_tool_status("declined").label, "已拒绝");
-    assert_eq!(localize_tool_status("cancelled").label, "已停止");
-    assert_eq!(localize_tool_status("timeout").label, "已超时");
-    assert_eq!(localize_tool_status("expired").label, "已过期");
+    assert_eq!(localize_tool_status("declined").label, text(Key::ChatApprovalDeniedLabel));
+    assert_eq!(localize_tool_status("cancelled").label, text(Key::ChatTurnCancelledLabel));
+    assert_eq!(localize_tool_status("timeout").label, text(Key::StatusTimedOutLabel));
+    assert_eq!(localize_tool_status("expired").label, text(Key::ChatApprovalExpiredLabel));
 
     run_on_test_gtk(|| {
         install_test_css_once();
@@ -8878,7 +9042,10 @@ fn xvfb_interleaved_turn_blocks_plan_checklist_subagent_and_v1_transcript() {
         assert!(trace.shows_group_header());
         assert!(trace.is_expanded());
         assert!(
-            trace.summary_text().contains("正在执行：cargo test --workspace"),
+            trace.summary_text().contains(&i18n::colon_pair(
+                Key::ChatTraceRunningPrefix,
+                "cargo test --workspace"
+            )),
             "active multi-step TraceGroup should display latest step: {}",
             trace.summary_text()
         );
@@ -8886,7 +9053,14 @@ fn xvfb_interleaved_turn_blocks_plan_checklist_subagent_and_v1_transcript() {
         // First text segment auto-collapses the preceding multi-step TraceGroup!
         card.append_text_item(ItemId(10), "第一段结论。");
         assert!(!trace.is_expanded());
-        assert_eq!(trace.summary_text(), "已完成 2 步");
+        assert_eq!(
+            trace.summary_text(),
+            format!(
+                "{} 2 {}",
+                text(Key::ChatTraceCompletedPrefix),
+                text(Key::ChatStepUnit)
+            )
+        );
 
         // Subagent tool update renders standalone SubagentCard (not inside TraceGroup).
         card.upsert_tool(&ToolUpdate {
@@ -8909,7 +9083,7 @@ fn xvfb_interleaved_turn_blocks_plan_checklist_subagent_and_v1_transcript() {
         let subagents = card.subagent_cards();
         assert_eq!(subagents.len(), 1);
         assert_eq!(subagents[0].title_text(), "Code Reviewer");
-        assert_eq!(subagents[0].status_text(), "已完成");
+        assert_eq!(subagents[0].status_text(), text(Key::CompletedLabel));
         assert_eq!(subagents[0].prompt_text(), "检查边界条件");
         assert_eq!(subagents[0].output_text(), "review ok");
         assert!(!subagents[0].is_expanded());
@@ -8938,7 +9112,7 @@ fn xvfb_interleaved_turn_blocks_plan_checklist_subagent_and_v1_transcript() {
         assert!(appr.offers_allow_always());
         assert_eq!(appr.buttons().len(), 2);
         assert!(card.resolve_approval(ApprovalId(44), ApprovalDisposition::Expired));
-        assert!(appr.label_text().contains("已过期"));
+        assert!(appr.label_text().contains(text(Key::ChatApprovalExpiredLabel)));
 
         // Second text segment with distinct ItemId stays separated from ItemId(10).
         card.append_text_item(ItemId(20), "第二段结论。");
@@ -10425,5 +10599,1526 @@ fn xvfb_streaming_markdown_updates_visibly_inside_unclosed_code_fence() {
         diagram_card.teardown();
         card.teardown();
         win.close();
+    });
+}
+
+
+#[test]
+fn settings_4tab_model_workspaces_routing_and_error_classification() {
+    use anulus_core::{
+        ExecutionWorkspaceConfigEntry, ProtocolKind, ProtocolPermissionMode, WorkspaceConfigEntry,
+        WorkspacesConfig,
+        config::EngineConfig,
+        routing::{BUILTIN_PROFILES, Profiles},
+    };
+    use settings::model::{
+        EngineDraft, RouteCandidateDraft, RouteProfileDraft, RoutingSection, SettingsSubmission,
+        SettingsTab, WorkspacesDraft, abbreviate_home_path, classify_host_save_error,
+        is_valid_workspace_id, permission_options, suggested_workspace_id_for_dir,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Permission dropdown has only Interactive and AutoApprove (no redundant Default option).
+    assert_eq!(
+        permission_options(),
+        &[
+            ProtocolPermissionMode::Interactive,
+            ProtocolPermissionMode::AutoApprove,
+        ]
+    );
+    let default_engine_cfg = EngineConfig {
+        program: "/bin/sh".into(),
+        adapter: None,
+        home_mode: None,
+        read_only_args: Vec::new(),
+        enforce_landlock: None,
+        model_arg: None,
+        default_family: None,
+        protocol: Some(ProtocolKind::Acp),
+        protocol_args: Vec::new(),
+        protocol_read_only_args: Vec::new(),
+        protocol_model_arg: None,
+        protocol_env: BTreeMap::new(),
+        protocol_env_unset: Vec::new(),
+        protocol_permission_mode: None,
+        codex_sandbox: None,
+        codex_approval_policy: None,
+    };
+    let draft_default = EngineDraft::from_existing(1, "acp-a".into(), default_engine_cfg.clone());
+    assert_eq!(
+        draft_default.permission_mode,
+        ProtocolPermissionMode::Interactive
+    );
+    // Untouched engine preserves None so 3-way merge sees no spurious diff.
+    assert_eq!(
+        draft_default.to_engine_config().unwrap().1.protocol_permission_mode,
+        None
+    );
+
+    // 2. Workspace ID validation, home abbreviation, and suggested IDs.
+    assert!(is_valid_workspace_id("daily"));
+    assert!(is_valid_workspace_id("studio/repo-1.0"));
+    assert!(!is_valid_workspace_id(""));
+    assert!(!is_valid_workspace_id("bad space"));
+    assert!(!is_valid_workspace_id("a//b"));
+    assert!(!is_valid_workspace_id("../escape"));
+
+    let home = Path::new("/tmp/test-home");
+    assert_eq!(
+        abbreviate_home_path(Path::new("/tmp/test-home/projects/demo"), home),
+        "~/projects/demo"
+    );
+    assert_eq!(abbreviate_home_path(home, home), "~");
+    assert_eq!(
+        abbreviate_home_path(Path::new("/opt/other"), home),
+        "/opt/other"
+    );
+    let existing = BTreeSet::from(["repo".to_owned()]);
+    assert_eq!(
+        suggested_workspace_id_for_dir(Path::new("/tmp/org/repo"), &existing),
+        "org/repo"
+    );
+
+    // 3. Workspaces validation preserves raw ~/ spelling and catches invalid/duplicate/missing L2.
+    let base_ws = WorkspacesConfig {
+        level1: WorkspaceConfigEntry {
+            id: "daily".into(),
+            path: "~/daily".into(),
+        },
+        level2: vec![WorkspaceConfigEntry {
+            id: "studio".into(),
+            path: "~/studio".into(),
+        }],
+        level3: vec![ExecutionWorkspaceConfigEntry {
+            id: "studio/app".into(),
+            path: "~/code/app".into(),
+            level2: "studio".into(),
+        }],
+    };
+    let mut seq = 10u64;
+    let ws_draft = WorkspacesDraft::from_config(&base_ws, &mut seq);
+    let saved_ws = ws_draft.to_workspaces_config().unwrap();
+    assert_eq!(saved_ws.level1.path, "~/daily");
+    assert_eq!(saved_ws.level3[0].level2, "studio");
+
+    let mut dup_ws = ws_draft.clone();
+    dup_ws.level2[0].id = "daily".into();
+    assert_eq!(
+        dup_ws.to_workspaces_config().unwrap_err().0,
+        Key::SettingsWorkspaceDuplicateError
+    );
+
+    let mut orphan_l3 = ws_draft.clone();
+    orphan_l3.level3[0].level2 = "missing-l2".into();
+    assert_eq!(
+        orphan_l3.to_workspaces_config().unwrap_err().0,
+        Key::SettingsWorkspaceLevel2Error
+    );
+
+    // 4. Built-in 6 profiles + custom profiles + candidate validation.
+    let engines = vec![
+        EngineDraft::from_existing(1, "eng-a".into(), default_engine_cfg.clone()),
+        EngineDraft::from_existing(2, "eng-b".into(), default_engine_cfg),
+    ];
+    let mut raw_profiles = Profiles::new();
+    raw_profiles.insert(
+        "general".into(),
+        vec![anulus_core::StackCandidate {
+            engine: "eng-a".into(),
+            model: Some("model-1".into()),
+            model_family: None,
+            thought_level: Some("high".into()),
+        }],
+    );
+    raw_profiles.insert(
+        "verify_custom".into(),
+        vec![anulus_core::StackCandidate {
+            engine: "eng-b".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        }],
+    );
+    let mut route_drafts = RouteProfileDraft::from_profiles(&raw_profiles, &engines, &mut seq);
+    assert_eq!(route_drafts.len(), BUILTIN_PROFILES.len() + 1);
+    for (idx, builtin) in BUILTIN_PROFILES.iter().enumerate() {
+        assert_eq!(route_drafts[idx].name, *builtin);
+        assert!(route_drafts[idx].is_builtin);
+    }
+    assert_eq!(
+        route_drafts.last().unwrap().section(),
+        RoutingSection::Verification
+    );
+
+    // Empty built-ins are omitted on save; populated profiles preserve thought_level.
+    let validated = SettingsSubmission {
+        confirm: true,
+        direct: false,
+        proxy: String::new(),
+        external: String::new(),
+        workspaces: ws_draft.clone(),
+        drafts: engines.clone(),
+        profiles: route_drafts.clone(),
+        expected_fingerprint: None,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(validated.profiles.len(), 2);
+    assert_eq!(
+        validated.profiles["general"][0].thought_level.as_deref(),
+        Some("high")
+    );
+    assert_eq!(validated.profiles["verify_custom"][0].model, None);
+
+    // Empty custom profile fails and routes error to Routing tab.
+    route_drafts.push(RouteProfileDraft {
+        key: 999,
+        name: "empty_custom".into(),
+        is_builtin: false,
+        candidates: Vec::new(),
+    });
+    let err = SettingsSubmission {
+        confirm: true,
+        direct: false,
+        proxy: String::new(),
+        external: String::new(),
+        workspaces: ws_draft.clone(),
+        drafts: engines.clone(),
+        profiles: route_drafts.clone(),
+        expected_fingerprint: None,
+    }
+    .validate()
+    .err()
+    .unwrap();
+    assert_eq!(err.tab, SettingsTab::Routing);
+    assert_eq!(err.key, Key::SettingsRouteEmptyError);
+
+    // Candidate with missing engine reference routes to Routing tab with SettingsEngineProfileRefError.
+    route_drafts.pop();
+    route_drafts[0].candidates.push(RouteCandidateDraft {
+        key: 1001,
+        engine_key: None,
+        dangling_engine: Some("removed".into()),
+        model: String::new(),
+        thought_level: String::new(),
+        model_family: None,
+    });
+    let ref_err = SettingsSubmission {
+        confirm: true,
+        direct: false,
+        proxy: String::new(),
+        external: String::new(),
+        workspaces: ws_draft,
+        drafts: engines,
+        profiles: route_drafts,
+        expected_fingerprint: None,
+    }
+    .validate()
+    .err()
+    .unwrap();
+    assert_eq!(ref_err.tab, SettingsTab::Routing);
+    assert_eq!(ref_err.key, Key::SettingsEngineProfileRefError);
+
+    // 5. Host save error classification covers every tab cleanly.
+    assert_eq!(
+        classify_host_save_error("workspace studio has an active session and cannot be changed"),
+        (SettingsTab::Workspaces, Key::SettingsWorkspaceActiveError)
+    );
+    assert_eq!(
+        classify_host_save_error("configuration conflict: level1 was modified externally"),
+        (SettingsTab::General, Key::SettingsDiskConflictError)
+    );
+    assert_eq!(
+        classify_host_save_error("profile general references unknown engine ghost"),
+        (SettingsTab::Routing, Key::SettingsEngineProfileRefError)
+    );
+    assert_eq!(
+        classify_host_save_error("proxy rule references unknown engine ghost"),
+        (SettingsTab::General, Key::ProxyError)
+    );
+    assert_eq!(
+        classify_host_save_error("engine a: invalid protocol environment"),
+        (SettingsTab::Tools, Key::SettingsEngineEnvError)
+    );
+}
+
+#[test]
+fn xvfb_settings_4tab_workspaces_routing_external_reload_and_tab_switch() {
+    use anulus_core::{Config, Role, orchestrator::SessionRequest};
+    use libadwaita::prelude::AdwDialogExt;
+    use settings::{
+        SettingsTestHandle,
+        model::{RoutingSection, SettingsTab},
+    };
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("daily-dir/runs")).unwrap();
+        fs::create_dir_all(home.join("studio-dir/runs")).unwrap();
+        fs::create_dir_all(home.join("extra-l2/runs")).unwrap();
+        fs::create_dir_all(home.join("repo-dir")).unwrap();
+
+        // Minimal silent ACP stub that stays alive until terminated so we can lock a workspace!
+        let stub = root.join("hold-stub.sh");
+        fs::write(
+            &stub,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' "$id"
+      ;;
+    *'"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"hold-1","models":{"availableModels":[],"currentModelId":"m1"}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+confirm_before_dispatch = true
+
+[level1]
+id = "daily"
+path = "~/daily-dir"
+
+[[level2]]
+id = "studio"
+path = "~/studio-dir"
+
+[engines.alpha]
+program = {:?}
+protocol = "acp"
+
+[engines.beta]
+program = {:?}
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "alpha" }}]
+verify = [{{ engine = "beta" }}]
+"#,
+                stub.display().to_string(),
+                stub.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(960)
+            .default_height(720)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            win.is_mapped()
+        });
+
+        let load_all = || {
+            let loaded = Config::load(&config_path, &home).unwrap();
+            (
+                loaded.runtime_settings(),
+                loaded.configured_workspaces().clone(),
+                loaded.engines,
+                loaded.profiles,
+            )
+        };
+
+        // 1. Add L2 & L3 workspaces, edit routing candidates (order + model + thought_level) and custom profile,
+        //    save via update_full_settings, verify untouched ~/daily-dir spelling & persisted routing!
+        let (runtime, workspaces, engines, profiles) = load_all();
+        let saved_choices = Rc::new(RefCell::new(Vec::<(Vec<String>, Vec<String>)>::new()));
+        let handle = SettingsTestHandle::open_full_with_host(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            runtime,
+            workspaces,
+            engines,
+            profiles,
+            {
+                let saved_choices = saved_choices.clone();
+                move |choices| {
+                    saved_choices
+                        .borrow_mut()
+                        .push((choices.engines, choices.profiles));
+                }
+            },
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        {
+            let ctrl = handle.controller().unwrap();
+            assert!(!ctrl.external_banner_visible());
+            ctrl.set_visible_page("workspaces");
+            assert_eq!(ctrl.active_tab(), SettingsTab::Workspaces);
+            ctrl.add_level2_workspace();
+            ctrl.add_level3_workspace();
+            ctrl.mutate_workspaces(|ws| {
+                ws.level2[1].id = "extra".into();
+                ws.level2[1].path = "~/extra-l2".into();
+                ws.level3[0].id = "extra/repo".into();
+                ws.level3[0].level2 = "extra".into();
+                ws.level3[0].path = "~/repo-dir".into();
+            });
+
+            ctrl.set_visible_page("routing");
+            assert_eq!(ctrl.active_tab(), SettingsTab::Routing);
+            let general_key = ctrl.find_profile_key_by_name("general").unwrap();
+            ctrl.select_profile(general_key);
+            ctrl.add_route_candidate(general_key);
+            let beta_key = ctrl.find_key_by_id("beta").unwrap();
+            ctrl.mutate_profiles(|profs| {
+                let general = profs.iter_mut().find(|p| p.key == general_key).unwrap();
+                general.candidates[0].model = "m-primary".into();
+                general.candidates[0].thought_level = "medium".into();
+                general.candidates[1].engine_key = Some(beta_key);
+                general.candidates[1].model = "m-fallback".into();
+                general.candidates[1].thought_level = "high".into();
+            });
+            // Move second candidate up so `beta` becomes first!
+            let second_cand_key = ctrl
+                .profiles_snapshot()
+                .into_iter()
+                .find(|p| p.key == general_key)
+                .unwrap()
+                .candidates[1]
+                .key;
+            ctrl.move_route_candidate(general_key, second_cand_key, -1);
+
+            // Add a custom execution profile
+            ctrl.add_route_profile(RoutingSection::Execution);
+            assert_eq!(ctrl.selected_profile_name().as_deref(), Some("custom"));
+
+            ctrl.trigger_save();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            handle.controller().is_none() && handle.dialog().is_none()
+        });
+        assert_eq!(saved_choices.borrow().len(), 1);
+        assert!(saved_choices.borrow()[0].1.contains(&"custom".to_owned()));
+
+        let persisted = Config::load(&config_path, &home).unwrap();
+        assert_eq!(persisted.configured_workspaces().level1.path, "~/daily-dir");
+        assert_eq!(persisted.configured_workspaces().level2.len(), 2);
+        assert_eq!(persisted.configured_workspaces().level3[0].id, "extra/repo");
+        assert_eq!(persisted.profiles["general"][0].engine, "beta");
+        assert_eq!(
+            persisted.profiles["general"][0].thought_level.as_deref(),
+            Some("high")
+        );
+        assert_eq!(persisted.profiles["general"][1].engine, "alpha");
+        assert!(persisted.profiles.contains_key("custom"));
+
+        // 2. External config.toml change detection -> banner appears, save blocked until Reload -> Reload updates form!
+        let (runtime, workspaces, engines, profiles) = load_all();
+        let handle = SettingsTestHandle::open_full_with_host(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            runtime,
+            workspaces,
+            engines,
+            profiles,
+            |_| {},
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        // Externally flip confirm_before_dispatch = false on disk.
+        let disk_before = fs::read_to_string(&config_path).unwrap();
+        let disk_modified =
+            disk_before.replace("confirm_before_dispatch = true", "confirm_before_dispatch = false");
+        assert_ne!(disk_before, disk_modified);
+        fs::write(&config_path, &disk_modified).unwrap();
+
+        {
+            let ctrl = handle.controller().unwrap();
+            assert!(ctrl.confirm_active());
+            ctrl.check_external_change();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| c.external_banner_visible())
+        });
+        // Clicking Save without reloading must NOT silently overwrite external edit!
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.trigger_save();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_saving() && c.footer_has_error())
+        });
+        {
+            let ctrl = handle.controller().unwrap();
+            assert_eq!(
+                ctrl.footer_status_text(),
+                text(Key::SettingsDiskConflictError)
+            );
+            assert_eq!(fs::read_to_string(&config_path).unwrap(), disk_modified);
+
+            // Click Reload -> loads confirm_before_dispatch = false, updates fingerprint, hides banner!
+            ctrl.reload_from_disk();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.external_banner_visible() && !c.confirm_active())
+        });
+        // Now Save succeeds cleanly!
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.trigger_save();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            handle.controller().is_none()
+        });
+
+        // 3. Active session on `studio` prevents modifying `studio`, returns desensitized error & switches to Workspaces tab!
+        let opened_sid = Rc::new(RefCell::new(None::<String>));
+        worker.call::<worker::Outcome<String>>(
+            |state| {
+                let req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+                state
+                    .host()?
+                    .open_session(req)
+                    .map_err(|error| state.error(error))
+            },
+            {
+                let opened_sid = opened_sid.clone();
+                move |res| {
+                    *opened_sid.borrow_mut() = Some(res.expect("open active session"));
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            opened_sid.borrow().is_some()
+        });
+
+        let (runtime, workspaces, engines, profiles) = load_all();
+        let handle = SettingsTestHandle::open_full_with_host(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            runtime,
+            workspaces,
+            engines,
+            profiles,
+            |_| {},
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.mutate_workspaces(|ws| {
+                ws.level2[0].path = "~/extra-l2".into();
+            });
+            // Switch away to General tab, then save -> error must auto-switch back to Workspaces tab!
+            ctrl.set_visible_page("general");
+            assert_eq!(ctrl.active_tab(), SettingsTab::General);
+            ctrl.trigger_save();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_saving() && c.footer_has_error())
+        });
+        {
+            let ctrl = handle.controller().unwrap();
+            assert_eq!(
+                ctrl.footer_status_text(),
+                text(Key::SettingsWorkspaceActiveError)
+            );
+            assert!(
+                ctrl.footer_tooltip()
+                    .as_deref()
+                    .is_some_and(|tip| tip.contains("studio"))
+            );
+            assert_eq!(ctrl.active_tab(), SettingsTab::Workspaces);
+        }
+        if let Some(dialog) = handle.dialog() {
+            dialog.force_close();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle.controller().is_none()
+        });
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        win.close();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn stats_dashboard_formatting_time_window_and_recent_runs_ordering() {
+    use anulus_core::{
+        EventKind,
+        ledger::Timestamp,
+        stats::{CostTotals, Metrics, Run, TokenTotals},
+    };
+    use stats::{
+        StatsTimeRange, cached_tokens, cost_per_million, first_pass_rate, format_compact_tokens,
+        format_duration_f64, format_duration_u64, format_percent, format_usd, recent_runs_sorted,
+        total_cost_usd, total_tokens,
+    };
+
+    // Time window start timestamps
+    let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+        .unwrap()
+        .timestamp();
+    assert_eq!(StatsTimeRange::All.start_timestamp(now_secs), None);
+    let t7 = StatsTimeRange::Last7Days.start_timestamp(now_secs).unwrap();
+    let t15 = StatsTimeRange::Last15Days.start_timestamp(now_secs).unwrap();
+    let t30 = StatsTimeRange::Last30Days.start_timestamp(now_secs).unwrap();
+    assert_eq!(t7, Timestamp::parse_from_rfc3339("2026-12-14T00:00:00Z").unwrap());
+    assert_eq!(t15, Timestamp::parse_from_rfc3339("2026-12-06T00:00:00Z").unwrap());
+    assert_eq!(t30, Timestamp::parse_from_rfc3339("2026-11-21T00:00:00Z").unwrap());
+
+    // First-pass rate & cost/token helpers
+    let mut m = Metrics::default();
+    assert_eq!(first_pass_rate(&m), None);
+    assert_eq!(format_percent(first_pass_rate(&m)), text(Key::StatsUnavailable));
+    m.verify_passed = 4;
+    m.verify_rework = 1;
+    assert_eq!(first_pass_rate(&m), Some(0.8));
+    assert_eq!(format_percent(first_pass_rate(&m)), "80.0%");
+
+    let tokens = TokenTotals {
+        input: 1_200_000,
+        output: 300_000,
+        cache_read: 500_000,
+        cache_write: 0,
+        reasoning: 15_000,
+    };
+    assert_eq!(cached_tokens(&tokens), 500_000);
+    assert_eq!(total_tokens(&tokens), 2_000_000);
+    assert_eq!(format_compact_tokens(950), "950");
+    assert_eq!(format_compact_tokens(1_250), "1.25K");
+    assert_eq!(format_compact_tokens(2_000_000), "2M");
+
+    m.cost = CostTotals {
+        actual_usd: 4.0,
+        estimated_usd: 2.0,
+        actual_samples: 1,
+        estimated_samples: 1,
+    };
+    let cost = total_cost_usd(&m);
+    assert_eq!(cost, Some(6.0));
+    assert_eq!(format_usd(cost), "$6.00");
+    assert_eq!(format_usd(Some(0.00005)), "<$0.0001");
+    assert_eq!(cost_per_million(cost, 2_000_000), Some(3.0));
+    assert_eq!(format_duration_f64(Some(42.4)), "42s");
+    assert_eq!(format_duration_u64(Some(125)), "2m 5s");
+    assert_eq!(format_duration_u64(Some(3_720)), "1h 02m");
+
+    // Recent runs sorted descending by ts
+    let make_run = |id: &str, ts: &str| Run {
+        workspace: "daily".into(),
+        host: "h1".into(),
+        task_id: id.into(),
+        job_id: None,
+        brief_version: None,
+        event_id: format!("evt-{id}"),
+        ts: Timestamp::parse_from_rfc3339(ts).unwrap(),
+        latest_event: EventKind::Delivered,
+        engine: Some("acp".into()),
+        model: Some("m1".into()),
+        model_family: Some("fam".into()),
+        profile: Some("general".into()),
+        duration_sec: Some(10),
+        reason_code: None,
+        usage: None,
+        summary: None,
+    };
+    let runs = vec![
+        make_run("OLD", "2026-12-01T00:00:00Z"),
+        make_run("NEW", "2026-12-20T00:00:00Z"),
+        make_run("MID", "2026-12-10T00:00:00Z"),
+    ];
+    let sorted = recent_runs_sorted(&runs, 2);
+    assert_eq!(
+        sorted.iter().map(|r| r.task_id.as_str()).collect::<Vec<_>>(),
+        vec!["NEW", "MID"]
+    );
+}
+
+#[test]
+fn xvfb_stats_dashboard_time_window_filters_kpis_breakdowns_and_export() {
+    use anulus_core::ledger::Timestamp;
+    use libadwaita::prelude::AdwDialogExt;
+    use stats::{BreakdownTab, ExportFormat, StatsTestHandle, StatsTimeRange};
+    use std::{cell::Cell, fs};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+        fs::create_dir_all(home.join("area/runs")).unwrap();
+
+        let secret = "STATS_SECRET_TOKEN_998877";
+        let ledger_daily = [
+            serde_json::json!({
+                "ts": "2026-12-19T12:00:00Z", "event_id": "e1", "host": "host-a",
+                "task_id": "T-2D", "job_id": "j1", "event": "delivered", "role": "L3",
+                "engine": "eng-a", "model": "model-alpha", "model_family": "alpha",
+                "profile": "general", "duration_sec": 30,
+                "usage": {"input_tokens": 600, "cache_read_tokens": 400, "output_tokens": 200, "reasoning_tokens": 50, "cost_usd": 0.12},
+                "summary": format!("ok {secret}")
+            }),
+            serde_json::json!({
+                "ts": "2026-12-19T12:05:00Z", "event_id": "e2", "host": "host-a",
+                "task_id": "T-2D", "job_id": "j2", "parent_job_id": "j1",
+                "event": "verify_passed", "role": "VERIFY",
+                "engine": "eng-b", "model": "model-beta", "model_family": "beta",
+                "profile": "verify", "duration_sec": 12
+            }),
+            serde_json::json!({
+                "ts": "2026-12-10T12:00:00Z", "event_id": "e3", "host": "host-b",
+                "task_id": "T-11D", "job_id": "j3", "event": "delivered", "role": "L3",
+                "engine": "eng-a", "model": "model-alpha", "model_family": "alpha",
+                "profile": "code", "duration_sec": 60,
+                "usage": {"input_tokens": 1000, "output_tokens": 500, "cost_usd": 0.20}
+            }),
+            serde_json::json!({
+                "ts": "2026-12-10T12:05:00Z", "event_id": "e4", "host": "host-b",
+                "task_id": "T-11D", "job_id": "j4", "parent_job_id": "j3",
+                "event": "verify_rework", "role": "VERIFY", "reason_code": "tech_bug",
+                "engine": "eng-b", "model": "model-beta", "model_family": "beta",
+                "profile": "verify", "duration_sec": 20
+            }),
+        ];
+        fs::write(
+            home.join("root/runs/host-a.jsonl"),
+            ledger_daily
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let ledger_studio = [
+            serde_json::json!({
+                "ts": "2026-11-28T12:00:00Z", "event_id": "e5", "host": "host-a",
+                "task_id": "T-23D", "job_id": "j5", "event": "delivered", "role": "L3",
+                "engine": "eng-a", "model": "model-trial", "model_family": "alpha",
+                "profile": "general", "duration_sec": 45
+            }),
+            serde_json::json!({
+                "ts": "2026-10-01T12:00:00Z", "event_id": "e6", "host": "host-b",
+                "task_id": "T-80D", "job_id": "j6", "event": "failed", "role": "L3",
+                "reason_code": "env_issue", "engine": "eng-b", "model": "model-old",
+                "model_family": "beta", "profile": "deep", "duration_sec": 15
+            }),
+        ];
+        fs::write(
+            home.join("area/runs/host-a.jsonl"),
+            ledger_studio
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+trial_min_samples = 2
+
+[level1]
+id = "daily"
+path = "home/root"
+
+[[level2]]
+id = "studio"
+path = "home/area"
+
+[engines.eng-a]
+program = "/bin/sh"
+protocol = "acp"
+[engines.eng-a.protocol_env]
+SECRET_KEY = "{secret}"
+
+[engines.eng-b]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "eng-a" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(980)
+            .default_height(740)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            win.is_mapped()
+        });
+
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let notices = Rc::new(RefCell::new(Vec::<Key>::new()));
+        let handle = StatsTestHandle::open_with_clock(
+            &win,
+            worker.clone(),
+            vec!["daily".into(), "studio".into()],
+            now_secs,
+            {
+                let notices = notices.clone();
+                move |key| notices.borrow_mut().push(key)
+            },
+        );
+
+        let wait_loaded = || {
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                handle
+                    .controller()
+                    .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+            });
+        };
+        wait_loaded();
+
+        let ctrl = handle.controller().unwrap();
+        // 1. All Time loads all 6 runs, with cache hit rate, first-pass rate (50.0%), trial badge, and validator tooltip!
+        let all_report = ctrl.current_report().unwrap();
+        assert_eq!(all_report.overall.total_runs, 6);
+        assert!(all_report.overall.cache_hit_rate.is_some());
+        let mut labels = Vec::new();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let label_texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(label_texts.iter().any(|t| t == "50.0%"), "{label_texts:?}");
+        assert!(
+            label_texts
+                .iter()
+                .any(|t| t.contains(text(Key::StatsCacheHitLabel))),
+            "cache hit rate badge missing: {label_texts:?}"
+        );
+        assert!(
+            label_texts.iter().any(|t| t == text(Key::TrialLabel)),
+            "is_trial badge missing on expanded family: {label_texts:?}"
+        );
+        assert!(
+            labels.iter().any(|l| {
+                l.tooltip_text().as_deref() == Some(text(Key::StatsVerifyReworkTooltip))
+            }),
+            "validator-scope tooltip missing on breakdown rework column"
+        );
+        // Secret scrubbed everywhere in UI labels!
+        assert!(
+            !label_texts.iter().any(|t| t.contains(secret)),
+            "secret leaked into stats UI!"
+        );
+
+        // 2. Time window switching: 30d -> 5 runs, 15d -> 4 runs, 7d -> 2 runs, back to All -> 6 runs.
+        ctrl.set_time_range(StatsTimeRange::Last30Days);
+        wait_loaded();
+        assert_eq!(ctrl.current_report().unwrap().overall.total_runs, 5);
+
+        ctrl.set_time_range(StatsTimeRange::Last15Days);
+        wait_loaded();
+        assert_eq!(ctrl.current_report().unwrap().overall.total_runs, 4);
+
+        ctrl.set_time_range(StatsTimeRange::Last7Days);
+        wait_loaded();
+        assert_eq!(ctrl.current_report().unwrap().overall.total_runs, 2);
+
+        ctrl.set_time_range(StatsTimeRange::All);
+        wait_loaded();
+        assert_eq!(ctrl.current_report().unwrap().overall.total_runs, 6);
+
+        // 3. Workspace and Host filters.
+        ctrl.select_workspace(Some("studio"));
+        wait_loaded();
+        assert_eq!(ctrl.current_report().unwrap().overall.total_runs, 2);
+
+        ctrl.select_host(Some("host-b"));
+        wait_loaded();
+        assert_eq!(ctrl.current_report().unwrap().overall.total_runs, 1);
+
+        ctrl.select_workspace(None);
+        ctrl.select_host(None);
+        wait_loaded();
+        assert_eq!(ctrl.current_report().unwrap().overall.total_runs, 6);
+
+        // 4. 5-dimension breakdown tabs & model family expand/collapse.
+        assert!(ctrl.expanded_families().contains("alpha"));
+        ctrl.toggle_family("alpha");
+        assert!(!ctrl.expanded_families().contains("alpha"));
+        ctrl.toggle_family("alpha");
+        assert!(ctrl.expanded_families().contains("alpha"));
+        for tab in [
+            BreakdownTab::Model,
+            BreakdownTab::Engine,
+            BreakdownTab::Profile,
+            BreakdownTab::Workspace,
+            BreakdownTab::ModelFamily,
+        ] {
+            ctrl.set_breakdown_tab(tab);
+        }
+
+        // 5. Desensitized JSON/CSV/Markdown export & inline export error banner on bad path.
+        let report_for_export = ctrl.current_report().unwrap();
+        for (fmt, name) in [
+            (ExportFormat::Json, "out.json"),
+            (ExportFormat::Csv, "out.csv"),
+            (ExportFormat::Markdown, "out.md"),
+        ] {
+            let dest = root.join(name);
+            let before_notices = notices.borrow().len();
+            ctrl.export_to_path(report_for_export.clone(), fmt, dest.clone());
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                notices.borrow().len() > before_notices
+            });
+            let written = fs::read_to_string(&dest).unwrap();
+            assert!(!written.is_empty());
+            assert!(!written.contains(secret), "{name} leaked secret!");
+        }
+
+        // Invalid destination path triggers inline export error banner (never swallowed!).
+        let bad_dest = root.join("nonexistent-dir/out.json");
+        ctrl.export_to_path(report_for_export, ExportFormat::Json, bad_dest);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            ctrl.export_error_visible()
+        });
+        assert_eq!(ctrl.export_error_text(), text(Key::StatsExportError));
+
+        drop(ctrl);
+        if let Some(dialog) = handle.dialog() {
+            dialog.force_close();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle.controller().is_none()
+        });
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        win.close();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn xvfb_editor_context_menu_insert_path_copy_relative_and_writable_guard() {
+    use libadwaita::prelude::AdwApplicationWindowExt;
+    use std::{cell::Cell, fs};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = home.join("project");
+        let sub = ws.join("sub dir");
+        fs::create_dir_all(&sub).unwrap();
+        let spaced_file = sub.join("my note.md");
+        fs::write(&spaced_file, "# Hello\n").unwrap();
+
+        let worker = worker::Worker::new();
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(800)
+            .default_height(600)
+            .build();
+        let right_toggle = gtk4::ToggleButton::new();
+        let editor = editor::Editor::new(&worker, &win, &right_toggle);
+        editor.set_home(home.clone());
+
+        let composer = chat::composer::ChatComposer::new(chat::composer::ComposerCallbacks::basic(
+            Rc::new(|_| {}),
+            Rc::new(|| {}),
+        ));
+        let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        container.append(&composer.widget);
+        container.append(&editor.widget);
+        win.set_content(Some(&container));
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            win.is_mapped()
+        });
+
+        let can_insert = Rc::new(Cell::new(false));
+        let toasts = Rc::new(RefCell::new(Vec::<Key>::new()));
+        editor.set_callbacks(editor::EditorCallbacks {
+            can_insert_path: Rc::new({
+                let can_insert = can_insert.clone();
+                move || can_insert.get()
+            }),
+            on_insert_path: Rc::new({
+                let composer = composer.clone();
+                let toasts = toasts.clone();
+                move |path| {
+                    let ok = composer.insert_paths(&[path]);
+                    if ok {
+                        toasts.borrow_mut().push(Key::FilePathInsertedToast);
+                    }
+                    ok
+                }
+            }),
+            on_toast: Rc::new({
+                let toasts = toasts.clone();
+                move |key| toasts.borrow_mut().push(key)
+            }),
+        });
+
+        editor.set_root(ws.clone(), || {});
+        pump_gtk_for(std::time::Duration::from_millis(40));
+
+        // 1. Root path hint displays abbreviated ~/project and relative_path_for resolves cleanly.
+        assert_eq!(editor.test_root_path_text(), "~/project");
+        assert_eq!(
+            editor::relative_path_for(Some(&ws), &spaced_file),
+            "sub dir/my note.md"
+        );
+
+        // 2. When no writable active session, Insert Path item is disabled!
+        editor.test_open_entry_context_menu(spaced_file.clone(), false);
+        let pop = editor.test_context_popover().expect("context popover open");
+        let mut btns = Vec::new();
+        collect_buttons_in_widget(&pop.child().unwrap(), &mut btns);
+        assert_eq!(btns.len(), 4);
+        assert!(!btns[0].is_sensitive(), "Insert Path must be disabled when no writable session");
+        assert!(btns[1].is_sensitive(), "Copy Relative Path must stay enabled");
+        assert!(btns[2].is_sensitive(), "Open Externally must stay enabled");
+        assert!(btns[3].is_sensitive(), "Show in File Manager must stay enabled");
+
+        // Click Copy Relative Path -> closes popover and emits CopiedMessage toast.
+        btns[1].emit_clicked();
+        pump_gtk_for(std::time::Duration::from_millis(25));
+        assert_eq!(toasts.borrow().as_slice(), [Key::CopiedMessage]);
+        assert!(editor.test_context_popover().is_none());
+        assert!(pop.parent().is_none(), "popover must unparent on close");
+
+        // 3. When writable session exists, Insert Path inserts shell-quoted path with spaces for file & directory!
+        can_insert.set(true);
+        composer.set_enabled(true);
+        editor.test_open_entry_context_menu(spaced_file.clone(), false);
+        let pop2 = editor.test_context_popover().expect("second popover");
+        let mut btns2 = Vec::new();
+        collect_buttons_in_widget(&pop2.child().unwrap(), &mut btns2);
+        assert!(btns2[0].is_sensitive());
+        btns2[0].emit_clicked();
+        pump_gtk_for(std::time::Duration::from_millis(25));
+        let inserted = composer.text();
+        assert_eq!(
+            shell_words::split(&inserted).unwrap(),
+            vec![spaced_file.to_str().unwrap()]
+        );
+        assert!(inserted.contains('\'') || inserted.contains('\\'));
+        assert_eq!(
+            toasts.borrow().last().copied(),
+            Some(Key::FilePathInsertedToast)
+        );
+        assert!(pop2.parent().is_none());
+
+        // Also test directory insertion appends with space separator.
+        editor.test_open_entry_context_menu(sub.clone(), true);
+        let pop3 = editor.test_context_popover().expect("dir popover");
+        let mut btns3 = Vec::new();
+        collect_buttons_in_widget(&pop3.child().unwrap(), &mut btns3);
+        btns3[0].emit_clicked();
+        pump_gtk_for(std::time::Duration::from_millis(25));
+        assert_eq!(
+            shell_words::split(&composer.text()).unwrap(),
+            vec![spaced_file.to_str().unwrap(), sub.to_str().unwrap()]
+        );
+
+        // Dismissing open popover explicitly leaves no dangling parent.
+        editor.test_open_entry_context_menu(spaced_file, false);
+        let pop4 = editor.test_context_popover().unwrap();
+        editor.dismiss_context_popover();
+        assert!(editor.test_context_popover().is_none());
+        assert!(pop4.parent().is_none());
+
+        win.close();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn i18n_locale_env_precedence_cli_parsing_and_raii_guard() {
+    use i18n::{Locale, LocaleGuard, current_locale, parse_lang_arg, resolve_locale_from_env};
+    use std::{ffi::OsString, path::PathBuf};
+
+    // POSIX precedence: LC_ALL > LC_MESSAGES > LANG > LANGUAGE
+    assert_eq!(
+        resolve_locale_from_env(Some("zh_CN.UTF-8"), Some("en_US.UTF-8"), Some("en_US.UTF-8"), None),
+        Locale::ZhHans
+    );
+    assert_eq!(
+        resolve_locale_from_env(Some("C"), Some("zh_CN.UTF-8"), Some("zh_CN.UTF-8"), None),
+        Locale::En
+    );
+    assert_eq!(
+        resolve_locale_from_env(Some(""), Some("zh_CN.UTF-8"), Some("en_US.UTF-8"), None),
+        Locale::ZhHans
+    );
+    assert_eq!(
+        resolve_locale_from_env(None, None, Some("zh_TW.UTF-8"), Some("en_US")),
+        Locale::ZhHans
+    );
+    assert_eq!(
+        resolve_locale_from_env(None, None, None, Some("zh_CN:en_US")),
+        Locale::ZhHans
+    );
+    assert_eq!(
+        resolve_locale_from_env(None, None, None, Some("en_US:zh_CN")),
+        Locale::En
+    );
+    assert_eq!(
+        resolve_locale_from_env(None, None, Some("POSIX"), None),
+        Locale::En
+    );
+    assert_eq!(resolve_locale_from_env(None, None, None, None), Locale::En);
+
+    // CLI --lang parsing
+    assert_eq!(parse_lang_arg("zh"), Some(Locale::ZhHans));
+    assert_eq!(parse_lang_arg("en"), Some(Locale::En));
+    assert_eq!(parse_lang_arg("EN"), Some(Locale::En));
+    assert_eq!(parse_lang_arg("fr"), None);
+
+    let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+    let (parsed, parsed_lang) = Options::parse_from_args(
+        &os(&["--config", "/tmp/c.toml", "--color-scheme", "dark", "--lang", "en"]),
+        PathBuf::from("/tmp/h"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(parsed_lang, Some(Locale::En));
+    assert_eq!(parsed.color, libadwaita::ColorScheme::ForceDark);
+    assert_eq!(parsed.config, PathBuf::from("/tmp/c.toml"));
+    assert!(
+        Options::parse_from_args(
+            &os(&["--lang", "zh", "--lang", "en"]),
+            PathBuf::from("/tmp/h"),
+            None,
+        )
+        .is_none()
+    );
+    assert!(
+        Options::parse_from_args(&os(&["--lang", "de"]), PathBuf::from("/tmp/h"), None).is_none()
+    );
+
+    // RAII LocaleGuard isolates and restores cleanly across nested scopes.
+    let before = current_locale();
+    {
+        let _en = LocaleGuard::enter(Locale::En);
+        assert_eq!(current_locale(), Locale::En);
+        assert_eq!(text(Key::SettingsTitle), "Settings");
+        assert_eq!(i18n::colon_pair(Key::ChatPermissionLabel, "Ask"), "Permission: Ask");
+        assert_eq!(i18n::parenthesized("2 sessions"), " (2 sessions)");
+        {
+            let _zh = LocaleGuard::enter(Locale::ZhHans);
+            assert_eq!(current_locale(), Locale::ZhHans);
+            assert_eq!(text(Key::SettingsTitle), "设置");
+            assert_eq!(i18n::colon_pair(Key::ChatPermissionLabel, "询问"), "操作权限\u{ff1a}询问");
+            assert_eq!(i18n::parenthesized("2 路会话"), "\u{ff08}2 路会话\u{ff09}");
+        }
+        assert_eq!(current_locale(), Locale::En);
+    }
+    assert_eq!(current_locale(), before);
+}
+
+#[test]
+fn xvfb_bilingual_ui_renders_without_cross_language_leakage() {
+    use anulus_core::{
+        Config, HostOverview, Role, WorkspaceOverview,
+        ledger::Timestamp,
+    };
+    use i18n::{Locale, LocaleGuard};
+    use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt};
+    use settings::SettingsTestHandle;
+    use stats::StatsTestHandle;
+    use std::{cell::Cell, fs};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+        fs::create_dir_all(home.join("area")).unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "home/root"
+[[level2]]
+id = "studio"
+path = "home/area"
+[engines.acp]
+program = "/bin/sh"
+protocol = "acp"
+[profiles]
+general = [{ engine = "acp" }]
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let has_cjk = |s: &str| s.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch));
+        fn collect_visible_labels(widget: &gtk4::Widget, out: &mut Vec<String>) {
+            if !widget.is_visible() || widget.is::<gtk4::SearchEntry>() {
+                return;
+            }
+            if let Ok(stack) = widget.clone().downcast::<gtk4::Stack>() {
+                if let Some(child) = stack.visible_child() {
+                    collect_visible_labels(&child, out);
+                }
+                return;
+            }
+            if let Ok(label) = widget.clone().downcast::<gtk4::Label>() {
+                let txt = label.text().to_string();
+                if !txt.is_empty() {
+                    out.push(txt);
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if !current.is::<gtk4::Popover>() {
+                    collect_visible_labels(&current, out);
+                }
+                child = current.next_sibling();
+            }
+        }
+        let loaded = Config::load(&config_path, &home).unwrap();
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+
+        // 1. English mode: ZERO CJK strings in Settings (4 tabs), Stats, and Editor context menu!
+        {
+            let _en = LocaleGuard::enter(Locale::En);
+            let win = libadwaita::ApplicationWindow::builder()
+                .default_width(980)
+                .default_height(740)
+                .build();
+            let toggle = gtk4::ToggleButton::new();
+            let editor = editor::Editor::new(&worker, &win, &toggle);
+            win.set_content(Some(&editor.widget));
+            win.present();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                win.is_mapped()
+            });
+
+            // Editor context menu in English
+            editor.set_root(home.join("root"), || {});
+            pump_gtk_for(std::time::Duration::from_millis(30));
+            editor.test_open_entry_context_menu(home.join("root/runs"), true);
+            let pop = editor.test_context_popover().unwrap();
+            let mut ctx_texts = Vec::new();
+            collect_visible_labels(&pop.child().unwrap(), &mut ctx_texts);
+            assert!(ctx_texts.iter().any(|t| t == "Insert Path"), "{ctx_texts:?}");
+            assert!(ctx_texts.iter().any(|t| t == "Copy Relative Path"), "{ctx_texts:?}");
+            assert!(!ctx_texts.iter().any(|t| has_cjk(t)), "CJK leaked in EN context menu: {ctx_texts:?}");
+            editor.dismiss_context_popover();
+
+            // 4-Tab Settings in English
+            let s_handle = SettingsTestHandle::open_full_with_host(
+                &win,
+                worker.clone(),
+                home.clone(),
+                config_path.clone(),
+                loaded.runtime_settings(),
+                loaded.configured_workspaces().clone(),
+                loaded.engines.clone(),
+                loaded.profiles.clone(),
+                |_| {},
+                false,
+            );
+            pump_gtk_for(std::time::Duration::from_millis(30));
+            {
+                let s_ctrl = s_handle.controller().unwrap();
+                for (page, expected) in [
+                    ("general", "Confirm before dispatch"),
+                    ("workspaces", "Add Workspace"),
+                    ("tools", "Default Permission"),
+                    ("routing", "Execution Profiles"),
+                ] {
+                    s_ctrl.set_visible_page(page);
+                    pump_gtk_for(std::time::Duration::from_millis(15));
+                    let mut texts = Vec::new();
+                    collect_visible_labels(s_handle.dialog().unwrap().upcast_ref(), &mut texts);
+                    assert!(
+                        texts.iter().any(|t| t == expected),
+                        "expected '{expected}' in EN Settings ({page}): {texts:?}"
+                    );
+                    assert!(
+                        !texts.iter().any(|t| has_cjk(t)),
+                        "CJK leaked in EN Settings ({page}): {texts:?}"
+                    );
+                }
+            }
+            if let Some(d) = s_handle.dialog() {
+                d.force_close();
+            }
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                s_handle.controller().is_none()
+            });
+
+            // Stats dashboard in English
+            let st_handle = StatsTestHandle::open_with_clock(
+                &win,
+                worker.clone(),
+                vec!["daily".into()],
+                now_secs,
+                |_| {},
+            );
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                st_handle
+                    .controller()
+                    .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+            });
+            let mut st_texts = Vec::new();
+            collect_visible_labels(st_handle.dialog().unwrap().upcast_ref(), &mut st_texts);
+            assert!(st_texts.iter().any(|t| t == "All Time"), "{st_texts:?}");
+            assert!(st_texts.iter().any(|t| t == "First-Pass Rate"), "{st_texts:?}");
+            assert!(
+                !st_texts.iter().any(|t| has_cjk(t)),
+                "CJK leaked in EN Stats: {st_texts:?}"
+            );
+            if let Some(d) = st_handle.dialog() {
+                d.force_close();
+            }
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                st_handle.controller().is_none()
+            });
+            win.close();
+            pump_gtk_for(std::time::Duration::from_millis(25));
+        }
+
+        // 2. Chinese mode renders Chinese chrome labels cleanly across Settings/Stats/Editor.
+        {
+            let _zh = LocaleGuard::enter(Locale::ZhHans);
+            let win = libadwaita::ApplicationWindow::builder()
+                .default_width(980)
+                .default_height(740)
+                .build();
+            let toggle = gtk4::ToggleButton::new();
+            let editor = editor::Editor::new(&worker, &win, &toggle);
+            win.set_content(Some(&editor.widget));
+            win.present();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                win.is_mapped()
+            });
+
+            editor.set_root(home.join("root"), || {});
+            pump_gtk_for(std::time::Duration::from_millis(30));
+            editor.test_open_entry_context_menu(home.join("root/runs"), true);
+            let pop = editor.test_context_popover().unwrap();
+            let mut ctx_texts = Vec::new();
+            collect_visible_labels(&pop.child().unwrap(), &mut ctx_texts);
+            assert!(ctx_texts.iter().any(|t| t == "插入路径"), "{ctx_texts:?}");
+            assert!(ctx_texts.iter().any(|t| t == "在文件管理器中显示"), "{ctx_texts:?}");
+            editor.dismiss_context_popover();
+
+            let s_handle = SettingsTestHandle::open_full_with_host(
+                &win,
+                worker.clone(),
+                home.clone(),
+                config_path.clone(),
+                loaded.runtime_settings(),
+                loaded.configured_workspaces().clone(),
+                loaded.engines.clone(),
+                loaded.profiles.clone(),
+                |_| {},
+                false,
+            );
+            pump_gtk_for(std::time::Duration::from_millis(30));
+            {
+                let s_ctrl = s_handle.controller().unwrap();
+                for (page, expected) in [
+                    ("general", "派发前确认"),
+                    ("workspaces", "添加工作区"),
+                    ("tools", "默认权限"),
+                    ("routing", "执行档位"),
+                ] {
+                    s_ctrl.set_visible_page(page);
+                    pump_gtk_for(std::time::Duration::from_millis(15));
+                    let mut texts = Vec::new();
+                    collect_visible_labels(s_handle.dialog().unwrap().upcast_ref(), &mut texts);
+                    assert!(
+                        texts.iter().any(|t| t == expected),
+                        "expected '{expected}' in ZH Settings ({page}): {texts:?}"
+                    );
+                }
+            }
+            if let Some(d) = s_handle.dialog() {
+                d.force_close();
+            }
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                s_handle.controller().is_none()
+            });
+
+            let st_handle = StatsTestHandle::open_with_clock(
+                &win,
+                worker.clone(),
+                vec!["daily".into()],
+                now_secs,
+                |_| {},
+            );
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                st_handle
+                    .controller()
+                    .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+            });
+            let mut st_texts = Vec::new();
+            collect_visible_labels(st_handle.dialog().unwrap().upcast_ref(), &mut st_texts);
+            assert!(st_texts.iter().any(|t| t == "全部"), "{st_texts:?}");
+            assert!(st_texts.iter().any(|t| t == "首次通过率"), "{st_texts:?}");
+            if let Some(d) = st_handle.dialog() {
+                d.force_close();
+            }
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                st_handle.controller().is_none()
+            });
+            win.close();
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            let dummy_ws = WorkspaceOverview {
+                id: "daily".into(),
+                path: home.join("root"),
+                role: Role::L1,
+                parent: None,
+            };
+            let _ = HostOverview {
+                workspaces: vec![dummy_ws],
+                tasks: Vec::new(),
+                sessions: Vec::new(),
+                pending_dispatches: Vec::new(),
+                batches: Vec::new(),
+                locks: Vec::new(),
+                undelivered_receipts: Vec::new(),
+                diagnostics: Default::default(),
+            };
+        }
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
     });
 }
