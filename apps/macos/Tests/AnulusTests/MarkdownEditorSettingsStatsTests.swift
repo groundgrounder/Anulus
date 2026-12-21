@@ -2084,6 +2084,13 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(abs(hosts[0].runShare - (5.0 / 8.0)) < 0.0001)
 
         // 6. Quality summary (briefFirstStartRate, verifyInterceptRate) & Four-Quadrant Efficiency Matrix
+        // Each attributed (modelFamily, model) cohort aggregates strictly from its own L3 runs (no cross-family/VERIFY fallback).
+        let cohortRuns: [StatsRunInfo] = runs + [
+            makeRun(id: "q1", ts: "2026-12-30T10:35:00Z", event: .delivered, model: "m-fast-good", family: "A", duration: 100, input: 100_000, output: 100_000, cacheRead: 1_800_000, cacheWrite: 0, costUsd: 4.0),
+            makeRun(id: "q2", ts: "2026-12-30T10:40:00Z", event: .delivered, model: "m-slow-good", family: "B", duration: 400, input: 300_000, output: 100_000, cacheRead: 1_600_000, cacheWrite: 0, costUsd: 8.0),
+            makeRun(id: "q3", ts: "2026-12-30T10:45:00Z", event: .failed, reason: .envIssue, model: "m-fast-bad", family: "C", duration: 90, input: 400_000, output: 0, cacheRead: 600_000, cacheWrite: 0, costUsd: 1.0),
+            makeRun(id: "q4", ts: "2026-12-30T10:50:00Z", event: .gapBlocked, reason: .specGap, model: "m-slow-bad", family: "D", duration: 300, input: 300_000, output: 0, cacheRead: 700_000, cacheWrite: 0, costUsd: 5.0),
+        ]
         func sampleMetrics(median: Double, tokens: UInt64, cost: Double, cacheHit: Double) -> StatsMetricsInfo {
             StatsMetricsInfo(
                 totalRuns: 10, deliveries: 5, verifyPassed: 4, verifyRework: 1,
@@ -2096,21 +2103,21 @@ struct MarkdownEditorSettingsStatsTests {
         }
         let qualityReport = StatsReportInfo(
             overall: StatsMetricsInfo(
-                totalRuns: 8, deliveries: 1, verifyPassed: 2, verifyRework: 2,
+                totalRuns: UInt64(cohortRuns.count), deliveries: 3, verifyPassed: 2, verifyRework: 2,
                 reworkRate: 0.5, techBugReworkRate: 0.25, reasonCodes: [:],
-                failures: 1, envIssues: 1, meanDurationSec: 150, medianDurationSec: 120, p90DurationSec: 300,
+                failures: 2, envIssues: 2, meanDurationSec: 150, medianDurationSec: 120, p90DurationSec: 300,
                 tokens: tokens, cacheHitRate: 0.8,
-                cost: StatsCostTotalsInfo(actualUsd: 11.5, estimatedUsd: 0, actualSamples: 8, estimatedSamples: 0)
+                cost: StatsCostTotalsInfo(actualUsd: 29.5, estimatedUsd: 0, actualSamples: UInt64(cohortRuns.count), estimatedSamples: 0)
             ),
             byModelFamily: [],
             byModel: [
-                StatsModelStatsInfo(name: "m-fast-good", isTrial: false, metrics: sampleMetrics(median: 100, tokens: 2_000_000, cost: 4.0, cacheHit: 0.90)),
-                StatsModelStatsInfo(name: "m-slow-good", isTrial: false, metrics: sampleMetrics(median: 400, tokens: 2_000_000, cost: 8.0, cacheHit: 0.85)),
-                StatsModelStatsInfo(name: "m-fast-bad", isTrial: true, metrics: sampleMetrics(median: 90, tokens: 1_000_000, cost: 1.0, cacheHit: 0.60)),
-                StatsModelStatsInfo(name: "m-slow-bad", isTrial: false, metrics: sampleMetrics(median: 300, tokens: 1_000_000, cost: 5.0, cacheHit: 0.70)),
+                StatsModelStatsInfo(name: "m-fast-good", isTrial: false, metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
+                StatsModelStatsInfo(name: "m-slow-good", isTrial: false, metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
+                StatsModelStatsInfo(name: "m-fast-bad", isTrial: true, metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
+                StatsModelStatsInfo(name: "m-slow-bad", isTrial: false, metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
             ],
             byEngine: [], byProfile: [], byWorkspace: [],
-            runs: runs,
+            runs: cohortRuns,
             l3AttributedQuality: [
                 StatsAttributedQualityInfo(modelFamily: "A", model: "m-fast-good", verifyPassed: 9, verifyRework: 1, techBug: 0, reworkRate: 0.1, techBugReworkRate: 0.0),
                 StatsAttributedQualityInfo(modelFamily: "B", model: "m-slow-good", verifyPassed: 8, verifyRework: 2, techBug: 1, reworkRate: 0.2, techBugReworkRate: 0.1),
@@ -2119,14 +2126,18 @@ struct MarkdownEditorSettingsStatsTests {
             ]
         )
         let qSummary = StatsAnalytics.qualitySummary(from: qualityReport)
-        // delivered = 1 (e1), gapBlocked = 1 (e6) -> briefFirstStartRate = 0.5
-        #expect(abs((qSummary.briefFirstStartRate ?? -1) - 0.5) < 0.0001)
+        // delivered = 3 (e1, q1, q2), gapBlocked = 2 (e6, q4) -> briefFirstStartRate = 0.6
+        #expect(abs((qSummary.briefFirstStartRate ?? -1) - 0.6) < 0.0001)
         // verifyPassed = 2, verifyRework = 2 -> verifyInterceptRate = 0.5
         #expect(abs((qSummary.verifyInterceptRate ?? -1) - 0.5) < 0.0001)
+        // techBug = 1 (e4), specRework = 1 (e5), matches overall.techBugReworkRate = 0.25
+        #expect(qSummary.techBugCount == 1)
+        #expect(qSummary.specReworkCount == 1)
+        #expect(qSummary.techBugCount + qSummary.specReworkCount == qSummary.verifyReworkCount)
 
         let matrix = StatsAnalytics.efficiencyMatrix(from: qualityReport)
         #expect(matrix.points.count == 4)
-        // Durations: m-fast-good=100 (from e1), m-slow-good=400 (fallback byModel), m-fast-bad=90 (from e8), m-slow-bad=300 (from e6)
+        // Durations strictly from (family, model) L3 runs: A=100, B=400, C=90, D=300 (ignoring byModel=999)
         // Sorted durations: [90, 100, 300, 400] -> median = 200; pass rates: [0.4, 0.5, 0.8, 0.9] -> median = 0.65
         #expect(abs((matrix.medianDurationReference ?? 0) - 200.0) < 0.0001)
         #expect(abs((matrix.medianFirstPassReference ?? 0) - 0.65) < 0.0001)
@@ -2135,7 +2146,8 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(matrix.quadrant(for: try #require(byName["m-slow-good"])) == .slowReliable)
         #expect(matrix.quadrant(for: try #require(byName["m-fast-bad"])) == .fastRisky)
         #expect(matrix.quadrant(for: try #require(byName["m-slow-bad"])) == .slowRisky)
-        #expect(byName["m-fast-good"]?.costPerMillionUsd == 2.0)
+        #expect(abs((byName["m-fast-good"]?.costPerMillionUsd ?? 0) - 2.0) < 0.0001)
+        #expect(abs((byName["m-fast-good"]?.cacheHitRate ?? 0) - (1_800_000.0 / 1_900_000.0)) < 0.0001)
         #expect(byName["m-fast-bad"]?.isTrial == true)
 
         // 7. Runs filtering: reverse chronological order, status filter, keyword search
@@ -2149,6 +2161,221 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "CRASH").map(\.eventId) == ["e4"])
         #expect(StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "mac-b").map(\.eventId) == ["e7", "e6", "e3"])
         #expect(StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "nonexistent-xyz").isEmpty)
+    }
+
+    @Test("A3 regression: midnight DST bucketing, unlinked tech-bug KPI parity, and (family, model) L3-only efficiency isolation")
+    func a3StatsAnalyticsDstQualityAndFamilyIsolationRegressions() throws {
+        func makeRun(
+            _ id: String,
+            _ ts: String,
+            event: EventKindInfo = .delivered,
+            reason: ReasonCodeInfo? = .ok,
+            model: String? = "shared",
+            family: String? = "A",
+            duration: UInt64? = 100,
+            input: UInt64 = 100,
+            cacheRead: UInt64? = 0,
+            cost: Double? = 1.0
+        ) -> StatsRunInfo {
+            StatsRunInfo(
+                workspace: "sample",
+                host: "sample-host",
+                taskId: "T",
+                jobId: id,
+                briefVersion: "v1",
+                eventId: id,
+                ts: ts,
+                latestEvent: event,
+                engine: "sample",
+                model: model,
+                modelFamily: family,
+                profile: "sample",
+                durationSec: duration,
+                reasonCode: reason,
+                usage: LedgerUsageInfo(
+                    inputTokens: input,
+                    outputTokens: 0,
+                    cacheReadTokens: cacheRead,
+                    cacheWriteTokens: 0,
+                    reasoningTokens: 0,
+                    costUsd: cost,
+                    costEstimated: false
+                ),
+                summary: nil
+            )
+        }
+
+        func makeMetrics(
+            count: UInt64,
+            tokens: UInt64 = 100,
+            cache: UInt64 = 0,
+            cost: Double = 1.0,
+            pass: UInt64 = 0,
+            rework: UInt64 = 0,
+            techRate: Double? = nil,
+            duration: Double? = nil
+        ) -> StatsMetricsInfo {
+            StatsMetricsInfo(
+                totalRuns: count,
+                deliveries: 0,
+                verifyPassed: pass,
+                verifyRework: rework,
+                reworkRate: nil,
+                techBugReworkRate: techRate,
+                reasonCodes: [:],
+                failures: 0,
+                envIssues: 0,
+                meanDurationSec: nil,
+                medianDurationSec: duration,
+                p90DurationSec: nil,
+                tokens: StatsTokenTotalsInfo(
+                    input: String(tokens),
+                    output: "0",
+                    cacheRead: String(cache),
+                    cacheWrite: "0",
+                    reasoning: "0"
+                ),
+                cacheHitRate: (tokens + cache) > 0 ? Double(cache) / Double(tokens + cache) : nil,
+                cost: StatsCostTotalsInfo(
+                    actualUsd: cost,
+                    estimatedUsd: 0,
+                    actualSamples: count,
+                    estimatedSamples: 0
+                )
+            )
+        }
+
+        func makeAttributed(_ family: String, pass: UInt64, rework: UInt64, tech: UInt64) -> StatsAttributedQualityInfo {
+            let total = Double(pass + rework)
+            return StatsAttributedQualityInfo(
+                modelFamily: family,
+                model: "shared",
+                verifyPassed: pass,
+                verifyRework: rework,
+                techBug: tech,
+                reworkRate: Double(rework) / total,
+                techBugReworkRate: Double(tech) / total
+            )
+        }
+
+        // 1. Midnight DST spring-forward in America/Sao_Paulo (2018-11-04 00:00 -> 01:00) must keep all 3 daily buckets.
+        let saoPaulo = try #require(TimeZone(identifier: "America/Sao_Paulo"))
+        let dstRuns = [
+            makeRun("r0", "2018-11-03T15:00:00Z"),
+            makeRun("r1", "2018-11-04T15:00:00Z"),
+            makeRun("r2", "2018-11-05T15:00:00Z"),
+        ]
+        let dstTrend = StatsAnalytics.usageTrend(from: dstRuns, timeZone: saoPaulo)
+        #expect(dstTrend.granularity == .day)
+        #expect(dstTrend.points.map(\.runCount) == [1, 1, 1])
+        #expect(abs(dstTrend.points.map(\.tokens).reduce(0, +) - 300.0) < 0.0001)
+        #expect(abs(dstTrend.points.map(\.costUsd).reduce(0, +) - 3.0) < 0.0001)
+
+        // Starting directly on the 23-hour DST day must also retain the following day's bucket.
+        let dstStartTrend = StatsAnalytics.usageTrend(from: Array(dstRuns.dropFirst()), timeZone: saoPaulo)
+        #expect(dstStartTrend.points.map(\.runCount) == [1, 1])
+        #expect(abs(dstStartTrend.points.map(\.costUsd).reduce(0, +) - 2.0) < 0.0001)
+
+        // 2. Partial L3 attribution with 2 tech_bug reworks must report tech=2, spec=0, rate=100%.
+        let eventDate = "2026-12-20T12:00:00Z"
+        let partialTechReport = StatsReportInfo(
+            overall: makeMetrics(count: 2, rework: 2, techRate: 1.0),
+            byModelFamily: [],
+            byModel: [],
+            byEngine: [],
+            byProfile: [],
+            byWorkspace: [],
+            runs: [
+                makeRun("linked", eventDate, event: .verifyRework, reason: .techBug),
+                makeRun("unlinked", eventDate, event: .verifyRework, reason: .techBug),
+            ],
+            l3AttributedQuality: [makeAttributed("A", pass: 0, rework: 1, tech: 1)]
+        )
+        let partialQuality = StatsAnalytics.qualitySummary(from: partialTechReport)
+        #expect(partialQuality.techBugCount == 2)
+        #expect(partialQuality.specReworkCount == 0)
+        #expect(partialQuality.techBugCount + partialQuality.specReworkCount == partialQuality.verifyReworkCount)
+        #expect(partialQuality.techBugReworkRate == 1.0)
+
+        // Empty runs fallback derives tech/spec rework breakdown from overall.verifyRework and techBugReworkRate.
+        let summaryOnlyReport = StatsReportInfo(
+            overall: makeMetrics(count: 10, pass: 8, rework: 2, techRate: 0.1),
+            byModelFamily: [],
+            byModel: [],
+            byEngine: [],
+            byProfile: [],
+            byWorkspace: [],
+            runs: [],
+            l3AttributedQuality: []
+        )
+        let summaryOnlyQuality = StatsAnalytics.qualitySummary(from: summaryOnlyReport)
+        #expect(summaryOnlyQuality.techBugCount == 1)
+        #expect(summaryOnlyQuality.specReworkCount == 1)
+        #expect(summaryOnlyQuality.techBugReworkRate == 0.1)
+
+        // 3. Cross-family same-name model cohorts and VERIFY-only filtered views must stay strictly isolated.
+        let verifyOnlyReport = StatsReportInfo(
+            overall: makeMetrics(count: 1, pass: 1),
+            byModelFamily: [],
+            byModel: [StatsModelStatsInfo(name: "shared", isTrial: false, metrics: makeMetrics(count: 1, pass: 1, duration: 900))],
+            byEngine: [],
+            byProfile: [],
+            byWorkspace: [],
+            runs: [makeRun("verify", eventDate, event: .verifyPassed, duration: 900)],
+            l3AttributedQuality: [makeAttributed("A", pass: 1, rework: 0, tech: 0)]
+        )
+        let verifyOnlyMatrix = StatsAnalytics.efficiencyMatrix(from: verifyOnlyReport)
+        #expect(verifyOnlyMatrix.points.count == 1)
+        #expect(verifyOnlyMatrix.points[0].medianDurationSec == nil)
+        #expect(verifyOnlyMatrix.points[0].cacheHitRate == nil)
+        #expect(verifyOnlyMatrix.points[0].costPerMillionUsd == nil)
+        #expect(verifyOnlyMatrix.plottedPoints.isEmpty)
+
+        let cohortReport = StatsReportInfo(
+            overall: makeMetrics(count: 3),
+            byModelFamily: [],
+            byModel: [StatsModelStatsInfo(name: "shared", isTrial: false, metrics: makeMetrics(count: 3, tokens: 300, cache: 900, cost: 22.0, duration: 300))],
+            byEngine: [],
+            byProfile: [],
+            byWorkspace: [],
+            runs: [
+                makeRun("a", eventDate, family: "A", duration: 100, input: 100, cacheRead: 0, cost: 1.0),
+                makeRun("b", eventDate, family: "B", duration: 300, input: 200, cacheRead: 0, cost: 4.0),
+                makeRun("verify", eventDate, event: .verifyPassed, family: "A", duration: 900, input: 100, cacheRead: 900, cost: 20.0),
+            ],
+            l3AttributedQuality: [
+                makeAttributed("A", pass: 1, rework: 0, tech: 0),
+                makeAttributed("B", pass: 0, rework: 1, tech: 0),
+            ]
+        )
+        let cohortMatrix = StatsAnalytics.efficiencyMatrix(from: cohortReport)
+        let pointA = try #require(cohortMatrix.points.first { $0.modelFamily == "A" })
+        let pointB = try #require(cohortMatrix.points.first { $0.modelFamily == "B" })
+        #expect(pointA.medianDurationSec == 100.0)
+        #expect(pointB.medianDurationSec == 300.0)
+        #expect(pointA.cacheHitRate == 0.0)
+        #expect(pointB.cacheHitRate == 0.0)
+        #expect(abs((pointA.costPerMillionUsd ?? 0) - 10_000.0) < 0.001)
+        #expect(abs((pointB.costPerMillionUsd ?? 0) - 20_000.0) < 0.001)
+
+        // 4. Showcase stats report derives every dimension from a single runs source of truth.
+        let showcase = SnapshotRunner.makeShowcaseStatsReport().report
+        let runTotal = UInt64(showcase.runs.count)
+        #expect(runTotal == 49)
+        #expect(showcase.overall.totalRuns == runTotal)
+        #expect(showcase.byModelFamily.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
+        #expect(showcase.byModel.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
+        #expect(showcase.byEngine.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
+        #expect(showcase.byProfile.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
+        #expect(showcase.byWorkspace.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
+        #expect(UInt64(StatsAnalytics.roleBreakdown(from: showcase.runs).reduce(0) { $0 + $1.runCount }) == runTotal)
+        #expect(showcase.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.verifyPassed } == showcase.overall.verifyPassed)
+        #expect(showcase.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.verifyRework } == showcase.overall.verifyRework)
+        let showcaseQuality = StatsAnalytics.qualitySummary(from: showcase)
+        #expect(showcaseQuality.techBugCount + showcaseQuality.specReworkCount == showcase.overall.verifyRework)
+        #expect(showcaseQuality.techBugCount == showcase.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.techBug })
+        #expect(StatsAnalytics.tokenComposition(from: showcase.overall.tokens).allSatisfy { $0.tokens > 0 })
+        #expect(StatsAnalytics.efficiencyMatrix(from: showcase).plottedPoints.count == 5)
     }
 
     @Test("A4: Settings loads passive cached catalog with zero auto-probe, probes on demand safely, and feeds Routing quick pickers")
