@@ -1167,111 +1167,31 @@ public enum SnapshotRunner {
         return store
     }
 
-    private static func makeShowcaseStatsStore(section: StatsSection = .overview) -> StatsStore {
+    internal static func makeShowcaseStatsReport() -> (report: StatsReportInfo, workspaces: [String], hosts: [String]) {
         let workspaces = ["example-app", "example-docs", "example-sdk"]
         let hosts = ["workstation-a", "workstation-b", "build-node"]
-        let store = StatsStore(host: nil, knownWorkspaces: workspaces)
-        store.selectedSection = section
 
-        func makeMetrics(
-            runs: UInt64,
-            deliveries: UInt64,
-            passed: UInt64,
-            rework: UInt64,
-            defects: UInt64,
-            failures: UInt64,
-            envIssues: UInt64,
-            input: UInt64,
-            output: UInt64,
-            cacheRead: UInt64,
-            cacheWrite: UInt64,
-            reasoning: UInt64,
-            actualUsd: Double,
-            estimatedUsd: Double,
-            actualSamples: UInt64,
-            estimatedSamples: UInt64,
-            median: Double,
-            p90: UInt64
-        ) -> StatsMetricsInfo {
-            let decided = Double(passed + rework)
-            let hitDenom = Double(cacheRead + input)
-            return StatsMetricsInfo(
-                totalRuns: runs,
-                deliveries: deliveries,
-                verifyPassed: passed,
-                verifyRework: rework,
-                reworkRate: decided > 0 ? Double(rework) / decided : nil,
-                techBugReworkRate: decided > 0 ? Double(defects) / decided : nil,
-                reasonCodes: [:],
-                failures: failures,
-                envIssues: envIssues,
-                meanDurationSec: median * 1.26,
-                medianDurationSec: median,
-                p90DurationSec: p90,
-                tokens: StatsTokenTotalsInfo(
-                    input: String(input),
-                    output: String(output),
-                    cacheRead: String(cacheRead),
-                    cacheWrite: String(cacheWrite),
-                    reasoning: String(reasoning)
-                ),
-                cacheHitRate: hitDenom > 0 ? Double(cacheRead) / hitDenom : nil,
-                cost: StatsCostTotalsInfo(
-                    actualUsd: actualUsd,
-                    estimatedUsd: estimatedUsd,
-                    actualSamples: actualSamples,
-                    estimatedSamples: estimatedSamples
-                )
-            )
+        struct ModelProfile {
+            let name: String
+            let family: String
+            let engine: String
+            let cacheReadRatio: Double
+            let inputRatio: Double
+            let cacheWriteRatio: Double
+            let reasoningOfOutput: Double
         }
 
-        let alphaPro = makeMetrics(
-            runs: 118, deliveries: 52, passed: 54, rework: 8, defects: 6, failures: 2, envIssues: 1,
-            input: 196_000_000, output: 31_000_000, cacheRead: 4_820_000_000, cacheWrite: 145_000_000, reasoning: 18_400_000,
-            actualUsd: 1_842, estimatedUsd: 0, actualSamples: 118, estimatedSamples: 0, median: 340, p90: 980
-        )
-        let alphaMini = makeMetrics(
-            runs: 14, deliveries: 7, passed: 6, rework: 1, defects: 1, failures: 0, envIssues: 0,
-            input: 24_000_000, output: 4_800_000, cacheRead: 310_000_000, cacheWrite: 18_000_000, reasoning: 2_100_000,
-            actualUsd: 78, estimatedUsd: 0, actualSamples: 14, estimatedSamples: 0, median: 135, p90: 310
-        )
-        let familyAlpha = makeMetrics(
-            runs: 132, deliveries: 59, passed: 60, rework: 9, defects: 7, failures: 2, envIssues: 1,
-            input: 220_000_000, output: 35_800_000, cacheRead: 5_130_000_000, cacheWrite: 163_000_000, reasoning: 20_500_000,
-            actualUsd: 1_920, estimatedUsd: 0, actualSamples: 132, estimatedSamples: 0, median: 318, p90: 940
-        )
-        let betaSonnet = makeMetrics(
-            runs: 56, deliveries: 26, passed: 24, rework: 3, defects: 2, failures: 1, envIssues: 0,
-            input: 102_000_000, output: 19_200_000, cacheRead: 2_240_000_000, cacheWrite: 96_000_000, reasoning: 9_600_000,
-            actualUsd: 745, estimatedUsd: 0, actualSamples: 56, estimatedSamples: 0, median: 228, p90: 640
-        )
-        let betaOpus = makeMetrics(
-            runs: 22, deliveries: 10, passed: 10, rework: 1, defects: 1, failures: 0, envIssues: 0,
-            input: 44_000_000, output: 9_100_000, cacheRead: 980_000_000, cacheWrite: 48_000_000, reasoning: 7_400_000,
-            actualUsd: 520, estimatedUsd: 0, actualSamples: 22, estimatedSamples: 0, median: 510, p90: 1_240
-        )
-        let familyBeta = makeMetrics(
-            runs: 78, deliveries: 36, passed: 34, rework: 4, defects: 3, failures: 1, envIssues: 0,
-            input: 146_000_000, output: 28_300_000, cacheRead: 3_220_000_000, cacheWrite: 144_000_000, reasoning: 17_000_000,
-            actualUsd: 1_265, estimatedUsd: 0, actualSamples: 78, estimatedSamples: 0, median: 295, p90: 880
-        )
-        let gammaFast = makeMetrics(
-            runs: 30, deliveries: 14, passed: 10, rework: 4, defects: 3, failures: 1, envIssues: 1,
-            input: 58_000_000, output: 11_400_000, cacheRead: 640_000_000, cacheWrite: 22_000_000, reasoning: 3_200_000,
-            actualUsd: 0, estimatedUsd: 192, actualSamples: 0, estimatedSamples: 30, median: 162, p90: 420
-        )
-        let overall = makeMetrics(
-            runs: 240, deliveries: 109, passed: 104, rework: 17, defects: 13, failures: 4, envIssues: 2,
-            input: 424_000_000, output: 75_500_000, cacheRead: 8_990_000_000, cacheWrite: 329_000_000, reasoning: 40_700_000,
-            actualUsd: 3_185, estimatedUsd: 192, actualSamples: 210, estimatedSamples: 30, median: 292, p90: 910
-        )
-
-        let models = [
-            StatsModelStatsInfo(name: "alpha-pro", isTrial: false, metrics: alphaPro),
-            StatsModelStatsInfo(name: "beta-sonnet", isTrial: false, metrics: betaSonnet),
-            StatsModelStatsInfo(name: "gamma-fast", isTrial: false, metrics: gammaFast),
-            StatsModelStatsInfo(name: "beta-opus", isTrial: false, metrics: betaOpus),
-            StatsModelStatsInfo(name: "alpha-mini", isTrial: true, metrics: alphaMini),
+        let catalog: [ModelProfile] = [
+            // 0: alpha-pro
+            .init(name: "alpha-pro", family: "Alpha", engine: "tool-a", cacheReadRatio: 0.905, inputRatio: 0.055, cacheWriteRatio: 0.025, reasoningOfOutput: 0.34),
+            // 1: beta-sonnet
+            .init(name: "beta-sonnet", family: "Beta", engine: "tool-b", cacheReadRatio: 0.885, inputRatio: 0.068, cacheWriteRatio: 0.030, reasoningOfOutput: 0.30),
+            // 2: gamma-fast
+            .init(name: "gamma-fast", family: "Gamma", engine: "tool-c", cacheReadRatio: 0.820, inputRatio: 0.115, cacheWriteRatio: 0.040, reasoningOfOutput: 0.28),
+            // 3: beta-opus
+            .init(name: "beta-opus", family: "Beta", engine: "tool-b", cacheReadRatio: 0.870, inputRatio: 0.075, cacheWriteRatio: 0.035, reasoningOfOutput: 0.42),
+            // 4: alpha-mini (trial: < 5 runs)
+            .init(name: "alpha-mini", family: "Alpha", engine: "tool-a", cacheReadRatio: 0.845, inputRatio: 0.095, cacheWriteRatio: 0.035, reasoningOfOutput: 0.25),
         ]
 
         struct SeedSpec {
@@ -1285,7 +1205,6 @@ public enum SnapshotRunner {
             let event: EventKindInfo
             let reason: ReasonCodeInfo?
             let modelIdx: Int
-            let family: String
             let profile: String
             let duration: UInt64
             let tokensK: UInt64
@@ -1294,40 +1213,79 @@ public enum SnapshotRunner {
             let summary: String?
         }
 
+        // Single source of truth: 49 realistic runs across 11 days, 3 workspaces, 3 hosts, 3 families, 5 models.
+        // Every verification run pairs with a prior L3 delivery (same workspace, taskId, briefVersion) using a different family.
         let specs: [SeedSpec] = [
-            .init(dayOffset: 0, hour: 9, minute: 15, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-101", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 0, family: "Alpha", profile: "code", duration: 310, tokensK: 82_000, costUsd: 26.4, estimated: false, summary: "Implemented state synchronization and unit coverage for workspace routing."),
-            .init(dayOffset: 0, hour: 10, minute: 40, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-101", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 1, family: "Beta", profile: "verify", duration: 195, tokensK: 48_000, costUsd: 14.2, estimated: false, summary: "Independent check passed across all 12 assertions."),
-            .init(dayOffset: 0, hour: 14, minute: 20, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-204", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 2, family: "Gamma", profile: "fast", duration: 142, tokensK: 28_000, costUsd: 4.8, estimated: true, summary: "Updated bilingual command reference tables."),
-            .init(dayOffset: 1, hour: 11, minute: 10, workspaceIdx: 0, hostIdx: 0, taskId: "UI-305", briefVersion: "v1", event: .gapBlocked, reason: .specGap, modelIdx: 0, family: "Alpha", profile: "code", duration: 185, tokensK: 34_000, costUsd: 10.5, estimated: false, summary: "Requested clarification on empty-state fallback metrics."),
-            .init(dayOffset: 1, hour: 15, minute: 35, workspaceIdx: 0, hostIdx: 0, taskId: "UI-305", briefVersion: "v2", event: .delivered, reason: .ok, modelIdx: 0, family: "Alpha", profile: "code", duration: 360, tokensK: 96_000, costUsd: 31.2, estimated: false, summary: "Completed two-column layout and native sidebar metrics."),
-            .init(dayOffset: 1, hour: 16, minute: 50, workspaceIdx: 0, hostIdx: 1, taskId: "UI-305", briefVersion: "v2", event: .verifyRework, reason: .techBug, modelIdx: 1, family: "Beta", profile: "verify", duration: 215, tokensK: 52_000, costUsd: 15.8, estimated: false, summary: "Detected clipped label width at minimum window width."),
-            .init(dayOffset: 1, hour: 21, minute: 25, workspaceIdx: 0, hostIdx: 0, taskId: "UI-305", briefVersion: "v3", event: .delivered, reason: .ok, modelIdx: 0, family: "Alpha", profile: "code", duration: 295, tokensK: 74_000, costUsd: 24.1, estimated: false, summary: "Adjusted column proportions and added width regression tests."),
-            .init(dayOffset: 2, hour: 8, minute: 45, workspaceIdx: 0, hostIdx: 0, taskId: "UI-305", briefVersion: "v3", event: .verifyPassed, reason: .ok, modelIdx: 1, family: "Beta", profile: "verify", duration: 180, tokensK: 42_000, costUsd: 12.6, estimated: false, summary: "Verified layout bounds and high-contrast borders."),
-            .init(dayOffset: 2, hour: 13, minute: 15, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-112", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 3, family: "Beta", profile: "deep", duration: 540, tokensK: 135_000, costUsd: 54.0, estimated: false, summary: "Refactored transport framing with bounded retries."),
-            .init(dayOffset: 2, hour: 22, minute: 10, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-112", briefVersion: "v1", event: .needsHuman, reason: .humanGate, modelIdx: 0, family: "Alpha", profile: "verify", duration: 260, tokensK: 61_000, costUsd: 19.4, estimated: false, summary: "Automated checks passed; device latency check pending sign-off."),
-            .init(dayOffset: 3, hour: 10, minute: 5, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-209", briefVersion: "v1", event: .handoffDelivered, reason: .ok, modelIdx: 1, family: "Beta", profile: "general", duration: 210, tokensK: 46_000, costUsd: 13.5, estimated: false, summary: "Synchronized changelog entries across release tracks."),
-            .init(dayOffset: 3, hour: 19, minute: 40, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-108", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 1, family: "Beta", profile: "code", duration: 245, tokensK: 68_000, costUsd: 21.0, estimated: false, summary: "Added local timezone trend bucketing with DST safety."),
-            .init(dayOffset: 3, hour: 23, minute: 15, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-108", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 0, family: "Alpha", profile: "verify", duration: 190, tokensK: 49_000, costUsd: 15.1, estimated: false, summary: "All timezone and streak boundary tests passed."),
-            .init(dayOffset: 4, hour: 1, minute: 20, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-115", briefVersion: "v1", event: .failed, reason: .envIssue, modelIdx: 2, family: "Gamma", profile: "fast", duration: 72, tokensK: 14_000, costUsd: 2.6, estimated: true, summary: "Transient sandbox timeout during integration harness startup."),
-            .init(dayOffset: 4, hour: 11, minute: 30, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-115", briefVersion: "v2", event: .delivered, reason: .ok, modelIdx: 1, family: "Beta", profile: "code", duration: 220, tokensK: 64_000, costUsd: 19.2, estimated: false, summary: "Stabilized integration socket teardown and retry backoff."),
-            .init(dayOffset: 4, hour: 15, minute: 5, workspaceIdx: 2, hostIdx: 1, taskId: "SDK-115", briefVersion: "v2", event: .verifyPassed, reason: .ok, modelIdx: 0, family: "Alpha", profile: "verify", duration: 175, tokensK: 43_000, costUsd: 13.8, estimated: false, summary: "Clean pass with zero lingering child processes."),
-            .init(dayOffset: 5, hour: 10, minute: 25, workspaceIdx: 0, hostIdx: 0, taskId: "UI-312", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 4, family: "Alpha", profile: "fast", duration: 128, tokensK: 31_000, costUsd: 6.4, estimated: false, summary: "Polished dark-mode chart gridlines and capsule indicators."),
-            .init(dayOffset: 5, hour: 14, minute: 50, workspaceIdx: 0, hostIdx: 0, taskId: "UI-312", briefVersion: "v1", event: .verifyRework, reason: .specGap, modelIdx: 1, family: "Beta", profile: "verify", duration: 165, tokensK: 39_000, costUsd: 11.4, estimated: false, summary: "Updated label copy to remove compound conjunction."),
-            .init(dayOffset: 5, hour: 20, minute: 15, workspaceIdx: 0, hostIdx: 0, taskId: "UI-312", briefVersion: "v2", event: .verifyPassed, reason: .ok, modelIdx: 1, family: "Beta", profile: "verify", duration: 152, tokensK: 36_000, costUsd: 10.6, estimated: false, summary: "Copy lint gate passed with zero dead keys."),
-            .init(dayOffset: 6, hour: 16, minute: 10, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-214", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 2, family: "Gamma", profile: "fast", duration: 158, tokensK: 35_000, costUsd: 5.9, estimated: true, summary: "Documented export schema for JSON, CSV, and Markdown."),
-            .init(dayOffset: 6, hour: 21, minute: 45, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-214", briefVersion: "v1", event: .verifyRework, reason: .techBug, modelIdx: 0, family: "Alpha", profile: "verify", duration: 188, tokensK: 44_000, costUsd: 14.0, estimated: false, summary: "Corrected column header ordering in CSV sample."),
-            .init(dayOffset: 7, hour: 9, minute: 30, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-119", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 0, family: "Alpha", profile: "code", duration: 380, tokensK: 108_000, costUsd: 35.4, estimated: false, summary: "Implemented four-quadrant efficiency aggregation over L3 receipts."),
-            .init(dayOffset: 7, hour: 11, minute: 50, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-119", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 1, family: "Beta", profile: "verify", duration: 205, tokensK: 54_000, costUsd: 16.4, estimated: false, summary: "Confirmed deterministic median lines and quadrant labels."),
-            .init(dayOffset: 7, hour: 17, minute: 20, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-121", briefVersion: "v1", event: .externalBlocked, reason: .externalDep, modelIdx: 2, family: "Gamma", profile: "general", duration: 96, tokensK: 19_000, costUsd: 3.4, estimated: true, summary: "Waiting on upstream package mirror update."),
-            .init(dayOffset: 8, hour: 10, minute: 15, workspaceIdx: 0, hostIdx: 0, taskId: "UI-318", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 1, family: "Beta", profile: "code", duration: 232, tokensK: 72_000, costUsd: 22.8, estimated: false, summary: "Added menu bar Statistics command group with five module shortcuts."),
-            .init(dayOffset: 8, hour: 13, minute: 40, workspaceIdx: 0, hostIdx: 1, taskId: "UI-318", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 0, family: "Alpha", profile: "verify", duration: 178, tokensK: 47_000, costUsd: 14.9, estimated: false, summary: "Verified single-window reuse and shortcut bindings."),
-            .init(dayOffset: 8, hour: 22, minute: 35, workspaceIdx: 0, hostIdx: 0, taskId: "UI-319", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 3, family: "Beta", profile: "deep", duration: 485, tokensK: 118_000, costUsd: 48.2, estimated: false, summary: "Built activity rhythm charts for hourly and weekday buckets."),
-            .init(dayOffset: 9, hour: 2, minute: 10, workspaceIdx: 0, hostIdx: 0, taskId: "UI-319", briefVersion: "v1", event: .needsHuman, reason: .humanGate, modelIdx: 0, family: "Alpha", profile: "verify", duration: 240, tokensK: 58_000, costUsd: 18.6, estimated: false, summary: "Automated checks green; visual inspection pending on Retina display."),
-            .init(dayOffset: 9, hour: 14, minute: 10, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-221", briefVersion: "v1", event: .handoffDelivered, reason: .ok, modelIdx: 1, family: "Beta", profile: "general", duration: 190, tokensK: 41_000, costUsd: 12.1, estimated: false, summary: "Synced localization catalog across desktop modules."),
-            .init(dayOffset: 9, hour: 19, minute: 55, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-125", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 0, family: "Alpha", profile: "code", duration: 335, tokensK: 89_000, costUsd: 29.1, estimated: false, summary: "Hardened export streaming and UTF-8 escaping."),
-            .init(dayOffset: 10, hour: 10, minute: 45, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-125", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 1, family: "Beta", profile: "verify", duration: 196, tokensK: 51_000, costUsd: 15.2, estimated: false, summary: "Verified JSON, CSV, and Markdown parity."),
-            .init(dayOffset: 10, hour: 16, minute: 30, workspaceIdx: 0, hostIdx: 0, taskId: "UI-322", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 0, family: "Alpha", profile: "code", duration: 348, tokensK: 94_000, costUsd: 30.8, estimated: false, summary: "Added status filters and keyword search to the runs table."),
-            .init(dayOffset: 10, hour: 20, minute: 50, workspaceIdx: 0, hostIdx: 0, taskId: "UI-322", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 3, family: "Beta", profile: "verify", duration: 265, tokensK: 66_000, costUsd: 28.4, estimated: false, summary: "Verified reverse chronological ordering and row expansion."),
+            // Day 0
+            .init(dayOffset: 0, hour: 9, minute: 15, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-101", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 0, profile: "code", duration: 310, tokensK: 82_000, costUsd: 26.4, estimated: false, summary: "Implemented state synchronization and unit coverage for workspace routing."),
+            .init(dayOffset: 0, hour: 10, minute: 40, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-101", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 1, profile: "verify", duration: 195, tokensK: 48_000, costUsd: 14.2, estimated: false, summary: "Independent check passed across all 12 assertions."),
+            .init(dayOffset: 0, hour: 14, minute: 20, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-204", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 2, profile: "fast", duration: 142, tokensK: 28_000, costUsd: 4.8, estimated: true, summary: "Updated bilingual command reference tables."),
+            .init(dayOffset: 0, hour: 15, minute: 10, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-204", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 1, profile: "verify", duration: 130, tokensK: 26_000, costUsd: 7.4, estimated: false, summary: "Confirmed bilingual command shortcuts and markdown table alignment."),
+
+            // Day 1
+            .init(dayOffset: 1, hour: 11, minute: 10, workspaceIdx: 0, hostIdx: 0, taskId: "UI-305", briefVersion: "v1", event: .gapBlocked, reason: .specGap, modelIdx: 0, profile: "code", duration: 185, tokensK: 34_000, costUsd: 10.5, estimated: false, summary: "Requested clarification on empty-state fallback metrics."),
+            .init(dayOffset: 1, hour: 15, minute: 35, workspaceIdx: 0, hostIdx: 0, taskId: "UI-305", briefVersion: "v2", event: .delivered, reason: .ok, modelIdx: 0, profile: "code", duration: 360, tokensK: 96_000, costUsd: 31.2, estimated: false, summary: "Completed two-column layout and native sidebar metrics."),
+            .init(dayOffset: 1, hour: 16, minute: 50, workspaceIdx: 0, hostIdx: 1, taskId: "UI-305", briefVersion: "v2", event: .verifyRework, reason: .techBug, modelIdx: 1, profile: "verify", duration: 215, tokensK: 52_000, costUsd: 15.8, estimated: false, summary: "Detected clipped label width at minimum window width."),
+            .init(dayOffset: 1, hour: 21, minute: 25, workspaceIdx: 0, hostIdx: 0, taskId: "UI-305", briefVersion: "v3", event: .delivered, reason: .ok, modelIdx: 0, profile: "code", duration: 295, tokensK: 74_000, costUsd: 24.1, estimated: false, summary: "Adjusted column proportions and added width regression tests."),
+            .init(dayOffset: 1, hour: 22, minute: 45, workspaceIdx: 0, hostIdx: 0, taskId: "UI-305", briefVersion: "v3", event: .verifyPassed, reason: .ok, modelIdx: 1, profile: "verify", duration: 180, tokensK: 42_000, costUsd: 12.6, estimated: false, summary: "Verified layout bounds and high-contrast borders."),
+
+            // Day 2
+            .init(dayOffset: 2, hour: 9, minute: 30, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-112", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 3, profile: "deep", duration: 540, tokensK: 135_000, costUsd: 54.0, estimated: false, summary: "Refactored transport framing with bounded retries."),
+            .init(dayOffset: 2, hour: 13, minute: 15, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-112", briefVersion: "v1", event: .needsHuman, reason: .humanGate, modelIdx: 0, profile: "verify", duration: 260, tokensK: 61_000, costUsd: 19.4, estimated: false, summary: "Automated checks passed; device latency check pending sign-off."),
+            .init(dayOffset: 2, hour: 22, minute: 10, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-209", briefVersion: "v1", event: .handoffDelivered, reason: .ok, modelIdx: 1, profile: "general", duration: 210, tokensK: 46_000, costUsd: 13.5, estimated: false, summary: "Synchronized changelog entries across release tracks."),
+
+            // Day 3
+            .init(dayOffset: 3, hour: 10, minute: 5, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-108", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 1, profile: "code", duration: 245, tokensK: 68_000, costUsd: 21.0, estimated: false, summary: "Added local timezone trend bucketing with DST safety."),
+            .init(dayOffset: 3, hour: 11, minute: 40, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-108", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 0, profile: "verify", duration: 190, tokensK: 49_000, costUsd: 15.1, estimated: false, summary: "All timezone and streak boundary tests passed."),
+            .init(dayOffset: 3, hour: 19, minute: 40, workspaceIdx: 0, hostIdx: 1, taskId: "UI-310", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 4, profile: "fast", duration: 124, tokensK: 29_000, costUsd: 5.8, estimated: false, summary: "Added compact number formatting for token badge labels."),
+            .init(dayOffset: 3, hour: 23, minute: 15, workspaceIdx: 0, hostIdx: 1, taskId: "UI-310", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 1, profile: "verify", duration: 148, tokensK: 34_000, costUsd: 9.8, estimated: false, summary: "Confirmed formatting thresholds across thousand, million, and billion scales."),
+
+            // Day 4
+            .init(dayOffset: 4, hour: 1, minute: 20, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-115", briefVersion: "v1", event: .failed, reason: .envIssue, modelIdx: 2, profile: "fast", duration: 72, tokensK: 14_000, costUsd: 2.6, estimated: true, summary: "Transient sandbox timeout during integration harness startup."),
+            .init(dayOffset: 4, hour: 11, minute: 30, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-115", briefVersion: "v2", event: .delivered, reason: .ok, modelIdx: 1, profile: "code", duration: 220, tokensK: 64_000, costUsd: 19.2, estimated: false, summary: "Stabilized integration socket teardown and retry backoff."),
+            .init(dayOffset: 4, hour: 15, minute: 5, workspaceIdx: 2, hostIdx: 1, taskId: "SDK-115", briefVersion: "v2", event: .verifyPassed, reason: .ok, modelIdx: 0, profile: "verify", duration: 175, tokensK: 43_000, costUsd: 13.8, estimated: false, summary: "Clean pass with zero lingering child processes."),
+
+            // Day 5
+            .init(dayOffset: 5, hour: 10, minute: 25, workspaceIdx: 0, hostIdx: 0, taskId: "UI-312", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 4, profile: "fast", duration: 138, tokensK: 31_000, costUsd: 6.4, estimated: false, summary: "Polished dark-mode chart gridlines and capsule indicators."),
+            .init(dayOffset: 5, hour: 14, minute: 50, workspaceIdx: 0, hostIdx: 0, taskId: "UI-312", briefVersion: "v1", event: .verifyRework, reason: .techBug, modelIdx: 1, profile: "verify", duration: 165, tokensK: 39_000, costUsd: 11.4, estimated: false, summary: "Detected missing minimum arc angle on sub-1% donut sectors."),
+            .init(dayOffset: 5, hour: 18, minute: 20, workspaceIdx: 0, hostIdx: 0, taskId: "UI-312", briefVersion: "v2", event: .delivered, reason: .ok, modelIdx: 4, profile: "fast", duration: 130, tokensK: 30_000, costUsd: 6.1, estimated: false, summary: "Enforced minimum visual sector arc while preserving exact legend shares."),
+            .init(dayOffset: 5, hour: 20, minute: 15, workspaceIdx: 0, hostIdx: 0, taskId: "UI-312", briefVersion: "v2", event: .verifyPassed, reason: .ok, modelIdx: 1, profile: "verify", duration: 152, tokensK: 36_000, costUsd: 10.6, estimated: false, summary: "All five donut sectors rendered cleanly in light and dark palettes."),
+
+            // Day 6
+            .init(dayOffset: 6, hour: 10, minute: 40, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-214", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 2, profile: "fast", duration: 158, tokensK: 35_000, costUsd: 5.9, estimated: true, summary: "Documented export schema for JSON, CSV, and Markdown."),
+            .init(dayOffset: 6, hour: 13, minute: 15, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-214", briefVersion: "v1", event: .verifyRework, reason: .techBug, modelIdx: 0, profile: "verify", duration: 188, tokensK: 44_000, costUsd: 14.0, estimated: false, summary: "Corrected column header ordering in CSV sample."),
+            .init(dayOffset: 6, hour: 16, minute: 10, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-214", briefVersion: "v2", event: .delivered, reason: .ok, modelIdx: 2, profile: "fast", duration: 146, tokensK: 33_000, costUsd: 5.5, estimated: true, summary: "Aligned CSV header columns with exporter output order."),
+            .init(dayOffset: 6, hour: 21, minute: 45, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-214", briefVersion: "v2", event: .verifyPassed, reason: .ok, modelIdx: 0, profile: "verify", duration: 164, tokensK: 38_000, costUsd: 12.1, estimated: false, summary: "Verified CSV header parity across sample fixtures."),
+
+            // Day 7
+            .init(dayOffset: 7, hour: 9, minute: 30, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-119", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 0, profile: "code", duration: 380, tokensK: 108_000, costUsd: 35.4, estimated: false, summary: "Implemented four-quadrant efficiency aggregation over L3 receipts."),
+            .init(dayOffset: 7, hour: 11, minute: 50, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-119", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 1, profile: "verify", duration: 205, tokensK: 54_000, costUsd: 16.4, estimated: false, summary: "Confirmed deterministic median lines and quadrant labels."),
+            .init(dayOffset: 7, hour: 14, minute: 15, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-219", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 2, profile: "fast", duration: 148, tokensK: 32_000, costUsd: 5.3, estimated: true, summary: "Added workspace routing examples for multi-repo setups."),
+            .init(dayOffset: 7, hour: 16, minute: 10, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-219", briefVersion: "v1", event: .verifyRework, reason: .specGap, modelIdx: 1, profile: "verify", duration: 156, tokensK: 37_000, costUsd: 10.9, estimated: false, summary: "Clarified optional fallback order for verify profiles."),
+            .init(dayOffset: 7, hour: 17, minute: 20, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-121", briefVersion: "v1", event: .externalBlocked, reason: .externalDep, modelIdx: 2, profile: "general", duration: 96, tokensK: 19_000, costUsd: 3.4, estimated: true, summary: "Waiting on upstream package mirror update."),
+
+            // Day 8
+            .init(dayOffset: 8, hour: 10, minute: 15, workspaceIdx: 0, hostIdx: 0, taskId: "UI-318", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 1, profile: "code", duration: 232, tokensK: 72_000, costUsd: 22.8, estimated: false, summary: "Added menu bar Statistics command group with five module shortcuts."),
+            .init(dayOffset: 8, hour: 13, minute: 40, workspaceIdx: 0, hostIdx: 1, taskId: "UI-318", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 0, profile: "verify", duration: 178, tokensK: 47_000, costUsd: 14.9, estimated: false, summary: "Verified single-window reuse and shortcut bindings."),
+            .init(dayOffset: 8, hour: 17, minute: 10, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-123", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 3, profile: "deep", duration: 505, tokensK: 124_000, costUsd: 49.5, estimated: false, summary: "Hardened incremental ledger deduplication across synced hosts."),
+            .init(dayOffset: 8, hour: 19, minute: 25, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-123", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 0, profile: "verify", duration: 212, tokensK: 53_000, costUsd: 16.8, estimated: false, summary: "Verified deterministic event ordering across multi-host shards."),
+            .init(dayOffset: 8, hour: 22, minute: 35, workspaceIdx: 0, hostIdx: 0, taskId: "UI-319", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 3, profile: "deep", duration: 485, tokensK: 118_000, costUsd: 48.2, estimated: false, summary: "Built activity rhythm charts for hourly and weekday buckets."),
+
+            // Day 9
+            .init(dayOffset: 9, hour: 2, minute: 10, workspaceIdx: 0, hostIdx: 0, taskId: "UI-319", briefVersion: "v1", event: .needsHuman, reason: .humanGate, modelIdx: 0, profile: "verify", duration: 240, tokensK: 58_000, costUsd: 18.6, estimated: false, summary: "Automated checks green; visual inspection pending on Retina display."),
+            .init(dayOffset: 9, hour: 11, minute: 20, workspaceIdx: 1, hostIdx: 1, taskId: "DOCS-221", briefVersion: "v1", event: .handoffDelivered, reason: .ok, modelIdx: 1, profile: "general", duration: 190, tokensK: 41_000, costUsd: 12.1, estimated: false, summary: "Synced localization catalog across desktop modules."),
+            .init(dayOffset: 9, hour: 14, minute: 10, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-124", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 1, profile: "code", duration: 215, tokensK: 62_000, costUsd: 18.8, estimated: false, summary: "Isolated model efficiency metrics by family and L3 role."),
+            .init(dayOffset: 9, hour: 16, minute: 25, workspaceIdx: 0, hostIdx: 0, taskId: "CORE-124", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 2, profile: "verify", duration: 144, tokensK: 31_000, costUsd: 5.2, estimated: true, summary: "Confirmed cross-family isolation and verify-only omission."),
+            .init(dayOffset: 9, hour: 19, minute: 55, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-125", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 0, profile: "code", duration: 335, tokensK: 89_000, costUsd: 29.1, estimated: false, summary: "Hardened export streaming and UTF-8 escaping."),
+
+            // Day 10
+            .init(dayOffset: 10, hour: 8, minute: 50, workspaceIdx: 2, hostIdx: 2, taskId: "SDK-125", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 1, profile: "verify", duration: 196, tokensK: 51_000, costUsd: 15.2, estimated: false, summary: "Verified JSON, CSV, and Markdown parity."),
+            .init(dayOffset: 10, hour: 10, minute: 45, workspaceIdx: 0, hostIdx: 1, taskId: "CORE-128", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 1, profile: "code", duration: 228, tokensK: 66_000, costUsd: 20.4, estimated: false, summary: "Reconciled KPI rework totals with unlinked verification receipts."),
+            .init(dayOffset: 10, hour: 12, minute: 30, workspaceIdx: 0, hostIdx: 1, taskId: "CORE-128", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 3, profile: "verify", duration: 230, tokensK: 56_000, costUsd: 23.6, estimated: false, summary: "Confirmed tech rework counts match rate across partial attribution."),
+            .init(dayOffset: 10, hour: 14, minute: 15, workspaceIdx: 1, hostIdx: 0, taskId: "DOCS-226", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 0, profile: "code", duration: 325, tokensK: 84_000, costUsd: 27.6, estimated: false, summary: "Published bilingual copy lint checklist for desktop charts."),
+            .init(dayOffset: 10, hour: 15, minute: 50, workspaceIdx: 1, hostIdx: 0, taskId: "DOCS-226", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 3, profile: "verify", duration: 248, tokensK: 60_000, costUsd: 25.2, estimated: false, summary: "Copy lint gate passed with zero dead keys and full parity."),
+            .init(dayOffset: 10, hour: 17, minute: 30, workspaceIdx: 0, hostIdx: 0, taskId: "UI-322", briefVersion: "v1", event: .delivered, reason: .ok, modelIdx: 0, profile: "code", duration: 348, tokensK: 94_000, costUsd: 30.8, estimated: false, summary: "Added status filters and keyword search to the runs table."),
+            .init(dayOffset: 10, hour: 20, minute: 50, workspaceIdx: 0, hostIdx: 0, taskId: "UI-322", briefVersion: "v1", event: .verifyPassed, reason: .ok, modelIdx: 3, profile: "verify", duration: 265, tokensK: 66_000, costUsd: 28.4, estimated: false, summary: "Verified reverse chronological ordering and row expansion."),
         ]
 
         var utcCal = Calendar(identifier: .gregorian)
@@ -1339,12 +1297,13 @@ public enum SnapshotRunner {
                 .flatMap { utcCal.date(byAdding: .hour, value: spec.hour, to: $0) }
                 .flatMap { utcCal.date(byAdding: .minute, value: spec.minute, to: $0) }
                 ?? baseDate
+            let profile = catalog[spec.modelIdx]
             let totalTok = spec.tokensK * 1_000
-            let cacheRead = UInt64(Double(totalTok) * 0.86)
-            let input = UInt64(Double(totalTok) * 0.09)
-            let cacheWrite = UInt64(Double(totalTok) * 0.03)
+            let cacheRead = UInt64(Double(totalTok) * profile.cacheReadRatio)
+            let input = UInt64(Double(totalTok) * profile.inputRatio)
+            let cacheWrite = UInt64(Double(totalTok) * profile.cacheWriteRatio)
             let output = totalTok - cacheRead - input - cacheWrite
-            let reasoning = UInt64(Double(output) * 0.35)
+            let reasoning = UInt64(Double(output) * profile.reasoningOfOutput)
             return StatsRunInfo(
                 workspace: workspaces[spec.workspaceIdx],
                 host: hosts[spec.hostIdx],
@@ -1354,9 +1313,9 @@ public enum SnapshotRunner {
                 eventId: "sample-event-\(idx + 1)",
                 ts: date.ISO8601Format(),
                 latestEvent: spec.event,
-                engine: spec.family == "Alpha" ? "tool-a" : (spec.family == "Beta" ? "tool-b" : "tool-c"),
-                model: models[spec.modelIdx].name,
-                modelFamily: spec.family,
+                engine: profile.engine,
+                model: profile.name,
+                modelFamily: profile.family,
                 profile: spec.profile,
                 durationSec: spec.duration,
                 reasonCode: spec.reason,
@@ -1373,54 +1332,261 @@ public enum SnapshotRunner {
             )
         }
 
-        let quality: [(String, String, UInt64, UInt64, UInt64)] = [
-            ("Alpha", "alpha-pro", 54, 8, 6),
-            ("Beta", "beta-sonnet", 24, 3, 2),
-            ("Gamma", "gamma-fast", 10, 4, 3),
-            ("Beta", "beta-opus", 10, 1, 1),
-            ("Alpha", "alpha-mini", 6, 1, 1),
-        ]
+        // Derive every aggregate strictly from `showcaseRuns` using the exact same formulas as `anulus-core/src/stats.rs`.
+        func summarize(_ subset: [StatsRunInfo]) -> StatsMetricsInfo {
+            var deliveries: UInt64 = 0
+            var verifyPassed: UInt64 = 0
+            var verifyRework: UInt64 = 0
+            var techReworks: UInt64 = 0
+            var failures: UInt64 = 0
+            var envIssues: UInt64 = 0
+            var reasonCodes: [String: UInt64] = [:]
+            func reasonWireName(_ code: ReasonCodeInfo) -> String {
+                switch code {
+                case .ok: return "ok"
+                case .techBug: return "tech_bug"
+                case .specGap: return "spec_gap"
+                case .whitelistGap: return "whitelist_gap"
+                case .envIssue: return "env_issue"
+                case .humanGate: return "human_gate"
+                case .externalDep: return "external_dep"
+                case .scopeConflict: return "scope_conflict"
+                }
+            }
+            var durations: [UInt64] = []
+            var inputSum: UInt64 = 0
+            var outputSum: UInt64 = 0
+            var cacheReadSum: UInt64 = 0
+            var cacheWriteSum: UInt64 = 0
+            var reasoningSum: UInt64 = 0
+            var reportedInputSum: UInt64 = 0
+            var actualUsd = 0.0
+            var estimatedUsd = 0.0
+            var actualSamples: UInt64 = 0
+            var estimatedSamples: UInt64 = 0
+
+            for run in subset {
+                switch run.latestEvent {
+                case .delivered, .handoffDelivered:
+                    deliveries += 1
+                case .verifyPassed, .needsHuman:
+                    verifyPassed += 1
+                case .verifyRework:
+                    verifyRework += 1
+                    if run.reasonCode == .techBug {
+                        techReworks += 1
+                    }
+                case .failed, .externalBlocked, .aborted, .handoffEscalated:
+                    failures += 1
+                default:
+                    break
+                }
+                if let reason = run.reasonCode {
+                    reasonCodes[reasonWireName(reason), default: 0] += 1
+                    if reason == .envIssue {
+                        envIssues += 1
+                    }
+                }
+                if let dur = run.durationSec {
+                    durations.append(dur)
+                }
+                if let usage = run.usage {
+                    let input = usage.inputTokens ?? 0
+                    let cacheWrite = usage.cacheWriteTokens ?? 0
+                    inputSum += input
+                    outputSum += usage.outputTokens ?? 0
+                    cacheWriteSum += cacheWrite
+                    reasoningSum += usage.reasoningTokens ?? 0
+                    if let cacheRead = usage.cacheReadTokens {
+                        cacheReadSum += cacheRead
+                        reportedInputSum += input + cacheRead + cacheWrite
+                    }
+                    if let cost = usage.costUsd, cost.isFinite, cost >= 0 {
+                        if usage.costEstimated {
+                            estimatedUsd += cost
+                            estimatedSamples += 1
+                        } else {
+                            actualUsd += cost
+                            actualSamples += 1
+                        }
+                    }
+                }
+            }
+
+            let decided = verifyPassed + verifyRework
+            let reworkRate = decided > 0 ? Double(verifyRework) / Double(decided) : nil
+            let techBugRate = decided > 0 ? Double(techReworks) / Double(decided) : nil
+            let cacheHitRate = reportedInputSum > 0 ? Double(cacheReadSum) / Double(reportedInputSum) : nil
+
+            var meanDur: Double?
+            var medianDur: Double?
+            var p90Dur: UInt64?
+            if !durations.isEmpty {
+                durations.sort()
+                let count = durations.count
+                let totalDur = durations.reduce(UInt64(0), +)
+                meanDur = Double(totalDur) / Double(count)
+                medianDur = (Double(durations[(count - 1) / 2]) + Double(durations[count / 2])) / 2.0
+                p90Dur = durations[count - count / 10 - 1]
+            }
+
+            return StatsMetricsInfo(
+                totalRuns: UInt64(subset.count),
+                deliveries: deliveries,
+                verifyPassed: verifyPassed,
+                verifyRework: verifyRework,
+                reworkRate: reworkRate,
+                techBugReworkRate: techBugRate,
+                reasonCodes: reasonCodes,
+                failures: failures,
+                envIssues: envIssues,
+                meanDurationSec: meanDur,
+                medianDurationSec: medianDur,
+                p90DurationSec: p90Dur,
+                tokens: StatsTokenTotalsInfo(
+                    input: String(inputSum),
+                    output: String(outputSum),
+                    cacheRead: String(cacheReadSum),
+                    cacheWrite: String(cacheWriteSum),
+                    reasoning: String(reasoningSum)
+                ),
+                cacheHitRate: cacheHitRate,
+                cost: StatsCostTotalsInfo(
+                    actualUsd: actualUsd,
+                    estimatedUsd: estimatedUsd,
+                    actualSamples: actualSamples,
+                    estimatedSamples: estimatedSamples
+                )
+            )
+        }
+
+        let trialMinSamples = 5
+
+        func buildModels(_ subset: [StatsRunInfo]) -> [StatsModelStatsInfo] {
+            var grouped: [String?: [StatsRunInfo]] = [:]
+            for run in subset {
+                grouped[run.model, default: []].append(run)
+            }
+            return grouped.map { name, rows in
+                StatsModelStatsInfo(
+                    name: name,
+                    isTrial: name != nil && rows.count < trialMinSamples,
+                    metrics: summarize(rows)
+                )
+            }.sorted { lhs, rhs in
+                if lhs.metrics.totalRuns != rhs.metrics.totalRuns {
+                    return lhs.metrics.totalRuns > rhs.metrics.totalRuns
+                }
+                return (lhs.name ?? "") < (rhs.name ?? "")
+            }
+        }
+
+        func buildGroups(_ subset: [StatsRunInfo], key: (StatsRunInfo) -> String?) -> [StatsGroupStatsInfo] {
+            var grouped: [String?: [StatsRunInfo]] = [:]
+            for run in subset {
+                grouped[key(run), default: []].append(run)
+            }
+            return grouped.map { name, rows in
+                StatsGroupStatsInfo(name: name, metrics: summarize(rows))
+            }.sorted { lhs, rhs in
+                if lhs.metrics.totalRuns != rhs.metrics.totalRuns {
+                    return lhs.metrics.totalRuns > rhs.metrics.totalRuns
+                }
+                return (lhs.name ?? "") < (rhs.name ?? "")
+            }
+        }
+
+        var familyBuckets: [String: [StatsRunInfo]] = [:]
+        for run in showcaseRuns {
+            familyBuckets[run.modelFamily ?? "unknown", default: []].append(run)
+        }
+        let byModelFamily: [StatsFamilyStatsInfo] = familyBuckets.map { name, rows in
+            StatsFamilyStatsInfo(
+                name: name,
+                metrics: summarize(rows),
+                models: buildModels(rows)
+            )
+        }.sorted { lhs, rhs in
+            if lhs.metrics.totalRuns != rhs.metrics.totalRuns {
+                return lhs.metrics.totalRuns > rhs.metrics.totalRuns
+            }
+            return lhs.name < rhs.name
+        }
+
+        struct DeliveryKey: Hashable {
+            let workspace: String
+            let taskId: String
+            let briefVersion: String?
+        }
+        struct AttributionKey: Hashable {
+            let family: String
+            let model: String?
+        }
+
+        var deliveriesByTask: [DeliveryKey: StatsRunInfo] = [:]
+        for run in showcaseRuns where run.latestEvent == .delivered {
+            deliveriesByTask[DeliveryKey(workspace: run.workspace, taskId: run.taskId, briefVersion: run.briefVersion)] = run
+        }
+
+        var attributionCounts: [AttributionKey: (passed: UInt64, rework: UInt64, techBug: UInt64)] = [:]
+        for run in showcaseRuns {
+            guard run.latestEvent == .verifyPassed || run.latestEvent == .needsHuman || run.latestEvent == .verifyRework else {
+                continue
+            }
+            let dKey = DeliveryKey(workspace: run.workspace, taskId: run.taskId, briefVersion: run.briefVersion)
+            guard let parent = deliveriesByTask[dKey] else { continue }
+            let aKey = AttributionKey(family: parent.modelFamily ?? "unknown", model: parent.model)
+            var entry = attributionCounts[aKey] ?? (0, 0, 0)
+            if run.latestEvent == .verifyPassed || run.latestEvent == .needsHuman {
+                entry.passed += 1
+            } else {
+                entry.rework += 1
+                if run.reasonCode == .techBug {
+                    entry.techBug += 1
+                }
+            }
+            attributionCounts[aKey] = entry
+        }
+
+        let l3AttributedQuality: [StatsAttributedQualityInfo] = attributionCounts.map { key, counts in
+            let decided = Double(counts.passed + counts.rework)
+            return StatsAttributedQualityInfo(
+                modelFamily: key.family,
+                model: key.model,
+                verifyPassed: counts.passed,
+                verifyRework: counts.rework,
+                techBug: counts.techBug,
+                reworkRate: decided > 0 ? Double(counts.rework) / decided : 0,
+                techBugReworkRate: decided > 0 ? Double(counts.techBug) / decided : 0
+            )
+        }.sorted { lhs, rhs in
+            let lhsSamples = lhs.verifyPassed + lhs.verifyRework
+            let rhsSamples = rhs.verifyPassed + rhs.verifyRework
+            if lhsSamples != rhsSamples {
+                return lhsSamples > rhsSamples
+            }
+            return (lhs.model ?? lhs.modelFamily) < (rhs.model ?? rhs.modelFamily)
+        }
 
         let report = StatsReportInfo(
-            overall: overall,
-            byModelFamily: [
-                StatsFamilyStatsInfo(name: "Alpha", metrics: familyAlpha, models: [models[0], models[4]]),
-                StatsFamilyStatsInfo(name: "Beta", metrics: familyBeta, models: [models[1], models[3]]),
-                StatsFamilyStatsInfo(name: "Gamma", metrics: gammaFast, models: [models[2]]),
-            ],
-            byModel: models,
-            byEngine: [
-                StatsGroupStatsInfo(name: "Tool A", metrics: familyAlpha),
-                StatsGroupStatsInfo(name: "Tool B", metrics: familyBeta),
-                StatsGroupStatsInfo(name: "Tool C", metrics: gammaFast),
-            ],
-            byProfile: [
-                StatsGroupStatsInfo(name: "code", metrics: familyAlpha),
-                StatsGroupStatsInfo(name: "verify", metrics: familyBeta),
-                StatsGroupStatsInfo(name: "fast", metrics: gammaFast),
-            ],
-            byWorkspace: [
-                StatsGroupStatsInfo(name: workspaces[0], metrics: familyAlpha),
-                StatsGroupStatsInfo(name: workspaces[1], metrics: familyBeta),
-                StatsGroupStatsInfo(name: workspaces[2], metrics: gammaFast),
-            ],
+            overall: summarize(showcaseRuns),
+            byModelFamily: byModelFamily,
+            byModel: buildModels(showcaseRuns),
+            byEngine: buildGroups(showcaseRuns) { $0.engine },
+            byProfile: buildGroups(showcaseRuns) { $0.profile },
+            byWorkspace: buildGroups(showcaseRuns) { $0.workspace },
             runs: showcaseRuns,
-            l3AttributedQuality: quality.map { family, model, passed, rework, defects in
-                let decided = Double(passed + rework)
-                return StatsAttributedQualityInfo(
-                    modelFamily: family,
-                    model: model,
-                    verifyPassed: passed,
-                    verifyRework: rework,
-                    techBug: defects,
-                    reworkRate: Double(rework) / decided,
-                    techBugReworkRate: Double(defects) / decided
-                )
-            }
+            l3AttributedQuality: l3AttributedQuality
         )
+        return (report, workspaces, hosts)
+    }
 
+    private static func makeShowcaseStatsStore(section: StatsSection = .overview) -> StatsStore {
+        let (report, workspaces, hosts) = makeShowcaseStatsReport()
+        let store = StatsStore(host: nil, knownWorkspaces: workspaces)
+        store.selectedSection = section
         store.seedOfflineShowcase(report: report, workspaces: workspaces, hosts: hosts)
-        if section == .runs, let sampleEvent = showcaseRuns.last?.eventId {
+        if section == .runs, let sampleEvent = report.runs.last?.eventId {
             store.expandedRunEventIds.insert(sampleEvent)
         }
         return store

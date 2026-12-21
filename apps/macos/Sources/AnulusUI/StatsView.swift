@@ -526,6 +526,8 @@ public struct StatsView: View {
 
     private func tokenCompositionCard(_ slices: [StatsTokenCompositionSlice]) -> some View {
         let nonZero = slices.filter { $0.tokens > 0 }
+        let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
+        let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
         return chartCard(title: L10n.string("stats.section.token_composition")) {
             if nonZero.isEmpty {
                 emptyChartPlaceholder
@@ -533,11 +535,14 @@ public struct StatsView: View {
                 HStack(alignment: .center, spacing: 16) {
                     Chart(nonZero) { slice in
                         SectorMark(
-                            angle: .value(L10n.string("stats.column.tokens"), slice.tokens),
+                            angle: .value(
+                                L10n.string("stats.column.tokens"),
+                                max(slice.share, minVisualShare)
+                            ),
                             innerRadius: .ratio(0.62),
-                            angularInset: 1.5
+                            angularInset: angularInset
                         )
-                        .cornerRadius(3)
+                        .cornerRadius(2)
                         .foregroundStyle(slice.kind.color(dark: dark))
                     }
                     .chartLegend(.hidden)
@@ -1092,8 +1097,9 @@ public struct StatsView: View {
     }
 
     private func l3AttributionChartCard(_ points: [StatsModelEfficiencyPoint]) -> some View {
+        let duplicateModels = duplicateModelNames(in: points)
         let segments: [QualityBarSegment] = points.flatMap { point -> [QualityBarSegment] in
-            let label = pointDisplayName(point)
+            let label = pointDisplayName(point, duplicateModels: duplicateModels)
             let specRework = point.verifyRework >= point.techBug ? Int(point.verifyRework - point.techBug) : 0
             return [
                 QualityBarSegment(id: "\(point.id)-pass", modelLabel: label, kind: .passed, count: Int(point.verifyPassed)),
@@ -1227,13 +1233,17 @@ public struct StatsView: View {
                     }
                     .frame(height: 174)
 
+                    let duplicateModels = duplicateModelNames(in: matrix.points)
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 108), spacing: 8, alignment: .leading)],
                         alignment: .leading,
                         spacing: 6
                     ) {
                         ForEach(Array(plotted.prefix(6).enumerated()), id: \.element.id) { index, point in
-                            legendDot(color: modelSeriesColor(index: index), title: pointDisplayName(point))
+                            legendDot(
+                                color: modelSeriesColor(index: index),
+                                title: pointDisplayName(point, duplicateModels: duplicateModels)
+                            )
                         }
                     }
                 }
@@ -1266,11 +1276,12 @@ public struct StatsView: View {
                 if points.isEmpty {
                     emptyCardRow
                 } else {
+                    let duplicateModels = duplicateModelNames(in: points)
                     ForEach(points) { point in
                         rowDivider
                         comparisonColumns(
                             model: HStack(spacing: 6) {
-                                Text(pointDisplayName(point)).fontWeight(.medium)
+                                Text(pointDisplayName(point, duplicateModels: duplicateModels)).fontWeight(.medium)
                                 if point.isTrial {
                                     badge(L10n.string("stats.trial_badge"), tint: ChromePalette.amber(dark: dark))
                                 }
@@ -1860,9 +1871,28 @@ public struct StatsView: View {
         return palette[index % palette.count]
     }
 
-    private func pointDisplayName(_ point: StatsModelEfficiencyPoint) -> String {
-        point.model.map(StatsFormatter.displayOptionalName)
-            ?? StatsFormatter.displayFamily(point.modelFamily)
+    private func duplicateModelNames(in points: [StatsModelEfficiencyPoint]) -> Set<String> {
+        var counts: [String: Int] = [:]
+        for point in points {
+            if let model = point.model, !model.isEmpty {
+                counts[model, default: 0] += 1
+            }
+        }
+        return Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
+    }
+
+    private func pointDisplayName(
+        _ point: StatsModelEfficiencyPoint,
+        duplicateModels: Set<String> = []
+    ) -> String {
+        guard let model = point.model, !model.isEmpty else {
+            return StatsFormatter.displayFamily(point.modelFamily)
+        }
+        let formattedModel = StatsFormatter.displayOptionalName(model)
+        if duplicateModels.contains(model) {
+            return "\(formattedModel) (\(StatsFormatter.displayFamily(point.modelFamily)))"
+        }
+        return formattedModel
     }
 
     private func costBreakdownTooltip(_ cost: StatsCostTotalsInfo) -> String {
