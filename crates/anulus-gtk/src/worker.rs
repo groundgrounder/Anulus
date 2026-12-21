@@ -1,6 +1,6 @@
 use anulus_core::{
     AnulusHost, Config, HostOverview, StatsFilter, StatsReport,
-    agent::{ReplayedEntry, SessionControls},
+    agent::{ReplayedEntry, SessionControls, SubagentInfo},
     orchestrator::{HostOptions, RuntimeOutputFilter},
 };
 use std::{
@@ -243,7 +243,7 @@ impl Backend {
         };
         let mut entries = host.session_replayed_entries(session_id);
         let filter = host.runtime_output_filter();
-        scrub_replayed_entries(&mut entries, &filter);
+        scrub_replayed_entries(&mut entries, Some(&filter));
         entries
     }
 
@@ -382,23 +382,44 @@ pub fn scrub_stats_report(report: &mut StatsReport, filter: &RuntimeOutputFilter
     }
 }
 
-pub fn scrub_replayed_entries(entries: &mut [ReplayedEntry], filter: &RuntimeOutputFilter) {
+pub fn redact_runtime_text(value: &str, filter: Option<&RuntimeOutputFilter>) -> String {
+    let filtered = match filter {
+        Some(filter) => filter.text(value.to_owned()),
+        None => value.to_owned(),
+    };
+    sanitize_credentials_in_error(filtered)
+}
+
+fn redact_runtime_opt(value: &mut Option<String>, filter: Option<&RuntimeOutputFilter>) {
+    if let Some(text) = value.as_mut() {
+        *text = redact_runtime_text(text, filter);
+    }
+}
+
+pub fn scrub_subagent_info(subagent: &mut SubagentInfo, filter: Option<&RuntimeOutputFilter>) {
+    subagent.action = redact_runtime_text(&subagent.action, filter);
+    redact_runtime_opt(&mut subagent.role, filter);
+    redact_runtime_opt(&mut subagent.agent_type, filter);
+    redact_runtime_opt(&mut subagent.agent_id, filter);
+    redact_runtime_opt(&mut subagent.prompt, filter);
+    redact_runtime_opt(&mut subagent.agent_status, filter);
+}
+
+pub fn scrub_replayed_entries(
+    entries: &mut [ReplayedEntry],
+    filter: Option<&RuntimeOutputFilter>,
+) {
     for entry in entries {
-        entry.id = filter.text(std::mem::take(&mut entry.id));
-        scrub_opt(&mut entry.text, filter);
-        scrub_opt(&mut entry.tool_kind, filter);
-        scrub_opt(&mut entry.title, filter);
-        scrub_opt(&mut entry.status, filter);
+        entry.id = redact_runtime_text(&entry.id, filter);
+        redact_runtime_opt(&mut entry.text, filter);
+        redact_runtime_opt(&mut entry.tool_kind, filter);
+        redact_runtime_opt(&mut entry.title, filter);
+        redact_runtime_opt(&mut entry.status, filter);
         for item in &mut entry.content {
-            *item = filter.text(std::mem::take(item));
+            *item = redact_runtime_text(item, filter);
         }
         if let Some(subagent) = entry.subagent.as_mut() {
-            subagent.action = filter.text(std::mem::take(&mut subagent.action));
-            scrub_opt(&mut subagent.role, filter);
-            scrub_opt(&mut subagent.agent_type, filter);
-            scrub_opt(&mut subagent.agent_id, filter);
-            scrub_opt(&mut subagent.prompt, filter);
-            scrub_opt(&mut subagent.agent_status, filter);
+            scrub_subagent_info(subagent, filter);
         }
     }
 }
@@ -575,6 +596,9 @@ fn redact_url_userinfo(input: &str) -> String {
 }
 
 fn value_end(rest: &str) -> usize {
+    if rest.starts_with("[redacted]") {
+        return "[redacted]".len();
+    }
     if rest.starts_with("\"\"\"") {
         let mut escaped = false;
         let mut idx = 3;

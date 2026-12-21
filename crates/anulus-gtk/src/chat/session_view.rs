@@ -13,14 +13,17 @@ use crate::{
     i18n::{Key, text},
     prefs::UiPrefsStore,
     window::clear,
-    worker::{Outcome, Worker, sanitize_credentials_in_error},
+    worker::{
+        Outcome, Worker, redact_runtime_text, sanitize_credentials_in_error,
+        scrub_replayed_entries, scrub_subagent_info,
+    },
 };
 use anulus_core::{
     HostSessionEvent, ProtocolPermissionMode, QueuedUserTurn, SessionOverview, TurnOrigin,
     agent::{
         AgentEvent, ApprovalDecision, ApprovalId, Capabilities, EngineSessionId, ExitOutcome,
         PermissionMode, PlanEntry, ReplayedEntry, RuntimeError, SessionControls, SessionState,
-        SubagentInfo, ToolUpdate, TurnId, TurnStatus, TurnUsage,
+        ToolUpdate, TurnId, TurnStatus, TurnUsage,
     },
     orchestrator::RuntimeOutputFilter,
 };
@@ -905,14 +908,8 @@ impl ChatSessionView {
             return false;
         }
         let mut scrubbed = replayed.to_vec();
-        if let Some(filter) = self.worker.output_filter() {
-            crate::worker::scrub_replayed_entries(&mut scrubbed, &filter);
-        }
-        for entry in &mut scrubbed {
-            if let Some(sub) = entry.subagent.as_mut() {
-                sanitize_subagent_in_place(sub, None);
-            }
-        }
+        let filter = self.worker.output_filter();
+        scrub_replayed_entries(&mut scrubbed, filter.as_deref());
         let entries = transcript::from_replayed_entries(&scrubbed);
         if entries.is_empty() {
             return false;
@@ -1379,11 +1376,12 @@ impl ChatSessionView {
                 }
                 self.begin_plan_turn(turn);
                 let filter = self.worker.output_filter();
-                let safe_explanation = explanation.map(|raw| redact_text(&raw, filter.as_deref()));
+                let safe_explanation =
+                    explanation.map(|raw| redact_runtime_text(&raw, filter.as_deref()));
                 let safe_entries: Vec<PlanEntry> = entries
                     .into_iter()
                     .map(|entry| PlanEntry {
-                        content: redact_text(&entry.content, filter.as_deref()),
+                        content: redact_runtime_text(&entry.content, filter.as_deref()),
                         status: entry.status,
                     })
                     .collect();
@@ -2495,27 +2493,10 @@ fn align_transcript_with_backlog(
     None
 }
 
-fn redact_text(value: &str, filter: Option<&RuntimeOutputFilter>) -> String {
-    let filtered = match filter {
-        Some(filter) => filter.text(value.to_owned()),
-        None => value.to_owned(),
-    };
-    sanitize_credentials_in_error(filtered)
-}
-
 fn redact_opt(value: &mut Option<String>, filter: Option<&RuntimeOutputFilter>) {
     if let Some(text) = value.as_mut() {
-        *text = redact_text(text, filter);
+        *text = redact_runtime_text(text, filter);
     }
-}
-
-fn sanitize_subagent_in_place(subagent: &mut SubagentInfo, filter: Option<&RuntimeOutputFilter>) {
-    subagent.action = redact_text(&subagent.action, filter);
-    redact_opt(&mut subagent.role, filter);
-    redact_opt(&mut subagent.agent_type, filter);
-    redact_opt(&mut subagent.agent_id, filter);
-    redact_opt(&mut subagent.prompt, filter);
-    redact_opt(&mut subagent.agent_status, filter);
 }
 
 fn scrub_tool_update(update: &mut ToolUpdate, filter: Option<&RuntimeOutputFilter>) {
@@ -2523,13 +2504,13 @@ fn scrub_tool_update(update: &mut ToolUpdate, filter: Option<&RuntimeOutputFilte
     redact_opt(&mut update.title, filter);
     redact_opt(&mut update.status, filter);
     for item in &mut update.content {
-        *item = redact_text(item, filter);
+        *item = redact_runtime_text(item, filter);
     }
     for item in &mut update.structured_content {
-        item.0 = redact_text(&item.0, filter);
+        item.0 = redact_runtime_text(&item.0, filter);
     }
     if let Some(subagent) = update.subagent.as_mut() {
-        sanitize_subagent_in_place(subagent, filter);
+        scrub_subagent_info(subagent, filter);
     }
 }
 
