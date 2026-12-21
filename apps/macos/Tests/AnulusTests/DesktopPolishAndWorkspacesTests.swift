@@ -1163,16 +1163,29 @@ struct DesktopPolishAndWorkspacesTests {
 
         // Strong menu item targets stay alive and invoke callbacks.
         var showClicks = 0
+        var statsClicks = 0
         var quitClicks = 0
         controller.onShowWindow = { showClicks += 1 }
+        controller.onOpenStats = { statsClicks += 1 }
         controller.onRequestQuit = { quitClicks += 1 }
         #expect(controller.showWindowItem.target != nil)
+        #expect(controller.openStatsItem.target != nil)
         #expect(controller.quitItem.target != nil)
+        #expect(controller.openStatsItem.title == L10n.string("stats.title"))
+        let showIdx = controller.menu.index(of: controller.showWindowItem)
+        let statsIdx = controller.menu.index(of: controller.openStatsItem)
+        let quitIdx = controller.menu.index(of: controller.quitItem)
+        #expect(statsIdx == showIdx + 1)
+        #expect(quitIdx > statsIdx)
+        #expect(controller.menu.item(at: statsIdx + 1)?.isSeparatorItem == true)
         let showAction = try #require(controller.showWindowItem.action)
+        let statsAction = try #require(controller.openStatsItem.action)
         let quitAction = try #require(controller.quitItem.action)
         #expect(NSApplication.shared.sendAction(showAction, to: controller.showWindowItem.target, from: controller.showWindowItem))
+        #expect(NSApplication.shared.sendAction(statsAction, to: controller.openStatsItem.target, from: controller.openStatsItem))
         #expect(NSApplication.shared.sendAction(quitAction, to: controller.quitItem.target, from: controller.quitItem))
         #expect(showClicks == 1)
+        #expect(statsClicks == 1)
         #expect(quitClicks == 1)
 
         // Delegate hides main window on close without prompting quit confirmation or shutting down host.
@@ -1211,6 +1224,12 @@ struct DesktopPolishAndWorkspacesTests {
         #expect(controller.state.statusItemInstalled)
         #expect(appliedPolicies.last == .accessory)
         #expect(host.closeCount == 0)
+
+        // Tray menu Run Statistics item still opens the independent stats window while hidden to menu bar.
+        #expect(NSApplication.shared.sendAction(statsAction, to: controller.openStatsItem.target, from: controller.openStatsItem))
+        #expect(app.statsWindow != nil)
+        #expect(app.activeStatsStore != nil)
+        app.closeStatsWindow()
 
         // Reopen restores .regular policy.
         #expect(delegate.applicationShouldHandleReopen(NSApplication.shared, hasVisibleWindows: false))
@@ -1826,6 +1845,21 @@ private final class ControlAndTranscriptStubHost: BaseStubHostHandle, @unchecked
 
     override func closeHost() {
         lock.withLock { _closeCount += 1 }
+    }
+
+    override func statsReportFiltered(filter: StatsFilterInput) throws -> StatsReportInfo {
+        StatsReportInfo(
+            overall: StatsMetricsInfo(
+                totalRuns: 0, deliveries: 0, verifyPassed: 0, verifyRework: 0,
+                reworkRate: nil, techBugReworkRate: nil, reasonCodes: [:],
+                failures: 0, envIssues: 0, meanDurationSec: nil, medianDurationSec: nil, p90DurationSec: nil,
+                tokens: StatsTokenTotalsInfo(input: "0", output: "0", cacheRead: "0", cacheWrite: "0", reasoning: "0"),
+                cacheHitRate: nil,
+                cost: StatsCostTotalsInfo(actualUsd: 0, estimatedUsd: 0, actualSamples: 0, estimatedSamples: 0)
+            ),
+            byModelFamily: [], byModel: [], byEngine: [], byProfile: [], byWorkspace: [],
+            runs: [], l3AttributedQuality: []
+        )
     }
 
     override func saveSessionTranscriptBounded(sessionId: String, json: String) throws -> Bool {

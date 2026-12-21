@@ -1798,7 +1798,7 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(StatsView.eventColor(.needsHuman, dark: true) == ChromePalette.success(dark: true))
     }
 
-    @Test("A3: Run Statistics opens as independent resizable window in Window menu (Opt+Cmd+0), refocuses with reload, follows appearance, and tears down cleanly")
+    @Test("A2/A3: Run Statistics opens via independent Statistics menu (Opt+Cmd+1..5), reuses single window across 5 modules, follows appearance, and tears down cleanly")
     func a3IndependentStatsWindowLifecycleMenuAndLayout() async throws {
         TestWindowSupport.ensureBackgroundHost()
         L10n.configure(language: "zh-Hans")
@@ -1829,7 +1829,7 @@ struct MarkdownEditorSettingsStatsTests {
         defer { mainController.teardown() }
         await pumpTestWindow(mainWindow)
 
-        app.openStatsWindow()
+        app.openStatsWindow(section: .overview)
         let statsWindow = try #require(app.statsWindow)
         #expect(statsWindow !== mainWindow)
         #expect(mainWindow.attachedSheet == nil)
@@ -1838,8 +1838,11 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(!statsWindow.isReleasedWhenClosed)
         #expect(statsWindow.minSize == StatsWindowController.minimumSize)
         #expect(statsWindow.contentRect(forFrameRect: statsWindow.frame).size == StatsWindowController.defaultSize)
+        #expect(StatsWindowController.defaultSize == NSSize(width: 1040, height: 720))
+        #expect(StatsWindowController.minimumSize == NSSize(width: 840, height: 560))
         #expect(statsWindow.level == InspectionWindowPolicy.backgroundWindowLevel)
         #expect(NSApplication.shared.activationPolicy() == .prohibited)
+        #expect(app.activeStatsStore?.selectedSection == .overview)
 
         try await waitUntilAsync(timeout: .seconds(5)) {
             reloadCount.withLock { $0 } >= 1 && app.activeStatsStore?.report != nil
@@ -1847,12 +1850,22 @@ struct MarkdownEditorSettingsStatsTests {
         await pumpTestWindow(statsWindow)
         #expect(!(statsWindow.firstResponder is NSButton))
 
-        // Re-opening focuses the same NSWindow and triggers a fresh reload.
+        // Re-opening with a new target section reuses the exact NSWindow, switches section, and refreshes.
         let countBeforeRefocus = reloadCount.withLock { $0 }
-        app.openStatsWindow()
+        app.openStatsWindow(section: .usage)
         #expect(app.statsWindow === statsWindow)
+        #expect(app.activeStatsStore?.selectedSection == .usage)
         try await waitUntilAsync(timeout: .seconds(5)) {
             reloadCount.withLock { $0 } > countBeforeRefocus
+        }
+        await pumpTestWindow(statsWindow)
+        #expect(!(statsWindow.firstResponder is NSButton))
+
+        // Switching through all remaining modules reuses the exact NSWindow and updates selectedSection.
+        for section in [StatsSection.quality, .rhythm, .runs, .overview] {
+            app.openStatsWindow(section: section)
+            #expect(app.statsWindow === statsWindow)
+            #expect(app.activeStatsStore?.selectedSection == section)
         }
 
         // Appearance changes propagate to the independent stats window.
@@ -1864,28 +1877,278 @@ struct MarkdownEditorSettingsStatsTests {
         // Cmd+W / performClose closes window and releases activeStore; shutdown tears down window completely.
         statsWindow.performClose(nil)
         #expect(app.activeStatsStore == nil)
-        app.openStatsWindow()
-        #expect(app.activeStatsStore != nil)
+        app.openStatsWindow(section: .quality)
+        #expect(app.activeStatsStore?.selectedSection == .quality)
         await app.shutdown().value
         #expect(app.statsWindow == nil)
         #expect(app.activeStatsStore == nil)
 
-        // Verify Window menu placement & Opt+Cmd+0 shortcut in AnulusCommands, and vertical full-width StatsView layout.
+        // Verify independent Statistics menu placement & Opt+Cmd+1..5 shortcuts in AnulusCommands,
+        // removal from Window menu, and Charts-based five-module StatsView.
         let sourcesDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appending(path: "Sources/AnulusUI")
         let commandsSource = try String(contentsOf: sourcesDir.appending(path: "AnulusCommands.swift"), encoding: .utf8)
-        #expect(commandsSource.contains("CommandGroup(before: .windowList)"))
-        #expect(commandsSource.contains(".keyboardShortcut(\"0\", modifiers: [.option, .command])"))
-        #expect(commandsSource.contains("store.openStatsWindow()"))
+        #expect(commandsSource.contains("CommandMenu(L10n.string(\"menu.stats\"))"))
+        #expect(!commandsSource.contains("CommandGroup(before: .windowList)"))
+        #expect(!commandsSource.contains(".keyboardShortcut(\"0\", modifiers: [.option, .command])"))
+        for (idx, sectionName) in [(1, ".overview"), (2, ".usage"), (3, ".quality"), (4, ".rhythm"), (5, ".runs")] {
+            #expect(commandsSource.contains("store.openStatsWindow(section: \(sectionName))"))
+            #expect(commandsSource.contains(".keyboardShortcut(\"\(idx)\", modifiers: [.option, .command])"))
+        }
         #expect(!commandsSource.contains("openStatsSheet"))
 
         let statsViewSource = try String(contentsOf: sourcesDir.appending(path: "StatsView.swift"), encoding: .utf8)
+        #expect(statsViewSource.contains("import Charts"))
         #expect(!statsViewSource.contains(".frame(width: 920, height: 680)"))
         #expect(!statsViewSource.contains(".frame(width: 402"))
         #expect(statsViewSource.contains("stats.event.needs_human_tooltip"))
+
+        // Verify all 5 stats snapshot scenes parse cleanly via LaunchOptions.
+        for (raw, expected) in [
+            ("stats", SnapshotScenePreset.stats),
+            ("stats-usage", .statsUsage),
+            ("stats-quality", .statsQuality),
+            ("stats-rhythm", .statsRhythm),
+            ("stats-runs", .statsRuns),
+        ] {
+            let parsed = LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=\(raw)"], environment: [:])
+            #expect(parsed.inspectScene == expected)
+        }
+    }
+
+    @Test("A3: StatsAnalytics computes all five module aggregations accurately across timezones, streaks, night window, quadrants, filtering, and empty boundaries")
+    func a3StatsAnalyticsComprehensiveCoverage() throws {
+        let shanghai = try #require(TimeZone(identifier: "Asia/Shanghai"))
+        let utc = TimeZone(secondsFromGMT: 0) ?? .gmt
+
+        func makeRun(
+            id: String,
+            ts: String,
+            workspace: String = "ws-a",
+            host: String = "host-1",
+            taskId: String = "T-1",
+            briefVersion: String? = "v1",
+            event: EventKindInfo = .delivered,
+            reason: ReasonCodeInfo? = .ok,
+            engine: String? = "codex",
+            model: String? = "m-alpha",
+            family: String? = "Alpha",
+            profile: String? = "code",
+            duration: UInt64? = 120,
+            input: UInt64 = 1_000,
+            output: UInt64 = 500,
+            cacheRead: UInt64 = 8_000,
+            cacheWrite: UInt64 = 500,
+            reasoning: UInt64 = 100,
+            costUsd: Double? = 1.5,
+            estimated: Bool = false,
+            summary: String? = nil
+        ) -> StatsRunInfo {
+            StatsRunInfo(
+                workspace: workspace,
+                host: host,
+                taskId: taskId,
+                jobId: "job-\(id)",
+                briefVersion: briefVersion,
+                eventId: id,
+                ts: ts,
+                latestEvent: event,
+                engine: engine,
+                model: model,
+                modelFamily: family,
+                profile: profile,
+                durationSec: duration,
+                reasonCode: reason,
+                usage: LedgerUsageInfo(
+                    inputTokens: input,
+                    outputTokens: output,
+                    cacheReadTokens: cacheRead,
+                    cacheWriteTokens: cacheWrite,
+                    reasoningTokens: reasoning,
+                    costUsd: costUsd,
+                    costEstimated: estimated
+                ),
+                summary: summary
+            )
+        }
+
+        // 1. Empty boundaries
+        let emptyTokens = StatsTokenTotalsInfo(input: "0", output: "0", cacheRead: "0", cacheWrite: "0", reasoning: "0")
+        let emptyComp = StatsAnalytics.tokenComposition(from: emptyTokens)
+        #expect(emptyComp.count == 5)
+        #expect(emptyComp.allSatisfy { $0.tokens == 0 && $0.share == 0 })
+        #expect(StatsAnalytics.roleBreakdown(from: []).allSatisfy { $0.runCount == 0 && $0.runShare == 0 })
+        #expect(StatsAnalytics.outcomeBreakdown(from: []).allSatisfy { $0.count == 0 && $0.share == 0 })
+        #expect(StatsAnalytics.usageTrend(from: [], timeZone: shanghai).points.isEmpty)
+        let emptyRhythm = StatsAnalytics.rhythmSummary(from: [], timeZone: shanghai)
+        #expect(emptyRhythm.hourly.count == 24)
+        #expect(emptyRhythm.weekdays.count == 7)
+        #expect(emptyRhythm.periods.count == 4)
+        #expect(emptyRhythm.activeDays == 0)
+        #expect(emptyRhythm.longestStreakDays == 0)
+        #expect(emptyRhythm.peakDay == nil)
+        #expect(emptyRhythm.nightShare == nil)
+        #expect(StatsAnalytics.hostDistribution(from: []).isEmpty)
+        let emptyReport = StatsReportInfo(
+            overall: StatsMetricsInfo(
+                totalRuns: 0, deliveries: 0, verifyPassed: 0, verifyRework: 0,
+                reworkRate: nil, techBugReworkRate: nil, reasonCodes: [:],
+                failures: 0, envIssues: 0, meanDurationSec: nil, medianDurationSec: nil, p90DurationSec: nil,
+                tokens: emptyTokens, cacheHitRate: nil,
+                cost: StatsCostTotalsInfo(actualUsd: 0, estimatedUsd: 0, actualSamples: 0, estimatedSamples: 0)
+            ),
+            byModelFamily: [], byModel: [], byEngine: [], byProfile: [], byWorkspace: [], runs: [], l3AttributedQuality: []
+        )
+        let emptyQuality = StatsAnalytics.qualitySummary(from: emptyReport)
+        #expect(emptyQuality.briefFirstStartRate == nil)
+        #expect(emptyQuality.verifyInterceptRate == nil)
+        #expect(emptyQuality.techBugReworkRate == nil)
+        #expect(StatsAnalytics.efficiencyMatrix(from: emptyReport).points.isEmpty)
+
+        // 2. Token composition (5 slices sum to 100%)
+        let tokens = StatsTokenTotalsInfo(input: "100", output: "50", cacheRead: "700", cacheWrite: "100", reasoning: "50")
+        let comp = StatsAnalytics.tokenComposition(from: tokens)
+        #expect(comp.map(\.kind) == [.input, .cacheRead, .cacheWrite, .output, .reasoning])
+        #expect(abs(comp[0].share - 0.10) < 0.0001)
+        #expect(abs(comp[1].share - 0.70) < 0.0001)
+        #expect(abs(comp[2].share - 0.10) < 0.0001)
+        #expect(abs(comp[3].share - 0.05) < 0.0001)
+        #expect(abs(comp[4].share - 0.05) < 0.0001)
+
+        // 3. Role share, verification outcomes, cross-year streak & night boundary (19:00-04:59 in Asia/Shanghai UTC+8)
+        // Asia/Shanghai local times:
+        // - 2026-12-30T10:30:00Z -> 2026-12-30 18:30 (evening, daytime - NOT night)
+        // - 2026-12-30T11:00:00Z -> 2026-12-30 19:00 (evening, NIGHT boundary inclusive)
+        // - 2026-12-31T20:59:00Z -> 2027-01-01 04:59 (lateNight, NIGHT boundary inclusive, cross-year day 2027-01-01!)
+        // - 2026-12-31T02:00:00Z -> 2026-12-31 10:00 (morning, daytime, bridges Dec 30 -> Dec 31 -> Jan 1 streak = 3)
+        // - 2027-01-01T00:00:00Z -> 2027-01-01 08:00 (morning, daytime, NOT night)
+        // - 2027-01-03T06:00:00Z -> 2027-01-03 14:00 (afternoon, daytime, gap on Jan 2 breaks streak)
+        // - 2026-12-31T21:00:00Z -> 2027-01-01 05:00 (lateNight, NOT night boundary exclusive!)
+        let runs: [StatsRunInfo] = [
+            makeRun(id: "e1", ts: "2026-12-30T10:30:00Z", workspace: "ws-a", host: "mac-a", taskId: "CORE-1", event: .delivered, model: "m-fast-good", duration: 100, input: 1000, output: 500, cacheRead: 8000, cacheWrite: 500, costUsd: 2.0, summary: "Delivered parser"),
+            makeRun(id: "e2", ts: "2026-12-30T11:00:00Z", workspace: "ws-a", host: "mac-a", taskId: "CORE-1", event: .verifyPassed, model: "m-verify", duration: 80, input: 500, output: 500, cacheRead: 3000, cacheWrite: 0, costUsd: 1.0, summary: "Verified parser"),
+            makeRun(id: "e3", ts: "2026-12-31T02:00:00Z", workspace: "ws-b", host: "mac-b", taskId: "UI-2", event: .needsHuman, model: "m-verify", duration: 90, input: 500, output: 500, cacheRead: 3000, cacheWrite: 0, costUsd: 1.0, summary: "Needs visual check"),
+            makeRun(id: "e4", ts: "2026-12-31T20:59:00Z", workspace: "ws-a", host: "mac-a", taskId: "UI-3", event: .verifyRework, reason: .techBug, model: "m-verify", duration: 150, input: 500, output: 500, cacheRead: 3000, cacheWrite: 0, costUsd: 1.5, summary: "Crash on empty input"),
+            makeRun(id: "e5", ts: "2026-12-31T21:00:00Z", workspace: "ws-a", host: "mac-a", taskId: "UI-4", event: .verifyRework, reason: .specGap, model: "m-verify", duration: 110, input: 500, output: 500, cacheRead: 3000, cacheWrite: 0, costUsd: 1.0, summary: "Missing header spec"),
+            makeRun(id: "e6", ts: "2027-01-01T00:00:00Z", workspace: "ws-b", host: "mac-b", taskId: "DOCS-5", event: .gapBlocked, reason: .whitelistGap, model: "m-slow-bad", duration: 300, input: 2000, output: 1000, cacheRead: 5000, cacheWrite: 0, costUsd: 3.0, summary: "Whitelist gap reported"),
+            makeRun(id: "e7", ts: "2027-01-03T06:00:00Z", workspace: "ws-b", host: "mac-b", taskId: "HAND-6", event: .handoffDelivered, model: "m-fast-good", duration: 120, input: 1000, output: 1000, cacheRead: 2000, cacheWrite: 0, costUsd: 1.5, summary: "Cross-workspace handoff"),
+            makeRun(id: "e8", ts: "2027-01-03T06:30:00Z", workspace: "ws-a", host: "mac-a", taskId: "FAIL-7", event: .failed, reason: .envIssue, model: "m-fast-bad", duration: 90, input: 1000, output: 0, cacheRead: 1000, cacheWrite: 0, costUsd: 0.5, summary: "Environment timeout"),
+        ]
+
+        let roles = StatsAnalytics.roleBreakdown(from: runs)
+        #expect(roles.first(where: { $0.role == .l3 })?.runCount == 3)
+        #expect(roles.first(where: { $0.role == .verify })?.runCount == 4)
+        #expect(roles.first(where: { $0.role == .handoff })?.runCount == 1)
+
+        let outcomes = StatsAnalytics.outcomeBreakdown(from: runs)
+        #expect(outcomes.first(where: { $0.kind == .passed })?.count == 2) // verifyPassed + needsHuman
+        #expect(outcomes.first(where: { $0.kind == .techRework })?.count == 1)
+        #expect(outcomes.first(where: { $0.kind == .specRework })?.count == 1)
+        #expect(outcomes.first(where: { $0.kind == .gapBlocked })?.count == 1)
+        #expect(outcomes.first(where: { $0.kind == .blockedOrFailed })?.count == 1)
+
+        let rhythm = StatsAnalytics.rhythmSummary(from: runs, timeZone: shanghai)
+        #expect(rhythm.activeDays == 4) // Dec 30, Dec 31, Jan 1, Jan 3
+        #expect(rhythm.longestStreakDays == 3) // Dec 30 -> Dec 31 -> Jan 1
+        #expect(rhythm.peakDay?.dateKey == "2027-01-01") // 3 runs on Jan 1 (04:59, 05:00, 08:00)
+        #expect(rhythm.peakDay?.runCount == 3)
+        #expect(rhythm.nightRunCount == 2) // 19:00 and 04:59 only (18:30 and 05:00 excluded!)
+        #expect(abs((rhythm.nightShare ?? 0) - 0.25) < 0.0001)
+        #expect(rhythm.hourly[19].runCount == 1 && rhythm.hourly[19].isNight)
+        #expect(rhythm.hourly[4].runCount == 1 && rhythm.hourly[4].isNight)
+        #expect(rhythm.hourly[5].runCount == 1 && !rhythm.hourly[5].isNight)
+        #expect(rhythm.hourly[18].runCount == 1 && !rhythm.hourly[18].isNight)
+
+        // 4. Daily vs Weekly trend switch
+        let shortTrend = StatsAnalytics.usageTrend(from: runs, timeZone: shanghai)
+        #expect(shortTrend.granularity == .day)
+        #expect(shortTrend.points.count == 5) // Dec 30, Dec 31, Jan 1, Jan 2 (0), Jan 3
+        #expect(shortTrend.points[3].runCount == 0)
+
+        let longSpanRuns = [
+            makeRun(id: "long-1", ts: "2026-10-01T12:00:00Z"),
+            makeRun(id: "long-2", ts: "2026-12-20T12:00:00Z"),
+        ]
+        let weeklyTrend = StatsAnalytics.usageTrend(from: longSpanRuns, timeZone: utc)
+        #expect(weeklyTrend.granularity == .week)
+        #expect(weeklyTrend.points.count >= 10)
+
+        // 5. Host distribution
+        let hosts = StatsAnalytics.hostDistribution(from: runs)
+        #expect(hosts.map(\.host) == ["mac-a", "mac-b"])
+        #expect(hosts[0].runCount == 5)
+        #expect(hosts[1].runCount == 3)
+        #expect(abs(hosts[0].runShare - (5.0 / 8.0)) < 0.0001)
+
+        // 6. Quality summary (briefFirstStartRate, verifyInterceptRate) & Four-Quadrant Efficiency Matrix
+        func sampleMetrics(median: Double, tokens: UInt64, cost: Double, cacheHit: Double) -> StatsMetricsInfo {
+            StatsMetricsInfo(
+                totalRuns: 10, deliveries: 5, verifyPassed: 4, verifyRework: 1,
+                reworkRate: 0.2, techBugReworkRate: 0.1, reasonCodes: [:],
+                failures: 0, envIssues: 0, meanDurationSec: median, medianDurationSec: median, p90DurationSec: UInt64(median * 2),
+                tokens: StatsTokenTotalsInfo(input: String(tokens), output: "0", cacheRead: "0", cacheWrite: "0", reasoning: "0"),
+                cacheHitRate: cacheHit,
+                cost: StatsCostTotalsInfo(actualUsd: cost, estimatedUsd: 0, actualSamples: 10, estimatedSamples: 0)
+            )
+        }
+        let qualityReport = StatsReportInfo(
+            overall: StatsMetricsInfo(
+                totalRuns: 8, deliveries: 1, verifyPassed: 2, verifyRework: 2,
+                reworkRate: 0.5, techBugReworkRate: 0.25, reasonCodes: [:],
+                failures: 1, envIssues: 1, meanDurationSec: 150, medianDurationSec: 120, p90DurationSec: 300,
+                tokens: tokens, cacheHitRate: 0.8,
+                cost: StatsCostTotalsInfo(actualUsd: 11.5, estimatedUsd: 0, actualSamples: 8, estimatedSamples: 0)
+            ),
+            byModelFamily: [],
+            byModel: [
+                StatsModelStatsInfo(name: "m-fast-good", isTrial: false, metrics: sampleMetrics(median: 100, tokens: 2_000_000, cost: 4.0, cacheHit: 0.90)),
+                StatsModelStatsInfo(name: "m-slow-good", isTrial: false, metrics: sampleMetrics(median: 400, tokens: 2_000_000, cost: 8.0, cacheHit: 0.85)),
+                StatsModelStatsInfo(name: "m-fast-bad", isTrial: true, metrics: sampleMetrics(median: 90, tokens: 1_000_000, cost: 1.0, cacheHit: 0.60)),
+                StatsModelStatsInfo(name: "m-slow-bad", isTrial: false, metrics: sampleMetrics(median: 300, tokens: 1_000_000, cost: 5.0, cacheHit: 0.70)),
+            ],
+            byEngine: [], byProfile: [], byWorkspace: [],
+            runs: runs,
+            l3AttributedQuality: [
+                StatsAttributedQualityInfo(modelFamily: "A", model: "m-fast-good", verifyPassed: 9, verifyRework: 1, techBug: 0, reworkRate: 0.1, techBugReworkRate: 0.0),
+                StatsAttributedQualityInfo(modelFamily: "B", model: "m-slow-good", verifyPassed: 8, verifyRework: 2, techBug: 1, reworkRate: 0.2, techBugReworkRate: 0.1),
+                StatsAttributedQualityInfo(modelFamily: "C", model: "m-fast-bad", verifyPassed: 5, verifyRework: 5, techBug: 4, reworkRate: 0.5, techBugReworkRate: 0.4),
+                StatsAttributedQualityInfo(modelFamily: "D", model: "m-slow-bad", verifyPassed: 4, verifyRework: 6, techBug: 5, reworkRate: 0.6, techBugReworkRate: 0.5),
+            ]
+        )
+        let qSummary = StatsAnalytics.qualitySummary(from: qualityReport)
+        // delivered = 1 (e1), gapBlocked = 1 (e6) -> briefFirstStartRate = 0.5
+        #expect(abs((qSummary.briefFirstStartRate ?? -1) - 0.5) < 0.0001)
+        // verifyPassed = 2, verifyRework = 2 -> verifyInterceptRate = 0.5
+        #expect(abs((qSummary.verifyInterceptRate ?? -1) - 0.5) < 0.0001)
+
+        let matrix = StatsAnalytics.efficiencyMatrix(from: qualityReport)
+        #expect(matrix.points.count == 4)
+        // Durations: m-fast-good=100 (from e1), m-slow-good=400 (fallback byModel), m-fast-bad=90 (from e8), m-slow-bad=300 (from e6)
+        // Sorted durations: [90, 100, 300, 400] -> median = 200; pass rates: [0.4, 0.5, 0.8, 0.9] -> median = 0.65
+        #expect(abs((matrix.medianDurationReference ?? 0) - 200.0) < 0.0001)
+        #expect(abs((matrix.medianFirstPassReference ?? 0) - 0.65) < 0.0001)
+        let byName = Dictionary(uniqueKeysWithValues: matrix.points.compactMap { p in p.model.map { ($0, p) } })
+        #expect(matrix.quadrant(for: try #require(byName["m-fast-good"])) == .fastReliable)
+        #expect(matrix.quadrant(for: try #require(byName["m-slow-good"])) == .slowReliable)
+        #expect(matrix.quadrant(for: try #require(byName["m-fast-bad"])) == .fastRisky)
+        #expect(matrix.quadrant(for: try #require(byName["m-slow-bad"])) == .slowRisky)
+        #expect(byName["m-fast-good"]?.costPerMillionUsd == 2.0)
+        #expect(byName["m-fast-bad"]?.isTrial == true)
+
+        // 7. Runs filtering: reverse chronological order, status filter, keyword search
+        let allFiltered = StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "")
+        #expect(allFiltered.first?.eventId == "e8")
+        #expect(allFiltered.last?.eventId == "e1")
+        #expect(StatsAnalytics.filteredRuns(from: runs, status: .passed, searchText: "").map(\.eventId) == ["e7", "e3", "e2", "e1"])
+        #expect(StatsAnalytics.filteredRuns(from: runs, status: .rework, searchText: "").map(\.eventId) == ["e5", "e4"])
+        #expect(StatsAnalytics.filteredRuns(from: runs, status: .blocked, searchText: "").map(\.eventId) == ["e6"])
+        #expect(StatsAnalytics.filteredRuns(from: runs, status: .failed, searchText: "").map(\.eventId) == ["e8"])
+        #expect(StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "CRASH").map(\.eventId) == ["e4"])
+        #expect(StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "mac-b").map(\.eventId) == ["e7", "e6", "e3"])
+        #expect(StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "nonexistent-xyz").isEmpty)
     }
 
     @Test("A4: Settings loads passive cached catalog with zero auto-probe, probes on demand safely, and feeds Routing quick pickers")

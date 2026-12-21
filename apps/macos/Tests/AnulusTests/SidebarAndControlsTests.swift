@@ -868,13 +868,18 @@ struct SidebarAndControlsTests {
         #expect(!sidebarIDs.contains("sidebar-settings-button"))
         #expect(!sidebarIDs.contains("sidebar-diagnostics-strip"))
 
-        // Toolbar never mounts toolbar-stats-button; opening stats presents an independent non-modal window.
+        // Toolbar never mounts toolbar-stats-button; opening stats presents an independent non-modal window
+        // and reuses it across module switches.
         let toolbar = try #require(window.toolbar)
         #expect(!toolbar.items.contains { $0.view?.accessibilityIdentifier() == "toolbar-stats-button" })
-        app.openStatsWindow()
+        app.openStatsWindow(section: .rhythm)
         let statsWin = try #require(app.statsWindow)
         #expect(statsWin !== window)
         #expect(window.attachedSheet == nil)
+        #expect(app.activeStatsStore?.selectedSection == .rhythm)
+        app.openStatsWindow(section: .runs)
+        #expect(app.statsWindow === statsWin)
+        #expect(app.activeStatsStore?.selectedSection == .runs)
         app.closeStatsWindow()
 
         // Diagnostics continues to open as a native AppKit sheet on the main window.
