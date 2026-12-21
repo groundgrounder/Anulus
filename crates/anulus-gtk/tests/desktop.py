@@ -757,8 +757,136 @@ class MockFileManager1:
         self._thread.join(timeout=2)
 
 
+class MockStatusNotifierWatcher(MockFileManager1):
+    """Lightweight pure-Python org.kde.StatusNotifierWatcher mock on the isolated session D-Bus."""
+
+    def __init__(self, host_registered=True):
+        self.items = []
+        self.host_registered = host_registered
+        super().__init__()
+
+    def _hello_and_claim(self):
+        hello_serial, msg = self._build_message(
+            1,
+            [
+                (1, "o", "/org/freedesktop/DBus"),
+                (2, "s", "org.freedesktop.DBus"),
+                (3, "s", "Hello"),
+                (6, "s", "org.freedesktop.DBus"),
+            ],
+        )
+        self._sock.sendall(msg)
+        while True:
+            reply = self._recv_message()
+            assert reply is not None, "D-Bus disconnected waiting for Hello reply"
+            if reply["type"] == 2 and reply["headers"].get(5) == hello_serial:
+                break
+
+        body = bytearray()
+        self._pack_string(body, "org.kde.StatusNotifierWatcher")
+        self._pad(body, 4)
+        body.extend(struct.pack("<I", 4))
+        req_serial, msg = self._build_message(
+            1,
+            [
+                (1, "o", "/org/freedesktop/DBus"),
+                (2, "s", "org.freedesktop.DBus"),
+                (3, "s", "RequestName"),
+                (6, "s", "org.freedesktop.DBus"),
+                (8, "g", "su"),
+            ],
+            bytes(body),
+        )
+        self._sock.sendall(msg)
+        while True:
+            reply = self._recv_message()
+            assert reply is not None, "D-Bus disconnected waiting for RequestName reply"
+            if reply["type"] == 2 and reply["headers"].get(5) == req_serial:
+                code = struct.unpack(reply["endian"] + "I", reply["body"][:4])[0]
+                assert code == 1, f"failed to claim org.kde.StatusNotifierWatcher: code={code}"
+                break
+
+    @classmethod
+    def _parse_strings(cls, endian, body, count):
+        pos = 0
+        out = []
+        for _ in range(count):
+            pos = cls._align(pos, 4)
+            slen = struct.unpack(endian + "I", body[pos : pos + 4])[0]
+            pos += 4
+            out.append(body[pos : pos + slen].decode("utf-8"))
+            pos += slen + 1
+        return out
+
+    def _serve(self):
+        while not self._closed:
+            try:
+                msg = self._recv_message()
+            except OSError:
+                break
+            if msg is None:
+                break
+            if msg["type"] != 1:
+                continue
+            headers = msg["headers"]
+            member = headers.get(3)
+            sender = headers.get(7)
+            reply_fields = [(5, "u", msg["serial"])]
+            if sender:
+                reply_fields.append((6, "s", sender))
+            if member == "RegisterStatusNotifierItem":
+                (service,) = self._parse_strings(msg["endian"], msg["body"], 1)
+                with self._lock:
+                    self.items.append(service)
+                _, reply = self._build_message(2, reply_fields)
+                try:
+                    self._sock.sendall(reply)
+                except OSError:
+                    break
+            elif member == "Get":
+                _iface, prop = self._parse_strings(msg["endian"], msg["body"], 2)
+                body = bytearray()
+                if prop == "IsStatusNotifierHostRegistered":
+                    self._pack_sig(body, "b")
+                    self._pad(body, 4)
+                    body.extend(struct.pack("<I", 1 if self.host_registered else 0))
+                    reply_fields.append((8, "g", "v"))
+                    _, reply = self._build_message(2, reply_fields, bytes(body))
+                else:
+                    self._pack_string(body, f"unknown property {prop}")
+                    reply_fields.append((4, "s", "org.freedesktop.DBus.Error.UnknownProperty"))
+                    reply_fields.append((8, "g", "s"))
+                    _, reply = self._build_message(3, reply_fields, bytes(body))
+                try:
+                    self._sock.sendall(reply)
+                except OSError:
+                    break
+            elif member == "Ping":
+                _, reply = self._build_message(2, reply_fields)
+                try:
+                    self._sock.sendall(reply)
+                except OSError:
+                    break
+
+    def registered_items(self):
+        with self._lock:
+            return list(self.items)
+
+
 class Desktop:
-    def __init__(self, root, scheme, output, fallback=False, handoff=False, preview=False, reuse_root=False, lang="zh", mock_file_manager=False):
+    def __init__(
+        self,
+        root,
+        scheme,
+        output,
+        fallback=False,
+        handoff=False,
+        preview=False,
+        reuse_root=False,
+        lang="zh",
+        mock_file_manager=False,
+        allow_hide_on_close=False,
+    ):
         self.root = root
         self.output = output
         self.file_manager = MockFileManager1() if mock_file_manager else None
@@ -795,6 +923,8 @@ class Desktop:
         (root / "xdg-data").mkdir(exist_ok=True)
         env["ANULUS_CLI"] = str(self.cli)
         env["ANULUS_SKILLS"] = str(REPO / "workflow/skills")
+        if allow_hide_on_close:
+            env["ANULUS_GTK_TEST_ALLOW_HIDE_ON_CLOSE"] = "1"
         mock_script = root / "mock_protocol_engine.py"
         if mock_script.exists():
             mock_bin = install_mock_discovered_cli(root, mock_script, self.reports)
@@ -826,7 +956,7 @@ class Desktop:
 
     def window(self):
         result = subprocess.run(
-            ["xdotool", "search", "--pid", str(self.proc.pid), "--onlyvisible", "--name", "^Anulus$"],
+            ["xdotool", "search", "--all", "--pid", str(self.proc.pid), "--onlyvisible", "--name", "^Anulus$"],
             check=False,
             capture_output=True,
             text=True,
@@ -2412,6 +2542,101 @@ def run_english(desktop, scheme):
     print(f"{scheme}: English locale (--lang en) UI verification passed", flush=True)
 
 
+def run_tray(root, output):
+    watcher = MockStatusNotifierWatcher(host_registered=True)
+    desktop = None
+    try:
+        desktop = Desktop(root, "light", output, allow_hide_on_close=True)
+        prefix = f"org.kde.StatusNotifierItem-{desktop.proc.pid}-"
+        bus_name = wait(
+            lambda: next((item for item in watcher.registered_items() if item.startswith(prefix)), None),
+            "anulus-gtk did not register StatusNotifierItem with mock watcher",
+        )
+
+        # Verify SNI properties and dbusmenu layout over the isolated session D-Bus.
+        sni_id = command(
+            "gdbus", "call", "--session", "--dest", bus_name,
+            "--object-path", "/StatusNotifierItem",
+            "--method", "org.freedesktop.DBus.Properties.Get",
+            "org.kde.StatusNotifierItem", "Id",
+        )
+        assert "io.github.groundgrounder.Anulus" in sni_id, sni_id
+        menu_layout = command(
+            "gdbus", "call", "--session", "--dest", bus_name,
+            "--object-path", "/StatusNotifierMenu",
+            "--method", "com.canonical.dbusmenu.GetLayout",
+            "--", "0", "-1", "[]",
+        )
+        for expected in ("空闲", "显示窗口", "运行统计", "退出"):
+            assert expected in menu_layout, (expected, menu_layout)
+
+        # Start a session so we also verify clean shutdown (0 leftover processes/sockets).
+        desktop.click(250, 108)
+        desktop.click(640, 325)
+        desktop.type("tray-demo")
+        desktop.click(835, 227)
+        sess = wait(
+            lambda: next(desktop.creds("L1"), None),
+            "tray scenario session did not start",
+        )
+        wait(lambda: desktop.ready(sess), "tray scenario session did not become ready")
+
+        # 1. Click window close button (X) -> hides main window instead of exiting.
+        desktop.click(1252, 26)
+        wait(
+            lambda: desktop.window() is None,
+            "main window did not hide to tray when close button was clicked",
+        )
+        assert desktop.proc.poll() is None, "process exited instead of staying in tray"
+        assert Path(sess["ANULUS_BUS_ADDR"].removeprefix("unix://")).is_socket()
+
+        # 2. SNI Activate restores the hidden main window.
+        command(
+            "gdbus", "call", "--session", "--dest", bus_name,
+            "--object-path", "/StatusNotifierItem",
+            "--method", "org.kde.StatusNotifierItem.Activate",
+            "0", "0",
+        )
+        restored_wid = wait(desktop.window, "tray Activate did not restore main window")
+        desktop.wid = restored_wid
+        desktop.capture("tray-restored-light.png")
+
+        # 3. Hide main window again, then open independent Statistics window via tray menu (id=4).
+        desktop.click(1252, 26)
+        wait(lambda: desktop.window() is None, "main window did not hide a second time")
+        command(
+            "gdbus", "call", "--session", "--dest", bus_name,
+            "--object-path", "/StatusNotifierMenu",
+            "--method", "com.canonical.dbusmenu.Event",
+            "4", "clicked", "<''>", "0",
+        )
+        stwid = desktop.wait_stats_window()
+        time.sleep(0.45)
+        desktop.capture_stats(stwid, "tray-stats-while-hidden-light.png")
+        assert desktop.window() is None, "main window should remain hidden when opening stats from tray"
+
+        # Closing stats window keeps app alive in tray.
+        desktop.key("Escape")
+        wait(lambda: not desktop.stats_windows(), "stats window did not close")
+        assert desktop.proc.poll() is None, "closing stats window exited tray-held app"
+
+        # 4. Trigger Quit via tray menu (id=6) -> clean exit 0 with zero leftover processes/sockets.
+        command(
+            "gdbus", "call", "--session", "--dest", bus_name,
+            "--object-path", "/StatusNotifierMenu",
+            "--method", "com.canonical.dbusmenu.Event",
+            "6", "clicked", "<''>", "0",
+        )
+        wait(lambda: desktop.proc.poll() is not None, "tray Quit did not exit anulus-gtk")
+        assert desktop.proc.returncode == 0, desktop.proc.returncode
+        desktop.assert_clean_shutdown(sess)
+        print(f"tray: E2E hide/restore/stats/quit verified cleanly ({bus_name})", flush=True)
+    finally:
+        if desktop is not None:
+            desktop.close()
+        watcher.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
@@ -2422,9 +2647,14 @@ def main():
     parser.add_argument("--settings-only", action="store_true")
     parser.add_argument("--stats-only", action="store_true")
     parser.add_argument("--english-only", action="store_true")
+    parser.add_argument("--tray-only", action="store_true")
     args = parser.parse_args()
     check_x11()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.tray_only:
+        with tempfile.TemporaryDirectory() as root:
+            run_tray(Path(root), args.output)
+        return
     if args.stats_only:
         for scheme in ("light", "dark"):
             with tempfile.TemporaryDirectory() as root:
@@ -2521,6 +2751,8 @@ def main():
                     run_english(desktop, scheme)
                 finally:
                     desktop.close()
+        with tempfile.TemporaryDirectory() as root:
+            run_tray(Path(root), args.output)
     with tempfile.TemporaryDirectory() as root:
         desktop = Desktop(Path(root), "light", args.output, fallback=True)
         try:

@@ -20328,3 +20328,1049 @@ code = [{ engine = "eng-a" }]
         });
     });
 }
+
+#[test]
+fn single_instance_and_hide_on_close_policy_rules() {
+    assert!(should_use_single_instance(false, false));
+    assert!(!should_use_single_instance(true, false));
+    assert!(!should_use_single_instance(false, true));
+    assert!(!should_use_single_instance(true, true));
+
+    assert!(window::should_hide_on_close(false, true));
+    assert!(!window::should_hide_on_close(false, false));
+    assert!(!window::should_hide_on_close(true, true));
+    assert!(!window::should_hide_on_close(true, false));
+}
+
+#[test]
+fn active_running_session_count_matches_macos_semantics() {
+    use anulus_core::{
+        AccessMode, HostOverview, PendingDispatch, ProtocolSessionOverview, QueuedUserTurn, Role,
+        SessionExit, SessionOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+        config::ProtocolKind,
+        guardrails::WorkspaceLock,
+    };
+    use std::collections::BTreeMap;
+
+    let make_session = |id: &str,
+                        state: SessionState,
+                        queued: usize,
+                        inbox: usize,
+                        exited: bool|
+     -> SessionOverview {
+        SessionOverview {
+            session_id: id.to_owned(),
+            role: Role::L2Interactive,
+            workspace: "daily".to_owned(),
+            cwd: PathBuf::from("/tmp/daily"),
+            engine: "acp-mock".to_owned(),
+            requested_model: None,
+            model: None,
+            label: None,
+            title: None,
+            job_id: None,
+            task_id: None,
+            brief_version: None,
+            governance_workspace: None,
+            batch_id: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: inbox,
+                queued_user_turns: (0..queued)
+                    .map(|idx| QueuedUserTurn {
+                        id: idx as u64 + 1,
+                        text: format!("turn-{idx}"),
+                    })
+                    .collect(),
+                permission_mode: PermissionMode::Interactive,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: SessionControls::default(),
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: None,
+                exit: exited.then_some(SessionExit {
+                    exit_code: Some(0),
+                    signal: None,
+                }),
+            },
+        }
+    };
+
+    let empty = HostOverview {
+        workspaces: Vec::new(),
+        tasks: Vec::new(),
+        sessions: Vec::new(),
+        pending_dispatches: Vec::new(),
+        batches: Vec::new(),
+        locks: Vec::new(),
+        undelivered_receipts: Vec::new(),
+        diagnostics: BTreeMap::new(),
+    };
+    assert_eq!(window::active_running_session_count(&empty), 0);
+
+    // Idle states without queued turns or inbox count as 0.
+    let mut idle = empty.clone();
+    idle.sessions
+        .push(make_session("s1", SessionState::Ready, 0, 0, false));
+    idle.sessions
+        .push(make_session("s2", SessionState::Closing, 0, 0, false));
+    idle.sessions
+        .push(make_session("s3", SessionState::Exited, 2, 3, false));
+    idle.sessions
+        .push(make_session("s4", SessionState::Running, 1, 1, true));
+    assert_eq!(window::active_running_session_count(&idle), 0);
+
+    // Every active protocol state counts as 1.
+    for state in [
+        SessionState::Starting,
+        SessionState::Handshaking,
+        SessionState::Opening,
+        SessionState::Running,
+        SessionState::AwaitingApproval,
+        SessionState::Cancelling,
+    ] {
+        let mut ov = empty.clone();
+        ov.sessions.push(make_session("s", state, 0, 0, false));
+        assert_eq!(window::active_running_session_count(&ov), 1, "{state:?}");
+    }
+
+    // Ready / Closing with queued user turns or pending inbox also count.
+    let mut queued_ov = empty.clone();
+    queued_ov
+        .sessions
+        .push(make_session("q1", SessionState::Ready, 1, 0, false));
+    queued_ov
+        .sessions
+        .push(make_session("q2", SessionState::Ready, 0, 2, false));
+    queued_ov
+        .sessions
+        .push(make_session("q3", SessionState::Closing, 1, 0, false));
+    assert_eq!(window::active_running_session_count(&queued_ov), 3);
+
+    // Pending dispatches or workspace locks count as 1 when no sessions are busy.
+    let mut dispatch_ov = empty.clone();
+    dispatch_ov.pending_dispatches.push(PendingDispatch {
+        job_id: "job-1".to_owned(),
+        task_id: "T1".to_owned(),
+        target: "daily".to_owned(),
+        role: Role::L3,
+        parent_session_id: "s0".to_owned(),
+    });
+    assert_eq!(window::active_running_session_count(&dispatch_ov), 1);
+
+    let mut lock_ov = empty.clone();
+    lock_ov.locks.push(WorkspaceLock {
+        path: PathBuf::from("/tmp/daily"),
+        job_id: "job-1".to_owned(),
+        role: Role::L3,
+        access_mode: AccessMode::Write,
+    });
+    assert_eq!(window::active_running_session_count(&lock_ov), 1);
+
+    // When active sessions > 0, pending dispatches/locks do not add extra counts.
+    let mut combined = queued_ov.clone();
+    combined.pending_dispatches = dispatch_ov.pending_dispatches.clone();
+    combined.locks = lock_ov.locks.clone();
+    assert_eq!(window::active_running_session_count(&combined), 3);
+}
+
+#[test]
+fn tray_icon_pixmap_renders_valid_argb32_network_byte_order() {
+    let (w, h, bytes) = tray::render_tray_icon_pixmap();
+    assert_eq!((w, h), (24, 24));
+    assert_eq!(bytes.len(), (w * h * 4) as usize);
+
+    // Corner (0, 0) outside the rounded plate is transparent.
+    assert_eq!(bytes[0], 0, "top-left corner alpha must be 0");
+
+    // Center core dot (12, 12) is opaque bright cream in big-endian [A, R, G, B].
+    let center = ((12 * 24 + 12) * 4) as usize;
+    let [a, r, g, b] = [
+        bytes[center],
+        bytes[center + 1],
+        bytes[center + 2],
+        bytes[center + 3],
+    ];
+    assert_eq!(a, 255, "center core alpha should be opaque");
+    assert!(
+        r > 220 && g > 220 && b > 205,
+        "unexpected center ARGB32 pixel: [{a}, {r}, {g}, {b}]"
+    );
+}
+
+#[test]
+fn tray_sni_dbusmenu_protocol_and_watcher_recovery_on_isolated_bus() {
+    run_on_test_gtk(|| {
+        use std::cell::{Cell, RefCell};
+        use std::collections::BTreeMap;
+
+        let bus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .expect("DBUS_SESSION_BUS_ADDRESS required in isolated test");
+        let open_conn = || {
+            gio::DBusConnection::for_address_sync(
+                &bus_addr,
+                gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                    | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+                None::<&gio::DBusAuthObserver>,
+                gio::Cancellable::NONE,
+            )
+            .expect("open isolated session D-Bus connection")
+        };
+
+        const MOCK_WATCHER_XML: &str = r#"
+<node>
+  <interface name="org.kde.StatusNotifierWatcher">
+    <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+    <method name="RegisterStatusNotifierItem">
+      <arg name="service" type="s" direction="in"/>
+    </method>
+    <signal name="StatusNotifierHostRegistered"/>
+    <signal name="StatusNotifierHostUnregistered"/>
+  </interface>
+</node>
+"#;
+
+        struct MockWatcher {
+            conn: gio::DBusConnection,
+            reg_id: Option<gio::RegistrationId>,
+            owner_id: Option<gio::OwnerId>,
+            host_registered: Rc<Cell<bool>>,
+            registered_items: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl MockWatcher {
+            fn start(conn: gio::DBusConnection, initial_host_registered: bool) -> Self {
+                let host_registered = Rc::new(Cell::new(initial_host_registered));
+                let registered_items = Rc::new(RefCell::new(Vec::new()));
+                let node = gio::DBusNodeInfo::for_xml(MOCK_WATCHER_XML).unwrap();
+                let iface = node.lookup_interface(tray::WATCHER_INTERFACE).unwrap();
+                let items_ref = registered_items.clone();
+                let host_ref = host_registered.clone();
+                let reg_id = conn
+                    .register_object(tray::WATCHER_OBJECT_PATH, &iface)
+                    .method_call(move |_c, _s, _p, _i, method, params, invocation| {
+                        if method == "RegisterStatusNotifierItem" {
+                            if let Some((service,)) = params.get::<(String,)>() {
+                                items_ref.borrow_mut().push(service);
+                            }
+                            invocation.return_value(None);
+                        } else {
+                            invocation.return_dbus_error(
+                                "org.freedesktop.DBus.Error.UnknownMethod",
+                                "unknown",
+                            );
+                        }
+                    })
+                    .property(move |_c, _s, _p, _i, prop| {
+                        if prop == "IsStatusNotifierHostRegistered" {
+                            host_ref.get().to_variant()
+                        } else {
+                            false.to_variant()
+                        }
+                    })
+                    .build()
+                    .expect("register mock StatusNotifierWatcher");
+                let owner_acquired = Rc::new(Cell::new(false));
+                let owner_flag = owner_acquired.clone();
+                let owner_id = gio::bus_own_name_on_connection(
+                    &conn,
+                    tray::WATCHER_BUS_NAME,
+                    gio::BusNameOwnerFlags::NONE,
+                    move |_, _| owner_flag.set(true),
+                    |_, _| {},
+                );
+                wait_until(|| {
+                    pump_gtk_for(std::time::Duration::from_millis(10));
+                    owner_acquired.get()
+                });
+                Self {
+                    conn,
+                    reg_id: Some(reg_id),
+                    owner_id: Some(owner_id),
+                    host_registered,
+                    registered_items,
+                }
+            }
+
+            fn emit_host_signal(&self, name: &str) {
+                self.conn
+                    .emit_signal(
+                        None,
+                        tray::WATCHER_OBJECT_PATH,
+                        tray::WATCHER_INTERFACE,
+                        name,
+                        None,
+                    )
+                    .expect("emit watcher host signal");
+            }
+
+            fn stop(mut self) {
+                if let Some(owner) = self.owner_id.take() {
+                    gio::bus_unown_name(owner);
+                }
+                if let Some(reg) = self.reg_id.take() {
+                    let _ = self.conn.unregister_object(reg);
+                }
+                let _ = self.conn.close_sync(gio::Cancellable::NONE);
+            }
+        }
+
+        let call_async = |conn: &gio::DBusConnection,
+                          dest: &str,
+                          path: &str,
+                          iface: &str,
+                          method: &str,
+                          params: Option<&glib::Variant>|
+         -> Result<glib::Variant, glib::Error> {
+            let result_slot: Rc<RefCell<Option<Result<glib::Variant, glib::Error>>>> =
+                Rc::new(RefCell::new(None));
+            let slot = result_slot.clone();
+            conn.call(
+                Some(dest),
+                path,
+                iface,
+                method,
+                params,
+                None,
+                gio::DBusCallFlags::NONE,
+                5_000,
+                gio::Cancellable::NONE,
+                move |res| {
+                    *slot.borrow_mut() = Some(res);
+                },
+            );
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(10));
+                result_slot.borrow().is_some()
+            });
+            result_slot.borrow_mut().take().unwrap()
+        };
+
+        let _locale_guard = i18n::LocaleGuard::enter(Locale::ZhHans);
+        let watcher1 = MockWatcher::start(open_conn(), true);
+        let client_conn = open_conn();
+        let tray_conn = open_conn();
+
+        let show_clicks = Rc::new(Cell::new(0usize));
+        let stats_clicks = Rc::new(Cell::new(0usize));
+        let quit_clicks = Rc::new(Cell::new(0usize));
+        let availability_log = Rc::new(RefCell::new(Vec::<bool>::new()));
+
+        let tray = tray::TrayController::start_on_connection(
+            tray_conn.clone(),
+            tray::TrayCallbacks {
+                on_show_window: {
+                    let c = show_clicks.clone();
+                    Rc::new(move || c.set(c.get() + 1))
+                },
+                on_open_stats: {
+                    let c = stats_clicks.clone();
+                    Rc::new(move || c.set(c.get() + 1))
+                },
+                on_request_quit: {
+                    let c = quit_clicks.clone();
+                    Rc::new(move || c.set(c.get() + 1))
+                },
+                on_host_availability_changed: {
+                    let log = availability_log.clone();
+                    Rc::new(move |avail| log.borrow_mut().push(avail))
+                },
+            },
+        );
+        let bus_name = tray.bus_name().to_owned();
+
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            watcher1.registered_items.borrow().contains(&bus_name) && tray.host_available()
+        });
+        assert_eq!(*availability_log.borrow(), vec![true]);
+
+        // 1. Inspect all org.kde.StatusNotifierItem properties.
+        let sni_props_reply = call_async(
+            &client_conn,
+            &bus_name,
+            tray::SNI_OBJECT_PATH,
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            Some(&(tray::SNI_INTERFACE,).to_variant()),
+        )
+        .expect("GetAll StatusNotifierItem");
+        let (sni_props,): (BTreeMap<String, glib::Variant>,) = sni_props_reply.get().unwrap();
+        assert_eq!(
+            sni_props["Category"].get::<String>().as_deref(),
+            Some("ApplicationStatus")
+        );
+        assert_eq!(
+            sni_props["Id"].get::<String>().as_deref(),
+            Some(tray::APP_ID)
+        );
+        assert_eq!(
+            sni_props["Title"].get::<String>().as_deref(),
+            Some(text(Key::AppTitle))
+        );
+        assert_eq!(
+            sni_props["Status"].get::<String>().as_deref(),
+            Some("Active")
+        );
+        assert_eq!(
+            sni_props["IconName"].get::<String>().as_deref(),
+            Some(tray::APP_ID)
+        );
+        assert_eq!(
+            sni_props["OverlayIconName"].get::<String>().as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            sni_props["AttentionIconName"].get::<String>().as_deref(),
+            Some("")
+        );
+        assert_eq!(sni_props["ItemIsMenu"].get::<bool>(), Some(false));
+        assert_eq!(
+            sni_props["Menu"]
+                .get::<glib::variant::ObjectPath>()
+                .as_deref(),
+            Some(tray::MENU_OBJECT_PATH)
+        );
+        type SniPixmap = (i32, i32, Vec<u8>);
+        type SniToolTip = (String, Vec<SniPixmap>, String, String);
+        type MenuLayoutNode = (i32, BTreeMap<String, glib::Variant>, Vec<glib::Variant>);
+
+        let pixmaps: Vec<SniPixmap> = sni_props["IconPixmap"].get().unwrap();
+        assert_eq!(pixmaps.len(), 1);
+        assert_eq!((pixmaps[0].0, pixmaps[0].1), (24, 24));
+        assert_eq!(pixmaps[0].2.len(), 24 * 24 * 4);
+        let (tt_icon, tt_pix, tt_title, tt_sub): SniToolTip = sni_props["ToolTip"].get().unwrap();
+        assert_eq!(tt_icon, tray::APP_ID);
+        assert_eq!(tt_pix.len(), 1);
+        assert_eq!(tt_title, text(Key::AppTitle));
+        assert_eq!(tt_sub, text(Key::TrayStatusIdle));
+
+        // 2. SNI methods: Activate / SecondaryActivate / ContextMenu / Scroll.
+        call_async(
+            &client_conn,
+            &bus_name,
+            tray::SNI_OBJECT_PATH,
+            tray::SNI_INTERFACE,
+            "Activate",
+            Some(&(10i32, 20i32).to_variant()),
+        )
+        .expect("Activate");
+        call_async(
+            &client_conn,
+            &bus_name,
+            tray::SNI_OBJECT_PATH,
+            tray::SNI_INTERFACE,
+            "SecondaryActivate",
+            Some(&(10i32, 20i32).to_variant()),
+        )
+        .expect("SecondaryActivate");
+        call_async(
+            &client_conn,
+            &bus_name,
+            tray::SNI_OBJECT_PATH,
+            tray::SNI_INTERFACE,
+            "ContextMenu",
+            Some(&(10i32, 20i32).to_variant()),
+        )
+        .expect("ContextMenu");
+        call_async(
+            &client_conn,
+            &bus_name,
+            tray::SNI_OBJECT_PATH,
+            tray::SNI_INTERFACE,
+            "Scroll",
+            Some(&(1i32, "vertical").to_variant()),
+        )
+        .expect("Scroll");
+        assert_eq!(show_clicks.get(), 2);
+
+        // 3. Inspect com.canonical.dbusmenu properties and methods.
+        let menu_props_reply = call_async(
+            &client_conn,
+            &bus_name,
+            tray::MENU_OBJECT_PATH,
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            Some(&(tray::MENU_INTERFACE,).to_variant()),
+        )
+        .expect("GetAll dbusmenu");
+        let (menu_props,): (BTreeMap<String, glib::Variant>,) = menu_props_reply.get().unwrap();
+        assert_eq!(menu_props["Version"].get::<u32>(), Some(3));
+        assert_eq!(
+            menu_props["TextDirection"].get::<String>().as_deref(),
+            Some("ltr")
+        );
+        assert_eq!(
+            menu_props["Status"].get::<String>().as_deref(),
+            Some("normal")
+        );
+        assert_eq!(
+            menu_props["IconThemePath"].get::<Vec<String>>(),
+            Some(Vec::new())
+        );
+
+        let layout_reply = call_async(
+            &client_conn,
+            &bus_name,
+            tray::MENU_OBJECT_PATH,
+            tray::MENU_INTERFACE,
+            "GetLayout",
+            Some(&(0i32, -1i32, Vec::<String>::new()).to_variant()),
+        )
+        .expect("GetLayout");
+        let (rev, (root_id, _root_props, children)): (u32, MenuLayoutNode) =
+            layout_reply.get().unwrap();
+        assert_eq!(rev, 1);
+        assert_eq!(root_id, 0);
+        assert_eq!(children.len(), 6);
+        let child_ids: Vec<i32> = children
+            .iter()
+            .map(|c| {
+                let (id, _, _): MenuLayoutNode = c.get().unwrap();
+                id
+            })
+            .collect();
+        assert_eq!(child_ids, vec![1, 2, 3, 4, 5, 6]);
+
+        let grp_reply = call_async(
+            &client_conn,
+            &bus_name,
+            tray::MENU_OBJECT_PATH,
+            tray::MENU_INTERFACE,
+            "GetGroupProperties",
+            Some(&(vec![1i32, 3, 4, 6], vec!["label", "enabled"]).to_variant()),
+        )
+        .expect("GetGroupProperties");
+        let (grp,): (Vec<(i32, BTreeMap<String, glib::Variant>)>,) = grp_reply.get().unwrap();
+        assert_eq!(grp.len(), 4);
+        assert_eq!(grp[0].1["enabled"].get::<bool>(), Some(false));
+        assert_eq!(
+            grp[0].1["label"].get::<String>().as_deref(),
+            Some(text(Key::TrayStatusIdle))
+        );
+        assert_eq!(
+            grp[1].1["label"].get::<String>().as_deref(),
+            Some(text(Key::TrayShowWindowMenu))
+        );
+        assert_eq!(
+            grp[2].1["label"].get::<String>().as_deref(),
+            Some(text(Key::TrayOpenStatsMenu))
+        );
+        assert_eq!(
+            grp[3].1["label"].get::<String>().as_deref(),
+            Some(text(Key::QuitBtn))
+        );
+
+        let prop_reply = call_async(
+            &client_conn,
+            &bus_name,
+            tray::MENU_OBJECT_PATH,
+            tray::MENU_INTERFACE,
+            "GetProperty",
+            Some(&(3i32, "label").to_variant()),
+        )
+        .expect("GetProperty");
+        let (prop_val,): (glib::Variant,) = prop_reply.get().unwrap();
+        assert_eq!(
+            prop_val.get::<String>().as_deref(),
+            Some(text(Key::TrayShowWindowMenu))
+        );
+
+        let about_reply = call_async(
+            &client_conn,
+            &bus_name,
+            tray::MENU_OBJECT_PATH,
+            tray::MENU_INTERFACE,
+            "AboutToShow",
+            Some(&(0i32,).to_variant()),
+        )
+        .expect("AboutToShow");
+        assert_eq!(about_reply.get::<(bool,)>(), Some((false,)));
+
+        let about_grp_reply = call_async(
+            &client_conn,
+            &bus_name,
+            tray::MENU_OBJECT_PATH,
+            tray::MENU_INTERFACE,
+            "AboutToShowGroup",
+            Some(&(vec![0i32, 999],).to_variant()),
+        )
+        .expect("AboutToShowGroup");
+        assert_eq!(
+            about_grp_reply.get::<(Vec<i32>, Vec<i32>)>(),
+            Some((Vec::new(), vec![999]))
+        );
+
+        // Event & EventGroup dispatch callbacks.
+        for id in [3i32, 4, 6] {
+            call_async(
+                &client_conn,
+                &bus_name,
+                tray::MENU_OBJECT_PATH,
+                tray::MENU_INTERFACE,
+                "Event",
+                Some(&(id, "clicked", "".to_variant(), 0u32).to_variant()),
+            )
+            .expect("Event");
+        }
+        assert_eq!(show_clicks.get(), 3);
+        assert_eq!(stats_clicks.get(), 1);
+        assert_eq!(quit_clicks.get(), 1);
+
+        let ev_grp_reply = call_async(
+            &client_conn,
+            &bus_name,
+            tray::MENU_OBJECT_PATH,
+            tray::MENU_INTERFACE,
+            "EventGroup",
+            Some(
+                &(vec![
+                    (3i32, "clicked".to_owned(), "".to_variant(), 0u32),
+                    (999i32, "clicked".to_owned(), "".to_variant(), 0u32),
+                ],)
+                    .to_variant(),
+            ),
+        )
+        .expect("EventGroup");
+        assert_eq!(ev_grp_reply.get::<(Vec<i32>,)>(), Some((vec![999],)));
+        assert_eq!(show_clicks.get(), 4);
+
+        // 4. Signal emission on status update.
+        let signals = Rc::new(RefCell::new(Vec::<String>::new()));
+        let sig_log = signals.clone();
+        let _sni_sig_sub = client_conn.subscribe_to_signal(
+            None,
+            Some(tray::SNI_INTERFACE),
+            None,
+            Some(tray::SNI_OBJECT_PATH),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |sig| sig_log.borrow_mut().push(sig.signal_name.to_owned()),
+        );
+        let sig_log2 = signals.clone();
+        let _menu_sig_sub = client_conn.subscribe_to_signal(
+            None,
+            Some(tray::MENU_INTERFACE),
+            None,
+            Some(tray::MENU_OBJECT_PATH),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |sig| sig_log2.borrow_mut().push(sig.signal_name.to_owned()),
+        );
+
+        tray.update_running_count(2);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            let s = signals.borrow();
+            [
+                "NewTitle",
+                "NewToolTip",
+                "NewStatus",
+                "ItemsPropertiesUpdated",
+                "LayoutUpdated",
+            ]
+            .iter()
+            .all(|wanted| s.iter().any(|got| got == wanted))
+        });
+        assert_eq!(tray.menu_revision(), 2);
+        assert_eq!(tray.status_summary(), "2 个会话运行中");
+
+        let updated_label_reply = call_async(
+            &client_conn,
+            &bus_name,
+            tray::MENU_OBJECT_PATH,
+            tray::MENU_INTERFACE,
+            "GetProperty",
+            Some(&(1i32, "label").to_variant()),
+        )
+        .expect("GetProperty updated status");
+        let (updated_label,): (glib::Variant,) = updated_label_reply.get().unwrap();
+        assert_eq!(
+            updated_label.get::<String>().as_deref(),
+            Some("2 个会话运行中")
+        );
+
+        // 5. Host unregistered / re-registered signals update tray_host_available.
+        watcher1.host_registered.set(false);
+        watcher1.emit_host_signal("StatusNotifierHostUnregistered");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            !tray.host_available()
+        });
+
+        watcher1.host_registered.set(true);
+        watcher1.emit_host_signal("StatusNotifierHostRegistered");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            tray.host_available()
+        });
+
+        // 6. Simulate Watcher crash and restart (Waybar reload) -> automatic re-registration.
+        watcher1.stop();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            !tray.host_available()
+        });
+
+        let watcher2 = MockWatcher::start(open_conn(), true);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            watcher2.registered_items.borrow().contains(&bus_name) && tray.host_available()
+        });
+
+        // 7. Teardown releases both D-Bus objects and the owned bus name cleanly.
+        tray.teardown();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            let reply = call_async(
+                &client_conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                Some(&(bus_name.as_str(),).to_variant()),
+            )
+            .expect("NameHasOwner");
+            reply.get::<(bool,)>() == Some((false,))
+        });
+        assert!(
+            call_async(
+                &client_conn,
+                &bus_name,
+                tray::SNI_OBJECT_PATH,
+                tray::SNI_INTERFACE,
+                "Activate",
+                Some(&(0i32, 0i32).to_variant()),
+            )
+            .is_err()
+        );
+
+        watcher2.stop();
+        let _ = client_conn.close_sync(gio::Cancellable::NONE);
+        let _ = tray_conn.close_sync(gio::Cancellable::NONE);
+    });
+}
+
+#[test]
+fn window_tray_hide_restore_stats_quit_confirm_and_sleep_inhibitor() {
+    run_on_test_gtk(|| {
+        use anulus_core::{
+            AccessMode, HostOverview, ProtocolSessionOverview, Role, SessionOverview,
+            agent::{PermissionMode, SessionControls, SessionState},
+            config::ProtocolKind,
+        };
+        use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt};
+        use std::collections::BTreeMap;
+        use std::fs;
+
+        struct MockSleepInhibitor {
+            events: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl tray::SleepInhibitor for MockSleepInhibitor {
+            fn acquire(&mut self, reason: &str) {
+                self.events.borrow_mut().push(format!("acquire:{reason}"));
+            }
+
+            fn release(&mut self) {
+                self.events.borrow_mut().push("release".to_owned());
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+        let sample_file = home.join("root/note.md");
+        fs::write(&sample_file, "# original\n").unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "home/root"
+
+[engines.eng-a]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "eng-a" }]
+"#,
+        )
+        .unwrap();
+
+        let _locale_guard = i18n::LocaleGuard::enter(Locale::ZhHans);
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TrayWindowTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        pump_gtk_for(std::time::Duration::from_millis(80));
+
+        // Verify Ctrl+Q accelerator is registered on app.quit (GTK4 normalizes <Primary> -> <Control> on Linux).
+        assert_eq!(
+            app.accels_for_action("app.quit")
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+            vec!["<Control>q"]
+        );
+
+        // Attach a test-owned TrayController on the isolated session bus so we also verify
+        // real-time status summary & LayoutUpdated notifications from Window::render.
+        let bus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .expect("DBUS_SESSION_BUS_ADDRESS required in isolated test");
+        let tray_conn = gio::DBusConnection::for_address_sync(
+            &bus_addr,
+            gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+            None::<&gio::DBusAuthObserver>,
+            gio::Cancellable::NONE,
+        )
+        .expect("open tray test connection");
+        let client_conn = gio::DBusConnection::for_address_sync(
+            &bus_addr,
+            gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+            None::<&gio::DBusAuthObserver>,
+            gio::Cancellable::NONE,
+        )
+        .expect("open client test connection");
+        let layout_revisions = Rc::new(RefCell::new(Vec::<u32>::new()));
+        let revs_ref = layout_revisions.clone();
+        let _layout_sub = client_conn.subscribe_to_signal(
+            None,
+            Some(tray::MENU_INTERFACE),
+            Some("LayoutUpdated"),
+            Some(tray::MENU_OBJECT_PATH),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |sig| {
+                if let Some((rev, _parent)) = sig.parameters.get::<(u32, i32)>() {
+                    revs_ref.borrow_mut().push(rev);
+                }
+            },
+        );
+        let test_tray = tray::TrayController::start_on_connection(
+            tray_conn.clone(),
+            window.test_tray_callbacks(&app),
+        );
+        window.test_replace_tray(test_tray.clone());
+
+        // Inject mock SleepInhibitor and test 0 -> 2 -> 1 -> 0 transitions.
+        let inhibit_events = Rc::new(RefCell::new(Vec::<String>::new()));
+        window.test_set_sleep_inhibitor(Box::new(MockSleepInhibitor {
+            events: inhibit_events.clone(),
+        }));
+
+        let make_overview = |running_n: usize| -> HostOverview {
+            let sessions = (0..running_n)
+                .map(|idx| SessionOverview {
+                    session_id: format!("sess-{idx}"),
+                    role: Role::L2Interactive,
+                    workspace: "daily".to_owned(),
+                    cwd: home.join("root"),
+                    engine: "eng-a".to_owned(),
+                    requested_model: None,
+                    model: None,
+                    label: None,
+                    title: None,
+                    job_id: None,
+                    task_id: None,
+                    brief_version: None,
+                    governance_workspace: None,
+                    batch_id: None,
+                    parent_session_id: None,
+                    parent_job_id: None,
+                    handoff_origin: None,
+                    waiting_reply: false,
+                    protocol: ProtocolSessionOverview {
+                        protocol: ProtocolKind::Acp,
+                        state: SessionState::Running,
+                        pending_approvals: Vec::new(),
+                        pending_inbox_count: 0,
+                        queued_user_turns: Vec::new(),
+                        permission_mode: PermissionMode::Interactive,
+                        access_mode: AccessMode::Write,
+                        permission_locked: false,
+                        can_switch_permission_live: true,
+                        controls: SessionControls::default(),
+                        active_turn: Some(1),
+                        capabilities: None,
+                        engine_session_id: None,
+                        exit: None,
+                    },
+                })
+                .collect();
+            HostOverview {
+                workspaces: Vec::new(),
+                tasks: Vec::new(),
+                sessions,
+                pending_dispatches: Vec::new(),
+                batches: Vec::new(),
+                locks: Vec::new(),
+                undelivered_receipts: Vec::new(),
+                diagnostics: BTreeMap::new(),
+            }
+        };
+
+        let expected_reason = format!("acquire:{}", text(Key::TraySleepInhibitReason));
+        window.test_render_overview(make_overview(0));
+        assert!(inhibit_events.borrow().is_empty());
+        assert!(!window.test_sleep_inhibit_active());
+        assert_eq!(test_tray.status_summary(), text(Key::TrayStatusIdle));
+
+        window.test_render_overview(make_overview(2));
+        assert_eq!(*inhibit_events.borrow(), vec![expected_reason.clone()]);
+        assert!(window.test_sleep_inhibit_active());
+        assert_eq!(test_tray.status_summary(), "2 个会话运行中");
+
+        // 2 -> 1 must NOT acquire a second time, but still updates tray summary.
+        window.test_render_overview(make_overview(1));
+        assert_eq!(*inhibit_events.borrow(), vec![expected_reason.clone()]);
+        assert!(window.test_sleep_inhibit_active());
+        assert_eq!(test_tray.status_summary(), "1 个会话运行中");
+
+        // 1 -> 0 releases immediately and restores idle tray summary.
+        window.test_render_overview(make_overview(0));
+        assert_eq!(
+            *inhibit_events.borrow(),
+            vec![expected_reason.clone(), "release".to_owned()]
+        );
+        assert!(!window.test_sleep_inhibit_active());
+        assert_eq!(test_tray.status_summary(), text(Key::TrayStatusIdle));
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            layout_revisions.borrow().len() >= 3
+        });
+
+        // Enable hide-on-close with simulated tray host available.
+        window.test_set_allow_hide_on_close(true);
+        window.test_set_tray_host_available(true);
+        assert!(window.test_tray_host_available());
+
+        // Closing main window hides it instead of quitting, and holds ApplicationHoldGuard.
+        window.widget.close();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(!window.test_is_closing());
+        assert!(window.test_is_hidden_to_tray());
+        assert!(!window.widget.is_visible());
+        assert!(window.test_has_hold_guard());
+
+        // While hidden, tray "Statistics" callback opens independent stats window bound to app.
+        let cbs = window.test_tray_callbacks(&app);
+        (cbs.on_open_stats)();
+        pump_gtk_for(std::time::Duration::from_millis(60));
+        let stats_win = window
+            .test_stats_window()
+            .expect("stats window should open while main window is hidden");
+        assert!(stats_win.is_visible());
+        assert!(
+            stats_win.application().is_some(),
+            "stats window must bind application so Ctrl+Q works"
+        );
+        assert!(!window.widget.is_visible());
+
+        // Closing stats window keeps main window hidden and hold guard active.
+        stats_win.close();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(window.test_stats_window().is_none());
+        assert!(window.test_is_hidden_to_tray());
+        assert!(window.test_has_hold_guard());
+
+        // Watcher vanishing in non-single-instance mode while hidden restores main window automatically.
+        window.test_set_tray_host_available(false);
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(!window.test_is_hidden_to_tray());
+        assert!(window.widget.is_visible());
+        assert!(!window.test_has_hold_guard());
+
+        // Re-enable tray host, hide again, and restore via tray Show Window callback.
+        window.test_set_tray_host_available(true);
+        window.widget.close();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(window.test_is_hidden_to_tray());
+        (cbs.on_show_window)();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(!window.test_is_hidden_to_tray());
+        assert!(window.widget.is_visible());
+        assert!(!window.test_has_hold_guard());
+
+        // Hidden window + unsaved editor edit + app.quit -> restores main window first & shows AlertDialog.
+        window.test_editor().open(location::Location {
+            path: sample_file.clone(),
+            line: None,
+            col: None,
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            window.test_editor().test_document_path() == Some(sample_file.clone())
+        });
+        window
+            .test_editor()
+            .test_set_buffer_text("# edited unsaved\n");
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert!(window.test_editor().is_dirty());
+
+        window.widget.close();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(window.test_is_hidden_to_tray());
+        assert!(!window.widget.is_visible());
+
+        app.activate_action("quit", None);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.is_visible() && window.widget.visible_dialog().is_some()
+        });
+        assert!(!window.test_is_hidden_to_tray());
+        // Cancel the quit dialog -> closing resets to false (never stuck).
+        let dialog = window.widget.visible_dialog().unwrap();
+        dialog.close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_is_closing()
+        });
+
+        // Re-acquire sleep inhibit, then shutdown -> must release sleep inhibit cleanly.
+        window.test_render_overview(make_overview(1));
+        assert!(window.test_sleep_inhibit_active());
+        let releases_before = inhibit_events
+            .borrow()
+            .iter()
+            .filter(|e| e.as_str() == "release")
+            .count();
+        window.test_shutdown(&app);
+        pump_gtk_for(std::time::Duration::from_millis(60));
+        assert!(!window.test_sleep_inhibit_active());
+        let releases_after = inhibit_events
+            .borrow()
+            .iter()
+            .filter(|e| e.as_str() == "release")
+            .count();
+        assert_eq!(releases_after, releases_before + 1);
+
+        let _ = client_conn.close_sync(gio::Cancellable::NONE);
+        let _ = tray_conn.close_sync(gio::Cancellable::NONE);
+    });
+}
