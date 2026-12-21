@@ -2311,6 +2311,19 @@ fn find_widget_with_class(root: &gtk4::Widget, class: &str) -> Option<gtk4::Widg
     None
 }
 
+fn find_widgets_with_class(root: &gtk4::Widget, class: &str) -> Vec<gtk4::Widget> {
+    let mut found = Vec::new();
+    if root.has_css_class(class) {
+        found.push(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        found.extend(find_widgets_with_class(&widget, class));
+        child = widget.next_sibling();
+    }
+    found
+}
+
 #[test]
 fn anl_lnx_09_left_header_hosts_settings_stats_and_diagnostics_without_footer() {
     use i18n::{Locale, LocaleGuard};
@@ -2403,8 +2416,7 @@ general = [{ engine = "primary" }]
             assert!(collapse.is::<gtk4::ToggleButton>());
 
             for (btn, icon) in [
-                (&settings, "preferences-system-symbolic"),
-                (&stats, "x-office-spreadsheet-symbolic"),
+                (&settings, "emblem-system-symbolic"),
                 (&diagnostics, "dialog-warning-symbolic"),
             ] {
                 assert!(btn.has_css_class("flat"));
@@ -2421,6 +2433,14 @@ general = [{ engine = "primary" }]
                     "icon button must not contain text labels"
                 );
             }
+            let stats_chart = stats.child().expect("stats chart icon missing");
+            assert!(stats_chart.has_css_class("stats-bar-chart-icon"));
+            let stats_chart = stats_chart.downcast::<gtk4::DrawingArea>().unwrap();
+            assert_eq!(stats_chart.content_width(), 16);
+            assert_eq!(stats_chart.content_height(), 16);
+            let mut stats_labels = Vec::new();
+            collect_labels_in_widget(stats.upcast_ref(), &mut stats_labels);
+            assert!(stats_labels.is_empty());
             assert!(diagnostics.has_css_class("warning-icon"));
             assert!(!diagnostics.is_visible(), "diagnostics starts hidden");
 
@@ -20742,7 +20762,9 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
 
         // Simulate a theme giving icon buttons a wider minimum than a spacer.
         let theme = gtk4::CssProvider::new();
-        theme.load_from_string("button.workspace-collapse-btn { min-width: 34px; }");
+        theme.load_from_string(
+            "button { min-width: 36px; padding: 6px 12px; } button.flat { background-color: transparent; background-image: none; }",
+        );
         gtk4::style_context_add_provider_for_display(
             &gtk4::prelude::WidgetExt::display(&window.widget),
             &theme,
@@ -20754,48 +20776,49 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
             role,
             parent: None,
         };
-        let overview = HostOverview {
+        let session = SessionOverview {
+            session_id: "dev-session".into(),
+            label: None,
+            title: None,
+            brief_version: None,
+            role: Role::L2Interactive,
+            workspace: "dev".into(),
+            cwd: root.path().to_owned(),
+            engine: "mock".into(),
+            model: None,
+            requested_model: None,
+            job_id: None,
+            task_id: None,
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state: SessionState::Ready,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::Interactive,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: Default::default(),
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: None,
+                exit: None,
+            },
+        };
+        let mut overview = HostOverview {
             workspaces: vec![
                 workspace("daily", Role::L1),
                 workspace("dev", Role::L2Interactive),
             ],
             tasks: Vec::new(),
-            sessions: vec![SessionOverview {
-                session_id: "dev-session".into(),
-                label: None,
-                title: None,
-                brief_version: None,
-                role: Role::L2Interactive,
-                workspace: "dev".into(),
-                cwd: root.path().to_owned(),
-                engine: "mock".into(),
-                model: None,
-                requested_model: None,
-                job_id: None,
-                task_id: None,
-                governance_workspace: None,
-                parent_session_id: None,
-                parent_job_id: None,
-                handoff_origin: None,
-                batch_id: None,
-                waiting_reply: false,
-                protocol: ProtocolSessionOverview {
-                    protocol: ProtocolKind::Acp,
-                    state: SessionState::Ready,
-                    pending_approvals: Vec::new(),
-                    pending_inbox_count: 0,
-                    queued_user_turns: Vec::new(),
-                    permission_mode: PermissionMode::Interactive,
-                    access_mode: AccessMode::Write,
-                    permission_locked: false,
-                    can_switch_permission_live: true,
-                    controls: Default::default(),
-                    active_turn: None,
-                    capabilities: None,
-                    engine_session_id: None,
-                    exit: None,
-                },
-            }],
+            sessions: Vec::new(),
             pending_dispatches: Vec::new(),
             batches: Vec::new(),
             locks: Vec::new(),
@@ -20805,9 +20828,34 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
         sidebar::render(&window, &overview);
         pump_gtk_for(Duration::from_millis(40));
         let tree = &window.tree;
-        let collapse = find_widget_with_class(tree.upcast_ref(), "workspace-collapse-btn").unwrap();
-        let spacer =
-            find_widget_with_class(tree.upcast_ref(), "workspace-collapse-spacer").unwrap();
+        let empty_disclosures = find_widgets_with_class(tree.upcast_ref(), "workspace-disclosure");
+        assert!(empty_disclosures.iter().all(|widget| widget.width() <= 18));
+        let empty_coords = empty_disclosures
+            .iter()
+            .map(|disclosure| {
+                let row = disclosure.parent().unwrap();
+                [
+                    find_widget_with_class(&row, "tree-icon-folder").unwrap(),
+                    find_widget_with_class(&row, "workspace-name").unwrap(),
+                ]
+                .map(|widget| widget.compute_bounds(tree).unwrap().x())
+            })
+            .collect::<Vec<_>>();
+        overview.sessions.push(session);
+        sidebar::render(&window, &overview);
+        pump_gtk_for(Duration::from_millis(40));
+        let disclosures = find_widgets_with_class(tree.upcast_ref(), "workspace-disclosure");
+        assert_eq!(disclosures.len(), 2);
+        let collapse = disclosures
+            .iter()
+            .find(|widget| widget.first_child().is_some())
+            .unwrap()
+            .clone();
+        let spacer = disclosures
+            .iter()
+            .find(|widget| widget.first_child().is_none())
+            .unwrap()
+            .clone();
         let coordinates = |first: &gtk4::Widget| {
             let row = first.parent().unwrap();
             let icon = find_widget_with_class(&row, "tree-icon-folder")
@@ -20823,14 +20871,14 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
             })
         };
         assert_eq!(collapse.width(), spacer.width());
-        assert!(collapse.width() >= 34);
-        for (with, without) in coordinates(&collapse).into_iter().zip(coordinates(&spacer)) {
-            assert!((with - without).abs() <= 1.0, "{with} vs {without}");
+        assert!(collapse.width() <= 18);
+        let with_session = [coordinates(&collapse), coordinates(&spacer)];
+        for (current, empty) in with_session.iter().zip(empty_coords) {
+            assert!((current[0] - empty[0]).abs() <= 0.5);
+            assert!((current[1] - empty[1]).abs() <= 0.5);
         }
         let arrow = collapse
-            .downcast::<gtk4::Button>()
-            .unwrap()
-            .child()
+            .first_child()
             .unwrap()
             .downcast::<gtk4::Image>()
             .unwrap();

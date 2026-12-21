@@ -255,8 +255,8 @@ impl Window {
         left_header.set_show_start_title_buttons(true);
         left_header.set_show_end_title_buttons(false);
         left_header.set_show_title(false);
-        let settings = icon_button("preferences-system-symbolic", Key::SettingsTitle);
-        let stats = icon_button("x-office-spreadsheet-symbolic", Key::StatsTitle);
+        let settings = icon_button("emblem-system-symbolic", Key::SettingsTitle);
+        let stats = stats_icon_button(Key::StatsTitle);
         let diagnostics = icon_button("dialog-warning-symbolic", Key::DiagnosticsTitle);
         diagnostics.add_css_class("warning-icon");
         diagnostics.set_visible(false);
@@ -2851,6 +2851,33 @@ pub fn icon_button(icon: &str, name: Key) -> gtk4::Button {
     button.add_css_class("flat");
     button.set_tooltip_text(Some(text(name)));
     button.update_property(&[gtk4::accessible::Property::Label(text(name))]);
+    button
+}
+
+pub fn stats_icon_button(name: Key) -> gtk4::Button {
+    let button = gtk4::Button::new();
+    button.add_css_class("flat");
+    button.set_tooltip_text(Some(text(name)));
+    button.update_property(&[gtk4::accessible::Property::Label(text(name))]);
+    let chart = gtk4::DrawingArea::new();
+    chart.set_content_width(16);
+    chart.set_content_height(16);
+    chart.add_css_class("stats-bar-chart-icon");
+    chart.set_draw_func(|area, cr, _, _| {
+        let color = area.color();
+        cr.set_source_rgba(
+            color.red().into(),
+            color.green().into(),
+            color.blue().into(),
+            color.alpha().into(),
+        );
+        for (x, height) in [(1.0, 6.0), (6.0, 12.0), (11.0, 9.0)] {
+            let y = 15.0 - height;
+            cr.rectangle(x, y, 4.0, height);
+            let _ = cr.fill();
+        }
+    });
+    button.set_child(Some(&chart));
     button
 }
 

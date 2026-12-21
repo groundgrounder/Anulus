@@ -27,7 +27,6 @@ pub fn render(window: &Rc<Window>, overview: &HostOverview) {
         window.tree.append(&notices);
     }
 
-    let collapse_column = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
     for (role, key) in [
         (Role::L1, Key::L1Section),
         (Role::L2Interactive, Key::L2Section),
@@ -43,7 +42,7 @@ pub fn render(window: &Rc<Window>, overview: &HostOverview) {
             .iter()
             .filter(|workspace| workspace.role == role)
         {
-            workspace_rows(window, overview, workspace, &section, &collapse_column);
+            workspace_rows(window, overview, workspace, &section);
         }
         window.tree.append(&section);
     }
@@ -177,7 +176,6 @@ fn workspace_rows(
     overview: &HostOverview,
     workspace: &WorkspaceOverview,
     section: &gtk4::Box,
-    collapse_column: &gtk4::SizeGroup,
 ) {
     let mut open: Vec<&SessionOverview> = overview
         .sessions
@@ -190,36 +188,60 @@ fn workspace_rows(
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     head.add_css_class("workspace-head");
-    if has_sessions {
+    {
         let (icon_name, tooltip_key) = if is_collapsed {
             ("pan-end-symbolic", Key::WorkspaceExpandTooltip)
         } else {
             ("pan-down-symbolic", Key::WorkspaceCollapseTooltip)
         };
-        let arrow = gtk4::Image::from_icon_name(icon_name);
-        arrow.set_pixel_size(12);
-        let collapse_btn = gtk4::Button::new();
-        collapse_btn.set_child(Some(&arrow));
-        collapse_btn.add_css_class("flat");
-        collapse_btn.add_css_class("workspace-collapse-btn");
-        collapse_btn.set_tooltip_text(Some(text(tooltip_key)));
-        collapse_btn.update_property(&[gtk4::accessible::Property::Label(text(tooltip_key))]);
-        collapse_btn.set_valign(gtk4::Align::Center);
+        let disclosure = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        disclosure.set_width_request(16);
+        disclosure.set_hexpand(false);
+        disclosure.set_valign(gtk4::Align::Center);
+        disclosure.add_css_class("workspace-disclosure");
+        disclosure.set_focusable(true);
+        disclosure.set_accessible_role(gtk4::AccessibleRole::Button);
+        disclosure.set_tooltip_text(Some(text(tooltip_key)));
+        disclosure.update_property(&[gtk4::accessible::Property::Label(text(tooltip_key))]);
+        disclosure.set_cursor_from_name(Some("pointer"));
+        if has_sessions {
+            let arrow = gtk4::Image::from_icon_name(icon_name);
+            arrow.set_pixel_size(12);
+            arrow.add_css_class("workspace-disclosure-arrow");
+            arrow.set_halign(gtk4::Align::Center);
+            disclosure.append(&arrow);
+        }
         let ws_id = workspace.id.clone();
-        collapse_btn.connect_clicked(glib::clone!(
+        let key_ws_id = ws_id.clone();
+        let click = gtk4::GestureClick::new();
+        click.connect_released(glib::clone!(
             #[weak]
             window,
-            move |_| {
+            move |_, _, _, _| {
                 window.toggle_workspace_collapsed(&ws_id);
             }
         ));
-        collapse_column.add_widget(&collapse_btn);
-        head.append(&collapse_btn);
-    } else {
-        let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        spacer.add_css_class("workspace-collapse-spacer");
-        collapse_column.add_widget(&spacer);
-        head.append(&spacer);
+        disclosure.add_controller(click);
+        let key = gtk4::EventControllerKey::new();
+        key.connect_key_pressed(glib::clone!(
+            #[weak]
+            window,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                if matches!(
+                    key,
+                    gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space
+                ) {
+                    window.toggle_workspace_collapsed(&key_ws_id);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            }
+        ));
+        disclosure.add_controller(key);
+        head.append(&disclosure);
     }
 
     let row = gtk4::Button::new();
@@ -248,6 +270,9 @@ fn workspace_rows(
     head.append(&row);
 
     let history = icon_button("document-open-recent-symbolic", Key::HistoryBtn);
+    if let Some(icon) = history.child().and_downcast::<gtk4::Image>() {
+        icon.set_pixel_size(13);
+    }
     history.add_css_class("workspace-history-btn");
     history.set_valign(gtk4::Align::Center);
     history.connect_clicked(glib::clone!(
@@ -262,6 +287,9 @@ fn workspace_rows(
     head.append(&history);
 
     let add = icon_button("list-add-symbolic", Key::NewSessionBtn);
+    if let Some(icon) = add.child().and_downcast::<gtk4::Image>() {
+        icon.set_pixel_size(13);
+    }
     add.add_css_class("workspace-add-btn");
     add.set_valign(gtk4::Align::Center);
     add.connect_clicked(glib::clone!(
@@ -278,6 +306,8 @@ fn workspace_rows(
         return;
     }
 
+    let sessions = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    sessions.add_css_class("workspace-sessions");
     let mut batched_ids = BTreeSet::new();
     let mut batch_widgets = Vec::new();
     if workspace.role == Role::L3 {
@@ -354,12 +384,13 @@ fn workspace_rows(
             continue;
         }
         let is_child = session.parent_session_id.is_some() && session.role != Role::L2Handoff;
-        section.append(&session_row(window, session, is_child));
+        sessions.append(&session_row(window, session, is_child));
     }
 
     for expander in batch_widgets {
-        section.append(&expander);
+        sessions.append(&expander);
     }
+    section.append(&sessions);
 }
 
 pub fn session_state(session: &SessionOverview) -> (Key, &'static str) {
@@ -418,10 +449,12 @@ fn session_tooltip(session: &SessionOverview, name: &str, state_key: Key) -> Str
     parts.join(" · ")
 }
 
-fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> gtk4::Button {
-    let row = gtk4::Button::new();
-    row.add_css_class("flat");
+fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     row.add_css_class("session-row");
+    row.set_focusable(true);
+    row.set_accessible_role(gtk4::AccessibleRole::Button);
+    row.set_cursor_from_name(Some("pointer"));
     if child {
         row.add_css_class("child-session");
     }
@@ -429,17 +462,23 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
         row.add_css_class("selected-session");
     }
     let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    content.set_hexpand(true);
     let name = session_display_name(session, child);
     let (state, class) = session_state(session);
     if class == "inactive" {
         row.add_css_class("exited-session");
     }
 
+    let lamp_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    lamp_slot.set_valign(gtk4::Align::Center);
+    lamp_slot.set_halign(gtk4::Align::Center);
+    lamp_slot.add_css_class("session-lamp-slot");
     let lamp = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     lamp.set_valign(gtk4::Align::Center);
     lamp.add_css_class("lamp");
     lamp.add_css_class(class);
-    content.append(&lamp);
+    lamp_slot.append(&lamp);
+    content.append(&lamp_slot);
 
     let name_label = label(&name);
     name_label.add_css_class("session-name");
@@ -475,13 +514,39 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
     let tooltip = session_tooltip(session, &name, state);
     row.set_tooltip_text(Some(&tooltip));
     row.update_property(&[gtk4::accessible::Property::Label(&tooltip)]);
-    row.set_child(Some(&content));
+    row.append(&content);
     let id = session.session_id.clone();
-    row.connect_clicked(glib::clone!(
+    let key_id = id.clone();
+    let click = gtk4::GestureClick::new();
+    click.connect_released(glib::clone!(
         #[weak]
         window,
-        move |_| window.select(&id)
+        move |gesture, _, _, _| {
+            if gesture.current_button() != 3 {
+                window.select(&key_id);
+            }
+        }
     ));
+    row.add_controller(click);
+    let key = gtk4::EventControllerKey::new();
+    key.connect_key_pressed(glib::clone!(
+        #[weak]
+        window,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, _| {
+            if matches!(
+                key,
+                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space
+            ) {
+                window.select(&id);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    ));
+    row.add_controller(key);
     if session.protocol.exit.is_none() && session.protocol.state != SessionState::Exited {
         let click = gtk4::GestureClick::builder().button(3).build();
         click.set_propagation_phase(gtk4::PropagationPhase::Bubble);
