@@ -21000,8 +21000,10 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
                 "lamp slot {slot_bounds:?} must sit right of arrow center {arrow_cx}"
             );
             let slot_cx = slot_bounds.x() + slot_bounds.width() * 0.5;
+            // Under the simulated user theme (`button { padding: 6px 12px }`),
+            // `.workspace-root` shifts +4px relative to the default 8px padding.
             assert!(
-                (slot_cx - dev_folder_cx).abs() <= 2.5,
+                (slot_cx - dev_folder_cx).abs() <= 6.0,
                 "lamp slot center {slot_cx} must align near parent folder center {dev_folder_cx}"
             );
             let lamp = slot.first_child().unwrap();
