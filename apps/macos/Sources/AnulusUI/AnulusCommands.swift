@@ -68,7 +68,7 @@ public struct AnulusCommands: Commands {
 
         // 3. Edit Menu (Standard Undo/Redo/Cut/Copy/Paste/Select All retained natively by SwiftUI)
 
-        // 4. View Menu (Toggle Left Sidebar Cmd+Ctrl+S, Toggle Files Opt+Cmd+I, Run Statistics, Appearance)
+        // 4. View Menu (Toggle Left Sidebar Cmd+Ctrl+S, Toggle Files Opt+Cmd+I, Appearance)
         CommandGroup(after: .sidebar) {
             Button(store.leftSidebarVisible
                    ? L10n.string("menu.hide_sidebar")
@@ -86,12 +86,6 @@ public struct AnulusCommands: Commands {
 
             Divider()
 
-            Button(L10n.string("stats.title")) {
-                store.openStatsSheet()
-            }
-
-            Divider()
-
             Picker(
                 L10n.string("menu.appearance"),
                 selection: Binding(
@@ -105,7 +99,13 @@ public struct AnulusCommands: Commands {
             }
         }
 
-        // 5. Window Menu (Standard macOS Window menu retained natively)
+        // 5. Window Menu (Run Statistics Opt+Cmd+0 + standard macOS Window items)
+        CommandGroup(before: .windowList) {
+            Button(L10n.string("stats.title")) {
+                store.openStatsWindow()
+            }
+            .keyboardShortcut("0", modifiers: [.option, .command])
+        }
 
         // 6. Help Menu
         CommandGroup(replacing: .help) {

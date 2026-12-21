@@ -2209,8 +2209,14 @@
     },
     "stats.event.needs_human": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Needs Human" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "待人工处理" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Auto-passed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自验通过" } }
+      }
+    },
+    "stats.event.needs_human_tooltip": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Automated verification passed; manual checks remain" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自动验收已通过，尚余人工核验项" } }
       }
     },
     "stats.event.replied": {

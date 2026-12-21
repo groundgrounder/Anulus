@@ -2,36 +2,44 @@ import AnulusCore
 import AppKit
 import SwiftUI
 
-/// Native macOS multi-dimensional run statistics sheet with workspace/host filtering and JSON/CSV/Markdown export.
+/// Native macOS independent multi-dimensional run statistics window with workspace/host filtering and JSON/CSV/Markdown export.
 public struct StatsView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
     @Bindable var model: StatsStore
     let autoLoad: Bool
-    let onClose: () -> Void
 
     public init(
         model: StatsStore,
-        autoLoad: Bool = true,
-        onClose: @escaping () -> Void
+        autoLoad: Bool = true
     ) {
         self.model = model
         self.autoLoad = autoLoad
-        self.onClose = onClose
     }
 
     private var dark: Bool { colorScheme == .dark }
-    private var increasedContrast: Bool { contrast == .increased }
-    private var hairline: CGFloat { ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast) }
+    private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
+    private var hairline: CGFloat {
+        ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
+    }
 
     private var cardFill: Color {
-        dark
-            ? Color.white.opacity(increasedContrast ? 0.08 : 0.045)
-            : Color.black.opacity(increasedContrast ? 0.045 : 0.024)
+        let reinforced = increasedContrast || reduceTransparency
+        return dark
+            ? Color.white.opacity(reinforced ? 0.08 : 0.045)
+            : Color.black.opacity(reinforced ? 0.045 : 0.024)
     }
 
     private var cardBorder: Color {
-        ChromePalette.codeBorder(dark: dark, increasedContrast: increasedContrast)
+        ChromePalette.codeBorder(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     public var body: some View {
@@ -109,8 +117,8 @@ public struct StatsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 920, height: 680)
-        .background(ChromeFocusGuardAnchor(mode: .sheet, sweepTrigger: model.activeBreakdownTab))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ChromeFocusGuardAnchor(mode: .settings, sweepTrigger: model.activeBreakdownTab))
         .task {
             if autoLoad {
                 await model.reload()
@@ -210,12 +218,6 @@ public struct StatsView: View {
             .controlSize(.small)
             .disabled(model.report == nil || model.isLoading)
             .accessibilityIdentifier("stats-export-menu")
-
-            Button(L10n.string("action.close")) {
-                onClose()
-            }
-            .keyboardShortcut(.cancelAction)
-            .controlSize(.small)
         }
         .padding(.horizontal, 18)
         .frame(height: 52)
@@ -226,10 +228,8 @@ public struct StatsView: View {
             VStack(alignment: .leading, spacing: 18) {
                 overviewSection(report.overall)
                 breakdownSection(report)
-                HStack(alignment: .top, spacing: 14) {
-                    l3QualitySection(report.l3AttributedQuality)
-                    recentRunsSection(model.recentRuns)
-                }
+                l3QualitySection(report.l3AttributedQuality)
+                recentRunsSection(model.recentRuns)
             }
             .padding(18)
         }
@@ -522,17 +522,17 @@ public struct StatsView: View {
                 }
             }
         }
-        .frame(width: 402, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func qualityColumns(model: some View, counts: some View, rate: some View) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 14) {
             model.frame(maxWidth: .infinity, alignment: .leading)
-            counts.frame(width: 100, alignment: .trailing)
-            rate.frame(width: 112, alignment: .trailing)
+            counts.frame(width: 120, alignment: .trailing)
+            rate.frame(width: 170, alignment: .trailing)
         }
         .lineLimit(1)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 13)
         .frame(minHeight: 31)
     }
 
@@ -565,6 +565,12 @@ public struct StatsView: View {
         let name = StatsFormatter.displayOptionalName(run.model)
         let event = StatsFormatter.localizedEvent(run.latestEvent)
         let task = run.briefVersion.map { "\(run.taskId) \($0)" } ?? run.taskId
+        let resultTooltip: String = {
+            if run.latestEvent == .needsHuman {
+                return L10n.string("stats.event.needs_human_tooltip")
+            }
+            return run.reasonCode.map(StatsFormatter.localizedReason) ?? event
+        }()
         return runColumns(
             task: HStack(spacing: 4) {
                 Text(run.taskId).fontWeight(.medium)
@@ -582,29 +588,29 @@ public struct StatsView: View {
                     .font(.system(size: 11, design: .monospaced))
             }
             .help(run.profile.map { "\($0) · \(name)" } ?? name),
-            result: HStack(spacing: 4) {
+            result: HStack(spacing: 5) {
                 Circle()
-                    .fill(eventColor(run.latestEvent))
+                    .fill(Self.eventColor(run.latestEvent, dark: dark))
                     .frame(width: 6, height: 6)
                     .accessibilityHidden(true)
                 Text(event)
                     .minimumScaleFactor(0.85)
             }
-            .help(run.reasonCode.map(StatsFormatter.localizedReason) ?? event),
+            .help(resultTooltip),
             duration: Text(StatsFormatter.formatDurationInt(run.durationSec)).monospacedDigit()
         )
-        .font(.system(size: 11))
+        .font(.system(size: 11.5))
     }
 
     private func runColumns(task: some View, route: some View, result: some View, duration: some View) -> some View {
-        HStack(spacing: 8) {
-            task.frame(width: 106, alignment: .leading)
+        HStack(spacing: 12) {
+            task.frame(width: 176, alignment: .leading)
             route.frame(maxWidth: .infinity, alignment: .leading)
-            result.frame(width: 93, alignment: .trailing)
-            duration.frame(width: 65, alignment: .trailing)
+            result.frame(width: 116, alignment: .trailing)
+            duration.frame(width: 76, alignment: .trailing)
         }
         .lineLimit(1)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 13)
         .frame(minHeight: 31)
     }
 
@@ -643,11 +649,11 @@ public struct StatsView: View {
         return ratio < threshold ? ChromePalette.success(dark: dark) : ChromePalette.amber(dark: dark)
     }
 
-    private func eventColor(_ event: EventKindInfo) -> Color {
+    static func eventColor(_ event: EventKindInfo, dark: Bool) -> Color {
         switch event {
-        case .delivered, .verifyPassed, .handoffDelivered, .humanSignedOff, .lightDone:
+        case .delivered, .verifyPassed, .needsHuman, .handoffDelivered, .humanSignedOff, .lightDone:
             ChromePalette.success(dark: dark)
-        case .verifyRework, .gapBlocked, .externalBlocked, .needsHuman, .handoffEscalated:
+        case .verifyRework, .gapBlocked, .externalBlocked, .handoffEscalated:
             ChromePalette.amber(dark: dark)
         case .failed, .aborted:
             ChromePalette.danger(dark: dark)

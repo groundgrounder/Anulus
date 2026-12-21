@@ -171,6 +171,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if let sheetWindow = presentedSheetWindow {
             applyAppearance(to: sheetWindow)
         }
+        store.statsWindowController.applyAppearance(
+            store.colorSchemePreference,
+            increasedContrastOverride: store.inspectIncreasedContrastOverride,
+            reduceTransparencyOverride: store.inspectReduceTransparencyOverride
+        )
 
         let sweepKey = "\(store.activeSessionId ?? "")|\(store.leftSidebarVisible)|\(store.rightInspectorVisible)"
         if sweepKey != lastFocusSweepKey {
@@ -217,13 +222,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             sheetWindow.ignoresMouseEvents = true
         }
 
-        // StatsView mounts its own ChromeFocusGuardAnchor; attach a sheet guard only for panels without one.
-        switch sheet.content {
-        case .stats:
-            sheetFocusGuard = nil
-        case .newSession, .diagnostics:
-            sheetFocusGuard = ChromeFocusGuard(window: sheetWindow, mode: .sheet)
-        }
+        sheetFocusGuard = ChromeFocusGuard(window: sheetWindow, mode: .sheet)
 
         presentedSheetID = sheet.id
         presentedSheetWindow = sheetWindow
@@ -263,14 +262,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                         guard store?.activeSheet?.id == sheet.id else { return }
                         store?.submitNewSession(updatedDraft)
                     }
-                )
-            )
-        case let .stats(statsStore, autoLoad):
-            content = AnyView(
-                StatsView(
-                    model: statsStore,
-                    autoLoad: autoLoad,
-                    onClose: { [weak store] in store?.dismissSheet(id: sheet.id) }
                 )
             )
         case .diagnostics:

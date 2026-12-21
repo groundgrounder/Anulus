@@ -56,7 +56,20 @@ public enum SnapshotRunner {
 
         if store.launchOptions.inspectScene == .stats {
             window.orderOut(nil)
-            try await captureShowcaseStats(to: outputPath, colorScheme: store.preferredSwiftUIColorScheme)
+            let seeded = makeShowcaseStatsStore()
+            store.openStatsWindow(seeded: seeded)
+            defer { store.closeStatsWindow() }
+            if let explicitSize = store.launchOptions.windowSize,
+               let statsWindow = store.statsWindow {
+                statsWindow.setContentSize(explicitSize)
+            }
+            try await Task.sleep(for: .milliseconds(650))
+            guard let statsWindow = store.statsWindow else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            statsWindow.makeFirstResponder(nil)
+            try await Task.sleep(for: .milliseconds(150))
+            try await captureWindowComposite(window: statsWindow, to: outputPath)
             return
         }
         if store.launchOptions.inspectScene == .settings || store.launchOptions.inspectScene == .settingsWorkspaces {
@@ -166,26 +179,6 @@ public enum SnapshotRunner {
         }
         scrollView.contentView.scroll(to: NSPoint(x: clipBounds.origin.x, y: targetY))
         scrollView.reflectScrolledClipView(scrollView.contentView)
-    }
-
-    private static func captureShowcaseStats(to outputPath: String, colorScheme: ColorScheme?) async throws {
-        let content = StatsView(model: makeShowcaseStatsStore(), autoLoad: false, onClose: {})
-            .background(Color(nsColor: .windowBackgroundColor))
-            .preferredColorScheme(colorScheme)
-        let hostingView = NSHostingView(rootView: content)
-        let panel = NSPanel(
-            contentRect: CGRect(origin: .zero, size: hostingView.fittingSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.contentView = hostingView
-        panel.hasShadow = false
-        panel.center()
-        InspectionWindowPolicy.present(panel)
-        defer { panel.orderOut(nil) }
-        try await Task.sleep(for: .milliseconds(550))
-        try await captureWindowComposite(window: panel, to: outputPath)
     }
 
     /// Captures the main window (including attached Liquid Glass popovers and sheets natively
@@ -1167,7 +1160,7 @@ public enum SnapshotRunner {
             ("DOCS-01", nil, 3, .failed, "fast", 45),
             ("CORE-04", "v1", 0, .delivered, "general", 3_900),
             ("UI-02", "v1", 0, .verifyRework, "general", 962),
-            ("CORE-04", "v3", 2, .verifyPassed, "code", 585),
+            ("ANL-MAC-05A-3", "v1", 2, .needsHuman, "code", 585),
             ("UI-02", "v2", 1, .verifyPassed, "general", 738),
         ]
         let recentRuns = runs.enumerated().map { index, run in

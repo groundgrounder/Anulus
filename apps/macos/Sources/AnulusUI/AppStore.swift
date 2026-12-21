@@ -7,19 +7,13 @@ import SwiftUI
 struct AppSheet: Identifiable {
     enum Content {
         case newSession(NewSessionDraft)
-        case stats(StatsStore, autoLoad: Bool)
         case diagnostics
     }
 
     let id = UUID()
     let content: Content
 
-    func teardown() {
-        switch content {
-        case let .stats(store, _): store.teardown()
-        case .newSession, .diagnostics: break
-        }
-    }
+    func teardown() {}
 }
 
 public struct NewSessionDraft: Equatable, Sendable {
@@ -85,6 +79,7 @@ public final class AppStore {
     private var queuedSheet: AppSheet?
     private var mountedSheetID: UUID?
     public let settingsWindowController = SettingsWindowController()
+    public let statsWindowController = StatsWindowController()
     public private(set) var loadedConfigFingerprint: FileDiskFingerprint?
     private var settingsPrepareTask: Task<Void, Never>?
     public var globalErrorBanner: LocalizedSessionError?
@@ -210,10 +205,19 @@ public final class AppStore {
         settingsWindowController.activeStore
     }
 
+    public var statsWindow: NSWindow? {
+        statsWindowController.window
+    }
+
+    public var activeStatsStore: StatsStore? {
+        statsWindowController.activeStore
+    }
+
     public func setColorScheme(_ preference: AppColorSchemePreference) {
         colorSchemePreference = preference
         applyAppearanceToApplication()
         settingsWindowController.applyAppearance(preference)
+        statsWindowController.applyAppearance(preference)
     }
 
     public nonisolated static func readConfigDiskFingerprint(at path: String) -> FileDiskFingerprint? {
@@ -466,6 +470,7 @@ public final class AppStore {
             settingsPrepareTask = nil
             settingsWindowController.teardown()
         }
+        statsWindowController.teardown()
         let writes = sessionStores.values.compactMap { $0.teardown() }
         sessionStores.removeAll()
         activeSessionId = nil
@@ -1260,12 +1265,39 @@ public final class AppStore {
         }
     }
 
-    public func openStatsSheet(seeded: StatsStore? = nil) {
-        if case .stats = (queuedSheet ?? activeSheet)?.content { return }
-        presentSheet(.stats(
-            seeded ?? StatsStore(host: host, knownWorkspaces: overview.workspaces.map(\.id)),
-            autoLoad: seeded == nil
-        ))
+    /// Opens (or focuses and refreshes) the native non-modal independent Run Statistics window.
+    public func openStatsWindow(seeded: StatsStore? = nil) {
+        if let seeded {
+            statsWindowController.present(
+                store: seeded,
+                autoLoad: false,
+                colorScheme: colorSchemePreference,
+                increasedContrastOverride: inspectIncreasedContrastOverride,
+                reduceTransparencyOverride: inspectReduceTransparencyOverride
+            )
+            return
+        }
+        if statsWindowController.isVisible {
+            statsWindowController.focusExistingWindow(
+                colorScheme: colorSchemePreference,
+                increasedContrastOverride: inspectIncreasedContrastOverride,
+                reduceTransparencyOverride: inspectReduceTransparencyOverride,
+                triggerReload: true
+            )
+            return
+        }
+        let statsStore = StatsStore(host: host, knownWorkspaces: overview.workspaces.map(\.id))
+        statsWindowController.present(
+            store: statsStore,
+            autoLoad: true,
+            colorScheme: colorSchemePreference,
+            increasedContrastOverride: inspectIncreasedContrastOverride,
+            reduceTransparencyOverride: inspectReduceTransparencyOverride
+        )
+    }
+
+    public func closeStatsWindow() {
+        statsWindowController.close(matching: nil)
     }
 
     public func openDiagnosticsSheet() {
