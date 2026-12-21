@@ -473,6 +473,8 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
     }
 
     let lamp_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    lamp_slot.set_size_request(14, 14);
+    lamp_slot.set_hexpand(false);
     lamp_slot.set_valign(gtk4::Align::Center);
     lamp_slot.set_halign(gtk4::Align::Center);
     lamp_slot.add_css_class("session-lamp-slot");

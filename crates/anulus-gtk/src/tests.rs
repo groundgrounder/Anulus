@@ -20983,11 +20983,26 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
 
         let lamp_slots = find_widgets_with_class(tree.upcast_ref(), "session-lamp-slot");
         assert_eq!(lamp_slots.len(), 2);
+        let dev_folder = find_widget_with_class(&collapse.parent().unwrap(), "tree-icon-folder")
+            .unwrap()
+            .compute_bounds(tree)
+            .unwrap();
+        let dev_folder_cx = dev_folder.x() + dev_folder.width() * 0.5;
         for slot in &lamp_slots {
+            assert!(!slot.hexpands(), "lamp slot must not expand across the row");
             let slot_bounds = slot.compute_bounds(tree).unwrap();
+            assert!(
+                slot_bounds.width() <= 16.0,
+                "lamp slot must stay fixed at ~14px, got {slot_bounds:?}"
+            );
             assert!(
                 slot_bounds.x() > arrow_cx,
                 "lamp slot {slot_bounds:?} must sit right of arrow center {arrow_cx}"
+            );
+            let slot_cx = slot_bounds.x() + slot_bounds.width() * 0.5;
+            assert!(
+                (slot_cx - dev_folder_cx).abs() <= 2.5,
+                "lamp slot center {slot_cx} must align near parent folder center {dev_folder_cx}"
             );
             let lamp = slot.first_child().unwrap();
             assert!(lamp.has_css_class("lamp"));
@@ -20995,13 +21010,19 @@ fn anl_lnx_08_xvfb_sidebar_aligns_workspace_rows_across_sections() {
             assert_eq!(lamp.halign(), gtk4::Align::Center);
             assert_eq!(lamp.valign(), gtk4::Align::Center);
             let lamp_bounds = lamp.compute_bounds(tree).unwrap();
-            let slot_cx = slot_bounds.x() + slot_bounds.width() * 0.5;
             let lamp_cx = lamp_bounds.x() + lamp_bounds.width() * 0.5;
             let slot_cy = slot_bounds.y() + slot_bounds.height() * 0.5;
             let lamp_cy = lamp_bounds.y() + lamp_bounds.height() * 0.5;
             assert!(
                 (lamp_cx - slot_cx).abs() <= 0.5 && (lamp_cy - slot_cy).abs() <= 0.5,
                 "lamp {lamp_bounds:?} must center inside slot {slot_bounds:?}"
+            );
+            let name_widget = slot.next_sibling().unwrap();
+            assert!(name_widget.has_css_class("session-name"));
+            let name_bounds = name_widget.compute_bounds(tree).unwrap();
+            assert!(
+                name_bounds.x() - (slot_bounds.x() + slot_bounds.width()) <= 8.0,
+                "session name {name_bounds:?} must sit directly after lamp slot {slot_bounds:?}"
             );
         }
 
