@@ -1228,10 +1228,18 @@ public struct StatsView: View {
         }
     }
 
+    nonisolated static func efficiencyChartDomainMax(for durations: [Double]) -> Double {
+        max(durations.max() ?? 60, 60) * 1.18
+    }
+
+    nonisolated static func efficiencyPlottedX(durationSec: Double, domainMax: Double) -> Double {
+        max(0, domainMax - durationSec)
+    }
+
     private func efficiencyQuadrantCard(_ matrix: StatsEfficiencyMatrix) -> some View {
         let plotted = matrix.plottedPoints
-        let maxDuration = max(plotted.compactMap(\.medianDurationSec).max() ?? 60, 60)
-        let xDomainMax = maxDuration * 1.18
+        let xDomainMax = Self.efficiencyChartDomainMax(for: plotted.compactMap(\.medianDurationSec))
+        let xTicks = [0, xDomainMax / 3, 2 * xDomainMax / 3, xDomainMax]
         let maxSamples = max(plotted.map(\.sampleCount).max() ?? 1, 1)
 
         return chartCard(title: L10n.string("stats.section.efficiency_matrix")) {
@@ -1242,7 +1250,10 @@ public struct StatsView: View {
                     ZStack {
                         Chart {
                             if let refDuration = matrix.medianDurationReference {
-                                RuleMark(x: .value(L10n.string("stats.axis.median_duration"), refDuration))
+                                RuleMark(x: .value(
+                                    L10n.string("stats.axis.median_duration"),
+                                    Self.efficiencyPlottedX(durationSec: refDuration, domainMax: xDomainMax)
+                                ))
                                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
                                     .foregroundStyle(ChromePalette.guideLine(dark: dark, increasedContrast: increasedContrast))
                             }
@@ -1256,7 +1267,10 @@ public struct StatsView: View {
                                     let normSize = Double(point.sampleCount) / Double(maxSamples)
                                     let area = 56 + normSize * 150
                                     PointMark(
-                                        x: .value(L10n.string("stats.axis.median_duration"), dur),
+                                        x: .value(
+                                            L10n.string("stats.axis.median_duration"),
+                                            Self.efficiencyPlottedX(durationSec: dur, domainMax: xDomainMax)
+                                        ),
                                         y: .value(L10n.string("stats.axis.first_pass"), point.firstPassRate * 100)
                                     )
                                     .symbolSize(area)
@@ -1267,12 +1281,17 @@ public struct StatsView: View {
                         .chartXScale(domain: 0...xDomainMax)
                         .chartYScale(domain: 0...108)
                         .chartXAxis {
-                            AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                            AxisMarks(values: xTicks) { value in
                                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                                     .foregroundStyle(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                                if let sec = value.as(Double.self) {
-                                    AxisValueLabel {
-                                        Text(StatsFormatter.formatDuration(sec))
+                                if let plottedX = value.as(Double.self) {
+                                    let anchor: UnitPoint = switch value.index {
+                                    case 0: .topLeading
+                                    case xTicks.count - 1: .topTrailing
+                                    default: .top
+                                    }
+                                    AxisValueLabel(anchor: anchor) {
+                                        Text(StatsFormatter.formatDuration(xDomainMax - plottedX))
                                             .font(.system(size: 10))
                                             .monospacedDigit()
                                     }
@@ -1296,15 +1315,15 @@ public struct StatsView: View {
                             plotArea.overlay {
                                 VStack {
                                     HStack {
-                                        quadrantTag(L10n.string("stats.quadrant.fast_reliable"))
-                                        Spacer()
                                         quadrantTag(L10n.string("stats.quadrant.slow_reliable"))
+                                        Spacer()
+                                        quadrantTag(L10n.string("stats.quadrant.fast_reliable"))
                                     }
                                     Spacer()
                                     HStack {
-                                        quadrantTag(L10n.string("stats.quadrant.fast_risky"))
-                                        Spacer()
                                         quadrantTag(L10n.string("stats.quadrant.slow_risky"))
+                                        Spacer()
+                                        quadrantTag(L10n.string("stats.quadrant.fast_risky"))
                                     }
                                 }
                                 .padding(6)

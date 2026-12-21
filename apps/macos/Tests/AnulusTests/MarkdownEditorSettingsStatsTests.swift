@@ -2425,6 +2425,41 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(StatsAnalytics.roleBreakdown(from: zeroHandoffRuns).first(where: { $0.role == .handoff })?.runCount == 0)
     }
 
+    @Test("Efficiency chart places faster durations to the right and zero at the right edge")
+    func efficiencyChartReversesDuration() {
+        let fastDuration = 90.0
+        let slowDuration = 300.0
+        let medianDuration = (fastDuration + slowDuration) / 2
+        let domainMax = StatsView.efficiencyChartDomainMax(for: [fastDuration, slowDuration])
+        let fastX = StatsView.efficiencyPlottedX(durationSec: fastDuration, domainMax: domainMax)
+        let slowX = StatsView.efficiencyPlottedX(durationSec: slowDuration, domainMax: domainMax)
+        let referenceX = StatsView.efficiencyPlottedX(durationSec: medianDuration, domainMax: domainMax)
+
+        #expect(domainMax > slowDuration)
+        #expect(fastX > referenceX)
+        #expect(referenceX > slowX)
+        #expect(referenceX == (fastX + slowX) / 2)
+        #expect(StatsView.efficiencyPlottedX(durationSec: 0, domainMax: domainMax) == domainMax)
+        #expect(StatsView.efficiencyPlottedX(durationSec: domainMax, domainMax: domainMax) == 0)
+    }
+
+    @Test("Efficiency quadrant labels use the approved Chinese and English copy")
+    func efficiencyQuadrantLabels() {
+        defer { L10n.resetConfigurationForTesting() }
+
+        L10n.configure(language: "zh-Hans")
+        #expect(L10n.string("stats.quadrant.fast_reliable") == "稳且快")
+        #expect(L10n.string("stats.quadrant.slow_reliable") == "稳但偏慢")
+        #expect(L10n.string("stats.quadrant.fast_risky") == "快但易返工")
+        #expect(L10n.string("stats.quadrant.slow_risky") == "偏慢易返工")
+
+        L10n.configure(language: "en")
+        #expect(L10n.string("stats.quadrant.fast_reliable") == "Fast, Reliable")
+        #expect(L10n.string("stats.quadrant.slow_reliable") == "Slow, Reliable")
+        #expect(L10n.string("stats.quadrant.fast_risky") == "Fast, High Rework")
+        #expect(L10n.string("stats.quadrant.slow_risky") == "Slow, High Rework")
+    }
+
     @Test("A3: StatsAnalytics computes all five module aggregations accurately across timezones, streaks, night window, quadrants, filtering, and empty boundaries")
     func a3StatsAnalyticsComprehensiveCoverage() throws {
         let shanghai = try #require(TimeZone(identifier: "Asia/Shanghai"))

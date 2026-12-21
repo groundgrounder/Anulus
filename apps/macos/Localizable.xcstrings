@@ -2773,26 +2773,26 @@
     },
     "stats.quadrant.fast_reliable": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Optimal" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "高效稳健" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Fast, Reliable" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "稳且快" } }
       }
     },
     "stats.quadrant.fast_risky": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Fast Risk" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "快速待验" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Fast, High Rework" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "快但易返工" } }
       }
     },
     "stats.quadrant.slow_reliable": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Thorough" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "稳健偏慢" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Slow, Reliable" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "稳但偏慢" } }
       }
     },
     "stats.quadrant.slow_risky": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Needs Tuning" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "低效待调" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Slow, High Rework" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "偏慢易返工" } }
       }
     },
     "stats.range.15d": {
