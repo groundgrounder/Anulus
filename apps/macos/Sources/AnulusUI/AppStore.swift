@@ -216,8 +216,16 @@ public final class AppStore {
     public func setColorScheme(_ preference: AppColorSchemePreference) {
         colorSchemePreference = preference
         applyAppearanceToApplication()
-        settingsWindowController.applyAppearance(preference)
-        statsWindowController.applyAppearance(preference)
+        settingsWindowController.applyAppearance(
+            preference,
+            increasedContrastOverride: inspectIncreasedContrastOverride,
+            reduceTransparencyOverride: inspectReduceTransparencyOverride
+        )
+        statsWindowController.applyAppearance(
+            preference,
+            increasedContrastOverride: inspectIncreasedContrastOverride,
+            reduceTransparencyOverride: inspectReduceTransparencyOverride
+        )
     }
 
     public nonisolated static func readConfigDiskFingerprint(at path: String) -> FileDiskFingerprint? {
@@ -1156,7 +1164,11 @@ public final class AppStore {
             return
         }
         if settingsWindowController.isVisible, let existing = settingsWindowController.activeStore {
-            settingsWindowController.focusExistingWindow(colorScheme: colorSchemePreference)
+            settingsWindowController.focusExistingWindow(
+                colorScheme: colorSchemePreference,
+                increasedContrastOverride: inspectIncreasedContrastOverride,
+                reduceTransparencyOverride: inspectReduceTransparencyOverride
+            )
             settingsPrepareTask?.cancel()
             settingsPrepareTask = Task { [weak self] in
                 await self?.checkExternalConfigForOpenSettings(existingStore: existing)

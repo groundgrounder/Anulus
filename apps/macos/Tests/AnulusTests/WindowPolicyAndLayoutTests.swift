@@ -1381,6 +1381,254 @@ struct WindowPolicyAndLayoutTests {
         )
     }
 
+    @Test("A1: Stats and Settings windows use pure AppKit NSSplitViewController, unified tracking toolbar, responsive titles, zero focus rings, and permanent active NSScrollPocket soft blur")
+    func statsAndSettingsNativeSplitShellAndActiveScrollPocketBlur() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        // 1. Run Statistics window native shell + active key window NSScrollPocket soft blur.
+        let showcase = SnapshotRunner.makeShowcaseStatsReport()
+        let statsStore = StatsStore(host: nil)
+        statsStore.seedOfflineShowcase(
+            report: showcase.report,
+            workspaces: showcase.workspaces,
+            hosts: showcase.hosts
+        )
+        let statsKeyWindow = NonIntrusiveTestWindow(
+            contentRect: NSRect(origin: .zero, size: StatsWindowController.defaultSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        statsKeyWindow.simulatesKeyWindow = true
+
+        let statsController = StatsWindowController()
+        defer { statsController.teardown() }
+        statsController.present(
+            store: statsStore,
+            autoLoad: false,
+            colorScheme: .light,
+            customWindow: statsKeyWindow
+        )
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: statsKeyWindow)
+        await pumpTestWindow(statsKeyWindow)
+        await pumpTestWindow(statsKeyWindow)
+
+        let statsSplit = try #require(statsController.splitController)
+        let statsToolbar = try #require(statsKeyWindow.toolbar)
+        let statsFocusGuard = try #require(statsController.focusGuard)
+
+        #expect(statsKeyWindow.contentViewController === statsSplit)
+        #expect(statsKeyWindow.styleMask.contains([.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]))
+        #expect(statsKeyWindow.titlebarAppearsTransparent == false)
+        #expect(statsKeyWindow.titlebarSeparatorStyle == .none)
+        #expect(statsKeyWindow.toolbarStyle == .unified)
+        #expect(statsKeyWindow.titleVisibility == .visible)
+        #expect(statsToolbar.delegate === statsController.toolbarController)
+        let statsSep = try #require(
+            statsToolbar.items.first { $0.itemIdentifier == .sidebarTrackingSeparator } as? NSTrackingSeparatorToolbarItem
+        )
+        #expect(statsSep.dividerIndex == 0)
+
+        #expect(statsSplit.sidebarItem.behavior == .sidebar)
+        #expect(statsSplit.sidebarItem.minimumThickness == 168)
+        #expect(statsSplit.sidebarItem.maximumThickness == 168)
+        #expect(!statsSplit.sidebarItem.canCollapse)
+        #expect(statsSplit.sidebarItem.allowsFullHeightLayout)
+        #expect(statsSplit.sidebarItem.automaticallyAdjustsSafeAreaInsets)
+        #expect(!statsSplit.detailItem.allowsFullHeightLayout)
+        #expect(statsSplit.detailItem.automaticallyAdjustsSafeAreaInsets)
+        #expect(statsSplit.sidebarHostingController.sizingOptions == [])
+        #expect(statsSplit.detailHostingController.sizingOptions == [])
+        #expect(collectAppKitViews(NSVisualEffectView.self, in: statsSplit.sidebarHostingController.view).isEmpty)
+        #expect(collectAppKitViews(NSVisualEffectView.self, in: statsSplit.detailHostingController.view).isEmpty)
+
+        // Responsive window.title & zero focus ring across all 5 modules.
+        for section in StatsSection.allCases {
+            statsStore.selectedSection = section
+            await pumpTestWindow(statsKeyWindow)
+            #expect(statsKeyWindow.title == section.title)
+            #expect(!statsFocusGuard.isGuardedChromeControl(statsKeyWindow.firstResponder, of: statsKeyWindow))
+        }
+
+        // Scroll detail pane at minimum height (560pt) and assert active key window NSScrollPocket soft blur without hover.
+        statsStore.selectedSection = .runs
+        statsKeyWindow.setContentSize(StatsWindowController.minimumSize)
+        await pumpTestWindow(statsKeyWindow)
+        await pumpTestWindow(statsKeyWindow)
+
+        let statsDetailScrollViews = collectAppKitViews(NSScrollView.self, in: statsSplit.detailHostingController.view)
+            .filter { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height + 40 }
+        let statsScroll = try #require(
+            statsDetailScrollViews.max(by: {
+                ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height)
+            })
+        )
+        let statsDocH = statsScroll.documentView?.bounds.height ?? 0
+        let statsVisH = statsScroll.contentView.bounds.height
+        let statsTargetY: CGFloat = statsScroll.documentView?.isFlipped == true
+            ? min(220, max(80, statsDocH - statsVisH - 20))
+            : max(0, statsDocH - statsVisH - 220)
+        statsScroll.contentView.scroll(to: NSPoint(x: 0, y: statsTargetY))
+        statsScroll.reflectScrolledClipView(statsScroll.contentView)
+        statsKeyWindow.contentView?.layoutSubtreeIfNeeded()
+        statsKeyWindow.displayIfNeeded()
+        await pumpTestWindow(statsKeyWindow)
+        statsKeyWindow.displayIfNeeded()
+        await pumpTestWindow(statsKeyWindow)
+
+        let statsSidebarMaxX = statsSplit.splitView.arrangedSubviews[0].convert(
+            statsSplit.splitView.arrangedSubviews[0].bounds, to: nil
+        ).maxX
+        let statsDetailPockets = collectAppKitViews(NSView.self, in: statsKeyWindow.contentView?.superview) { view in
+            guard NSStringFromClass(type(of: view)).contains("NSScrollPocket"), !view.isHidden else { return false }
+            let rect = view.convert(view.bounds, to: nil)
+            return rect.width > 40 && rect.midX > statsSidebarMaxX
+        }
+        #expect(!statsDetailPockets.isEmpty, "Expected visible detail-pane NSScrollPocket in Stats window")
+        let statsActiveBlurLayers = statsDetailPockets.flatMap { collectActiveBlurBackdropLayers(in: $0.layer) }
+        #expect(
+            !statsActiveBlurLayers.isEmpty,
+            "Expected active key Stats window NSScrollPocket to retain non-zero CABackdropLayer opacity and blur filter without hover"
+        )
+
+        // 2. Settings window native shell + active key window NSScrollPocket soft blur.
+        let settingsStore = SettingsStore(host: nil, pathEnv: nil)
+        settingsStore.seedOfflineShowcase(
+            tab: .general,
+            settings: RuntimeSettingsInfo(
+                confirmBeforeDispatch: true,
+                strictDirect: false,
+                proxyToml: (1...18).map { "# line \($0)" }.joined(separator: "\n"),
+                externalEditor: ["zed", "--wait"]
+            ),
+            workspaces: WorkspacesConfigInfo(
+                level1: WorkspaceConfigEntryInfo(id: "global", path: "~/global"),
+                level2: [WorkspaceConfigEntryInfo(id: "ws-app", path: "~/ws-app")],
+                level3: [ExecutionWorkspaceConfigEntryInfo(id: "ws-app/code", path: "~/ws-app-code", level2: "ws-app")]
+            ),
+            engines: [],
+            profiles: [
+                ProfileConfigEntryInfo(id: "general", candidates: [], description: nil),
+            ],
+            discovered: [],
+            probeState: .idle
+        )
+        let settingsKeyWindow = NonIntrusiveTestWindow(
+            contentRect: NSRect(origin: .zero, size: SettingsWindowController.defaultSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        settingsKeyWindow.simulatesKeyWindow = true
+
+        let settingsController = SettingsWindowController()
+        defer { settingsController.teardown() }
+        settingsController.present(
+            store: settingsStore,
+            autoLoad: false,
+            colorScheme: .light,
+            customWindow: settingsKeyWindow,
+            onReloadConfig: {},
+            onSaved: { _, _, _ in }
+        )
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: settingsKeyWindow)
+        await pumpTestWindow(settingsKeyWindow)
+        await pumpTestWindow(settingsKeyWindow)
+
+        let settingsSplit = try #require(settingsController.splitController)
+        let settingsToolbar = try #require(settingsKeyWindow.toolbar)
+        let settingsFocusGuard = try #require(settingsController.focusGuard)
+
+        #expect(settingsKeyWindow.contentViewController === settingsSplit)
+        #expect(settingsKeyWindow.styleMask.contains([.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]))
+        #expect(settingsKeyWindow.titlebarAppearsTransparent == false)
+        #expect(settingsKeyWindow.titlebarSeparatorStyle == .none)
+        #expect(settingsKeyWindow.toolbarStyle == .unified)
+        #expect(settingsKeyWindow.titleVisibility == .visible)
+        #expect(settingsKeyWindow.minSize.width == SettingsWindowController.minimumSize.width)
+        #expect(settingsKeyWindow.minSize.height <= SettingsWindowController.minimumSize.height)
+        #expect(settingsKeyWindow.minSize.height >= SettingsWindowController.minimumSize.height - 80)
+
+        let settingsSep = try #require(
+            settingsToolbar.items.first { $0.itemIdentifier == .sidebarTrackingSeparator } as? NSTrackingSeparatorToolbarItem
+        )
+        #expect(settingsSep.dividerIndex == 0)
+
+        #expect(settingsSplit.sidebarItem.behavior == .sidebar)
+        #expect(settingsSplit.sidebarItem.minimumThickness == 160)
+        #expect(settingsSplit.sidebarItem.maximumThickness == 160)
+        #expect(!settingsSplit.sidebarItem.canCollapse)
+        #expect(settingsSplit.sidebarItem.allowsFullHeightLayout)
+        #expect(settingsSplit.sidebarItem.automaticallyAdjustsSafeAreaInsets)
+        #expect(!settingsSplit.detailItem.allowsFullHeightLayout)
+        #expect(settingsSplit.detailItem.automaticallyAdjustsSafeAreaInsets)
+        #expect(settingsSplit.sidebarHostingController.sizingOptions == [])
+        #expect(settingsSplit.detailHostingController.sizingOptions == [])
+        #expect(collectAppKitViews(NSVisualEffectView.self, in: settingsSplit.sidebarHostingController.view).isEmpty)
+        #expect(collectAppKitViews(NSVisualEffectView.self, in: settingsSplit.detailHostingController.view).isEmpty)
+
+        // Responsive window.title & zero focus ring across all 4 Settings tabs.
+        for tab in SettingsTab.allCases {
+            settingsStore.activeTab = tab
+            await pumpTestWindow(settingsKeyWindow)
+            #expect(settingsKeyWindow.title == tab.title)
+            #expect(!settingsFocusGuard.isGuardedChromeControl(settingsKeyWindow.firstResponder, of: settingsKeyWindow))
+        }
+
+        // Accessibility high-contrast and reduce-transparency override propagation.
+        settingsController.applyAppearance(.dark, increasedContrastOverride: true, reduceTransparencyOverride: true)
+        #expect(settingsController.increasedContrastOverride)
+        #expect(settingsController.reduceTransparencyOverride)
+        #expect(settingsKeyWindow.appearance == NSAppearance(named: .accessibilityHighContrastDarkAqua))
+        settingsController.applyAppearance(.light, increasedContrastOverride: false, reduceTransparencyOverride: false)
+        #expect(!settingsController.increasedContrastOverride)
+        #expect(!settingsController.reduceTransparencyOverride)
+        #expect(settingsKeyWindow.appearance?.name == .aqua)
+
+        // Scroll General tab at minimum height (520pt) and assert active key window NSScrollPocket soft blur without hover.
+        settingsStore.activeTab = .general
+        settingsKeyWindow.setContentSize(SettingsWindowController.minimumSize)
+        await pumpTestWindow(settingsKeyWindow)
+        await pumpTestWindow(settingsKeyWindow)
+
+        let settingsScrollViews = collectAppKitViews(NSScrollView.self, in: settingsSplit.detailHostingController.view)
+            .filter { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height + 20 }
+        let settingsScroll = try #require(
+            settingsScrollViews.max(by: {
+                ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height)
+            })
+        )
+        let setDocH = settingsScroll.documentView?.bounds.height ?? 0
+        let setVisH = settingsScroll.contentView.bounds.height
+        let setTargetY: CGFloat = settingsScroll.documentView?.isFlipped == true
+            ? min(160, max(40, setDocH - setVisH - 10))
+            : max(0, setDocH - setVisH - 160)
+        settingsScroll.contentView.scroll(to: NSPoint(x: 0, y: setTargetY))
+        settingsScroll.reflectScrolledClipView(settingsScroll.contentView)
+        settingsKeyWindow.contentView?.layoutSubtreeIfNeeded()
+        settingsKeyWindow.displayIfNeeded()
+        await pumpTestWindow(settingsKeyWindow)
+        settingsKeyWindow.displayIfNeeded()
+        await pumpTestWindow(settingsKeyWindow)
+
+        let settingsSidebarMaxX = settingsSplit.splitView.arrangedSubviews[0].convert(
+            settingsSplit.splitView.arrangedSubviews[0].bounds, to: nil
+        ).maxX
+        let settingsDetailPockets = collectAppKitViews(NSView.self, in: settingsKeyWindow.contentView?.superview) { view in
+            guard NSStringFromClass(type(of: view)).contains("NSScrollPocket"), !view.isHidden else { return false }
+            let rect = view.convert(view.bounds, to: nil)
+            return rect.width > 40 && rect.midX > settingsSidebarMaxX
+        }
+        #expect(!settingsDetailPockets.isEmpty, "Expected visible detail-pane NSScrollPocket in Settings window")
+        let settingsActiveBlurLayers = settingsDetailPockets.flatMap { collectActiveBlurBackdropLayers(in: $0.layer) }
+        #expect(
+            !settingsActiveBlurLayers.isEmpty,
+            "Expected active key Settings window NSScrollPocket to retain non-zero CABackdropLayer opacity and blur filter without hover"
+        )
+    }
+
     private func findNativeTitlebarTextField(in window: NSWindow, matching text: String) -> NSTextField? {
         guard let root = window.contentView?.superview else { return nil }
         let titlebarContainer = findViewByClassName(containing: "NSTitlebarContainerView", in: root) ?? root

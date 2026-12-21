@@ -84,8 +84,8 @@ public struct PlainMonospacedEditor: NSViewRepresentable {
     }
 }
 
-private extension SettingsTab {
-    var title: String {
+extension SettingsTab {
+    public var title: String {
         switch self {
         case .general: L10n.string("settings.tab.general")
         case .workspaces: L10n.string("settings.tab.workspaces")
@@ -104,8 +104,59 @@ private extension SettingsTab {
     }
 }
 
-/// Native macOS non-modal Master-Detail Settings window with elevated grouped cards,
-/// left-aligned primary labels, uniform hover feedback, and external `config.toml` change notice.
+/// Full-height Liquid Glass sidebar navigation for the independent Settings window.
+struct SettingsSidebarView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
+    @Bindable var model: SettingsStore
+
+    private var dark: Bool { colorScheme == .dark }
+    private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
+    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
+
+    var body: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(SettingsTab.allCases) { tab in
+                    SettingsNavTabRow(
+                        title: tab.title,
+                        icon: tab.icon,
+                        selected: model.activeTab == tab,
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency,
+                        accessibilityIdentifier: "settings-navigation-\(tab.rawValue)"
+                    ) {
+                        model.activeTab = tab
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+        }
+        .scrollIndicators(.automatic)
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            if prefersOpaqueSurface {
+                ChromePalette.sidebarSurface(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                )
+                .ignoresSafeArea()
+            }
+        }
+    }
+}
+
+/// Native macOS non-modal Settings detail canvas paired with a native AppKit split sidebar,
+/// unified titlebar showing the active tab title, and detail-scoped Save/Cancel footer bar.
 public struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var systemContrast
@@ -138,7 +189,6 @@ public struct SettingsView: View {
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
     private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
-    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
     private var hairline: CGFloat {
         ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
     }
@@ -161,45 +211,23 @@ public struct SettingsView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                navigation
-                Rectangle()
-                    .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-                    .frame(width: hairline)
-                VStack(spacing: 0) {
-                    Text(model.activeTab.title)
-                        .font(.system(size: 18, weight: .semibold))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 13)
-                        .accessibilityAddTraits(.isHeader)
-                    Rectangle()
-                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-                        .frame(height: hairline)
-                    if model.externalConfigChanged {
-                        externalConfigChangedBanner
-                    }
-                    content
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .disabled(model.isSaving)
-                }
-                .background(Color(nsColor: .windowBackgroundColor))
+            if model.externalConfigChanged {
+                externalConfigChangedBanner
             }
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .disabled(model.isSaving)
             Rectangle()
                 .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                 .frame(height: hairline)
             footerBar
-                .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(width: 860, height: 580)
-        .background(ChromeFocusGuardAnchor(mode: .settings, sweepTrigger: model.activeTab))
+        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
             if autoLoad {
                 await model.load()
             }
-        }
-        .onDisappear {
-            model.teardown()
         }
     }
 
@@ -248,39 +276,6 @@ public struct SettingsView: View {
             case .workspaces: workspacesTabView
             case .tools: toolsMasterDetailView
             case .routing: routingTabView
-            }
-        }
-    }
-
-    private var navigation: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(SettingsTab.allCases) { tab in
-                SettingsNavTabRow(
-                    title: tab.title,
-                    icon: tab.icon,
-                    selected: model.activeTab == tab,
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency,
-                    accessibilityIdentifier: "settings-navigation-\(tab.rawValue)"
-                ) {
-                    model.activeTab = tab
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.top, 14)
-        .frame(width: 150)
-        .background {
-            if prefersOpaqueSurface {
-                ChromePalette.sidebarSurface(
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency
-                )
-            } else {
-                Rectangle().fill(.regularMaterial)
             }
         }
     }
@@ -419,6 +414,7 @@ public struct SettingsView: View {
             }
             .padding(18)
         }
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
     }
 
     // MARK: - Workspaces Tab
@@ -463,6 +459,7 @@ public struct SettingsView: View {
             }
             .padding(18)
         }
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
     }
 
     private var emptyWorkspaces: some View {
@@ -600,6 +597,7 @@ public struct SettingsView: View {
                     }
                     .padding(7)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .onChange(of: model.selectedProfileId, initial: true) {
                     if let id = model.selectedProfileId { scroll.scrollTo(id) }
                 }
@@ -612,16 +610,19 @@ public struct SettingsView: View {
                     .strokeBorder(cardBorder, lineWidth: hairline)
             )
             .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
+            .padding(.vertical, 16)
 
             ScrollView {
                 if let index = model.selectedProfileIndex {
                     routeDetail($model.profiles[index])
                         .id(model.profiles[index].id)
+                        .padding(.vertical, 16)
                 }
             }
+            .scrollEdgeEffectStyle(.soft, for: .vertical)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(16)
+        .padding(.horizontal, 16)
     }
 
     private func routeProfileRow(_ profile: RouteProfileDraft) -> some View {
@@ -921,11 +922,12 @@ public struct SettingsView: View {
             masterSidebar
                 .frame(width: 182)
                 .frame(maxHeight: .infinity)
+                .padding(.vertical, 16)
 
             detailPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(16)
+        .padding(.horizontal, 16)
     }
 
     private var masterSidebar: some View {
@@ -978,6 +980,7 @@ public struct SettingsView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 10)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .onChange(of: model.selectedDraftId, initial: true) {
                     if let id = model.selectedDraftId { scroll.scrollTo(id) }
                 }
@@ -1155,7 +1158,9 @@ public struct SettingsView: View {
                         }
                         toolAdvancedCard(draft).id("tool-advanced")
                     }
+                    .padding(.vertical, 16)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .onChange(of: model.errorMessage, initial: true) {
                     if model.errorMessage != nil, model.advancedExpanded {
                         scroll.scrollTo("tool-advanced", anchor: .top)

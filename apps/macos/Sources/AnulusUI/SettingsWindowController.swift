@@ -3,22 +3,51 @@ import AppKit
 import SwiftUI
 
 /// Owns the native non-modal independent Settings `NSWindow` for an `AppStore`.
-/// Reuses and focuses a single window instance across repeated clicks / `Cmd+,`, honors
-/// `InspectionWindowPolicy` so background tests and captures never steal foreground focus,
-/// and pairs `ChromeFocusGuard(mode: .settings)` so the General tab never shows a focus ring on open.
+/// Directly hosts `SettingsSplitViewController` as `window.contentViewController` with a unified
+/// AppKit toolbar (`SettingsToolbarController`), full-height Liquid Glass sidebar, responsive
+/// `window.title`, unified toolbar minimum-size compensation, and a single `ChromeFocusGuard`.
 @MainActor
 public final class SettingsWindowController: NSObject, NSWindowDelegate {
-    public private(set) var window: NSWindow?
-    public private(set) var activeStore: SettingsStore?
+    public nonisolated static let defaultSize = NSSize(width: 860, height: 580)
+    public nonisolated static let minimumSize = NSSize(width: 780, height: 520)
 
-    private var hostingController: NSHostingController<AnyView>?
-    private var focusGuard: ChromeFocusGuard?
-    private var colorSchemePreference: AppColorSchemePreference = .system
-    private var increasedContrastOverride: Bool = false
-    private var reduceTransparencyOverride: Bool = false
-    private var onSavedCallback: ((HostChoicesInfo, [String]?, SettingsStore) -> Void)?
-    private var onReloadConfigCallback: (() -> Void)?
+    public private(set) var window: NSWindow?
+    public private(set) var splitController: SettingsSplitViewController?
+    public private(set) var focusGuard: ChromeFocusGuard?
+
+    public var activeStore: SettingsStore? {
+        windowState.store
+    }
+
+    public var toolbarController: SettingsToolbarController? {
+        splitController?.toolbarController
+    }
+
+    public var increasedContrastOverride: Bool {
+        windowState.increasedContrastOverride
+    }
+
+    public var reduceTransparencyOverride: Bool {
+        windowState.reduceTransparencyOverride
+    }
+
+    private let windowState = SettingsWindowState()
     private var isClosingProgrammatically = false
+    private var lastSweptTab: SettingsTab?
+
+    private lazy var bridge = ObservationBridge(
+        read: { [weak self] in
+            guard let self else { return }
+            _ = windowState.store
+            _ = windowState.store?.activeTab
+            _ = windowState.colorScheme
+            _ = windowState.increasedContrastOverride
+            _ = windowState.reduceTransparencyOverride
+        },
+        sync: { [weak self] in
+            self?.refreshWindowState()
+        }
+    )
 
     public var isVisible: Bool {
         window?.isVisible == true && activeStore != nil
@@ -30,77 +59,116 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         colorScheme: AppColorSchemePreference,
         increasedContrastOverride: Bool = false,
         reduceTransparencyOverride: Bool = false,
+        customWindow: NSWindow? = nil,
         onReloadConfig: @escaping () -> Void,
         onSaved: @escaping (HostChoicesInfo, [String]?, SettingsStore) -> Void
     ) {
-        self.colorSchemePreference = colorScheme
-        self.increasedContrastOverride = increasedContrastOverride
-        self.reduceTransparencyOverride = reduceTransparencyOverride
-        self.onReloadConfigCallback = onReloadConfig
-        self.onSavedCallback = onSaved
-
-        let previousStore = activeStore
-        if previousStore !== store {
-            previousStore?.teardown()
-            activeStore = store
+        windowState.colorScheme = colorScheme
+        windowState.increasedContrastOverride = increasedContrastOverride
+        windowState.reduceTransparencyOverride = reduceTransparencyOverride
+        windowState.onReloadConfig = onReloadConfig
+        windowState.onSaved = onSaved
+        windowState.onCancel = { [weak self] source in
+            self?.close(matching: source)
         }
 
-        let rootView = makeRootView(store: store, autoLoad: autoLoad)
-        if let existingWindow = window, let hostingController {
-            hostingController.rootView = rootView
+        let previousStore = windowState.store
+        if previousStore !== store {
+            previousStore?.teardown()
+            windowState.store = store
+        }
+
+        if let existingWindow = window {
+            syncWindowTitle(on: existingWindow)
             applyAppearance(to: existingWindow, preference: colorScheme)
-            existingWindow.title = L10n.string("sidebar.settings")
             InspectionWindowPolicy.prepareWindow(existingWindow)
             InspectionWindowPolicy.present(existingWindow)
+            existingWindow.makeFirstResponder(nil)
             focusGuard?.sweepIfNeeded()
+            bridge.request()
+            if autoLoad {
+                Task { [weak store] in
+                    await store?.load()
+                }
+            }
             return
         }
 
-        let hosting = NSHostingController(rootView: rootView)
-        hosting.sizingOptions = []
-
-        let contentRect = NSRect(x: 0, y: 0, width: 860, height: 580)
-        let settingsWindow = NSWindow(
+        let split = SettingsSplitViewController(state: windowState)
+        let contentRect = NSRect(origin: .zero, size: Self.defaultSize)
+        let settingsWindow = customWindow ?? NSWindow(
             contentRect: contentRect,
-            styleMask: [.titled, .closable, .miniaturizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        settingsWindow.title = L10n.string("sidebar.settings")
+        settingsWindow.styleMask.insert([.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
+        settingsWindow.isReleasedWhenClosed = false
+        settingsWindow.isRestorable = false
         settingsWindow.titleVisibility = .visible
         settingsWindow.titlebarAppearsTransparent = false
-        settingsWindow.isReleasedWhenClosed = false
+        settingsWindow.titlebarSeparatorStyle = .none
+        settingsWindow.toolbarStyle = .unified
+        settingsWindow.isMovableByWindowBackground = false
         settingsWindow.initialFirstResponder = nil
-        settingsWindow.delegate = self
-        settingsWindow.contentViewController = hosting
-        settingsWindow.setContentSize(contentRect.size)
-        settingsWindow.minSize = NSSize(width: 780, height: 520)
-        settingsWindow.center()
+        settingsWindow.identifier = NSUserInterfaceItemIdentifier("anulus-settings-window")
         settingsWindow.setAccessibilityIdentifier("anulus-settings-window")
+        syncWindowTitle(on: settingsWindow)
 
         applyAppearance(to: settingsWindow, preference: colorScheme)
         InspectionWindowPolicy.prepareWindow(settingsWindow)
         if NSApplication.shared.activationPolicy() == .prohibited {
             settingsWindow.ignoresMouseEvents = true
         }
+        settingsWindow.setContentSize(Self.defaultSize)
+        settingsWindow.center()
+
+        let frame = settingsWindow.frame
+        split.view.frame = NSRect(origin: .zero, size: frame.size)
+        settingsWindow.contentViewController = split
+        split.toolbarController.attach(to: settingsWindow)
+        settingsWindow.setFrame(frame, display: false)
+        settingsWindow.delegate = self
 
         self.window = settingsWindow
-        self.hostingController = hosting
+        self.splitController = split
         self.focusGuard = ChromeFocusGuard(window: settingsWindow, mode: .settings)
+        self.lastSweptTab = store.activeTab
+        updateMinimumFrameSize()
 
         InspectionWindowPolicy.present(settingsWindow)
         settingsWindow.makeFirstResponder(nil)
         focusGuard?.sweepIfNeeded()
+        bridge.request()
+
+        if autoLoad {
+            Task { [weak store] in
+                await store?.load()
+            }
+        }
     }
 
     /// Brings an already-open Settings window to focus (respecting `InspectionWindowPolicy`).
-    public func focusExistingWindow(colorScheme: AppColorSchemePreference) {
-        self.colorSchemePreference = colorScheme
+    public func focusExistingWindow(
+        colorScheme: AppColorSchemePreference,
+        increasedContrastOverride: Bool? = nil,
+        reduceTransparencyOverride: Bool? = nil
+    ) {
+        windowState.colorScheme = colorScheme
+        if let increasedContrastOverride {
+            windowState.increasedContrastOverride = increasedContrastOverride
+        }
+        if let reduceTransparencyOverride {
+            windowState.reduceTransparencyOverride = reduceTransparencyOverride
+        }
         guard let window else { return }
+        syncWindowTitle(on: window)
         applyAppearance(to: window, preference: colorScheme)
         InspectionWindowPolicy.prepareWindow(window)
         InspectionWindowPolicy.present(window)
+        window.makeFirstResponder(nil)
         focusGuard?.sweepIfNeeded()
+        bridge.request()
     }
 
     public func replaceStore(
@@ -110,25 +178,51 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         increasedContrastOverride: Bool = false,
         reduceTransparencyOverride: Bool = false
     ) {
-        guard let window, let hostingController else { return }
-        self.colorSchemePreference = colorScheme
-        self.increasedContrastOverride = increasedContrastOverride
-        self.reduceTransparencyOverride = reduceTransparencyOverride
-        if activeStore !== newStore {
-            activeStore?.teardown()
-            activeStore = newStore
+        guard let window else { return }
+        windowState.colorScheme = colorScheme
+        windowState.increasedContrastOverride = increasedContrastOverride
+        windowState.reduceTransparencyOverride = reduceTransparencyOverride
+        if windowState.store !== newStore {
+            windowState.store?.teardown()
+            windowState.store = newStore
         }
-        hostingController.rootView = makeRootView(store: newStore, autoLoad: autoLoad)
+        syncWindowTitle(on: window)
         applyAppearance(to: window, preference: colorScheme)
+        window.makeFirstResponder(nil)
         focusGuard?.sweepIfNeeded()
+        bridge.request()
+        if autoLoad {
+            Task { [weak newStore] in
+                await newStore?.load()
+            }
+        }
     }
 
-    public func applyAppearance(_ preference: AppColorSchemePreference) {
-        self.colorSchemePreference = preference
+    public func applyAppearance(
+        _ preference: AppColorSchemePreference,
+        increasedContrastOverride: Bool? = nil,
+        reduceTransparencyOverride: Bool? = nil
+    ) {
+        windowState.colorScheme = preference
+        if let increasedContrastOverride {
+            windowState.increasedContrastOverride = increasedContrastOverride
+        }
+        if let reduceTransparencyOverride {
+            windowState.reduceTransparencyOverride = reduceTransparencyOverride
+        }
         guard let window else { return }
         applyAppearance(to: window, preference: preference)
-        if let activeStore, let hostingController {
-            hostingController.rootView = makeRootView(store: activeStore, autoLoad: false)
+    }
+
+    public func updateMinimumFrameSize() {
+        guard let window else { return }
+        let target = Self.minimumSize
+        guard window.minSize != target else { return }
+        window.minSize = target
+        // Unified toolbars can add bar height into minSize on read-back; compensate by the delta.
+        let extraHeight = window.minSize.height - target.height
+        if extraHeight > 0 {
+            window.minSize = NSSize(width: target.width, height: target.height - extraHeight)
         }
     }
 
@@ -136,8 +230,8 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let expectedStore, activeStore !== expectedStore {
             return
         }
-        let closingStore = activeStore
-        activeStore = nil
+        let closingStore = windowState.store
+        windowState.store = nil
         closingStore?.teardown()
         guard let window else { return }
         isClosingProgrammatically = true
@@ -149,7 +243,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     public func teardown() {
         close(matching: nil)
         focusGuard = nil
-        hostingController = nil
+        splitController = nil
         window?.delegate = nil
         window = nil
     }
@@ -158,44 +252,34 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     public func windowWillClose(_ notification: Notification) {
         guard !isClosingProgrammatically else { return }
-        let closing = activeStore
-        activeStore = nil
+        let closing = windowState.store
+        windowState.store = nil
         closing?.teardown()
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Reactive Synchronization
 
-    private func makeRootView(store: SettingsStore, autoLoad: Bool) -> AnyView {
-        let swiftUIScheme: ColorScheme? = {
-            switch colorSchemePreference {
-            case .system: return nil
-            case .light: return .light
-            case .dark: return .dark
-            }
-        }()
-        return AnyView(
-            SettingsView(
-                model: store,
-                autoLoad: autoLoad,
-                onCancel: { [weak self, weak store] in
-                    self?.close(matching: store)
-                },
-                onSaved: { [weak self, weak store] choices, externalEditor in
-                    guard let self, let store else { return }
-                    self.onSavedCallback?(choices, externalEditor, store)
-                },
-                onReloadConfig: { [weak self] in
-                    self?.onReloadConfigCallback?()
-                }
-            )
-            .preferredColorScheme(swiftUIScheme)
-            .environment(\.anulusIncreasedContrastOverride, increasedContrastOverride)
-            .environment(\.anulusReduceTransparencyOverride, reduceTransparencyOverride)
-        )
+    private func refreshWindowState() {
+        guard let window else { return }
+        syncWindowTitle(on: window)
+        applyAppearance(to: window, preference: windowState.colorScheme)
+
+        let currentTab = windowState.store?.activeTab
+        if currentTab != lastSweptTab {
+            lastSweptTab = currentTab
+            focusGuard?.sweepIfNeeded()
+        }
+    }
+
+    private func syncWindowTitle(on window: NSWindow) {
+        let nextTitle = windowState.store?.activeTab.title ?? L10n.string("sidebar.settings")
+        if window.title != nextTitle {
+            window.title = nextTitle
+        }
     }
 
     private func applyAppearance(to window: NSWindow, preference: AppColorSchemePreference) {
-        if increasedContrastOverride {
+        if windowState.increasedContrastOverride {
             window.appearance = NSAppearance(
                 named: preference == .dark
                     ? .accessibilityHighContrastDarkAqua

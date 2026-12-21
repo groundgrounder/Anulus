@@ -173,6 +173,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if let sheetWindow = presentedSheetWindow {
             applyAppearance(to: sheetWindow)
         }
+        store.settingsWindowController.applyAppearance(
+            store.colorSchemePreference,
+            increasedContrastOverride: store.inspectIncreasedContrastOverride,
+            reduceTransparencyOverride: store.inspectReduceTransparencyOverride
+        )
         store.statsWindowController.applyAppearance(
             store.colorSchemePreference,
             increasedContrastOverride: store.inspectIncreasedContrastOverride,

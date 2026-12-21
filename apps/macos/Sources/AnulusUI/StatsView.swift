@@ -3,8 +3,8 @@ import AppKit
 import Charts
 import SwiftUI
 
-private extension StatsSection {
-    var title: String {
+extension StatsSection {
+    public var title: String {
         switch self {
         case .overview: L10n.string("stats.nav.overview")
         case .usage: L10n.string("stats.nav.usage")
@@ -133,8 +133,102 @@ private struct QualityBarSegment: Identifiable {
     let count: Int
 }
 
-/// Native macOS five-module Run Statistics dashboard with Swift Charts visualizations,
-/// left compact module navigation, global workspace/host/time-range filters, and decoupled export.
+/// Semantic value tinting for borderless dashboard KPI primary figures.
+public enum StatsKpiTone: Equatable, Sendable {
+    case primary
+    case secondary
+    case success
+    case amber
+
+    func color(dark: Bool) -> Color {
+        switch self {
+        case .primary: return .primary
+        case .secondary: return .secondary
+        case .success: return ChromePalette.success(dark: dark)
+        case .amber: return ChromePalette.amber(dark: dark)
+        }
+    }
+}
+
+/// Resolved presentation model for a single column inside a borderless KPI strip.
+public struct StatsKpiItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let value: String
+    public let tone: StatsKpiTone
+    public let detail: String
+    public let tooltip: String?
+
+    public init(
+        id: String,
+        title: String,
+        value: String,
+        tone: StatsKpiTone = .primary,
+        detail: String,
+        tooltip: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.value = value
+        self.tone = tone
+        self.detail = detail
+        self.tooltip = tooltip
+    }
+}
+
+/// Full-height Liquid Glass sidebar navigation for the independent Run Statistics window.
+struct StatsSidebarView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
+    @Bindable var model: StatsStore
+
+    private var dark: Bool { colorScheme == .dark }
+    private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
+    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
+
+    var body: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(StatsSection.allCases) { section in
+                    StatsNavRow(
+                        title: section.title,
+                        icon: section.icon,
+                        selected: model.selectedSection == section,
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency,
+                        accessibilityIdentifier: "stats-nav-\(section.rawValue)"
+                    ) {
+                        model.selectedSection = section
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+        }
+        .scrollIndicators(.automatic)
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            if prefersOpaqueSurface {
+                ChromePalette.sidebarSurface(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                )
+                .ignoresSafeArea()
+            }
+        }
+    }
+}
+
+/// Native macOS five-module Run Statistics detail canvas with Swift Charts visualizations
+/// and borderless top KPI strips paired with a native AppKit split sidebar and unified toolbar.
 public struct StatsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var systemContrast
@@ -155,7 +249,6 @@ public struct StatsView: View {
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
     private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
-    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
     private var hairline: CGFloat {
         ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
     }
@@ -184,172 +277,21 @@ public struct StatsView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            navigationRail
-
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency
-                ))
-                .frame(width: hairline)
-
-            VStack(spacing: 0) {
-                headerBar
-
-                Rectangle()
-                    .fill(ChromePalette.subtleDivider(
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        reduceTransparency: reduceTransparency
-                    ))
-                    .frame(height: hairline)
-
-                if let exportErr = model.exportErrorMessage {
-                    exportErrorBanner(exportErr)
-                }
-
-                contentBody
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            if let exportErr = model.exportErrorMessage {
+                exportErrorBanner(exportErr)
             }
-            .background(Color(nsColor: .windowBackgroundColor))
+
+            contentBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(ChromeFocusGuardAnchor(mode: .settings, sweepTrigger: model.selectedSection))
         .task {
             if autoLoad {
                 await model.reload()
             }
         }
-        .onChange(of: model.selectedTimeRange) { _, _ in
-            Task { await model.reload() }
-        }
-    }
-
-    // MARK: - Left Navigation Rail
-
-    private var navigationRail: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(StatsSection.allCases) { section in
-                StatsNavRow(
-                    title: section.title,
-                    icon: section.icon,
-                    selected: model.selectedSection == section,
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency,
-                    accessibilityIdentifier: "stats-nav-\(section.rawValue)"
-                ) {
-                    model.selectedSection = section
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.top, 14)
-        .frame(width: 168)
-        .background {
-            if prefersOpaqueSurface {
-                ChromePalette.sidebarSurface(
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency
-                )
-            } else {
-                Rectangle().fill(.regularMaterial)
-            }
-        }
-    }
-
-    // MARK: - Global Filter Header Bar
-
-    private var headerBar: some View {
-        HStack(spacing: 10) {
-            Picker(L10n.string("stats.range.label"), selection: $model.selectedTimeRange) {
-                ForEach(StatsTimeRange.allCases, id: \.self) { range in
-                    Text(range.title).tag(range)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .fixedSize(horizontal: true, vertical: false)
-
-            Spacer(minLength: 8)
-
-            Picker(
-                L10n.string("stats.filter.workspace"),
-                selection: Binding(
-                    get: { model.selectedWorkspace ?? "" },
-                    set: { value in
-                        model.selectedWorkspace = value.isEmpty ? nil : value
-                        Task { await model.reload() }
-                    }
-                )
-            ) {
-                Text(L10n.string("stats.filter.all_workspaces")).tag("")
-                ForEach(model.availableWorkspaces, id: \.self) { ws in
-                    Text(ws).tag(ws)
-                }
-            }
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(width: 132)
-            .accessibilityLabel(L10n.string("stats.filter.workspace"))
-
-            Picker(
-                L10n.string("stats.filter.host"),
-                selection: Binding(
-                    get: { model.selectedHost ?? "" },
-                    set: { value in
-                        model.selectedHost = value.isEmpty ? nil : value
-                        Task { await model.reload() }
-                    }
-                )
-            ) {
-                Text(L10n.string("stats.filter.all_hosts")).tag("")
-                ForEach(model.availableHosts, id: \.self) { host in
-                    Text(host).tag(host)
-                }
-            }
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(width: 112)
-            .accessibilityLabel(L10n.string("stats.filter.host"))
-
-            Button {
-                Task { await model.reload() }
-            } label: {
-                if model.isLoading {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13.5))
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(model.isLoading)
-            .help(L10n.string("action.reload"))
-            .accessibilityLabel(L10n.string("action.reload"))
-
-            Menu {
-                Button(L10n.string("stats.export.json")) { exportReport(.json) }
-                Button(L10n.string("stats.export.csv")) { exportReport(.csv) }
-                Button(L10n.string("stats.export.markdown")) { exportReport(.markdown) }
-            } label: {
-                Label(L10n.string("stats.export.menu"), systemImage: "square.and.arrow.up")
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .menuStyle(.borderedButton)
-            .controlSize(.small)
-            .disabled(model.report == nil || model.isLoading)
-            .accessibilityIdentifier("stats-export-menu")
-        }
-        .padding(.horizontal, 18)
-        .frame(height: 52)
     }
 
     private func exportErrorBanner(_ exportErr: String) -> some View {
@@ -452,76 +394,191 @@ public struct StatsView: View {
         }
     }
 
-    private func overviewKpiRow(_ metrics: StatsMetricsInfo) -> some View {
-        let passRate = StatsFormatter.firstPassRate(passed: metrics.verifyPassed, rework: metrics.verifyRework)
-        let totalTokens = StatsFormatter.totalTokens(metrics.tokens)
-        let cost = StatsFormatter.totalCost(metrics.cost)
-        let unitCost = StatsFormatter.costPerMillion(cost: cost, tokens: totalTokens)
+    // MARK: - KPI Presentation Builders
 
-        return HStack(alignment: .top, spacing: 12) {
-            kpiCard(
+    public static func overviewKpiItems(for metrics: StatsMetricsInfo) -> [StatsKpiItem] {
+        let passRate = StatsFormatter.firstPassRate(passed: metrics.verifyPassed, rework: metrics.verifyRework)
+        let passTone: StatsKpiTone = {
+            guard let passRate else { return .secondary }
+            return passRate >= 0.80 ? .success : .amber
+        }()
+        let totalTokens = StatsFormatter.totalTokens(metrics.tokens)
+        let tokenDetail: String = {
+            let inputStr = StatsFormatter.compactTokens(Double(metrics.tokens.input) ?? 0)
+            let outputStr = StatsFormatter.compactTokens(Double(metrics.tokens.output) ?? 0)
+            if let hitRate = metrics.cacheHitRate {
+                return L10n.format(
+                    "stats.kpi.token_counts_with_cache",
+                    StatsFormatter.formatPercent(hitRate),
+                    inputStr,
+                    outputStr
+                )
+            }
+            return L10n.format(
+                "stats.kpi.token_counts",
+                inputStr,
+                StatsFormatter.compactTokens(StatsFormatter.cachedTokens(metrics.tokens)),
+                outputStr
+            )
+        }()
+
+        let cost = StatsFormatter.totalCost(metrics.cost)
+        let fourthItem: StatsKpiItem
+        if let cost {
+            let unitCost = StatsFormatter.costPerMillion(cost: cost, tokens: totalTokens)
+            let costDetail: String = {
+                if let unitCost {
+                    return L10n.format(
+                        "stats.kpi.cost_detail",
+                        StatsFormatter.formatUSD(unitCost),
+                        StatsFormatter.formatDuration(metrics.medianDurationSec)
+                    )
+                }
+                return L10n.format(
+                    "stats.kpi.duration",
+                    StatsFormatter.formatDuration(metrics.medianDurationSec),
+                    StatsFormatter.formatDurationInt(metrics.p90DurationSec)
+                )
+            }()
+            fourthItem = StatsKpiItem(
+                id: "overview-cost",
+                title: L10n.string("stats.kpi.equivalent_cost"),
+                value: StatsFormatter.formatUSD(cost),
+                tone: .primary,
+                detail: costDetail,
+                tooltip: Self.costBreakdownTooltip(metrics.cost)
+            )
+        } else {
+            fourthItem = StatsKpiItem(
+                id: "overview-duration",
+                title: L10n.string("stats.kpi.median_duration"),
+                value: StatsFormatter.formatDuration(metrics.medianDurationSec),
+                tone: .primary,
+                detail: L10n.format("stats.kpi.p90_duration", StatsFormatter.formatDurationInt(metrics.p90DurationSec)),
+                tooltip: nil
+            )
+        }
+
+        return [
+            StatsKpiItem(
+                id: "overview-runs",
                 title: L10n.string("stats.kpi.runs"),
                 value: StatsFormatter.groupedInteger(metrics.totalRuns),
+                tone: .primary,
                 detail: L10n.format(
                     "stats.kpi.run_counts",
                     StatsFormatter.groupedInteger(metrics.deliveries),
                     StatsFormatter.groupedInteger(metrics.failures),
                     StatsFormatter.groupedInteger(metrics.envIssues)
                 )
-            ) {
-                badge(model.reportTimeRange.title, tint: .accentColor)
-            }
-            kpiCard(
+            ),
+            StatsKpiItem(
+                id: "overview-first-pass",
                 title: L10n.string("stats.kpi.first_pass"),
                 value: StatsFormatter.formatPercent(passRate),
+                tone: passTone,
                 detail: L10n.format(
                     "stats.kpi.quality_counts",
                     StatsFormatter.groupedInteger(metrics.verifyPassed),
                     StatsFormatter.groupedInteger(metrics.verifyRework),
                     StatsFormatter.formatPercent(metrics.techBugReworkRate)
                 )
-            ) {
-                if let passRate {
-                    badge(
-                        passRate >= 0.8 ? L10n.string("stats.quality.steady") : L10n.string("stats.quality.review"),
-                        tint: rateColor(1 - passRate, threshold: 0.2)
-                    )
-                }
-            }
-            kpiCard(
+            ),
+            StatsKpiItem(
+                id: "overview-tokens",
                 title: L10n.string("stats.metric.tokens"),
                 value: StatsFormatter.compactTokens(totalTokens),
-                detail: L10n.format(
-                    "stats.kpi.token_counts",
-                    StatsFormatter.compactTokens(Double(metrics.tokens.input) ?? 0),
-                    StatsFormatter.compactTokens(StatsFormatter.cachedTokens(metrics.tokens)),
-                    StatsFormatter.compactTokens(Double(metrics.tokens.output) ?? 0)
-                )
-            ) {
-                if let hitRate = metrics.cacheHitRate {
-                    badge(
-                        L10n.format("stats.kpi.cache_hit", StatsFormatter.formatPercent(hitRate)),
-                        tint: ChromePalette.success(dark: dark)
-                    )
-                }
-            }
-            .help(L10n.format("stats.kpi.reasoning", StatsFormatter.compactTokens(Double(metrics.tokens.reasoning) ?? 0)))
+                tone: .primary,
+                detail: tokenDetail,
+                tooltip: L10n.format("stats.kpi.reasoning", StatsFormatter.compactTokens(Double(metrics.tokens.reasoning) ?? 0))
+            ),
+            fourthItem,
+        ]
+    }
 
-            kpiCard(
-                title: L10n.string("stats.kpi.equivalent_cost"),
-                value: StatsFormatter.formatUSD(cost),
+    public static func qualityKpiItems(for summary: StatsQualitySummary) -> [StatsKpiItem] {
+        let firstStartTone: StatsKpiTone = {
+            guard let rate = summary.briefFirstStartRate else { return .secondary }
+            return rate >= 0.85 ? .success : .amber
+        }()
+        let techReworkTone: StatsKpiTone = {
+            guard let rate = summary.techBugReworkRate else { return .secondary }
+            return rate < 0.15 ? .success : .amber
+        }()
+        return [
+            StatsKpiItem(
+                id: "quality-first-start",
+                title: L10n.string("stats.kpi.brief_first_start"),
+                value: StatsFormatter.formatPercent(summary.briefFirstStartRate),
+                tone: firstStartTone,
                 detail: L10n.format(
-                    "stats.kpi.duration",
-                    StatsFormatter.formatDuration(metrics.medianDurationSec),
-                    StatsFormatter.formatDurationInt(metrics.p90DurationSec)
+                    "stats.kpi.brief_first_start_detail",
+                    StatsFormatter.groupedInteger(UInt64(summary.deliveredCount)),
+                    StatsFormatter.groupedInteger(UInt64(summary.gapBlockedCount))
                 )
-            ) {
-                if let unitCost {
-                    badge(L10n.format("stats.kpi.cost_per_million", StatsFormatter.formatUSD(unitCost)))
-                }
-            }
-            .help(costBreakdownTooltip(metrics.cost))
-        }
+            ),
+            StatsKpiItem(
+                id: "quality-intercept",
+                title: L10n.string("stats.kpi.verify_intercept"),
+                value: StatsFormatter.formatPercent(summary.verifyInterceptRate),
+                tone: .primary,
+                detail: L10n.format(
+                    "stats.kpi.verify_intercept_detail",
+                    StatsFormatter.groupedInteger(summary.verifyPassedCount),
+                    StatsFormatter.groupedInteger(summary.verifyReworkCount)
+                )
+            ),
+            StatsKpiItem(
+                id: "quality-tech-rework",
+                title: L10n.string("stats.metric.tech_bug_rate"),
+                value: StatsFormatter.formatPercent(summary.techBugReworkRate),
+                tone: techReworkTone,
+                detail: L10n.format(
+                    "stats.kpi.tech_rework_detail",
+                    StatsFormatter.groupedInteger(summary.techBugCount),
+                    StatsFormatter.groupedInteger(summary.specReworkCount)
+                )
+            ),
+        ]
+    }
+
+    public static func rhythmKpiItems(for rhythm: StatsRhythmSummary) -> [StatsKpiItem] {
+        [
+            StatsKpiItem(
+                id: "rhythm-active-days",
+                title: L10n.string("stats.kpi.active_days"),
+                value: L10n.format("stats.rhythm.days_value", StatsFormatter.groupedInteger(UInt64(rhythm.activeDays))),
+                tone: .primary,
+                detail: L10n.format("stats.rhythm.total_runs_detail", StatsFormatter.groupedInteger(UInt64(rhythm.parsedRunCount)))
+            ),
+            StatsKpiItem(
+                id: "rhythm-streak",
+                title: L10n.string("stats.kpi.longest_streak"),
+                value: L10n.format("stats.rhythm.days_value", StatsFormatter.groupedInteger(UInt64(rhythm.longestStreakDays))),
+                tone: .primary,
+                detail: L10n.string("stats.rhythm.streak_detail")
+            ),
+            StatsKpiItem(
+                id: "rhythm-peak",
+                title: L10n.string("stats.kpi.peak_day"),
+                value: rhythm.peakDay.map {
+                    L10n.format("stats.rhythm.runs_value", StatsFormatter.groupedInteger(UInt64($0.runCount)))
+                } ?? L10n.string("stats.unavailable"),
+                tone: .primary,
+                detail: rhythm.peakDay?.dateKey ?? L10n.string("stats.unavailable")
+            ),
+            StatsKpiItem(
+                id: "rhythm-night",
+                title: L10n.string("stats.kpi.night_share"),
+                value: StatsFormatter.formatPercent(rhythm.nightShare),
+                tone: .primary,
+                detail: L10n.format("stats.rhythm.night_window", StatsFormatter.groupedInteger(UInt64(rhythm.nightRunCount)))
+            ),
+        ]
+    }
+
+    private func overviewKpiRow(_ metrics: StatsMetricsInfo) -> some View {
+        kpiStrip(Self.overviewKpiItems(for: metrics))
     }
 
     private func tokenCompositionCard(_ slices: [StatsTokenCompositionSlice]) -> some View {
@@ -532,7 +589,7 @@ public struct StatsView: View {
             if nonZero.isEmpty {
                 emptyChartPlaceholder
             } else {
-                HStack(alignment: .center, spacing: 16) {
+                HStack(alignment: .center, spacing: 14) {
                     Chart(nonZero) { slice in
                         SectorMark(
                             angle: .value(
@@ -546,11 +603,11 @@ public struct StatsView: View {
                         .foregroundStyle(slice.kind.color(dark: dark))
                     }
                     .chartLegend(.hidden)
-                    .frame(width: 148, height: 148)
+                    .frame(width: 118, height: 118)
 
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(slices) { slice in
-                            HStack(spacing: 8) {
+                            HStack(spacing: 6) {
                                 Circle()
                                     .fill(slice.kind.color(dark: dark))
                                     .frame(width: 7, height: 7)
@@ -562,11 +619,15 @@ public struct StatsView: View {
                                 Text(StatsFormatter.compactTokens(slice.tokens))
                                     .font(.system(size: 11.5, weight: .medium))
                                     .monospacedDigit()
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                 Text(StatsFormatter.formatPercent(slice.share))
                                     .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
-                                    .frame(width: 44, alignment: .trailing)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(width: 40, alignment: .trailing)
                             }
                         }
                     }
@@ -584,54 +645,79 @@ public struct StatsView: View {
                 emptyChartPlaceholder
             } else {
                 VStack(alignment: .leading, spacing: 12) {
-                    Chart(slices) { slice in
-                        BarMark(
-                            x: .value(L10n.string("stats.column.runs"), slice.runCount),
-                            y: .value(L10n.string("stats.column.group"), slice.role.title)
-                        )
-                        .cornerRadius(4)
-                        .foregroundStyle(slice.role.color(dark: dark))
-                        .annotation(position: .trailing, alignment: .leading, spacing: 6) {
-                            Text(StatsFormatter.formatPercent(slice.runShare))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
+                    HStack(spacing: 6) {
+                        Spacer(minLength: 0)
+                        Text(L10n.string("stats.column.run_share"))
+                            .frame(width: 88, alignment: .trailing)
+                        Text(L10n.string("stats.column.token_share"))
+                            .frame(width: 94, alignment: .trailing)
                     }
-                    .chartXAxis(.hidden)
-                    .chartYAxis {
-                        AxisMarks { _ in
-                            AxisValueLabel()
-                                .font(.system(size: 11.5))
-                        }
-                    }
-                    .chartXScale(domain: 0...Double(max(totalRuns, 1)) * 1.28)
-                    .frame(height: 98)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
-                    VStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 13) {
                         ForEach(slices) { slice in
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(slice.role.color(dark: dark))
-                                    .frame(width: 7, height: 7)
-                                Text(slice.role.title)
-                                    .font(.system(size: 11.5))
-                                Spacer(minLength: 4)
-                                Text(L10n.format(
-                                    "stats.role.detail",
-                                    StatsFormatter.groupedInteger(UInt64(slice.runCount)),
-                                    StatsFormatter.compactTokens(slice.tokens)
-                                ))
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                                Text(StatsFormatter.formatPercent(slice.tokenShare))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .monospacedDigit()
-                                    .frame(width: 44, alignment: .trailing)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(slice.role.color(dark: dark))
+                                        .frame(width: 7, height: 7)
+                                    Text(slice.role.title)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    HStack(spacing: 4) {
+                                        Text(StatsFormatter.groupedInteger(UInt64(slice.runCount)))
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        Text(StatsFormatter.formatPercent(slice.runShare))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .frame(width: 40, alignment: .trailing)
+                                    }
+                                    .frame(width: 88, alignment: .trailing)
+                                    HStack(spacing: 4) {
+                                        Text(StatsFormatter.compactTokens(slice.tokens))
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        Text(StatsFormatter.formatPercent(slice.tokenShare))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .frame(width: 40, alignment: .trailing)
+                                    }
+                                    .frame(width: 94, alignment: .trailing)
+                                }
+
+                                ProgressView(value: min(max(slice.runShare, 0), 1))
+                                    .progressViewStyle(StatsProgressStyle(
+                                        tint: slice.role.color(dark: dark),
+                                        track: ChromePalette.inputSlot(
+                                            dark: dark,
+                                            increasedContrast: increasedContrast,
+                                            reduceTransparency: reduceTransparency
+                                        )
+                                    ))
+                                    .accessibilityLabel(slice.role.title)
+                                    .accessibilityValue(StatsFormatter.formatPercent(slice.runShare))
                             }
+                            .accessibilityIdentifier("stats-role-row-\(slice.role.rawValue)")
                         }
                     }
+                    Spacer(minLength: 0)
                 }
                 .frame(minHeight: 158)
             }
@@ -1000,7 +1086,7 @@ public struct StatsView: View {
                 }
                 Text(StatsFormatter.formatUSD(totalCost))
             }
-            .help(costBreakdownTooltip(metrics.cost)),
+            .help(Self.costBreakdownTooltip(metrics.cost)),
             duration: Text(StatsFormatter.formatDuration(metrics.meanDurationSec))
         )
         .font(.system(size: 11.5))
@@ -1039,51 +1125,7 @@ public struct StatsView: View {
         let matrix = StatsAnalytics.efficiencyMatrix(from: report)
 
         return VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 12) {
-                kpiCard(
-                    title: L10n.string("stats.kpi.brief_first_start"),
-                    value: StatsFormatter.formatPercent(summary.briefFirstStartRate),
-                    detail: L10n.format(
-                        "stats.kpi.brief_first_start_detail",
-                        StatsFormatter.groupedInteger(UInt64(summary.deliveredCount)),
-                        StatsFormatter.groupedInteger(UInt64(summary.gapBlockedCount))
-                    )
-                ) {
-                    if let rate = summary.briefFirstStartRate {
-                        badge(
-                            rate >= 0.85 ? L10n.string("stats.quality.steady") : L10n.string("stats.quality.review"),
-                            tint: rateColor(1 - rate, threshold: 0.15)
-                        )
-                    }
-                }
-                kpiCard(
-                    title: L10n.string("stats.kpi.verify_intercept"),
-                    value: StatsFormatter.formatPercent(summary.verifyInterceptRate),
-                    detail: L10n.format(
-                        "stats.kpi.verify_intercept_detail",
-                        StatsFormatter.groupedInteger(summary.verifyPassedCount),
-                        StatsFormatter.groupedInteger(summary.verifyReworkCount)
-                    )
-                ) {
-                    EmptyView()
-                }
-                kpiCard(
-                    title: L10n.string("stats.metric.tech_bug_rate"),
-                    value: StatsFormatter.formatPercent(summary.techBugReworkRate),
-                    detail: L10n.format(
-                        "stats.kpi.tech_rework_detail",
-                        StatsFormatter.groupedInteger(summary.techBugCount),
-                        StatsFormatter.groupedInteger(summary.specReworkCount)
-                    )
-                ) {
-                    if let rate = summary.techBugReworkRate {
-                        badge(
-                            rate < 0.15 ? L10n.string("stats.quality.steady") : L10n.string("stats.quality.review"),
-                            tint: rateColor(rate, threshold: 0.15)
-                        )
-                    }
-                }
-            }
+            kpiStrip(Self.qualityKpiItems(for: summary))
 
             HStack(alignment: .top, spacing: 14) {
                 l3AttributionChartCard(matrix.points)
@@ -1339,38 +1381,7 @@ public struct StatsView: View {
         let hosts = StatsAnalytics.hostDistribution(from: report.runs)
 
         return VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 12) {
-                kpiCard(
-                    title: L10n.string("stats.kpi.active_days"),
-                    value: L10n.format("stats.rhythm.days_value", StatsFormatter.groupedInteger(UInt64(rhythm.activeDays))),
-                    detail: L10n.format("stats.rhythm.total_runs_detail", StatsFormatter.groupedInteger(UInt64(rhythm.parsedRunCount)))
-                ) {
-                    EmptyView()
-                }
-                kpiCard(
-                    title: L10n.string("stats.kpi.longest_streak"),
-                    value: L10n.format("stats.rhythm.days_value", StatsFormatter.groupedInteger(UInt64(rhythm.longestStreakDays))),
-                    detail: L10n.string("stats.rhythm.streak_detail")
-                ) {
-                    EmptyView()
-                }
-                kpiCard(
-                    title: L10n.string("stats.kpi.peak_day"),
-                    value: rhythm.peakDay.map {
-                        L10n.format("stats.rhythm.runs_value", StatsFormatter.groupedInteger(UInt64($0.runCount)))
-                    } ?? L10n.string("stats.unavailable"),
-                    detail: rhythm.peakDay?.dateKey ?? L10n.string("stats.unavailable")
-                ) {
-                    EmptyView()
-                }
-                kpiCard(
-                    title: L10n.string("stats.kpi.night_share"),
-                    value: StatsFormatter.formatPercent(rhythm.nightShare),
-                    detail: L10n.format("stats.rhythm.night_window", StatsFormatter.groupedInteger(UInt64(rhythm.nightRunCount)))
-                ) {
-                    EmptyView()
-                }
-            }
+            kpiStrip(Self.rhythmKpiItems(for: rhythm))
 
             HStack(alignment: .top, spacing: 14) {
                 hourlyActivityCard(rhythm.hourly, hasData: rhythm.parsedRunCount > 0)
@@ -1752,40 +1763,65 @@ public struct StatsView: View {
 
     // MARK: - Shared UI Components
 
-    private func kpiCard(
-        title: String,
-        value: String,
-        detail: String,
-        @ViewBuilder badge: () -> some View
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                badge()
+    private func kpiStrip(_ items: [StatsKpiItem]) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                if index > 0 {
+                    Rectangle()
+                        .fill(ChromePalette.subtleDivider(
+                            dark: dark,
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
+                        ))
+                        .frame(width: hairline)
+                        .padding(.vertical, 6)
+                }
+                kpiColumn(
+                    item,
+                    isFirst: index == 0,
+                    isLast: index == items.count - 1
+                )
             }
-            .frame(height: 19)
-            Text(value)
-                .font(.system(size: 24, weight: .semibold))
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, 2)
+        .accessibilityIdentifier("stats-kpi-strip")
+    }
+
+    private func kpiColumn(_ item: StatsKpiItem, isFirst: Bool, isLast: Bool) -> some View {
+        let content = VStack(alignment: .leading, spacing: 5) {
+            Text(item.title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(item.value)
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(item.tone.color(dark: dark))
                 .monospacedDigit()
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            Text(detail)
-                .font(.system(size: 10.5))
+                .minimumScaleFactor(0.72)
+            Text(item.detail)
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
                 .lineLimit(2)
                 .minimumScaleFactor(0.85)
-                .frame(height: 28, alignment: .topLeading)
-                .help(detail)
+                .frame(minHeight: 26, alignment: .topLeading)
         }
-        .padding(12)
+        .padding(.leading, isFirst ? 2 : 16)
+        .padding(.trailing, isLast ? 2 : 16)
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground)
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("stats-kpi-\(item.id)")
+
+        return Group {
+            if let tooltip = item.tooltip {
+                content.help(tooltip)
+            } else {
+                content.help(item.detail)
+            }
+        }
     }
 
     private func chartCard<Content: View>(
@@ -1895,7 +1931,7 @@ public struct StatsView: View {
         return formattedModel
     }
 
-    private func costBreakdownTooltip(_ cost: StatsCostTotalsInfo) -> String {
+    private static func costBreakdownTooltip(_ cost: StatsCostTotalsInfo) -> String {
         switch StatsFormatter.costSource(cost) {
         case .none:
             return L10n.string("stats.unavailable")
@@ -1994,17 +2030,6 @@ public struct StatsView: View {
         VStack(spacing: 0, content: content)
             .clipShape(RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous))
             .background(cardBackground)
-    }
-
-    private func exportReport(_ format: StatsFormat) {
-        let panel = NSSavePanel()
-        panel.title = L10n.string("stats.export.title")
-        panel.nameFieldStringValue = StatsFormatter.defaultExportFilename(for: format)
-        guard panel.runModal() == .OK, let destination = panel.url else { return }
-
-        Task {
-            _ = await model.exportReport(format: format, to: destination)
-        }
     }
 }
 

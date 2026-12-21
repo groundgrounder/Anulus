@@ -3,24 +3,43 @@ import AppKit
 import SwiftUI
 
 /// Owns the native non-modal independent Run Statistics `NSWindow` for an `AppStore`.
-/// Reuses and focuses a single resizable window across repeated Statistics-menu / `⌥⌘1`–`⌥⌘5` invocations,
-/// switches the active dashboard section when requested, triggers a fresh reload on refocus for live stores,
-/// honors `InspectionWindowPolicy` so background tests and captures never steal focus, and pairs
-/// `ChromeFocusGuard(mode: .settings)` so opening the window never leaves a focus ring on header controls.
+/// Directly hosts `StatsSplitViewController` as `window.contentViewController` with a unified
+/// AppKit toolbar (`StatsToolbarController`), full-height Liquid Glass sidebar, responsive
+/// `window.title`, unified toolbar minimum-size compensation, and a single `ChromeFocusGuard`.
 @MainActor
 public final class StatsWindowController: NSObject, NSWindowDelegate {
     public nonisolated static let defaultSize = NSSize(width: 1040, height: 720)
     public nonisolated static let minimumSize = NSSize(width: 840, height: 560)
 
     public private(set) var window: NSWindow?
-    public private(set) var activeStore: StatsStore?
+    public private(set) var splitController: StatsSplitViewController?
+    public private(set) var focusGuard: ChromeFocusGuard?
 
-    private var hostingController: NSHostingController<AnyView>?
-    private var focusGuard: ChromeFocusGuard?
-    private var colorSchemePreference: AppColorSchemePreference = .system
-    private var increasedContrastOverride: Bool = false
-    private var reduceTransparencyOverride: Bool = false
+    public var activeStore: StatsStore? {
+        windowState.store
+    }
+
+    public var toolbarController: StatsToolbarController? {
+        splitController?.toolbarController
+    }
+
+    private let windowState = StatsWindowState()
     private var isClosingProgrammatically = false
+    private var lastSweptSection: StatsSection?
+
+    private lazy var bridge = ObservationBridge(
+        read: { [weak self] in
+            guard let self else { return }
+            _ = windowState.store
+            _ = windowState.colorScheme
+            _ = windowState.increasedContrastOverride
+            _ = windowState.reduceTransparencyOverride
+            splitController?.toolbarController.observeContent()
+        },
+        sync: { [weak self] in
+            self?.refreshWindowState()
+        }
+    )
 
     public var isVisible: Bool {
         window?.isVisible == true && activeStore != nil
@@ -31,67 +50,88 @@ public final class StatsWindowController: NSObject, NSWindowDelegate {
         autoLoad: Bool,
         colorScheme: AppColorSchemePreference,
         increasedContrastOverride: Bool = false,
-        reduceTransparencyOverride: Bool = false
+        reduceTransparencyOverride: Bool = false,
+        customWindow: NSWindow? = nil
     ) {
-        self.colorSchemePreference = colorScheme
-        self.increasedContrastOverride = increasedContrastOverride
-        self.reduceTransparencyOverride = reduceTransparencyOverride
+        windowState.colorScheme = colorScheme
+        windowState.increasedContrastOverride = increasedContrastOverride
+        windowState.reduceTransparencyOverride = reduceTransparencyOverride
 
-        let previousStore = activeStore
+        let previousStore = windowState.store
         if previousStore !== store {
             previousStore?.teardown()
-            activeStore = store
+            windowState.store = store
         }
 
-        let rootView = makeRootView(store: store, autoLoad: autoLoad)
-        if let existingWindow = window, let hostingController {
-            hostingController.rootView = rootView
+        if let existingWindow = window {
+            syncWindowTitle(on: existingWindow)
             applyAppearance(to: existingWindow, preference: colorScheme)
-            existingWindow.title = L10n.string("stats.title")
+            splitController?.toolbarController.syncItems()
             InspectionWindowPolicy.prepareWindow(existingWindow)
             InspectionWindowPolicy.present(existingWindow)
             existingWindow.makeFirstResponder(nil)
             focusGuard?.sweepIfNeeded()
+            bridge.request()
+            if autoLoad {
+                Task { [weak store] in
+                    await store?.reload()
+                }
+            }
             return
         }
 
-        let hosting = NSHostingController(rootView: rootView)
-        hosting.sizingOptions = []
-
+        let split = StatsSplitViewController(state: windowState)
         let contentRect = NSRect(origin: .zero, size: Self.defaultSize)
-        let statsWindow = NSWindow(
+        let statsWindow = customWindow ?? NSWindow(
             contentRect: contentRect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        statsWindow.title = L10n.string("stats.title")
-        statsWindow.titleVisibility = .visible
-        statsWindow.titlebarAppearsTransparent = false
+        statsWindow.styleMask.insert([.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
         statsWindow.isReleasedWhenClosed = false
         statsWindow.isRestorable = false
+        statsWindow.titleVisibility = .visible
+        statsWindow.titlebarAppearsTransparent = false
+        statsWindow.titlebarSeparatorStyle = .none
+        statsWindow.toolbarStyle = .unified
+        statsWindow.isMovableByWindowBackground = false
         statsWindow.initialFirstResponder = nil
-        statsWindow.delegate = self
-        statsWindow.contentViewController = hosting
-        statsWindow.setContentSize(contentRect.size)
-        statsWindow.minSize = Self.minimumSize
-        statsWindow.center()
         statsWindow.identifier = NSUserInterfaceItemIdentifier("anulus-stats-window")
         statsWindow.setAccessibilityIdentifier("anulus-stats-window")
+        syncWindowTitle(on: statsWindow)
 
         applyAppearance(to: statsWindow, preference: colorScheme)
         InspectionWindowPolicy.prepareWindow(statsWindow)
         if NSApplication.shared.activationPolicy() == .prohibited {
             statsWindow.ignoresMouseEvents = true
         }
+        statsWindow.setContentSize(Self.defaultSize)
+        statsWindow.center()
+
+        let frame = statsWindow.frame
+        split.view.frame = NSRect(origin: .zero, size: frame.size)
+        statsWindow.contentViewController = split
+        split.toolbarController.attach(to: statsWindow)
+        statsWindow.setFrame(frame, display: false)
+        statsWindow.delegate = self
 
         self.window = statsWindow
-        self.hostingController = hosting
+        self.splitController = split
         self.focusGuard = ChromeFocusGuard(window: statsWindow, mode: .settings)
+        self.lastSweptSection = store.selectedSection
+        updateMinimumFrameSize()
 
         InspectionWindowPolicy.present(statsWindow)
         statsWindow.makeFirstResponder(nil)
         focusGuard?.sweepIfNeeded()
+        bridge.request()
+
+        if autoLoad {
+            Task { [weak store] in
+                await store?.reload()
+            }
+        }
     }
 
     /// Brings an already-open Statistics window to focus, optionally switches section, and optionally triggers a refresh.
@@ -103,27 +143,24 @@ public final class StatsWindowController: NSObject, NSWindowDelegate {
         triggerReload: Bool = true
     ) {
         if let section {
-            activeStore?.selectedSection = section
+            windowState.store?.selectedSection = section
         }
-        let appearanceChanged = colorSchemePreference != colorScheme
-            || (increasedContrastOverride != nil && increasedContrastOverride != self.increasedContrastOverride)
-            || (reduceTransparencyOverride != nil && reduceTransparencyOverride != self.reduceTransparencyOverride)
-        self.colorSchemePreference = colorScheme
+        windowState.colorScheme = colorScheme
         if let increasedContrastOverride {
-            self.increasedContrastOverride = increasedContrastOverride
+            windowState.increasedContrastOverride = increasedContrastOverride
         }
         if let reduceTransparencyOverride {
-            self.reduceTransparencyOverride = reduceTransparencyOverride
+            windowState.reduceTransparencyOverride = reduceTransparencyOverride
         }
         guard let window else { return }
+        syncWindowTitle(on: window)
         applyAppearance(to: window, preference: colorScheme)
-        if appearanceChanged, let activeStore, let hostingController {
-            hostingController.rootView = makeRootView(store: activeStore, autoLoad: false)
-        }
+        splitController?.toolbarController.syncItems()
         InspectionWindowPolicy.prepareWindow(window)
         InspectionWindowPolicy.present(window)
         window.makeFirstResponder(nil)
         focusGuard?.sweepIfNeeded()
+        bridge.request()
         if triggerReload, let activeStore {
             Task { [weak activeStore] in
                 await activeStore?.reload()
@@ -136,17 +173,26 @@ public final class StatsWindowController: NSObject, NSWindowDelegate {
         increasedContrastOverride: Bool? = nil,
         reduceTransparencyOverride: Bool? = nil
     ) {
-        self.colorSchemePreference = preference
+        windowState.colorScheme = preference
         if let increasedContrastOverride {
-            self.increasedContrastOverride = increasedContrastOverride
+            windowState.increasedContrastOverride = increasedContrastOverride
         }
         if let reduceTransparencyOverride {
-            self.reduceTransparencyOverride = reduceTransparencyOverride
+            windowState.reduceTransparencyOverride = reduceTransparencyOverride
         }
         guard let window else { return }
         applyAppearance(to: window, preference: preference)
-        if let activeStore, let hostingController {
-            hostingController.rootView = makeRootView(store: activeStore, autoLoad: false)
+    }
+
+    public func updateMinimumFrameSize() {
+        guard let window else { return }
+        let target = Self.minimumSize
+        guard window.minSize != target else { return }
+        window.minSize = target
+        // Unified toolbars can add bar height into minSize on read-back; compensate by the delta.
+        let extraHeight = window.minSize.height - target.height
+        if extraHeight > 0 {
+            window.minSize = NSSize(width: target.width, height: target.height - extraHeight)
         }
     }
 
@@ -154,8 +200,8 @@ public final class StatsWindowController: NSObject, NSWindowDelegate {
         if let expectedStore, activeStore !== expectedStore {
             return
         }
-        let closingStore = activeStore
-        activeStore = nil
+        let closingStore = windowState.store
+        windowState.store = nil
         closingStore?.teardown()
         guard let window else { return }
         isClosingProgrammatically = true
@@ -167,43 +213,49 @@ public final class StatsWindowController: NSObject, NSWindowDelegate {
     public func teardown() {
         close(matching: nil)
         focusGuard = nil
-        hostingController = nil
+        splitController = nil
         window?.delegate = nil
         window = nil
     }
 
     // MARK: - NSWindowDelegate
 
+    public func windowDidResize(_ notification: Notification) {
+        guard let window else { return }
+        splitController?.toolbarController.updateAdaptiveWidths(forWindowWidth: window.frame.width)
+    }
+
     public func windowWillClose(_ notification: Notification) {
         guard !isClosingProgrammatically else { return }
-        let closing = activeStore
-        activeStore = nil
+        let closing = windowState.store
+        windowState.store = nil
         closing?.teardown()
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Reactive Synchronization
 
-    private func makeRootView(store: StatsStore, autoLoad: Bool) -> AnyView {
-        let swiftUIScheme: ColorScheme? = {
-            switch colorSchemePreference {
-            case .system: return nil
-            case .light: return .light
-            case .dark: return .dark
-            }
-        }()
-        return AnyView(
-            StatsView(
-                model: store,
-                autoLoad: autoLoad
-            )
-            .preferredColorScheme(swiftUIScheme)
-            .environment(\.anulusIncreasedContrastOverride, increasedContrastOverride)
-            .environment(\.anulusReduceTransparencyOverride, reduceTransparencyOverride)
-        )
+    private func refreshWindowState() {
+        guard let window else { return }
+        syncWindowTitle(on: window)
+        applyAppearance(to: window, preference: windowState.colorScheme)
+        splitController?.toolbarController.syncItems()
+
+        let currentSection = windowState.store?.selectedSection
+        if currentSection != lastSweptSection {
+            lastSweptSection = currentSection
+            focusGuard?.sweepIfNeeded()
+        }
+    }
+
+    private func syncWindowTitle(on window: NSWindow) {
+        let nextTitle = windowState.store?.selectedSection.title ?? L10n.string("stats.title")
+        if window.title != nextTitle {
+            window.title = nextTitle
+        }
     }
 
     private func applyAppearance(to window: NSWindow, preference: AppColorSchemePreference) {
-        if increasedContrastOverride {
+        if windowState.increasedContrastOverride {
             window.appearance = NSAppearance(
                 named: preference == .dark
                     ? .accessibilityHighContrastDarkAqua

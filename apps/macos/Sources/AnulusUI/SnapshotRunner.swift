@@ -87,6 +87,10 @@ public enum SnapshotRunner {
             )
             store.openSettingsWindow(seeded: seeded)
             defer { store.closeSettingsWindow() }
+            if let explicitSize = store.launchOptions.windowSize,
+               let settingsWindow = store.settingsWindow {
+                settingsWindow.setContentSize(explicitSize)
+            }
             try await Task.sleep(for: .milliseconds(650))
             guard let settingsWindow = store.settingsWindow else {
                 throw CocoaError(.fileWriteUnknown)

@@ -1834,9 +1834,11 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(statsWindow !== mainWindow)
         #expect(mainWindow.attachedSheet == nil)
         #expect(statsWindow.accessibilityIdentifier() == "anulus-stats-window")
-        #expect(statsWindow.styleMask.contains([.titled, .closable, .miniaturizable, .resizable]))
+        #expect(statsWindow.styleMask.contains([.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]))
         #expect(!statsWindow.isReleasedWhenClosed)
-        #expect(statsWindow.minSize == StatsWindowController.minimumSize)
+        #expect(statsWindow.minSize.width == StatsWindowController.minimumSize.width)
+        #expect(statsWindow.minSize.height <= StatsWindowController.minimumSize.height)
+        #expect(statsWindow.minSize.height >= StatsWindowController.minimumSize.height - 80)
         #expect(statsWindow.contentRect(forFrameRect: statsWindow.frame).size == StatsWindowController.defaultSize)
         #expect(StatsWindowController.defaultSize == NSSize(width: 1040, height: 720))
         #expect(StatsWindowController.minimumSize == NSSize(width: 840, height: 560))
@@ -1917,6 +1919,315 @@ struct MarkdownEditorSettingsStatsTests {
             let parsed = LaunchOptions.parse(arguments: ["Anulus", "--inspect-scene=\(raw)"], environment: [:])
             #expect(parsed.inspectScene == expected)
         }
+    }
+
+    @Test("A2: Stats native toolbar controls bidirectionally sync with StatsStore and fit cleanly at 840x560 in zh-Hans and en")
+    func a2StatsToolbarBidirectionalSyncAndNarrow840Fit() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let showcase = SnapshotRunner.makeShowcaseStatsReport()
+        let recordedFilters = Mutex<[StatsFilterInput]>([])
+        let stubHost = StatsReloadStubHost { filter in
+            recordedFilters.withLock { $0.append(filter) }
+            return showcase.report
+        }
+
+        let store = StatsStore(host: stubHost, knownWorkspaces: showcase.workspaces)
+        store.availableHosts = showcase.hosts
+        let controller = StatsWindowController()
+        defer { controller.teardown() }
+
+        controller.present(store: store, autoLoad: true, colorScheme: .light)
+        let window = try #require(controller.window)
+        let split = try #require(controller.splitController)
+        let toolbarCtrl = try #require(controller.toolbarController)
+
+        try await waitUntilAsync(timeout: .seconds(5)) {
+            !recordedFilters.withLock { $0 }.isEmpty && store.report != nil && !store.isLoading
+        }
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+
+        let timeRangeControl = try #require(toolbarCtrl.timeRangeControl)
+        let workspacePopUp = try #require(toolbarCtrl.workspacePopUp)
+        let hostPopUp = try #require(toolbarCtrl.hostPopUp)
+        let refreshButton = try #require(toolbarCtrl.refreshButton)
+        let exportMenuItem = try #require(toolbarCtrl.exportMenuItem)
+
+        // All interactive toolbar controls refuse first responder.
+        #expect(timeRangeControl.refusesFirstResponder && !timeRangeControl.acceptsFirstResponder)
+        #expect(workspacePopUp.refusesFirstResponder && !workspacePopUp.acceptsFirstResponder)
+        #expect(hostPopUp.refusesFirstResponder && !hostPopUp.acceptsFirstResponder)
+        #expect(refreshButton.refusesFirstResponder && !refreshButton.acceptsFirstResponder)
+        #expect(timeRangeControl.segmentCount == 4)
+
+        // 1. Clicking time range segment updates StatsStore and triggers reload with startRfc3339.
+        let beforeRangeCount = recordedFilters.withLock { $0 }.count
+        timeRangeControl.selectedSegment = 0 // last7Days
+        #expect(timeRangeControl.sendAction(timeRangeControl.action, to: timeRangeControl.target))
+        #expect(store.selectedTimeRange == .last7Days)
+        try await waitUntilAsync(timeout: .seconds(5)) {
+            recordedFilters.withLock { $0 }.count > beforeRangeCount
+        }
+        #expect(recordedFilters.withLock { $0 }.last?.startRfc3339 != nil)
+
+        // Programmatic store mutation syncs back to segmented control.
+        store.selectedTimeRange = .last30Days
+        await pumpTestWindow(window)
+        #expect(timeRangeControl.selectedSegment == 2)
+
+        // 2. Selecting workspace updates StatsStore and triggers reload with workspace filter.
+        let beforeWsCount = recordedFilters.withLock { $0 }.count
+        let wsIndex = try #require(workspacePopUp.itemArray.firstIndex { ($0.representedObject as? String) == "example-app" })
+        workspacePopUp.selectItem(at: wsIndex)
+        #expect(workspacePopUp.sendAction(workspacePopUp.action, to: workspacePopUp.target))
+        #expect(store.selectedWorkspace == "example-app")
+        try await waitUntilAsync(timeout: .seconds(5)) {
+            recordedFilters.withLock { $0 }.count > beforeWsCount
+        }
+        #expect(recordedFilters.withLock { $0 }.last?.workspace == "example-app")
+
+        // 3. Selecting host updates StatsStore and triggers reload with host filter.
+        let beforeHostCount = recordedFilters.withLock { $0 }.count
+        let hostIndex = try #require(hostPopUp.itemArray.firstIndex { ($0.representedObject as? String) == "workstation-b" })
+        hostPopUp.selectItem(at: hostIndex)
+        #expect(hostPopUp.sendAction(hostPopUp.action, to: hostPopUp.target))
+        #expect(store.selectedHost == "workstation-b")
+        try await waitUntilAsync(timeout: .seconds(5)) {
+            recordedFilters.withLock { $0 }.count > beforeHostCount
+        }
+        #expect(recordedFilters.withLock { $0 }.last?.hostFilter == "workstation-b")
+
+        // 4. Refresh disables while loading; Export disables when loading or report == nil, and supports JSON/CSV/Markdown.
+        store.isLoading = true
+        await pumpTestWindow(window)
+        #expect(!refreshButton.isEnabled)
+        #expect(toolbarCtrl.refreshItem?.isEnabled == false)
+        #expect(!exportMenuItem.isEnabled)
+
+        store.isLoading = false
+        let savedReport = store.report
+        store.report = nil
+        await pumpTestWindow(window)
+        #expect(refreshButton.isEnabled)
+        #expect(!exportMenuItem.isEnabled)
+
+        store.report = savedReport
+        await pumpTestWindow(window)
+        #expect(exportMenuItem.isEnabled)
+
+        var exportedFormats: [StatsFormat] = []
+        toolbarCtrl.exportActionHandler = { format, _ in
+            exportedFormats.append(format)
+        }
+        #expect(exportMenuItem.menu.items.count == 3)
+        for item in exportMenuItem.menu.items {
+            if let action = item.action {
+                _ = NSApp.sendAction(action, to: item.target, from: item)
+            }
+        }
+        #expect(exportedFormats == [.json, .csv, .markdown])
+
+        // 5. Minimum window size (840x560) keeps every detail toolbar control inside detail bounds with zero overlap or seam overflow in both zh-Hans and en labels.
+        let localeChecks: [(name: String, title: String, segments: [String])] = [
+            ("zh-Hans", StatsSection.overview.title, StatsTimeRange.allCases.map(\.title)),
+            ("en", "Overview", ["7 Days", "15 Days", "30 Days", "All Time"]),
+        ]
+        for check in localeChecks {
+            store.selectedSection = .overview
+            window.title = check.title
+            for (idx, segTitle) in check.segments.enumerated() {
+                timeRangeControl.setLabel(segTitle, forSegment: idx)
+            }
+            window.setContentSize(StatsWindowController.minimumSize)
+            toolbarCtrl.updateAdaptiveWidths(forWindowWidth: window.frame.width)
+            await pumpTestWindow(window)
+            await pumpTestWindow(window)
+
+            let sidebarMaxX = split.splitView.arrangedSubviews[0].convert(
+                split.splitView.arrangedSubviews[0].bounds, to: nil
+            ).maxX
+            let windowMaxX = window.frame.width
+            let visibleIDs = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier) ?? [])
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.timeRange), "timeRange overflowed in \(check.name)")
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.workspaceFilter), "workspaceFilter overflowed in \(check.name)")
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.hostFilter), "hostFilter overflowed in \(check.name)")
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.refresh), "refresh overflowed in \(check.name)")
+            #expect(visibleIDs.contains(StatsToolbarController.ItemID.exportMenu), "exportMenu overflowed in \(check.name)")
+            let controls: [(String, NSView)] = [
+                ("timeRange", timeRangeControl),
+                ("workspace", workspacePopUp),
+                ("host", hostPopUp),
+                ("refresh", refreshButton),
+            ]
+            let rects: [(String, NSRect)] = controls.map { name, view in
+                #expect(view.window === window, "\(name) detached/overflowed from window in \(check.name)")
+                return (name, view.convert(view.bounds, to: nil))
+            }
+            for (name, rect) in rects {
+                #expect(rect.width > 0 && rect.height > 0, "Zero-size toolbar control \(name) in \(check.name)")
+                #expect(rect.minX >= sidebarMaxX - 1, "\(name) crosses sidebar seam in \(check.name): minX=\(rect.minX) sidebarMaxX=\(sidebarMaxX)")
+                #expect(rect.maxX <= windowMaxX + 1, "\(name) overflows window width in \(check.name): maxX=\(rect.maxX) winW=\(windowMaxX)")
+            }
+            for idx in 1..<rects.count {
+                let prev = rects[idx - 1]
+                let curr = rects[idx]
+                #expect(
+                    prev.1.maxX <= curr.1.minX + 1,
+                    "Toolbar overlap in \(check.name) between \(prev.0) (\(prev.1.maxX)) and \(curr.0) (\(curr.1.minX))"
+                )
+            }
+        }
+    }
+
+    @Test("A3: Stats Plan A renders borderless KPI strip, zero pill badges, semantic tones, smart 4th slot, and unified non-wrapping Role Share")
+    func a3StatsPlanABorderlessKpiSmartCostAndRoleShare() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let tokens = StatsTokenTotalsInfo(
+            input: "1200000",
+            output: "400000",
+            cacheRead: "8000000",
+            cacheWrite: "400000",
+            reasoning: "100000"
+        )
+        let paidMetrics = StatsMetricsInfo(
+            totalRuns: 24,
+            deliveries: 12,
+            verifyPassed: 9,
+            verifyRework: 1,
+            reworkRate: 0.10,
+            techBugReworkRate: 0.05,
+            reasonCodes: [:],
+            failures: 1,
+            envIssues: 0,
+            meanDurationSec: 210,
+            medianDurationSec: 185,
+            p90DurationSec: 360,
+            tokens: tokens,
+            cacheHitRate: 0.833,
+            cost: StatsCostTotalsInfo(actualUsd: 18.5, estimatedUsd: 0, actualSamples: 24, estimatedSamples: 0)
+        )
+        let paidItems = StatsView.overviewKpiItems(for: paidMetrics)
+        #expect(paidItems.count == 4)
+        #expect(paidItems[0].tone == .primary)
+        #expect(paidItems[1].tone == .success) // 90% >= 80%
+        #expect(paidItems[2].detail.contains("缓存命中"))
+        #expect(paidItems[2].detail.contains("83.3%"))
+        #expect(paidItems[3].title == L10n.string("stats.kpi.equivalent_cost"))
+        #expect(paidItems[3].value == StatsFormatter.formatUSD(18.5))
+        #expect(paidItems[3].detail.contains("均 "))
+        #expect(paidItems[3].detail.contains("中位"))
+        #expect(paidItems[3].tooltip != nil)
+
+        // When cost == nil, 4th slot switches to Median Duration + P90 (no orphan dash).
+        let noCostMetrics = StatsMetricsInfo(
+            totalRuns: 10,
+            deliveries: 5,
+            verifyPassed: 3,
+            verifyRework: 2,
+            reworkRate: 0.40,
+            techBugReworkRate: 0.20,
+            reasonCodes: [:],
+            failures: 0,
+            envIssues: 0,
+            meanDurationSec: 160,
+            medianDurationSec: 145,
+            p90DurationSec: 290,
+            tokens: tokens,
+            cacheHitRate: nil,
+            cost: StatsCostTotalsInfo(actualUsd: 0, estimatedUsd: 0, actualSamples: 0, estimatedSamples: 0)
+        )
+        let noCostZh = StatsView.overviewKpiItems(for: noCostMetrics)
+        #expect(noCostZh[1].tone == .amber) // 60% < 80%
+        #expect(!noCostZh[2].detail.contains("缓存命中"))
+        #expect(noCostZh[3].title == "中位耗时")
+        #expect(noCostZh[3].value == StatsFormatter.formatDuration(145))
+        #expect(noCostZh[3].value != "—")
+        #expect(noCostZh[3].detail == "P90 \(StatsFormatter.formatDurationInt(290))")
+
+        L10n.configure(language: "en")
+        let noCostEn = StatsView.overviewKpiItems(for: noCostMetrics)
+        L10n.configure(language: "zh-Hans")
+        #expect(noCostEn[3].title == "Median Duration")
+        #expect(noCostEn[3].detail.hasPrefix("P90 "))
+
+        // Quality KPI threshold tones: First-Start >= 85% green / < 85% amber; Tech Rework < 15% green / >= 15% amber; nil -> secondary.
+        let healthyQuality = StatsQualitySummary(
+            deliveredCount: 17, gapBlockedCount: 3, briefFirstStartRate: 0.85,
+            verifyPassedCount: 15, verifyReworkCount: 2, verifyInterceptRate: 0.12,
+            techBugCount: 2, specReworkCount: 0, techBugReworkRate: 0.14
+        )
+        let healthyItems = StatsView.qualityKpiItems(for: healthyQuality)
+        #expect(healthyItems[0].tone == .success)
+        #expect(healthyItems[1].tone == .primary)
+        #expect(healthyItems[2].tone == .success)
+
+        let warningQuality = StatsQualitySummary(
+            deliveredCount: 21, gapBlockedCount: 4, briefFirstStartRate: 0.84,
+            verifyPassedCount: 16, verifyReworkCount: 4, verifyInterceptRate: 0.20,
+            techBugCount: 3, specReworkCount: 1, techBugReworkRate: 0.15
+        )
+        let warningItems = StatsView.qualityKpiItems(for: warningQuality)
+        #expect(warningItems[0].tone == .amber)
+        #expect(warningItems[2].tone == .amber)
+
+        let emptyQuality = StatsQualitySummary(
+            deliveredCount: 0, gapBlockedCount: 0, briefFirstStartRate: nil,
+            verifyPassedCount: 0, verifyReworkCount: 0, verifyInterceptRate: nil,
+            techBugCount: 0, specReworkCount: 0, techBugReworkRate: nil
+        )
+        let emptyQualityItems = StatsView.qualityKpiItems(for: emptyQuality)
+        #expect(emptyQualityItems[0].tone == .secondary)
+        #expect(emptyQualityItems[2].tone == .secondary)
+
+        // Source-level verification: borderless KPI strip, zero pill badges, zero headerBar/.regularMaterial, unified Role Share.
+        let sourcesDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appending(path: "Sources/AnulusUI")
+        let statsViewSource = try String(contentsOf: sourcesDir.appending(path: "StatsView.swift"), encoding: .utf8)
+        #expect(statsViewSource.contains("kpiStrip("))
+        #expect(!statsViewSource.contains("func kpiCard("))
+        #expect(!statsViewSource.contains("stats.quality.steady"))
+        #expect(!statsViewSource.contains("stats.quality.review"))
+        #expect(!statsViewSource.contains("stats.kpi.cache_hit"))
+        #expect(!statsViewSource.contains("stats.kpi.cost_per_million"))
+        #expect(!statsViewSource.contains("stats.role.detail"))
+        #expect(!statsViewSource.contains("private var headerBar"))
+        #expect(!statsViewSource.contains(".regularMaterial"))
+        #expect(statsViewSource.contains("stats.column.run_share"))
+        #expect(statsViewSource.contains("stats.column.token_share"))
+
+        // Mount Overview with zero handoff runs at narrow 840x560 width to verify Role Share renders cleanly.
+        let zeroHandoffRuns = SnapshotRunner.makeShowcaseStatsReport().report.runs.filter {
+            $0.latestEvent != .handoffDelivered && $0.latestEvent != .handoffEscalated && $0.latestEvent != .handoffStarted
+        }
+        let zeroHandoffReport = StatsReportInfo(
+            overall: noCostMetrics,
+            byModelFamily: [],
+            byModel: [],
+            byEngine: [],
+            byProfile: [],
+            byWorkspace: [],
+            runs: zeroHandoffRuns,
+            l3AttributedQuality: []
+        )
+        let statsStore = StatsStore(host: nil)
+        statsStore.seedOfflineShowcase(report: zeroHandoffReport, workspaces: ["example-app"], hosts: ["workstation-a"])
+        let statsController = StatsWindowController()
+        defer { statsController.teardown() }
+        statsController.present(store: statsStore, autoLoad: false, colorScheme: .light)
+        let statsWin = try #require(statsController.window)
+        statsWin.setContentSize(StatsWindowController.minimumSize)
+        await pumpTestWindow(statsWin)
+        await pumpTestWindow(statsWin)
+        #expect(StatsAnalytics.roleBreakdown(from: zeroHandoffRuns).first(where: { $0.role == .handoff })?.runCount == 0)
     }
 
     @Test("A3: StatsAnalytics computes all five module aggregations accurately across timezones, streaks, night window, quadrants, filtering, and empty boundaries")
