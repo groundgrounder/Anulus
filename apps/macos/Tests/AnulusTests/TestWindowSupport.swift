@@ -327,6 +327,8 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     }
     override func confirmDispatch(jobId: String, allow: Bool) throws -> String { "" }
     override func decideApproval(sessionId: String, approvalId: UInt64, decision: ApprovalDecisionInput) throws {}
+    override func pendingUserInputs(sessionId: String) throws -> [UserInputRequestInfo] { [] }
+    override func respondUserInput(sessionId: String, id: UInt64, answers: [UserInputAnswerInput]?) throws {}
     override func exportStats(format: StatsFormat, workspace: String?, hostFilter: String?) throws -> String { "" }
     override func hasActiveSessions() -> Bool { false }
     override func hasRunningWork() -> Bool { false }

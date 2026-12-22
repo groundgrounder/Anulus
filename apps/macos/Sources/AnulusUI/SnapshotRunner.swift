@@ -137,7 +137,7 @@ public enum SnapshotRunner {
                 try await Task.sleep(for: .milliseconds(450))
                 window.attachedSheet?.makeFirstResponder(nil)
                 try await Task.sleep(for: .milliseconds(150))
-            case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .settingsRoutingVerify, .stats, .statsUsage, .statsQuality, .statsRhythm, .statsRuns, .shellBrowse, .shellIncreasedContrast, .shellNarrow, .shellInactive, .shellDiagnostics, .fileTreeMarkdown:
+            case .l2, .verify, .editorConflict, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .settingsRoutingVerify, .stats, .statsUsage, .statsQuality, .statsRhythm, .statsRuns, .shellBrowse, .shellIncreasedContrast, .shellNarrow, .shellInactive, .shellDiagnostics, .fileTreeMarkdown, .userInput:
                 break
             }
         }
@@ -462,10 +462,14 @@ public enum SnapshotRunner {
             waitingReply: false,
             protocol: ProtocolSessionOverviewInfo(
                 protocol: .acp,
-                state: (scene == .modelPopover || scene == .fileTreeMarkdown || scene == .shellNarrow) ? .ready : .running,
+                state: {
+                    if scene == .userInput { return .awaitingApproval }
+                    if scene == .modelPopover || scene == .fileTreeMarkdown || scene == .shellNarrow { return .ready }
+                    return .running
+                }(),
                 pendingApprovals: [],
-                pendingInboxCount: (scene == .fileTreeMarkdown || scene == .shellNarrow) ? 0 : 1,
-                queuedUserTurns: (scene == .fileTreeMarkdown || scene == .shellNarrow) ? [] : [
+                pendingInboxCount: (scene == .fileTreeMarkdown || scene == .shellNarrow || scene == .userInput) ? 0 : 1,
+                queuedUserTurns: (scene == .fileTreeMarkdown || scene == .shellNarrow || scene == .userInput) ? [] : [
                     QueuedUserTurnInfo(id: 101, text: L10n.string("showcase.queued.text"))
                 ],
                 permissionMode: .interactive,
@@ -752,7 +756,117 @@ public enum SnapshotRunner {
 
         if let l2Store = store.sessionStores["sess-l2"] {
             var timeline: [ChatTimelineItem]
-            if scene == .fileTreeMarkdown {
+            if scene == .userInput {
+                let resolvedRequest = UserInputRequestInfo(
+                    id: 901,
+                    turnId: 1,
+                    itemId: nil,
+                    title: L10n.string("showcase.input.resolved_title"),
+                    fields: []
+                )
+                let pendingRequest = UserInputRequestInfo(
+                    id: 902,
+                    turnId: 1,
+                    itemId: nil,
+                    title: L10n.string("showcase.input.pending_title"),
+                    fields: [
+                        UserInputFieldInfo(
+                            id: "env",
+                            header: L10n.string("showcase.input.q_env_header"),
+                            label: L10n.string("showcase.input.q_env_label"),
+                            description: L10n.string("showcase.input.q_env_desc"),
+                            kind: .singleSelect,
+                            required: true,
+                            allowOther: true,
+                            isSecret: false,
+                            options: [
+                                UserInputOptionInfo(
+                                    value: "staging",
+                                    label: L10n.string("showcase.input.opt_staging"),
+                                    description: L10n.string("showcase.input.opt_staging_desc")
+                                ),
+                                UserInputOptionInfo(
+                                    value: "prod",
+                                    label: L10n.string("showcase.input.opt_prod"),
+                                    description: L10n.string("showcase.input.opt_prod_desc")
+                                ),
+                            ],
+                            defaultValues: ["staging"],
+                            defaultBool: nil,
+                            minItems: nil,
+                            maxItems: nil
+                        ),
+                        UserInputFieldInfo(
+                            id: "checks",
+                            header: L10n.string("showcase.input.q_checks_header"),
+                            label: L10n.string("showcase.input.q_checks_label"),
+                            description: nil,
+                            kind: .multiSelect,
+                            required: true,
+                            allowOther: false,
+                            isSecret: false,
+                            options: [
+                                UserInputOptionInfo(value: "unit", label: L10n.string("showcase.input.opt_unit"), description: nil),
+                                UserInputOptionInfo(value: "smoke", label: L10n.string("showcase.input.opt_smoke"), description: nil),
+                                UserInputOptionInfo(value: "audit", label: L10n.string("showcase.input.opt_audit"), description: nil),
+                            ],
+                            defaultValues: ["unit"],
+                            defaultBool: nil,
+                            minItems: 1,
+                            maxItems: 2
+                        ),
+                        UserInputFieldInfo(
+                            id: "gradual",
+                            header: L10n.string("showcase.input.q_confirm_header"),
+                            label: L10n.string("showcase.input.q_confirm_label"),
+                            description: nil,
+                            kind: .boolean,
+                            required: true,
+                            allowOther: false,
+                            isSecret: false,
+                            options: [],
+                            defaultValues: [],
+                            defaultBool: true,
+                            minItems: nil,
+                            maxItems: nil
+                        ),
+                        UserInputFieldInfo(
+                            id: "passphrase",
+                            header: L10n.string("showcase.input.q_token_header"),
+                            label: L10n.string("showcase.input.q_token_label"),
+                            description: L10n.string("showcase.input.q_token_desc"),
+                            kind: .text,
+                            required: true,
+                            allowOther: false,
+                            isSecret: true,
+                            options: [],
+                            defaultValues: [],
+                            defaultBool: nil,
+                            minItems: nil,
+                            maxItems: nil
+                        ),
+                    ]
+                )
+                l2Store.userInputDrafts[pendingRequest.id] = UserInputFormDraft(request: pendingRequest)
+                timeline = [
+                    .user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")),
+                    .assistant(AssistantTurnModel(
+                        turnId: 1,
+                        blocks: [
+                            .userInput(UserInputRowModel(
+                                request: resolvedRequest,
+                                disposition: .submitted,
+                                resolvedSummary: L10n.string("showcase.input.resolved_summary")
+                            )),
+                            .userInput(UserInputRowModel(request: pendingRequest)),
+                        ],
+                        isStreaming: true,
+                        status: .completed,
+                        resolvedModel: "gpt-5.4",
+                        usage: nil
+                    )),
+                ]
+            } else if scene == .fileTreeMarkdown {
                 timeline = [
                     .user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")),
                     .assistant(AssistantTurnModel(
@@ -964,7 +1078,7 @@ public enum SnapshotRunner {
             )
             try? externalEdit.write(to: busFile, atomically: true, encoding: .utf8)
             _ = await store.inspector.checkForExternalChanges()
-        case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .settingsRoutingVerify, .stats, .statsUsage, .statsQuality, .statsRhythm, .statsRuns, .newSessionSheet:
+        case .l2, .modelPopover, .historyPopover, .settings, .settingsWorkspaces, .settingsTools, .settingsRouting, .settingsRoutingVerify, .stats, .statsUsage, .statsQuality, .statsRhythm, .statsRuns, .newSessionSheet, .userInput:
             store.selectSession("sess-l2")
             if scene == .l2, let session = store.activeSession {
                 session.applyEvent(.planUpdated(turnId: 1, explanation: nil, entries: [

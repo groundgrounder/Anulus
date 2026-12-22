@@ -232,7 +232,10 @@ public enum ErrorLocalizer {
         if lower.contains("queuefull") || lower.contains("full inbox") {
             return LocalizedSessionError(message: L10n.string("error.queue_full"), retryable: false)
         }
-        if lower.contains("invalidinput") || lower.contains("invalid protocol input") {
+        if lower.contains("invalidinput")
+            || lower.contains("invalid protocol input")
+            || lower.contains("user_input")
+            || lower.contains("user input") {
             return LocalizedSessionError(message: L10n.string("error.invalid_input"), retryable: false)
         }
         if lower.contains("approvalexpired") || lower.contains("approval is no longer pending") {

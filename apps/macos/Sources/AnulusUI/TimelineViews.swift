@@ -708,6 +708,10 @@ public struct AssistantTurnRowView: View {
     let onToggleTraceStep: (UUID, String) -> Void
     let onToggleSubagent: (UUID) -> Void
     let onDecideApproval: (UInt64, ApprovalDecisionInput) -> Void
+    let userInputDraft: (UserInputRequestInfo) -> UserInputFormDraft
+    let onUpdateUserInputDraft: (UInt64, UserInputRequestInfo, String, (inout UserInputFieldDraft) -> Void) -> Void
+    let onSubmitUserInput: (UInt64) -> Void
+    let onSkipUserInput: (UInt64) -> Void
     let onOpenLink: (String) -> Void
     let onCopied: () -> Void
 
@@ -730,6 +734,18 @@ public struct AssistantTurnRowView: View {
                     InlineApprovalRowView(
                         item: approval, dark: dark, increasedContrast: increasedContrast,
                         onDecide: { onDecideApproval(approval.approvalId, $0) }
+                    )
+                case let .userInput(row):
+                    UserInputCardView(
+                        item: row,
+                        draft: userInputDraft(row.request),
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        onUpdateDraft: { fieldId, mutate in
+                            onUpdateUserInputDraft(row.requestId, row.request, fieldId, mutate)
+                        },
+                        onSubmit: { onSubmitUserInput(row.requestId) },
+                        onSkip: { onSkipUserInput(row.requestId) }
                     )
                 case let .text(segment):
                     if !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

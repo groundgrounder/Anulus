@@ -10,6 +10,7 @@ public enum SidebarSessionVisualState: Equatable, Sendable {
 
     public enum AttentionReason: Equatable, Sendable {
         case approval
+        case userInput
         case waitingReply
     }
 
@@ -19,6 +20,8 @@ public enum SidebarSessionVisualState: Equatable, Sendable {
             return L10n.string("status.running")
         case .attention(.approval):
             return L10n.string("status.approval")
+        case .attention(.userInput):
+            return L10n.string("status.user_input")
         case .attention(.waitingReply):
             return L10n.string("status.waiting_reply")
         case .ready:
@@ -260,7 +263,9 @@ public enum SidebarProjection {
         switch session.protocol.state {
         case .ready:
             return .ready
-        case .starting, .handshaking, .opening, .running, .awaitingApproval, .cancelling, .closing:
+        case .awaitingApproval:
+            return .attention(reason: .userInput)
+        case .starting, .handshaking, .opening, .running, .cancelling, .closing:
             return .running
         case .exited:
             return .exited

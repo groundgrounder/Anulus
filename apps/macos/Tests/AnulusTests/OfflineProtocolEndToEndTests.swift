@@ -337,6 +337,120 @@ struct OfflineProtocolEndToEndTests {
         #expect(replayOnlyStore.forceScrollToBottomCounter == 1)
         #expect(!replayOnlyStore.timeline.isEmpty)
     }
+
+    @Test("DEMO_INPUT submits and skips user input under AutoApprove for both ACP and Codex with secret redaction", arguments: ["acp", "codex"])
+    func demoUserInputAutoApproveBothProtocols(protocolKind: String) async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let fixture = try OfflineHostFixture(protocolKind: protocolKind)
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let app = AppStore(
+            launchOptions: LaunchOptions(
+                configPath: fixture.config.path,
+                dataDir: fixture.dataDir.path,
+                homeDir: fixture.root.path
+            )
+        )
+        defer { app.shutdown() }
+        app.attachOpenedHost(host, choices: try host.choices(), initialOverview: try host.overview())
+
+        var req = fixture.request
+        req.permissionMode = .autoApprove
+        let sessionId = try host.openSession(request: req)
+        await app.refreshOverview()
+        app.selectSession(sessionId)
+        let session = try #require(app.activeSession)
+        try await waitUntil(timeout: .seconds(8)) { session.isReady }
+        #expect(session.permissionMode == .autoApprove)
+
+        // 1. Trigger DEMO_INPUT -> card appears & session enters .awaitingApproval despite AutoApprove.
+        session.composerText = "DEMO_INPUT"
+        #expect(session.submitComposerPrompt())
+        var firstRequest: UserInputRequestInfo?
+        try await waitUntil(timeout: .seconds(8)) {
+            for item in session.timeline {
+                if case let .assistant(model) = item,
+                   let pending = model.userInputs.first(where: { !$0.isResolved }) {
+                    firstRequest = pending.request
+                    return session.sessionState == .awaitingApproval
+                }
+            }
+            return false
+        }
+        let first = try #require(firstRequest)
+        let secretPassphrase = "mock-passphrase-\(protocolKind)-8821"
+        #expect(session.userInputDrafts[first.id]?.fields["q2"]?.textValue == "")
+
+        // Fill single-select + secret passphrase and submit.
+        session.updateUserInputDraft(requestId: first.id, request: first, fieldId: "q1") {
+            $0.selectedSingleIndex = 0
+        }
+        session.updateUserInputDraft(requestId: first.id, request: first, fieldId: "q2") {
+            $0.textValue = secretPassphrase
+        }
+        session.submitUserInput(requestId: first.id)
+
+        try await waitUntil(timeout: .seconds(8)) {
+            guard session.sessionState == .ready else { return false }
+            return session.timeline.contains { item in
+                guard case let .assistant(model) = item else { return false }
+                return !model.isStreaming
+                    && model.text.contains("INPUT received")
+                    && model.userInputs.contains { $0.requestId == first.id && $0.disposition == .submitted }
+            }
+        }
+        #expect(session.userInputDrafts[first.id] == nil)
+        let transcriptAfterSubmit = session.transcriptJSONSnapshot()
+        let timelineAfterSubmit = String(describing: session.timeline)
+        #expect(!transcriptAfterSubmit.contains(secretPassphrase))
+        #expect(!timelineAfterSubmit.contains(secretPassphrase))
+        #expect(!transcriptAfterSubmit.contains("hidden-fixture-default"))
+        #expect(!timelineAfterSubmit.contains("hidden-fixture-default"))
+        let submittedTurn = session.timeline.compactMap { item -> AssistantTurnModel? in
+            if case let .assistant(model) = item,
+               model.userInputs.contains(where: { $0.requestId == first.id }) {
+                return model
+            }
+            return nil
+        }.last
+        let resolvedFirst = try #require(submittedTurn?.userInputs.first { $0.requestId == first.id })
+        #expect(resolvedFirst.resolvedSummary?.contains("••••••") == true)
+        #expect(submittedTurn?.text.contains("[redacted]") == true)
+        let toolOutputs = submittedTurn?.steps.compactMap { step -> String? in
+            if case let .tool(tool) = step { return tool.output }
+            return nil
+        }.joined(separator: "\n") ?? ""
+        #expect(toolOutputs.contains("[redacted]"))
+        #expect(!toolOutputs.contains(secretPassphrase))
+
+        // 2. Trigger DEMO_INPUT again and decline/skip.
+        session.composerText = "DEMO_INPUT"
+        #expect(session.submitComposerPrompt())
+        var secondRequestId: UInt64?
+        try await waitUntil(timeout: .seconds(8)) {
+            for item in session.timeline {
+                if case let .assistant(model) = item,
+                   let pending = model.userInputs.first(where: { !$0.isResolved }) {
+                    secondRequestId = pending.requestId
+                    return session.sessionState == .awaitingApproval
+                }
+            }
+            return false
+        }
+        let secondId = try #require(secondRequestId)
+        session.declineUserInput(requestId: secondId)
+        try await waitUntil(timeout: .seconds(8)) {
+            guard session.sessionState == .ready else { return false }
+            return session.timeline.contains { item in
+                guard case let .assistant(model) = item else { return false }
+                return !model.isStreaming
+                    && model.text.contains("INPUT decline")
+                    && model.userInputs.contains { $0.requestId == secondId && $0.disposition == .declined }
+            }
+        }
+        #expect(session.userInputDrafts.isEmpty)
+    }
 }
 
 @MainActor
@@ -384,8 +498,8 @@ private final class OfflineHostFixture {
         repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
             url.deletingLastPathComponent()
         }
-        root = FileManager.default.temporaryDirectory
-            .appending(path: "anulus-macos-e2e-\(UUID().uuidString)", directoryHint: .isDirectory)
+        root = URL(fileURLWithPath: "/tmp")
+            .appending(path: "anl-e2e-\(UUID().uuidString.prefix(8))", directoryHint: .isDirectory)
             .resolvingSymlinksInPath()
         dataDir = root.appending(path: "data", directoryHint: .isDirectory)
         config = root.appending(path: "config.toml")

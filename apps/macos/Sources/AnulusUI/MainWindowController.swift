@@ -221,6 +221,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             return L10n.string("status.running")
         case .attention(.approval):
             return L10n.string("status.approval")
+        case .attention(.userInput):
+            return L10n.string("status.user_input")
         case .attention(.waitingReply):
             return L10n.string("status.waiting_reply")
         case .ready, .exited:

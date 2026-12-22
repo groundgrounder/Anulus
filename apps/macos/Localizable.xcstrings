@@ -3389,6 +3389,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "已超时" } }
       }
     },
+    "status.user_input": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Awaiting Input" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "待输入" } }
+      }
+    },
     "status.waiting_reply": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Awaiting Reply" } },
@@ -3417,6 +3423,300 @@
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "User confirmed task completion" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "用户确认任务已完成" } }
+      }
+    },
+    "showcase.input.opt_audit": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "License audit" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "许可证检查" } }
+      }
+    },
+    "showcase.input.opt_prod": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Production" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "生产环境" } }
+      }
+    },
+    "showcase.input.opt_prod_desc": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Live traffic region" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "线上流量区域" } }
+      }
+    },
+    "showcase.input.opt_smoke": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Smoke check" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "烟雾检查" } }
+      }
+    },
+    "showcase.input.opt_staging": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Staging" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "预发布" } }
+      }
+    },
+    "showcase.input.opt_staging_desc": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Internal verification cluster" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "内部验证集群" } }
+      }
+    },
+    "showcase.input.opt_unit": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unit tests" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "单元测试" } }
+      }
+    },
+    "showcase.input.pending_title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Confirm deployment options" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "确认部署选项" } }
+      }
+    },
+    "showcase.input.q_checks_header": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Checks" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "检查" } }
+      }
+    },
+    "showcase.input.q_checks_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Steps to run" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "执行步骤" } }
+      }
+    },
+    "showcase.input.q_confirm_header": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Rollout" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "发布" } }
+      }
+    },
+    "showcase.input.q_confirm_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enable gradual rollout?" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "是否启用灰度发布？" } }
+      }
+    },
+    "showcase.input.q_env_desc": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose where this build runs" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择本次构建运行的目标环境" } }
+      }
+    },
+    "showcase.input.q_env_header": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Environment" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "环境" } }
+      }
+    },
+    "showcase.input.q_env_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Target environment" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "目标环境" } }
+      }
+    },
+    "showcase.input.q_token_desc": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Stored masked in this session only" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仅在本会话内掩码显示" } }
+      }
+    },
+    "showcase.input.q_token_header": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Credential" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "凭据" } }
+      }
+    },
+    "showcase.input.q_token_label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter deploy passphrase" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输入部署口令" } }
+      }
+    },
+    "showcase.input.resolved_summary": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Release · ••••••" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Release · ••••••" } }
+      }
+    },
+    "showcase.input.resolved_title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Build target" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "构建目标" } }
+      }
+    },
+    "user_input.boolean.no": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "否" } }
+      }
+    },
+    "user_input.boolean.yes": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Yes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "是" } }
+      }
+    },
+    "user_input.cancelled": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cancelled" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已取消" } }
+      }
+    },
+    "user_input.declined": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Skipped" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已跳过" } }
+      }
+    },
+    "user_input.default_title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Input Needed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "需要补充信息" } }
+      }
+    },
+    "user_input.error.form_too_large": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Answers exceed the 128 KB limit" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "总内容超过 128 KB 上限" } }
+      }
+    },
+    "user_input.error.invalid_integer": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter a valid integer" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请输入有效整数" } }
+      }
+    },
+    "user_input.error.invalid_number": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter a valid number" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请输入有效数值" } }
+      }
+    },
+    "user_input.error.invalid_selection": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Selected options must be unique" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "所选选项不能重复" } }
+      }
+    },
+    "user_input.error.max_items": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Select at most %lld option(s)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "最多选择 %lld 项" } }
+      }
+    },
+    "user_input.error.min_items": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Select at least %lld option(s)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "至少选择 %lld 项" } }
+      }
+    },
+    "user_input.error.other_required": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter a value for Other" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请填写其他选项内容" } }
+      }
+    },
+    "user_input.error.required": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This field is required" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请填写此项" } }
+      }
+    },
+    "user_input.error.text_too_long": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Value exceeds the 4 KB limit" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "内容超过 4 KB 上限" } }
+      }
+    },
+    "user_input.hint.max": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Select at most %lld" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "最多选择 %lld 项" } }
+      }
+    },
+    "user_input.hint.min": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Select at least %lld" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "至少选择 %lld 项" } }
+      }
+    },
+    "user_input.hint.range": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Select %lld to %lld" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择 %lld 到 %lld 项" } }
+      }
+    },
+    "user_input.integer_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter an integer" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输入整数" } }
+      }
+    },
+    "user_input.number_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter a number" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输入数值" } }
+      }
+    },
+    "user_input.other": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Other" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "其他" } }
+      }
+    },
+    "user_input.other_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter another answer" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输入其他内容" } }
+      }
+    },
+    "user_input.required": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Required" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "必填" } }
+      }
+    },
+    "user_input.secret_masked": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "••••••" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "••••••" } }
+      }
+    },
+    "user_input.secret_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter secret" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输入口令" } }
+      }
+    },
+    "user_input.skip": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Skip" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跳过" } }
+      }
+    },
+    "user_input.submitted": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Submitted" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已提交" } }
+      }
+    },
+    "user_input.submitting": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Submitting…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "提交中…" } }
+      }
+    },
+    "user_input.submit": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Submit" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "提交" } }
+      }
+    },
+    "user_input.text_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter answer" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输入内容" } }
       }
     }
   },

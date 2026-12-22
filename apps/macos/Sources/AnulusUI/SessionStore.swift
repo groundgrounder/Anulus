@@ -184,6 +184,7 @@ public enum TurnBlock: Identifiable, Equatable, Sendable {
     case traceGroup(TraceGroupModel)
     case subagent(SubagentCardModel)
     case approval(ApprovalRowModel)
+    case userInput(UserInputRowModel)
     case text(TextSegmentModel)
 
     public var id: String {
@@ -191,12 +192,18 @@ public enum TurnBlock: Identifiable, Equatable, Sendable {
         case let .traceGroup(group): "trace-\(group.id)"
         case let .subagent(card): "agent-\(card.id)"
         case let .approval(row): "approval-\(row.id)"
+        case let .userInput(row): "user-input-\(row.id)"
         case let .text(segment): "text-\(segment.id)"
         }
     }
 
     var approval: ApprovalRowModel? {
         if case let .approval(row) = self { return row }
+        return nil
+    }
+
+    var userInput: UserInputRowModel? {
+        if case let .userInput(row) = self { return row }
         return nil
     }
 
@@ -245,6 +252,7 @@ public struct AssistantTurnModel: Identifiable, Equatable, Sendable {
     }
 
     public var approvals: [ApprovalRowModel] { blocks.compactMap(\.approval) }
+    public var userInputs: [UserInputRowModel] { blocks.compactMap(\.userInput) }
 
     public var hasVisibleContent: Bool {
         blocks.contains { block in
@@ -401,6 +409,16 @@ public struct AssistantTurnModel: Identifiable, Equatable, Sendable {
         guard case var .approval(row) = blocks[index] else { return }
         update(&row)
         blocks[index] = .approval(row)
+    }
+
+    func userInputIndex(_ id: UInt64) -> Int? {
+        blocks.firstIndex { $0.userInput?.requestId == id }
+    }
+
+    mutating func mutateUserInput(at index: Int, _ update: (inout UserInputRowModel) -> Void) {
+        guard case var .userInput(row) = blocks[index] else { return }
+        update(&row)
+        blocks[index] = .userInput(row)
     }
 
     public func footerMeta(engineName: String, isReadOnlyVerify: Bool) -> String {
@@ -634,6 +652,7 @@ public final class SessionStore {
     public var sessionUsage: TurnUsageInfo?
     public private(set) var planChecklist: PlanChecklistModel?
     public var planChecklistExpanded = false
+    public var userInputDrafts: [UInt64: UserInputFormDraft] = [:]
 
     public var forceScrollToBottomCounter: Int = 0
     public var softScrollToBottomCounter: Int = 0
@@ -655,6 +674,7 @@ public final class SessionStore {
     internal private(set) var overviewSyncCount: Int = 0
     private var pendingUsageByTurn: [UInt64: TurnUsageInfo] = [:]
     private var hiddenAutoApprovals: [UInt64: (turnId: UInt64, row: ApprovalRowModel, afterBlock: String?)] = [:]
+    private var resolvedUserInputIds: Set<UInt64> = []
     private var restoredHistory: Bool = false
     private var unfinishedRestoredTurns: Set<UUID> = []
     private var replayChecked: Bool = false
@@ -788,12 +808,13 @@ public final class SessionStore {
         let generation = pollGeneration
         let sid = sessionId
         pollTask = Task { [weak self] in
-            let bootstrap: (String?, SessionEventStream)? = await Task.detached(priority: .userInitiated) {
+            let bootstrap: (String?, SessionEventStream, [UserInputRequestInfo])? = await Task.detached(priority: .userInitiated) {
                 let saved = try? host.loadSessionTranscript(sessionId: sid)
                 guard let stream = try? host.subscribeSessionEvents(sessionId: sid) else {
                     return nil
                 }
-                return (saved, stream)
+                let pendingInputs = (try? host.pendingUserInputs(sessionId: sid)) ?? []
+                return (saved, stream, pendingInputs)
             }.value
 
             defer {
@@ -806,12 +827,12 @@ public final class SessionStore {
                     self.stream = nil
                 }
             }
-            guard !Task.isCancelled, let (savedJSON, stream) = bootstrap else { return }
+            guard !Task.isCancelled, let (savedJSON, stream, pendingInputs) = bootstrap else { return }
             self?.stream = stream
             if let savedJSON, !savedJSON.isEmpty, self?.restoredHistory == false {
                 _ = self?.restoreFromTranscriptJSON(savedJSON)
             }
-            self?.applyInitialEvents(stream.initialEvents())
+            self?.applyInitialEvents(stream.initialEvents(), pendingUserInputs: pendingInputs)
             if self?.isReady == true {
                 await self?.checkReplayedEntriesIfNeeded()
                 self?.maybeRestorePreferredControls()
@@ -847,6 +868,7 @@ public final class SessionStore {
         permissionMode = confirmedPermissionMode
         restoringControlsInFlight = false
         turnFinishedDuringControlRestore = false
+        userInputDrafts.removeAll()
         stream?.closeStream()
         stream = nil
         let write = enqueueTranscriptWrite()
@@ -1064,7 +1086,10 @@ public final class SessionStore {
     }
 
     // Match only the overlap between the restored tail and the subscription's initial history.
-    func applyInitialEvents(_ events: [HostSessionEventInfo]) {
+    func applyInitialEvents(
+        _ events: [HostSessionEventInfo],
+        pendingUserInputs: [UserInputRequestInfo] = []
+    ) {
         struct Submission: Equatable {
             let origin: TurnOriginInfo
             let text: String
@@ -1090,6 +1115,7 @@ public final class SessionStore {
             return (id, .init(origin: origin, text: text))
         }
         var duplicateApprovals: Set<UInt64> = []
+        var duplicateUserInputs: Set<UInt64> = []
         if restoredHistory && !isResumedSession {
             var overlap = min(stored.count, backlog.count)
             while overlap > 0,
@@ -1115,7 +1141,22 @@ public final class SessionStore {
                 continue
             }
             if case let .approvalResolved(id, _) = event, duplicateApprovals.contains(id) { continue }
+            if case let .userInputRequested(request) = event, completedTurnIds.contains(request.turnId) {
+                duplicateUserInputs.insert(request.id)
+                continue
+            }
+            if case let .userInputResolved(id, _) = event, duplicateUserInputs.contains(id) { continue }
             applyEvent(event)
+        }
+        if !exited {
+            for request in pendingUserInputs {
+                guard !duplicateUserInputs.contains(request.id),
+                      !resolvedUserInputIds.contains(request.id),
+                      !completedTurnIds.contains(request.turnId) else {
+                    continue
+                }
+                applyEvent(.userInputRequested(request: request))
+            }
         }
     }
 
@@ -1228,6 +1269,7 @@ public final class SessionStore {
                 return
             }
             sessionState = .awaitingApproval
+            onActivityStateChanged?()
             mutateAssistantTurn(turnId: request.turnId) { model in
                 if model.approvalIndex(request.id) == nil {
                     model.appendBlock(.approval(row))
@@ -1250,7 +1292,6 @@ public final class SessionStore {
                 }
                 return
             }
-            var hasUnresolved = false
             for idx in timeline.indices {
                 guard case var .assistant(model) = timeline[idx] else { continue }
                 if model.turnId != nil, let index = model.approvalIndex(id) {
@@ -1262,10 +1303,57 @@ public final class SessionStore {
                     markTranscriptDirty()
                     enqueueTranscriptWrite()
                 }
-                hasUnresolved = hasUnresolved || model.approvals.contains { !$0.isResolved }
             }
-            if !hasUnresolved && sessionState == .awaitingApproval {
+            if !hasPendingInteractivePrompt && sessionState == .awaitingApproval {
                 sessionState = .running
+                onActivityStateChanged?()
+            }
+
+        case let .userInputRequested(request):
+            guard !resolvedUserInputIds.contains(request.id) else { return }
+            if hasUserInput(requestId: request.id) {
+                return
+            }
+            let row = UserInputRowModel(request: request)
+            if userInputDrafts[request.id] == nil {
+                userInputDrafts[request.id] = UserInputFormDraft(request: row.request)
+            }
+            if !exited && sessionState != .cancelling {
+                sessionState = .awaitingApproval
+                onActivityStateChanged?()
+            }
+            mutateAssistantTurn(turnId: request.turnId) { model in
+                if model.userInputIndex(request.id) == nil {
+                    model.appendBlock(.userInput(row))
+                }
+            }
+            softScrollToBottomCounter += 1
+
+        case let .userInputResolved(id, disposition):
+            resolvedUserInputIds.insert(id)
+            userInputDrafts.removeValue(forKey: id)
+            for idx in timeline.indices {
+                guard case var .assistant(model) = timeline[idx],
+                      let inputIndex = model.userInputIndex(id) else {
+                    continue
+                }
+                model.mutateUserInput(at: inputIndex) { row in
+                    row.isSubmitting = false
+                    row.disposition = disposition
+                    row.fieldErrors = [:]
+                    row.formError = nil
+                    if disposition == .submitted {
+                        row.resolvedSummary = row.pendingSubmittedSummary
+                    } else {
+                        row.resolvedSummary = nil
+                    }
+                    row.pendingSubmittedSummary = nil
+                }
+                timeline[idx] = .assistant(model)
+            }
+            if !hasPendingInteractivePrompt && sessionState == .awaitingApproval {
+                sessionState = .running
+                onActivityStateChanged?()
             }
 
         case let .usageUpdated(turnId, usage):
@@ -1362,13 +1450,32 @@ public final class SessionStore {
     }
 
     private func markExited(code: Int32?, signal: Int32?, requested: Bool) {
+        userInputDrafts.removeAll()
         for idx in timeline.indices {
-            if case var .assistant(model) = timeline[idx], model.isStreaming {
-                model.isStreaming = false
-                model.status = .failed
-                model.sealTraceGroup()
-                timeline[idx] = .assistant(model)
-                markTranscriptDirty()
+            if case var .assistant(model) = timeline[idx] {
+                var changed = false
+                if model.isStreaming {
+                    model.isStreaming = false
+                    model.status = .failed
+                    model.sealTraceGroup()
+                    changed = true
+                    markTranscriptDirty()
+                }
+                for blockIndex in model.blocks.indices {
+                    if case var .userInput(row) = model.blocks[blockIndex], !row.isResolved {
+                        row.isSubmitting = false
+                        row.disposition = .cancelled
+                        row.fieldErrors = [:]
+                        row.formError = nil
+                        row.pendingSubmittedSummary = nil
+                        row.resolvedSummary = nil
+                        model.blocks[blockIndex] = .userInput(row)
+                        changed = true
+                    }
+                }
+                if changed {
+                    timeline[idx] = .assistant(model)
+                }
             }
         }
         exited = true
@@ -1543,6 +1650,156 @@ public final class SessionStore {
                 self.showLocalizedError(localized)
             }
         }
+    }
+
+    public func userInputDraft(for request: UserInputRequestInfo) -> UserInputFormDraft {
+        userInputDrafts[request.id] ?? UserInputFormDraft(request: UserInputFormValidator.sanitizedRequest(request))
+    }
+
+    public func updateUserInputDraft(
+        requestId: UInt64,
+        request: UserInputRequestInfo,
+        fieldId: String,
+        _ update: (inout UserInputFieldDraft) -> Void
+    ) {
+        guard !exited, let existing = locateUserInput(requestId: requestId), !existing.row.isResolved else {
+            return
+        }
+        var formDraft = userInputDrafts[requestId] ?? UserInputFormDraft(request: existing.row.request)
+        var fieldDraft = formDraft.fields[fieldId] ?? {
+            if let field = existing.row.request.fields.first(where: { $0.id == fieldId }) {
+                return UserInputFieldDraft(field: field)
+            }
+            return UserInputFieldDraft()
+        }()
+        update(&fieldDraft)
+        formDraft.fields[fieldId] = fieldDraft
+        userInputDrafts[requestId] = formDraft
+        if existing.row.fieldErrors[fieldId] != nil || existing.row.formError != nil {
+            mutateUserInput(requestId: requestId) { row in
+                row.fieldErrors.removeValue(forKey: fieldId)
+                row.formError = nil
+            }
+        }
+    }
+
+    public func submitUserInput(requestId: UInt64) {
+        guard !exited,
+              let located = locateUserInput(requestId: requestId),
+              !located.row.isResolved,
+              !located.row.isSubmitting else {
+            return
+        }
+        let request = located.row.request
+        let draft = userInputDrafts[requestId] ?? UserInputFormDraft(request: request)
+        switch UserInputFormValidator.validate(request: request, draft: draft) {
+        case let .invalid(fieldErrors, formError):
+            mutateUserInput(requestId: requestId) { row in
+                row.fieldErrors = fieldErrors
+                row.formError = formError
+            }
+        case let .valid(answers):
+            let redacted = UserInputFormValidator.redactedSummary(for: request, answers: answers)
+            mutateUserInput(requestId: requestId) { row in
+                row.fieldErrors = [:]
+                row.formError = nil
+                row.isSubmitting = true
+                row.pendingSubmittedSummary = redacted
+            }
+            guard let host else { return }
+            let sid = sessionId
+            Task { [weak self] in
+                let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                    do {
+                        try host.respondUserInput(sessionId: sid, id: requestId, answers: answers)
+                        return .success(())
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                guard let self else { return }
+                if case let .failure(error) = result {
+                    let localized = ErrorLocalizer.localizeHostError(error)
+                    self.mutateUserInput(requestId: requestId) { row in
+                        guard !row.isResolved else { return }
+                        row.isSubmitting = false
+                        row.pendingSubmittedSummary = nil
+                        row.formError = localized.message
+                    }
+                }
+            }
+        }
+    }
+
+    public func declineUserInput(requestId: UInt64) {
+        guard !exited,
+              let located = locateUserInput(requestId: requestId),
+              !located.row.isResolved,
+              !located.row.isSubmitting else {
+            return
+        }
+        mutateUserInput(requestId: requestId) { row in
+            row.fieldErrors = [:]
+            row.formError = nil
+            row.isSubmitting = true
+            row.pendingSubmittedSummary = nil
+        }
+        guard let host else { return }
+        let sid = sessionId
+        Task { [weak self] in
+            let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    try host.respondUserInput(sessionId: sid, id: requestId, answers: nil)
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            if case let .failure(error) = result {
+                let localized = ErrorLocalizer.localizeHostError(error)
+                self.mutateUserInput(requestId: requestId) { row in
+                    guard !row.isResolved else { return }
+                    row.isSubmitting = false
+                    row.formError = localized.message
+                }
+            }
+        }
+    }
+
+    private var hasPendingInteractivePrompt: Bool {
+        timeline.contains { item in
+            guard case let .assistant(model) = item else { return false }
+            return model.approvals.contains { !$0.isResolved }
+                || model.userInputs.contains { !$0.isResolved }
+        }
+    }
+
+    private func hasUserInput(requestId: UInt64) -> Bool {
+        locateUserInput(requestId: requestId) != nil
+    }
+
+    private func locateUserInput(
+        requestId: UInt64
+    ) -> (timelineIndex: Int, blockIndex: Int, row: UserInputRowModel)? {
+        for idx in timeline.indices {
+            guard case let .assistant(model) = timeline[idx],
+                  let blockIndex = model.userInputIndex(requestId),
+                  case let .userInput(row) = model.blocks[blockIndex] else {
+                continue
+            }
+            return (idx, blockIndex, row)
+        }
+        return nil
+    }
+
+    private func mutateUserInput(requestId: UInt64, _ update: (inout UserInputRowModel) -> Void) {
+        guard let located = locateUserInput(requestId: requestId),
+              case var .assistant(model) = timeline[located.timelineIndex] else {
+            return
+        }
+        model.mutateUserInput(at: located.blockIndex, update)
+        timeline[located.timelineIndex] = .assistant(model)
     }
 
     public func selectModel(_ modelId: String) {
@@ -1810,6 +2067,9 @@ public final class SessionStore {
                         if let disposition = row.disposition {
                             append(approvals: [.init(title: row.title, disposition: disposition)], metadata: metadata)
                         }
+                    case .userInput:
+                        // Never persist interactive question forms or answers (including secrets) in transcripts.
+                        break
                     case let .text(segment):
                         var meta = metadata
                         meta.textItem = segment.itemId

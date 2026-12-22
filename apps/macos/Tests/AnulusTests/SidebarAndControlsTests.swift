@@ -1446,6 +1446,57 @@ struct SidebarAndControlsTests {
         #expect(oneWaySession.permissionMode == .autoApprove)
     }
 
+    @Test("Sidebar attention state and window subtitle surface awaiting user input")
+    func sidebarUserInputAttentionAndWindowSubtitle() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let inputSession = makeSession(
+            id: "s-user-input",
+            role: .l2Interactive,
+            workspace: "app",
+            state: .awaitingApproval,
+            pendingApprovals: [],
+            waitingReply: false
+        )
+        #expect(SidebarProjection.visualState(for: inputSession) == .attention(reason: .userInput))
+        #expect(SidebarProjection.visualState(for: inputSession).localizedLabel == L10n.string("status.user_input"))
+
+        // Pending approvals take precedence over userInput.
+        let approvalSession = makeSession(
+            id: "s-approval",
+            role: .l2Interactive,
+            workspace: "app",
+            state: .awaitingApproval,
+            pendingApprovals: [42],
+            waitingReply: false
+        )
+        #expect(SidebarProjection.visualState(for: approvalSession) == .attention(reason: .approval))
+
+        // Waiting reply takes precedence over userInput when no approvals are pending.
+        let replySession = makeSession(
+            id: "s-reply",
+            role: .l2Interactive,
+            workspace: "app",
+            state: .awaitingApproval,
+            pendingApprovals: [],
+            waitingReply: true
+        )
+        #expect(SidebarProjection.visualState(for: replySession) == .attention(reason: .waitingReply))
+
+        let app = AppStore()
+        var overview = AppStore.emptyOverview
+        overview.workspaces = [WorkspaceOverviewInfo(id: "app", path: "/tmp/app", role: .l2Interactive, parent: nil)]
+        overview.sessions = [inputSession]
+        app.applyOverview(overview)
+
+        let controller = mountMainWindowController(store: app)
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
+        await pumpTestWindow(window)
+        #expect(window.subtitle == L10n.string("status.user_input"))
+    }
+
 }
 
 @MainActor

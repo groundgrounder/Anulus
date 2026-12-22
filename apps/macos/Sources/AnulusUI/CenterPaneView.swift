@@ -377,6 +377,18 @@ private struct SessionTimelineStreamView: View {
                 onDecideApproval: { approvalId, decision in
                     session.decideApproval(approvalId: approvalId, decision: decision)
                 },
+                userInputDraft: { request in
+                    session.userInputDraft(for: request)
+                },
+                onUpdateUserInputDraft: { requestId, request, fieldId, mutate in
+                    session.updateUserInputDraft(requestId: requestId, request: request, fieldId: fieldId, mutate)
+                },
+                onSubmitUserInput: { requestId in
+                    session.submitUserInput(requestId: requestId)
+                },
+                onSkipUserInput: { requestId in
+                    session.declineUserInput(requestId: requestId)
+                },
                 onOpenLink: onOpenLink,
                 onCopied: onCopied
             )
