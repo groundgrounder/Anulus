@@ -28,11 +28,15 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
     }
 
     var onNaturalSizeChange: ((CGSize) -> Void)?
+    /// Two-step measurer for SwiftUI-hosted content: receives the container width and returns
+    /// the natural content width plus the exact wrapped height at the concrete hosted width.
+    var measureContentSize: ((CGFloat?) -> CGSize)?
 
     private let flippedContainer = FlippedDocumentView()
     private var hostedView: NSView?
     private var lastNaturalSize: CGSize = .zero
     private var lastSyncedBoundsWidth: CGFloat = -1
+    private var isUpdatingGeometry = false
 
     private var activePhaseRoute: ScrollRoute = .undecided
     private var bufferedEvents: [NSEvent] = []
@@ -107,23 +111,42 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
 
     public override func layout() {
         super.layout()
+        guard !isUpdatingGeometry else { return }
         let currentWidth = contentView.bounds.width
-        if abs(currentWidth - lastSyncedBoundsWidth) > Self.sizeEpsilon {
-            updateDocumentGeometry()
+        let widthChanged = abs(currentWidth - lastSyncedBoundsWidth) > Self.sizeEpsilon
+        let natural = measureNaturalSize()
+        let heightChanged = abs(natural.height - lastNaturalSize.height) > Self.sizeEpsilon
+        let naturalWidthChanged = abs(natural.width - lastNaturalSize.width) > Self.sizeEpsilon
+        if widthChanged || heightChanged || naturalWidthChanged {
+            updateDocumentGeometry(premeasured: natural)
+            invalidateIntrinsicContentSize()
         }
     }
 
-    func measureNaturalSize() -> CGSize {
+    func measureNaturalSize(containerWidth: CGFloat? = nil) -> CGSize {
         guard let hostedView else { return .zero }
-        let measured = hostedView.fittingSize
+        let effectiveContainerWidth: CGFloat? = {
+            if let containerWidth, containerWidth.isFinite, containerWidth > 0 {
+                return containerWidth
+            }
+            let live = contentView.bounds.width > 0 ? contentView.bounds.width : bounds.width
+            return live.isFinite && live > 0 ? live : nil
+        }()
+        let measured: CGSize
+        if let measureContentSize {
+            measured = measureContentSize(effectiveContainerWidth)
+        } else {
+            measured = hostedView.fittingSize
+        }
         let width = measured.width.isFinite ? max(0, ceil(measured.width)) : 0
         let height = measured.height.isFinite ? max(0, ceil(measured.height)) : 0
         return CGSize(width: width, height: height)
     }
 
     func preferredSize(for proposal: ProposedViewSize) -> CGSize {
-        let natural = measureNaturalSize()
         let proposedWidth = proposal.width
+        let proposedContainerWidth: CGFloat? = proposedWidth.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let natural = measureNaturalSize(containerWidth: proposedContainerWidth)
 
         let width: CGFloat
         if let proposedWidth {
@@ -148,6 +171,7 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
     }
 
     func notifyContentSizeMightHaveChanged() {
+        guard !isUpdatingGeometry else { return }
         let natural = measureNaturalSize()
         let changed = abs(natural.width - lastNaturalSize.width) > Self.sizeEpsilon
             || abs(natural.height - lastNaturalSize.height) > Self.sizeEpsilon
@@ -159,6 +183,9 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
     }
 
     func updateDocumentGeometry(premeasured: CGSize? = nil) {
+        guard !isUpdatingGeometry else { return }
+        isUpdatingGeometry = true
+        defer { isUpdatingGeometry = false }
         let natural = premeasured ?? measureNaturalSize()
         lastNaturalSize = natural
 
@@ -442,12 +469,13 @@ private final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
-fileprivate final class ObservingHostingView<Content: View>: NSHostingView<Content> {
-    var onIntrinsicSizeInvalidated: (() -> Void)?
+@MainActor
+fileprivate final class ObservingHostingController<Content: View>: NSHostingController<Content> {
+    var onViewDidLayout: (() -> Void)?
 
-    override func invalidateIntrinsicContentSize() {
-        super.invalidateIntrinsicContentSize()
-        onIntrinsicSizeInvalidated?()
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        onViewDidLayout?()
     }
 }
 
@@ -477,15 +505,25 @@ public struct HorizontalPassthroughScrollView<Content: View>: NSViewRepresentabl
         scrollView.hasHorizontalScroller = showsIndicators
         scrollView.expandsWidth = expandsWidth
 
-        let hostingView = ObservingHostingView(rootView: content)
-        hostingView.sizingOptions = [.intrinsicContentSize]
-        hostingView.onIntrinsicSizeInvalidated = { [weak scrollView] in
+        let hostingController = ObservingHostingController(rootView: content)
+        hostingController.sizingOptions = [.intrinsicContentSize]
+        hostingController.onViewDidLayout = { [weak scrollView] in
             MainActor.assumeIsolated {
                 scrollView?.notifyContentSizeMightHaveChanged()
             }
         }
-        context.coordinator.hostingView = hostingView
-        scrollView.setHostedView(hostingView)
+        scrollView.measureContentSize = { [weak hostingController, weak scrollView] containerWidth in
+            MainActor.assumeIsolated {
+                guard let hostingController, let scrollView else { return .zero }
+                return Self.measureHostedContentSize(
+                    controller: hostingController,
+                    expandsWidth: scrollView.expandsWidth,
+                    containerWidth: containerWidth
+                )
+            }
+        }
+        context.coordinator.hostingController = hostingController
+        scrollView.setHostedView(hostingController.view)
         return scrollView
     }
 
@@ -496,10 +534,35 @@ public struct HorizontalPassthroughScrollView<Content: View>: NSViewRepresentabl
         if nsView.expandsWidth != expandsWidth {
             nsView.expandsWidth = expandsWidth
         }
-        if let hostingView = context.coordinator.hostingView {
-            hostingView.rootView = content
+        if let hostingController = context.coordinator.hostingController {
+            hostingController.rootView = content
             nsView.notifyContentSizeMightHaveChanged()
         }
+    }
+
+    private static func measureHostedContentSize(
+        controller: ObservingHostingController<Content>,
+        expandsWidth: Bool,
+        containerWidth: CGFloat?
+    ) -> CGSize {
+        let fitting = controller.view.fittingSize
+        let naturalWidth = fitting.width.isFinite ? max(0, ceil(fitting.width)) : 0
+
+        // Step 1: natural width comes from the host's ideal fitting size so `.frame(maxWidth: .infinity)`
+        // descendants report their real longest-line width instead of infinity.
+        // Step 2: measure the wrapped height at the concrete hosted width.
+        let concreteWidth: CGFloat
+        if expandsWidth {
+            let container = (containerWidth ?? 0).isFinite ? max(0, containerWidth ?? 0) : 0
+            concreteWidth = max(1, max(naturalWidth, container))
+        } else {
+            concreteWidth = max(1, naturalWidth)
+        }
+        let fitted = controller.sizeThatFits(in: CGSize(width: concreteWidth, height: CGFloat.greatestFiniteMagnitude))
+        let fittedWidth = fitted.width.isFinite ? max(0, ceil(fitted.width)) : 0
+        let fittedHeight = fitted.height.isFinite ? max(0, ceil(fitted.height)) : 0
+        let width = expandsWidth ? naturalWidth : max(naturalWidth, fittedWidth)
+        return CGSize(width: width, height: fittedHeight)
     }
 
     public func sizeThatFits(
@@ -512,6 +575,6 @@ public struct HorizontalPassthroughScrollView<Content: View>: NSViewRepresentabl
 
     @MainActor
     public final class Coordinator {
-        fileprivate var hostingView: ObservingHostingView<Content>?
+        fileprivate var hostingController: ObservingHostingController<Content>?
     }
 }

@@ -1120,7 +1120,7 @@ public final class RichParagraphTextView: NSTextView {
             CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
             nil
         )
-        return ceil(suggested.width) + textContainerInset.width * 2 + 2
+        return ceil(suggested.width) + textContainerInset.width * 2 + 4
     }
 
     public func measureHeight(forWidth width: CGFloat) -> CGFloat {
@@ -1172,6 +1172,8 @@ public struct RichTextBlockView: View {
     var forceBold: Bool = false
     let onOpenLink: (String) -> Void
     var onOpenExternalURL: ((URL) -> Void)?
+    var fitContentWidth: Bool = false
+    var maxNaturalWidth: CGFloat?
 
     public init(
         block: RichTextBlockInfo,
@@ -1181,7 +1183,9 @@ public struct RichTextBlockView: View {
         alignment: NSTextAlignment = .natural,
         forceBold: Bool = false,
         onOpenLink: @escaping (String) -> Void,
-        onOpenExternalURL: ((URL) -> Void)? = nil
+        onOpenExternalURL: ((URL) -> Void)? = nil,
+        fitContentWidth: Bool = false,
+        maxNaturalWidth: CGFloat? = nil
     ) {
         self.block = block
         self.compact = compact
@@ -1191,21 +1195,33 @@ public struct RichTextBlockView: View {
         self.forceBold = forceBold
         self.onOpenLink = onOpenLink
         self.onOpenExternalURL = onOpenExternalURL
+        self.fitContentWidth = fitContentWidth
+        self.maxNaturalWidth = maxNaturalWidth
+    }
+
+    @ViewBuilder
+    private var blockContent: some View {
+        RichTextBlockRepresentable(
+            block: block,
+            compact: compact,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            alignment: alignment,
+            forceBold: forceBold,
+            onOpenLink: onOpenLink,
+            onOpenExternalURL: onOpenExternalURL,
+            fitContentWidth: fitContentWidth,
+            maxNaturalWidth: maxNaturalWidth
+        )
     }
 
     public var body: some View {
         if !block.text.isEmpty {
-            RichTextBlockRepresentable(
-                block: block,
-                compact: compact,
-                dark: dark,
-                increasedContrast: increasedContrast,
-                alignment: alignment,
-                forceBold: forceBold,
-                onOpenLink: onOpenLink,
-                onOpenExternalURL: onOpenExternalURL
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if fitContentWidth {
+                blockContent
+            } else {
+                blockContent.frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 }
@@ -1219,6 +1235,8 @@ private struct RichTextBlockRepresentable: NSViewRepresentable {
     var forceBold: Bool = false
     let onOpenLink: (String) -> Void
     var onOpenExternalURL: ((URL) -> Void)?
+    var fitContentWidth: Bool = false
+    var maxNaturalWidth: CGFloat?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1250,7 +1268,15 @@ private struct RichTextBlockRepresentable: NSViewRepresentable {
         context.coordinator.parent = self
         context.coordinator.applyContent(to: textView)
         let targetWidth: CGFloat
-        if let proposed = proposal.width, proposed.isFinite, proposed > 1 {
+        if fitContentWidth {
+            let natural = textView.naturalSingleLineWidth()
+            let cappedNatural = maxNaturalWidth.map { min(natural, $0) } ?? natural
+            if let proposed = proposal.width, proposed.isFinite, proposed > 1 {
+                targetWidth = min(proposed, cappedNatural)
+            } else {
+                targetWidth = cappedNatural
+            }
+        } else if let proposed = proposal.width, proposed.isFinite, proposed > 1 {
             targetWidth = proposed
         } else {
             let natural = textView.naturalSingleLineWidth()

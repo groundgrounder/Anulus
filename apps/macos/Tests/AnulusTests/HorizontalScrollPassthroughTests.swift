@@ -1,5 +1,6 @@
 import AnulusCore
 import AppKit
+import Combine
 import CoreGraphics
 import Foundation
 import SwiftUI
@@ -622,5 +623,220 @@ struct HorizontalScrollPassthroughTests {
             flushScrollRunLoop()
             #expect(outerVerticalScroll.contentView.bounds.origin.y > afterCodeY)
         }
+    }
+
+    // MARK: - 6. Multiline Markdown Table Geometry Regression
+
+    @MainActor
+    private final class StreamingTableModel: ObservableObject {
+        @Published var rows: [[RichTextBlockInfo]]
+
+        init(rows: [[RichTextBlockInfo]]) {
+            self.rows = rows
+        }
+    }
+
+    private struct StreamingTableView: View {
+        @ObservedObject var model: StreamingTableModel
+        let headers: [RichTextBlockInfo]
+        let dark: Bool
+        let increasedContrast: Bool
+
+        var body: some View {
+            ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    MarkdownTableView(
+                        alignments: Array(repeating: .left, count: headers.count),
+                        headers: headers,
+                        rows: model.rows,
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        onOpenLink: { _ in }
+                    )
+                }
+                .padding(16)
+            }
+            .frame(width: 650, height: 650)
+        }
+    }
+
+    private static func multilineTableHeaders() -> [RichTextBlockInfo] {
+        [
+            "会话上下文与工具调用统计说明",
+            "Streaming update trace interval",
+            "最终渲染结果验证摘要"
+        ].map { RichTextBlockInfo(text: $0, spans: [], links: [], paragraphs: []) }
+    }
+
+    private static func multilineTableRows(count: Int) -> [[RichTextBlockInfo]] {
+        (0..<count).map { index in
+            [
+                RichTextBlockInfo(
+                    text: "第 \(index + 1) 行：这是一段很长的中文单元格内容，包含 streaming markdown table layout 与精确换行验证，确保超出列宽上限后仍能完整显示。",
+                    spans: [],
+                    links: [],
+                    paragraphs: []
+                ),
+                RichTextBlockInfo(
+                    text: "Row \(index + 1): long English cell content ensures the natural single line width exceeds the 320pt table column cap and wraps across multiple lines.",
+                    spans: [],
+                    links: [],
+                    paragraphs: []
+                ),
+                RichTextBlockInfo(
+                    text: "第三列第 \(index + 1) 行：混合 Chinese and English tokens 用来验证多行单元格的换行高度与上下边界零裁切。",
+                    spans: [],
+                    links: [],
+                    paragraphs: []
+                ),
+            ]
+        }
+    }
+
+    private func mountTable(
+        rows: [[RichTextBlockInfo]],
+        headers: [RichTextBlockInfo],
+        dark: Bool = false,
+        increasedContrast: Bool = false
+    ) -> NonIntrusiveTestWindow {
+        let content = ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                MarkdownTableView(
+                    alignments: Array(repeating: .left, count: headers.count),
+                    headers: headers,
+                    rows: rows,
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    onOpenLink: { _ in }
+                )
+            }
+            .padding(16)
+        }
+        .frame(width: 650, height: 650)
+        return mountTestWindow(content, size: NSSize(width: 700, height: 720))
+    }
+
+    private func pumpTableLayout(_ window: NSWindow, rounds: Int = 6) async {
+        for _ in 0..<rounds {
+            await pumpTestWindow(window)
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.layoutIfNeeded()
+    }
+
+    private func expectUnclippedCells(
+        in scrollView: HorizontalPassthroughNSScrollView,
+        expectedCellCount: Int? = nil,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        guard let documentView = scrollView.documentView else {
+            Issue.record("Missing documentView", sourceLocation: sourceLocation)
+            return
+        }
+        let textViews = collectAppKitViews(RichParagraphTextView.self, in: documentView)
+        if let expectedCellCount {
+            #expect(textViews.count == expectedCellCount, sourceLocation: sourceLocation)
+        }
+        #expect(!textViews.isEmpty, sourceLocation: sourceLocation)
+
+        let docBounds = documentView.bounds
+        let epsilon: CGFloat = 0.75
+        for textView in textViews {
+            let rect = textView.convert(textView.bounds, to: documentView)
+            #expect(rect.minX >= docBounds.minX - epsilon, "Cell clipped on left: \(rect)", sourceLocation: sourceLocation)
+            #expect(rect.maxX <= docBounds.maxX + epsilon, "Cell clipped on right: \(rect)", sourceLocation: sourceLocation)
+            #expect(rect.minY >= docBounds.minY - epsilon, "Cell clipped on top: \(rect)", sourceLocation: sourceLocation)
+            #expect(rect.maxY <= docBounds.maxY + epsilon, "Cell clipped on bottom: \(rect)", sourceLocation: sourceLocation)
+        }
+        #expect(
+            scrollView.bounds.height >= docBounds.height - epsilon,
+            "Scroll view height \(scrollView.bounds.height) shorter than document height \(docBounds.height)",
+            sourceLocation: sourceLocation
+        )
+    }
+
+    @Test("Multiline mixed CJK/English wide table renders header and last row without vertical or horizontal clipping")
+    func multilineWideTableRendersWithoutClipping() async throws {
+        let headers = Self.multilineTableHeaders()
+        let rows = Self.multilineTableRows(count: 5)
+        let window = mountTable(rows: rows, headers: headers)
+        defer { window.close() }
+
+        await pumpTableLayout(window)
+
+        let scrollViews = collectAppKitViews(HorizontalPassthroughNSScrollView.self, in: window.contentView)
+        #expect(scrollViews.count == 1)
+        guard let scrollView = scrollViews.first, let documentView = scrollView.documentView else {
+            Issue.record("Missing table scroll view or document view")
+            return
+        }
+
+        #expect(scrollView.canScrollHorizontally)
+        #expect(documentView.bounds.height > 200)
+        expectUnclippedCells(in: scrollView, expectedCellCount: (1 + 5) * 3)
+    }
+
+    @Test("Streaming table rows grow document and scroll view heights together with zero clipping")
+    func streamingTableRowsGrowGeometryTogether() async throws {
+        let headers = Self.multilineTableHeaders()
+        let model = StreamingTableModel(rows: Self.multilineTableRows(count: 2))
+        let window = mountTestWindow(
+            StreamingTableView(model: model, headers: headers, dark: false, increasedContrast: false),
+            size: NSSize(width: 700, height: 720)
+        )
+        defer { window.close() }
+
+        await pumpTableLayout(window)
+
+        let scrollViews = collectAppKitViews(HorizontalPassthroughNSScrollView.self, in: window.contentView)
+        #expect(scrollViews.count == 1)
+        guard let scrollView = scrollViews.first, let documentView = scrollView.documentView else {
+            Issue.record("Missing streaming table scroll view or document view")
+            return
+        }
+
+        let initialFrameHeight = scrollView.frame.height
+        let initialDocumentHeight = documentView.frame.height
+        expectUnclippedCells(in: scrollView, expectedCellCount: (1 + 2) * 3)
+
+        model.rows = Self.multilineTableRows(count: 6)
+        await pumpTableLayout(window, rounds: 10)
+
+        let grownFrameHeight = scrollView.frame.height
+        let grownDocumentHeight = documentView.frame.height
+        #expect(grownFrameHeight > initialFrameHeight + 1)
+        #expect(grownDocumentHeight > initialDocumentHeight + 1)
+        #expect(abs((grownFrameHeight - initialFrameHeight) - (grownDocumentHeight - initialDocumentHeight)) <= 1)
+        expectUnclippedCells(in: scrollView, expectedCellCount: (1 + 6) * 3)
+    }
+
+    @Test("Narrow short-text table stays below container width without horizontal scrolling or clipping")
+    func narrowTableDoesNotExpand() async throws {
+        let headers = ["名称", "数值", "状态"].map {
+            RichTextBlockInfo(text: $0, spans: [], links: [], paragraphs: [])
+        }
+        let rows = [
+            ["缓存", "42", "正常"],
+            ["索引", "7", "完成"],
+            ["队列", "128", "空闲"],
+        ].map { row in
+            row.map { RichTextBlockInfo(text: $0, spans: [], links: [], paragraphs: []) }
+        }
+
+        let window = mountTable(rows: rows, headers: headers)
+        defer { window.close() }
+
+        await pumpTableLayout(window)
+
+        let scrollViews = collectAppKitViews(HorizontalPassthroughNSScrollView.self, in: window.contentView)
+        #expect(scrollViews.count == 1)
+        guard let scrollView = scrollViews.first else {
+            Issue.record("Missing narrow table scroll view")
+            return
+        }
+
+        #expect(scrollView.naturalContentSize.width < 420)
+        #expect(!scrollView.canScrollHorizontally)
+        expectUnclippedCells(in: scrollView, expectedCellCount: (1 + 3) * 3)
     }
 }

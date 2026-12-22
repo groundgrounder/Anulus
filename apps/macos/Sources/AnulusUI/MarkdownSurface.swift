@@ -779,7 +779,9 @@ public struct MarkdownTableView: View {
                     alignment: nsAlign,
                     forceBold: isHeader,
                     onOpenLink: onOpenLink,
-                    onOpenExternalURL: onOpenExternalURL
+                    onOpenExternalURL: onOpenExternalURL,
+                    fitContentWidth: true,
+                    maxNaturalWidth: 320
                 )
                 .frame(minWidth: 84, maxWidth: 320, alignment: frameAlignment)
             }
