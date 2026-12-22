@@ -1,7 +1,11 @@
 # Anulus development
 
-Anulus is a Linux Rust workspace. Run formatting, Clippy, and tests in the Nix
-development shell. Run the public-tree check after staging changes.
+Anulus is a cross-platform Rust workspace with a macOS Swift client. On Linux,
+run formatting, Clippy, and tests in the Nix development shell. On macOS, use
+the native Rust toolchain and SwiftPM in `apps/macos`: run
+`./tools/build-macos-ffi.sh`, then `swift build` / `swift test --no-parallel`,
+and check copy with `python3 -B tools/check-macos-copy.py`. Run the public-tree
+check (`python3 -B tools/check-public-tree.py`) after staging changes.
 
 Keep engine credentials, personal configuration, machine-specific paths, and
 captured sessions outside the repository. The bundled workflow is a generic

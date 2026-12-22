@@ -1256,6 +1256,7 @@ fn long_protocol_input_has_a_distinct_validation_error() {
 #[test]
 fn git_probe_runs_without_holding_the_global_state_lock() {
     use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
     let fixture = Fixture::new();
     let host = &fixture.host;
     let bin = fixture.root.path().join("mock-bin");
@@ -1278,7 +1279,16 @@ fn git_probe_runs_without_holding_the_global_state_lock() {
     thread::scope(|scope| {
         let dispatch = scope.spawn(|| fixture.dispatch("one"));
         wait(|| entered.exists());
-        let available = host.state.try_lock().is_ok();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let available = loop {
+            if host.state.try_lock().is_ok() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
         fs::write(proceed, "").unwrap();
         assert!(available, "git ran under the global state lock");
         let (job, _) = dispatch.join().unwrap();

@@ -1104,15 +1104,51 @@ struct MarkdownEditorSettingsStatsTests {
         let binary = samples.appending(path: "payload.bin")
         try Data(repeating: 0, count: 12 * 1024).write(to: binary)
 
-        let fixture = ImageRenderer(content:
-            Image(systemName: "mountain.2.fill")
-                .resizable()
-                .scaledToFit()
-                .foregroundStyle(.linearGradient(colors: [.cyan, .blue], startPoint: .top, endPoint: .bottom))
-                .padding(32)
-                .frame(width: 640, height: 360)
+        let width = 640
+        let height = 360
+        let context = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let gradient = try #require(CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: [
+                CGColor(red: 0.05, green: 0.72, blue: 0.95, alpha: 1),
+                CGColor(red: 0.08, green: 0.18, blue: 0.55, alpha: 1),
+            ] as CFArray,
+            locations: [0, 1]
+        ))
+        context.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: 0, y: height),
+            end: CGPoint(x: 0, y: 0),
+            options: []
         )
-        let pixels = try #require(fixture.cgImage)
+        context.setFillColor(CGColor(red: 0.10, green: 0.24, blue: 0.36, alpha: 1))
+        context.beginPath()
+        context.move(to: CGPoint(x: 0, y: 0))
+        context.addLine(to: CGPoint(x: 155, y: 235))
+        context.addLine(to: CGPoint(x: 320, y: 105))
+        context.addLine(to: CGPoint(x: 470, y: 285))
+        context.addLine(to: CGPoint(x: width, y: 85))
+        context.addLine(to: CGPoint(x: width, y: 0))
+        context.closePath()
+        context.fillPath()
+        context.setFillColor(CGColor(red: 0.35, green: 0.72, blue: 0.85, alpha: 1))
+        context.beginPath()
+        context.move(to: CGPoint(x: 155, y: 235))
+        context.addLine(to: CGPoint(x: 190, y: 205))
+        context.addLine(to: CGPoint(x: 220, y: 230))
+        context.addLine(to: CGPoint(x: 260, y: 180))
+        context.addLine(to: CGPoint(x: 320, y: 105))
+        context.closePath()
+        context.fillPath()
+        let pixels = try #require(context.makeImage())
         let pngData = try #require(NSBitmapImageRep(cgImage: pixels).representation(using: .png, properties: [:]))
         try pngData.write(to: png)
 
