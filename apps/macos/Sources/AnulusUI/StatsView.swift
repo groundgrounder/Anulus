@@ -120,13 +120,6 @@ private extension StatsTimePeriod {
     }
 }
 
-private struct BreakdownBarItem: Identifiable {
-    let id: String
-    let label: String
-    let tokens: Double
-    let isTrial: Bool
-}
-
 private struct QualityBarSegment: Identifiable {
     let id: String
     let modelLabel: String
@@ -393,13 +386,12 @@ public struct StatsView: View {
     // MARK: - Module 1: Overview
 
     private func overviewModule(_ report: StatsReportInfo) -> some View {
-        let summary = StatsAnalytics.qualitySummary(from: report)
         let tokenSlices = StatsAnalytics.tokenComposition(from: report.overall.tokens)
         let roleSlices = StatsAnalytics.roleBreakdown(from: report.runs)
         let outcomeSlices = StatsAnalytics.outcomeBreakdown(from: report.runs)
 
         return VStack(alignment: .leading, spacing: 16) {
-            overviewKpiRow(report.overall, techBugCount: summary.techBugCount)
+            overviewKpiRow(report.overall, runs: report.runs)
 
             HStack(alignment: .top, spacing: 14) {
                 tokenCompositionCard(tokenSlices)
@@ -416,46 +408,19 @@ public struct StatsView: View {
 
     public static func overviewKpiItems(
         for metrics: StatsMetricsInfo,
-        techBugCount: UInt64? = nil
+        runs: [StatsRunInfo] = []
     ) -> [StatsKpiItem] {
+        let execution = StatsAnalytics.l3ExecutionSummary(from: runs, fallback: metrics)
         let passRate = StatsFormatter.firstPassRate(passed: metrics.verifyPassed, rework: metrics.verifyRework)
-        let resolvedTechBugCount: UInt64 = {
-            if let techBugCount {
-                return techBugCount
-            }
-            if let reasonCount = metrics.reasonCodes["tech_bug"] {
-                return min(reasonCount, metrics.verifyRework)
-            }
-            let decided = metrics.verifyPassed + metrics.verifyRework
-            if let rate = metrics.techBugReworkRate, rate.isFinite, decided > 0 {
-                let inferred = UInt64(max(0.0, (rate * Double(decided)).rounded()))
-                return min(inferred, metrics.verifyRework)
-            }
-            return 0
-        }()
         let passTone: StatsKpiTone = {
             guard let passRate else { return .secondary }
             return passRate >= 0.80 ? .success : .amber
         }()
         let totalTokens = StatsFormatter.totalTokens(metrics.tokens)
-        let tokenDetail: String = {
-            let inputStr = StatsFormatter.compactTokens(Double(metrics.tokens.input) ?? 0)
-            let outputStr = StatsFormatter.compactTokens(Double(metrics.tokens.output) ?? 0)
-            if let hitRate = metrics.cacheHitRate {
-                return L10n.format(
-                    "stats.kpi.token_counts_with_cache",
-                    StatsFormatter.formatPercent(hitRate),
-                    inputStr,
-                    outputStr
-                )
-            }
-            return L10n.format(
-                "stats.kpi.token_counts",
-                inputStr,
-                StatsFormatter.compactTokens(StatsFormatter.cachedTokens(metrics.tokens)),
-                outputStr
-            )
-        }()
+        let tokenDetail = L10n.format(
+            "stats.kpi.token_cache_hit",
+            StatsFormatter.formatPercent(metrics.cacheHitRate)
+        )
 
         let cost = StatsFormatter.totalCost(metrics.cost)
         let fourthItem: StatsKpiItem
@@ -465,26 +430,15 @@ public struct StatsView: View {
                 let rate = cost / (totalTokens / 1_000_000)
                 return rate.isFinite ? rate : nil
             }()
-            let costDetail: String = {
-                if let unitCost {
-                    return L10n.format(
-                        "stats.kpi.cost_detail",
-                        StatsFormatter.formatUSD(unitCost),
-                        StatsFormatter.formatDuration(metrics.medianDurationSec)
-                    )
-                }
-                return L10n.format(
-                    "stats.kpi.duration",
-                    StatsFormatter.formatDuration(metrics.medianDurationSec),
-                    StatsFormatter.formatDurationInt(metrics.p90DurationSec)
-                )
-            }()
+            let unitCostText = unitCost.map {
+                L10n.format("stats.cost.per_million_value", StatsFormatter.formatUSD($0))
+            } ?? L10n.string("stats.unavailable")
             fourthItem = StatsKpiItem(
                 id: "overview-cost",
                 title: L10n.string("stats.kpi.equivalent_cost"),
                 value: StatsFormatter.formatUSD(cost),
                 tone: .primary,
-                detail: costDetail,
+                detail: L10n.format("stats.kpi.cost_avg_detail", unitCostText),
                 tooltip: Self.costBreakdownTooltip(metrics.cost)
             )
         } else {
@@ -501,14 +455,13 @@ public struct StatsView: View {
         return [
             StatsKpiItem(
                 id: "overview-runs",
-                title: L10n.string("stats.kpi.runs"),
-                value: StatsFormatter.groupedInteger(metrics.totalRuns),
+                title: L10n.string("stats.kpi.executions"),
+                value: StatsFormatter.groupedInteger(execution.totalCount),
                 tone: .primary,
                 detail: L10n.format(
-                    "stats.kpi.run_counts",
-                    StatsFormatter.groupedInteger(metrics.deliveries),
-                    StatsFormatter.groupedInteger(metrics.failures),
-                    StatsFormatter.groupedInteger(metrics.envIssues)
+                    "stats.kpi.execution_counts",
+                    StatsFormatter.groupedInteger(execution.deliveredCount),
+                    StatsFormatter.groupedInteger(execution.failedCount)
                 )
             ),
             StatsKpiItem(
@@ -519,8 +472,7 @@ public struct StatsView: View {
                 detail: L10n.format(
                     "stats.kpi.quality_counts",
                     StatsFormatter.groupedInteger(metrics.verifyPassed),
-                    StatsFormatter.groupedInteger(metrics.verifyRework),
-                    StatsFormatter.groupedInteger(resolvedTechBugCount)
+                    StatsFormatter.groupedInteger(metrics.verifyRework)
                 )
             ),
             StatsKpiItem(
@@ -616,8 +568,8 @@ public struct StatsView: View {
         ]
     }
 
-    private func overviewKpiRow(_ metrics: StatsMetricsInfo, techBugCount: UInt64? = nil) -> some View {
-        kpiStrip(Self.overviewKpiItems(for: metrics, techBugCount: techBugCount))
+    private func overviewKpiRow(_ metrics: StatsMetricsInfo, runs: [StatsRunInfo]) -> some View {
+        kpiStrip(Self.overviewKpiItems(for: metrics, runs: runs))
     }
 
     private func tokenCompositionCard(_ slices: [StatsTokenCompositionSlice]) -> some View {
@@ -881,12 +833,15 @@ public struct StatsView: View {
         }
     }
 
-    private func breakdownBarItems(_ report: StatsReportInfo) -> [BreakdownBarItem] {
-        let items: [BreakdownBarItem] = {
+    private func breakdownDonutItems(
+        _ report: StatsReportInfo,
+        hasUnroutedInteractive: Bool
+    ) -> [StatsBreakdownSlice] {
+        let rawItems: [(id: String, label: String, tokens: Double, isTrial: Bool)] = {
             switch model.activeBreakdownTab {
             case .modelFamily:
                 return report.byModelFamily.map {
-                    BreakdownBarItem(
+                    (
                         id: "fam-\($0.name)",
                         label: StatsFormatter.displayFamily($0.name),
                         tokens: StatsFormatter.totalTokens($0.metrics.tokens),
@@ -895,7 +850,7 @@ public struct StatsView: View {
                 }
             case .model:
                 return report.byModel.enumerated().map { idx, row in
-                    BreakdownBarItem(
+                    (
                         id: "mod-\(idx)-\(row.name ?? "")",
                         label: StatsFormatter.displayOptionalName(row.name),
                         tokens: StatsFormatter.totalTokens(row.metrics.tokens),
@@ -904,7 +859,7 @@ public struct StatsView: View {
                 }
             case .engine:
                 return report.byEngine.enumerated().map { idx, row in
-                    BreakdownBarItem(
+                    (
                         id: "eng-\(idx)-\(row.name ?? "")",
                         label: StatsFormatter.displayOptionalName(row.name),
                         tokens: StatsFormatter.totalTokens(row.metrics.tokens),
@@ -913,16 +868,19 @@ public struct StatsView: View {
                 }
             case .profile:
                 return report.byProfile.enumerated().map { idx, row in
-                    BreakdownBarItem(
+                    (
                         id: "pro-\(idx)-\(row.name ?? "")",
-                        label: StatsFormatter.displayOptionalName(row.name),
+                        label: StatsFormatter.displayProfileName(
+                            row.name,
+                            hasUnroutedInteractive: hasUnroutedInteractive
+                        ),
                         tokens: StatsFormatter.totalTokens(row.metrics.tokens),
                         isTrial: false
                     )
                 }
             case .workspace:
                 return report.byWorkspace.enumerated().map { idx, row in
-                    BreakdownBarItem(
+                    (
                         id: "ws-\(idx)-\(row.name ?? "")",
                         label: StatsFormatter.displayOptionalName(row.name),
                         tokens: StatsFormatter.totalTokens(row.metrics.tokens),
@@ -931,13 +889,89 @@ public struct StatsView: View {
                 }
             }
         }()
-        return Array(items.sorted { $0.tokens > $1.tokens }.prefix(6))
+        return StatsAnalytics.breakdownDonutSlices(
+            from: rawItems,
+            otherLabel: L10n.string("stats.other")
+        )
+    }
+
+    private func breakdownSliceColor(_ slice: StatsBreakdownSlice, index: Int) -> Color {
+        slice.isOther ? Color(nsColor: .systemGray) : modelSeriesColor(index: index)
+    }
+
+    private func breakdownDonutCard(_ slices: [StatsBreakdownSlice]) -> some View {
+        let minVisualShare = slices.count > 1 ? min(0.03, 0.5 / Double(slices.count)) : 1.0
+        let angularInset: CGFloat = slices.count > 1 ? 1.0 : 0
+        let compact = isCompactOverview
+        let donutSize = tokenDonutSize
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 0) {
+                Spacer(minLength: 0)
+                HStack(alignment: .center, spacing: compact ? 16 : 32) {
+                    Chart {
+                        ForEach(Array(slices.enumerated()), id: \.element.id) { index, slice in
+                            SectorMark(
+                                angle: .value(
+                                    L10n.string("stats.column.tokens"),
+                                    max(slice.share, minVisualShare)
+                                ),
+                                innerRadius: .ratio(0.62),
+                                angularInset: angularInset
+                            )
+                            .cornerRadius(2)
+                            .foregroundStyle(breakdownSliceColor(slice, index: index))
+                        }
+                    }
+                    .chartLegend(.hidden)
+                    .frame(width: donutSize, height: donutSize)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(slices.enumerated()), id: \.element.id) { index, slice in
+                            HStack(spacing: 12) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(breakdownSliceColor(slice, index: index))
+                                        .frame(width: 7, height: 7)
+                                    Text(slice.label)
+                                        .font(.system(size: compact ? 11 : 11.5))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                Spacer(minLength: 16)
+                                HStack(spacing: compact ? 6 : 8) {
+                                    Text(StatsFormatter.compactTokens(slice.tokens))
+                                        .font(.system(size: compact ? 11 : 11.5, weight: .medium))
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Text(StatsFormatter.formatPercent(slice.share))
+                                        .font(.system(size: compact ? 10.5 : 11))
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .frame(width: compact ? 38 : 42, alignment: .trailing)
+                                }
+                            }
+                        }
+                    }
+                    .frame(minWidth: 210, maxWidth: 280)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 158)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground)
     }
 
     private func breakdownSection(_ report: StatsReportInfo) -> some View {
         let totalTokens = StatsFormatter.totalTokens(report.overall.tokens)
-        let barItems = breakdownBarItems(report)
-        let maxBarTokens = barItems.map(\.tokens).max() ?? 0
+        let hasUnroutedInteractive = StatsAnalytics.hasUnroutedInteractiveRuns(in: report.runs)
+        let donutSlices = breakdownDonutItems(report, hasUnroutedInteractive: hasUnroutedInteractive)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -956,34 +990,8 @@ public struct StatsView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
 
-            if !barItems.isEmpty && maxBarTokens > 0 {
-                VStack(alignment: .leading, spacing: 0) {
-                    Chart(barItems) { item in
-                        BarMark(
-                            x: .value(L10n.string("stats.column.tokens"), item.tokens),
-                            y: .value(L10n.string("stats.column.group"), item.label)
-                        )
-                        .cornerRadius(4)
-                        .foregroundStyle(item.isTrial ? ChromePalette.amber(dark: dark) : Color.accentColor)
-                        .annotation(position: .trailing, alignment: .leading, spacing: 6) {
-                            Text(StatsFormatter.compactTokens(item.tokens))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                    }
-                    .chartXAxis(.hidden)
-                    .chartYAxis {
-                        AxisMarks { _ in
-                            AxisValueLabel()
-                                .font(.system(size: 11.5))
-                        }
-                    }
-                    .chartXScale(domain: 0...(maxBarTokens * 1.24))
-                    .frame(height: CGFloat(max(84, barItems.count * 26)))
-                }
-                .padding(14)
-                .background(cardBackground)
+            if !donutSlices.isEmpty {
+                breakdownDonutCard(donutSlices)
             }
 
             table {
@@ -1000,9 +1008,16 @@ public struct StatsView: View {
                         ForEach(Array(report.byModel.enumerated()), id: \.offset) { _, row in
                             modelRow(row, totalTokens: totalTokens)
                         }
-                    case .engine: groupRows(report.byEngine, totalTokens: totalTokens)
-                    case .profile: groupRows(report.byProfile, totalTokens: totalTokens)
-                    case .workspace: groupRows(report.byWorkspace, totalTokens: totalTokens)
+                    case .engine:
+                        groupRows(report.byEngine, totalTokens: totalTokens)
+                    case .profile:
+                        groupRows(
+                            report.byProfile,
+                            totalTokens: totalTokens,
+                            hasUnroutedInteractive: hasUnroutedInteractive
+                        )
+                    case .workspace:
+                        groupRows(report.byWorkspace, totalTokens: totalTokens)
                     }
                 }
             }
@@ -1025,11 +1040,19 @@ public struct StatsView: View {
         .modifier(StatsTableHeader())
     }
 
-    private func groupRows(_ groups: [StatsGroupStatsInfo], totalTokens: Double) -> some View {
+    private func groupRows(
+        _ groups: [StatsGroupStatsInfo],
+        totalTokens: Double,
+        hasUnroutedInteractive: Bool = false
+    ) -> some View {
         ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
             rowDivider
             breakdownRow(
-                name: Text(StatsFormatter.displayOptionalName(group.name)),
+                name: Text(
+                    hasUnroutedInteractive
+                        ? StatsFormatter.displayProfileName(group.name, hasUnroutedInteractive: true)
+                        : StatsFormatter.displayOptionalName(group.name)
+                ),
                 metrics: group.metrics,
                 totalTokens: totalTokens
             )
@@ -1100,8 +1123,13 @@ public struct StatsView: View {
             rate: Text(StatsFormatter.formatPercent(metrics.reworkRate))
                 .foregroundStyle(rateColor(metrics.reworkRate, threshold: 0.15))
                 .help(L10n.string("stats.metric.verify_rework_tooltip")),
-            share: bar(share, label: StatsFormatter.compactTokens(tokens), width: 52, tint: .accentColor)
-                .help(StatsFormatter.formatPercent(totalTokens > 0 ? share : nil)),
+            share: HStack(spacing: 5) {
+                Text(StatsFormatter.compactTokens(tokens))
+                Text(StatsFormatter.formatPercent(totalTokens > 0 ? share : nil))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 42, alignment: .trailing)
+            }
+            .help(StatsFormatter.formatPercent(totalTokens > 0 ? share : nil)),
             cacheHit: Text(StatsFormatter.formatPercent(metrics.cacheHitRate))
                 .foregroundStyle(metrics.cacheHitRate != nil ? .primary : .secondary),
             unitCost: Text(StatsFormatter.formatUnitCost(unitCost))
@@ -1686,9 +1714,16 @@ public struct StatsView: View {
                 if filtered.isEmpty {
                     emptyCardRow
                 } else {
-                    ForEach(Array(filtered.enumerated()), id: \.offset) { _, run in
-                        rowDivider
-                        runLogRow(run)
+                    let firstEventId = filtered.first?.eventId
+                    LazyVStack(spacing: 0) {
+                        ForEach(filtered, id: \.eventId) { run in
+                            VStack(spacing: 0) {
+                                if run.eventId != firstEventId {
+                                    rowDivider
+                                }
+                                runLogRow(run)
+                            }
+                        }
                     }
                 }
             }
@@ -1869,9 +1904,9 @@ public struct StatsView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
-                .lineLimit(2)
-                .minimumScaleFactor(0.85)
-                .frame(minHeight: 26, alignment: .topLeading)
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .frame(minHeight: 15, alignment: .topLeading)
         }
         .padding(.leading, isFirst ? 2 : 16)
         .padding(.trailing, isLast ? 2 : 16)
@@ -2045,18 +2080,24 @@ public struct StatsView: View {
         return String(format: "%02d-%02d", comps.month ?? 0, comps.day ?? 0)
     }
 
+    @MainActor
+    private static let shortTimestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
+
+    @MainActor
     private static func shortTimestamp(_ rfc3339: String) -> String {
         guard let date = StatsAnalytics.parseTimestamp(rfc3339) else {
             return L10n.string("stats.unavailable")
         }
-        let comps = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: date)
-        return String(
-            format: "%02d-%02d %02d:%02d",
-            comps.month ?? 0,
-            comps.day ?? 0,
-            comps.hour ?? 0,
-            comps.minute ?? 0
-        )
+        let currentZone = TimeZone.current
+        if shortTimestampFormatter.timeZone != currentZone {
+            shortTimestampFormatter.timeZone = currentZone
+        }
+        return shortTimestampFormatter.string(from: date)
     }
 
     private func sectionTitle(_ title: String) -> some View {

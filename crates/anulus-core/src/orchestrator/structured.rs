@@ -1052,6 +1052,7 @@ pub(super) struct InteractiveTurnRecorder {
     session_id: String,
     role: Role,
     engine: String,
+    default_family: Option<String>,
     family_rules: Vec<crate::routing::FamilyRule>,
     #[cfg(test)]
     append_gate: Option<Arc<AppendGate>>,
@@ -1070,6 +1071,11 @@ impl InteractiveTurnRecorder {
             session_id: launch.id.into(),
             role: launch.role,
             engine: launch.stack.engine.clone(),
+            default_family: state
+                .config
+                .engines
+                .get(&launch.stack.engine)
+                .and_then(|engine| engine.default_family.clone()),
             family_rules: state.config.family_rules.clone(),
             #[cfg(test)]
             append_gate: None,
@@ -1087,15 +1093,34 @@ impl InteractiveTurnRecorder {
         event.session_id = Some(self.session_id.clone());
         event.engine_session_id = view.observed.engine_session_id.clone();
         event.engine = Some(self.engine.clone());
-        event.model = view.observed.model.clone();
-        event.model_family = event
+        event.model = view
+            .observed
             .model
-            .as_deref()
-            .map(|model| classify_model_family(Some(model), None, None, &self.family_rules));
+            .clone()
+            .or_else(|| view.controls.current_model_id.clone());
+        let family = classify_model_family(
+            event.model.as_deref(),
+            None,
+            self.default_family.as_deref(),
+            &self.family_rules,
+        );
+        event.model_family = (family != crate::routing::UNKNOWN_FAMILY).then_some(family);
         event.duration_sec = Some(duration.as_secs());
         event.usage = Some(usage);
         view.output_filter.scrub_ledger_event(&mut event);
         Some(event)
+    }
+
+    #[cfg(test)]
+    pub(super) fn event_for_test(
+        &self,
+        observed_model: Option<&str>,
+        current_model_id: Option<&str>,
+    ) -> Option<Event> {
+        let mut view = SessionView::default();
+        view.observed.model = observed_model.map(str::to_owned);
+        view.controls.current_model_id = current_model_id.map(str::to_owned);
+        self.event(&view, Usage::default(), Duration::from_secs(5))
     }
 
     fn append(&self, event: &Event) {
@@ -2768,6 +2793,7 @@ mod tests {
             session_id: "gate-session".into(),
             role: Role::L2Interactive,
             engine: "mock".into(),
+            default_family: None,
             family_rules: Vec::new(),
             append_gate: Some(gate),
         };

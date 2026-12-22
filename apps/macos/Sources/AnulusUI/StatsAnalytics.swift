@@ -1,6 +1,43 @@
 import AnulusCore
 import Foundation
 
+public struct StatsExecutionSummary: Equatable, Sendable {
+    public let totalCount: UInt64
+    public let deliveredCount: UInt64
+    public let failedCount: UInt64
+
+    public nonisolated init(totalCount: UInt64, deliveredCount: UInt64, failedCount: UInt64) {
+        self.totalCount = totalCount
+        self.deliveredCount = deliveredCount
+        self.failedCount = failedCount
+    }
+}
+
+public struct StatsBreakdownSlice: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let tokens: Double
+    public let share: Double
+    public let isOther: Bool
+    public let isTrial: Bool
+
+    public nonisolated init(
+        id: String,
+        label: String,
+        tokens: Double,
+        share: Double,
+        isOther: Bool = false,
+        isTrial: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.tokens = tokens
+        self.share = share
+        self.isOther = isOther
+        self.isTrial = isTrial
+    }
+}
+
 public enum StatsTokenKind: String, CaseIterable, Identifiable, Sendable {
     case input
     case cache
@@ -371,10 +408,126 @@ public enum StatsAnalytics {
     public nonisolated static func parseTimestamp(_ rfc3339: String) -> Date? {
         let trimmed = rfc3339.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        switch parseRFC3339Fast(trimmed) {
+        case let .date(date):
+            return date
+        case .invalidDate:
+            return nil
+        case .unrecognized:
+            break
+        }
         if let withFraction = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
             return withFraction
         }
         return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(trimmed)
+    }
+
+    private enum FastTimestampResult {
+        case date(Date)
+        case invalidDate
+        case unrecognized
+    }
+
+    private nonisolated static func parseRFC3339Fast(_ string: String) -> FastTimestampResult {
+        let bytes = Array(string.utf8)
+        // Minimum: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes)
+        guard bytes.count >= 20 else { return .unrecognized }
+
+        func digit(_ index: Int) -> Int? {
+            let b = bytes[index]
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            return Int(b - 0x30)
+        }
+        func parse2(_ start: Int) -> Int? {
+            guard let a = digit(start), let b = digit(start + 1) else { return nil }
+            return a * 10 + b
+        }
+        func parse4(_ start: Int) -> Int? {
+            guard let a = digit(start), let b = digit(start + 1),
+                  let c = digit(start + 2), let d = digit(start + 3) else { return nil }
+            return a * 1000 + b * 100 + c * 10 + d
+        }
+
+        let sepDateTime = bytes[10]
+        guard bytes[4] == 0x2D, bytes[7] == 0x2D,
+              sepDateTime == 0x54 || sepDateTime == 0x74 || sepDateTime == 0x20,
+              bytes[13] == 0x3A, bytes[16] == 0x3A else {
+            return .unrecognized
+        }
+
+        guard let year = parse4(0),
+              let month = parse2(5),
+              let day = parse2(8),
+              let hour = parse2(11),
+              let minute = parse2(14),
+              let second = parse2(17) else {
+            return .unrecognized
+        }
+
+        var idx = 19
+        var fractionalSeconds = 0.0
+        if idx < bytes.count && bytes[idx] == 0x2E {
+            idx += 1
+            let fracStart = idx
+            var scale = 0.1
+            var digits = 0
+            while idx < bytes.count, let d = digit(idx) {
+                if digits < 9 {
+                    fractionalSeconds += Double(d) * scale
+                    scale *= 0.1
+                }
+                digits += 1
+                idx += 1
+            }
+            guard idx > fracStart else { return .unrecognized }
+        }
+
+        guard idx < bytes.count else { return .unrecognized }
+        let offsetSeconds: Int
+        let tzByte = bytes[idx]
+        if tzByte == 0x5A || tzByte == 0x7A {
+            guard idx + 1 == bytes.count else { return .unrecognized }
+            offsetSeconds = 0
+        } else if tzByte == 0x2B || tzByte == 0x2D {
+            guard idx + 6 == bytes.count, bytes[idx + 3] == 0x3A,
+                  let tzHour = parse2(idx + 1),
+                  let tzMin = parse2(idx + 4) else {
+                return .unrecognized
+            }
+            guard tzHour <= 23, tzMin <= 59 else { return .invalidDate }
+            let mag = tzHour * 3_600 + tzMin * 60
+            offsetSeconds = tzByte == 0x2B ? mag : -mag
+        } else {
+            return .unrecognized
+        }
+
+        guard month >= 1, month <= 12,
+              day >= 1,
+              hour >= 0, hour <= 23,
+              minute >= 0, minute <= 59,
+              second >= 0, second <= 59 else {
+            return .invalidDate
+        }
+
+        let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        let maxDay: Int
+        switch month {
+        case 2: maxDay = isLeap ? 29 : 28
+        case 4, 6, 9, 11: maxDay = 30
+        default: maxDay = 31
+        }
+        guard day <= maxDay else { return .invalidDate }
+
+        // Howard Hinnant's days_from_civil algorithm (Gregorian calendar).
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let mp = month > 2 ? month - 3 : month + 9
+        let doy = (153 * mp + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+        let totalSeconds = Int64(days) * 86_400 + Int64(hour * 3_600 + minute * 60 + second - offsetSeconds)
+        return .date(Date(timeIntervalSince1970: Double(totalSeconds) + fractionalSeconds))
     }
 
     public nonisolated static func runTokens(_ run: StatsRunInfo) -> Double {
@@ -428,7 +581,99 @@ public enum StatsAnalytics {
         return valid[mid]
     }
 
-    // MARK: - 1. Overview: Token Composition, Role Share, Verification Outcomes
+    // MARK: - 1. Overview: L3 Executions, Token Composition, Role Share, Verification Outcomes
+
+    public nonisolated static func l3ExecutionSummary(
+        from runs: [StatsRunInfo],
+        fallback: StatsMetricsInfo
+    ) -> StatsExecutionSummary {
+        guard !runs.isEmpty else {
+            return StatsExecutionSummary(
+                totalCount: fallback.totalRuns,
+                deliveredCount: fallback.deliveries,
+                failedCount: fallback.failures
+            )
+        }
+        var total: UInt64 = 0
+        var delivered: UInt64 = 0
+        var failed: UInt64 = 0
+        for run in runs {
+            guard run.latestEvent != .interactiveTurn, roleKind(for: run) == .l3 else { continue }
+            total += 1
+            switch run.latestEvent {
+            case .delivered:
+                delivered += 1
+            case .failed, .aborted, .externalBlocked:
+                failed += 1
+            default:
+                break
+            }
+        }
+        return StatsExecutionSummary(totalCount: total, deliveredCount: delivered, failedCount: failed)
+    }
+
+    public nonisolated static func hasUnroutedInteractiveRuns(in runs: [StatsRunInfo]) -> Bool {
+        runs.contains { run in
+            guard run.latestEvent == .interactiveTurn else { return false }
+            guard let profile = run.profile?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                return true
+            }
+            return profile.isEmpty
+        }
+    }
+
+    public nonisolated static func breakdownDonutSlices(
+        from items: [(id: String, label: String, tokens: Double, isTrial: Bool)],
+        otherLabel: String,
+        maxPrimarySlices: Int = 5
+    ) -> [StatsBreakdownSlice] {
+        let positive = items
+            .filter { $0.tokens.isFinite && $0.tokens > 0 }
+            .sorted { lhs, rhs in
+                if lhs.tokens != rhs.tokens {
+                    return lhs.tokens > rhs.tokens
+                }
+                return lhs.id < rhs.id
+            }
+        let total = positive.reduce(0.0) { $0 + $1.tokens }
+        guard !positive.isEmpty, total > 0 else { return [] }
+
+        let limit = max(1, maxPrimarySlices)
+        if positive.count > limit {
+            let primary = positive.prefix(limit).map { item in
+                StatsBreakdownSlice(
+                    id: item.id,
+                    label: item.label,
+                    tokens: item.tokens,
+                    share: item.tokens / total,
+                    isOther: false,
+                    isTrial: item.isTrial
+                )
+            }
+            let otherTokens = positive.dropFirst(limit).reduce(0.0) { $0 + $1.tokens }
+            return primary + [
+                StatsBreakdownSlice(
+                    id: "breakdown-other",
+                    label: otherLabel,
+                    tokens: otherTokens,
+                    share: otherTokens / total,
+                    isOther: true,
+                    isTrial: false
+                )
+            ]
+        }
+
+        return positive.map { item in
+            StatsBreakdownSlice(
+                id: item.id,
+                label: item.label,
+                tokens: item.tokens,
+                share: item.tokens / total,
+                isOther: false,
+                isTrial: item.isTrial
+            )
+        }
+    }
 
     public nonisolated static func tokenComposition(from totals: StatsTokenTotalsInfo) -> [StatsTokenCompositionSlice] {
         let input = max(0, Double(totals.input) ?? 0)
@@ -1007,34 +1252,38 @@ public enum StatsAnalytics {
         searchText: String
     ) -> [StatsRunInfo] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = runs.filter { run in
-            guard matchesStatusFilter(run.latestEvent, filter: status) else { return false }
-            guard !query.isEmpty else { return true }
-            let fields: [String?] = [
-                run.taskId,
-                run.briefVersion,
-                run.workspace,
-                run.host,
-                run.profile,
-                run.model,
-                run.engine,
-                run.summary,
-            ]
-            return fields.contains { value in
-                guard let value, !value.isEmpty else { return false }
-                return value.lowercased().contains(query)
+        var keyed: [(run: StatsRunInfo, timestamp: TimeInterval?)] = []
+        keyed.reserveCapacity(runs.count)
+        for run in runs {
+            guard matchesStatusFilter(run.latestEvent, filter: status) else { continue }
+            if !query.isEmpty {
+                let fields: [String?] = [
+                    run.taskId,
+                    run.briefVersion,
+                    run.workspace,
+                    run.host,
+                    run.profile,
+                    run.model,
+                    run.engine,
+                    run.summary,
+                ]
+                let matched = fields.contains { value in
+                    guard let value, !value.isEmpty else { return false }
+                    return value.lowercased().contains(query)
+                }
+                guard matched else { continue }
             }
+            keyed.append((run: run, timestamp: parseTimestamp(run.ts)?.timeIntervalSince1970))
         }
-        return filtered.sorted { lhs, rhs in
-            let leftDate = parseTimestamp(lhs.ts)
-            let rightDate = parseTimestamp(rhs.ts)
-            if let leftDate, let rightDate, leftDate != rightDate {
-                return leftDate > rightDate
+        keyed.sort { lhs, rhs in
+            if let left = lhs.timestamp, let right = rhs.timestamp, left != right {
+                return left > right
             }
-            if lhs.ts != rhs.ts {
-                return lhs.ts > rhs.ts
+            if lhs.run.ts != rhs.run.ts {
+                return lhs.run.ts > rhs.run.ts
             }
-            return lhs.eventId > rhs.eventId
+            return lhs.run.eventId > rhs.run.eventId
         }
+        return keyed.map(\.run)
     }
 }

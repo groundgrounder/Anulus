@@ -2611,3 +2611,70 @@ fn reload_config_rejects_syntax_errors_and_active_workspace_changes_without_disc
             .any(|ws| ws.id == "area")
     );
 }
+
+#[test]
+fn interactive_turn_falls_back_to_current_model_and_engine_default_family() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let mut engines = host.configured_engines();
+    engines.get_mut("mock").unwrap().default_family = Some("gpt".into());
+    host.update_settings_and_engines(host.runtime_settings(), engines, None)
+        .unwrap();
+
+    let state = host.state.lock().unwrap();
+    let stack = crate::routing::SelectedStack {
+        engine: "mock".into(),
+        model: None,
+        model_family: "gpt".into(),
+        thought_level: None,
+    };
+    let proxy_override = ProxyOverride::default();
+    let chain = vec!["area".to_string()];
+    let launch = SessionLaunch {
+        id: "sess-fallback",
+        role: Role::L1,
+        workspace: "area",
+        cwd: fixture.root.path(),
+        stack: &stack,
+        proxy_override: &proxy_override,
+        chain: &chain,
+        job: None,
+        label: None,
+        external_id: None,
+        permission_mode: None,
+        reuse_history: false,
+    };
+    let recorder = structured::InteractiveTurnRecorder::new(&state, &launch).unwrap();
+    drop(state);
+
+    // Falls back to controls.current_model_id when observed.model is missing.
+    let from_controls = recorder
+        .event_for_test(None, Some("claude-sonnet-4"))
+        .unwrap();
+    assert_eq!(from_controls.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(from_controls.model_family.as_deref(), Some("claude"));
+
+    // Falls back to engine default_family when both observed and controls model are missing.
+    let from_default = recorder.event_for_test(None, None).unwrap();
+    assert_eq!(from_default.model, None);
+    assert_eq!(from_default.model_family.as_deref(), Some("gpt"));
+
+    // Prefers observed.model when present.
+    let from_observed = recorder
+        .event_for_test(Some("deepseek-r1"), Some("claude-sonnet-4"))
+        .unwrap();
+    assert_eq!(from_observed.model.as_deref(), Some("deepseek-r1"));
+    assert_eq!(from_observed.model_family.as_deref(), Some("deepseek"));
+
+    // Without default_family or model, model_family stays None instead of "unknown".
+    let mut engines = host.configured_engines();
+    engines.get_mut("mock").unwrap().default_family = None;
+    host.update_settings_and_engines(host.runtime_settings(), engines, None)
+        .unwrap();
+    let state = host.state.lock().unwrap();
+    let no_default_recorder = structured::InteractiveTurnRecorder::new(&state, &launch).unwrap();
+    drop(state);
+    let unknown = no_default_recorder.event_for_test(None, None).unwrap();
+    assert_eq!(unknown.model, None);
+    assert_eq!(unknown.model_family, None);
+}

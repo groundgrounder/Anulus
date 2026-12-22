@@ -2544,14 +2544,20 @@ struct MarkdownEditorSettingsStatsTests {
         )
         let paidItems = StatsView.overviewKpiItems(for: paidMetrics)
         #expect(paidItems.count == 4)
+        #expect(paidItems[0].title == "执行")
+        #expect(paidItems[0].value == "24")
+        #expect(paidItems[0].detail == "交付 12 · 失败 1")
         #expect(paidItems[0].tone == .primary)
         #expect(paidItems[1].tone == .success) // 90% >= 80%
-        #expect(paidItems[2].detail.contains("缓存命中"))
-        #expect(paidItems[2].detail.contains("83.3%"))
+        #expect(paidItems[1].detail == "通过 9 · 返工 1")
+        #expect(paidItems[2].detail == "缓存命中 83.3%")
+        #expect(!paidItems[2].detail.contains("入 "))
+        #expect(!paidItems[2].detail.contains("出 "))
         #expect(paidItems[3].title == L10n.string("stats.kpi.equivalent_cost"))
         #expect(paidItems[3].value == StatsFormatter.formatUSD(18.5))
-        #expect(paidItems[3].detail.contains("均 "))
-        #expect(paidItems[3].detail.contains("中位"))
+        #expect(paidItems[3].detail.hasPrefix("均 $"))
+        #expect(paidItems[3].detail.hasSuffix("/M"))
+        #expect(!paidItems[3].detail.contains("中位"))
         #expect(paidItems[3].tooltip != nil)
 
         // When cost == nil, 4th slot switches to Median Duration + P90 (no orphan dash).
@@ -2574,7 +2580,7 @@ struct MarkdownEditorSettingsStatsTests {
         )
         let noCostZh = StatsView.overviewKpiItems(for: noCostMetrics)
         #expect(noCostZh[1].tone == .amber) // 60% < 80%
-        #expect(!noCostZh[2].detail.contains("缓存命中"))
+        #expect(noCostZh[2].detail == "缓存命中 —")
         #expect(noCostZh[3].title == "中位耗时")
         #expect(noCostZh[3].value == StatsFormatter.formatDuration(145))
         #expect(noCostZh[3].value != "—")
@@ -2583,11 +2589,15 @@ struct MarkdownEditorSettingsStatsTests {
         L10n.configure(language: "en")
         let noCostEn = StatsView.overviewKpiItems(for: noCostMetrics)
         L10n.configure(language: "zh-Hans")
+        #expect(noCostEn[0].title == "Executions")
+        #expect(noCostEn[0].detail == "Delivered 5 · Failed 0")
+        #expect(noCostEn[1].detail == "Passed 3 · Rework 2")
+        #expect(noCostEn[2].detail == "Cache hit —")
         #expect(noCostEn[3].title == "Median Duration")
         #expect(noCostEn[3].detail.hasPrefix("P90 "))
 
         // When actualSamples > 0 with $0 actual cost and positive tokens, 4th slot reports $0
-        // and unit cost "$0/M" alongside median duration (while keeping StatsFormatter.costPerMillion intact).
+        // and unit cost "均 $0/M" without mixing median duration (while keeping StatsFormatter.costPerMillion intact).
         let zeroPaidMetrics = StatsMetricsInfo(
             totalRuns: 1,
             deliveries: 1,
@@ -2608,16 +2618,16 @@ struct MarkdownEditorSettingsStatsTests {
         let zeroPaidZh = StatsView.overviewKpiItems(for: zeroPaidMetrics)
         #expect(zeroPaidZh[3].title == "等效费用")
         #expect(zeroPaidZh[3].value == "$0")
-        #expect(zeroPaidZh[3].detail == "均 $0/M · 中位 2m 25s")
+        #expect(zeroPaidZh[3].detail == "均 $0/M")
 
         L10n.configure(language: "en")
         let zeroPaidEn = StatsView.overviewKpiItems(for: zeroPaidMetrics)
         L10n.configure(language: "zh-Hans")
         #expect(zeroPaidEn[3].title == "Equivalent Cost")
         #expect(zeroPaidEn[3].value == "$0")
-        #expect(zeroPaidEn[3].detail == "Avg $0/M · Median 2m 25s")
+        #expect(zeroPaidEn[3].detail == "Avg $0/M")
 
-        // When actualSamples > 0 with $0 actual cost and zero tokens, safely falls back to duration detail.
+        // When actualSamples > 0 with $0 actual cost and zero tokens, displays "均 —" / "Avg —".
         let zeroTokens = StatsTokenTotalsInfo(input: "0", output: "0", cacheRead: "0", cacheWrite: "0", reasoning: "0")
         let zeroTokenPaidMetrics = StatsMetricsInfo(
             totalRuns: 1,
@@ -2639,7 +2649,11 @@ struct MarkdownEditorSettingsStatsTests {
         let zeroTokenPaidZh = StatsView.overviewKpiItems(for: zeroTokenPaidMetrics)
         #expect(zeroTokenPaidZh[3].title == "等效费用")
         #expect(zeroTokenPaidZh[3].value == "$0")
-        #expect(zeroTokenPaidZh[3].detail == "中位 2m 25s · P90 4m 50s")
+        #expect(zeroTokenPaidZh[3].detail == "均 —")
+        L10n.configure(language: "en")
+        let zeroTokenPaidEn = StatsView.overviewKpiItems(for: zeroTokenPaidMetrics)
+        L10n.configure(language: "zh-Hans")
+        #expect(zeroTokenPaidEn[3].detail == "Avg —")
         #expect(StatsFormatter.costPerMillion(cost: 0, tokens: 1_000_000) == nil)
 
         // Quality KPI threshold tones: First-Start >= 85% green / < 85% amber; Tech Rework < 15% green / >= 15% amber; nil -> secondary.
@@ -2694,8 +2708,28 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(!statsViewSource.contains("case .cacheWrite"))
         #expect(!statsViewSource.contains("stats.token.cache_read"))
         #expect(statsViewSource.contains("stats.token.cache"))
+        #expect(!statsViewSource.contains("stats.kpi.runs"))
+        #expect(!statsViewSource.contains("stats.kpi.run_counts"))
+        #expect(!statsViewSource.contains("stats.kpi.token_counts"))
+        #expect(!statsViewSource.contains("stats.kpi.cost_detail"))
+        #expect(!statsViewSource.contains("stats.kpi.duration"))
+        #expect(statsViewSource.contains("stats.kpi.executions"))
+        #expect(statsViewSource.contains("stats.kpi.token_cache_hit"))
+        #expect(statsViewSource.contains("breakdownDonutCard("))
+        #expect(!statsViewSource.contains("BreakdownBarItem"))
+        #expect(statsViewSource.contains("LazyVStack(spacing: 0)"))
+        #expect(statsViewSource.contains("ForEach(filtered, id: \\.eventId)"))
+        #expect(!statsViewSource.contains("ISO8601FormatStyle"))
+        let analyticsSource = try String(contentsOf: sourcesDir.appending(path: "StatsAnalytics.swift"), encoding: .utf8)
+        let filteredStart = try #require(analyticsSource.range(of: "public nonisolated static func filteredRuns"))
+        let filteredBody = String(analyticsSource[filteredStart.lowerBound...])
+        let sortStart = try #require(filteredBody.range(of: "keyed.sort {"))
+        let sortBody = String(filteredBody[sortStart.lowerBound...])
+        #expect(!sortBody.contains("parseTimestamp"))
         let catalogSource = try String(contentsOf: sourcesDir.deletingLastPathComponent().deletingLastPathComponent().appending(path: "Localizable.xcstrings"), encoding: .utf8)
         #expect(!catalogSource.contains("stats.token.cache_read"))
+        #expect(!catalogSource.contains("stats.kpi.run_counts"))
+        #expect(!catalogSource.contains("stats.kpi.token_counts"))
         let roleShareStart = try #require(statsViewSource.range(of: "private func roleShareCard"))
         let roleShareTail = statsViewSource[roleShareStart.lowerBound...]
         let nextFunction = try #require(roleShareTail.dropFirst().range(of: "private func "))
@@ -2738,85 +2772,184 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(noL2Roles.first(where: { $0.role == .l2 })?.tokenShare == 0)
     }
 
-    @Test("statsOverview: first-pass KPI detail shows integer tech-bug rework counts matching quality summary")
+    @Test("statsOverview: executions KPI counts only L3 runs excluding verify, handoff, and interactive turns")
     func statsOverviewFirstPassDetailUsesIntegerTechBugCount() throws {
         defer { L10n.resetConfigurationForTesting() }
         let showcase = SnapshotRunner.makeShowcaseStatsReport().report
-        let summary = StatsAnalytics.qualitySummary(from: showcase)
-        #expect(summary.techBugCount == 3)
+        let expectedExec = StatsAnalytics.l3ExecutionSummary(from: showcase.runs, fallback: showcase.overall)
+        let l3Runs = showcase.runs.filter { $0.role == .l3 }
+        #expect(expectedExec.totalCount == UInt64(l3Runs.count))
+        #expect(expectedExec.totalCount < showcase.overall.totalRuns)
+        #expect(expectedExec.deliveredCount == UInt64(l3Runs.filter { $0.latestEvent == .delivered }.count))
+        #expect(expectedExec.failedCount == UInt64(l3Runs.filter {
+            $0.latestEvent == .failed || $0.latestEvent == .aborted || $0.latestEvent == .externalBlocked
+        }.count))
 
-        for (language, expectedDetail) in [
-            ("zh-Hans", "通过 18 · 返工 4 · 技术返工 3"),
-            ("en", "Passed 18 · Rework 4 · Tech\u{00A0}rework\u{00A0}3"),
+        for (language, expectedExecTitle, expectedExecDetail, expectedPassDetail) in [
+            ("zh-Hans", "执行", "交付 \(expectedExec.deliveredCount) · 失败 \(expectedExec.failedCount)", "通过 18 · 返工 4"),
+            ("en", "Executions", "Delivered \(expectedExec.deliveredCount) · Failed \(expectedExec.failedCount)", "Passed 18 · Rework 4"),
         ] {
             L10n.configure(language: language)
-            let items = StatsView.overviewKpiItems(for: showcase.overall, techBugCount: summary.techBugCount)
+            let items = StatsView.overviewKpiItems(for: showcase.overall, runs: showcase.runs)
+            let executions = try #require(items.first { $0.id == "overview-runs" })
+            #expect(executions.title == expectedExecTitle)
+            #expect(executions.value == StatsFormatter.groupedInteger(expectedExec.totalCount))
+            #expect(executions.detail == expectedExecDetail)
             let firstPass = try #require(items.first { $0.id == "overview-first-pass" })
-            #expect(firstPass.detail == expectedDetail)
-            #expect(!firstPass.detail.contains("%"))
+            #expect(firstPass.detail == expectedPassDetail)
+            #expect(!firstPass.detail.contains("技术返工"))
+            #expect(!firstPass.detail.contains("Tech"))
         }
     }
 
-    @Test("statsOverview: overview KPI derives tech-bug rework count from metrics without runs")
+    @Test("statsOverview: overview KPI falls back cleanly when runs are empty")
     func statsOverviewFirstPassDerivesTechBugCountFromMetrics() throws {
         defer { L10n.resetConfigurationForTesting() }
         L10n.configure(language: "zh-Hans")
         let tokens = StatsTokenTotalsInfo(input: "0", output: "0", cacheRead: "0", cacheWrite: "0", reasoning: "0")
-        func metrics(
-            passed: UInt64,
-            rework: UInt64,
-            rate: Double?,
-            reasonCodes: [String: UInt64]
-        ) -> StatsMetricsInfo {
-            StatsMetricsInfo(
-                totalRuns: passed + rework,
-                deliveries: passed + rework,
-                verifyPassed: passed,
-                verifyRework: rework,
-                reworkRate: passed + rework > 0 ? Double(rework) / Double(passed + rework) : nil,
-                techBugReworkRate: rate,
-                reasonCodes: reasonCodes,
-                failures: 0,
-                envIssues: 0,
-                meanDurationSec: nil,
-                medianDurationSec: nil,
-                p90DurationSec: nil,
-                tokens: tokens,
-                cacheHitRate: nil,
-                cost: StatsCostTotalsInfo(actualUsd: 0, estimatedUsd: 0, actualSamples: 0, estimatedSamples: 0)
-            )
-        }
-        func detail(_ metrics: StatsMetricsInfo) throws -> String {
-            let items = StatsView.overviewKpiItems(for: metrics)
-            return try #require(items.first { $0.id == "overview-first-pass" }).detail
-        }
+        let metrics = StatsMetricsInfo(
+            totalRuns: 13,
+            deliveries: 9,
+            verifyPassed: 10,
+            verifyRework: 3,
+            reworkRate: 3.0 / 13.0,
+            techBugReworkRate: 0.15,
+            reasonCodes: ["tech_bug": 2],
+            failures: 2,
+            envIssues: 1,
+            meanDurationSec: nil,
+            medianDurationSec: nil,
+            p90DurationSec: nil,
+            tokens: tokens,
+            cacheHitRate: nil,
+            cost: StatsCostTotalsInfo(actualUsd: 0, estimatedUsd: 0, actualSamples: 0, estimatedSamples: 0)
+        )
+        let zhItems = StatsView.overviewKpiItems(for: metrics)
+        #expect(zhItems[0].title == "执行")
+        #expect(zhItems[0].value == "13")
+        #expect(zhItems[0].detail == "交付 9 · 失败 2")
+        #expect(zhItems[1].detail == "通过 10 · 返工 3")
+        #expect(zhItems[2].detail == "缓存命中 —")
 
-        // reasonCodes["tech_bug"] takes precedence over the rate fallback and is bounded by verifyRework.
-        let reasonCodesDetail = try detail(metrics(passed: 10, rework: 3, rate: 0.9, reasonCodes: ["tech_bug": 2]))
-        #expect(reasonCodesDetail == "通过 10 · 返工 3 · 技术返工 2")
-        #expect(!reasonCodesDetail.contains("%"))
-
-        let clampedReasonCodes = try detail(metrics(passed: 10, rework: 3, rate: 0.9, reasonCodes: ["tech_bug": 9]))
-        #expect(clampedReasonCodes == "通过 10 · 返工 3 · 技术返工 3")
-
-        // Without reasonCodes, finite rate infers a rounded integer count bounded by verifyRework.
-        let inferredRate = try detail(metrics(passed: 9, rework: 4, rate: 0.25, reasonCodes: [:]))
-        #expect(inferredRate == "通过 9 · 返工 4 · 技术返工 3")
-        #expect(!inferredRate.contains("%"))
-
-        let clampedRate = try detail(metrics(passed: 5, rework: 2, rate: 0.9, reasonCodes: [:]))
-        #expect(clampedRate == "通过 5 · 返工 2 · 技术返工 2")
-
-        // No rate and no reasonCodes yields zero; no decided runs also yields zero.
-        let missingRate = try detail(metrics(passed: 5, rework: 2, rate: nil, reasonCodes: [:]))
-        #expect(missingRate == "通过 5 · 返工 2 · 技术返工 0")
-        let noDecided = try detail(metrics(passed: 0, rework: 0, rate: 0.5, reasonCodes: [:]))
-        #expect(noDecided == "通过 0 · 返工 0 · 技术返工 0")
-
-        // English copy uses the same integer count with no percent sign.
         L10n.configure(language: "en")
-        let english = try detail(metrics(passed: 9, rework: 4, rate: 0.25, reasonCodes: [:]))
-        #expect(english == "Passed 9 · Rework 4 · Tech\u{00A0}rework\u{00A0}3")
+        let enItems = StatsView.overviewKpiItems(for: metrics)
+        #expect(enItems[0].title == "Executions")
+        #expect(enItems[0].detail == "Delivered 9 · Failed 2")
+        #expect(enItems[1].detail == "Passed 10 · Rework 3")
+        #expect(enItems[2].detail == "Cache hit —")
+    }
+
+    @Test("statsUsage: breakdown donut groups tail beyond top 5 into Other with 100% conservation and labels unrouted interactive profiles")
+    func breakdownDonutAndInteractiveProfileLabel() throws {
+        defer { L10n.resetConfigurationForTesting() }
+        let items: [(id: String, label: String, tokens: Double, isTrial: Bool)] = [
+            ("g1", "alpha", 500, false),
+            ("g2", "beta", 250, false),
+            ("g3", "gamma", 100, false),
+            ("g4", "delta", 75, true),
+            ("g5", "epsilon", 40, false),
+            ("g6", "zeta", 25, false),
+            ("g7", "eta", 10, false),
+            ("g0", "zero", 0, false),
+        ]
+        let slices = StatsAnalytics.breakdownDonutSlices(from: items, otherLabel: "其他")
+        #expect(slices.count == 6)
+        #expect(slices.prefix(5).map(\.label) == ["alpha", "beta", "gamma", "delta", "epsilon"])
+        #expect(slices[5].isOther == true)
+        #expect(slices[5].label == "其他")
+        #expect(slices[5].tokens == 35)
+        let totalShare = slices.reduce(0.0) { $0 + $1.share }
+        #expect(abs(totalShare - 1.0) < 0.000001)
+        #expect(slices.reduce(0.0) { $0 + $1.tokens } == 1_000)
+
+        let shortSlices = StatsAnalytics.breakdownDonutSlices(from: Array(items.prefix(3)), otherLabel: "其他")
+        #expect(shortSlices.count == 3)
+        #expect(shortSlices.allSatisfy { !$0.isOther })
+
+        let interactiveRun = StatsRunInfo(
+            workspace: "ws", host: "h1", taskId: "sess_1", jobId: nil, briefVersion: nil,
+            eventId: "i1", ts: "2026-12-22T10:00:00Z", latestEvent: .interactiveTurn, role: .l1,
+            engine: "codex", model: nil, modelFamily: nil, profile: nil, durationSec: 12,
+            reasonCode: nil, usage: nil, summary: nil
+        )
+        let routedRun = StatsRunInfo(
+            workspace: "ws", host: "h1", taskId: "T1", jobId: "j1", briefVersion: "v1",
+            eventId: "r1", ts: "2026-12-22T10:05:00Z", latestEvent: .delivered, role: .l3,
+            engine: "codex", model: "gpt-5", modelFamily: "gpt", profile: nil, durationSec: 30,
+            reasonCode: .ok, usage: nil, summary: nil
+        )
+        #expect(StatsAnalytics.hasUnroutedInteractiveRuns(in: [interactiveRun]) == true)
+        #expect(StatsAnalytics.hasUnroutedInteractiveRuns(in: [routedRun]) == false)
+
+        L10n.configure(language: "zh-Hans")
+        #expect(StatsFormatter.displayProfileName(nil, hasUnroutedInteractive: true) == "手动交互")
+        #expect(StatsFormatter.displayProfileName(nil, hasUnroutedInteractive: false) == "未知")
+        #expect(StatsFormatter.displayProfileName("code", hasUnroutedInteractive: true) == "code")
+
+        L10n.configure(language: "en")
+        #expect(StatsFormatter.displayProfileName(nil, hasUnroutedInteractive: true) == "Interactive")
+        #expect(StatsFormatter.displayProfileName(nil, hasUnroutedInteractive: false) == "Unknown")
+    }
+
+    @Test("filteredRuns: fast RFC3339 parser handles boundaries and sorts 1,000 runs accurately without comparator parsing")
+    func filteredRunsThousandSamplePerfAndCorrectness() throws {
+        // Verify fast RFC3339 parser edge cases against ISO8601FormatStyle.
+        let validSamples = [
+            "2026-12-22T10:20:30Z",
+            "2026-12-22T10:20:30.123456Z",
+            "2024-02-29T23:59:59+08:00",
+            "2026-01-01T00:00:00-05:30",
+        ]
+        for sample in validSamples {
+            let expected = try Date.ISO8601FormatStyle(includingFractionalSeconds: sample.contains(".")).parse(sample)
+            let actual = try #require(StatsAnalytics.parseTimestamp(sample))
+            #expect(abs(actual.timeIntervalSince1970 - expected.timeIntervalSince1970) < 0.001)
+        }
+        #expect(StatsAnalytics.parseTimestamp("2026-02-29T00:00:00Z") == nil)
+        #expect(StatsAnalytics.parseTimestamp("not-a-timestamp") == nil)
+
+        var runs: [StatsRunInfo] = []
+        runs.reserveCapacity(1_000)
+        for i in 0..<1_000 {
+            let day = 1 + (i % 28)
+            let hour = i % 24
+            let minute = (i * 7) % 60
+            let second = (i * 13) % 60
+            let ts = String(format: "2026-11-%02dT%02d:%02d:%02dZ", day, hour, minute, second)
+            runs.append(StatsRunInfo(
+                workspace: "ws-\(i % 3)",
+                host: "host-\(i % 2)",
+                taskId: "TASK-\(i)",
+                jobId: "job-\(i)",
+                briefVersion: "v1",
+                eventId: String(format: "evt-%04d", i),
+                ts: ts,
+                latestEvent: i % 5 == 0 ? .interactiveTurn : .delivered,
+                role: i % 5 == 0 ? .l2Interactive : .l3,
+                engine: "codex",
+                model: "gpt-5",
+                modelFamily: "gpt",
+                profile: i % 5 == 0 ? nil : "code",
+                durationSec: UInt64(30 + (i % 90)),
+                reasonCode: i % 5 == 0 ? nil : .ok,
+                usage: nil,
+                summary: nil
+            ))
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let sorted = StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "")
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1_000
+        #expect(sorted.count == 1_000)
+        for (a, b) in zip(sorted, sorted.dropFirst()) {
+            let ta = try #require(StatsAnalytics.parseTimestamp(a.ts))
+            let tb = try #require(StatsAnalytics.parseTimestamp(b.ts))
+            #expect(ta >= tb)
+            if ta == tb {
+                #expect(a.eventId >= b.eventId)
+            }
+        }
+        #expect(elapsedMs < 250, "Expected 1,000-row filteredRuns under 250ms, got \(elapsedMs)ms")
     }
 
     @Test("The four role rows and interactive filter fit both stats window sizes in English and Chinese")

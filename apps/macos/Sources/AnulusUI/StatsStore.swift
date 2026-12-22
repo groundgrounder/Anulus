@@ -188,6 +188,18 @@ public enum StatsFormatter {
         return name
     }
 
+    public static func displayProfileName(
+        _ profile: String?,
+        hasUnroutedInteractive: Bool = false
+    ) -> String {
+        guard let profile, !profile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return hasUnroutedInteractive
+                ? L10n.string("stats.profile.interactive")
+                : L10n.string("stats.unknown")
+        }
+        return profile
+    }
+
     public static func localizedEvent(_ kind: EventKindInfo) -> String {
         switch kind {
         case .dispatched: return L10n.string("stats.event.dispatched")
