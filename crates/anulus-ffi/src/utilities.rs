@@ -1,7 +1,6 @@
 use crate::AnulusFfiError;
-use anulus_core::discover_protocol_agents;
+use anulus_core::{build_agent_search_paths, discover_protocol_agents};
 use std::{
-    collections::HashSet,
     ffi::OsStr,
     fs,
     os::unix::fs::PermissionsExt,
@@ -42,28 +41,42 @@ pub fn effective_agent_path(
     current_path: Option<String>,
     home_dir: String,
 ) -> String {
-    let local = Path::new(&home_dir).join(".local/bin");
-    let cargo = Path::new(&home_dir).join(".cargo/bin");
-    let mut seen = HashSet::new();
-    login_path
-        .as_deref()
-        .into_iter()
-        .chain(current_path.as_deref())
-        .flat_map(|path| path.split(':'))
-        .chain([
-            local.to_str().unwrap_or_default(),
-            cargo.to_str().unwrap_or_default(),
-            "/opt/homebrew/bin",
-            "/opt/homebrew/sbin",
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin",
-        ])
-        .filter(|path| !path.is_empty() && seen.insert(*path))
-        .collect::<Vec<_>>()
-        .join(":")
+    build_agent_search_paths(
+        login_path.as_deref().map(OsStr::new),
+        current_path.as_deref().map(OsStr::new),
+        Some(Path::new(&home_dir)),
+    )
+    .to_string_lossy()
+    .into_owned()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ProtocolAgentPresetInfo {
+    pub id: String,
+    pub display_name: String,
+    pub command: String,
+    pub protocol: crate::ProtocolKindInfo,
+    pub adapter: crate::EngineAdapterInfo,
+    pub default_args: Vec<String>,
+}
+
+#[uniffi::export]
+pub fn protocol_agent_presets() -> Vec<ProtocolAgentPresetInfo> {
+    anulus_core::protocol_agent_presets()
+        .iter()
+        .map(|preset| ProtocolAgentPresetInfo {
+            id: preset.id.into(),
+            display_name: preset.display_name.into(),
+            command: preset.command.into(),
+            protocol: preset.protocol.into(),
+            adapter: preset.adapter.into(),
+            default_args: preset
+                .default_args
+                .iter()
+                .map(|arg| (*arg).into())
+                .collect(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

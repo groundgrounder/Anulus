@@ -361,73 +361,117 @@ protocol_env = { EXAMPLE = "value" }
 
 #[test]
 fn discovers_protocol_commands_without_launching_them() {
-    use anulus_core::discover_protocol_agents;
+    use anulus_core::{discover_protocol_agents, protocol_agent_presets};
     use std::os::unix::fs::PermissionsExt;
 
+    let presets = protocol_agent_presets();
+    let expected = [
+        ("agy", "Antigravity", "agy", &["acp"][..]),
+        ("omp", "Oh My Pi", "omp", &["--mode=acp"][..]),
+        ("codex", "Codex", "codex", &["app-server", "--stdio"][..]),
+        ("claude-code", "Claude Code", "claude-agent-acp", &[][..]),
+        ("opencode", "OpenCode", "opencode", &["acp"][..]),
+        ("hermes", "Hermes", "hermes", &["acp"][..]),
+        ("pi", "Pi", "pi-acp", &[][..]),
+        ("gemini", "Gemini CLI", "gemini", &["--acp"][..]),
+        ("copilot", "GitHub Copilot", "copilot", &["--acp"][..]),
+        ("kimi", "Kimi CLI", "kimi", &["acp"][..]),
+        ("qwen", "Qwen Code", "qwen", &["--acp"][..]),
+        ("goose", "Goose", "goose", &["acp"][..]),
+        ("kiro", "Kiro CLI", "kiro-cli", &["acp"][..]),
+    ];
+    assert_eq!(presets.len(), expected.len());
+    assert_eq!(anulus_core::config::protocol_agent_presets(), presets);
     let root = tempfile::tempdir().unwrap();
     let bin = root.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let marker = root.path().join("must-not-run");
-    for (command, mode) in [
-        ("agy", 0o755),
-        ("omp", 0o700),
-        ("codex", 0o755),
-        ("skip", 0o644),
-    ] {
+    for (index, (preset, (id, name, command, args))) in presets.iter().zip(expected).enumerate() {
+        assert_eq!(preset.id, id);
+        assert_eq!(preset.display_name, name);
+        assert_eq!(preset.command, command);
+        assert_eq!(preset.default_args, args);
+        let (protocol, adapter) = match index {
+            0 => (ProtocolKind::Acp, EngineAdapter::Agy),
+            1 => (ProtocolKind::Acp, EngineAdapter::Omp),
+            2 => (ProtocolKind::Codex, EngineAdapter::Codex),
+            _ => (ProtocolKind::Acp, EngineAdapter::Configured),
+        };
+        assert_eq!((preset.protocol, preset.adapter), (protocol, adapter));
         let program = bin.join(command);
         fs::write(
             &program,
             format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
         )
         .unwrap();
-        fs::set_permissions(program, fs::Permissions::from_mode(mode)).unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let agents = discover_protocol_agents(Some(bin.as_os_str()));
-    assert_eq!(agents.len(), 3);
-    for (index, id, protocol, adapter, args) in [
-        (
-            0,
-            "agy",
-            ProtocolKind::Acp,
-            EngineAdapter::Agy,
-            &["acp"][..],
-        ),
-        (
-            1,
-            "omp",
-            ProtocolKind::Acp,
-            EngineAdapter::Omp,
-            &["--mode=acp"][..],
-        ),
-        (
-            2,
-            "codex",
-            ProtocolKind::Codex,
-            EngineAdapter::Codex,
-            &["app-server", "--stdio"][..],
-        ),
-    ] {
-        let agent = &agents[index];
-        assert_eq!(agent.id, id);
-        assert_eq!(agent.command, id);
-        assert_eq!(agent.protocol, protocol);
-        assert_eq!(agent.adapter, adapter);
-        assert_eq!(agent.default_args, args);
-        assert_eq!(agent.resolved_path, bin.join(id).canonicalize().unwrap());
+    assert_eq!(agents.len(), presets.len());
+    for (agent, preset) in agents.iter().zip(presets) {
+        assert_eq!(agent.id, preset.id);
+        assert_eq!(agent.display_name, preset.display_name);
+        assert_eq!(agent.command, preset.command);
+        assert_eq!(agent.protocol, preset.protocol);
+        assert_eq!(agent.adapter, preset.adapter);
+        assert_eq!(agent.default_args, preset.default_args);
+        assert_eq!(
+            agent.resolved_path,
+            bin.join(preset.command).canonicalize().unwrap()
+        );
     }
+
     fs::remove_file(bin.join("omp")).unwrap();
     symlink("agy", bin.join("omp")).unwrap();
-    fs::remove_file(bin.join("codex")).unwrap();
-    symlink("skip", bin.join("codex")).unwrap();
+    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o600)).unwrap();
     let agents = discover_protocol_agents(Some(bin.as_os_str()));
-    assert_eq!(
-        agents
-            .iter()
-            .map(|entry| entry.id.as_str())
-            .collect::<Vec<_>>(),
-        ["agy"]
-    );
+    assert_eq!(agents.len(), 11);
+    assert_eq!(agents[0].id, "agy");
+    assert_eq!(agents[1].id, "claude-code");
     assert!(!marker.exists());
+}
+
+#[test]
+fn builds_agent_paths_in_precedence_order() {
+    use anulus_core::build_agent_search_paths;
+    use std::{ffi::OsStr, path::Path};
+
+    let path = build_agent_search_paths(
+        Some(OsStr::new("/login:/bin::/login")),
+        Some(OsStr::new("/current:/login:/user/.cargo/bin")),
+        Some(Path::new("/user")),
+    );
+    let paths = std::env::split_paths(&path).collect::<Vec<_>>();
+    let expected = [
+        "/login",
+        "/bin",
+        "/current",
+        "/user/.cargo/bin",
+        "/user/.local/bin",
+        "/user/.npm-global/bin",
+        "/user/.bun/bin",
+        "/user/.opencode/bin",
+        "/user/.volta/bin",
+        "/user/.claude/local",
+        "/user/.hermes/bin",
+        "/user/.mise/shims",
+        "/user/.asdf/shims",
+        "/user/.fnm/aliases/default/bin",
+        "/user/.pnpm",
+        #[cfg(target_os = "macos")]
+        "/user/Library/pnpm",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/usr/sbin",
+        "/sbin",
+    ];
+    assert_eq!(paths, expected.map(std::path::PathBuf::from));
+    assert_eq!(
+        build_agent_search_paths(None, None, None),
+        build_agent_search_paths(None, None, Some(Path::new("/invalid:path")))
+    );
 }
 
 #[test]

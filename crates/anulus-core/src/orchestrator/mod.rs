@@ -5,6 +5,7 @@ mod git;
 mod handoff;
 mod outcome;
 mod overview;
+mod probe;
 mod protocol;
 mod receipts;
 mod status;

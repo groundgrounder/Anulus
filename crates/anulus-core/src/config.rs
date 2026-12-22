@@ -3,7 +3,10 @@
 mod discovery;
 pub mod proxy;
 
-pub use discovery::{DiscoveredProtocolAgent, discover_protocol_agents};
+pub use discovery::{
+    DiscoveredProtocolAgent, ProtocolAgentPreset, build_agent_search_paths,
+    discover_protocol_agents, protocol_agent_presets,
+};
 
 pub use proxy::{
     ProtocolProxyLaunch, ProxyConfig, ProxyOverride, ProxyPlan, ProxyProfile, ProxyRule,
@@ -330,6 +333,21 @@ impl EngineConfig {
         }
     }
 
+    pub(crate) fn validate(&self, id: &str) -> Result<(), ConfigError> {
+        if !identifier(id)
+            || !nonblank(&self.program)
+            || self
+                .default_family
+                .as_deref()
+                .is_some_and(|family| !nonblank(family))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "invalid engine template: {id}"
+            )));
+        }
+        self.validate_protocol(id)
+    }
+
     fn validate_protocol(&self, id: &str) -> Result<(), ConfigError> {
         let fail = |field| ConfigError::Invalid(format!("engine {id}: invalid {field}"));
         let protocol = self.resolve_protocol(id)?;
@@ -448,18 +466,7 @@ fn validate_engines(
     proxy: &ProxyConfig,
 ) -> Result<(), ConfigError> {
     for (id, engine) in engines {
-        if !identifier(id)
-            || !nonblank(&engine.program)
-            || engine
-                .default_family
-                .as_deref()
-                .is_some_and(|family| !nonblank(family))
-        {
-            return Err(ConfigError::Invalid(format!(
-                "invalid engine template: {id}"
-            )));
-        }
-        engine.validate_protocol(id)?;
+        engine.validate(id)?;
     }
     for (profile, candidates) in profiles {
         if let Some(candidate) = candidates

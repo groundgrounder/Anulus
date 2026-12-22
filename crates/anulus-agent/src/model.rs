@@ -213,6 +213,21 @@ pub struct Capabilities {
     pub read_only: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgentServerInfo {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbeOutcome {
+    pub adapter: Adapter,
+    pub server: AgentServerInfo,
+    pub capabilities: Capabilities,
+    pub auth_methods: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {

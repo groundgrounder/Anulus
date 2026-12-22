@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 pub(super) fn capabilities(result: &Value) -> RuntimeResult<Capabilities> {
     if result["protocolVersion"].as_u64() != Some(1) {
@@ -58,14 +59,12 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
         Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
             let thought = kind == "agent_thought_chunk";
             let item = string(&update["itemId"]).unwrap_or_else(|| kind.into());
-            update["content"]["text"]
-                .as_str()
+            text_chunks(&update["content"])
                 .map(|text| Update::Text {
-                    item,
+                    item: item.clone(),
                     text: text.into(),
                     thought,
                 })
-                .into_iter()
                 .collect()
         }
         Some("tool_call" | "tool_call_update") => string(&update["toolCallId"])
@@ -88,7 +87,7 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
                     &raw_input,
                     &update["rawOutput"],
                     update["status"].as_str(),
-                    tool_text(update),
+                    tool_content(&update["content"], usize::MAX, usize::MAX),
                 );
                 Update::Tool {
                     item,
@@ -303,17 +302,65 @@ fn form(params: &Value) -> Option<Approval> {
     })
 }
 
-fn tool_text(update: &Value) -> Vec<String> {
-    bounded_tool_text(
-        update["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|block| {
-                let content = &block["content"];
-                (content["type"] == "text")
-                    .then(|| content["text"].as_str())
-                    .flatten()
-            }),
-    )
+pub(crate) fn text_chunks(content: &Value) -> impl Iterator<Item = &str> {
+    blocks(content).iter().filter_map(acp_text)
+}
+
+fn blocks(content: &Value) -> &[Value] {
+    content
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(content))
+}
+
+fn acp_text(block: &Value) -> Option<&str> {
+    if block.get("type").is_none() || matches!(block["type"].as_str(), Some("text" | "inputText")) {
+        block["text"].as_str()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn tool_content(content: &Value, max_blocks: usize, max_bytes: usize) -> Vec<String> {
+    const MAX_BLOCKS: usize = 256;
+    const MAX_BYTES: usize = 1024 * 1024;
+    let mut remaining = max_bytes.min(MAX_BYTES);
+    blocks(content)
+        .iter()
+        .filter_map(tool_block)
+        .filter(|text| !text.is_empty())
+        .take(max_blocks.min(MAX_BLOCKS))
+        .map_while(|text| {
+            let end = text.floor_char_boundary(text.len().min(remaining));
+            remaining -= end;
+            (end != 0).then(|| text[..end].to_owned())
+        })
+        .collect()
+}
+
+fn tool_block(block: &Value) -> Option<Cow<'_, str>> {
+    let text = match block["type"].as_str() {
+        Some("diff") => {
+            const MAX_FIELD_BYTES: usize = 16 * 1024;
+            let mut excerpt = String::new();
+            for (field, prefix) in [("path", ""), ("oldText", "- "), ("newText", "+ ")] {
+                if let Some(text) = block[field].as_str() {
+                    if !excerpt.is_empty() {
+                        excerpt.push('\n');
+                    }
+                    excerpt.push_str(prefix);
+                    let end = text.floor_char_boundary(text.len().min(MAX_FIELD_BYTES));
+                    excerpt.push_str(&text[..end]);
+                }
+            }
+            return Some(Cow::Owned(excerpt));
+        }
+        Some("terminal") => block["text"]
+            .as_str()
+            .or_else(|| block["content"]["text"].as_str())
+            .or_else(|| block["terminalId"].as_str()),
+        Some("content") | None => acp_text(&block["content"]).or_else(|| acp_text(block)),
+        _ => acp_text(block),
+    };
+    text.map(Cow::Borrowed)
 }

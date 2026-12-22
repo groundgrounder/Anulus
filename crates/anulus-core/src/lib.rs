@@ -16,9 +16,9 @@ pub mod stats;
 
 pub use anulus_agent as agent;
 pub use config::{
-    Config, DiscoveredProtocolAgent, ExecutionWorkspaceConfigEntry, HomeMode, ProtocolKind,
-    ProtocolPermissionMode, RuntimeSettings, WorkspaceConfigEntry, WorkspacesConfig,
-    discover_protocol_agents,
+    Config, DiscoveredProtocolAgent, ExecutionWorkspaceConfigEntry, HomeMode, ProtocolAgentPreset,
+    ProtocolKind, ProtocolPermissionMode, RuntimeSettings, WorkspaceConfigEntry, WorkspacesConfig,
+    build_agent_search_paths, discover_protocol_agents, protocol_agent_presets,
 };
 pub use engine_catalog::{EngineCatalogEntry, EngineCatalogStore};
 pub use engines::EngineAdapter;

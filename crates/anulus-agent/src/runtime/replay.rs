@@ -1,5 +1,5 @@
 use super::{MAX_ITEMS, MAX_TEXT};
-use crate::{ReplayedEntry, ReplayedEntryKind};
+use crate::{ReplayedEntry, ReplayedEntryKind, protocol::acp};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -25,10 +25,9 @@ impl Replay {
             }
             _ => return,
         };
-        let Some(text) = text_content(&update["content"]) else {
-            return;
-        };
-        self.message(kind, text);
+        for text in acp::text_chunks(&update["content"]) {
+            self.message(kind, text);
+        }
     }
 
     pub fn capture_codex(&mut self, turns: &Value) {
@@ -210,24 +209,14 @@ impl Replay {
             }
             entry.subagent = Some(subagent);
         }
-        if let Some(content) = update["content"].as_array() {
+        let content = &update["content"];
+        if content.is_array() || content.is_object() {
             self.bytes -= entry.content.iter().map(String::len).sum::<usize>();
             self.tool_blocks -= entry.content.len();
-            entry.content = Vec::new();
-            for text in content
-                .iter()
-                .filter_map(|block| text_content(&block["content"]))
-                .filter(|text| !text.is_empty())
-                .take(MAX_ITEMS - self.tool_blocks)
-            {
-                let mut bounded = String::new();
-                append(&mut bounded, text, &mut self.bytes);
-                if bounded.is_empty() {
-                    break;
-                }
-                entry.content.push(bounded);
-                self.tool_blocks += 1;
-            }
+            entry.content =
+                acp::tool_content(content, MAX_ITEMS - self.tool_blocks, MAX_TEXT - self.bytes);
+            self.bytes += entry.content.iter().map(String::len).sum::<usize>();
+            self.tool_blocks += entry.content.len();
         }
     }
 }

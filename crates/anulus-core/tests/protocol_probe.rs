@@ -1,0 +1,168 @@
+use anulus_core::{
+    AnulusHost, Config,
+    agent::Adapter,
+    config::EngineConfig,
+    orchestrator::{HostError, HostOptions},
+};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[test]
+fn draft_probe_validates_proxy_redacts_output_and_cleans_its_working_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    fs::create_dir(root_path.join("project")).unwrap();
+    let script = root_path.join("draft-agent");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+test -z "${ANULUS_JOB_ID+x}" || exit 2
+test "$HOME" = "$1" || exit 3
+printf '%s' "$PWD" > "$1/probe-cwd"
+/usr/bin/touch scratch
+IFS= read -r request || exit 4
+case "$request" in *'"method":"initialize"'*) ;; *) exit 5 ;; esac
+case "$2" in
+  success)
+    printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Draft ACP","version":"1.0","title":"%s"},"authMethods":[{"name":"Sign in","token":"ignored"}]}}\n' "$http_proxy"
+    ;;
+  auth)
+    printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"%s"}}\n' "$DRAFT_VALUE"
+    ;;
+  error)
+    printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"detailed rejection %s %s"}}\n' "$DRAFT_VALUE" "$http_proxy"
+    ;;
+esac
+if IFS= read -r unexpected; then /usr/bin/touch "$1/unexpected"; fi
+if [ "$2" = cancel ]; then exec /bin/sleep 120; fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = Config::parse(
+        "[level1]\nid = 'root'\npath = 'project'\n",
+        &root_path,
+        &root_path,
+    )
+    .unwrap();
+    let data_dir = root_path.join("data");
+    let host = AnulusHost::new(
+        config,
+        HostOptions::new("probe", "/bin/false".into(), root_path.join("skills"))
+            .with_path_env(root_path.clone().into_os_string())
+            .with_data_dir(data_dir.clone())
+            .with_inherited_proxy_env(
+                [(
+                    "http_proxy".into(),
+                    "http://demo-user:sample-proxy-value@localhost:9".into(),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+    )
+    .unwrap();
+    let engine = |mode: &str| -> EngineConfig {
+        toml::from_str(&format!(
+            "program = 'draft-agent'\nprotocol = 'acp'\nprotocol_args = [{:?}, {mode:?}]\n[protocol_env]\nDRAFT_VALUE = 'sample-draft-value'",
+            root_path.to_str().unwrap()
+        ))
+        .unwrap()
+    };
+    let probe = |mode, proxy, strict, cancellation| {
+        host.probe_protocol_engine(
+            "draft",
+            engine(mode),
+            proxy,
+            strict,
+            Duration::from_secs(3),
+            cancellation,
+        )
+    };
+    let cwd_marker = root_path.join("probe-cwd");
+    for proxy in [
+        "[broken",
+        "[profiles.bad]\npre_command = ''",
+        "[[rules]]\nengines = ['unknown']",
+    ] {
+        assert!(matches!(
+            probe("success", Some(proxy), None, None),
+            Err(HostError::Invalid(message)) if message == "invalid proxy_toml"
+        ));
+        assert!(!cwd_marker.exists());
+    }
+
+    let check_cwd = || {
+        let cwd = PathBuf::from(fs::read_to_string(&cwd_marker).unwrap());
+        assert!(cwd.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert!(!cwd.exists());
+        fs::remove_file(&cwd_marker).unwrap();
+    };
+    let outcome = probe("success", None, None, None).unwrap();
+    assert_eq!(outcome.adapter, Adapter::Acp);
+    assert_eq!(outcome.server.name.as_deref(), Some("Draft ACP"));
+    assert_eq!(outcome.server.version.as_deref(), Some("1.0"));
+    assert_eq!(outcome.server.title.as_deref(), Some("[redacted]"));
+    assert_eq!(outcome.auth_methods, ["Sign in"]);
+    check_cwd();
+
+    let outcome = probe("success", None, Some(true), None).unwrap();
+    assert!(outcome.server.title.is_none());
+    check_cwd();
+
+    let error = probe("auth", None, None, None).unwrap_err().to_string();
+    assert!(error.contains("auth_required"));
+    assert!(!error.contains("sample-draft-value"));
+    check_cwd();
+
+    let proxy = r#"
+    [profiles.draft.env]
+    http_proxy = "http://demo-draft:sample-proxy-override@localhost:9"
+    [[rules]]
+    engines = ["draft"]
+    profile = "draft"
+    "#;
+    let error = probe("error", Some(proxy), None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("detailed rejection [redacted] [redacted]"),
+        "{error}"
+    );
+    assert!(!error.contains("sample-draft-value"));
+    assert!(!error.contains("sample-proxy-override"));
+    check_cwd();
+
+    let flag = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let cancel = flag.clone();
+        let worker = scope.spawn(|| probe("cancel", None, None, Some(cancel)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cwd_marker.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        flag.store(true, Ordering::Release);
+        assert!(
+            worker
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+    });
+    check_cwd();
+    assert!(!root_path.join("unexpected").exists());
+    assert!(!data_dir.join("engine_catalog.json").exists());
+    assert!(host.configured_engines().is_empty());
+    assert_eq!(fs::read_dir(root_path.join("project")).unwrap().count(), 0);
+}

@@ -201,3 +201,108 @@ exit 0
     assert_eq!(outcome.code, Some(0));
     assert!(outcome.group_reaped);
 }
+
+#[test]
+fn probe_reaps_process_groups_on_success_remote_error_timeout_and_cancel() {
+    use std::process::{Command, Stdio};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    for mode in ["acp", "codex", "auth", "timeout", "cancel"] {
+        let dir = TestDirectory(
+            std::env::temp_dir().join(format!("anulus-agent-probe-{}-{mode}", std::process::id())),
+        );
+        fs::create_dir(&dir.0).unwrap();
+        let script = r#"
+sleep 120 &
+child=$!
+trap 'wait "$child"; exit 0' TERM
+IFS= read -r request || exit 2
+case "$request" in
+  *'"method":"initialize"'*) ;;
+  *) exit 3 ;;
+esac
+printf '%s %s\n' "$$" "$child" > child-pids
+touch started
+case "$1" in
+  acp) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+  codex) printf '%s\n' '{"id":1,"result":{"userAgent":"Codex/1.0"}}' ;;
+  auth) printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"login"}}' ;;
+esac
+if IFS= read -r unexpected; then
+    touch unexpected-request
+fi
+wait "$child"
+"#;
+        let mut config = shell(script, dir.0.clone());
+        config.args.extend(["probe".into(), mode.into()]);
+        if mode == "codex" {
+            config.adapter = Adapter::Codex;
+        }
+        let runtime = AgentRuntime::new().with_timeouts(Timeouts {
+            handshake: if mode == "timeout" {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(5)
+            },
+            ..Timeouts::default()
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = std::thread::scope(|scope| {
+            let flag = cancel.clone();
+            let probe = scope.spawn(move || runtime.probe_cancellable(config, flag));
+            if mode == "cancel" {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !dir.0.join("started").exists() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::Release);
+            }
+            probe.join().unwrap()
+        });
+        match mode {
+            "acp" => assert_eq!(outcome.unwrap().adapter, Adapter::Acp),
+            "codex" => {
+                let outcome = outcome.unwrap();
+                assert_eq!(outcome.adapter, Adapter::Codex);
+                assert_eq!(outcome.server.name.as_deref(), Some("Codex"));
+            }
+            _ => {
+                let error = outcome.unwrap_err();
+                let expected = match mode {
+                    "auth" => (ErrorCode::ProtocolError, "auth_required"),
+                    "timeout" => (ErrorCode::Timeout, "initialize"),
+                    _ => (ErrorCode::TransportClosed, "cancelled"),
+                };
+                assert_eq!((error.code, error.stage), expected);
+            }
+        }
+        assert!(!dir.0.join("unexpected-request").exists());
+        let pids = fs::read_to_string(dir.0.join("child-pids")).unwrap();
+        for pid in pids.split_whitespace() {
+            let status = Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "{mode} left process {pid}");
+        }
+    }
+}
+
+#[test]
+fn pre_cancelled_probe_does_not_start_a_process() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let config = shell("", std::env::temp_dir());
+    let runtime = AgentRuntime::with_transport_factory(|_: &SessionConfig| {
+        panic!("cancelled probe attempted to spawn");
+    });
+    let error = runtime
+        .probe_cancellable(config, Arc::new(AtomicBool::new(true)))
+        .unwrap_err();
+    assert_eq!(error.stage, "cancelled");
+}

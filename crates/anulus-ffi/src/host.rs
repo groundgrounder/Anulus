@@ -1,14 +1,14 @@
 use crate::{
-    AnulusFfiError, EngineCatalogEntryInfo, EngineConfigEntryInfo, EventKindInfo, HostOverviewInfo,
-    ObservabilityInfo, PermissionModeInfo, ProfileConfigEntryInfo, ProtocolSessionOverviewInfo,
-    ReplayedEntryInfo, RoleInfo, RuntimeSettingsInfo, RuntimeSettingsUpdateInput,
-    SessionControlsInfo, SessionEventStream, SessionHistoryEntryInfo, StatsFilterInput,
-    StatsFormat, StatsReportInfo, WorkspacesConfigInfo, models::brief_version, scrub::scrub_json,
-    settings::load_config, stats,
+    AnulusFfiError, CapabilitiesInfo, EngineCatalogEntryInfo, EngineConfigEntryInfo, EventKindInfo,
+    HostOverviewInfo, ObservabilityInfo, PermissionModeInfo, ProfileConfigEntryInfo,
+    ProtocolKindInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo, RoleInfo,
+    RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo, SessionEventStream,
+    SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo, WorkspacesConfigInfo,
+    models::brief_version, scrub::scrub_json, settings::load_config, stats,
 };
 use anulus_core::{
     AnulusHost, StackCandidate, StatsReport,
-    agent::{ApprovalDecision, ApprovalId, EngineSessionId},
+    agent::{Adapter, ApprovalDecision, ApprovalId, EngineSessionId},
     config::proxy::ProxyOverride,
     orchestrator::{HostError, HostOptions, RuntimeOutputFilter, SessionRequest},
     routing::{ProfileDescriptions, Profiles},
@@ -18,7 +18,11 @@ use std::{
     collections::BTreeMap,
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{
+        Arc, Mutex, RwLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -134,6 +138,35 @@ impl OpenHost {
         stats::scrub(&mut report, &self.filter);
         Ok(report)
     }
+}
+
+#[derive(uniffi::Object)]
+pub struct ProtocolProbeCancellation {
+    flag: Arc<AtomicBool>,
+}
+
+#[uniffi::export]
+impl ProtocolProbeCancellation {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ProtocolProbeInfo {
+    pub protocol: ProtocolKindInfo,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub server_title: Option<String>,
+    pub capabilities: CapabilitiesInfo,
+    pub auth_methods: Vec<String>,
 }
 
 #[derive(uniffi::Object)]
@@ -527,6 +560,47 @@ impl AnulusHostHandle {
                 .into_iter()
                 .map(|entry| EngineCatalogEntryInfo::from_core(entry, &open.filter))
                 .collect())
+        })
+    }
+
+    pub fn probe_protocol_engine(
+        &self,
+        engine: EngineConfigEntryInfo,
+        proxy_toml: Option<String>,
+        strict_direct: Option<bool>,
+        timeout_ms: Option<u32>,
+        cancellation: Option<Arc<ProtocolProbeCancellation>>,
+    ) -> Result<ProtocolProbeInfo, AnulusFfiError> {
+        let (id, engine) = engine.into();
+        let timeout =
+            Duration::from_millis(u64::from(timeout_ms.unwrap_or(8_000).clamp(500, 30_000)));
+        self.with_open(|open| {
+            let outcome = open
+                .host
+                .probe_protocol_engine(
+                    &id,
+                    engine,
+                    proxy_toml.as_deref(),
+                    strict_direct,
+                    timeout,
+                    cancellation.map(|token| token.flag.clone()),
+                )
+                .map_err(|error| match error {
+                    HostError::Invalid(message) => AnulusFfiError::invalid(message),
+                    HostError::Operation(message) => AnulusFfiError::operation(message),
+                    other => open.error(other),
+                })?;
+            Ok(ProtocolProbeInfo {
+                protocol: match outcome.adapter {
+                    Adapter::Acp => ProtocolKindInfo::Acp,
+                    Adapter::Codex => ProtocolKindInfo::Codex,
+                },
+                server_name: outcome.server.name,
+                server_version: outcome.server.version,
+                server_title: outcome.server.title,
+                capabilities: outcome.capabilities.into(),
+                auth_methods: outcome.auth_methods,
+            })
         })
     }
 

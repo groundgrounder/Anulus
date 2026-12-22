@@ -1,4 +1,4 @@
-mod acp;
+pub(crate) mod acp;
 pub(crate) mod codex;
 pub(crate) mod controls;
 
@@ -597,7 +597,7 @@ pub(crate) fn subagent_tool_fields(value: &Value) -> Option<(String, Vec<String>
     ))
 }
 
-fn bounded_optional_text(value: Option<&str>, limit: usize) -> Option<String> {
+pub(crate) fn bounded_optional_text(value: Option<&str>, limit: usize) -> Option<String> {
     let value = value?.trim();
     if value.is_empty() {
         return None;

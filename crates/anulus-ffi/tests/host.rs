@@ -1299,3 +1299,140 @@ EXAMPLE_MODEL_TOKEN = "sample-v2"
     assert_eq!(reopened.cached_engine_catalog().unwrap(), vec![probed]);
     reopened.close_host();
 }
+
+#[test]
+fn ffi_agent_presets_and_expanded_discovery_share_the_same_commands() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let presets = protocol_agent_presets();
+    assert_eq!(presets.len(), 13);
+    assert_eq!(presets[2].protocol, ProtocolKindInfo::Codex);
+    assert_eq!(presets[3].command, "claude-agent-acp");
+    assert_eq!(presets[12].command, "kiro-cli");
+    let bin = fixture.root.join(".bun/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let marker = fixture.root.join("must-not-run");
+    for preset in &presets {
+        let file = bin.join(&preset.command);
+        fs::write(&file, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = effective_agent_path(None, None, fixture.root.to_str().unwrap().into());
+    assert!(std::env::split_paths(&path).any(|entry| entry == bin));
+
+    let found = discover_protocol_agents_ffi(Some(bin.to_str().unwrap().into()));
+    assert_eq!(found.len(), 13);
+    for (agent, preset) in found.iter().zip(presets) {
+        assert_eq!(agent.id, preset.id);
+        assert_eq!(agent.display_name, preset.display_name);
+        assert_eq!(agent.command, preset.command);
+        assert_eq!(agent.protocol, preset.protocol);
+        assert_eq!(agent.adapter, preset.adapter);
+        assert_eq!(agent.default_args, preset.default_args);
+    }
+    assert!(!marker.exists());
+}
+
+#[test]
+fn ffi_draft_probe_is_explicit_cancellable_and_keeps_auth_errors_recognizable() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let marker = fixture.root.join("probe-started");
+    let draft = |mode: &str| {
+        let mut engine = host.configured_engines().unwrap().remove(0);
+        engine.id = "unsaved".into();
+        engine.program = "/bin/sh".into();
+        engine.protocol_args = vec![
+            "-c".into(),
+            r#"
+IFS= read -r request || exit 2
+case "$request" in *'"method":"initialize"'*) ;; *) exit 3 ;; esac
+touch "$1"
+case "$2" in
+  success)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Draft","version":"1.0","title":"Draft title"},"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"login"}]}}'
+    ;;
+  auth)
+    printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"%s"}}\n' "$TEST_VALUE"
+    ;;
+  error)
+    printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"detail %s %s"}}\n' "$TEST_VALUE" "$http_proxy"
+    ;;
+  cancel) exec /bin/sleep 120 ;;
+esac
+"#.into(),
+            "probe".into(),
+            marker.to_str().unwrap().into(),
+            mode.into(),
+        ];
+        engine.protocol_env = [("TEST_VALUE".into(), "draft-fixture-value".into())].into();
+        engine
+    };
+
+    let failure = host.probe_protocol_engine(
+        draft("success"),
+        Some("[bad".into()),
+        Some(true),
+        None,
+        None,
+    );
+    assert!(matches!(failure, Err(AnulusFfiError::Invalid { .. })));
+    assert!(format!("{failure:?}").contains("invalid proxy_toml"));
+    assert!(!marker.exists());
+
+    let result = host
+        .probe_protocol_engine(draft("success"), None, None, None, None)
+        .unwrap();
+    assert_eq!(result.protocol, ProtocolKindInfo::Acp);
+    assert_eq!(result.server_name.as_deref(), Some("Draft"));
+    assert_eq!(result.server_version.as_deref(), Some("1.0"));
+    assert_eq!(result.server_title.as_deref(), Some("Draft title"));
+    assert_eq!(result.auth_methods, ["login"]);
+    assert!(result.capabilities.load_session);
+    fs::remove_file(&marker).unwrap();
+
+    let result = host
+        .probe_protocol_engine(draft("auth"), None, None, None, None)
+        .unwrap_err();
+    let error = format!("{result:?}");
+    assert!(error.contains("auth_required"));
+    assert!(!error.contains("draft-fixture-value"));
+    fs::remove_file(&marker).unwrap();
+
+    let proxy = r#"
+    [profiles.draft.env]
+    http_proxy = "http://fixture-user:proxy-fixture-value@localhost:9"
+    [[rules]]
+    engines = ["unsaved"]
+    profile = "draft"
+    "#;
+    let result = host
+        .probe_protocol_engine(draft("error"), Some(proxy.into()), None, None, None)
+        .unwrap_err();
+    let error = format!("{result:?}");
+    assert!(error.contains("detail [redacted] [redacted]"), "{error}");
+    assert!(!error.contains("draft-fixture-value"));
+    assert!(!error.contains("proxy-fixture-value"));
+    fs::remove_file(&marker).unwrap();
+
+    let cancel = ProtocolProbeCancellation::new();
+    thread::scope(|scope| {
+        let token = cancel.clone();
+        let worker = scope
+            .spawn(|| host.probe_protocol_engine(draft("cancel"), None, None, None, Some(token)));
+        eventually(|| marker.exists());
+        cancel.cancel();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(format!("{error:?}").contains("cancelled"));
+    });
+    assert!(!fixture.root.join("data/engine_catalog.json").exists());
+    assert!(host.cached_engine_catalog().unwrap().is_empty());
+    assert!(
+        !host
+            .configured_engines()
+            .unwrap()
+            .iter()
+            .any(|engine| engine.id == "unsaved")
+    );
+}

@@ -3592,3 +3592,216 @@ fn acp_opening_probe_maps_unsupported_errors_and_preserves_other_protocol_errors
         assert!(started_at.elapsed() < WAIT);
     }
 }
+
+#[test]
+fn probe_reads_bounded_initialize_metadata_without_other_requests() {
+    let methods = (0..20)
+        .map(|index| json!({"id":format!("method-{index}"),"description":"ignored","credential":"ignored"}))
+        .collect::<Vec<_>>();
+    for (adapter, result, name, version, title) in [
+        (
+            Adapter::Acp,
+            json!({"protocolVersion":1,"agentInfo":{"name":" Example ","version":"1.2","title":"界".repeat(100)},
+                "agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true}},
+                "authMethods":methods}),
+            "Example",
+            "1.2",
+            Some("界".repeat(85)),
+        ),
+        (
+            Adapter::Codex,
+            json!({"serverInfo":{"name":"Server","version":"2.1","title":"Server title"},"userAgent":"Fallback/0.1"}),
+            "Server",
+            "2.1",
+            Some("Server title".into()),
+        ),
+        (
+            Adapter::Codex,
+            json!({"userAgent":"Fallback/2.3"}),
+            "Fallback",
+            "2.3",
+            None,
+        ),
+    ] {
+        let (engine, peer) = mock(Handshake::Silent);
+        let outcome = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || runtime([engine]).probe(config(adapter)));
+            let request = peer.call("initialize");
+            let mut response = json!({"id":request["id"],"result":result});
+            if adapter == Adapter::Acp {
+                response["jsonrpc"] = json!("2.0");
+                peer.approval(json!("unexpected"), "initialize-only");
+            }
+            peer.frame(response);
+            worker.join().unwrap().unwrap()
+        });
+        assert_eq!(outcome.adapter, adapter);
+        assert_eq!(outcome.server.name.as_deref(), Some(name));
+        assert_eq!(outcome.server.version.as_deref(), Some(version));
+        assert_eq!(outcome.server.title, title);
+        assert!(outcome.capabilities.mcp_stdio);
+        if adapter == Adapter::Acp {
+            assert!(outcome.capabilities.load_session);
+            assert!(outcome.capabilities.mcp_http);
+            assert_eq!(
+                outcome.auth_methods,
+                (0..16)
+                    .map(|index| format!("method-{index}"))
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            assert!(outcome.capabilities.resume_session);
+            assert!(outcome.auth_methods.is_empty());
+        }
+        assert!(peer.outbound.try_recv().is_err());
+        assert!(peer.shutdown_timeouts.lock().unwrap().is_some());
+    }
+}
+
+#[test]
+fn acp_auth_required_is_stable_at_each_opening_stage() {
+    for (stage, load, resume) in [
+        ("initialize", false, false),
+        ("session/new", false, false),
+        ("session/load", true, true),
+        ("session/resume", false, true),
+    ] {
+        let (engine, peer) = mock(Handshake::Silent);
+        let error = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let runtime = runtime([engine]);
+                let config = config(Adapter::Acp);
+                if resume {
+                    runtime
+                        .resume(config, EngineSessionId("previous".into()))
+                        .err()
+                } else {
+                    runtime.start(config).err()
+                }
+            });
+            let initialize = peer.call("initialize");
+            let request = if stage == "initialize" {
+                initialize
+            } else {
+                peer.frame(json!({"jsonrpc":"2.0","id":initialize["id"],"result":{
+                    "protocolVersion":1,"agentCapabilities":{"loadSession":load,"sessionCapabilities":{"resume":resume}}
+                }}));
+                peer.call(stage)
+            };
+            peer.frame(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                "code":-32000,"message":"sample remote detail"
+            }}));
+            worker.join().unwrap().unwrap()
+        });
+        assert_eq!(
+            (error.code, error.stage, error.protocol_code),
+            (ErrorCode::ProtocolError, "auth_required", Some(-32000))
+        );
+        assert!(error.detail.is_none());
+    }
+}
+
+#[test]
+fn probe_reaps_transport_on_eof_and_version_mismatch() {
+    for eof in [false, true] {
+        let (engine, peer) = mock(Handshake::Silent);
+        let error = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || runtime([engine]).probe(config(Adapter::Acp)));
+            let request = peer.call("initialize");
+            if eof {
+                peer.inbound.send(TransportEvent::Eof).unwrap();
+            } else {
+                peer.frame(
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":2}}),
+                );
+            }
+            worker.join().unwrap().unwrap_err()
+        });
+        let expected = if eof {
+            (ErrorCode::TransportClosed, "eof")
+        } else {
+            (ErrorCode::UnsupportedCapability, "acp_version")
+        };
+        assert_eq!((error.code, error.stage), expected);
+        assert!(peer.outbound.try_recv().is_err());
+        assert!(peer.shutdown_timeouts.lock().unwrap().is_some());
+    }
+}
+
+#[test]
+fn acp_mixed_content_replays_user_text_but_ignores_live_echoes() {
+    let mixed =
+        json!([{"text":"one"},{"type":"image","text":"ignored"},{"type":"text","text":" two"}]);
+    let user = json!({"sessionUpdate":"user_message_chunk","content":mixed});
+    let thought = json!({"sessionUpdate":"agent_thought_chunk","content":mixed});
+    let answer = json!({"sessionUpdate":"agent_message_chunk","content":{"text":"answer"}});
+    let tool_content = json!([
+        {"type":"content","content":{"type":"text","text":"nested"}},
+        {"type":"text","text":"direct"},
+        {"type":"diff","path":"file.txt","oldText":"old","newText":"new"},
+        {"type":"terminal","terminalId":"terminal-1"}
+    ]);
+    let tool =
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"mixed","content":tool_content});
+    let sid = "acp-engine";
+    let (session, peer) = resume_with_replay(
+        [&user, &thought, &answer, &tool]
+            .into_iter()
+            .map(|update| replay_frame(sid, update.clone()))
+            .collect(),
+    );
+    let entries = session.replayed_entries();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0].kind, ReplayedEntryKind::UserMessage);
+    assert_eq!(entries[0].text.as_deref(), Some("one two"));
+    assert_eq!(entries[1].kind, ReplayedEntryKind::AgentThought);
+    assert_eq!(entries[1].text.as_deref(), Some("one two"));
+    assert_eq!(entries[2].text.as_deref(), Some("answer"));
+    assert_eq!(
+        entries[3].content,
+        ["nested", "direct", "file.txt\n- old\n+ new", "terminal-1"]
+    );
+
+    let turn = started(&session, "question");
+    let prompt = peer.call("session/prompt");
+    for update in [user, thought, answer, tool] {
+        peer.update(sid, update);
+    }
+    let mut thought = String::new();
+    while thought.len() < "one two".len() {
+        match next(&session) {
+            AgentEvent::ThoughtDelta { text, .. } => thought.push_str(&text),
+            event => panic!("expected thought delta, got {event:?}"),
+        }
+    }
+    assert_eq!(thought, "one two");
+    assert!(matches!(next(&session), AgentEvent::TextDelta { text, .. } if text == "answer"));
+    assert!(
+        matches!(next(&session), AgentEvent::ToolUpdated(tool) if tool.content == entries[3].content)
+    );
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_diff_stops_when_the_next_utf8_character_does_not_fit() {
+    let prefix = "a".repeat(1024 * 1024 - 1);
+    let content = json!([
+        {"type":"text","text":prefix},
+        {"type":"diff","path":"界.txt","newText":"new"},
+        {"type":"text","text":"z"}
+    ]);
+    let tool = json!({"sessionUpdate":"tool_call_update","toolCallId":"utf8","content":content});
+    let (session, peer) = resume_with_replay(vec![replay_frame("acp-engine", tool.clone())]);
+    assert_eq!(session.replayed_entries()[0].content, [prefix.as_str()]);
+    let turn = started(&session, "question");
+    let prompt = peer.call("session/prompt");
+    peer.update("acp-engine", tool);
+    assert!(
+        matches!(next(&session), AgentEvent::ToolUpdated(tool) if tool.content == [prefix.as_str()])
+    );
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
