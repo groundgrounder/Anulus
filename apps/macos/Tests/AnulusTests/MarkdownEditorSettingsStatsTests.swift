@@ -2702,6 +2702,87 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(noL2Roles.first(where: { $0.role == .l2 })?.tokenShare == 0)
     }
 
+    @Test("statsOverview: first-pass KPI detail shows integer tech-bug rework counts matching quality summary")
+    func statsOverviewFirstPassDetailUsesIntegerTechBugCount() throws {
+        defer { L10n.resetConfigurationForTesting() }
+        let showcase = SnapshotRunner.makeShowcaseStatsReport().report
+        let summary = StatsAnalytics.qualitySummary(from: showcase)
+        #expect(summary.techBugCount == 3)
+
+        for (language, expectedDetail) in [
+            ("zh-Hans", "通过 18 · 返工 4 · 技术返工 3"),
+            ("en", "Passed 18 · Rework 4 · Tech\u{00A0}rework\u{00A0}3"),
+        ] {
+            L10n.configure(language: language)
+            let items = StatsView.overviewKpiItems(for: showcase.overall, techBugCount: summary.techBugCount)
+            let firstPass = try #require(items.first { $0.id == "overview-first-pass" })
+            #expect(firstPass.detail == expectedDetail)
+            #expect(!firstPass.detail.contains("%"))
+        }
+    }
+
+    @Test("statsOverview: overview KPI derives tech-bug rework count from metrics without runs")
+    func statsOverviewFirstPassDerivesTechBugCountFromMetrics() throws {
+        defer { L10n.resetConfigurationForTesting() }
+        L10n.configure(language: "zh-Hans")
+        let tokens = StatsTokenTotalsInfo(input: "0", output: "0", cacheRead: "0", cacheWrite: "0", reasoning: "0")
+        func metrics(
+            passed: UInt64,
+            rework: UInt64,
+            rate: Double?,
+            reasonCodes: [String: UInt64]
+        ) -> StatsMetricsInfo {
+            StatsMetricsInfo(
+                totalRuns: passed + rework,
+                deliveries: passed + rework,
+                verifyPassed: passed,
+                verifyRework: rework,
+                reworkRate: passed + rework > 0 ? Double(rework) / Double(passed + rework) : nil,
+                techBugReworkRate: rate,
+                reasonCodes: reasonCodes,
+                failures: 0,
+                envIssues: 0,
+                meanDurationSec: nil,
+                medianDurationSec: nil,
+                p90DurationSec: nil,
+                tokens: tokens,
+                cacheHitRate: nil,
+                cost: StatsCostTotalsInfo(actualUsd: 0, estimatedUsd: 0, actualSamples: 0, estimatedSamples: 0)
+            )
+        }
+        func detail(_ metrics: StatsMetricsInfo) throws -> String {
+            let items = StatsView.overviewKpiItems(for: metrics)
+            return try #require(items.first { $0.id == "overview-first-pass" }).detail
+        }
+
+        // reasonCodes["tech_bug"] takes precedence over the rate fallback and is bounded by verifyRework.
+        let reasonCodesDetail = try detail(metrics(passed: 10, rework: 3, rate: 0.9, reasonCodes: ["tech_bug": 2]))
+        #expect(reasonCodesDetail == "通过 10 · 返工 3 · 技术返工 2")
+        #expect(!reasonCodesDetail.contains("%"))
+
+        let clampedReasonCodes = try detail(metrics(passed: 10, rework: 3, rate: 0.9, reasonCodes: ["tech_bug": 9]))
+        #expect(clampedReasonCodes == "通过 10 · 返工 3 · 技术返工 3")
+
+        // Without reasonCodes, finite rate infers a rounded integer count bounded by verifyRework.
+        let inferredRate = try detail(metrics(passed: 9, rework: 4, rate: 0.25, reasonCodes: [:]))
+        #expect(inferredRate == "通过 9 · 返工 4 · 技术返工 3")
+        #expect(!inferredRate.contains("%"))
+
+        let clampedRate = try detail(metrics(passed: 5, rework: 2, rate: 0.9, reasonCodes: [:]))
+        #expect(clampedRate == "通过 5 · 返工 2 · 技术返工 2")
+
+        // No rate and no reasonCodes yields zero; no decided runs also yields zero.
+        let missingRate = try detail(metrics(passed: 5, rework: 2, rate: nil, reasonCodes: [:]))
+        #expect(missingRate == "通过 5 · 返工 2 · 技术返工 0")
+        let noDecided = try detail(metrics(passed: 0, rework: 0, rate: 0.5, reasonCodes: [:]))
+        #expect(noDecided == "通过 0 · 返工 0 · 技术返工 0")
+
+        // English copy uses the same integer count with no percent sign.
+        L10n.configure(language: "en")
+        let english = try detail(metrics(passed: 9, rework: 4, rate: 0.25, reasonCodes: [:]))
+        #expect(english == "Passed 9 · Rework 4 · Tech\u{00A0}rework\u{00A0}3")
+    }
+
     @Test("The four role rows and interactive filter fit both stats window sizes in English and Chinese")
     func interactiveStatsFitBothWindowSizes() async throws {
         defer { L10n.resetConfigurationForTesting() }

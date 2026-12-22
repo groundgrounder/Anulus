@@ -393,12 +393,13 @@ public struct StatsView: View {
     // MARK: - Module 1: Overview
 
     private func overviewModule(_ report: StatsReportInfo) -> some View {
+        let summary = StatsAnalytics.qualitySummary(from: report)
         let tokenSlices = StatsAnalytics.tokenComposition(from: report.overall.tokens)
         let roleSlices = StatsAnalytics.roleBreakdown(from: report.runs)
         let outcomeSlices = StatsAnalytics.outcomeBreakdown(from: report.runs)
 
         return VStack(alignment: .leading, spacing: 16) {
-            overviewKpiRow(report.overall)
+            overviewKpiRow(report.overall, techBugCount: summary.techBugCount)
 
             HStack(alignment: .top, spacing: 14) {
                 tokenCompositionCard(tokenSlices)
@@ -413,8 +414,25 @@ public struct StatsView: View {
 
     // MARK: - KPI Presentation Builders
 
-    public static func overviewKpiItems(for metrics: StatsMetricsInfo) -> [StatsKpiItem] {
+    public static func overviewKpiItems(
+        for metrics: StatsMetricsInfo,
+        techBugCount: UInt64? = nil
+    ) -> [StatsKpiItem] {
         let passRate = StatsFormatter.firstPassRate(passed: metrics.verifyPassed, rework: metrics.verifyRework)
+        let resolvedTechBugCount: UInt64 = {
+            if let techBugCount {
+                return techBugCount
+            }
+            if let reasonCount = metrics.reasonCodes["tech_bug"] {
+                return min(reasonCount, metrics.verifyRework)
+            }
+            let decided = metrics.verifyPassed + metrics.verifyRework
+            if let rate = metrics.techBugReworkRate, rate.isFinite, decided > 0 {
+                let inferred = UInt64(max(0.0, (rate * Double(decided)).rounded()))
+                return min(inferred, metrics.verifyRework)
+            }
+            return 0
+        }()
         let passTone: StatsKpiTone = {
             guard let passRate else { return .secondary }
             return passRate >= 0.80 ? .success : .amber
@@ -502,7 +520,7 @@ public struct StatsView: View {
                     "stats.kpi.quality_counts",
                     StatsFormatter.groupedInteger(metrics.verifyPassed),
                     StatsFormatter.groupedInteger(metrics.verifyRework),
-                    StatsFormatter.formatPercent(metrics.techBugReworkRate)
+                    StatsFormatter.groupedInteger(resolvedTechBugCount)
                 )
             ),
             StatsKpiItem(
@@ -598,8 +616,8 @@ public struct StatsView: View {
         ]
     }
 
-    private func overviewKpiRow(_ metrics: StatsMetricsInfo) -> some View {
-        kpiStrip(Self.overviewKpiItems(for: metrics))
+    private func overviewKpiRow(_ metrics: StatsMetricsInfo, techBugCount: UInt64? = nil) -> some View {
+        kpiStrip(Self.overviewKpiItems(for: metrics, techBugCount: techBugCount))
     }
 
     private func tokenCompositionCard(_ slices: [StatsTokenCompositionSlice]) -> some View {
