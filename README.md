@@ -19,11 +19,15 @@ As a single-user local interactive client, Anulus launches unmodified official C
 
 ## Orchestration
 
-Anulus organizes work into three directory tiers (`level1` / `level2` / `level3`) backed by two local state files: `plan.yaml` stores human-readable goals, schedules, and decisions, while `runs/<host>.jsonl` is an append-only execution ledger sharded by hostname to avoid sync conflicts.
+Anulus organizes work into three directory tiers backed by two local state files: `plan.yaml` stores human-readable goals, schedules, and decisions, while `runs/<host>.jsonl` is an append-only execution ledger sharded by hostname to avoid sync conflicts.
+
+- **Level 1 workspace** (`level1`): Any empty folder works; used for daily conversation, global status summaries, and workflow guidance.
+- **Level 2 workspace** (`level2`): One folder per domain or project storing `plan.yaml`, briefs, and run ledgers; used for planning, dispatch, and verification review.
+- **Level 3 workspace** (`level3`): Points to an actual code repository or deliverable directory for execution and read-only verification.
 
 Any workspace can run standalone manual sessions at any time. Larger tasks use the replaceable built-in [Workflow v2](workflow/README.md) suite (`L1` / `L2` / `L3` / `VERIFY`), which supports single and parallel batch dispatch, mid-execution `gap_blocked` pauses with in-place `anulus_reply`, automatic heterogeneous verification (`auto_verify`), and one-hop cross-workspace `L2 ↔ L2` handoffs.
 
-The host enforces directory read/write locks, a global clean-worktree gate (`ERR_DIRTY_WORKTREE`), dual read-only checks (engine sandbox plus host path and Git state checks), monotonic brief versions, and cycle/retry circuit breakers; `L2_HANDOFF` write dispatches automatically create a sibling `git worktree`. See the [protocol contract](workflow/protocol.md) for the full schema, state derivation, and error codes.
+The host enforces directory read/write locks, a global clean-worktree gate (`ERR_DIRTY_WORKTREE`), dual read-only checks (engine sandbox plus host path and Git state checks), monotonic brief versions, and cycle/retry circuit breakers; `L2_HANDOFF` write dispatches automatically create a sibling `git worktree`. See [process.md](workflow/process.md) for the role-flow diagram and [protocol.md](workflow/protocol.md) for the full schema, state derivation, and error codes.
 
 ## Workbench
 
@@ -36,7 +40,9 @@ Native clients run on macOS 26.0+ (AppKit / SwiftUI) and Linux (GTK4 / libadwait
 
 ## Routing
 
-Anulus connects to local ACP tools and native Codex `app-server` CLIs. In `config.toml`, only two fallback routes are required by the protocol: `general` (default execution) and `verify` (default verification). Additional routes such as `fast`, `code`, `analysis`, `writing`, or custom names can be added, renamed, or removed freely, with optional `[profile_descriptions]` surfaced to `L2` inside `anulus_status`.
+Anulus connects to local ACP tools and native Codex `app-server` CLIs, with 13 built-in presets (Antigravity, Oh My Pi, Codex, Claude Code, OpenCode, Hermes, Pi, Gemini CLI, GitHub Copilot, Kimi CLI, Qwen Code, Goose, Kiro CLI). It discovers installed tools by read-only scanning common user directories and supports on-demand connection testing in Settings (an `initialize` handshake only, including unsaved drafts).
+
+In `config.toml`, only two fallback routes are required by the protocol: `general` (default execution) and `verify` (default verification). Additional routes such as `fast`, `code`, `analysis`, `writing`, or custom names can be added, renamed, or removed freely, with optional `[profile_descriptions]` surfaced to `L2` inside `anulus_status`.
 
 Verification routing skips candidates from the executor's model family whenever a known heterogeneous candidate is configured, falling back to a different tool when model families are unknown. Available models and thought levels are cached passively from live sessions and can also be probed explicitly on demand. Optional process-local proxy rules match by tool (`engines`), model family (`model_families`), or model prefix (`models`).
 
@@ -93,6 +99,8 @@ Prebuilt packages target `x86_64` on Debian 13+ / Fedora 43+ / NixOS. With Nix f
 nix run github:groundgrounder/Anulus
 nix profile add github:groundgrounder/Anulus
 ```
+
+Create an empty folder and set it as the level 1 workspace (either through the Settings UI or a minimal `config.toml` containing only `[level1]`), then start a standalone session in any workspace. To learn the built-in workflow or set up a first project, open a session in the **level 1 workspace** and ask the agent to explain usage from the bundled specs or initialize a level 2 project directory and `plan.yaml`.
 
 Save a minimal `config.toml` (for full options including `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]`, and `[proxy]`, see [example.toml](crates/anulus-core/src/config/example.toml)):
 

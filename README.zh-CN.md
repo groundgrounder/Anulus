@@ -19,11 +19,15 @@ Anulus 是一个围绕本地文件和多 CLI 工具设计的桌面和终端宿�
 
 ## 编排机制
 
-Anulus 将工作划分为三层工作区（`level1` / `level2` / `level3`），并维护两份本地状态文件：`plan.yaml` 保存目标、排期和决策，`runs/<host>.jsonl` 是按主机名分片的只追加账本，避免多机同步冲突。
+Anulus 将工作划分为三层工作区，并维护两份本地状态文件：`plan.yaml` 保存目标、排期和决策，`runs/<host>.jsonl` 是按主机名分片的只追加账本，避免多机同步冲突。
+
+- **一级工作区**（`level1`）：新建一个空文件夹即可，用于日常对话、全局状态汇总和工作流引导。
+- **二级工作区**（`level2`）：按领域或项目建立，存放 `plan.yaml`、任务书和运行账本，用于方案讨论、派发和验收。
+- **三级工作区**（`level3`）：指向实际代码仓库或成品目录，供执行和只读验收使用。
 
 任意工作区都可以随时开启手动单会话。复杂任务使用内置可替换的 [Workflow v2](workflow/README.md) 套件（`L1` / `L2` / `L3` / `VERIFY`），支持单发和并行批派发、执行中途 `gap_blocked` 暂停及 `anulus_reply` 原位回复、自动独立异构验收（`auto_verify`），以及跨工作区单跳 `L2 ↔ L2` 交接。
 
-宿主强制执行目录读写锁、全局脏工作树门禁（`ERR_DIRTY_WORKTREE`）、只读双重约束（工具沙盒加宿主路径和 Git 状态校验）、任务书版本单调递增，以及环路和重试熔断；`L2_HANDOFF` 写派发会自动创建同级 `git worktree`。完整契约、状态派生和错误码见 [protocol.md](workflow/protocol.md)。
+宿主强制执行目录读写锁、全局脏工作树门禁（`ERR_DIRTY_WORKTREE`）、只读双重约束（工具沙盒加宿主路径和 Git 状态校验）、任务书版本单调递增，以及环路和重试熔断；`L2_HANDOFF` 写派发会自动创建同级 `git worktree`。角色流转图见 [process.md](workflow/process.md)，完整契约、状态派生和错误码见 [protocol.md](workflow/protocol.md)。
 
 ## 工作台
 
@@ -36,7 +40,9 @@ macOS 26.0+（AppKit / SwiftUI）和 Linux（GTK4 / libadwaita）均提供原生
 
 ## 模型路由
 
-Anulus 接入本机 ACP 工具和原生 Codex `app-server`。协议在 `config.toml` 中仅要求两条必选兜底路由：`general`（默认执行）和 `verify`（默认验收）。其余专项路由（如 `fast`, `code`, `analysis`, `writing` 或自定义名称）均可自由增删改名，并可通过可选的 `[profile_descriptions]` 在 `anulus_status` 中供 `L2` 选型参考。
+Anulus 接入本机 ACP 工具和原生 Codex `app-server`，内置 13 项主流预设（Antigravity, Oh My Pi, Codex, Claude Code, OpenCode, Hermes, Pi, Gemini CLI, GitHub Copilot, Kimi CLI, Qwen Code, Goose, Kiro CLI），支持只读扫描常见用户目录自动发现，并可在设置中按需测试连接（仅执行 `initialize` 握手，支持未保存草稿）。
+
+协议在 `config.toml` 中仅要求两条必选兜底路由：`general`（默认执行）和 `verify`（默认验收）。其余专项路由（如 `fast`, `code`, `analysis`, `writing` 或自定义名称）均可自由增删改名，并可通过可选的 `[profile_descriptions]` 在 `anulus_status` 中供 `L2` 选型参考。
 
 验收路由会跳过执行方同模型家族的候选；当执行方模型家族未知时，回退为跨工具选择。可用模型和思考档位来自会话被动缓存，也支持手动按需探测。可选的进程级代理规则支持按工具（`engines`）、模型家族（`model_families`）或模型前缀（`models`）匹配。
 
@@ -93,6 +99,8 @@ xattr -dr com.apple.quarantine /Applications/Anulus.app
 nix run github:groundgrounder/Anulus
 nix profile add github:groundgrounder/Anulus
 ```
+
+新建一个空文件夹设为一级工作区（通过图形设置页或仅含 `[level1]` 的最小 `config.toml` 均可启动），随后在任意工作区都可以直接新建单会话使用。如需了解内置工作流或搭建第一个项目，在**一级工作区**新建一个会话，直接让 Agent 结合随包内置的规范说明用法，或协助初始化二级项目目录和 `plan.yaml`。
 
 在洁净环境中保存一份最小 `config.toml`（完整示例含 `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]` 和 `[proxy]`，见 [example.toml](crates/anulus-core/src/config/example.toml)）：
 
