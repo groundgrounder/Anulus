@@ -51,7 +51,7 @@ private extension StatsTokenKind {
     var title: String {
         switch self {
         case .input: L10n.string("stats.token.input")
-        case .cacheRead: L10n.string("stats.token.cache_read")
+        case .cache: L10n.string("stats.token.cache")
         case .output: L10n.string("stats.token.output")
         case .reasoning: L10n.string("stats.token.reasoning")
         }
@@ -60,7 +60,7 @@ private extension StatsTokenKind {
     func color(dark: Bool) -> Color {
         switch self {
         case .input: return .accentColor
-        case .cacheRead: return ChromePalette.success(dark: dark)
+        case .cache: return ChromePalette.success(dark: dark)
         case .output: return ChromePalette.amber(dark: dark)
         case .reasoning: return Color(nsColor: .systemPurple)
         }

@@ -3137,10 +3137,10 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行统计" } }
       }
     },
-    "stats.token.cache_read": {
+    "stats.token.cache": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Cache Read" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "缓存读取" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Cache" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "缓存" } }
       }
     },
     "stats.token.input": {
@@ -3151,8 +3151,8 @@
     },
     "stats.token.output": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Text Output" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正文输出" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Output" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "输出" } }
       }
     },
     "stats.token.reasoning": {

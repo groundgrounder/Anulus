@@ -3,7 +3,7 @@ import Foundation
 
 public enum StatsTokenKind: String, CaseIterable, Identifiable, Sendable {
     case input
-    case cacheRead
+    case cache
     case output
     case reasoning
 
@@ -431,14 +431,14 @@ public enum StatsAnalytics {
     // MARK: - 1. Overview: Token Composition, Role Share, Verification Outcomes
 
     public nonisolated static func tokenComposition(from totals: StatsTokenTotalsInfo) -> [StatsTokenCompositionSlice] {
-        let input = max(0, Double(totals.input) ?? 0) + max(0, Double(totals.cacheWrite) ?? 0)
-        let cacheRead = max(0, Double(totals.cacheRead) ?? 0)
+        let input = max(0, Double(totals.input) ?? 0)
+        let cache = max(0, Double(totals.cacheRead) ?? 0) + max(0, Double(totals.cacheWrite) ?? 0)
         let totalOutput = max(0, Double(totals.output) ?? 0)
         let reasoning = max(0, Double(totals.reasoning) ?? 0)
         let textOutput = max(0, totalOutput - reasoning)
         let values: [(StatsTokenKind, Double)] = [
             (.input, input),
-            (.cacheRead, cacheRead),
+            (.cache, cache),
             (.output, textOutput),
             (.reasoning, reasoning),
         ]
