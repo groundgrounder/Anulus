@@ -68,38 +68,16 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
                 .collect()
         }
         Some("tool_call" | "tool_call_update") => string(&update["toolCallId"])
-            .map(|item| {
-                let raw = &update["rawOutput"];
-                let mut structured = Vec::new();
-                capture(raw, &mut structured);
-                capture(&raw["details"], &mut structured);
-                if let Some(commands) = raw["details"]["toolCommands"].as_array() {
-                    for command in commands {
-                        capture(command, &mut structured);
-                        capture(&command["inner"], &mut structured);
-                    }
-                }
-                let raw_input = subagent_input(update);
-                let (title, subagent, content) = subagent_fields(
-                    "run",
-                    update["kind"].as_str(),
-                    update["title"].as_str(),
-                    &raw_input,
-                    &update["rawOutput"],
-                    update["status"].as_str(),
-                    tool_content(&update["content"], usize::MAX, usize::MAX),
-                );
-                Update::Tool {
-                    item,
-                    tool: ToolFields {
-                        kind: string(&update["kind"]),
-                        title,
-                        status: string(&update["status"]),
-                        structured,
-                        content,
-                        subagent,
-                    },
-                }
+            .and_then(|item| match step_tool_outcome(update) {
+                StepToolOutcome::Tool => Some(tool_update(item, update)),
+                StepToolOutcome::Silent => None,
+                StepToolOutcome::Plan {
+                    explanation,
+                    entries,
+                } => Some(Update::Plan {
+                    explanation,
+                    entries,
+                }),
             })
             .into_iter()
             .collect(),
@@ -112,10 +90,129 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
         }
         Some("plan") => vec![Update::Plan {
             explanation: bounded_optional_text(update["explanation"].as_str(), 2048),
-            entries: super::bounded_plan_entries(&update["entries"], "content", "status"),
+            entries: first_array(update, &["entries", "steps", "plan"])
+                .map(|entries| super::bounded_plan_entries(entries, "content", "status"))
+                .unwrap_or_default(),
         }],
         _ => vec![],
     }
+}
+
+enum StepToolOutcome {
+    Tool,
+    Silent,
+    Plan {
+        explanation: Option<String>,
+        entries: Vec<PlanEntry>,
+    },
+}
+
+fn tool_update(item: String, update: &Value) -> Update {
+    let raw = &update["rawOutput"];
+    let mut structured = Vec::new();
+    capture(raw, &mut structured);
+    capture(&raw["details"], &mut structured);
+    if let Some(commands) = raw["details"]["toolCommands"].as_array() {
+        for command in commands {
+            capture(command, &mut structured);
+            capture(&command["inner"], &mut structured);
+        }
+    }
+    let raw_input = subagent_input(update);
+    let (title, subagent, content) = subagent_fields(
+        "run",
+        update["kind"].as_str(),
+        update["title"].as_str(),
+        &raw_input,
+        &update["rawOutput"],
+        update["status"].as_str(),
+        tool_content(&update["content"], usize::MAX, usize::MAX),
+    );
+    Update::Tool {
+        item,
+        tool: ToolFields {
+            kind: string(&update["kind"]),
+            title,
+            status: string(&update["status"]),
+            structured,
+            content,
+            subagent,
+        },
+    }
+}
+
+fn step_tool_outcome(update: &Value) -> StepToolOutcome {
+    let parsed;
+    let raw = &update["rawInput"];
+    let input = match raw {
+        Value::Object(_) => raw,
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(value) => {
+                parsed = value;
+                &parsed
+            }
+            Err(_) => raw,
+        },
+        _ => raw,
+    };
+    let title_matches = update["title"].as_str().is_some_and(step_tool_name);
+    if !title_matches && !raw_input_names_step_tool(input) {
+        return StepToolOutcome::Tool;
+    }
+    if tool_failed(update) {
+        return StepToolOutcome::Tool;
+    }
+    let Some(list) = first_array(input, &["steps", "plan", "todos", "entries"]) else {
+        return StepToolOutcome::Silent;
+    };
+    let entries = super::bounded_plan_entries(list, "content", "status");
+    if entries.is_empty() {
+        return if list.as_array().is_some_and(Vec::is_empty) {
+            StepToolOutcome::Plan {
+                explanation: None,
+                entries,
+            }
+        } else {
+            StepToolOutcome::Silent
+        };
+    }
+    StepToolOutcome::Plan {
+        explanation: bounded_optional_text(input["explanation"].as_str(), 2048),
+        entries,
+    }
+}
+
+fn step_tool_name(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    let name = name.strip_prefix("run ").unwrap_or(&name).trim();
+    matches!(
+        name,
+        "update_steps" | "update_plan" | "todowrite" | "todo_write"
+    )
+}
+
+fn raw_input_names_step_tool(input: &Value) -> bool {
+    ["name", "tool", "toolName", "tool_name"]
+        .iter()
+        .filter_map(|key| input.get(*key).and_then(Value::as_str))
+        .any(step_tool_name)
+}
+
+fn tool_failed(update: &Value) -> bool {
+    let status = update["status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if status.contains("fail") || status.contains("error") {
+        return true;
+    }
+    let output = &update["rawOutput"];
+    !output["error"].is_null() || output["isError"].as_bool() == Some(true)
+}
+
+fn first_array<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|key| value.get(*key).filter(|value| value.is_array()))
 }
 
 pub(super) fn subagent_from_update(update: &Value) -> Option<SubagentInfo> {

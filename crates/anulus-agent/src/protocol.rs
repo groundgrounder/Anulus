@@ -625,14 +625,26 @@ pub(crate) fn bounded_plan_entries(
         .flatten()
         .take(64)
         .filter_map(|entry| {
-            let content = bounded_optional_text(entry[text_key].as_str(), 2048)?;
-            let status = match entry[status_key].as_str()? {
-                "in_progress" | "inProgress" => PlanEntryStatus::InProgress,
-                "completed" | "done" => PlanEntryStatus::Completed,
-                "skipped" => PlanEntryStatus::Skipped,
-                "failed" => PlanEntryStatus::Failed,
-                "pending" => PlanEntryStatus::Pending,
-                _ => return None,
+            let content = [text_key, "content", "title", "step"]
+                .iter()
+                .find_map(|key| bounded_optional_text(entry[*key].as_str(), 2048))?;
+            let status = entry[status_key].as_str()?.trim();
+            let status = if status.eq_ignore_ascii_case("in_progress")
+                || status.eq_ignore_ascii_case("inprogress")
+            {
+                PlanEntryStatus::InProgress
+            } else if status.eq_ignore_ascii_case("completed")
+                || status.eq_ignore_ascii_case("done")
+            {
+                PlanEntryStatus::Completed
+            } else if status.eq_ignore_ascii_case("skipped") {
+                PlanEntryStatus::Skipped
+            } else if status.eq_ignore_ascii_case("failed") {
+                PlanEntryStatus::Failed
+            } else if status.eq_ignore_ascii_case("pending") {
+                PlanEntryStatus::Pending
+            } else {
+                return None;
             };
             Some(PlanEntry { content, status })
         })
