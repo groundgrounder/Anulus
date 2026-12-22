@@ -1,78 +1,158 @@
-# Anulus
+<p align="center">
+  <img src="data/icons/hicolor/scalable/apps/io.github.groundgrounder.Anulus.svg" alt="Anulus" width="76" height="76">
+</p>
+<h1 align="center">Anulus</h1>
+<p align="center">Native host for orchestrating local CLI agents</p>
+<p align="center"><a href="README.zh-CN.md">简体中文</a></p>
 
-Anulus is a Linux host for structured CLI agents. This workspace includes the
-`anulus-agent` protocol runtime (ACP and Codex `app-server` over stdio), the
-`anulus-core` orchestrator, the `anulus-diagram` native Mermaid renderer, the
-`anulus-gtk` desktop app, the `anulus` CLI, and the
-[bundled workflow specification](workflow/README.md).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png">
+    <img src="docs/images/workspace-light.png" alt="Anulus main workbench showing the workspace tree, streaming conversation with an inline approval and native Mermaid diagram, and file tree" width="100%">
+  </picture>
+</p>
+<p align="center"><sub>Demo workspace showing the three-pane native workbench, structured streaming turns, and a rendered Mermaid diagram.</sub></p>
 
-`anulus-core` exposes shared roles, configuration, model routing, the execution
-ledger, statistics, protocol guards, cross-workspace `L2 ↔ L2` handoffs
-(`anulus_handoff` with one-hop isolation and automatic sibling `git worktree`
-creation), and a global clean-worktree gate (`ERR_DIRTY_WORKTREE`) for write
-dispatches. The [example configuration](crates/anulus-core/src/config/example.toml)
-shows how to declare structured ACP / Codex engines, workspace roots, and
-evidence paths.
+Anulus is a desktop and terminal host for running multiple official CLI agents alongside local files. It keeps planning decisions, live sessions, file inspection, approvals, and execution statistics in one native interface without wrapping sessions in terminal emulators or embedded web views.
 
-## Develop
+As a single-user local interactive client, Anulus launches unmodified official CLI binaries directly over their public stdio protocols (ACP and Codex `app-server`). It does not extract credentials, relay API traffic through a proxy service, or bypass provider limits and approval prompts.
 
-Use `nix develop` on x86-64 Linux. Isolated ACP read-only jobs use Linux
-Landlock ABI 3 or newer by default, Codex read-only jobs use protocol-level
-`read-only` sandboxing, and `home_mode = "native"` passes each engine's
-configured `protocol_read_only_args` / `read_only_args` alongside host
-workspace locks unless `enforce_landlock = true` is set. Keep governance report
-and evidence directories outside the execution checkout.
+## Orchestration
+
+Anulus organizes work into three directory tiers (`level1` / `level2` / `level3`) backed by two local state files: `plan.yaml` stores human-readable goals, schedules, and decisions, while `runs/<host>.jsonl` is an append-only execution ledger sharded by hostname to avoid sync conflicts.
+
+Any workspace can run standalone manual sessions at any time. Larger tasks use the replaceable built-in [Workflow v2](workflow/README.md) suite (`L1` / `L2` / `L3` / `VERIFY`), which supports single and parallel batch dispatch, mid-execution `gap_blocked` pauses with in-place `anulus_reply`, automatic heterogeneous verification (`auto_verify`), and one-hop cross-workspace `L2 ↔ L2` handoffs.
+
+The host enforces directory read/write locks, a global clean-worktree gate (`ERR_DIRTY_WORKTREE`), dual read-only checks (engine sandbox plus host path and Git state checks), monotonic brief versions, and cycle/retry circuit breakers; `L2_HANDOFF` write dispatches automatically create a sibling `git worktree`. See the [protocol contract](workflow/protocol.md) for the full schema, state derivation, and error codes.
+
+## Workbench
+
+Native clients run on macOS 26.0+ (AppKit / SwiftUI) and Linux (GTK4 / libadwaita) with no WebView:
+
+- **Workspace navigation**: Tiered workspace tree, active and historical sessions, parallel batch progress, and live awaiting-approval indicators.
+- **Structured conversation**: Streaming Markdown, syntax-highlighted code blocks, 22 native Rust Mermaid diagram kinds (`anulus-diagram`), collapsible thought and tool traces, built-in subagent cards, live step checklists, inline tool approvals, live model/thought-level switching, and cold session resume.
+- **File inspector**: Directory tree with lazy expansion, Markdown and image previews, syntax-highlighted source viewing and editing, external editor launch, and file manager reveal.
+- **Background retention**: Closing the window hides Anulus to the macOS menu bar or Linux system tray so active sessions continue running.
+
+## Routing
+
+Anulus connects to local ACP tools and native Codex `app-server` CLIs. In `config.toml`, only two fallback routes are required by the protocol: `general` (default execution) and `verify` (default verification). Additional routes such as `fast`, `code`, `analysis`, `writing`, or custom names can be added, renamed, or removed freely, with optional `[profile_descriptions]` surfaced to `L2` inside `anulus_status`.
+
+Verification routing skips candidates from the executor's model family whenever a known heterogeneous candidate is configured, falling back to a different tool when model families are unknown. Available models and thought levels are cached passively from live sessions and can also be probed explicitly on demand. Optional process-local proxy rules match by tool (`engines`), model family (`model_families`), or model prefix (`models`).
+
+## Statistics
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/stats-dark.png">
+    <img src="docs/images/stats-light.png" alt="Anulus Statistics overview window with token composition and role share donut charts" width="100%">
+  </picture>
+</p>
+<p align="center"><sub>Demo ledger data rendered in the standalone Statistics overview window.</sub></p>
+
+Statistics merge `runs/*.jsonl` across hosts and deduplicate events by `event_id`. Usage totals cover both `L1` / `L2` interactive turns (recorded as `interactive_turn` when reported by the engine) and dispatched jobs across four token categories (`Input` / `Cache` / `Output` / `Reasoning`) and four role shares (`L1` / `L2` / `L3` / `Verify`). Delivery quality metrics such as first-pass rate, rework attribution, and verification outcomes exclude interactive turns.
+
+The standalone Statistics window provides five modules: Overview, Usage, Quality, Activity, and Runs, with filters and JSON / CSV / Markdown export.
+
+## CLI
+
+The `anulus` binary exposes five public subcommands, and `anulus run` reuses the same host runtime, dispatch flow, approvals, verification, and receipt protocol as the desktop app:
+
+| Command | Purpose |
+| --- | --- |
+| `anulus run <config.toml> --workspace <id>` | Start an interactive terminal session against a configured `level1` or `level2` workspace (supports `--engine`, `--profile`, `--model`, `--thought`, `--permission`, `--resume`, `--title`, `--skills-root`). |
+| `anulus record <config.toml> --workspace <id> --task <task_id> --event <kind>` | Append a manual task or verification outcome to `runs/<host>.cli.jsonl` outside the host runtime (supports model, duration, report, artifact, and token options). |
+| `anulus stats <config.toml>` | Merge cross-host ledgers and print aggregated statistics with `--format json\|csv\|markdown`, `--workspace <id>`, and `--host <name>`. |
+| `anulus check-config <config.toml>` | Validate workspace topology, tool definitions, routing profiles, proxy rules, and path constraints. |
+| `anulus mcp` | Stdio MCP server mounted automatically into managed sessions, exposing seven host tools: `anulus_dispatch`, `anulus_reply`, `anulus_report_outcome`, `anulus_record_event`, `anulus_status`, `anulus_handoff`, and `anulus_ack_receipt`. When run outside a host (`ANULUS_BUS_ADDR` unset or empty), it completes handshakes silently with an empty tool list and rejects calls with `ERR_UNAUTHORIZED`. |
+
+## Installation
+
+Packages for `v0.3.0` are published on [GitHub Releases](https://github.com/groundgrounder/Anulus/releases). The release pipeline builds six assets:
+
+- `Anulus-0.3.0-arm64.dmg`
+- `anulus-cli-0.3.0-arm64.tar.gz`
+- `anulus-linux_0.3.0_amd64.deb`
+- `anulus-linux-0.3.0-1.x86_64.rpm`
+- `anulus-linux-0.3.0-x86_64-linux.tar.gz`
+- `anulus-cli-0.3.0-x86_64-linux.tar.gz`
+
+### macOS
+
+Requires macOS 26.0 or newer on Apple silicon. Release builds use ad-hoc signing; after dragging `Anulus.app` into `/Applications`, clear the quarantine attribute on first launch:
 
 ```sh
+xattr -dr com.apple.quarantine /Applications/Anulus.app
+```
+
+### Linux
+
+Prebuilt packages target `x86_64` on Debian 13+ / Fedora 43+ / NixOS. With Nix flakes enabled, run or install directly:
+
+```sh
+nix run github:groundgrounder/Anulus
+nix profile add github:groundgrounder/Anulus
+```
+
+Save a minimal `config.toml` (for full options including `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]`, and `[proxy]`, see [example.toml](crates/anulus-core/src/config/example.toml)):
+
+```toml
+home_mode = "native"
+evidence_root = "~/artifacts"
+
+[level1]
+id = "root"
+path = "~/work"
+
+[[level2]]
+id = "app/core"
+path = "~/work/app"
+
+[[level3]]
+id = "app/core/repo"
+path = "~/code/app"
+level2 = "app/core"
+
+[engines.codex]
+program = "codex"
+protocol = "codex"
+protocol_args = ["app-server", "--stdio"]
+default_family = "openai"
+
+[profiles]
+general = [{ engine = "codex" }]
+verify = [{ engine = "codex" }]
+```
+
+Validate the configuration and start either the terminal or desktop host:
+
+```sh
+anulus check-config config.toml
+anulus run config.toml --workspace app/core
+```
+
+<details>
+<summary>Build from source</summary>
+
+```sh
+# Linux (inside nix develop on x86_64-linux)
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ./tools/test-linux.sh
 cargo build --workspace --locked
+
+# macOS (Apple silicon)
+./tools/test-macos.sh
+./tools/build-macos-app.sh --release
+
+# Public repository check
 python3 -B tools/check-public-tree.py
 ```
 
-## Use the desktop app
+</details>
 
-```sh
-nix run .#anulus-gtk -- --config config.toml
-```
+## License
 
-During development, build the workspace and run
-`target/debug/anulus-gtk --config config.toml`. The desktop app renders
-structured agent sessions natively in the middle pane (streaming text,
-Markdown/code/table/Mermaid blocks, collapsible thought and tool traces, inline
-approvals, and cold session resume), pairs them with the workspace tree and
-right-pane file preview/editor, and discovers `anulus` beside its executable or
-on `PATH`. Set the optional `external_editor` array in the configuration to
-pass files to an external editor, for example
-`external_editor = ["editor", "--wait"]`.
+Anulus is licensed under the GNU AGPL-3.0-only license; see [LICENSE](LICENSE). Contributions are accepted under AGPL-3.0-only without a CLA.
 
-The test script starts a private X11 display. Run the desktop smoke test after
-building the workspace to exercise the structured chat, approvals, handoffs,
-and preview flows in light and dark modes:
-
-```sh
-./tools/test-linux.sh --exec python3 -B crates/anulus-gtk/tests/desktop.py --output /tmp/anulus-desktop
-```
-
-## Use the CLI
-
-Build with `cargo build -p anulus-cli --locked`. From a host-managed structured
-session, `anulus mcp` is mounted over stdio MCP (`mcpServers` in ACP or
-`config.mcp_servers` in Codex `app-server`) and uses the session environment to
-connect to its private host socket. Two commands work with a local
-configuration file directly:
-
-```sh
-anulus check-config config.toml
-anulus stats config.toml --format markdown --workspace app/core
-```
-
-The example configuration includes optional process-local proxy rules, an
-explicit `adapter` field (`agy`, `codex`, `omp`, or `generic`) with structured
-`protocol` (`acp` or `codex`, inferred automatically for known adapters), and
-`home_mode` (`isolated` for offline tests or `native` to inherit the user's
-`$HOME` and CLI logins directly in the real project working directory without
-modifying global configs). When `anulus mcp` runs outside an Anulus host (with
-`ANULUS_BUS_ADDR` unset or empty), it completes MCP handshakes silently with an
-empty tool list and rejects tool calls with `ERR_UNAUTHORIZED`.
+The name comes from Christiaan Huygens's 1659 Latin description of Saturn's ring, *Annulo cingitur, tenui, plano, nusquam cohaerente* ("It is surrounded by a thin, flat ring, nowhere touching").
