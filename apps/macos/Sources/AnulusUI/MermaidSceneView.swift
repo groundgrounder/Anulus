@@ -853,7 +853,10 @@ public struct MermaidDiagramCardView: View {
             switch activeRendering {
             case let .scene(data):
                 let prepared = resolvedPreparedScene(for: data)
-                ScrollView(.horizontal, showsIndicators: data.width > max(200, availableWidth - 20)) {
+                HorizontalPassthroughScrollView(
+                    showsIndicators: data.width > max(200, availableWidth - 20),
+                    expandsWidth: false
+                ) {
                     MermaidInteractiveCanvasView(
                         prepared: prepared,
                         dark: dark,

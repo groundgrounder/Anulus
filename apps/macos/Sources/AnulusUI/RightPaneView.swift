@@ -337,7 +337,7 @@ public struct RightPaneView: View {
                         onCopiedCode: onCopiedCode
                     )
                 } else if !text.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: true) {
+                    HorizontalPassthroughScrollView(showsIndicators: true, expandsWidth: true) {
                         SourcePreviewText(
                             source: text,
                             language: doc.language,

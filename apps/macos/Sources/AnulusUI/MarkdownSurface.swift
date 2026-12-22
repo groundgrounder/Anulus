@@ -649,7 +649,7 @@ public struct MarkdownCodeBlockView: View {
                     .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
             }
 
-            ScrollView(.horizontal, showsIndicators: true) {
+            HorizontalPassthroughScrollView(showsIndicators: true, expandsWidth: true) {
                 Text(
                     SyntaxHighlighterBridge.attributedCode(
                         code,
@@ -701,7 +701,7 @@ public struct MarkdownTableView: View {
         let divider = ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast)
 
         if cols > 0 {
-            ScrollView(.horizontal, showsIndicators: true) {
+            HorizontalPassthroughScrollView(showsIndicators: true, expandsWidth: false) {
                 Grid(horizontalSpacing: 0, verticalSpacing: 0) {
                     if !headers.isEmpty {
                         GridRow {
