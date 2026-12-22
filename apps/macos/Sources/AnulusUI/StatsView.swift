@@ -127,6 +127,22 @@ private struct QualityBarSegment: Identifiable {
     let count: Int
 }
 
+private struct BreakdownData {
+    let families: [StatsFamilyStatsInfo]
+    let models: [StatsModelStatsInfo]
+    let engines: [StatsGroupStatsInfo]
+    let profiles: [StatsGroupStatsInfo]
+    let workspaces: [StatsGroupStatsInfo]
+}
+
+private struct BreakdownChartItem {
+    let id: String
+    let label: String
+    let tokens: Double
+    let runs: UInt64
+    let isTrial: Bool
+}
+
 /// Semantic value tinting for borderless dashboard KPI primary figures.
 public enum StatsKpiTone: Equatable, Sendable {
     case primary
@@ -833,84 +849,137 @@ public struct StatsView: View {
         }
     }
 
-    private func breakdownDonutItems(
-        _ report: StatsReportInfo,
+    private func breakdownChartID(prefix: String, name: String?) -> String {
+        guard let name else { return "\(prefix)-0-" }
+        return "\(prefix)-1-\(name)"
+    }
+
+    private func breakdownChartItems(
+        from data: BreakdownData,
         hasUnroutedInteractive: Bool
-    ) -> [StatsBreakdownSlice] {
-        let rawItems: [(id: String, label: String, tokens: Double, isTrial: Bool)] = {
-            switch model.activeBreakdownTab {
-            case .modelFamily:
-                return report.byModelFamily.map {
-                    (
-                        id: "fam-\($0.name)",
-                        label: StatsFormatter.displayFamily($0.name),
-                        tokens: StatsFormatter.totalTokens($0.metrics.tokens),
-                        isTrial: false
-                    )
-                }
-            case .model:
-                return report.byModel.enumerated().map { idx, row in
-                    (
-                        id: "mod-\(idx)-\(row.name ?? "")",
-                        label: StatsFormatter.displayOptionalName(row.name),
-                        tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                        isTrial: row.isTrial
-                    )
-                }
-            case .engine:
-                return report.byEngine.enumerated().map { idx, row in
-                    (
-                        id: "eng-\(idx)-\(row.name ?? "")",
-                        label: StatsFormatter.displayOptionalName(row.name),
-                        tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                        isTrial: false
-                    )
-                }
-            case .profile:
-                return report.byProfile.enumerated().map { idx, row in
-                    (
-                        id: "pro-\(idx)-\(row.name ?? "")",
-                        label: StatsFormatter.displayProfileName(
-                            row.name,
-                            hasUnroutedInteractive: hasUnroutedInteractive
-                        ),
-                        tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                        isTrial: false
-                    )
-                }
-            case .workspace:
-                return report.byWorkspace.enumerated().map { idx, row in
-                    (
-                        id: "ws-\(idx)-\(row.name ?? "")",
-                        label: StatsFormatter.displayOptionalName(row.name),
-                        tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                        isTrial: false
-                    )
-                }
+    ) -> [BreakdownChartItem] {
+        switch model.activeBreakdownTab {
+        case .modelFamily:
+            return data.families.map { family in
+                BreakdownChartItem(
+                    id: breakdownChartID(prefix: "fam", name: family.name),
+                    label: StatsFormatter.displayFamily(family.name),
+                    tokens: StatsFormatter.totalTokens(family.metrics.tokens),
+                    runs: family.metrics.totalRuns,
+                    isTrial: false
+                )
             }
-        }()
-        return StatsAnalytics.breakdownDonutSlices(
-            from: rawItems,
-            otherLabel: L10n.string("stats.other")
+        case .model:
+            return data.models.map { row in
+                BreakdownChartItem(
+                    id: breakdownChartID(prefix: "mod", name: row.name),
+                    label: StatsFormatter.displayOptionalName(row.name),
+                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
+                    runs: row.metrics.totalRuns,
+                    isTrial: row.isTrial
+                )
+            }
+        case .engine:
+            return data.engines.map { row in
+                BreakdownChartItem(
+                    id: breakdownChartID(prefix: "eng", name: row.name),
+                    label: StatsFormatter.displayOptionalName(row.name),
+                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
+                    runs: row.metrics.totalRuns,
+                    isTrial: false
+                )
+            }
+        case .profile:
+            return data.profiles.map { row in
+                BreakdownChartItem(
+                    id: breakdownChartID(prefix: "pro", name: row.name),
+                    label: StatsFormatter.displayProfileName(
+                        row.name,
+                        hasUnroutedInteractive: hasUnroutedInteractive
+                    ),
+                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
+                    runs: row.metrics.totalRuns,
+                    isTrial: false
+                )
+            }
+        case .workspace:
+            return data.workspaces.map { row in
+                BreakdownChartItem(
+                    id: breakdownChartID(prefix: "ws", name: row.name),
+                    label: StatsFormatter.displayOptionalName(row.name),
+                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
+                    runs: row.metrics.totalRuns,
+                    isTrial: false
+                )
+            }
+        }
+    }
+
+    private func breakdownDonutData(
+        from items: [BreakdownChartItem]
+    ) -> (
+        tokenSlices: [StatsBreakdownSlice],
+        runSlices: [StatsBreakdownRunSlice],
+        colorIndexById: [String: Int]
+    ) {
+        let otherLabel = L10n.string("stats.other")
+        let tokenSlices = StatsAnalytics.breakdownDonutSlices(
+            from: items.map { (id: $0.id, label: $0.label, tokens: $0.tokens, isTrial: $0.isTrial) },
+            otherLabel: otherLabel
         )
+        let runSlices = StatsAnalytics.breakdownRunDonutSlices(
+            from: items.map { (id: $0.id, label: $0.label, runs: $0.runs, tokens: $0.tokens) },
+            otherLabel: otherLabel
+        )
+        let colorOrdered = items.sorted { lhs, rhs in
+            let lhsTokens = lhs.tokens.isFinite ? lhs.tokens : 0
+            let rhsTokens = rhs.tokens.isFinite ? rhs.tokens : 0
+            if lhsTokens != rhsTokens {
+                return lhsTokens > rhsTokens
+            }
+            if lhs.runs != rhs.runs {
+                return lhs.runs > rhs.runs
+            }
+            if lhs.id != rhs.id {
+                return lhs.id < rhs.id
+            }
+            return lhs.label < rhs.label
+        }
+        var colorIndexById: [String: Int] = [:]
+        colorIndexById.reserveCapacity(colorOrdered.count)
+        for (index, item) in colorOrdered.enumerated() {
+            colorIndexById[item.id] = index
+        }
+        return (tokenSlices, runSlices, colorIndexById)
     }
 
-    private func breakdownSliceColor(_ slice: StatsBreakdownSlice, index: Int) -> Color {
-        slice.isOther ? Color(nsColor: .systemGray) : modelSeriesColor(index: index)
+    private func breakdownSliceColor(
+        id: String,
+        isOther: Bool,
+        fallbackIndex: Int,
+        colorIndexById: [String: Int]
+    ) -> Color {
+        if isOther { return Color(nsColor: .systemGray) }
+        return modelSeriesColor(index: colorIndexById[id] ?? fallbackIndex)
     }
 
-    private func breakdownDonutCard(_ slices: [StatsBreakdownSlice]) -> some View {
-        let minVisualShare = slices.count > 1 ? min(0.03, 0.5 / Double(slices.count)) : 1.0
-        let angularInset: CGFloat = slices.count > 1 ? 1.0 : 0
+    private func breakdownTokenShareCard(
+        _ slices: [StatsBreakdownSlice],
+        colorIndexById: [String: Int]
+    ) -> some View {
+        let nonZero = slices.filter { $0.tokens > 0 }
+        let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
+        let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
         let compact = isCompactOverview
         let donutSize = tokenDonutSize
 
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 0) {
-                Spacer(minLength: 0)
-                HStack(alignment: .center, spacing: compact ? 16 : 32) {
+        return chartCard(title: L10n.string("stats.column.token_share")) {
+            if nonZero.isEmpty {
+                emptyChartPlaceholder
+            } else {
+                HStack(alignment: .center, spacing: compact ? 10 : 14) {
                     Chart {
-                        ForEach(Array(slices.enumerated()), id: \.element.id) { index, slice in
+                        ForEach(Array(nonZero.enumerated()), id: \.element.id) { index, slice in
                             SectorMark(
                                 angle: .value(
                                     L10n.string("stats.column.tokens"),
@@ -920,27 +989,42 @@ public struct StatsView: View {
                                 angularInset: angularInset
                             )
                             .cornerRadius(2)
-                            .foregroundStyle(breakdownSliceColor(slice, index: index))
+                            .foregroundStyle(
+                                breakdownSliceColor(
+                                    id: slice.id,
+                                    isOther: slice.isOther,
+                                    fallbackIndex: index,
+                                    colorIndexById: colorIndexById
+                                )
+                            )
                         }
                     }
                     .chartLegend(.hidden)
                     .frame(width: donutSize, height: donutSize)
 
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(Array(slices.enumerated()), id: \.element.id) { index, slice in
-                            HStack(spacing: 12) {
-                                HStack(spacing: 6) {
+                        ForEach(Array(nonZero.enumerated()), id: \.element.id) { index, slice in
+                            HStack(spacing: 0) {
+                                HStack(spacing: 5) {
                                     Circle()
-                                        .fill(breakdownSliceColor(slice, index: index))
+                                        .fill(
+                                            breakdownSliceColor(
+                                                id: slice.id,
+                                                isOther: slice.isOther,
+                                                fallbackIndex: index,
+                                                colorIndexById: colorIndexById
+                                            )
+                                        )
                                         .frame(width: 7, height: 7)
                                     Text(slice.label)
                                         .font(.system(size: compact ? 11 : 11.5))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
+                                        .layoutPriority(1)
                                 }
-                                Spacer(minLength: 16)
-                                HStack(spacing: compact ? 6 : 8) {
+                                Spacer(minLength: 4)
+                                HStack(spacing: compact ? 4 : 6) {
                                     Text(StatsFormatter.compactTokens(slice.tokens))
                                         .font(.system(size: compact ? 11 : 11.5, weight: .medium))
                                         .monospacedDigit()
@@ -952,26 +1036,115 @@ public struct StatsView: View {
                                         .monospacedDigit()
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
-                                        .frame(width: compact ? 38 : 42, alignment: .trailing)
+                                        .frame(width: compact ? 36 : 40, alignment: .trailing)
                                 }
                             }
                         }
                     }
-                    .frame(minWidth: 210, maxWidth: 280)
+                    .frame(maxWidth: .infinity)
                 }
-                Spacer(minLength: 0)
+                .frame(minHeight: 158)
             }
-            .frame(minHeight: 158)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground)
+    }
+
+    private func breakdownRunShareCard(
+        _ slices: [StatsBreakdownRunSlice],
+        colorIndexById: [String: Int]
+    ) -> some View {
+        let nonZero = slices.filter { $0.runs > 0 }
+        let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
+        let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
+        let compact = isCompactOverview
+        let donutSize = tokenDonutSize
+
+        return chartCard(title: L10n.string("stats.section.run_share")) {
+            if nonZero.isEmpty {
+                emptyChartPlaceholder
+            } else {
+                HStack(alignment: .center, spacing: compact ? 10 : 14) {
+                    Chart {
+                        ForEach(Array(nonZero.enumerated()), id: \.element.id) { index, slice in
+                            SectorMark(
+                                angle: .value(
+                                    L10n.string("stats.column.runs"),
+                                    max(slice.share, minVisualShare)
+                                ),
+                                innerRadius: .ratio(0.62),
+                                angularInset: angularInset
+                            )
+                            .cornerRadius(2)
+                            .foregroundStyle(
+                                breakdownSliceColor(
+                                    id: slice.id,
+                                    isOther: slice.isOther,
+                                    fallbackIndex: index,
+                                    colorIndexById: colorIndexById
+                                )
+                            )
+                        }
+                    }
+                    .chartLegend(.hidden)
+                    .frame(width: donutSize, height: donutSize)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(nonZero.enumerated()), id: \.element.id) { index, slice in
+                            HStack(spacing: 0) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(
+                                            breakdownSliceColor(
+                                                id: slice.id,
+                                                isOther: slice.isOther,
+                                                fallbackIndex: index,
+                                                colorIndexById: colorIndexById
+                                            )
+                                        )
+                                        .frame(width: 7, height: 7)
+                                    Text(slice.label)
+                                        .font(.system(size: compact ? 11 : 11.5))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .layoutPriority(1)
+                                }
+                                Spacer(minLength: 4)
+                                HStack(spacing: compact ? 4 : 6) {
+                                    Text(StatsFormatter.groupedInteger(slice.runs))
+                                        .font(.system(size: compact ? 11 : 11.5, weight: .medium))
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Text(StatsFormatter.formatPercent(slice.share))
+                                        .font(.system(size: compact ? 10.5 : 11))
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .frame(width: compact ? 36 : 40, alignment: .trailing)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .frame(minHeight: 158)
+            }
+        }
     }
 
     private func breakdownSection(_ report: StatsReportInfo) -> some View {
         let totalTokens = StatsFormatter.totalTokens(report.overall.tokens)
         let hasUnroutedInteractive = StatsAnalytics.hasUnroutedInteractiveRuns(in: report.runs)
-        let donutSlices = breakdownDonutItems(report, hasUnroutedInteractive: hasUnroutedInteractive)
+        let data = BreakdownData(
+            families: StatsAnalytics.sortedBreakdownFamilies(report.byModelFamily),
+            models: StatsAnalytics.sortedBreakdownModels(report.byModel),
+            engines: StatsAnalytics.sortedBreakdownGroups(report.byEngine),
+            profiles: StatsAnalytics.sortedBreakdownGroups(report.byProfile),
+            workspaces: StatsAnalytics.sortedBreakdownGroups(report.byWorkspace)
+        )
+        let chartItems = breakdownChartItems(from: data, hasUnroutedInteractive: hasUnroutedInteractive)
+        let donut = breakdownDonutData(from: chartItems)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -990,8 +1163,19 @@ public struct StatsView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
 
-            if !donutSlices.isEmpty {
-                breakdownDonutCard(donutSlices)
+            if !donut.tokenSlices.isEmpty || !donut.runSlices.isEmpty {
+                HStack(alignment: .top, spacing: 14) {
+                    breakdownTokenShareCard(
+                        donut.tokenSlices,
+                        colorIndexById: donut.colorIndexById
+                    )
+                    .frame(maxWidth: .infinity)
+                    breakdownRunShareCard(
+                        donut.runSlices,
+                        colorIndexById: donut.colorIndexById
+                    )
+                    .frame(maxWidth: .infinity)
+                }
             }
 
             table {
@@ -1001,23 +1185,23 @@ public struct StatsView: View {
                 } else {
                     switch model.activeBreakdownTab {
                     case .modelFamily:
-                        ForEach(Array(report.byModelFamily.enumerated()), id: \.offset) { _, family in
+                        ForEach(Array(data.families.enumerated()), id: \.offset) { _, family in
                             familyRows(family, totalTokens: totalTokens)
                         }
                     case .model:
-                        ForEach(Array(report.byModel.enumerated()), id: \.offset) { _, row in
+                        ForEach(Array(data.models.enumerated()), id: \.offset) { _, row in
                             modelRow(row, totalTokens: totalTokens)
                         }
                     case .engine:
-                        groupRows(report.byEngine, totalTokens: totalTokens)
+                        groupRows(data.engines, totalTokens: totalTokens)
                     case .profile:
                         groupRows(
-                            report.byProfile,
+                            data.profiles,
                             totalTokens: totalTokens,
                             hasUnroutedInteractive: hasUnroutedInteractive
                         )
                     case .workspace:
-                        groupRows(report.byWorkspace, totalTokens: totalTokens)
+                        groupRows(data.workspaces, totalTokens: totalTokens)
                     }
                 }
             }

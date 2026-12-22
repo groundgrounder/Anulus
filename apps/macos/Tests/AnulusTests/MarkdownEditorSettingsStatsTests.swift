@@ -2715,7 +2715,10 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(!statsViewSource.contains("stats.kpi.duration"))
         #expect(statsViewSource.contains("stats.kpi.executions"))
         #expect(statsViewSource.contains("stats.kpi.token_cache_hit"))
-        #expect(statsViewSource.contains("breakdownDonutCard("))
+        #expect(statsViewSource.contains("breakdownTokenShareCard("))
+        #expect(statsViewSource.contains("breakdownRunShareCard("))
+        #expect(statsViewSource.contains("stats.section.run_share"))
+        #expect(!statsViewSource.contains("breakdownDonutCard("))
         #expect(!statsViewSource.contains("BreakdownBarItem"))
         #expect(statsViewSource.contains("LazyVStack(spacing: 0)"))
         #expect(statsViewSource.contains("ForEach(filtered, id: \\.eventId)"))
@@ -2889,6 +2892,220 @@ struct MarkdownEditorSettingsStatsTests {
         L10n.configure(language: "en")
         #expect(StatsFormatter.displayProfileName(nil, hasUnroutedInteractive: true) == "Interactive")
         #expect(StatsFormatter.displayProfileName(nil, hasUnroutedInteractive: false) == "Unknown")
+    }
+
+    @Test("statsUsage: run share donut sorts by runs, filters zero runs, and merges the tail beyond five with share conservation")
+    func breakdownRunDonutSlicesOrderingAndConservation() {
+        let items: [(id: String, label: String, runs: UInt64, tokens: Double)] = [
+            ("g1", "alpha", 10, 100),
+            ("g2", "beta", 8, 300),
+            ("g6", "zeta", 6, 200),
+            ("g8", "zz-id", 6, 200),
+            ("g3", "gamma", 4, 500),
+            ("g4", "delta", 2, 80),
+            ("g5", "epsilon", 2, 50),
+            ("g7", "eta", 1, 1_000),
+            ("g0", "zero", 0, 9_999),
+        ]
+        let slices = StatsAnalytics.breakdownRunDonutSlices(from: items, otherLabel: "其他")
+        #expect(slices.map(\.label) == ["alpha", "beta", "zeta", "zz-id", "gamma", "其他"])
+        #expect(slices.map(\.runs) == [10, 8, 6, 6, 4, 5])
+        #expect(slices.map(\.isOther) == [false, false, false, false, false, true])
+        #expect(slices.allSatisfy { $0.runs > 0 })
+        let totalShare = slices.reduce(0.0) { $0 + $1.share }
+        #expect(abs(totalShare - 1.0) < 0.000001)
+        #expect(slices.reduce(UInt64(0)) { $0 + $1.runs } == 39)
+
+        let allSlices = StatsAnalytics.breakdownRunDonutSlices(
+            from: items,
+            otherLabel: "其他",
+            maxPrimarySlices: 10
+        )
+        #expect(allSlices.map(\.id) == ["g1", "g2", "g6", "g8", "g3", "g4", "g5", "g7"])
+        #expect(allSlices.allSatisfy { !$0.isOther })
+
+        let tied: [(id: String, label: String, runs: UInt64, tokens: Double)] = [
+            ("b", "b", 2, 10),
+            ("a", "a", 2, 10),
+            ("c", "c", 2, 50),
+        ]
+        let tiedSlices = StatsAnalytics.breakdownRunDonutSlices(
+            from: tied,
+            otherLabel: "其他",
+            maxPrimarySlices: 10
+        )
+        #expect(tiedSlices.map(\.id) == ["c", "a", "b"])
+
+        let zeroOnly: [(id: String, label: String, runs: UInt64, tokens: Double)] = [
+            ("z", "zero", 0, 100),
+        ]
+        #expect(StatsAnalytics.breakdownRunDonutSlices(from: zeroOnly, otherLabel: "其他").isEmpty)
+    }
+
+    @Test("statsUsage: breakdown table sort helpers order families, child models, models, and groups by tokens, runs, then name")
+    func breakdownSortingHelpers() throws {
+        func makeMetrics(tokens: UInt64, runs: UInt64) -> StatsMetricsInfo {
+            StatsMetricsInfo(
+                totalRuns: runs,
+                deliveries: 0,
+                verifyPassed: 0,
+                verifyRework: 0,
+                reworkRate: nil,
+                techBugReworkRate: nil,
+                reasonCodes: [:],
+                failures: 0,
+                envIssues: 0,
+                meanDurationSec: nil,
+                medianDurationSec: nil,
+                p90DurationSec: nil,
+                tokens: StatsTokenTotalsInfo(
+                    input: String(tokens),
+                    output: "0",
+                    cacheRead: "0",
+                    cacheWrite: "0",
+                    reasoning: "0"
+                ),
+                cacheHitRate: nil,
+                cost: StatsCostTotalsInfo(actualUsd: 0, estimatedUsd: 0, actualSamples: 0, estimatedSamples: 0)
+            )
+        }
+
+        let families = StatsAnalytics.sortedBreakdownFamilies([
+            StatsFamilyStatsInfo(
+                name: "beta",
+                metrics: makeMetrics(tokens: 100, runs: 5),
+                models: []
+            ),
+            StatsFamilyStatsInfo(
+                name: "zeta",
+                metrics: makeMetrics(tokens: 100, runs: 8),
+                models: []
+            ),
+            StatsFamilyStatsInfo(
+                name: "omega",
+                metrics: makeMetrics(tokens: 300, runs: 1),
+                models: []
+            ),
+            StatsFamilyStatsInfo(
+                name: "alpha",
+                metrics: makeMetrics(tokens: 100, runs: 8),
+                models: [
+                    StatsModelStatsInfo(name: "z", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 1)),
+                    StatsModelStatsInfo(name: "a", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 3)),
+                    StatsModelStatsInfo(name: "b", isTrial: true, metrics: makeMetrics(tokens: 100, runs: 3)),
+                    StatsModelStatsInfo(name: "high", isTrial: false, metrics: makeMetrics(tokens: 200, runs: 1)),
+                ]
+            ),
+        ])
+        #expect(families.map(\.name) == ["omega", "alpha", "zeta", "beta"])
+        let alphaFamily = try #require(families.first { $0.name == "alpha" })
+        #expect(alphaFamily.models.map(\.name) == ["high", "a", "b", "z"])
+
+        let models = StatsAnalytics.sortedBreakdownModels([
+            StatsModelStatsInfo(name: "b", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 4)),
+            StatsModelStatsInfo(name: "a", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 4)),
+            StatsModelStatsInfo(name: "big", isTrial: false, metrics: makeMetrics(tokens: 200, runs: 1)),
+            StatsModelStatsInfo(name: "more-runs", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 9)),
+        ])
+        #expect(models.map(\.name) == ["big", "more-runs", "a", "b"])
+
+        let groups = StatsAnalytics.sortedBreakdownGroups([
+            StatsGroupStatsInfo(name: "b", metrics: makeMetrics(tokens: 100, runs: 4)),
+            StatsGroupStatsInfo(name: "a", metrics: makeMetrics(tokens: 100, runs: 4)),
+            StatsGroupStatsInfo(name: nil, metrics: makeMetrics(tokens: 100, runs: 4)),
+            StatsGroupStatsInfo(name: "big", metrics: makeMetrics(tokens: 200, runs: 1)),
+        ])
+        let expectedGroupNames: [String?] = ["big", nil, "a", "b"]
+        #expect(groups.map(\.name) == expectedGroupNames)
+    }
+
+    @Test("statsUsage: dual donut layout mounts at standard and minimum window sizes in both languages")
+    func statsUsageDualDonutMountsAtBothWindowSizes() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        defer { L10n.resetConfigurationForTesting() }
+        let showcase = SnapshotRunner.makeShowcaseStatsReport()
+        let defaultSize = StatsWindowController.defaultSize
+        let minimumSize = StatsWindowController.minimumSize
+
+        for (language, expected) in [("zh-Hans", "运行占比"), ("en", "Run Share")] {
+            L10n.configure(language: language)
+            #expect(L10n.string("stats.section.run_share") == expected)
+        }
+
+        @MainActor
+        func captureUsage(
+            language: String,
+            colorScheme: AppColorSchemePreference,
+            size: NSSize
+        ) async throws -> Data {
+            L10n.configure(language: language)
+            let store = StatsStore(host: nil, knownWorkspaces: showcase.workspaces)
+            store.seedOfflineShowcase(
+                report: showcase.report,
+                workspaces: showcase.workspaces,
+                hosts: showcase.hosts
+            )
+            store.selectedSection = .usage
+            let controller = StatsWindowController()
+            defer { controller.teardown() }
+            controller.present(store: store, autoLoad: false, colorScheme: colorScheme)
+            let window = try #require(controller.window)
+            window.setContentSize(size)
+            await pumpTestWindow(window)
+            await pumpTestWindow(window)
+            window.makeFirstResponder(nil)
+            await pumpTestWindow(window)
+            let view = try #require(window.contentView)
+            let bounds = view.bounds
+            let bitmap = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: Int(bounds.width * 2),
+                pixelsHigh: Int(bounds.height * 2),
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ))
+            bitmap.size = bounds.size
+            view.cacheDisplay(in: bounds, to: bitmap)
+            return try #require(bitmap.representation(using: .png, properties: [:]))
+        }
+
+        for language in ["zh-Hans", "en"] {
+            for size in [defaultSize, minimumSize] {
+                let data = try await captureUsage(language: language, colorScheme: .light, size: size)
+                #expect(data.count > 4_096)
+            }
+        }
+
+        if let evidenceDir = ProcessInfo.processInfo.environment["ANULUS_EVIDENCE_DIR"] {
+            let output = URL(fileURLWithPath: evidenceDir, isDirectory: true)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            let files: [(String, AppColorSchemePreference)] = [
+                ("stats-usage-light@2x.png", .light),
+                ("stats-usage-dark@2x.png", .dark),
+            ]
+            for (filename, colorScheme) in files {
+                let data = try await captureUsage(language: "zh-Hans", colorScheme: colorScheme, size: defaultSize)
+                #expect(data.count > 4_096)
+                try data.write(to: output.appending(path: filename), options: .atomic)
+            }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+            process.arguments = ["-a", "256"] + files.map { $0.0 }
+            process.currentDirectoryURL = output
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            let digestData = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+            let manifest = String(decoding: digestData, as: UTF8.self)
+            try manifest.write(to: output.appending(path: "evidence.sha256"), atomically: true, encoding: .utf8)
+        }
     }
 
     @Test("filteredRuns: fast RFC3339 parser handles boundaries and sorts 1,000 runs accurately without comparator parsing")

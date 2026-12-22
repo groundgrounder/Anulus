@@ -13,6 +13,28 @@ public struct StatsExecutionSummary: Equatable, Sendable {
     }
 }
 
+public struct StatsBreakdownRunSlice: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let runs: UInt64
+    public let share: Double
+    public let isOther: Bool
+
+    public nonisolated init(
+        id: String,
+        label: String,
+        runs: UInt64,
+        share: Double,
+        isOther: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.runs = runs
+        self.share = share
+        self.isOther = isOther
+    }
+}
+
 public struct StatsBreakdownSlice: Equatable, Identifiable, Sendable {
     public let id: String
     public let label: String
@@ -673,6 +695,139 @@ public enum StatsAnalytics {
                 isTrial: item.isTrial
             )
         }
+    }
+
+    public nonisolated static func breakdownRunDonutSlices(
+        from items: [(id: String, label: String, runs: UInt64, tokens: Double)],
+        otherLabel: String,
+        maxPrimarySlices: Int = 5
+    ) -> [StatsBreakdownRunSlice] {
+        func tokens(_ item: (id: String, label: String, runs: UInt64, tokens: Double)) -> Double {
+            item.tokens.isFinite ? item.tokens : 0
+        }
+        let positive = items
+            .filter { $0.runs > 0 }
+            .sorted { lhs, rhs in
+                if lhs.runs != rhs.runs {
+                    return lhs.runs > rhs.runs
+                }
+                let lhsTokens = tokens(lhs)
+                let rhsTokens = tokens(rhs)
+                if lhsTokens != rhsTokens {
+                    return lhsTokens > rhsTokens
+                }
+                return lhs.id < rhs.id
+            }
+        let totalRuns = positive.reduce(0.0) { $0 + Double($1.runs) }
+        guard !positive.isEmpty, totalRuns > 0 else { return [] }
+
+        let limit = max(1, maxPrimarySlices)
+        if positive.count > limit {
+            let primary = positive.prefix(limit).map { item in
+                StatsBreakdownRunSlice(
+                    id: item.id,
+                    label: item.label,
+                    runs: item.runs,
+                    share: Double(item.runs) / totalRuns,
+                    isOther: false
+                )
+            }
+            let otherRuns = positive.dropFirst(limit).reduce(UInt64(0)) { $0 + $1.runs }
+            return primary + [
+                StatsBreakdownRunSlice(
+                    id: "breakdown-other",
+                    label: otherLabel,
+                    runs: otherRuns,
+                    share: Double(otherRuns) / totalRuns,
+                    isOther: true
+                )
+            ]
+        }
+
+        return positive.map { item in
+            StatsBreakdownRunSlice(
+                id: item.id,
+                label: item.label,
+                runs: item.runs,
+                share: Double(item.runs) / totalRuns,
+                isOther: false
+            )
+        }
+    }
+
+    public nonisolated static func sortedBreakdownFamilies(
+        _ families: [StatsFamilyStatsInfo]
+    ) -> [StatsFamilyStatsInfo] {
+        families.map { family in
+            StatsFamilyStatsInfo(
+                name: family.name,
+                metrics: family.metrics,
+                models: sortedBreakdownModels(family.models)
+            )
+        }.sorted { lhs, rhs in
+            breakdownSortPrecedes(
+                tokens: StatsFormatter.totalTokens(lhs.metrics.tokens),
+                runs: lhs.metrics.totalRuns,
+                name: canonicalBreakdownName(lhs.name),
+                beforeTokens: StatsFormatter.totalTokens(rhs.metrics.tokens),
+                beforeRuns: rhs.metrics.totalRuns,
+                beforeName: canonicalBreakdownName(rhs.name)
+            )
+        }
+    }
+
+    public nonisolated static func sortedBreakdownModels(
+        _ models: [StatsModelStatsInfo]
+    ) -> [StatsModelStatsInfo] {
+        models.sorted { lhs, rhs in
+            breakdownSortPrecedes(
+                tokens: StatsFormatter.totalTokens(lhs.metrics.tokens),
+                runs: lhs.metrics.totalRuns,
+                name: canonicalBreakdownName(lhs.name),
+                beforeTokens: StatsFormatter.totalTokens(rhs.metrics.tokens),
+                beforeRuns: rhs.metrics.totalRuns,
+                beforeName: canonicalBreakdownName(rhs.name)
+            )
+        }
+    }
+
+    public nonisolated static func sortedBreakdownGroups(
+        _ groups: [StatsGroupStatsInfo]
+    ) -> [StatsGroupStatsInfo] {
+        groups.sorted { lhs, rhs in
+            breakdownSortPrecedes(
+                tokens: StatsFormatter.totalTokens(lhs.metrics.tokens),
+                runs: lhs.metrics.totalRuns,
+                name: canonicalBreakdownName(lhs.name),
+                beforeTokens: StatsFormatter.totalTokens(rhs.metrics.tokens),
+                beforeRuns: rhs.metrics.totalRuns,
+                beforeName: canonicalBreakdownName(rhs.name)
+            )
+        }
+    }
+
+    private nonisolated static func canonicalBreakdownName(_ name: String?) -> String {
+        guard let name else { return "" }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private nonisolated static func breakdownSortPrecedes(
+        tokens: Double,
+        runs: UInt64,
+        name: String,
+        beforeTokens: Double,
+        beforeRuns: UInt64,
+        beforeName: String
+    ) -> Bool {
+        let lhsTokens = tokens.isFinite ? tokens : 0
+        let rhsTokens = beforeTokens.isFinite ? beforeTokens : 0
+        if lhsTokens != rhsTokens {
+            return lhsTokens > rhsTokens
+        }
+        if runs != beforeRuns {
+            return runs > beforeRuns
+        }
+        return name < beforeName
     }
 
     public nonisolated static func tokenComposition(from totals: StatsTokenTotalsInfo) -> [StatsTokenCompositionSlice] {

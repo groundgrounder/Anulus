@@ -3143,6 +3143,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "角色占比" } }
       }
     },
+    "stats.section.run_share": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Run Share" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行占比" } }
+      }
+    },
     "stats.section.token_composition": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Token Composition" } },
