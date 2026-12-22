@@ -23415,36 +23415,27 @@ fn anl_lnx_12_presets_connection_probe_and_auth_required() {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(root_dir.join("runs")).unwrap();
         let probe_log = temp.path().join("probe.log");
-        let mock_script = temp.path().join("conn_probe_mock.py");
-        let script = r#"import json, os, sys, time
-log_path = os.environ.get("PROBE_LOG")
-if log_path:
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write("call\n")
-mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    if msg.get("method") == "initialize":
-        if mode == "auth":
-            secret = os.environ.get("TEST_SECRET_KEY", "")
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": f"auth_required {secret}"}}) + "\n")
-            sys.stdout.flush()
-            break
-        if mode == "slow":
-            time.sleep(5)
-        sys.stdout.write(json.dumps({
-            "jsonrpc": "2.0",
-            "id": msg["id"],
-            "result": {
-                "protocolVersion": 1,
-                "agentInfo": {"name": "mock-acp", "title": "Mock Agent", "version": "2.0"},
-                "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"stdio": True}},
-            }
-        }) + "\n")
-        sys.stdout.flush()
+        let mock_script = temp.path().join("conn_probe_mock.sh");
+        let script = r#"#!/bin/sh
+if [ -n "${PROBE_LOG:-}" ]; then
+    printf 'call\n' >> "$PROBE_LOG"
+fi
+mode="${1:-ok}"
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            if [ "$mode" = "auth" ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth_required %s"}}\n' "$id" "${TEST_SECRET_KEY:-}"
+                break
+            fi
+            if [ "$mode" = "slow" ]; then
+                sleep 5
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp","title":"Mock Agent","version":"2.0"},"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"stdio":true}}}}\n' "$id"
+            ;;
+    esac
+done
 "#;
         std::fs::write(&mock_script, script).unwrap();
 
@@ -23499,12 +23490,8 @@ protocol_args = ["-c", "true"]
         ctrl.set_visible_page("tools");
         ctrl.add_custom_engine();
         ctrl.set_id_text("unsaved-probe");
-        ctrl.set_command_text("python3");
-        ctrl.set_args_text(&shell_words::join([
-            "-u",
-            mock_script.to_str().unwrap(),
-            "ok",
-        ]));
+        ctrl.set_command_text("/bin/sh");
+        ctrl.set_args_text(&shell_words::join([mock_script.to_str().unwrap(), "ok"]));
         ctrl.set_env_add_text(&format!("PROBE_LOG={}", probe_log.display()));
         pump_gtk_for(std::time::Duration::from_millis(60));
         assert!(
@@ -23535,11 +23522,7 @@ protocol_args = ["-c", "true"]
         assert!(ctrl.conn_result_visible() && ctrl.conn_result_is_ok());
 
         // Editing args invalidates result back to Idle.
-        ctrl.set_args_text(&shell_words::join([
-            "-u",
-            mock_script.to_str().unwrap(),
-            "auth",
-        ]));
+        ctrl.set_args_text(&shell_words::join([mock_script.to_str().unwrap(), "auth"]));
         assert_eq!(
             ctrl.conn_probe_state_for_selected(),
             ConnectionProbeState::Idle
@@ -23591,12 +23574,8 @@ protocol_args = ["-c", "true"]
         assert_eq!(calls_after, calls_before);
 
         // Cancel interrupts slow probe cleanly.
-        ctrl.set_command_text("python3");
-        ctrl.set_args_text(&shell_words::join([
-            "-u",
-            mock_script.to_str().unwrap(),
-            "slow",
-        ]));
+        ctrl.set_command_text("/bin/sh");
+        ctrl.set_args_text(&shell_words::join([mock_script.to_str().unwrap(), "slow"]));
         ctrl.test_selected_connection();
         assert_eq!(
             ctrl.conn_probe_state_for_selected(),
