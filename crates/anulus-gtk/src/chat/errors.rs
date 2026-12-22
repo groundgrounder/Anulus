@@ -59,7 +59,14 @@ pub fn localize_runtime_error_with_filter(
     error: &RuntimeError,
     filter: Option<&RuntimeOutputFilter>,
 ) -> LocalizedError {
-    let (key, retryable) = if error.stage == "codex_network" {
+    let (key, retryable) = if error.stage.eq_ignore_ascii_case("auth_required")
+        || error
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.to_ascii_lowercase().contains("auth_required"))
+    {
+        (Key::ChatErrAuthRequired, false)
+    } else if error.stage == "codex_network" {
         (Key::ChatErrNetwork, true)
     } else {
         match error.code {
@@ -100,7 +107,11 @@ pub fn localize_host_error_with_filter(
 ) -> LocalizedError {
     let lower = raw.to_ascii_lowercase();
     let compact = lower.replace('_', "");
-    let (key, retryable) = if compact.contains("errworkspacelocked") {
+    let (key, retryable) = if lower.contains("auth_required") {
+        (Key::ChatErrAuthRequired, false)
+    } else if lower.contains("has an active session, job, or directory lock") {
+        (Key::ChatErrReloadActiveWorkspace, false)
+    } else if compact.contains("errworkspacelocked") {
         (Key::ChatErrWorkspaceLocked, false)
     } else if compact.contains("errdirtyworktree") {
         (Key::ChatErrDirtyWorktree, false)

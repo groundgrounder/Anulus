@@ -167,6 +167,23 @@ def install_mock(root):
         '                dump_credentials()\n'
         '            reply(frame, {"thread": {"id": session}, "model": confirmed_model("confirmed-codex")})',
     )
+    # Support probe_protocol_engine (HomeMode::Native) and return server info on initialize.
+    source = source.replace(
+        'if not NATIVE:\n'
+        '    assert Path(os.environ["HOME"]).parent.name.startswith("anulus-engine-")\n'
+        '    assert os.environ["TMPDIR"].startswith(str(Path(os.environ["HOME"]).parent))',
+        f'if not NATIVE and Path(os.environ["HOME"]).resolve() != Path({str((root / "home").resolve())!r}):\n'
+        '    assert Path(os.environ["HOME"]).parent.name.startswith("anulus-engine-")\n'
+        '    assert os.environ["TMPDIR"].startswith(str(Path(os.environ["HOME"]).parent))',
+    )
+    source = source.replace(
+        '        reply(frame, {"protocolVersion": 1, "agentCapabilities": {\n'
+        '            "loadSession": True, "sessionCapabilities": {"close": {}},\n'
+        '        }} if ACP else {})',
+        '        reply(frame, {"protocolVersion": 1, "agentInfo": {"name": "acp-mock", "title": "ACP Mock", "version": "1.0.0"}, "agentCapabilities": {\n'
+        '            "loadSession": True, "mcpCapabilities": {"stdio": True}, "sessionCapabilities": {"close": {}},\n'
+        '        }} if ACP else {"serverInfo": {"name": "codex-mock", "title": "Codex Mock", "version": "1.0.0"}})',
+    )
     mock.write_text(source, encoding="utf-8")
     return mock
 
@@ -2373,6 +2390,9 @@ def run_settings_only(desktop, scheme):
     time.sleep(1.0)
     desktop.scroll_in(swid, 520, 420, clicks=6)
     desktop.capture_settings(swid, f"settings-engines-detail-{scheme}.png")
+    desktop.click_in(swid, 758, 350)  # Click Test Connection
+    time.sleep(0.8)
+    desktop.capture_settings(swid, f"settings-engines-conn-{scheme}.png")
     if scheme == "light":
         command("xdotool", "mousemove", "--window", swid, "520", "300", "click", "--repeat", "16", "--delay", "25", "4")
         time.sleep(0.3)
@@ -2812,6 +2832,9 @@ def main():
                         desktop.capture_stats(stwid, "stats-overview-dark.png")
                         desktop.capture_wide_overview(stwid, "stats-overview-wide-dark.png")
                         capture_stats_filter(desktop, stwid, "dark")
+                        desktop.key("ctrl+alt+2")
+                        time.sleep(0.35)
+                        desktop.capture_stats(stwid, "stats-usage-dark.png")
                         desktop.key("ctrl+alt+3")
                         time.sleep(0.35)
                         desktop.capture_stats(stwid, "stats-quality-dark.png")

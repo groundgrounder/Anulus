@@ -121,6 +121,7 @@ impl LaunchEnv {
 pub struct Backend {
     pub host: Option<Arc<AnulusHost>>,
     pub config_path: PathBuf,
+    pub config_fingerprint: Option<crate::settings::model::ConfigFingerprint>,
     home: PathBuf,
     xdg_config_home: Option<OsString>,
     resolved_path_env: Option<OsString>,
@@ -137,6 +138,7 @@ impl Backend {
         Self {
             host: None,
             config_path: PathBuf::new(),
+            config_fingerprint: None,
             home: PathBuf::new(),
             xdg_config_home: None,
             resolved_path_env: None,
@@ -146,15 +148,20 @@ impl Backend {
 
     #[cfg(test)]
     pub fn with_host(host: Option<Arc<AnulusHost>>, config_path: PathBuf) -> Self {
+        let config_fingerprint = (!config_path.as_os_str().is_empty())
+            .then(|| crate::settings::model::read_config_fingerprint(&config_path));
         Self {
             host,
             config_path,
+            config_fingerprint,
             ..Self::empty()
         }
     }
 
     pub fn start(&mut self, config_path: PathBuf, home: &Path) -> Outcome<Choices> {
         self.config_path = config_path;
+        let fingerprint = (!self.config_path.as_os_str().is_empty())
+            .then(|| crate::settings::model::read_config_fingerprint(&self.config_path));
         let config = Config::load(&self.config_path, home).map_err(|error| {
             let raw_secrets = collect_raw_config_secrets(&self.config_path);
             sanitize_config_error(redact_literal_secrets(error.to_string(), &raw_secrets))
@@ -166,8 +173,15 @@ impl Backend {
         };
         let mut launch_env = LaunchEnv::from_system(home)?;
         let login_env = crate::sys_env::cached_login_env(launch_env.isolated_test);
-        let merged_path =
-            crate::sys_env::merge_path_env(launch_env.path.as_deref(), login_env.path.as_deref());
+        let merged_path = if launch_env.isolated_test {
+            crate::sys_env::merge_path_env(launch_env.path.as_deref(), login_env.path.as_deref())
+        } else {
+            Some(anulus_core::build_agent_search_paths(
+                login_env.path.as_deref().map(OsStr::new),
+                launch_env.path.as_deref(),
+                Some(home),
+            ))
+        };
         if let Some(path) = merged_path.as_ref() {
             launch_env.path = Some(path.clone());
         }
@@ -213,10 +227,32 @@ impl Backend {
             ))
         })?);
         self.home = home.to_path_buf();
+        self.config_fingerprint = fingerprint;
         self.xdg_config_home = launch_env.xdg_config_home;
         self.resolved_path_env = merged_path;
         self.login_proxy_env = login_env.proxy_env;
         self.host = Some(host);
+        Ok(choices)
+    }
+
+    pub fn reload_config(&mut self) -> Outcome<Choices> {
+        if self.config_path.as_os_str().is_empty() {
+            return Err("configuration path unavailable".to_owned());
+        }
+        self.refresh_inherited_proxy_env()?;
+        let fingerprint = crate::settings::model::read_config_fingerprint(&self.config_path);
+        let choices = {
+            let host = self.host()?;
+            host.reload_config(&self.config_path).map_err(|error| {
+                let raw_secrets = collect_raw_config_secrets(&self.config_path);
+                sanitize_config_error(redact_literal_secrets(self.error(error), &raw_secrets))
+            })?;
+            Choices {
+                profiles: host.configured_profiles().keys().cloned().collect(),
+                engines: host.configured_engines().keys().cloned().collect(),
+            }
+        };
+        self.config_fingerprint = Some(fingerprint);
         Ok(choices)
     }
 
@@ -1612,6 +1648,100 @@ impl Worker {
             Err(error) => {
                 if let Some(send) = deliver.lock().unwrap().take() {
                     send(Err(error));
+                }
+            }
+        });
+    }
+
+    pub fn probe_protocol_engine_detached<T: Send + 'static>(
+        &self,
+        cancellation: Arc<AtomicBool>,
+        job: impl FnOnce(Arc<AnulusHost>, Arc<RuntimeOutputFilter>, Arc<AtomicBool>) -> T
+        + Send
+        + 'static,
+        done: impl FnOnce(Outcome<T>) + 'static,
+    ) {
+        let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
+        let owner = thread::current().id();
+        let context = glib::MainContext::ref_thread_default();
+        let completed = self.completed.clone();
+        let output_filter = self.output_filter.clone();
+        let Ok(owner_alive) = OWNER_CALLBACKS.try_with(|state| {
+            state.pending.borrow_mut().insert(
+                id,
+                Box::new(move |value| {
+                    let result = *value
+                        .downcast::<Outcome<T>>()
+                        .expect("detached connection probe callback result type matches");
+                    done(result);
+                }),
+            );
+            state.alive.clone()
+        }) else {
+            return;
+        };
+        let deliver = Arc::new(Mutex::new(Some(Box::new(move |result: Outcome<T>| {
+            let boxed: Box<dyn Any + Send> = Box::new(result);
+            let (should_schedule, dropped_items) = {
+                let mut guard = completed.lock().unwrap_or_else(|e| e.into_inner());
+                if !owner_alive.load(Ordering::Acquire) {
+                    let dropped = purge_dead_owner(&mut guard, owner);
+                    (false, dropped)
+                } else {
+                    guard.queue.push_back(CompletedItem {
+                        id,
+                        owner,
+                        context: context.clone(),
+                        result: boxed,
+                    });
+                    if guard
+                        .scheduled
+                        .iter()
+                        .any(|(tid, ctx)| *tid == owner && ctx == &context)
+                    {
+                        (false, Vec::new())
+                    } else {
+                        guard.scheduled.push((owner, context.clone()));
+                        (true, Vec::new())
+                    }
+                }
+            };
+            drop(dropped_items);
+            if should_schedule {
+                attach_idle_drain(completed, context, owner, owner_alive);
+            }
+        })
+            as Box<dyn FnOnce(Outcome<T>) + Send>)));
+        self.post(move |state| {
+            if cancellation.load(Ordering::Acquire) {
+                if let Some(send) = deliver.lock().unwrap().take() {
+                    send(Err("cancelled".to_owned()));
+                }
+                return;
+            }
+            match state.host_arc() {
+                Ok(host) => {
+                    let cached_filter = output_filter.lock().unwrap().clone();
+                    let thread_deliver = deliver.clone();
+                    if let Err(error) = thread::Builder::new()
+                        .name("anulus-conn-probe".into())
+                        .spawn(move || {
+                            let filter =
+                                cached_filter.unwrap_or_else(|| host.runtime_output_filter());
+                            let value = job(host, filter, cancellation);
+                            if let Some(send) = thread_deliver.lock().unwrap().take() {
+                                send(Ok(value));
+                            }
+                        })
+                        && let Some(send) = deliver.lock().unwrap().take()
+                    {
+                        send(Err(sanitize_credentials_in_error(error.to_string())));
+                    }
+                }
+                Err(error) => {
+                    if let Some(send) = deliver.lock().unwrap().take() {
+                        send(Err(error));
+                    }
                 }
             }
         });

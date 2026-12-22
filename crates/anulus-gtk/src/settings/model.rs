@@ -1,9 +1,9 @@
 use crate::i18n::{Key, text};
 use anulus_core::{
-    DiscoveredProtocolAgent, EngineAdapter, EngineCatalogEntry, ExecutionWorkspaceConfigEntry,
-    ProtocolKind, ProtocolPermissionMode, RuntimeSettings, StackCandidate, WorkspaceConfigEntry,
-    WorkspacesConfig,
-    agent::{ModelOption, ThoughtLevelOption},
+    DiscoveredProtocolAgent, EngineCatalogEntry, ExecutionWorkspaceConfigEntry,
+    ProtocolAgentPreset, ProtocolKind, ProtocolPermissionMode, RuntimeSettings, StackCandidate,
+    WorkspaceConfigEntry, WorkspacesConfig,
+    agent::{Adapter, ModelOption, ProbeOutcome, ThoughtLevelOption},
     config::{EngineConfig, ProxyConfig, is_valid_engine_id},
     routing::{
         MAX_PROFILE_DESCRIPTION_CHARS, ProfileDescriptions, Profiles, RECOMMENDED_PROFILES,
@@ -370,84 +370,70 @@ impl WorkspacesDraft {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EnginePreset {
-    Agy,
-    Omp,
-    Codex,
-    Custom,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConnectionProbeSuccess {
+    pub server_label: String,
+    pub capability_keys: Vec<Key>,
 }
 
-impl EnginePreset {
-    pub const ALL: [Self; 4] = [Self::Agy, Self::Omp, Self::Codex, Self::Custom];
-
-    pub fn base_id(self) -> &'static str {
-        match self {
-            Self::Agy => "agy",
-            Self::Omp => "omp",
-            Self::Codex => "codex",
-            Self::Custom => "custom",
-        }
-    }
-
-    pub fn label_key(self) -> Key {
-        match self {
-            Self::Agy => Key::SettingsPresetAgyLabel,
-            Self::Omp => Key::SettingsPresetOmpLabel,
-            Self::Codex => Key::SettingsPresetCodexLabel,
-            Self::Custom => Key::SettingsCustomPresetLabel,
-        }
-    }
-
-    pub fn protocol_badge(self) -> Option<Key> {
-        match self {
-            Self::Agy | Self::Omp => Some(Key::ProtocolAcpLabel),
-            Self::Codex => Some(Key::ProtocolCodexLabel),
-            Self::Custom => None,
-        }
-    }
-
-    fn initial_config(self) -> EngineConfig {
-        let (program, adapter, protocol, args): (
-            &str,
-            Option<EngineAdapter>,
-            ProtocolKind,
-            &[&str],
-        ) = match self {
-            Self::Agy => ("agy", Some(EngineAdapter::Agy), ProtocolKind::Acp, &["acp"]),
-            Self::Omp => (
-                "omp",
-                Some(EngineAdapter::Omp),
-                ProtocolKind::Acp,
-                &["--mode=acp"],
-            ),
-            Self::Codex => (
-                "codex",
-                Some(EngineAdapter::Codex),
-                ProtocolKind::Codex,
-                &["app-server", "--stdio"],
-            ),
-            Self::Custom => ("", None, ProtocolKind::Acp, &[]),
+impl ConnectionProbeSuccess {
+    pub fn from_outcome(outcome: &ProbeOutcome) -> Self {
+        let fallback_name = match outcome.adapter {
+            Adapter::Acp => text(Key::ProtocolAcpLabel),
+            Adapter::Codex => text(Key::ProtocolCodexLabel),
         };
-        EngineConfig {
-            program: program.to_owned(),
-            adapter,
-            home_mode: None,
-            read_only_args: Vec::new(),
-            enforce_landlock: None,
-            model_arg: None,
-            default_family: None,
-            protocol: Some(protocol),
-            protocol_args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            protocol_read_only_args: Vec::new(),
-            protocol_model_arg: None,
-            protocol_env: BTreeMap::new(),
-            protocol_env_unset: Vec::new(),
-            protocol_permission_mode: None,
-            codex_sandbox: None,
-            codex_approval_policy: None,
+        let base_name = outcome
+            .server
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                outcome
+                    .server
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(fallback_name);
+        let server_label = match outcome
+            .server
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(version) => format!("{base_name} {version}"),
+            None => base_name.to_owned(),
+        };
+        let caps = &outcome.capabilities;
+        let mut capability_keys = Vec::new();
+        if caps.load_session || caps.resume_session {
+            capability_keys.push(Key::SettingsConnectionCapResume);
+        }
+        if caps.mcp_stdio {
+            capability_keys.push(Key::SettingsConnectionCapMcp);
+        }
+        if caps.interactive_approval {
+            capability_keys.push(Key::SettingsConnectionCapApproval);
+        }
+        if caps.read_only {
+            capability_keys.push(Key::SettingsConnectionCapReadOnly);
+        }
+        Self {
+            server_label,
+            capability_keys,
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConnectionProbeState {
+    Idle,
+    Probing,
+    Succeeded(ConnectionProbeSuccess),
+    Failed(Key, String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -533,8 +519,52 @@ impl EngineDraft {
         Self::from_config(key, id, config, persisted_id)
     }
 
-    pub fn from_preset(key: u64, id: String, preset: EnginePreset) -> Self {
-        Self::from_config(key, id, preset.initial_config(), None)
+    pub fn from_protocol_preset(key: u64, id: String, preset: &ProtocolAgentPreset) -> Self {
+        let config = EngineConfig {
+            program: preset.command.to_owned(),
+            adapter: Some(preset.adapter),
+            home_mode: None,
+            read_only_args: Vec::new(),
+            enforce_landlock: None,
+            model_arg: None,
+            default_family: None,
+            protocol: Some(preset.protocol),
+            protocol_args: preset
+                .default_args
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect(),
+            protocol_read_only_args: Vec::new(),
+            protocol_model_arg: None,
+            protocol_env: BTreeMap::new(),
+            protocol_env_unset: Vec::new(),
+            protocol_permission_mode: None,
+            codex_sandbox: None,
+            codex_approval_policy: None,
+        };
+        Self::from_config(key, id, config, None)
+    }
+
+    pub fn from_custom(key: u64, id: String) -> Self {
+        let config = EngineConfig {
+            program: String::new(),
+            adapter: None,
+            home_mode: None,
+            read_only_args: Vec::new(),
+            enforce_landlock: None,
+            model_arg: None,
+            default_family: None,
+            protocol: Some(ProtocolKind::Acp),
+            protocol_args: Vec::new(),
+            protocol_read_only_args: Vec::new(),
+            protocol_model_arg: None,
+            protocol_env: BTreeMap::new(),
+            protocol_env_unset: Vec::new(),
+            protocol_permission_mode: None,
+            codex_sandbox: None,
+            codex_approval_policy: None,
+        };
+        Self::from_config(key, id, config, None)
     }
 
     pub fn from_discovered(key: u64, id: String, agent: &DiscoveredProtocolAgent) -> Self {
@@ -967,7 +997,9 @@ pub fn cached_thought_levels_for_engine<'a>(
 
 pub fn classify_catalog_probe_error(raw: &str) -> Key {
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("unknown engine")
+    if lower.contains("auth_required") {
+        Key::ChatErrAuthRequired
+    } else if lower.contains("unknown engine")
         || lower.contains("not configured")
         || lower.contains("no longer configured")
     {
@@ -983,6 +1015,43 @@ pub fn classify_catalog_probe_error(raw: &str) -> Key {
     } else {
         Key::SettingsCatalogProbeError
     }
+}
+
+pub fn classify_connection_probe_error(raw: &str) -> Key {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("auth_required") {
+        Key::ChatErrAuthRequired
+    } else if lower.contains("invalid proxy_toml") {
+        Key::ProxyError
+    } else if lower.contains("cancelled") || lower.contains("canceled") {
+        Key::SettingsConnectionCancelled
+    } else if lower.contains("invalid protocol engine draft") {
+        Key::SettingsConnectionInvalidDraft
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        Key::ChatErrTimeout
+    } else if lower.contains("no such file")
+        || lower.contains("permission denied")
+        || lower.contains("failed to spawn")
+        || lower.contains("command not found")
+        || lower.contains("executable not found")
+        || lower.contains("spawnfailed")
+    {
+        Key::ChatErrSpawnFailed
+    } else if lower.contains("transportclosed") || lower.contains("host is closing") {
+        Key::ChatErrTransportClosed
+    } else {
+        Key::SettingsConnectionFailed
+    }
+}
+
+pub fn validate_draft_for_connection_probe(
+    draft: &EngineDraft,
+    proxy_toml: &str,
+) -> Result<(String, EngineConfig), (Key, String)> {
+    let (engine_id, config) = draft.to_engine_config()?;
+    toml::from_str::<ProxyConfig>(proxy_toml)
+        .map_err(|error| (Key::ProxyError, error.to_string()))?;
+    Ok((engine_id, config))
 }
 
 pub fn unique_profile_id(base: &str, profiles: &[RouteProfileDraft]) -> String {

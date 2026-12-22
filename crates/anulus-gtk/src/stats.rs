@@ -7,9 +7,8 @@ use crate::{
         StatsTrendGranularity, StatsTrendMetric, StatsUsageTrend,
     },
     stats_charts::{
-        ChartSpec, ChartTone, DonutSlice, HorizontalBarItem, QuadrantScatterData, ScatterPoint,
-        SegmentedSlice, StackedBarRow, StackedBarSegment, StatsChartCanvas, VerticalBarData,
-        VerticalBarItem,
+        ChartSpec, ChartTone, DonutSlice, QuadrantScatterData, ScatterPoint, SegmentedSlice,
+        StackedBarRow, StackedBarSegment, StatsChartCanvas, VerticalBarData, VerticalBarItem,
     },
     window::{Window, clear, icon_button, message, scroll},
     worker::{Outcome, Worker, sanitize_credentials_in_error},
@@ -402,6 +401,15 @@ pub fn display_optional(value: Option<&str>) -> &str {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| text(Key::UnknownLabel))
+}
+
+fn profile_display_label(value: Option<&str>, has_unrouted_interactive: bool) -> &str {
+    let trimmed = value.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() && has_unrouted_interactive {
+        text(Key::StatsInteractiveLabel)
+    } else {
+        display_optional(value)
+    }
 }
 
 pub fn localize_event_kind(kind: EventKind) -> (Key, &'static str) {
@@ -1396,8 +1404,7 @@ impl StatsController {
         let role_slices = stats_analytics::role_breakdown(&report.runs);
         let outcome_slices = stats_analytics::outcome_breakdown(&report.runs);
 
-        self.page
-            .append(&self.build_overview_kpi_band(&report.overall));
+        self.page.append(&self.build_overview_kpi_band(report));
 
         let mid = two_col_grid();
         mid.attach(
@@ -1414,24 +1421,24 @@ impl StatsController {
             .append(&self.build_outcome_distribution_card(&outcome_slices));
     }
 
-    fn build_overview_kpi_band(&self, metrics: &Metrics) -> gtk4::Grid {
+    fn build_overview_kpi_band(&self, report: &StatsReport) -> gtk4::Grid {
+        let metrics = &report.overall;
+        let exec = stats_analytics::l3_execution_summary(&report.runs, metrics);
         let grid = kpi_band();
 
-        // 1. Total Runs
-        let runs_detail = format!(
-            "{} {} · {} {} · {} {}",
+        // 1. Executions (L3 only, excluding VERIFY and interactive turns)
+        let exec_detail = format!(
+            "{} {} · {} {}",
             text(Key::StatsDeliveredLabel),
-            format_grouped(metrics.deliveries as u64),
-            text(Key::FailuresLabel),
-            format_grouped(metrics.failures as u64),
-            text(Key::StatsEnvIssuesLabel),
-            format_grouped(metrics.env_issues as u64),
+            format_grouped(exec.delivered_count as u64),
+            text(Key::StatsFailedShortLabel),
+            format_grouped(exec.failed_count as u64),
         );
         grid.attach(
             &build_kpi_item(
-                text(Key::StatsKpiTotalRuns),
-                &format_grouped(metrics.total_runs as u64),
-                &runs_detail,
+                text(Key::StatsKpiExecutions),
+                &format_grouped(exec.total_count as u64),
+                &exec_detail,
                 None,
                 None,
             ),
@@ -1441,16 +1448,14 @@ impl StatsController {
             1,
         );
 
-        // 2. First-Pass Rate
+        // 2. First-Pass Rate (single-line Passed · Rework subtitle)
         let pass_rate = first_pass_rate(metrics);
         let quality_detail = format!(
-            "{} {} · {} {} · {} {}",
+            "{} {} · {} {}",
             text(Key::StatsPassedShortLabel),
             format_grouped(metrics.verify_passed as u64),
             text(Key::ReworkLabel),
             format_grouped(metrics.verify_rework as u64),
-            text(Key::StatsTechReworkLabel),
-            format_percent(metrics.tech_bug_rework_rate),
         );
         let pass_tone = pass_rate.map(|rate| kpi_rate_tone(rate, 0.8));
         grid.attach(
@@ -1467,28 +1472,13 @@ impl StatsController {
             1,
         );
 
-        // 3. Token Usage
+        // 3. Token Usage (single-line Cache Hit subtitle)
         let tot_tokens = total_tokens(&metrics.tokens);
-        let mut token_detail = Vec::new();
-        if let Some(rate) = metrics.cache_hit_rate {
-            token_detail.push(format!(
-                "{} {}",
-                text(Key::StatsCacheHitLabel),
-                format_percent(Some(rate))
-            ));
-        }
-        token_detail.extend([
-            format!(
-                "{} {}",
-                text(Key::StatsInputShortLabel),
-                format_compact_tokens(metrics.tokens.input)
-            ),
-            format!(
-                "{} {}",
-                text(Key::StatsOutputShortLabel),
-                format_compact_tokens(metrics.tokens.output)
-            ),
-        ]);
+        let token_detail = format!(
+            "{} {}",
+            text(Key::StatsCacheHitLabel),
+            format_percent(metrics.cache_hit_rate),
+        );
         let reasoning_tip = i18n::colon_pair(
             Key::StatsReasoningLabel,
             &format_compact_tokens(metrics.tokens.reasoning),
@@ -1497,7 +1487,7 @@ impl StatsController {
             &build_kpi_item(
                 text(Key::StatsTokensTitle),
                 &format_compact_tokens(tot_tokens),
-                &token_detail.join(" · "),
+                &token_detail,
                 None,
                 Some(&reasoning_tip),
             ),
@@ -1507,6 +1497,7 @@ impl StatsController {
             1,
         );
 
+        // 4. Equivalent Cost (single-line Avg $/M) or Median Duration fallback
         let median = format_duration_f64(metrics.median_duration_sec);
         let cost = total_cost_usd(metrics);
         let p90 = format!(
@@ -1514,17 +1505,13 @@ impl StatsController {
             text(Key::StatsP90Label),
             format_duration_u64(metrics.p90_duration_sec)
         );
-        let duration_detail = format!("{} {median}", text(Key::StatsMedianLabel));
         let fourth = if cost.is_some() {
-            let detail = if let Some(unit_cost) = cost_per_million(cost, tot_tokens) {
-                format!(
-                    "{} {} · {duration_detail}",
-                    text(Key::StatsPerMillionPrefix),
-                    format_unit_cost(Some(unit_cost))
-                )
-            } else {
-                format!("{duration_detail} · {p90}")
-            };
+            let unit_cost = cost_per_million(cost, tot_tokens);
+            let detail = format!(
+                "{} {}",
+                text(Key::StatsPerMillionPrefix),
+                format_unit_cost(unit_cost)
+            );
             build_kpi_item(
                 text(Key::StatsEquivalentCostTitle),
                 &format_usd(cost),
@@ -1546,10 +1533,13 @@ impl StatsController {
         grid
     }
 
-    fn build_donut_card(&self, title: &str, entries: &[(ChartTone, Key, u128, f64)]) -> gtk4::Box {
+    fn build_label_donut_card(
+        &self,
+        title: &str,
+        entries: &[(ChartTone, String, String, f64)],
+    ) -> gtk4::Box {
         let card = chart_card_shell(title, None);
-        let has_data = entries.iter().any(|(_, _, tokens, _)| *tokens > 0);
-        if !has_data {
+        if entries.is_empty() {
             card.append(&empty_chart_placeholder());
             return card;
         }
@@ -1574,19 +1564,19 @@ impl StatsController {
         let legend = gtk4::Box::new(gtk4::Orientation::Vertical, 7);
         legend.set_hexpand(true);
         legend.set_valign(gtk4::Align::Center);
-        for (tone, key, tokens, share) in entries {
+        for (tone, label, value_text, share) in entries {
             let item = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             item.add_css_class("stats-legend-row");
             item.append(&self.tone_dot(*tone));
 
-            let name = gtk4::Label::new(Some(text(*key)));
+            let name = gtk4::Label::new(Some(label));
             name.add_css_class("stats-legend-label");
             name.set_xalign(0.0);
             name.set_hexpand(true);
             name.set_ellipsize(pango::EllipsizeMode::End);
             item.append(&name);
 
-            let amount = gtk4::Label::new(Some(&format_compact_tokens(*tokens)));
+            let amount = gtk4::Label::new(Some(value_text));
             amount.add_css_class("stats-legend-value");
             amount.add_css_class("numeric");
             amount.set_xalign(1.0);
@@ -1605,6 +1595,25 @@ impl StatsController {
         row.append(&legend);
         card.append(&row);
         card
+    }
+
+    fn build_donut_card(&self, title: &str, entries: &[(ChartTone, Key, u128, f64)]) -> gtk4::Box {
+        let has_data = entries.iter().any(|(_, _, tokens, _)| *tokens > 0);
+        if !has_data {
+            return self.build_label_donut_card(title, &[]);
+        }
+        let formatted: Vec<_> = entries
+            .iter()
+            .map(|(tone, key, tokens, share)| {
+                (
+                    *tone,
+                    text(*key).to_owned(),
+                    format_compact_tokens(*tokens),
+                    *share,
+                )
+            })
+            .collect();
+        self.build_label_donut_card(title, &formatted)
     }
 
     fn build_token_composition_card(&self, slices: &[StatsTokenCompositionSlice]) -> gtk4::Box {
@@ -1789,81 +1798,6 @@ impl StatsController {
         card
     }
 
-    fn breakdown_bar_items(&self, report: &StatsReport) -> Vec<HorizontalBarItem> {
-        let mut items: Vec<(String, u128, bool)> = match self.active_tab.get() {
-            BreakdownTab::ModelFamily => report
-                .by_model_family
-                .iter()
-                .map(|f| {
-                    (
-                        display_family(&f.name).to_owned(),
-                        total_tokens(&f.metrics.tokens),
-                        false,
-                    )
-                })
-                .collect(),
-            BreakdownTab::Model => report
-                .by_model
-                .iter()
-                .map(|m| {
-                    (
-                        display_optional(m.name.as_deref()).to_owned(),
-                        total_tokens(&m.metrics.tokens),
-                        m.is_trial,
-                    )
-                })
-                .collect(),
-            BreakdownTab::Engine => report
-                .by_engine
-                .iter()
-                .map(|g| {
-                    (
-                        display_optional(g.name.as_deref()).to_owned(),
-                        total_tokens(&g.metrics.tokens),
-                        false,
-                    )
-                })
-                .collect(),
-            BreakdownTab::Profile => report
-                .by_profile
-                .iter()
-                .map(|g| {
-                    (
-                        display_optional(g.name.as_deref()).to_owned(),
-                        total_tokens(&g.metrics.tokens),
-                        false,
-                    )
-                })
-                .collect(),
-            BreakdownTab::Workspace => report
-                .by_workspace
-                .iter()
-                .map(|g| {
-                    (
-                        display_optional(g.name.as_deref()).to_owned(),
-                        total_tokens(&g.metrics.tokens),
-                        false,
-                    )
-                })
-                .collect(),
-        };
-        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        items.truncate(6);
-        items
-            .into_iter()
-            .map(|(label, tokens, is_trial)| HorizontalBarItem {
-                label,
-                value: tokens as f64,
-                annotation: format_compact_tokens(tokens),
-                tone: if is_trial {
-                    ChartTone::Amber
-                } else {
-                    ChartTone::Accent
-                },
-            })
-            .collect()
-    }
-
     fn build_breakdown_section(self: &Rc<Self>, report: &StatsReport) -> gtk4::Box {
         let section = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         section.set_hexpand(true);
@@ -1905,20 +1839,140 @@ impl StatsController {
         head.append(&switcher);
         section.append(&head);
 
-        let bar_items = self.breakdown_bar_items(report);
-        let max_bar = bar_items.iter().map(|i| i.value).fold(0.0_f64, f64::max);
-        if !bar_items.is_empty() && max_bar > 0.0 {
-            let bar_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-            bar_card.add_css_class("card");
-            bar_card.add_css_class("stats-chart-card");
-            let chart = self.register_chart(ChartSpec::HorizontalBars {
-                items: bar_items,
-                max_value: max_bar,
-                row_height: 26,
-            });
-            chart.set_hexpand(true);
-            bar_card.append(&chart);
-            section.append(&bar_card);
+        let has_unrouted_interactive = stats_analytics::has_unrouted_interactive_runs(&report.runs);
+        let sorted_families = stats_analytics::sorted_breakdown_families(&report.by_model_family);
+        let sorted_models = stats_analytics::sorted_breakdown_models(&report.by_model);
+        let sorted_engines = stats_analytics::sorted_breakdown_groups(&report.by_engine);
+        let sorted_profiles = stats_analytics::sorted_breakdown_groups(&report.by_profile);
+        let sorted_workspaces = stats_analytics::sorted_breakdown_groups(&report.by_workspace);
+
+        let raw_items: Vec<(String, String, usize, u128)> = match active {
+            BreakdownTab::ModelFamily => sorted_families
+                .iter()
+                .map(|f| {
+                    (
+                        f.name.trim().to_owned(),
+                        display_family(&f.name).to_owned(),
+                        f.metrics.total_runs,
+                        total_tokens(&f.metrics.tokens),
+                    )
+                })
+                .collect(),
+            BreakdownTab::Model => sorted_models
+                .iter()
+                .map(|m| {
+                    (
+                        m.name.as_deref().map(str::trim).unwrap_or("").to_owned(),
+                        display_optional(m.name.as_deref()).to_owned(),
+                        m.metrics.total_runs,
+                        total_tokens(&m.metrics.tokens),
+                    )
+                })
+                .collect(),
+            BreakdownTab::Engine => sorted_engines
+                .iter()
+                .map(|g| {
+                    (
+                        g.name.as_deref().map(str::trim).unwrap_or("").to_owned(),
+                        display_optional(g.name.as_deref()).to_owned(),
+                        g.metrics.total_runs,
+                        total_tokens(&g.metrics.tokens),
+                    )
+                })
+                .collect(),
+            BreakdownTab::Profile => sorted_profiles
+                .iter()
+                .map(|g| {
+                    (
+                        g.name.as_deref().map(str::trim).unwrap_or("").to_owned(),
+                        profile_display_label(g.name.as_deref(), has_unrouted_interactive)
+                            .to_owned(),
+                        g.metrics.total_runs,
+                        total_tokens(&g.metrics.tokens),
+                    )
+                })
+                .collect(),
+            BreakdownTab::Workspace => sorted_workspaces
+                .iter()
+                .map(|g| {
+                    (
+                        g.name.as_deref().map(str::trim).unwrap_or("").to_owned(),
+                        display_optional(g.name.as_deref()).to_owned(),
+                        g.metrics.total_runs,
+                        total_tokens(&g.metrics.tokens),
+                    )
+                })
+                .collect(),
+        };
+
+        let tone_map: BTreeMap<String, ChartTone> = raw_items
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, _, _, _))| (id.clone(), ChartTone::series(idx)))
+            .collect();
+        let token_inputs: Vec<(String, String, u128)> = raw_items
+            .iter()
+            .map(|(id, label, _, tokens)| (id.clone(), label.clone(), *tokens))
+            .collect();
+        let other_label = text(Key::StatsOtherLabel);
+        let token_slices = stats_analytics::breakdown_donut_slices(&token_inputs, 5, other_label);
+        let run_slices = stats_analytics::breakdown_run_donut_slices(&raw_items, 5, other_label);
+
+        if !token_slices.is_empty() || !run_slices.is_empty() {
+            let token_entries: Vec<(ChartTone, String, String, f64)> = token_slices
+                .into_iter()
+                .map(|slice| {
+                    let tone = if slice.is_other {
+                        ChartTone::Muted
+                    } else {
+                        tone_map
+                            .get(&slice.id)
+                            .copied()
+                            .unwrap_or(ChartTone::Accent)
+                    };
+                    (
+                        tone,
+                        slice.label,
+                        format_compact_tokens(slice.tokens),
+                        slice.share,
+                    )
+                })
+                .collect();
+            let run_entries: Vec<(ChartTone, String, String, f64)> = run_slices
+                .into_iter()
+                .map(|slice| {
+                    let tone = if slice.is_other {
+                        ChartTone::Muted
+                    } else {
+                        tone_map
+                            .get(&slice.id)
+                            .copied()
+                            .unwrap_or(ChartTone::Accent)
+                    };
+                    (
+                        tone,
+                        slice.label,
+                        format_grouped(slice.runs as u64),
+                        slice.share,
+                    )
+                })
+                .collect();
+            let donuts = two_col_grid();
+            donuts.attach(
+                &self.build_label_donut_card(text(Key::StatsTokenShareColumn), &token_entries),
+                0,
+                0,
+                1,
+                1,
+            );
+            donuts.attach(
+                &self.build_label_donut_card(text(Key::StatsRunShareTitle), &run_entries),
+                1,
+                0,
+                1,
+                1,
+            );
+            section.append(&donuts);
         }
 
         let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -1928,11 +1982,11 @@ impl StatsController {
 
         let overall_tokens = total_tokens(&report.overall.tokens);
         let empty = match active {
-            BreakdownTab::ModelFamily => report.by_model_family.is_empty(),
-            BreakdownTab::Model => report.by_model.is_empty(),
-            BreakdownTab::Engine => report.by_engine.is_empty(),
-            BreakdownTab::Profile => report.by_profile.is_empty(),
-            BreakdownTab::Workspace => report.by_workspace.is_empty(),
+            BreakdownTab::ModelFamily => sorted_families.is_empty(),
+            BreakdownTab::Model => sorted_models.is_empty(),
+            BreakdownTab::Engine => sorted_engines.is_empty(),
+            BreakdownTab::Profile => sorted_profiles.is_empty(),
+            BreakdownTab::Workspace => sorted_workspaces.is_empty(),
         };
 
         if empty {
@@ -1941,23 +1995,27 @@ impl StatsController {
         } else {
             match active {
                 BreakdownTab::ModelFamily => {
-                    for family in &report.by_model_family {
+                    for family in &sorted_families {
                         self.append_family_rows(&inner, family, overall_tokens, &cols);
                     }
                 }
                 BreakdownTab::Model => {
-                    for model in &report.by_model {
+                    for model in &sorted_models {
                         append_model_row(&inner, model, overall_tokens, false, &cols);
                     }
                 }
                 BreakdownTab::Engine => {
-                    append_group_rows(&inner, &report.by_engine, overall_tokens, &cols)
+                    append_group_rows(&inner, &sorted_engines, overall_tokens, false, &cols)
                 }
-                BreakdownTab::Profile => {
-                    append_group_rows(&inner, &report.by_profile, overall_tokens, &cols)
-                }
+                BreakdownTab::Profile => append_group_rows(
+                    &inner,
+                    &sorted_profiles,
+                    overall_tokens,
+                    has_unrouted_interactive,
+                    &cols,
+                ),
                 BreakdownTab::Workspace => {
-                    append_group_rows(&inner, &report.by_workspace, overall_tokens, &cols)
+                    append_group_rows(&inner, &sorted_workspaces, overall_tokens, false, &cols)
                 }
             }
         }
@@ -3143,18 +3201,19 @@ fn build_breakdown_row(
     let share_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     share_box.set_width_request(112);
     share_box.set_hexpand(false);
+    share_box.set_halign(gtk4::Align::End);
     share_box.set_valign(gtk4::Align::Center);
-    let bar = gtk4::ProgressBar::new();
-    bar.add_css_class("stats-share-bar");
-    bar.set_fraction(share);
-    bar.set_width_request(54);
-    bar.set_hexpand(false);
-    bar.set_valign(gtk4::Align::Center);
-    let tok_lbl = numeric_cell(&format_compact_tokens(row_tokens), 52);
+    let tok_lbl = numeric_cell(&format_compact_tokens(row_tokens), 54);
     tok_lbl.set_hexpand(true);
-    share_box.append(&bar);
+    let pct_lbl = numeric_cell(&format_percent((overall_tokens > 0).then_some(share)), 46);
+    pct_lbl.add_css_class("dim-label");
     share_box.append(&tok_lbl);
-    share_box.set_tooltip_text(Some(&format_percent((overall_tokens > 0).then_some(share))));
+    share_box.append(&pct_lbl);
+    share_box.set_tooltip_text(Some(&format!(
+        "{} ({})",
+        format_grouped(row_tokens),
+        format_percent((overall_tokens > 0).then_some(share))
+    )));
     cols.token_share.add_widget(&share_box);
     row.append(&share_box);
 
@@ -3247,11 +3306,13 @@ fn append_group_rows(
     card: &gtk4::Box,
     groups: &[GroupStats],
     overall_tokens: u128,
+    has_unrouted_interactive: bool,
     cols: &BreakdownColumns,
 ) {
     for group in groups {
         card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-        let name_lbl = gtk4::Label::new(Some(display_optional(group.name.as_deref())));
+        let label_text = profile_display_label(group.name.as_deref(), has_unrouted_interactive);
+        let name_lbl = gtk4::Label::new(Some(label_text));
         name_lbl.set_xalign(0.0);
         name_lbl.set_ellipsize(pango::EllipsizeMode::End);
         let row = build_breakdown_row(&name_lbl, &group.metrics, overall_tokens, cols);
@@ -3740,6 +3801,15 @@ impl StatsController {
             .filter_map(glib::WeakRef::upgrade)
             .filter(|canvas| canvas.is_donut())
             .count()
+    }
+
+    pub(crate) fn donut_tones_list(&self) -> Vec<Vec<ChartTone>> {
+        self.charts
+            .borrow()
+            .iter()
+            .filter_map(glib::WeakRef::upgrade)
+            .filter_map(|canvas| canvas.donut_tones())
+            .collect()
     }
 
     pub(crate) fn legend_dot_count(&self) -> usize {

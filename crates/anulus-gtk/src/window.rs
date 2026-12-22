@@ -192,6 +192,7 @@ pub struct Window {
     active_history_workspace: RefCell<Option<String>>,
     active_session_context_popover: RefCell<Option<gtk4::Popover>>,
     settings_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
+    settings_controller: RefCell<Option<std::rc::Weak<crate::settings::SettingsController>>>,
     settings_opening: Cell<bool>,
     stats_window: RefCell<Option<crate::stats::StatsWindowRef>>,
     history_request_gen: Cell<u64>,
@@ -357,6 +358,7 @@ impl Window {
             active_history_workspace: RefCell::new(None),
             active_session_context_popover: RefCell::new(None),
             settings_window: RefCell::new(None),
+            settings_controller: RefCell::new(None),
             settings_opening: Cell::new(false),
             stats_window: RefCell::new(None),
             history_request_gen: Cell::new(0),
@@ -599,20 +601,29 @@ impl Window {
         !self.closing.get() && !self.settings_opening.replace(true)
     }
 
-    pub fn finish_settings_open(&self, win: Option<glib::WeakRef<adw::Window>>) {
+    pub fn finish_settings_open(
+        &self,
+        win: Option<glib::WeakRef<adw::Window>>,
+        ctrl: Option<std::rc::Weak<crate::settings::SettingsController>>,
+    ) {
         self.settings_opening.set(false);
         if let Some(weak) = win {
             *self.settings_window.borrow_mut() = Some(weak);
+        }
+        if let Some(weak_ctrl) = ctrl {
+            *self.settings_controller.borrow_mut() = Some(weak_ctrl);
         }
     }
 
     pub fn clear_settings_window(&self) {
         self.settings_opening.set(false);
         *self.settings_window.borrow_mut() = None;
+        *self.settings_controller.borrow_mut() = None;
     }
 
     pub fn close_settings_window(&self) {
         self.settings_opening.set(false);
+        *self.settings_controller.borrow_mut() = None;
         let win = self
             .settings_window
             .borrow_mut()
@@ -621,6 +632,49 @@ impl Window {
         if let Some(win) = win {
             win.close();
         }
+    }
+
+    pub fn reload_config_in_place(self: &Rc<Self>) {
+        if self.closing.get() {
+            return;
+        }
+        self.worker.call::<Outcome<Choices>>(
+            |state| state.reload_config(),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    if this.closing.get() {
+                        return;
+                    }
+                    match result {
+                        Ok(choices) => {
+                            this.refresh_choices(choices);
+                            this.notice(Key::ConfigReloadedToast);
+                            if let Some(ctrl) = this
+                                .settings_controller
+                                .borrow()
+                                .as_ref()
+                                .and_then(std::rc::Weak::upgrade)
+                            {
+                                ctrl.check_external_change();
+                            }
+                        }
+                        Err(error) => {
+                            let localized = crate::chat::errors::localize_host_error_with_filter(
+                                &error,
+                                this.worker.output_filter().as_deref(),
+                            );
+                            alert_text(
+                                &this.widget,
+                                localized.message,
+                                Some(&localized.technical_detail),
+                            );
+                        }
+                    }
+                }
+            ),
+        );
     }
 
     pub fn open_stats_section(self: &Rc<Self>, section: crate::stats::StatsSection) {
@@ -1001,10 +1055,18 @@ impl Window {
             move |_, key, _, state| {
                 if let Some(section) = crate::stats::shortcut_section(key, state) {
                     this.open_stats_section(section);
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
+                    return glib::Propagation::Stop;
                 }
+                let is_ctrl_r = matches!(key, gdk::Key::r | gdk::Key::R)
+                    && state.contains(gdk::ModifierType::CONTROL_MASK)
+                    && !state.contains(gdk::ModifierType::ALT_MASK)
+                    && !state.contains(gdk::ModifierType::SHIFT_MASK)
+                    && !state.contains(gdk::ModifierType::SUPER_MASK);
+                if is_ctrl_r {
+                    this.reload_config_in_place();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
             }
         ));
         self.widget.add_controller(stats_keys);
@@ -2830,7 +2892,11 @@ pub fn question(
 }
 
 pub fn alert(parent: &impl IsA<gtk4::Widget>, title: Key, detail: Option<&str>) {
-    let dialog = adw::AlertDialog::new(Some(text(title)), None);
+    alert_text(parent, text(title), detail);
+}
+
+pub fn alert_text(parent: &impl IsA<gtk4::Widget>, title: &str, detail: Option<&str>) {
+    let dialog = adw::AlertDialog::new(Some(title), None);
     if let Some(detail) = detail {
         let safe_detail = sanitize_credentials_in_error(detail.to_owned());
         let list = gtk4::Expander::new(Some(text(Key::DiagDetails)));

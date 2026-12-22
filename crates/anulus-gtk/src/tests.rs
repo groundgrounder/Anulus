@@ -3821,8 +3821,8 @@ fn settings_model_discovery_filter_args_env_probe_and_advanced_preservation() {
         config::EngineConfig,
     };
     use settings::model::{
-        CommandProbe, EngineDraft, EnginePreset, filter_unconfigured_discovered, parse_env_add,
-        parse_env_unset, probe_command_in_path, unique_engine_id,
+        CommandProbe, EngineDraft, filter_unconfigured_discovered, parse_env_add, parse_env_unset,
+        probe_command_in_path, unique_engine_id,
     };
     use std::{
         collections::BTreeMap,
@@ -3901,9 +3901,12 @@ fn settings_model_discovery_filter_args_env_probe_and_advanced_preservation() {
             default_args: vec!["app-server".into(), "--stdio".into()],
         },
     ];
-    let mut alias_draft = EngineDraft::from_preset(1, "custom-agy".into(), EnginePreset::Custom);
+    let presets = anulus_core::protocol_agent_presets();
+    let agy_preset = presets.iter().find(|p| p.id == "agy").unwrap();
+    let codex_preset = presets.iter().find(|p| p.id == "codex").unwrap();
+    let mut alias_draft = EngineDraft::from_custom(1, "custom-agy".into());
     alias_draft.program = alias_path.display().to_string();
-    let codex_draft = EngineDraft::from_preset(2, "codex-work".into(), EnginePreset::Codex);
+    let codex_draft = EngineDraft::from_protocol_preset(2, "codex-work".into(), codex_preset);
     let remaining = filter_unconfigured_discovered(
         &discovered,
         &[alias_draft.clone(), codex_draft.clone()],
@@ -3913,8 +3916,8 @@ fn settings_model_discovery_filter_args_env_probe_and_advanced_preservation() {
     assert_eq!(remaining[0].id, "omp");
 
     // 3. Unique ID generation avoids collisions deterministically.
-    let d1 = EngineDraft::from_preset(1, "agy".into(), EnginePreset::Agy);
-    let d2 = EngineDraft::from_preset(2, "agy-2".into(), EnginePreset::Agy);
+    let d1 = EngineDraft::from_protocol_preset(1, "agy".into(), agy_preset);
+    let d2 = EngineDraft::from_protocol_preset(2, "agy-2".into(), agy_preset);
     assert_eq!(unique_engine_id("agy", &[d1, d2]), "agy-3");
     assert_eq!(unique_engine_id("custom", &[]), "custom");
 
@@ -4026,7 +4029,7 @@ fn xvfb_settings_discovery_append_without_overwrite_probe_and_auto_hide() {
     use anulus_core::{
         DiscoveredProtocolAgent, EngineAdapter, ProtocolKind, RuntimeSettings, config::EngineConfig,
     };
-    use settings::{SettingsTestHandle, model::EnginePreset};
+    use settings::SettingsTestHandle;
     use std::collections::BTreeMap;
 
     run_on_test_gtk(|| {
@@ -4152,7 +4155,7 @@ fn xvfb_settings_discovery_append_without_overwrite_probe_and_auto_hide() {
         assert_eq!(ctrl.discovered_row_count(), 2);
 
         // Adding a preset appends a new item and selects it WITHOUT overwriting `primary`'s unsaved edits.
-        ctrl.add_preset(EnginePreset::Custom);
+        ctrl.add_custom_engine();
         assert_eq!(ctrl.selected_id().as_deref(), Some("custom"));
         ctrl.set_id_text("custom-renamed");
         assert_eq!(ctrl.detail_group_title(), "custom-renamed");
@@ -4201,7 +4204,7 @@ fn xvfb_settings_discovery_append_without_overwrite_probe_and_auto_hide() {
 #[test]
 fn xvfb_settings_joint_save_profile_guard_auto_close_and_zero_leak() {
     use anulus_core::{Config, HomeMode, ProtocolKind};
-    use settings::{SettingsTestHandle, model::EnginePreset};
+    use settings::SettingsTestHandle;
     use std::{cell::Cell, fs};
 
     run_on_test_gtk(|| {
@@ -4259,7 +4262,7 @@ profile = "local"
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let cfg_clone = config_path.clone();
         let home_clone = root.join("home");
         worker.call::<worker::Outcome<worker::Choices>>(
@@ -4388,7 +4391,11 @@ profile = "local"
         pump_gtk_for(std::time::Duration::from_millis(40));
         {
             let ctrl = handle.controller().unwrap();
-            ctrl.add_preset(EnginePreset::Omp);
+            let omp_preset = anulus_core::protocol_agent_presets()
+                .iter()
+                .find(|p| p.id == "omp")
+                .unwrap();
+            ctrl.add_protocol_preset(omp_preset);
             ctrl.set_command_text("/bin/sh");
             ctrl.set_args_text("-c true");
             ctrl.set_proxy_text(
@@ -11557,7 +11564,7 @@ verify = [{{ engine = "beta" }}]
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let cfg_clone = config_path.clone();
         let home_clone = home.clone();
         worker.call::<worker::Outcome<worker::Choices>>(
@@ -12070,7 +12077,7 @@ general = [{{ engine = "eng-a" }}]
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let cfg_clone = config_path.clone();
         let home_clone = home.clone();
         worker.call::<worker::Outcome<worker::Choices>>(
@@ -12564,7 +12571,7 @@ general = [{ engine = "acp" }]
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let cfg_clone = config_path.clone();
         let home_clone = home.clone();
         worker.call::<worker::Outcome<worker::Choices>>(
@@ -15870,18 +15877,22 @@ fn anl_lnx_03b_routing_descriptions_catalog_lookup_and_svg_gradient() {
     };
     use i18n::{Key, Locale, LocaleGuard, text};
     use settings::model::{
-        EngineDraft, EnginePreset, RouteProfileDraft, RoutingSection, SettingsSubmission,
-        SettingsTab, WorkspaceDraft, WorkspacesDraft, cached_models_for_engine,
+        EngineDraft, RouteProfileDraft, RoutingSection, SettingsSubmission, SettingsTab,
+        WorkspaceDraft, WorkspacesDraft, cached_models_for_engine,
         cached_thought_levels_for_engine, classify_catalog_probe_error, classify_host_save_error,
     };
     use std::collections::BTreeMap;
 
     // 1. Built-in 6 profiles display localized defaults, custom overrides win, and newline normalization works.
     let mut seq = 1u64;
-    let engines = vec![EngineDraft::from_preset(
+    let agy_preset = anulus_core::protocol_agent_presets()
+        .iter()
+        .find(|p| p.id == "agy")
+        .unwrap();
+    let engines = vec![EngineDraft::from_protocol_preset(
         1,
         "alpha".into(),
-        EnginePreset::Agy,
+        agy_preset,
     )];
     let mut raw_profiles = Profiles::new();
     raw_profiles.insert(
@@ -16245,7 +16256,7 @@ fn anl_lnx_03b_tools_catalog_passive_cache_unsaved_guard_nonblocking_probe_and_f
     };
     use gtk4::prelude::*;
     use i18n::{Key, text};
-    use settings::{SettingsTestHandle, model::EnginePreset};
+    use settings::SettingsTestHandle;
     use std::{
         cell::Cell,
         fs,
@@ -16429,7 +16440,7 @@ general = [{{ engine = "sloweng" }}]
         // 2. Unsaved new draft AND renamed persisted draft show inline hint & send ZERO probe RPC.
         {
             let ctrl = handle.controller().unwrap();
-            ctrl.add_preset(EnginePreset::Custom);
+            ctrl.add_custom_engine();
             ctrl.probe_selected_engine_catalog();
             assert!(ctrl.catalog_error_visible());
             assert_eq!(
@@ -17549,7 +17560,7 @@ fn anl_lnx_03b_v2_unsaved_or_colliding_draft_probe_guard_and_isolation() {
         AnulusHost, Config, EngineCatalogEntry, agent::ModelOption, orchestrator::HostOptions,
     };
     use i18n::{Key, text};
-    use settings::{SettingsTestHandle, model::EnginePreset};
+    use settings::SettingsTestHandle;
     use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc, time::Duration};
 
     run_on_test_gtk(|| {
@@ -17727,7 +17738,7 @@ general = [{{ engine = "acp-mock" }}]
             ctrl.dismiss_selected_catalog_error();
 
             // 2. Brand-new draft named `acp-mock`: zero RPC, no cache borrowing, no error pollution.
-            ctrl.add_preset(EnginePreset::Custom);
+            ctrl.add_custom_engine();
             let new_key = ctrl.find_key_by_id("custom").unwrap();
             ctrl.set_id_text("acp-mock");
             assert_eq!(
@@ -20414,7 +20425,7 @@ code = [{{ engine = "eng-a" }}]
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let cfg_clone = config_path.clone();
         let home_clone = home.clone();
         worker.call::<worker::Outcome<worker::Choices>>(
@@ -20471,13 +20482,15 @@ code = [{{ engine = "eng-a" }}]
         assert!(texts.iter().any(|t| t == text(Key::StatsRoleL3)));
         assert!(texts.iter().any(|t| t == text(Key::StatsRoleVerify)));
 
-        // Module 2: Usage (2 charts: Trend VerticalBar + Breakdown HorizontalBar)
+        // Module 2: Usage (3 charts: Trend VerticalBar + Token Share Donut + Run Share Donut)
         ctrl.select_section(StatsSection::Usage);
         pump_gtk_for(std::time::Duration::from_millis(20));
-        assert_eq!(ctrl.chart_count(), 2);
+        assert_eq!(ctrl.chart_count(), 3);
+        assert_eq!(ctrl.donut_count(), 2);
         ctrl.set_trend_metric(StatsTrendMetric::Cost);
         pump_gtk_for(std::time::Duration::from_millis(15));
-        assert_eq!(ctrl.chart_count(), 2);
+        assert_eq!(ctrl.chart_count(), 3);
+        assert_eq!(ctrl.donut_count(), 2);
         for tab in BreakdownTab::ALL {
             ctrl.set_breakdown_tab(tab);
             pump_gtk_for(std::time::Duration::from_millis(10));
@@ -20690,7 +20703,7 @@ general = [{ engine = "eng-a" }]
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let cfg_clone = config_path.clone();
         let home_clone = home.clone();
         worker.call::<worker::Outcome<worker::Choices>>(
@@ -20896,7 +20909,7 @@ code = [{ engine = "eng-a" }]
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let cfg_clone = config_path.clone();
         let home_clone = home.clone();
         worker.call::<worker::Outcome<worker::Choices>>(
@@ -21135,7 +21148,7 @@ code = [{ engine = "acp-mock" }]
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let cfg_clone = config_path.clone();
         let home_clone = home.clone();
         worker.call::<worker::Outcome<worker::Choices>>(
@@ -21645,7 +21658,7 @@ fn anl_lnx_08_xvfb_header_filters_kpis_and_role_share() {
     use anulus_core::ledger::Timestamp;
     use gtk4::{gdk, glib::translate::IntoGlib};
     use stats::{StatsSection, StatsTestHandle};
-    use std::{cell::Cell, fs, time::Duration};
+    use std::{fs, time::Duration};
 
     run_on_test_gtk(|| {
         let _locale = i18n::LocaleGuard::enter(i18n::Locale::En);
@@ -21700,7 +21713,7 @@ general = [{ engine = "local" }]
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let home = root.path().to_owned();
         worker.call::<worker::Outcome<worker::Choices>>(move |state| state.start(config, &home), {
             let started = started.clone();
@@ -22086,7 +22099,7 @@ code = [{ engine = "eng-a" }]
         .unwrap();
 
         let worker = worker::Worker::new();
-        let started = Rc::new(Cell::new(false));
+        let started = Rc::new(std::cell::Cell::new(false));
         let cfg_clone = config_path.clone();
         let home_clone = home.clone();
         worker.call::<worker::Outcome<worker::Choices>>(
@@ -23275,4 +23288,715 @@ general = [{ engine = "eng-a" }]
         let _ = client_conn.close_sync(gio::Cancellable::NONE);
         let _ = tray_conn.close_sync(gio::Cancellable::NONE);
     });
+}
+
+#[test]
+fn anl_lnx_12_presets_connection_probe_and_auth_required() {
+    use anulus_core::agent::{
+        Adapter, AgentServerInfo, Capabilities, ErrorCode, ProbeOutcome, RuntimeError,
+    };
+    use chat::errors::{localize_host_error, localize_runtime_error};
+    use i18n::{Key, Locale, LocaleGuard, text};
+    use settings::{
+        SettingsTestHandle,
+        model::{
+            ConnectionProbeState, ConnectionProbeSuccess, EngineDraft,
+            classify_catalog_probe_error, classify_connection_probe_error,
+            validate_draft_for_connection_probe,
+        },
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Single-source 13 presets and draft constructors.
+    let presets = anulus_core::protocol_agent_presets();
+    assert_eq!(presets.len(), 13);
+    for preset in presets {
+        let draft = EngineDraft::from_protocol_preset(1, preset.id.into(), preset);
+        assert_eq!(draft.program, preset.command);
+        assert_eq!(draft.protocol, preset.protocol);
+        assert_eq!(draft.base.adapter, Some(preset.adapter));
+    }
+    let custom = EngineDraft::from_custom(2, "custom".into());
+    assert!(custom.program.is_empty());
+    assert_eq!(custom.protocol, anulus_core::ProtocolKind::Acp);
+
+    // 2. auth_required and active-workspace reload localization in both locales.
+    {
+        let _zh = LocaleGuard::enter(Locale::ZhHans);
+        let rt_err = RuntimeError::new(ErrorCode::ProtocolError, "auth_required");
+        let loc_rt = localize_runtime_error(&rt_err);
+        assert_eq!(
+            loc_rt.message,
+            "需要登录认证，请先在该命令行工具中完成登录。"
+        );
+        assert!(!loc_rt.retryable);
+        let loc_host = localize_host_error("ACP init failed: auth_required");
+        assert_eq!(
+            loc_host.message,
+            "需要登录认证，请先在该命令行工具中完成登录。"
+        );
+        assert!(!loc_host.retryable);
+        let loc_reload = localize_host_error(
+            "workspace daily has an active session, job, or directory lock and cannot be changed",
+        );
+        assert_eq!(
+            loc_reload.message,
+            "存在运行中的会话、任务或目录锁，无法修改对应工作区。"
+        );
+        assert!(!loc_reload.retryable);
+        assert_eq!(
+            classify_catalog_probe_error("auth_required"),
+            Key::ChatErrAuthRequired
+        );
+        assert_eq!(
+            classify_connection_probe_error("auth_required"),
+            Key::ChatErrAuthRequired
+        );
+    }
+    {
+        let _en = LocaleGuard::enter(Locale::En);
+        let rt_err = RuntimeError::new(ErrorCode::ProtocolError, "auth_required");
+        let loc_rt = localize_runtime_error(&rt_err);
+        assert_eq!(
+            loc_rt.message,
+            "Authentication required. Sign in with this CLI tool first."
+        );
+        assert!(!loc_rt.retryable);
+        let loc_reload = localize_host_error(
+            "workspace daily has an active session, job, or directory lock and cannot be changed",
+        );
+        assert_eq!(
+            loc_reload.message,
+            "Cannot modify a workspace that has an active session, job, or directory lock."
+        );
+    }
+
+    // 3. ConnectionProbeSuccess server fallback & true-only capability pills.
+    let outcome = ProbeOutcome {
+        adapter: Adapter::Codex,
+        server: AgentServerInfo {
+            name: None,
+            version: Some("1.2.3".into()),
+            title: None,
+        },
+        capabilities: Capabilities {
+            load_session: false,
+            resume_session: true,
+            close_session: false,
+            mcp_stdio: true,
+            mcp_http: false,
+            mcp_sse: false,
+            interactive_approval: false,
+            read_only: true,
+        },
+        auth_methods: Vec::new(),
+    };
+    let success = ConnectionProbeSuccess::from_outcome(&outcome);
+    assert_eq!(success.server_label, "Codex 1.2.3");
+    assert_eq!(
+        success.capability_keys,
+        vec![
+            Key::SettingsConnectionCapResume,
+            Key::SettingsConnectionCapMcp,
+            Key::SettingsConnectionCapReadOnly,
+        ]
+    );
+
+    // 4. Draft validation rejects invalid draft and invalid proxy TOML before spawning.
+    let bad_draft = EngineDraft::from_custom(3, "bad".into());
+    assert!(validate_draft_for_connection_probe(&bad_draft, "").is_err());
+    let valid_draft = EngineDraft::from_protocol_preset(4, "codex".into(), &presets[2]);
+    assert!(validate_draft_for_connection_probe(&valid_draft, "strict_direct = [").is_err());
+
+    // 5. Real GTK settings test: zero passive probes, explicit unsaved draft test,
+    // auth_required error, secret redaction, edit invalidation, cancel.
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let _zh = LocaleGuard::enter(Locale::ZhHans);
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let root_dir = temp.path().join("root");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(root_dir.join("runs")).unwrap();
+        let probe_log = temp.path().join("probe.log");
+        let mock_script = temp.path().join("conn_probe_mock.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+log_path = os.environ.get("PROBE_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write("call\n")
+mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        if mode == "auth":
+            secret = os.environ.get("TEST_SECRET_KEY", "")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": f"auth_required {secret}"}}) + "\n")
+            sys.stdout.flush()
+            break
+        if mode == "slow":
+            time.sleep(5)
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp", "title": "Mock Agent", "version": "2.0"},
+                "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"stdio": True}},
+            }
+        }) + "\n")
+        sys.stdout.flush()
+"#;
+        std::fs::write(&mock_script, script).unwrap();
+        std::fs::set_permissions(&mock_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "root"
+
+[engines.alpha]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+"#,
+        )
+        .unwrap();
+        let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+        let runtime_settings = cfg.runtime_settings();
+        let workspaces = cfg.configured_workspaces().clone();
+        let engines = cfg.engines.clone();
+        let profiles = cfg.profiles.clone();
+        let options = anulus_core::orchestrator::HostOptions::new(
+            "test-host",
+            temp.path().join("anulus-cli"),
+            temp.path().join("skills"),
+        );
+        let host = std::sync::Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
+        let worker = worker::Worker::new();
+        let seed_host = host.clone();
+        let seed_cfg = config_path.clone();
+        worker.post(move |state| {
+            state.host = Some(seed_host);
+            state.config_path = seed_cfg;
+        });
+        let parent = gtk4::Window::new();
+        let handle = SettingsTestHandle::open_full_with_host(
+            &parent,
+            worker,
+            home,
+            config_path,
+            runtime_settings,
+            workspaces,
+            engines,
+            profiles,
+            |_| {},
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(60));
+        let ctrl = handle.controller().unwrap();
+        ctrl.set_visible_page("tools");
+        ctrl.add_custom_engine();
+        ctrl.set_id_text("unsaved-probe");
+        ctrl.set_command_text(mock_script.to_str().unwrap());
+        ctrl.set_args_text("ok");
+        ctrl.set_env_add_text(&format!("PROBE_LOG={}", probe_log.display()));
+        pump_gtk_for(std::time::Duration::from_millis(60));
+        assert!(
+            !probe_log.exists(),
+            "passive settings actions must never run probe"
+        );
+
+        // Explicit Test Connection on unsaved draft succeeds.
+        ctrl.test_selected_connection();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            matches!(
+                ctrl.conn_probe_state_for_selected(),
+                ConnectionProbeState::Succeeded(_)
+            )
+        });
+        match ctrl.conn_probe_state_for_selected() {
+            ConnectionProbeState::Succeeded(s) => {
+                assert_eq!(s.server_label, "Mock Agent 2.0");
+                assert!(
+                    s.capability_keys
+                        .contains(&Key::SettingsConnectionCapResume)
+                );
+                assert!(s.capability_keys.contains(&Key::SettingsConnectionCapMcp));
+            }
+            other => panic!("expected Succeeded, got {other:?}"),
+        }
+        assert!(ctrl.conn_result_visible() && ctrl.conn_result_is_ok());
+
+        // Editing args invalidates result back to Idle.
+        ctrl.set_args_text("auth");
+        assert_eq!(
+            ctrl.conn_probe_state_for_selected(),
+            ConnectionProbeState::Idle
+        );
+        assert!(!ctrl.conn_result_visible());
+
+        // auth_required localizes and redacts draft env secret.
+        let secret = "SECRET-TOKEN-999999";
+        ctrl.set_env_add_text(&format!(
+            "PROBE_LOG={}\nTEST_SECRET_KEY={secret}",
+            probe_log.display()
+        ));
+        ctrl.test_selected_connection();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            matches!(
+                ctrl.conn_probe_state_for_selected(),
+                ConnectionProbeState::Failed(_, _)
+            )
+        });
+        match ctrl.conn_probe_state_for_selected() {
+            ConnectionProbeState::Failed(key, detail) => {
+                assert_eq!(key, Key::ChatErrAuthRequired);
+                assert!(
+                    !detail.contains(secret),
+                    "secret leaked in detail: {detail}"
+                );
+            }
+            other => panic!("expected Failed(auth_required), got {other:?}"),
+        }
+
+        // Invalid draft fails inline with zero extra script invocation.
+        let calls_before = std::fs::read_to_string(&probe_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        ctrl.set_command_text("");
+        ctrl.test_selected_connection();
+        match ctrl.conn_probe_state_for_selected() {
+            ConnectionProbeState::Failed(key, _) => {
+                assert_eq!(key, Key::SettingsEngineCommandError);
+            }
+            other => panic!("expected inline invalid draft error, got {other:?}"),
+        }
+        let calls_after = std::fs::read_to_string(&probe_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(calls_after, calls_before);
+
+        // Cancel interrupts slow probe cleanly.
+        ctrl.set_command_text(mock_script.to_str().unwrap());
+        ctrl.set_args_text("slow");
+        ctrl.test_selected_connection();
+        assert_eq!(
+            ctrl.conn_probe_state_for_selected(),
+            ConnectionProbeState::Probing
+        );
+        assert!(ctrl.conn_cancel_visible());
+        ctrl.cancel_selected_connection_test();
+        assert!(matches!(
+            ctrl.conn_probe_state_for_selected(),
+            ConnectionProbeState::Failed(Key::SettingsConnectionCancelled, _)
+        ));
+        assert!(!ctrl.conn_cancel_visible());
+        assert_eq!(text(Key::SettingsConnectionCancelled), "已取消连接测试");
+
+        handle.window().unwrap().close();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_12_stats_kpi_and_usage_dual_donuts() {
+    use anulus_core::{
+        EventKind, Role,
+        guardrails::BriefVersion,
+        ledger::{Timestamp, Usage},
+        stats::{FamilyStats, Metrics, ModelStats, Run, TokenTotals},
+    };
+    use i18n::{Key, Locale, LocaleGuard, text};
+    use stats::{BreakdownTab, StatsSection, StatsTestHandle};
+
+    fn metrics_with(runs: usize, input: u128, output: u128, cost: f64) -> Metrics {
+        let mut m = Metrics {
+            total_runs: runs,
+            tokens: TokenTotals {
+                input,
+                output,
+                ..TokenTotals::default()
+            },
+            ..Metrics::default()
+        };
+        if cost > 0.0 {
+            m.cost.actual_usd = cost;
+            m.cost.actual_samples = runs;
+        }
+        m
+    }
+
+    let ts = Timestamp::parse_from_rfc3339("2026-12-20T10:00:00Z").unwrap();
+    let bv: BriefVersion = "v1".parse().unwrap();
+    let mk_run =
+        |id: &str, event: EventKind, role: Role, profile: Option<&str>, cost: Option<f64>| Run {
+            ts,
+            event_id: id.into(),
+            host: "h1".into(),
+            workspace: "daily".into(),
+            task_id: id.into(),
+            job_id: Some(format!("j-{id}")),
+            brief_version: Some(bv),
+            latest_event: event,
+            role,
+            engine: Some("e1".into()),
+            model: Some("m1".into()),
+            model_family: Some("f1".into()),
+            profile: profile.map(str::to_owned),
+            reason_code: None,
+            duration_sec: Some(10),
+            usage: Some(Usage {
+                input_tokens: Some(1000),
+                output_tokens: Some(500),
+                cost_usd: cost,
+                ..Usage::default()
+            }),
+            summary: None,
+        };
+
+    let runs = vec![
+        mk_run(
+            "l3-ok",
+            EventKind::Delivered,
+            Role::L3,
+            Some("code"),
+            Some(0.1),
+        ),
+        mk_run(
+            "l3-fail",
+            EventKind::Failed,
+            Role::L3,
+            Some("code"),
+            Some(0.1),
+        ),
+        mk_run(
+            "verify-ok",
+            EventKind::VerifyPassed,
+            Role::Verify,
+            Some("verify_cross"),
+            Some(0.1),
+        ),
+        mk_run(
+            "manual",
+            EventKind::InteractiveTurn,
+            Role::L2Interactive,
+            None,
+            Some(0.1),
+        ),
+    ];
+    let fallback = Metrics {
+        total_runs: 99,
+        deliveries: 50,
+        failures: 10,
+        ..Metrics::default()
+    };
+    let exec = stats_analytics::l3_execution_summary(&runs, &fallback);
+    assert_eq!(exec.total_count, 2);
+    assert_eq!(exec.delivered_count, 1);
+    assert_eq!(exec.failed_count, 1);
+    let fb_exec = stats_analytics::l3_execution_summary(&[], &fallback);
+    assert_eq!(fb_exec.total_count, 99);
+    assert!(stats_analytics::has_unrouted_interactive_runs(&runs));
+
+    // Top 5 + Other share conservation for both Token & Run donuts.
+    let token_items: Vec<(String, String, u128)> = (1..=7)
+        .map(|i| (format!("g{i}"), format!("G{i}"), (i as u128) * 100))
+        .collect();
+    let t_slices = stats_analytics::breakdown_donut_slices(&token_items, 5, "Other");
+    assert_eq!(t_slices.len(), 6);
+    assert_eq!(t_slices[0].id, "g7");
+    assert!(t_slices[5].is_other);
+    let t_sum: f64 = t_slices.iter().map(|s| s.share).sum();
+    assert!((t_sum - 1.0).abs() < 1e-9);
+
+    let run_items: Vec<(String, String, usize, u128)> = (1..=7)
+        .map(|i| (format!("g{i}"), format!("G{i}"), i, (i as u128) * 100))
+        .collect();
+    let r_slices = stats_analytics::breakdown_run_donut_slices(&run_items, 5, "Other");
+    assert_eq!(r_slices.len(), 6);
+    assert_eq!(r_slices[0].id, "g7");
+    assert!(r_slices[5].is_other);
+    let r_sum: f64 = r_slices.iter().map(|s| s.share).sum();
+    assert!((r_sum - 1.0).abs() < 1e-9);
+
+    // Sorting families (including nested sub-models), models, and groups descending by tokens.
+    let fam_a = FamilyStats {
+        name: "alpha".into(),
+        metrics: metrics_with(1, 100, 0, 0.1),
+        models: vec![
+            ModelStats {
+                name: Some("small".into()),
+                metrics: metrics_with(1, 20, 0, 0.01),
+                is_trial: false,
+            },
+            ModelStats {
+                name: Some("big".into()),
+                metrics: metrics_with(1, 80, 0, 0.09),
+                is_trial: false,
+            },
+        ],
+    };
+    let fam_b = FamilyStats {
+        name: "beta".into(),
+        metrics: metrics_with(1, 500, 0, 0.5),
+        models: Vec::new(),
+    };
+    let sorted_fams = stats_analytics::sorted_breakdown_families(&[fam_a, fam_b]);
+    assert_eq!(sorted_fams[0].name, "beta");
+    assert_eq!(sorted_fams[1].models[0].name.as_deref(), Some("big"));
+
+    // GTK integration check: Overview KPI, Usage dual donuts with matching tones,
+    // no ProgressBar in Usage breakdown table, Interactive label for unrouted profile.
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let _zh = LocaleGuard::enter(Locale::ZhHans);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("root/runs")).unwrap();
+        let events = [
+            serde_json::json!({
+                "ts": "2026-12-20T10:00:00Z", "event_id": "e1", "host": "h1",
+                "task_id": "T1", "job_id": "j1", "event": "delivered", "role": "L3",
+                "engine": "eng-a", "model": "m1", "model_family": "f1", "profile": "code",
+                "duration_sec": 10,
+                "usage": {"input_tokens": 2000, "cache_read_tokens": 2000, "output_tokens": 500, "cost_usd": 0.35}
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T10:05:00Z", "event_id": "e2", "host": "h1",
+                "task_id": "T2", "job_id": "j2", "event": "failed", "role": "L3",
+                "engine": "eng-a", "model": "m1", "model_family": "f1", "profile": "code",
+                "duration_sec": 5,
+                "usage": {"input_tokens": 500, "output_tokens": 100, "cost_usd": 0.05}
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T10:10:00Z", "event_id": "e3", "host": "h1",
+                "task_id": "T1", "job_id": "j1-v", "parent_job_id": "j1", "event": "verify_passed", "role": "VERIFY",
+                "engine": "eng-a", "model": "m2", "model_family": "f2", "profile": "verify_cross",
+                "duration_sec": 8,
+                "usage": {"input_tokens": 400, "output_tokens": 100, "cost_usd": 0.02}
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T10:15:00Z", "event_id": "e4", "host": "h1",
+                "task_id": "s1", "event": "interactive_turn", "role": "L2_INTERACTIVE",
+                "engine": "eng-a", "model": "m1", "model_family": "f1",
+                "duration_sec": 6,
+                "usage": {"input_tokens": 200, "output_tokens": 50, "cost_usd": 0.01}
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T10:16:00Z", "event_id": "e5", "host": "h1",
+                "task_id": "s2", "event": "interactive_turn", "role": "L2_INTERACTIVE",
+                "engine": "eng-a", "model": "m1", "model_family": "f1",
+                "duration_sec": 6,
+                "usage": {"input_tokens": 200, "output_tokens": 50, "cost_usd": 0.01}
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T10:17:00Z", "event_id": "e6", "host": "h1",
+                "task_id": "s3", "event": "interactive_turn", "role": "L2_INTERACTIVE",
+                "engine": "eng-a", "model": "m1", "model_family": "f1",
+                "duration_sec": 6,
+                "usage": {"input_tokens": 200, "output_tokens": 50, "cost_usd": 0.01}
+            }),
+        ];
+        std::fs::write(
+            home.join("root/runs/all.jsonl"),
+            events.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "home/root"
+
+[engines.eng-a]
+program = "/bin/sh"
+protocol = "acp"
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(std::cell::Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let handle = StatsTestHandle::open_with_options(
+            worker,
+            vec!["daily".into()],
+            StatsSection::Overview,
+            now_secs,
+            Some(glib::TimeZone::utc()),
+            |_| {},
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+        });
+        let ctrl = handle.controller().unwrap();
+        let mut labels = Vec::new();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let ov_texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(ov_texts.iter().any(|t| t == text(Key::StatsKpiExecutions)));
+        assert!(ov_texts.iter().any(|t| t == "交付 1 · 失败 1"));
+        assert!(ov_texts.iter().any(|t| t == "通过 1 · 返工 0"));
+        assert!(ov_texts.iter().any(|t| t.starts_with("缓存命中 ")));
+        assert!(
+            ov_texts
+                .iter()
+                .any(|t| t.starts_with("均 $") && t.ends_with("/M"))
+        );
+
+        ctrl.select_section(StatsSection::Usage);
+        ctrl.set_breakdown_tab(BreakdownTab::Profile);
+        pump_gtk_for(std::time::Duration::from_millis(25));
+        assert_eq!(ctrl.donut_count(), 2);
+        let tones = ctrl.donut_tones_list();
+        assert_eq!(tones.len(), 2);
+        // Token donut includes all positive-token groups: [code (Accent), interactive (Success), verify_cross (Amber)].
+        // Run donut filters `total_runs > 0` (InteractiveTurn is excluded from `metrics.total_runs` by core):
+        // [code (Accent), verify_cross (Amber)] — same group keeps the exact same tone!
+        assert_eq!(
+            tones[0],
+            vec![
+                stats_charts::ChartTone::Accent,
+                stats_charts::ChartTone::Success,
+                stats_charts::ChartTone::Amber,
+            ]
+        );
+        assert_eq!(
+            tones[1],
+            vec![
+                stats_charts::ChartTone::Accent,
+                stats_charts::ChartTone::Amber,
+            ]
+        );
+
+        labels.clear();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let u_texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
+        assert!(
+            u_texts
+                .iter()
+                .any(|t| t == text(Key::StatsTokenShareColumn))
+        );
+        assert!(u_texts.iter().any(|t| t == text(Key::StatsRunShareTitle)));
+        assert!(
+            u_texts
+                .iter()
+                .any(|t| t == text(Key::StatsInteractiveLabel))
+        );
+        // Ensure zero gtk4::ProgressBar widgets remain in the Usage breakdown page.
+        fn count_progress_bars(w: &gtk4::Widget) -> usize {
+            let mut n = usize::from(w.is::<gtk4::ProgressBar>());
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                n += count_progress_bars(&c);
+                child = c.next_sibling();
+            }
+            n
+        }
+        assert_eq!(count_progress_bars(ctrl.page_widget().upcast_ref()), 0);
+        // Verify row order: `code` (5.1K) precedes `手动交互` (750).
+        let pos_code = u_texts.iter().rposition(|t| t == "code").unwrap();
+        let pos_inter = u_texts
+            .iter()
+            .rposition(|t| t == text(Key::StatsInteractiveLabel))
+            .unwrap();
+        assert!(pos_code < pos_inter, "expected code before interactive row");
+        handle.window().unwrap().close();
+        pump_gtk_for(std::time::Duration::from_millis(25));
+    });
+}
+
+#[test]
+fn anl_lnx_12_in_place_config_hot_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let root_dir = temp.path().join("root");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(root_dir.join("runs")).unwrap();
+    let config_path = temp.path().join("config.toml");
+    let initial = r#"
+[level1]
+id = "daily"
+path = "root"
+
+[engines.alpha]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "alpha" }]
+"#;
+    std::fs::write(&config_path, initial).unwrap();
+    let mut backend = worker::Backend::empty();
+    let initial_choices = backend.start(config_path.clone(), &home).unwrap();
+    assert_eq!(initial_choices.engines, vec!["alpha"]);
+    let host_before = backend.host_arc().unwrap();
+
+    // Valid reload updates engines & profiles in place without replacing AnulusHost.
+    let updated = r#"
+[level1]
+id = "daily"
+path = "root"
+
+[engines.alpha]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[engines.beta]
+program = "/bin/sh"
+protocol = "codex"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "beta" }]
+"#;
+    std::fs::write(&config_path, updated).unwrap();
+    let next_choices = backend.reload_config().unwrap();
+    assert_eq!(next_choices.engines, vec!["alpha", "beta"]);
+    assert!(std::sync::Arc::ptr_eq(
+        &host_before,
+        &backend.host_arc().unwrap()
+    ));
+    assert!(host_before.configured_engines().contains_key("beta"));
+
+    // Invalid TOML syntax fails cleanly and preserves previous live config.
+    std::fs::write(&config_path, "[level1\ninvalid").unwrap();
+    assert!(backend.reload_config().is_err());
+    assert!(host_before.configured_engines().contains_key("beta"));
 }

@@ -4,7 +4,7 @@
 use anulus_core::{
     EventKind, ReasonCode, StatsReport,
     ledger::Timestamp,
-    stats::{CostTotals, Run, TokenTotals},
+    stats::{CostTotals, FamilyStats, GroupStats, Metrics, ModelStats, Run, TokenTotals},
 };
 use gtk4::glib;
 use std::collections::{BTreeMap, BTreeSet};
@@ -249,6 +249,256 @@ pub fn median(values: &[f64]) -> Option<f64> {
     } else {
         Some(valid[mid])
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatsExecutionSummary {
+    pub total_count: usize,
+    pub delivered_count: usize,
+    pub failed_count: usize,
+}
+
+/// L3 execution counts excluding interactive turns and VERIFY runs.
+/// Falls back to `fallback` metrics only when `runs` is empty and `fallback.total_runs > 0`.
+pub fn l3_execution_summary(runs: &[Run], fallback: &Metrics) -> StatsExecutionSummary {
+    if runs.is_empty() && fallback.total_runs > 0 {
+        return StatsExecutionSummary {
+            total_count: fallback.total_runs,
+            delivered_count: fallback.deliveries,
+            failed_count: fallback.failures,
+        };
+    }
+    let mut total_count = 0usize;
+    let mut delivered_count = 0usize;
+    let mut failed_count = 0usize;
+    for run in runs {
+        if role_kind_for_run(run) != StatsRoleKind::L3
+            || run.latest_event == EventKind::InteractiveTurn
+        {
+            continue;
+        }
+        total_count += 1;
+        match run.latest_event {
+            EventKind::Delivered => delivered_count += 1,
+            EventKind::Failed | EventKind::Aborted | EventKind::ExternalBlocked => {
+                failed_count += 1;
+            }
+            _ => {}
+        }
+    }
+    StatsExecutionSummary {
+        total_count,
+        delivered_count,
+        failed_count,
+    }
+}
+
+/// Returns true when at least one `InteractiveTurn` has no assigned routing profile.
+pub fn has_unrouted_interactive_runs(runs: &[Run]) -> bool {
+    runs.iter().any(|run| {
+        run.latest_event == EventKind::InteractiveTurn
+            && run
+                .profile
+                .as_deref()
+                .is_none_or(|profile| profile.trim().is_empty())
+    })
+}
+
+fn totals_sum(tokens: &TokenTotals) -> u128 {
+    tokens
+        .input
+        .saturating_add(tokens.cache_read)
+        .saturating_add(tokens.cache_write)
+        .saturating_add(tokens.output)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatsBreakdownSlice {
+    pub id: String,
+    pub label: String,
+    pub tokens: u128,
+    pub share: f64,
+    pub is_other: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatsBreakdownRunSlice {
+    pub id: String,
+    pub label: String,
+    pub runs: usize,
+    pub share: f64,
+    pub is_other: bool,
+}
+
+pub fn breakdown_donut_slices(
+    items: &[(String, String, u128)],
+    max_primary_slices: usize,
+    other_label: &str,
+) -> Vec<StatsBreakdownSlice> {
+    let mut positive: Vec<&(String, String, u128)> =
+        items.iter().filter(|(_, _, tokens)| *tokens > 0).collect();
+    positive.sort_by(|lhs, rhs| rhs.2.cmp(&lhs.2).then_with(|| lhs.0.cmp(&rhs.0)));
+    let total_tokens: u128 = positive
+        .iter()
+        .fold(0u128, |acc, (_, _, tokens)| acc.saturating_add(*tokens));
+    if positive.is_empty() || total_tokens == 0 {
+        return Vec::new();
+    }
+    let total_f = total_tokens as f64;
+    let limit = max_primary_slices.max(1);
+    if positive.len() > limit {
+        let mut out: Vec<StatsBreakdownSlice> = positive[..limit]
+            .iter()
+            .map(|(id, label, tokens)| StatsBreakdownSlice {
+                id: id.clone(),
+                label: label.clone(),
+                tokens: *tokens,
+                share: *tokens as f64 / total_f,
+                is_other: false,
+            })
+            .collect();
+        let other_tokens: u128 = positive[limit..]
+            .iter()
+            .fold(0u128, |acc, (_, _, tokens)| acc.saturating_add(*tokens));
+        out.push(StatsBreakdownSlice {
+            id: "breakdown-other".to_owned(),
+            label: other_label.to_owned(),
+            tokens: other_tokens,
+            share: other_tokens as f64 / total_f,
+            is_other: true,
+        });
+        out
+    } else {
+        positive
+            .into_iter()
+            .map(|(id, label, tokens)| StatsBreakdownSlice {
+                id: id.clone(),
+                label: label.clone(),
+                tokens: *tokens,
+                share: *tokens as f64 / total_f,
+                is_other: false,
+            })
+            .collect()
+    }
+}
+
+pub fn breakdown_run_donut_slices(
+    items: &[(String, String, usize, u128)],
+    max_primary_slices: usize,
+    other_label: &str,
+) -> Vec<StatsBreakdownRunSlice> {
+    let mut positive: Vec<&(String, String, usize, u128)> =
+        items.iter().filter(|(_, _, runs, _)| *runs > 0).collect();
+    positive.sort_by(|lhs, rhs| {
+        rhs.2
+            .cmp(&lhs.2)
+            .then_with(|| rhs.3.cmp(&lhs.3))
+            .then_with(|| lhs.0.cmp(&rhs.0))
+    });
+    let total_runs: usize = positive.iter().map(|(_, _, runs, _)| *runs).sum();
+    if positive.is_empty() || total_runs == 0 {
+        return Vec::new();
+    }
+    let total_f = total_runs as f64;
+    let limit = max_primary_slices.max(1);
+    if positive.len() > limit {
+        let mut out: Vec<StatsBreakdownRunSlice> = positive[..limit]
+            .iter()
+            .map(|(id, label, runs, _)| StatsBreakdownRunSlice {
+                id: id.clone(),
+                label: label.clone(),
+                runs: *runs,
+                share: *runs as f64 / total_f,
+                is_other: false,
+            })
+            .collect();
+        let other_runs: usize = positive[limit..].iter().map(|(_, _, runs, _)| *runs).sum();
+        out.push(StatsBreakdownRunSlice {
+            id: "breakdown-other".to_owned(),
+            label: other_label.to_owned(),
+            runs: other_runs,
+            share: other_runs as f64 / total_f,
+            is_other: true,
+        });
+        out
+    } else {
+        positive
+            .into_iter()
+            .map(|(id, label, runs, _)| StatsBreakdownRunSlice {
+                id: id.clone(),
+                label: label.clone(),
+                runs: *runs,
+                share: *runs as f64 / total_f,
+                is_other: false,
+            })
+            .collect()
+    }
+}
+
+fn breakdown_cmp(
+    lhs_tokens: u128,
+    lhs_runs: usize,
+    lhs_name: &str,
+    rhs_tokens: u128,
+    rhs_runs: usize,
+    rhs_name: &str,
+) -> std::cmp::Ordering {
+    rhs_tokens
+        .cmp(&lhs_tokens)
+        .then_with(|| rhs_runs.cmp(&lhs_runs))
+        .then_with(|| lhs_name.cmp(rhs_name))
+}
+
+pub fn sorted_breakdown_models(models: &[ModelStats]) -> Vec<ModelStats> {
+    let mut out = models.to_vec();
+    out.sort_by(|lhs, rhs| {
+        breakdown_cmp(
+            totals_sum(&lhs.metrics.tokens),
+            lhs.metrics.total_runs,
+            lhs.name.as_deref().map(str::trim).unwrap_or(""),
+            totals_sum(&rhs.metrics.tokens),
+            rhs.metrics.total_runs,
+            rhs.name.as_deref().map(str::trim).unwrap_or(""),
+        )
+    });
+    out
+}
+
+pub fn sorted_breakdown_families(families: &[FamilyStats]) -> Vec<FamilyStats> {
+    let mut out: Vec<FamilyStats> = families
+        .iter()
+        .map(|family| FamilyStats {
+            name: family.name.clone(),
+            metrics: family.metrics.clone(),
+            models: sorted_breakdown_models(&family.models),
+        })
+        .collect();
+    out.sort_by(|lhs, rhs| {
+        breakdown_cmp(
+            totals_sum(&lhs.metrics.tokens),
+            lhs.metrics.total_runs,
+            lhs.name.trim(),
+            totals_sum(&rhs.metrics.tokens),
+            rhs.metrics.total_runs,
+            rhs.name.trim(),
+        )
+    });
+    out
+}
+
+pub fn sorted_breakdown_groups(groups: &[GroupStats]) -> Vec<GroupStats> {
+    let mut out = groups.to_vec();
+    out.sort_by(|lhs, rhs| {
+        breakdown_cmp(
+            totals_sum(&lhs.metrics.tokens),
+            lhs.metrics.total_runs,
+            lhs.name.as_deref().map(str::trim).unwrap_or(""),
+            totals_sum(&rhs.metrics.tokens),
+            rhs.metrics.total_runs,
+            rhs.name.as_deref().map(str::trim).unwrap_or(""),
+        )
+    });
+    out
 }
 
 // MARK: - 1. Overview: Token Composition, Role Share, Verification Outcomes

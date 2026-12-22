@@ -1683,9 +1683,36 @@ row.settings-route-row.settings-engine-selected {
   background-color: alpha(@accent_bg_color, 0.13);
 }
 
-/* Tool Available Models Catalog Card & Routing Quick Pickers */
+/* Tool Connection Test & Available Models Catalog Card & Routing Quick Pickers */
+.settings-conn-card,
 .settings-catalog-card {
   padding: 0;
+}
+
+.settings-conn-header {
+  padding: 8px 10px 8px 14px;
+}
+
+.settings-conn-result {
+  padding: 8px 14px;
+  font-size: 0.88em;
+}
+
+.settings-conn-result.conn-ok {
+  background-color: alpha(@success_color, 0.08);
+}
+
+.settings-conn-result.conn-ok image {
+  color: @success_color;
+}
+
+.settings-conn-result.conn-warn {
+  background-color: alpha(@warning_color, 0.11);
+}
+
+.settings-conn-server {
+  font-weight: 500;
+  font-size: 0.90em;
 }
 
 .settings-catalog-header {

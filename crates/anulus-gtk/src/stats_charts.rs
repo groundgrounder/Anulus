@@ -64,14 +64,6 @@ pub struct DonutSlice {
 }
 
 #[derive(Clone, Debug)]
-pub struct HorizontalBarItem {
-    pub label: String,
-    pub value: f64,
-    pub annotation: String,
-    pub tone: ChartTone,
-}
-
-#[derive(Clone, Debug)]
 pub struct SegmentedSlice {
     pub fraction: f64,
     pub tone: ChartTone,
@@ -146,11 +138,6 @@ pub enum ChartSpec {
         slices: Vec<DonutSlice>,
         size: i32,
     },
-    HorizontalBars {
-        items: Vec<HorizontalBarItem>,
-        max_value: f64,
-        row_height: i32,
-    },
     SegmentedBar {
         slices: Vec<SegmentedSlice>,
         height: i32,
@@ -205,16 +192,6 @@ mod imp {
                 (ChartSpec::Donut { size, .. }, _) => {
                     let s = (*size).max(48);
                     (s, s)
-                }
-                (ChartSpec::HorizontalBars { .. }, gtk4::Orientation::Horizontal) => (140, 260),
-                (
-                    ChartSpec::HorizontalBars {
-                        items, row_height, ..
-                    },
-                    gtk4::Orientation::Vertical,
-                ) => {
-                    let h = ((items.len() as i32) * (*row_height).max(20) + 8).max(48);
-                    (h, h)
                 }
                 (ChartSpec::SegmentedBar { .. }, gtk4::Orientation::Horizontal) => (120, 240),
                 (ChartSpec::SegmentedBar { height, .. }, gtk4::Orientation::Vertical) => {
@@ -272,22 +249,6 @@ mod imp {
                 ChartSpec::Donut { slices, .. } => {
                     draw_donut(snapshot, w, h, slices, dark);
                 }
-                ChartSpec::HorizontalBars {
-                    items,
-                    max_value,
-                    row_height,
-                } => {
-                    draw_horizontal_bars(
-                        &widget,
-                        snapshot,
-                        w,
-                        h,
-                        items,
-                        *max_value,
-                        *row_height,
-                        dark,
-                    );
-                }
                 ChartSpec::SegmentedBar { slices, .. } => {
                     draw_segmented_bar(snapshot, w, h, slices, dark);
                 }
@@ -328,6 +289,14 @@ impl StatsChartCanvas {
     #[cfg(test)]
     pub(crate) fn is_donut(&self) -> bool {
         matches!(*self.imp().spec.borrow(), ChartSpec::Donut { .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn donut_tones(&self) -> Option<Vec<ChartTone>> {
+        match &*self.imp().spec.borrow() {
+            ChartSpec::Donut { slices, .. } => Some(slices.iter().map(|s| s.tone).collect()),
+            _ => None,
+        }
     }
 }
 
@@ -473,85 +442,6 @@ fn draw_donut(snapshot: &gtk4::Snapshot, w: f64, h: f64, slices: &[DonutSlice], 
         cr.arc(cx, cy, mid_r, a0, a1);
         let _ = cr.stroke();
         start_angle += span;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_horizontal_bars(
-    widget: &StatsChartCanvas,
-    snapshot: &gtk4::Snapshot,
-    w: f64,
-    h: f64,
-    items: &[HorizontalBarItem],
-    max_value: f64,
-    row_height: i32,
-    dark: bool,
-) {
-    if items.is_empty() {
-        return;
-    }
-    let bounds = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
-    let label_col_w = (w * 0.28).clamp(64.0, 128.0);
-    let value_col_w = 54.0_f64.min(w * 0.22);
-    let bar_x = label_col_w + 8.0;
-    let bar_max_w = (w - bar_x - value_col_w - 8.0).max(16.0);
-    let rh = f64::from(row_height.max(20));
-    let bar_h = (rh * 0.44).clamp(8.0, 14.0);
-    let denom = if max_value.is_finite() && max_value > 0.0 {
-        max_value
-    } else {
-        1.0
-    };
-
-    {
-        let cr = snapshot.append_cairo(&bounds);
-        let (tr, tg, tb, ta) = track_rgba(dark);
-        for (idx, item) in items.iter().enumerate() {
-            let cy = 4.0 + (idx as f64 + 0.5) * rh;
-            let by = cy - bar_h / 2.0;
-            cr.set_source_rgba(tr, tg, tb, ta);
-            draw_rounded_rect(&cr, bar_x, by, bar_max_w, bar_h, 4.0);
-            let _ = cr.fill();
-
-            let ratio = if item.value.is_finite() && item.value > 0.0 {
-                (item.value / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            if ratio > 0.0 {
-                let fill_w = (bar_max_w * ratio).max(4.0).min(bar_max_w);
-                let (r, g, b, a) = item.tone.rgba(dark);
-                cr.set_source_rgba(r, g, b, a);
-                draw_rounded_rect(&cr, bar_x, by, fill_w, bar_h, 4.0);
-                let _ = cr.fill();
-            }
-        }
-    }
-
-    let primary = primary_text_rgba(dark);
-    let secondary = secondary_text_rgba(dark);
-    for (idx, item) in items.iter().enumerate() {
-        let cy = 4.0 + (idx as f64 + 0.5) * rh;
-        let lbl = make_layout(
-            widget,
-            &item.label,
-            11.5,
-            pango::Weight::Normal,
-            Some(label_col_w),
-        );
-        let (_, lh) = lbl.pixel_size();
-        draw_text(snapshot, &lbl, 0.0, cy - f64::from(lh) / 2.0, &primary);
-
-        let val = make_layout(
-            widget,
-            &item.annotation,
-            10.5,
-            pango::Weight::Medium,
-            Some(value_col_w),
-        );
-        let (vw, vh) = val.pixel_size();
-        let vx = (w - f64::from(vw)).max(bar_x + bar_max_w + 4.0);
-        draw_text(snapshot, &val, vx, cy - f64::from(vh) / 2.0, &secondary);
     }
 }
 

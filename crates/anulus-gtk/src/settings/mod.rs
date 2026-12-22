@@ -1,6 +1,7 @@
 pub mod model;
 
 use crate::{
+    chat::errors::localize_host_error_with_filter,
     i18n::{Key, text},
     sidebar,
     window::{Window, alert, scroll},
@@ -10,8 +11,8 @@ use crate::{
     },
 };
 use anulus_core::{
-    Config, DiscoveredProtocolAgent, EngineCatalogEntry, ProtocolKind, RuntimeSettings,
-    WorkspacesConfig,
+    DiscoveredProtocolAgent, EngineCatalogEntry, ProtocolAgentPreset, ProtocolKind,
+    RuntimeSettings, WorkspacesConfig,
     agent::{ModelOption, ThoughtLevelOption},
     config::EngineConfig,
     routing::{ProfileDescriptions, Profiles},
@@ -19,22 +20,29 @@ use anulus_core::{
 use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use model::{
-    CommandProbe, ConfigFingerprint, EngineDraft, EnginePreset, ExecutionWorkspaceDraft,
-    PersistedLaunchSnapshot, RouteCandidateDraft, RouteProfileDraft, RoutingSection,
-    SettingsSaveError, SettingsSubmission, SettingsTab, WorkspaceDraft, WorkspacesDraft,
-    abbreviate_home_path, cached_models_for_engine, cached_thought_levels_for_engine,
-    classify_catalog_probe_error, classify_host_save_error, filter_unconfigured_discovered,
+    CommandProbe, ConfigFingerprint, ConnectionProbeState, ConnectionProbeSuccess, EngineDraft,
+    ExecutionWorkspaceDraft, PersistedLaunchSnapshot, RouteCandidateDraft, RouteProfileDraft,
+    RoutingSection, SettingsSaveError, SettingsSubmission, SettingsTab, WorkspaceDraft,
+    WorkspacesDraft, abbreviate_home_path, cached_models_for_engine,
+    cached_thought_levels_for_engine, classify_catalog_probe_error,
+    classify_connection_probe_error, classify_host_save_error, filter_unconfigured_discovered,
     has_id_conflict, permission_option_label, permission_options, probe_command_in_path,
     protocol_label, read_config_fingerprint, suggested_workspace_id_for_dir, unique_engine_id,
-    unique_profile_id, unique_workspace_id,
+    unique_profile_id, unique_workspace_id, validate_draft_for_connection_probe,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
+
+const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct SettingsSnapshot {
     runtime: RuntimeSettings,
@@ -45,6 +53,8 @@ struct SettingsSnapshot {
     engine_catalog: Vec<EngineCatalogEntry>,
     config_path: PathBuf,
     fingerprint: Option<ConfigFingerprint>,
+    reloaded_choices: Option<Choices>,
+    reload_error: Option<String>,
 }
 
 type SaveCallback = Box<
@@ -65,10 +75,29 @@ pub fn open(window: &Rc<Window>) {
     let home = window.home_dir().to_path_buf();
     window.worker.call::<Outcome<SettingsSnapshot>>(
         |state| {
-            let host = state.host()?;
             let config_path = state.config_path.clone();
-            let fingerprint = (!config_path.as_os_str().is_empty())
+            let current_fp = (!config_path.as_os_str().is_empty())
                 .then(|| read_config_fingerprint(&config_path));
+            let mut reloaded_choices = None;
+            let mut reload_error = None;
+            if let (Some(prev), Some(curr)) =
+                (state.config_fingerprint.as_ref(), current_fp.as_ref())
+                && prev != curr
+            {
+                match state.reload_config() {
+                    Ok(choices) => {
+                        reloaded_choices = Some(choices);
+                    }
+                    Err(error) => {
+                        reload_error = Some(error);
+                    }
+                }
+            }
+            let host = state.host()?;
+            let fingerprint = state
+                .config_fingerprint
+                .clone()
+                .or_else(|| current_fp.filter(|_| reload_error.is_none()));
             Ok(SettingsSnapshot {
                 runtime: host.runtime_settings(),
                 workspaces: host.configured_workspaces(),
@@ -78,6 +107,8 @@ pub fn open(window: &Rc<Window>) {
                 engine_catalog: state.cached_engine_catalog(),
                 config_path,
                 fingerprint,
+                reloaded_choices,
+                reload_error,
             })
         },
         glib::clone!(
@@ -89,17 +120,20 @@ pub fn open(window: &Rc<Window>) {
                     return;
                 }
                 if let Some(existing) = window.existing_settings_window() {
-                    window.finish_settings_open(None);
+                    window.finish_settings_open(None, None);
                     existing.present();
                     return;
                 }
                 match result {
-                    Ok(snapshot) => {
+                    Ok(mut snapshot) => {
+                        if let Some(choices) = snapshot.reloaded_choices.take() {
+                            window.refresh_choices(choices);
+                        }
                         let worker = window.worker.clone();
                         let save_worker = worker.clone();
                         let on_save: SaveCallback = Box::new(move |submission, done| {
                             save_worker.call::<Result<Choices, SettingsSaveError>>(
-                                move |state| save_settings_submission(state, submission),
+                                move |state| save_and_record_fingerprint(state, submission),
                                 done,
                             );
                         });
@@ -111,6 +145,14 @@ pub fn open(window: &Rc<Window>) {
                                 window.notice(Key::SavedMessage);
                             }
                         ));
+                        let on_reloaded: SavedCallback = Box::new(glib::clone!(
+                            #[weak]
+                            window,
+                            move |choices| {
+                                window.refresh_choices(choices);
+                                window.notice(Key::ConfigReloadedToast);
+                            }
+                        ));
                         let on_closed: Box<dyn FnOnce() + 'static> = Box::new(glib::clone!(
                             #[weak]
                             window,
@@ -118,7 +160,7 @@ pub fn open(window: &Rc<Window>) {
                                 window.clear_settings_window();
                             }
                         ));
-                        if let Some((_, weak_win)) = present_window(
+                        if let Some((weak_ctrl, weak_win)) = present_window(
                             window.widget.application(),
                             &window.widget,
                             worker,
@@ -126,10 +168,11 @@ pub fn open(window: &Rc<Window>) {
                             snapshot,
                             on_save,
                             on_saved,
+                            Some(on_reloaded),
                             Some(on_closed),
                             true,
                         ) {
-                            window.finish_settings_open(Some(weak_win));
+                            window.finish_settings_open(Some(weak_win), Some(weak_ctrl));
                         } else {
                             window.clear_settings_window();
                         }
@@ -182,6 +225,12 @@ pub(crate) struct SettingsController {
     env_expander: adw::ExpanderRow,
     env_add_buf: gtk4::TextBuffer,
     env_unset_buf: gtk4::TextBuffer,
+    conn_group: adw::PreferencesGroup,
+    conn_status_label: gtk4::Label,
+    conn_test_btn: gtk4::Button,
+    conn_cancel_btn: gtk4::Button,
+    conn_result_sep: gtk4::Separator,
+    conn_result_box: gtk4::Box,
     catalog_group: adw::PreferencesGroup,
     catalog_toggle_icon: gtk4::Image,
     catalog_summary_label: gtk4::Label,
@@ -209,6 +258,10 @@ pub(crate) struct SettingsController {
     catalog_errors: RefCell<BTreeMap<u64, (Key, String)>>,
     catalog_probe_generations: RefCell<BTreeMap<u64, u64>>,
     catalog_probe_seq: Cell<u64>,
+    conn_probe_states: RefCell<BTreeMap<u64, ConnectionProbeState>>,
+    conn_probe_generations: RefCell<BTreeMap<u64, u64>>,
+    conn_probe_cancellations: RefCell<BTreeMap<u64, Arc<AtomicBool>>>,
+    conn_probe_seq: Cell<u64>,
     profiles: RefCell<Vec<RouteProfileDraft>>,
     selected_profile_key: Cell<Option<u64>>,
     next_key: Cell<u64>,
@@ -221,6 +274,7 @@ pub(crate) struct SettingsController {
     closed: Cell<bool>,
     on_save: SaveCallback,
     on_saved: SavedCallback,
+    on_reloaded: Option<SavedCallback>,
 }
 
 struct ConfiguredRowWidgets {
@@ -237,6 +291,7 @@ fn present_window(
     snapshot: SettingsSnapshot,
     on_save: SaveCallback,
     on_saved: SavedCallback,
+    on_reloaded: Option<SavedCallback>,
     on_closed: Option<Box<dyn FnOnce() + 'static>>,
     auto_discover: bool,
 ) -> Option<(Weak<SettingsController>, glib::WeakRef<adw::Window>)> {
@@ -490,7 +545,14 @@ fn present_window(
     let add_pop_body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     add_pop_body.add_css_class("chat-pop-body");
     add_pop_body.set_width_request(196);
-    add_popover.set_child(Some(&add_pop_body));
+    let add_pop_scroll = gtk4::ScrolledWindow::builder()
+        .child(&add_pop_body)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .max_content_height(360)
+        .build();
+    add_popover.set_child(Some(&add_pop_scroll));
     add_menu_btn.set_popover(Some(&add_popover));
     configured_group.set_header_suffix(Some(&add_menu_btn));
 
@@ -604,11 +666,63 @@ fn present_window(
 
     tools_page.add(&detail_group);
 
+    // On-demand Connection Test card (explicit click only; supports unsaved drafts)
+    let conn_group = adw::PreferencesGroup::builder().visible(false).build();
+    let conn_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    conn_card.add_css_class("card");
+    conn_card.add_css_class("settings-conn-card");
+    conn_card.set_overflow(gtk4::Overflow::Hidden);
+
+    let conn_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    conn_header.add_css_class("settings-conn-header");
+    let conn_text_col = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    conn_text_col.set_hexpand(true);
+    conn_text_col.set_valign(gtk4::Align::Center);
+    let conn_title_lbl = gtk4::Label::new(Some(text(Key::SettingsConnectionTitle)));
+    conn_title_lbl.add_css_class("settings-catalog-title");
+    conn_title_lbl.set_xalign(0.0);
+    let conn_status_label = gtk4::Label::new(Some(text(Key::SettingsConnectionIdleHint)));
+    conn_status_label.add_css_class("dim-label");
+    conn_status_label.add_css_class("settings-catalog-summary");
+    conn_status_label.set_xalign(0.0);
+    conn_status_label.set_hexpand(true);
+    conn_status_label.set_single_line_mode(true);
+    conn_status_label.set_ellipsize(pango::EllipsizeMode::End);
+    conn_text_col.append(&conn_title_lbl);
+    conn_text_col.append(&conn_status_label);
+
+    let conn_test_btn = gtk4::Button::with_label(text(Key::SettingsConnectionTestBtn));
+    conn_test_btn.add_css_class("settings-catalog-probe-btn");
+    conn_test_btn.set_valign(gtk4::Align::Center);
+
+    let conn_cancel_btn = gtk4::Button::with_label(text(Key::CancelBtn));
+    conn_cancel_btn.add_css_class("settings-catalog-probe-btn");
+    conn_cancel_btn.set_valign(gtk4::Align::Center);
+    conn_cancel_btn.set_visible(false);
+
+    conn_header.append(&conn_text_col);
+    conn_header.append(&conn_cancel_btn);
+    conn_header.append(&conn_test_btn);
+    conn_card.append(&conn_header);
+
+    let conn_result_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    conn_result_sep.set_visible(false);
+    conn_card.append(&conn_result_sep);
+
+    let conn_result_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    conn_result_box.add_css_class("settings-conn-result");
+    conn_result_box.set_visible(false);
+    conn_card.append(&conn_result_box);
+
+    conn_group.add(&conn_card);
+    tools_page.add(&conn_group);
+
     // Collapsible Available Models catalog card (default collapsed, manual probe on demand)
     let catalog_group = adw::PreferencesGroup::builder().visible(false).build();
     let catalog_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     catalog_card.add_css_class("card");
     catalog_card.add_css_class("settings-catalog-card");
+    catalog_card.set_overflow(gtk4::Overflow::Hidden);
 
     let catalog_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     catalog_header.add_css_class("settings-catalog-header");
@@ -805,6 +919,12 @@ fn present_window(
         env_expander,
         env_add_buf,
         env_unset_buf,
+        conn_group,
+        conn_status_label,
+        conn_test_btn,
+        conn_cancel_btn,
+        conn_result_sep,
+        conn_result_box,
         catalog_group,
         catalog_toggle_icon,
         catalog_summary_label,
@@ -829,6 +949,10 @@ fn present_window(
         catalog_errors: RefCell::new(BTreeMap::new()),
         catalog_probe_generations: RefCell::new(BTreeMap::new()),
         catalog_probe_seq: Cell::new(0),
+        conn_probe_states: RefCell::new(BTreeMap::new()),
+        conn_probe_generations: RefCell::new(BTreeMap::new()),
+        conn_probe_cancellations: RefCell::new(BTreeMap::new()),
+        conn_probe_seq: Cell::new(0),
         profiles: RefCell::new(initial_profiles),
         selected_profile_key: Cell::new(initial_selected_profile),
         next_key: Cell::new(seq),
@@ -841,29 +965,18 @@ fn present_window(
         closed: Cell::new(false),
         on_save,
         on_saved,
+        on_reloaded,
     });
 
-    // Populate "+ Add" tool preset popover
-    for preset in EnginePreset::ALL {
-        if preset == EnginePreset::Custom {
-            let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-            sep.add_css_class("chat-pop-sep");
-            add_pop_body.append(&sep);
-        }
+    // Populate "+ Add" tool preset popover from single-source core presets (pure display names)
+    for preset in anulus_core::protocol_agent_presets() {
         let item = gtk4::Button::new();
         item.add_css_class("flat");
         item.add_css_class("chat-pop-item");
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let lbl = gtk4::Label::new(Some(text(preset.label_key())));
+        let lbl = gtk4::Label::new(Some(preset.display_name));
         lbl.set_xalign(0.0);
         lbl.set_hexpand(true);
-        row.append(&lbl);
-        if let Some(badge_key) = preset.protocol_badge() {
-            let badge = gtk4::Label::new(Some(text(badge_key)));
-            badge.add_css_class("history-pop-tag");
-            row.append(&badge);
-        }
-        item.set_child(Some(&row));
+        item.set_child(Some(&lbl));
         item.connect_clicked(glib::clone!(
             #[weak]
             controller,
@@ -871,11 +984,32 @@ fn present_window(
             add_popover,
             move |_| {
                 add_popover.popdown();
-                controller.add_preset(preset);
+                controller.add_protocol_preset(preset);
             }
         ));
         add_pop_body.append(&item);
     }
+    let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    sep.add_css_class("chat-pop-sep");
+    add_pop_body.append(&sep);
+    let custom_item = gtk4::Button::new();
+    custom_item.add_css_class("flat");
+    custom_item.add_css_class("chat-pop-item");
+    let custom_lbl = gtk4::Label::new(Some(text(Key::SettingsCustomPresetLabel)));
+    custom_lbl.set_xalign(0.0);
+    custom_lbl.set_hexpand(true);
+    custom_item.set_child(Some(&custom_lbl));
+    custom_item.connect_clicked(glib::clone!(
+        #[weak]
+        controller,
+        #[weak]
+        add_popover,
+        move |_| {
+            add_popover.popdown();
+            controller.add_custom_engine();
+        }
+    ));
+    add_pop_body.append(&custom_item);
 
     controller.wire_signals(
         &reload_btn,
@@ -894,6 +1028,11 @@ fn present_window(
     controller.rebuild_configured_list();
     controller.populate_detail_form();
     controller.rebuild_routing_ui();
+    if let Some(detail) = snapshot.reload_error.as_deref() {
+        controller.external_banner.set_visible(true);
+        let localized = localize_host_error_with_filter(detail, None);
+        controller.show_footer_error_text(localized.message, &localized.technical_detail);
+    }
     if auto_discover {
         controller.rescan_discovered();
     }
@@ -1081,6 +1220,7 @@ impl SettingsController {
             .set(self.probe_generation.get().wrapping_add(1));
         self.catalog_probe_generations.borrow_mut().clear();
         self.probing_drafts.borrow_mut().clear();
+        self.invalidate_all_connection_probes(true);
         self.worker.call(
             |state| {
                 if let Ok(host) = state.host() {
@@ -1141,6 +1281,29 @@ impl SettingsController {
             self,
             move |_| {
                 this.trigger_save();
+            }
+        ));
+
+        self.direct.connect_active_notify(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if this.syncing_form.get() {
+                    return;
+                }
+                this.invalidate_all_connection_probes(false);
+                this.clear_footer_error();
+            }
+        ));
+        self.proxy.connect_changed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if this.syncing_form.get() {
+                    return;
+                }
+                this.invalidate_all_connection_probes(false);
+                this.clear_footer_error();
             }
         ));
 
@@ -1215,6 +1378,22 @@ impl SettingsController {
             }
         ));
 
+        self.conn_test_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.test_selected_connection();
+            }
+        ));
+
+        self.conn_cancel_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.cancel_selected_connection_test();
+            }
+        ));
+
         self.catalog_probe_btn.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -1248,6 +1427,7 @@ impl SettingsController {
                         draft.id = value;
                     }
                 }
+                this.invalidate_connection_probe(key, false);
                 this.sync_selected_summary();
                 this.sync_id_validation_style();
                 this.sync_catalog_card();
@@ -1277,6 +1457,7 @@ impl SettingsController {
                         draft.protocol = protocol;
                     }
                 }
+                this.invalidate_connection_probe(key, false);
                 this.sync_protocol_dependent_controls();
                 this.sync_selected_summary();
                 this.clear_footer_error();
@@ -1300,6 +1481,7 @@ impl SettingsController {
                         draft.program = value.clone();
                     }
                 }
+                this.invalidate_connection_probe(key, false);
                 this.sync_selected_summary();
                 this.refresh_discovered_list();
                 this.trigger_command_probe(value);
@@ -1331,6 +1513,7 @@ impl SettingsController {
                         draft.args_text = value;
                     }
                 }
+                this.invalidate_connection_probe(key, false);
                 this.clear_footer_error();
             }
         ));
@@ -1376,6 +1559,7 @@ impl SettingsController {
                         draft.env_add_text = value;
                     }
                 }
+                this.invalidate_connection_probe(key, false);
                 this.sync_env_summary();
                 this.clear_footer_error();
             }
@@ -1398,6 +1582,7 @@ impl SettingsController {
                         draft.env_unset_text = value;
                     }
                 }
+                this.invalidate_connection_probe(key, false);
                 this.sync_env_summary();
                 this.clear_footer_error();
             }
@@ -1468,34 +1653,48 @@ impl SettingsController {
             return;
         }
         let path = self.config_path.clone();
-        let home = self.home.clone();
-        self.worker.call::<Outcome<SettingsSnapshot>>(
+        self.worker.call::<Outcome<(SettingsSnapshot, Choices)>>(
             move |state| {
-                let fingerprint = read_config_fingerprint(&path);
-                let config = Config::load(&path, &home).map_err(|error| state.error(error))?;
+                // Invalidate in-flight catalog probes before acquiring the host state lock
+                // inside `reload_config` so a waiting reload immediately cancels pending probes.
                 if let Ok(host) = state.host() {
                     host.invalidate_engine_catalog_probes();
                 }
-                Ok(SettingsSnapshot {
-                    runtime: config.runtime_settings(),
-                    workspaces: config.configured_workspaces().clone(),
-                    engines: config.engines,
-                    profiles: config.profiles,
-                    profile_descriptions: config.profile_descriptions,
-                    engine_catalog: state.cached_engine_catalog(),
-                    config_path: path,
-                    fingerprint: Some(fingerprint),
-                })
+                let choices = state.reload_config()?;
+                let host = state.host()?;
+                let fingerprint = state.config_fingerprint.clone();
+                Ok((
+                    SettingsSnapshot {
+                        runtime: host.runtime_settings(),
+                        workspaces: host.configured_workspaces(),
+                        engines: host.configured_engines(),
+                        profiles: host.configured_profiles(),
+                        profile_descriptions: host.configured_profile_descriptions(),
+                        engine_catalog: state.cached_engine_catalog(),
+                        config_path: path,
+                        fingerprint,
+                        reloaded_choices: None,
+                        reload_error: None,
+                    },
+                    choices,
+                ))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |result| match result {
-                    Ok(snapshot) => {
+                    Ok((snapshot, choices)) => {
                         this.apply_reloaded_snapshot(snapshot);
+                        if let Some(on_reloaded) = this.on_reloaded.as_ref() {
+                            on_reloaded(choices);
+                        }
                     }
                     Err(detail) => {
-                        this.show_footer_error(Key::SettingsError, &detail);
+                        let localized = localize_host_error_with_filter(
+                            &detail,
+                            this.worker.output_filter().as_deref(),
+                        );
+                        this.show_footer_error_text(localized.message, &localized.technical_detail);
                     }
                 }
             ),
@@ -1550,6 +1749,7 @@ impl SettingsController {
         self.probing_drafts.borrow_mut().clear();
         self.catalog_errors.borrow_mut().clear();
         self.catalog_probe_generations.borrow_mut().clear();
+        self.invalidate_all_connection_probes(true);
         self.worker.call(
             |state| {
                 if let Ok(host) = state.host() {
@@ -2002,12 +2202,34 @@ impl SettingsController {
 
     // ===== Tools tab methods =====
 
-    pub(crate) fn add_preset(self: &Rc<Self>, preset: EnginePreset) {
+    pub(crate) fn add_protocol_preset(self: &Rc<Self>, preset: &ProtocolAgentPreset) {
+        if let Some(prev_key) = self.selected_key.get() {
+            self.invalidate_connection_probe(prev_key, false);
+        }
         let key = self.alloc_key();
         let draft = {
             let drafts = self.drafts.borrow();
-            let id = unique_engine_id(preset.base_id(), &drafts);
-            EngineDraft::from_preset(key, id, preset)
+            let id = unique_engine_id(preset.id, &drafts);
+            EngineDraft::from_protocol_preset(key, id, preset)
+        };
+        self.drafts.borrow_mut().push(draft);
+        self.selected_key.set(Some(key));
+        self.rebuild_configured_list();
+        self.refresh_discovered_list();
+        self.populate_detail_form();
+        self.rebuild_routing_detail();
+        self.clear_footer_error();
+    }
+
+    pub(crate) fn add_custom_engine(self: &Rc<Self>) {
+        if let Some(prev_key) = self.selected_key.get() {
+            self.invalidate_connection_probe(prev_key, false);
+        }
+        let key = self.alloc_key();
+        let draft = {
+            let drafts = self.drafts.borrow();
+            let id = unique_engine_id("custom", &drafts);
+            EngineDraft::from_custom(key, id)
         };
         self.drafts.borrow_mut().push(draft);
         self.selected_key.set(Some(key));
@@ -2019,6 +2241,9 @@ impl SettingsController {
     }
 
     pub(crate) fn add_discovered(self: &Rc<Self>, agent: &DiscoveredProtocolAgent) {
+        if let Some(prev_key) = self.selected_key.get() {
+            self.invalidate_connection_probe(prev_key, false);
+        }
         let key = self.alloc_key();
         let draft = {
             let drafts = self.drafts.borrow();
@@ -2037,6 +2262,9 @@ impl SettingsController {
     pub(crate) fn select_engine(self: &Rc<Self>, key: u64) {
         if self.selected_key.get() == Some(key) {
             return;
+        }
+        if let Some(prev_key) = self.selected_key.get() {
+            self.invalidate_connection_probe(prev_key, false);
         }
         self.selected_key.set(Some(key));
         self.update_selected_row_styles();
@@ -2076,6 +2304,7 @@ impl SettingsController {
         self.probing_drafts.borrow_mut().remove(&key);
         self.catalog_errors.borrow_mut().remove(&key);
         self.catalog_expanded.borrow_mut().remove(&key);
+        self.invalidate_connection_probe(key, true);
         self.selected_key.set(next_selected);
         self.rebuild_configured_list();
         self.refresh_discovered_list();
@@ -2239,12 +2468,14 @@ impl SettingsController {
         });
         let Some(draft) = selected else {
             self.detail_group.set_visible(false);
+            self.conn_group.set_visible(false);
             self.catalog_group.set_visible(false);
             return;
         };
 
         self.syncing_form.set(true);
         self.detail_group.set_visible(true);
+        self.conn_group.set_visible(true);
         self.catalog_group.set_visible(true);
         self.detail_group.set_title(draft.display_id());
         self.id_entry.set_text(&draft.id);
@@ -2268,8 +2499,293 @@ impl SettingsController {
         self.sync_protocol_dependent_controls();
         self.sync_id_validation_style();
         self.sync_env_summary();
+        self.sync_connection_card();
         self.sync_catalog_card();
         self.trigger_command_probe(draft.program);
+    }
+
+    fn next_conn_probe_generation(&self) -> u64 {
+        let next = self.conn_probe_seq.get().saturating_add(1);
+        self.conn_probe_seq.set(next);
+        next
+    }
+
+    fn invalidate_connection_probe(&self, draft_key: u64, remove_state: bool) {
+        let next_gen = self.next_conn_probe_generation();
+        self.conn_probe_generations
+            .borrow_mut()
+            .insert(draft_key, next_gen);
+        if let Some(flag) = self
+            .conn_probe_cancellations
+            .borrow_mut()
+            .remove(&draft_key)
+        {
+            flag.store(true, Ordering::Release);
+        }
+        if remove_state {
+            self.conn_probe_states.borrow_mut().remove(&draft_key);
+        } else {
+            self.conn_probe_states
+                .borrow_mut()
+                .insert(draft_key, ConnectionProbeState::Idle);
+        }
+        if self.selected_key.get() == Some(draft_key) {
+            self.sync_connection_card();
+        }
+    }
+
+    fn invalidate_all_connection_probes(&self, remove_state: bool) {
+        let mut keys = BTreeSet::new();
+        keys.extend(self.conn_probe_states.borrow().keys().copied());
+        keys.extend(self.conn_probe_cancellations.borrow().keys().copied());
+        keys.extend(self.conn_probe_generations.borrow().keys().copied());
+        for key in keys {
+            self.invalidate_connection_probe(key, remove_state);
+        }
+    }
+
+    fn sync_connection_card(&self) {
+        let Some(draft_key) = self.selected_key.get() else {
+            self.conn_group.set_visible(false);
+            return;
+        };
+        self.conn_group.set_visible(true);
+        let state = self
+            .conn_probe_states
+            .borrow()
+            .get(&draft_key)
+            .cloned()
+            .unwrap_or(ConnectionProbeState::Idle);
+
+        crate::window::clear(&self.conn_result_box);
+        self.conn_result_box.remove_css_class("conn-ok");
+        self.conn_result_box.remove_css_class("conn-warn");
+
+        match state {
+            ConnectionProbeState::Idle => {
+                self.conn_status_label
+                    .set_text(text(Key::SettingsConnectionIdleHint));
+                self.conn_cancel_btn.set_visible(false);
+                self.conn_test_btn
+                    .set_label(text(Key::SettingsConnectionTestBtn));
+                self.conn_test_btn.set_sensitive(true);
+                self.conn_result_sep.set_visible(false);
+                self.conn_result_box.set_visible(false);
+            }
+            ConnectionProbeState::Probing => {
+                self.conn_status_label
+                    .set_text(text(Key::SettingsConnectionTestingLabel));
+                self.conn_cancel_btn.set_visible(true);
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                row.set_valign(gtk4::Align::Center);
+                let spinner = gtk4::Spinner::new();
+                spinner.start();
+                let lbl = gtk4::Label::new(Some(text(Key::SettingsConnectionTestingLabel)));
+                row.append(&spinner);
+                row.append(&lbl);
+                self.conn_test_btn.set_child(Some(&row));
+                self.conn_test_btn.set_sensitive(false);
+                self.conn_result_sep.set_visible(false);
+                self.conn_result_box.set_visible(false);
+            }
+            ConnectionProbeState::Succeeded(success) => {
+                self.conn_status_label
+                    .set_text(text(Key::SettingsConnectionIdleHint));
+                self.conn_cancel_btn.set_visible(false);
+                self.conn_test_btn
+                    .set_label(text(Key::SettingsConnectionTestBtn));
+                self.conn_test_btn.set_sensitive(true);
+                self.conn_result_sep.set_visible(true);
+                self.conn_result_box.set_visible(true);
+                self.conn_result_box.add_css_class("conn-ok");
+
+                let icon = gtk4::Image::from_icon_name("object-select-symbolic");
+                icon.set_pixel_size(14);
+                icon.set_valign(gtk4::Align::Center);
+                self.conn_result_box.append(&icon);
+
+                let server_lbl = gtk4::Label::new(Some(&success.server_label));
+                server_lbl.add_css_class("settings-conn-server");
+                server_lbl.set_xalign(0.0);
+                server_lbl.set_hexpand(true);
+                server_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                self.conn_result_box.append(&server_lbl);
+
+                if !success.capability_keys.is_empty() {
+                    let caps_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+                    caps_box.set_valign(gtk4::Align::Center);
+                    for cap_key in success.capability_keys {
+                        let pill = gtk4::Label::new(Some(text(cap_key)));
+                        pill.add_css_class("settings-thought-pill");
+                        caps_box.append(&pill);
+                    }
+                    self.conn_result_box.append(&caps_box);
+                }
+            }
+            ConnectionProbeState::Failed(err_key, detail) => {
+                self.conn_status_label
+                    .set_text(text(Key::SettingsConnectionIdleHint));
+                self.conn_cancel_btn.set_visible(false);
+                self.conn_test_btn
+                    .set_label(text(Key::SettingsConnectionTestBtn));
+                self.conn_test_btn.set_sensitive(true);
+                self.conn_result_sep.set_visible(true);
+                self.conn_result_box.set_visible(true);
+                self.conn_result_box.add_css_class("conn-warn");
+
+                let icon = gtk4::Image::from_icon_name("dialog-warning-symbolic");
+                icon.add_css_class("warning-icon");
+                icon.set_pixel_size(14);
+                icon.set_valign(gtk4::Align::Center);
+                self.conn_result_box.append(&icon);
+
+                let lbl = gtk4::Label::new(Some(text(err_key)));
+                lbl.add_css_class("settings-catalog-error-text");
+                lbl.set_xalign(0.0);
+                lbl.set_hexpand(true);
+                lbl.set_wrap(true);
+                if !detail.is_empty() {
+                    lbl.set_tooltip_text(Some(&detail));
+                }
+                self.conn_result_box.append(&lbl);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_selected_connection_test(self: &Rc<Self>) {
+        let Some(draft_key) = self.selected_key.get() else {
+            return;
+        };
+        let was_probing = matches!(
+            self.conn_probe_states.borrow().get(&draft_key),
+            Some(ConnectionProbeState::Probing)
+        );
+        self.invalidate_connection_probe(draft_key, false);
+        if was_probing {
+            self.conn_probe_states.borrow_mut().insert(
+                draft_key,
+                ConnectionProbeState::Failed(Key::SettingsConnectionCancelled, String::new()),
+            );
+            self.sync_connection_card();
+        }
+    }
+
+    pub(crate) fn test_selected_connection(self: &Rc<Self>) {
+        if self.closed.get() {
+            return;
+        }
+        let Some(draft) = self.selected_draft() else {
+            return;
+        };
+        let draft_key = draft.key;
+        if matches!(
+            self.conn_probe_states.borrow().get(&draft_key),
+            Some(ConnectionProbeState::Probing)
+        ) {
+            return;
+        }
+        let proxy_toml = buffer_text(&self.proxy);
+        let strict_direct = self.direct.is_active();
+        let (engine_id, engine_cfg) = match validate_draft_for_connection_probe(&draft, &proxy_toml)
+        {
+            Ok(valid) => valid,
+            Err((err_key, detail)) => {
+                let extra_secrets = collect_draft_secrets(&draft, &proxy_toml);
+                let safe =
+                    sanitize_credentials_in_error(redact_literal_secrets(detail, &extra_secrets));
+                self.conn_probe_states
+                    .borrow_mut()
+                    .insert(draft_key, ConnectionProbeState::Failed(err_key, safe));
+                self.sync_connection_card();
+                return;
+            }
+        };
+
+        let extra_secrets = collect_draft_secrets(&draft, &proxy_toml);
+        let generation = self.next_conn_probe_generation();
+        let cancellation = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self
+            .conn_probe_cancellations
+            .borrow_mut()
+            .insert(draft_key, cancellation.clone())
+        {
+            prev.store(true, Ordering::Release);
+        }
+        self.conn_probe_generations
+            .borrow_mut()
+            .insert(draft_key, generation);
+        self.conn_probe_states
+            .borrow_mut()
+            .insert(draft_key, ConnectionProbeState::Probing);
+        self.sync_connection_card();
+
+        let proxy_source = proxy_toml.clone();
+        self.worker
+            .probe_protocol_engine_detached::<Result<ConnectionProbeSuccess, (Key, String)>>(
+                cancellation,
+                move |host, filter, cancel_flag| match host.probe_protocol_engine(
+                    &engine_id,
+                    engine_cfg,
+                    Some(&proxy_source),
+                    Some(strict_direct),
+                    CONNECTION_PROBE_TIMEOUT,
+                    Some(cancel_flag),
+                ) {
+                    Ok(outcome) => {
+                        let mut success = ConnectionProbeSuccess::from_outcome(&outcome);
+                        success.server_label = redact_literal_secrets(
+                            filter.text(success.server_label),
+                            &extra_secrets,
+                        );
+                        Ok(success)
+                    }
+                    Err(error) => {
+                        let raw = error.to_string();
+                        let key = classify_connection_probe_error(&raw);
+                        let safe_detail = sanitize_credentials_in_error(redact_literal_secrets(
+                            filter.text(raw),
+                            &extra_secrets,
+                        ));
+                        Err((key, safe_detail))
+                    }
+                },
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |outcome| {
+                        if this.closed.get() {
+                            return;
+                        }
+                        let current_gen = this
+                            .conn_probe_generations
+                            .borrow()
+                            .get(&draft_key)
+                            .copied();
+                        if current_gen != Some(generation) {
+                            return;
+                        }
+                        this.conn_probe_cancellations
+                            .borrow_mut()
+                            .remove(&draft_key);
+                        this.conn_probe_generations.borrow_mut().remove(&draft_key);
+                        let next_state = match outcome {
+                            Ok(Ok(success)) => ConnectionProbeState::Succeeded(success),
+                            Ok(Err((key, detail))) => ConnectionProbeState::Failed(key, detail),
+                            Err(err_detail) => {
+                                let key = classify_connection_probe_error(&err_detail);
+                                let safe = sanitize_credentials_in_error(err_detail);
+                                ConnectionProbeState::Failed(key, safe)
+                            }
+                        };
+                        this.conn_probe_states
+                            .borrow_mut()
+                            .insert(draft_key, next_state);
+                        if this.selected_key.get() == Some(draft_key) {
+                            this.sync_connection_card();
+                        }
+                    }
+                ),
+            );
     }
 
     fn selected_draft(&self) -> Option<EngineDraft> {
@@ -3394,9 +3910,13 @@ impl SettingsController {
     }
 
     fn show_footer_error(&self, message: Key, detail: &str) {
+        self.show_footer_error_text(text(message), detail);
+    }
+
+    fn show_footer_error_text(&self, message: &str, detail: &str) {
         self.footer_status.remove_css_class("dim-label");
         self.footer_status.add_css_class("error");
-        self.footer_status.set_text(text(message));
+        self.footer_status.set_text(message);
         self.footer_status.set_tooltip_text(Some(detail));
     }
 
@@ -3739,6 +4259,42 @@ fn collect_submission_secrets(submission: &SettingsSubmission) -> Vec<String> {
     secrets
 }
 
+fn collect_draft_secrets(draft: &EngineDraft, proxy_toml: &str) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for line in draft.env_add_text.lines() {
+        if let Some((_, value)) = line.split_once('=') {
+            let trimmed = value.trim();
+            if trimmed.chars().take(6).count() == 6 {
+                secrets.push(trimmed.to_owned());
+            }
+        }
+    }
+    if let Ok(proxy) = toml::from_str::<anulus_core::config::ProxyConfig>(proxy_toml) {
+        for profile in proxy.profiles.values() {
+            for value in profile.env.values() {
+                let trimmed = value.trim();
+                if trimmed.chars().take(6).count() == 6 {
+                    secrets.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    secrets.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    secrets.dedup();
+    secrets
+}
+
+fn save_and_record_fingerprint(
+    state: &mut Backend,
+    submission: SettingsSubmission,
+) -> Result<Choices, SettingsSaveError> {
+    let choices = save_settings_submission(state, submission)?;
+    if !state.config_path.as_os_str().is_empty() {
+        state.config_fingerprint = Some(read_config_fingerprint(&state.config_path));
+    }
+    Ok(choices)
+}
+
 pub(crate) fn save_settings_submission(
     state: &Backend,
     submission: SettingsSubmission,
@@ -3848,7 +4404,7 @@ impl SettingsTestHandle {
         let save_worker = worker.clone();
         let on_save: SaveCallback = Box::new(move |submission, done| {
             save_worker.call::<Result<Choices, SettingsSaveError>>(
-                move |state| save_settings_submission(state, submission),
+                move |state| save_and_record_fingerprint(state, submission),
                 done,
             );
         });
@@ -3863,6 +4419,8 @@ impl SettingsTestHandle {
             engine_catalog,
             config_path,
             fingerprint,
+            reloaded_choices: None,
+            reload_error: None,
         };
         let (controller, window) = present_window(
             None,
@@ -3872,6 +4430,7 @@ impl SettingsTestHandle {
             snapshot,
             on_save,
             Box::new(on_saved),
+            None,
             None,
             auto_discover,
         )
@@ -4108,5 +4667,24 @@ impl SettingsController {
 
     pub(crate) fn route_verify_list_widget(&self) -> &gtk4::ListBox {
         &self.route_verify_list
+    }
+
+    pub(crate) fn conn_probe_state_for_selected(&self) -> ConnectionProbeState {
+        self.selected_key
+            .get()
+            .and_then(|key| self.conn_probe_states.borrow().get(&key).cloned())
+            .unwrap_or(ConnectionProbeState::Idle)
+    }
+
+    pub(crate) fn conn_result_visible(&self) -> bool {
+        self.conn_result_box.is_visible()
+    }
+
+    pub(crate) fn conn_result_is_ok(&self) -> bool {
+        self.conn_result_box.has_css_class("conn-ok")
+    }
+
+    pub(crate) fn conn_cancel_visible(&self) -> bool {
+        self.conn_cancel_btn.is_visible()
     }
 }
