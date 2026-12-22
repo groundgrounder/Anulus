@@ -159,9 +159,8 @@ fn section_title_key(section: StatsSection) -> Key {
 fn token_kind_key(kind: StatsTokenKind) -> Key {
     match kind {
         StatsTokenKind::Input => Key::StatsInputShortLabel,
-        StatsTokenKind::CacheRead => Key::StatsCacheReadLabel,
-        StatsTokenKind::CacheWrite => Key::StatsCacheWriteLabel,
-        StatsTokenKind::Output => Key::StatsTextOutputLabel,
+        StatsTokenKind::Cache => Key::StatsCacheShortLabel,
+        StatsTokenKind::Output => Key::StatsOutputShortLabel,
         StatsTokenKind::Reasoning => Key::StatsReasoningShortLabel,
     }
 }
@@ -169,8 +168,7 @@ fn token_kind_key(kind: StatsTokenKind) -> Key {
 fn token_kind_tone(kind: StatsTokenKind) -> ChartTone {
     match kind {
         StatsTokenKind::Input => ChartTone::Accent,
-        StatsTokenKind::CacheRead => ChartTone::Success,
-        StatsTokenKind::CacheWrite => ChartTone::Indigo,
+        StatsTokenKind::Cache => ChartTone::Success,
         StatsTokenKind::Output => ChartTone::Amber,
         StatsTokenKind::Reasoning => ChartTone::Purple,
     }
@@ -178,17 +176,19 @@ fn token_kind_tone(kind: StatsTokenKind) -> ChartTone {
 
 fn role_kind_key(role: StatsRoleKind) -> Key {
     match role {
+        StatsRoleKind::L1 => Key::StatsRoleL1,
+        StatsRoleKind::L2 => Key::StatsRoleL2,
         StatsRoleKind::L3 => Key::StatsRoleL3,
         StatsRoleKind::Verify => Key::StatsRoleVerify,
-        StatsRoleKind::Handoff => Key::StatsRoleHandoff,
     }
 }
 
 fn role_kind_tone(role: StatsRoleKind) -> ChartTone {
     match role {
+        StatsRoleKind::L1 => ChartTone::Purple,
+        StatsRoleKind::L2 => ChartTone::Teal,
         StatsRoleKind::L3 => ChartTone::Accent,
         StatsRoleKind::Verify => ChartTone::Success,
-        StatsRoleKind::Handoff => ChartTone::Indigo,
     }
 }
 
@@ -236,6 +236,7 @@ fn weekday_label(index: usize) -> &'static str {
 fn run_status_filter_key(filter: StatsRunStatusFilter) -> Key {
     match filter {
         StatsRunStatusFilter::All => Key::StatsRunFilterAll,
+        StatsRunStatusFilter::Interactive => Key::StatsRunFilterInteractive,
         StatsRunStatusFilter::Passed => Key::StatsRunFilterPassed,
         StatsRunStatusFilter::Rework => Key::StatsRunFilterRework,
         StatsRunStatusFilter::Blocked => Key::StatsRunFilterBlocked,
@@ -422,7 +423,7 @@ pub fn localize_event_kind(kind: EventKind) -> (Key, &'static str) {
         EventKind::HandoffDelivered => (Key::StatsEventHandoffDelivered, "ok"),
         EventKind::HandoffEscalated => (Key::StatsEventHandoffEscalated, "warn"),
         EventKind::Failed => (Key::StatsEventFailed, "danger"),
-        EventKind::InteractiveTurn => (Key::StatsEventInteractiveTurn, "neutral"),
+        EventKind::InteractiveTurn => (Key::StatsEventInteractiveTurn, "teal"),
     }
 }
 
@@ -1545,9 +1546,9 @@ impl StatsController {
         grid
     }
 
-    fn build_token_composition_card(&self, slices: &[StatsTokenCompositionSlice]) -> gtk4::Box {
-        let card = chart_card_shell(text(Key::StatsTokenCompositionTitle), None);
-        let has_data = slices.iter().any(|s| s.tokens > 0);
+    fn build_donut_card(&self, title: &str, entries: &[(ChartTone, Key, u128, f64)]) -> gtk4::Box {
+        let card = chart_card_shell(title, None);
+        let has_data = entries.iter().any(|(_, _, tokens, _)| *tokens > 0);
         if !has_data {
             card.append(&empty_chart_placeholder());
             return card;
@@ -1556,11 +1557,11 @@ impl StatsController {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         row.set_valign(gtk4::Align::Center);
 
-        let donut_slices: Vec<DonutSlice> = slices
+        let donut_slices: Vec<DonutSlice> = entries
             .iter()
-            .map(|s| DonutSlice {
-                share: s.share,
-                tone: token_kind_tone(s.kind),
+            .map(|(tone, _, _, share)| DonutSlice {
+                share: *share,
+                tone: *tone,
             })
             .collect();
         let donut = self.register_chart(ChartSpec::Donut {
@@ -1573,25 +1574,25 @@ impl StatsController {
         let legend = gtk4::Box::new(gtk4::Orientation::Vertical, 7);
         legend.set_hexpand(true);
         legend.set_valign(gtk4::Align::Center);
-        for slice in slices {
+        for (tone, key, tokens, share) in entries {
             let item = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             item.add_css_class("stats-legend-row");
-            item.append(&self.tone_dot(token_kind_tone(slice.kind)));
+            item.append(&self.tone_dot(*tone));
 
-            let name = gtk4::Label::new(Some(text(token_kind_key(slice.kind))));
+            let name = gtk4::Label::new(Some(text(*key)));
             name.add_css_class("stats-legend-label");
             name.set_xalign(0.0);
             name.set_hexpand(true);
             name.set_ellipsize(pango::EllipsizeMode::End);
             item.append(&name);
 
-            let amount = gtk4::Label::new(Some(&format_compact_tokens(slice.tokens)));
+            let amount = gtk4::Label::new(Some(&format_compact_tokens(*tokens)));
             amount.add_css_class("stats-legend-value");
             amount.add_css_class("numeric");
             amount.set_xalign(1.0);
             item.append(&amount);
 
-            let pct = gtk4::Label::new(Some(&format_percent(Some(slice.share))));
+            let pct = gtk4::Label::new(Some(&format_percent(Some(*share))));
             pct.add_css_class("stats-legend-share");
             pct.add_css_class("dim-label");
             pct.add_css_class("numeric");
@@ -1606,72 +1607,34 @@ impl StatsController {
         card
     }
 
+    fn build_token_composition_card(&self, slices: &[StatsTokenCompositionSlice]) -> gtk4::Box {
+        let entries: Vec<_> = slices
+            .iter()
+            .map(|s| {
+                (
+                    token_kind_tone(s.kind),
+                    token_kind_key(s.kind),
+                    s.tokens,
+                    s.share,
+                )
+            })
+            .collect();
+        self.build_donut_card(text(Key::StatsTokenCompositionTitle), &entries)
+    }
+
     fn build_role_share_card(&self, slices: &[StatsRoleSlice]) -> gtk4::Box {
-        let card = chart_card_shell(text(Key::StatsRoleShareTitle), None);
-        let table = gtk4::Grid::new();
-        table.add_css_class("stats-role-share");
-        table.set_column_spacing(10);
-        table.set_row_spacing(4);
-        let share_columns = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
-        for (column, heading) in [
-            (1, Key::StatsRoleRunsColumn),
-            (2, Key::StatsRoleTokensColumn),
-        ] {
-            let heading = gtk4::Label::new(Some(text(heading)));
-            heading.add_css_class("dim-label");
-            heading.add_css_class("stats-legend-share");
-            heading.set_xalign(1.0);
-            share_columns.add_widget(&heading);
-            table.attach(&heading, column, 0, 1, 1);
-        }
-
-        for (index, slice) in slices.iter().enumerate() {
-            let row = 1 + index as i32 * 2;
-            let tone = role_kind_tone(slice.role);
-            let role = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            role.add_css_class("stats-role-share-row");
-            role.set_hexpand(true);
-            role.append(&self.tone_dot(tone));
-
-            let name = gtk4::Label::new(Some(text(role_kind_key(slice.role))));
-            name.add_css_class("stats-legend-label");
-            name.set_ellipsize(pango::EllipsizeMode::End);
-            role.append(&name);
-            table.attach(&role, 0, row, 1, 1);
-
-            for (column, amount, share) in [
-                (1, format_grouped(slice.run_count as u64), slice.run_share),
-                (2, format_compact_tokens(slice.tokens), slice.token_share),
-            ] {
-                let values = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                let amount = gtk4::Label::new(Some(&amount));
-                amount.add_css_class("stats-legend-value");
-                amount.add_css_class("numeric");
-                amount.set_xalign(1.0);
-                amount.set_hexpand(true);
-                amount.set_ellipsize(pango::EllipsizeMode::End);
-                let share = gtk4::Label::new(Some(&format_percent(Some(share))));
-                share.add_css_class("stats-legend-share");
-                share.add_css_class("dim-label");
-                share.add_css_class("numeric");
-                share.set_width_chars(6);
-                share.set_xalign(1.0);
-                values.append(&amount);
-                values.append(&share);
-                share_columns.add_widget(&values);
-                table.attach(&values, column, row, 1, 1);
-            }
-
-            let bar = self.register_chart(ChartSpec::ShareBar {
-                share: slice.run_share,
-                tone,
-            });
-            bar.add_css_class("stats-role-share-bar");
-            bar.set_margin_bottom(7);
-            table.attach(&bar, 0, row + 1, 3, 1);
-        }
-        card.append(&table);
-        card
+        let entries: Vec<_> = slices
+            .iter()
+            .map(|s| {
+                (
+                    role_kind_tone(s.role),
+                    role_kind_key(s.role),
+                    s.tokens,
+                    s.token_share,
+                )
+            })
+            .collect();
+        self.build_donut_card(text(Key::StatsRoleShareTitle), &entries)
     }
 
     fn build_outcome_distribution_card(&self, slices: &[StatsOutcomeSlice]) -> gtk4::Box {
@@ -2561,23 +2524,31 @@ impl StatsController {
         tz: &glib::TimeZone,
         cols: &RunsColumns,
     ) {
-        let expanded = self.expanded_run_ids.borrow().contains(&run.event_id);
+        let interactive = run.latest_event == EventKind::InteractiveTurn;
+        let expanded = !interactive && self.expanded_run_ids.borrow().contains(&run.event_id);
         card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         row.add_css_class("stats-table-row");
         row.set_hexpand(true);
 
-        let chevron = gtk4::Image::from_icon_name(if expanded {
-            "pan-down-symbolic"
+        if interactive {
+            let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            spacer.set_width_request(14);
+            cols.chevron.add_widget(&spacer);
+            row.append(&spacer);
         } else {
-            "pan-end-symbolic"
-        });
-        chevron.set_pixel_size(12);
-        chevron.set_width_request(14);
-        chevron.add_css_class("dim-label");
-        cols.chevron.add_widget(&chevron);
-        row.append(&chevron);
+            let chevron = gtk4::Image::from_icon_name(if expanded {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            });
+            chevron.set_pixel_size(12);
+            chevron.set_width_request(14);
+            chevron.add_css_class("dim-label");
+            cols.chevron.add_widget(&chevron);
+            row.append(&chevron);
+        }
 
         let ts_text = stats_analytics::format_short_timestamp(run.ts, tz)
             .unwrap_or_else(|| text(Key::StatsUnavailable).to_owned());
@@ -2591,16 +2562,23 @@ impl StatsController {
         row.append(&time_lbl);
 
         let safe_task = sanitize_credentials_in_error(run.task_id.clone());
-        let task_display = match run.brief_version {
+        let task_tooltip = match run.brief_version {
             Some(version) => format!("{safe_task} {version}"),
-            None => safe_task,
+            None => safe_task.clone(),
+        };
+        let task_display = if interactive {
+            let role_name = text(role_kind_key(stats_analytics::role_kind_for_run(run)));
+            let prefix: String = safe_task.chars().take(11).collect();
+            format!("{role_name} {prefix}")
+        } else {
+            task_tooltip.clone()
         };
         let task_lbl = gtk4::Label::new(Some(&task_display));
         task_lbl.add_css_class("stats-mono");
         task_lbl.set_xalign(0.0);
         task_lbl.set_width_request(112);
         task_lbl.set_ellipsize(pango::EllipsizeMode::End);
-        task_lbl.set_tooltip_text(Some(&task_display));
+        task_lbl.set_tooltip_text(Some(&task_tooltip));
         cols.task.add_widget(&task_lbl);
         row.append(&task_lbl);
 
@@ -2687,19 +2665,23 @@ impl StatsController {
         cols.duration.add_widget(&dur_cell);
         row.append(&dur_cell);
 
-        let row_btn = gtk4::Button::new();
-        row_btn.add_css_class("flat");
-        row_btn.add_css_class("stats-run-row-btn");
-        row_btn.set_child(Some(&row));
-        let event_id = run.event_id.clone();
-        row_btn.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| {
-                this.toggle_run_expanded(&event_id);
-            }
-        ));
-        card.append(&row_btn);
+        if interactive {
+            card.append(&row);
+        } else {
+            let row_btn = gtk4::Button::new();
+            row_btn.add_css_class("flat");
+            row_btn.add_css_class("stats-run-row-btn");
+            row_btn.set_child(Some(&row));
+            let event_id = run.event_id.clone();
+            row_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| {
+                    this.toggle_run_expanded(&event_id);
+                }
+            ));
+            card.append(&row_btn);
+        }
 
         if expanded {
             let detail_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -2736,6 +2718,14 @@ impl StatsController {
     }
 
     pub(crate) fn toggle_run_expanded(self: &Rc<Self>, event_id: &str) {
+        if self.report.borrow().as_ref().is_some_and(|report| {
+            report
+                .runs
+                .iter()
+                .any(|r| r.event_id == event_id && r.latest_event == EventKind::InteractiveTurn)
+        }) {
+            return;
+        }
         {
             let mut set = self.expanded_run_ids.borrow_mut();
             if !set.remove(event_id) {
@@ -3739,10 +3729,16 @@ impl StatsController {
             .borrow()
             .iter()
             .filter_map(glib::WeakRef::upgrade)
-            .filter(|canvas| {
-                !canvas.has_css_class("stats-legend-dot")
-                    && !canvas.has_css_class("stats-role-share-bar")
-            })
+            .filter(|canvas| !canvas.has_css_class("stats-legend-dot"))
+            .count()
+    }
+
+    pub(crate) fn donut_count(&self) -> usize {
+        self.charts
+            .borrow()
+            .iter()
+            .filter_map(glib::WeakRef::upgrade)
+            .filter(|canvas| canvas.is_donut())
             .count()
     }
 

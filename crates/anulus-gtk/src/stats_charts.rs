@@ -15,6 +15,7 @@ pub enum ChartTone {
     Danger,
     Indigo,
     Purple,
+    Teal,
     Muted,
 }
 
@@ -46,6 +47,8 @@ impl ChartTone {
             (Self::Indigo, true) => (0.490, 0.478, 1.000, 1.0),  // #7d7aff
             (Self::Purple, false) => (0.569, 0.255, 0.675, 1.0), // #9141ac
             (Self::Purple, true) => (0.863, 0.541, 0.867, 1.0),  // #dc8add
+            (Self::Teal, false) => (0.102, 0.498, 0.569, 1.0),   // #1a7f91
+            (Self::Teal, true) => (0.286, 0.765, 0.831, 1.0),    // #49c3d4
             (Self::Muted, false) => (0.467, 0.463, 0.482, 1.0),  // #77767b
             (Self::Muted, true) => (0.604, 0.600, 0.588, 1.0),   // #9a9996
         }
@@ -139,10 +142,6 @@ pub enum ChartSpec {
     LegendDot {
         tone: ChartTone,
     },
-    ShareBar {
-        share: f64,
-        tone: ChartTone,
-    },
     Donut {
         slices: Vec<DonutSlice>,
         size: i32,
@@ -202,8 +201,6 @@ mod imp {
             let (min_sz, nat_sz) = match (&*spec, orientation) {
                 (ChartSpec::Empty, gtk4::Orientation::Horizontal) => (80, 120),
                 (ChartSpec::Empty, gtk4::Orientation::Vertical) => (48, 48),
-                (ChartSpec::ShareBar { .. }, gtk4::Orientation::Horizontal) => (0, 160),
-                (ChartSpec::ShareBar { .. }, gtk4::Orientation::Vertical) => (5, 5),
                 (ChartSpec::LegendDot { .. }, _) => (LEGEND_DOT_SIZE, LEGEND_DOT_SIZE),
                 (ChartSpec::Donut { size, .. }, _) => {
                     let s = (*size).max(48);
@@ -272,9 +269,6 @@ mod imp {
                     cr.arc(radius, radius, radius, 0.0, std::f64::consts::TAU);
                     let _ = cr.fill();
                 }
-                ChartSpec::ShareBar { share, tone } => {
-                    draw_share_bar(snapshot, w, h, *share, *tone, dark);
-                }
                 ChartSpec::Donut { slices, .. } => {
                     draw_donut(snapshot, w, h, slices, dark);
                 }
@@ -329,6 +323,11 @@ impl StatsChartCanvas {
         let canvas: Self = glib::Object::new();
         *canvas.imp().spec.borrow_mut() = spec;
         canvas
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_donut(&self) -> bool {
+        matches!(*self.imp().spec.borrow(), ChartSpec::Donut { .. })
     }
 }
 
@@ -828,30 +827,6 @@ fn draw_stacked_horizontal_bars(
         }
         last_right = lx + f64::from(lw);
         draw_text(snapshot, &layout, lx, top_pad + plot_h + 6.0, &secondary);
-    }
-}
-
-fn draw_share_bar(
-    snapshot: &gtk4::Snapshot,
-    width: f64,
-    height: f64,
-    share: f64,
-    tone: ChartTone,
-    dark: bool,
-) {
-    let bounds = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
-    let cr = snapshot.append_cairo(&bounds);
-    let (r, g, b, a) = grid_rgba(dark);
-    cr.set_source_rgba(r, g, b, a);
-    draw_rounded_rect(&cr, 0.0, 0.0, width, height, height / 2.0);
-    let _ = cr.fill();
-
-    let fill = width * share.clamp(0.0, 1.0);
-    if fill > 0.0 {
-        let (r, g, b, a) = tone.rgba(dark);
-        cr.set_source_rgba(r, g, b, a);
-        draw_rounded_rect(&cr, 0.0, 0.0, fill, height, fill.min(height) / 2.0);
-        let _ = cr.fill();
     }
 }
 

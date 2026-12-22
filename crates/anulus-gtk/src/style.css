@@ -2063,6 +2063,10 @@ progressbar.stats-share-bar.ok progress {
   background-color: @destructive_color;
 }
 
+.stats-event-dot.teal {
+  background-color: #2190a4;
+}
+
 .stats-event-dot.neutral {
   background-color: alpha(currentColor, 0.45);
 }

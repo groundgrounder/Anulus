@@ -325,6 +325,18 @@ def prepare(root):
               reason_code="human_gate", duration_sec=9,
               usage={"input_tokens": 7500, "output_tokens": 1300, "cost_usd": 0.014},
               summary="Automated checks passed; ready for desktop inspection"),
+        event("sess-l1-001122334455", "interactive_turn", None, 16, role="L1",
+              days_ago=1, hour=11, minute=5, host="workstation-a",
+              engine="acp-mock", model="sample-v2", model_family="sample", profile="general",
+              duration_sec=18,
+              usage={"input_tokens": 18000, "cache_read_tokens": 12000, "output_tokens": 3500,
+                     "reasoning_tokens": 900, "cost_usd": 0.045}),
+        event("sess-l2-aabbccddeeff", "interactive_turn", None, 17, role="L2_INTERACTIVE",
+              days_ago=1, hour=17, minute=20, host="laptop-b",
+              engine="acp-mock", model="sample-v1", model_family="sample", profile="general",
+              duration_sec=24,
+              usage={"input_tokens": 26000, "cache_read_tokens": 16000, "output_tokens": 5200,
+                     "reasoning_tokens": 1400, "cost_usd": 0.068}),
     ]
     (root / "root/runs/fixture.jsonl").write_text(
         "".join(json.dumps(row) + "\n" for row in stats), encoding="utf-8"
@@ -2561,13 +2573,14 @@ def verify_stats_light(desktop, stwid):
     time.sleep(0.35)
     desktop.capture_stats(stwid, "stats-runs-light.png")
 
-    # Click through all 5 Runs status filter buttons (全部 / 通过 / 返工 / 阻塞 / 失败) and verify view changes
+    # Click through all 6 Runs status filter buttons (全部 / 交互 / 通过 / 返工 / 阻塞 / 失败) and verify view changes
     status_clicks = [
         ("all", 197),
-        ("passed", 235),
-        ("rework", 273),
-        ("blocked", 311),
-        ("failed", 349),
+        ("interactive", 236),
+        ("passed", 275),
+        ("rework", 314),
+        ("blocked", 353),
+        ("failed", 392),
     ]
     filter_sigs = {}
     filter_vars = {}
@@ -2577,7 +2590,7 @@ def verify_stats_light(desktop, stwid):
         sig, var = desktop.region_signature(stwid, 175, 120, 800, 490)
         filter_sigs[label] = sig
         filter_vars[label] = var
-    assert len(set(filter_sigs.values())) == 5, f"status filter clicks did not produce 5 distinct views: {filter_sigs}"
+    assert len(set(filter_sigs.values())) == 6, f"status filter clicks did not produce 6 distinct views: {filter_sigs}"
     assert (
         filter_vars["all"] > filter_vars["passed"] > filter_vars["rework"] > filter_vars["blocked"]
     ), f"unexpected row-density trend across filters: {filter_vars}"
@@ -2587,7 +2600,7 @@ def verify_stats_light(desktop, stwid):
     restored_all_sig, restored_all_var = desktop.region_signature(stwid, 175, 120, 800, 490)
     assert restored_all_sig != filter_sigs["failed"], "clicking 全部 did not leave 失败 view"
     assert abs(restored_all_var - filter_vars["all"]) < 0.003, (restored_all_var, filter_vars["all"])
-    print(f"light: verified Runs status filter switching (全部/通过/返工/阻塞/失败): {filter_vars}", flush=True)
+    print(f"light: verified Runs status filter switching (全部/交互/通过/返工/阻塞/失败): {filter_vars}", flush=True)
 
     # Search AUDIT and expand row to verify scrubbed summary display in UI screenshot
     desktop.click_in(stwid, 640, 78)  # Focus Runs search entry

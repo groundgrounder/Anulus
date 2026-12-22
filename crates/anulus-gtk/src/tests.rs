@@ -19155,7 +19155,7 @@ fn anl_lnx_04_stats_analytics_token_roles_outcomes_and_dst_trends() {
         summary: summary.map(str::to_owned),
     };
 
-    // 1. Token 5-slice composition: standard reasoning <= output matches total_tokens exactly.
+    // 1. Token 4-slice composition: standard reasoning <= output matches total_tokens exactly.
     let totals = TokenTotals {
         input: 1_200,
         cache_read: 800,
@@ -19164,17 +19164,15 @@ fn anl_lnx_04_stats_analytics_token_roles_outcomes_and_dst_trends() {
         reasoning: 120,
     };
     let slices = token_composition(&totals);
-    assert_eq!(slices.len(), 5);
+    assert_eq!(slices.len(), 4);
     assert_eq!(slices[0].kind, StatsTokenKind::Input);
     assert_eq!(slices[0].tokens, 1_200);
-    assert_eq!(slices[1].kind, StatsTokenKind::CacheRead);
-    assert_eq!(slices[1].tokens, 800);
-    assert_eq!(slices[2].kind, StatsTokenKind::CacheWrite);
-    assert_eq!(slices[2].tokens, 150);
-    assert_eq!(slices[3].kind, StatsTokenKind::Output);
-    assert_eq!(slices[3].tokens, 380); // 500 - 120 (non-reasoning text output)
-    assert_eq!(slices[4].kind, StatsTokenKind::Reasoning);
-    assert_eq!(slices[4].tokens, 120);
+    assert_eq!(slices[1].kind, StatsTokenKind::Cache);
+    assert_eq!(slices[1].tokens, 950); // 800 cache_read + 150 cache_write
+    assert_eq!(slices[2].kind, StatsTokenKind::Output);
+    assert_eq!(slices[2].tokens, 380); // 500 - 120 (non-reasoning text output)
+    assert_eq!(slices[3].kind, StatsTokenKind::Reasoning);
+    assert_eq!(slices[3].tokens, 120);
     let slice_sum: u128 = slices.iter().map(|s| s.tokens).sum();
     assert_eq!(slice_sum, total_tokens(&totals));
 
@@ -19187,12 +19185,16 @@ fn anl_lnx_04_stats_analytics_token_roles_outcomes_and_dst_trends() {
         reasoning: 90,
     };
     let over_slices = token_composition(&over_reasoning);
-    assert_eq!(over_slices[3].tokens, 0);
-    assert_eq!(over_slices[4].tokens, 90);
+    assert_eq!(over_slices[2].tokens, 0);
+    assert_eq!(over_slices[3].tokens, 90);
 
     // Edge case: all-zero totals -> 0 shares, no NaN.
     let zero_slices = token_composition(&TokenTotals::default());
-    assert!(zero_slices.iter().all(|s| s.tokens == 0 && s.share == 0.0));
+    assert!(
+        zero_slices
+            .iter()
+            .all(|s| s.tokens == 0 && s.share == 0.0 && !s.share.is_nan())
+    );
 
     // 2. Role breakdown & outcome breakdown.
     let role_runs = vec![
@@ -19316,24 +19318,143 @@ fn anl_lnx_04_stats_analytics_token_roles_outcomes_and_dst_trends() {
             None,
             None,
         ),
+        Run {
+            role: anulus_core::Role::L1,
+            ..make_run(
+                "INT-L1",
+                "2026-03-07T22:30:00Z",
+                EventKind::InteractiveTurn,
+                None,
+                "host-a",
+                "daily",
+                Some("general"),
+                Some("m-a"),
+                Some(8),
+                Some(Usage {
+                    input_tokens: Some(120),
+                    output_tokens: Some(30),
+                    ..Usage::default()
+                }),
+                None,
+            )
+        },
+        Run {
+            role: anulus_core::Role::L2Interactive,
+            ..make_run(
+                "INT-L2",
+                "2026-03-07T22:45:00Z",
+                EventKind::InteractiveTurn,
+                None,
+                "host-a",
+                "studio",
+                Some("general"),
+                Some("m-a"),
+                Some(9),
+                Some(Usage {
+                    input_tokens: Some(40),
+                    output_tokens: Some(10),
+                    ..Usage::default()
+                }),
+                None,
+            )
+        },
+        Run {
+            role: anulus_core::Role::L2Handoff,
+            ..make_run(
+                "HF-FAIL",
+                "2026-03-07T23:00:00Z",
+                EventKind::Failed,
+                Some(ReasonCode::EnvIssue),
+                "host-b",
+                "studio",
+                Some("general"),
+                Some("m-c"),
+                Some(5),
+                None,
+                None,
+            )
+        },
+        Run {
+            role: anulus_core::Role::Verify,
+            ..make_run(
+                "VF-ABORT",
+                "2026-03-07T23:10:00Z",
+                EventKind::Aborted,
+                None,
+                "host-b",
+                "studio",
+                Some("general"),
+                Some("m-b"),
+                Some(4),
+                None,
+                None,
+            )
+        },
     ];
     let roles = role_breakdown(&role_runs);
+    assert_eq!(roles.len(), 4);
+    assert_eq!(
+        roles.iter().map(|r| r.role).collect::<Vec<_>>(),
+        StatsRoleKind::ALL
+    );
+    let l1 = roles.iter().find(|r| r.role == StatsRoleKind::L1).unwrap();
+    let l2 = roles.iter().find(|r| r.role == StatsRoleKind::L2).unwrap();
     let l3 = roles.iter().find(|r| r.role == StatsRoleKind::L3).unwrap();
     let verify = roles
         .iter()
         .find(|r| r.role == StatsRoleKind::Verify)
         .unwrap();
-    let handoff = roles
-        .iter()
-        .find(|r| r.role == StatsRoleKind::Handoff)
-        .unwrap();
+    assert_eq!(l1.run_count, 1); // INT-L1
+    assert_eq!(l2.run_count, 3); // R4 (HandoffDelivered), INT-L2, HF-FAIL (Failed L2Handoff)
     assert_eq!(l3.run_count, 2); // R1 (Delivered), R7 (GapBlocked)
-    assert_eq!(verify.run_count, 5); // R2, R3 (Failed with verify* profile), R5, R6, R8
-    assert_eq!(handoff.run_count, 1); // R4
+    assert_eq!(verify.run_count, 6); // R2, R3 (verify* profile), R5, R6, R8, VF-ABORT (Verify role)
+    assert_eq!(l1.tokens, 150);
+    assert_eq!(l2.tokens, 150); // 100 (R4) + 50 (INT-L2)
     assert_eq!(l3.tokens, 500);
     assert_eq!(verify.tokens, 400);
-    assert_eq!(handoff.tokens, 100);
-    assert!((l3.token_share - 0.5).abs() < 1e-9);
+    let total_role_tokens: u128 = roles.iter().map(|r| r.tokens).sum();
+    assert_eq!(total_role_tokens, 1_200);
+    let total_role_share: f64 = roles.iter().map(|r| r.token_share).sum();
+    assert!((total_role_share - 1.0).abs() < 1e-9);
+    assert!((l3.token_share - (500.0 / 1_200.0)).abs() < 1e-9);
+    assert_eq!(
+        stats_analytics::role_kind_for_event(EventKind::InteractiveTurn),
+        StatsRoleKind::L2
+    );
+    assert_eq!(
+        stats_analytics::role_kind_for_event(EventKind::HandoffDelivered),
+        StatsRoleKind::L2
+    );
+    assert_eq!(
+        stats_analytics::role_kind_for_event(EventKind::VerifyPassed),
+        StatsRoleKind::Verify
+    );
+    assert_eq!(
+        stats_analytics::role_kind_for_event(EventKind::NeedsHuman),
+        StatsRoleKind::Verify
+    );
+    // Zero-token role breakdown has no NaN.
+    let zero_roles = role_breakdown(&[Run {
+        usage: None,
+        ..make_run(
+            "ZERO",
+            "2026-03-07T23:20:00Z",
+            EventKind::Delivered,
+            None,
+            "host-a",
+            "daily",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }]);
+    assert!(
+        zero_roles
+            .iter()
+            .all(|r| r.tokens == 0 && r.token_share == 0.0 && !r.token_share.is_nan())
+    );
 
     let outcomes = outcome_breakdown(&role_runs);
     let count_of = |k: StatsOutcomeKind| outcomes.iter().find(|o| o.kind == k).unwrap().count;
@@ -19341,7 +19462,7 @@ fn anl_lnx_04_stats_analytics_token_roles_outcomes_and_dst_trends() {
     assert_eq!(count_of(StatsOutcomeKind::TechRework), 1); // R5
     assert_eq!(count_of(StatsOutcomeKind::SpecRework), 1); // R6
     assert_eq!(count_of(StatsOutcomeKind::GapBlocked), 1); // R7
-    assert_eq!(count_of(StatsOutcomeKind::BlockedOrFailed), 1); // R3
+    assert_eq!(count_of(StatsOutcomeKind::BlockedOrFailed), 3); // R3 + HF-FAIL + VF-ABORT
 
     // 3. DST spring-forward (23h day: 2026-03-08 in America/New_York) & fall-back (25h day: 2026-11-01).
     #[allow(deprecated)]
@@ -19676,8 +19797,51 @@ fn anl_lnx_04_stats_analytics_token_roles_outcomes_and_dst_trends() {
         ));
     }
     assert_eq!(
+        StatsRunStatusFilter::ALL,
+        [
+            StatsRunStatusFilter::All,
+            StatsRunStatusFilter::Interactive,
+            StatsRunStatusFilter::Passed,
+            StatsRunStatusFilter::Rework,
+            StatsRunStatusFilter::Blocked,
+            StatsRunStatusFilter::Failed,
+        ]
+    );
+    assert_eq!(
         filtered_runs(&many_runs, StatsRunStatusFilter::All, "").len(),
         35
+    );
+    assert_eq!(
+        filtered_runs(&many_runs, StatsRunStatusFilter::Interactive, "").len(),
+        0
+    );
+    let mut with_interactive = many_runs.clone();
+    with_interactive.push(Run {
+        role: anulus_core::Role::L1,
+        ..make_run(
+            "SESSION-L1-12345",
+            "2026-05-20T12:00:00Z",
+            EventKind::InteractiveTurn,
+            None,
+            "std-host",
+            "daily",
+            Some("general"),
+            Some("model-x"),
+            Some(5),
+            None,
+            None,
+        )
+    });
+    assert_eq!(
+        filtered_runs(&with_interactive, StatsRunStatusFilter::Interactive, "")
+            .iter()
+            .map(|r| r.task_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["SESSION-L1-12345"]
+    );
+    assert_eq!(
+        filtered_runs(&with_interactive, StatsRunStatusFilter::Passed, "").len(),
+        14
     );
     assert_eq!(
         filtered_runs(&many_runs, StatsRunStatusFilter::Passed, "").len(),
@@ -19895,6 +20059,52 @@ fn anl_lnx_04_stats_analytics_quality_l3_and_cross_family_isolation() {
     assert_eq!(q.tech_bug_rework_rate, Some(0.25));
     assert_eq!(q.tech_bug_count, 1);
     assert_eq!(q.spec_rework_count, 0);
+
+    // Mixing interactive turns into report.runs must not alter any quality metric.
+    let mut report_with_interactive = report.clone();
+    report_with_interactive.runs.push(Run {
+        role: anulus_core::Role::L1,
+        ..make_run(
+            "INT-1",
+            EventKind::InteractiveTurn,
+            "alpha",
+            "shared-model",
+            "general",
+            12,
+            None,
+            None,
+        )
+    });
+    report_with_interactive.runs.push(Run {
+        role: anulus_core::Role::L2Interactive,
+        ..make_run(
+            "INT-2",
+            EventKind::InteractiveTurn,
+            "beta",
+            "shared-model",
+            "general",
+            18,
+            None,
+            None,
+        )
+    });
+    assert_eq!(quality_summary(&report_with_interactive), q);
+    // When report.runs contains only interactive turns, delivered_count falls back to overall.deliveries.
+    let mut only_interactive = report.clone();
+    only_interactive.runs = vec![Run {
+        role: anulus_core::Role::L1,
+        ..make_run(
+            "INT-ONLY",
+            EventKind::InteractiveTurn,
+            "alpha",
+            "shared-model",
+            "general",
+            10,
+            None,
+            None,
+        )
+    }];
+    assert_eq!(quality_summary(&only_interactive).delivered_count, 3);
 
     let matrix = efficiency_matrix(&report);
     assert_eq!(matrix.points.len(), 2);
@@ -20241,18 +20451,25 @@ code = [{{ engine = "eng-a" }}]
         });
 
         let ctrl = handle.controller().unwrap();
-        // Module 1: Overview (Donut and Outcome SegmentedBar)
-        assert_eq!(ctrl.chart_count(), 2);
-        assert!(ctrl.legend_dot_count() >= 10);
+        // Module 1: Overview (Symmetric dual Donuts + Outcome SegmentedBar)
+        assert_eq!(ctrl.chart_count(), 3);
+        assert_eq!(ctrl.donut_count(), 2);
+        assert_eq!(ctrl.legend_dot_count(), 13); // 4 token + 4 role + 5 outcome
         let mut labels = Vec::new();
         collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
         let texts: Vec<String> = labels.iter().map(|l| l.text().to_string()).collect();
-        assert!(texts.iter().any(|t| t == text(Key::StatsTextOutputLabel)));
+        assert!(texts.iter().any(|t| t == text(Key::StatsCacheShortLabel)));
+        assert!(texts.iter().any(|t| t == text(Key::StatsOutputShortLabel)));
         assert!(
             texts
                 .iter()
                 .any(|t| t == text(Key::StatsTokenCompositionTitle))
         );
+        assert!(texts.iter().any(|t| t == text(Key::StatsRoleShareTitle)));
+        assert!(texts.iter().any(|t| t == text(Key::StatsRoleL1)));
+        assert!(texts.iter().any(|t| t == text(Key::StatsRoleL2)));
+        assert!(texts.iter().any(|t| t == text(Key::StatsRoleL3)));
+        assert!(texts.iter().any(|t| t == text(Key::StatsRoleVerify)));
 
         // Module 2: Usage (2 charts: Trend VerticalBar + Breakdown HorizontalBar)
         ctrl.select_section(StatsSection::Usage);
@@ -20348,6 +20565,265 @@ code = [{{ engine = "eng-a" }}]
         if let Some(w) = handle.window() {
             w.close();
         }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle.controller().is_none()
+        });
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+    });
+}
+
+#[test]
+fn anl_lnx_11_xvfb_stats_interactive_rows_and_narrow_window() {
+    use anulus_core::ledger::Timestamp;
+    use gtk4::prelude::*;
+    use stats::{StatsSection, StatsTestHandle};
+    use stats_analytics::StatsRunStatusFilter;
+    use std::{cell::Cell, fs};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+
+        let l1_task = "sess-l1-一二三四五六七八";
+        let l2_task = "sess-l2-aabbccddeeff";
+        let events = [
+            serde_json::json!({
+                "ts": "2026-12-20T09:00:00Z",
+                "event_id": "ev-del-1",
+                "host": "workstation-a",
+                "task_id": "NORMAL-1",
+                "job_id": "job-norm-1",
+                "brief_version": "v1",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "eng-a",
+                "model": "model-a",
+                "model_family": "alpha",
+                "profile": "code",
+                "duration_sec": 30,
+                "usage": {"input_tokens": 5000, "cache_read_tokens": 1000, "output_tokens": 1000, "reasoning_tokens": 200},
+                "summary": "Normal delivery summary"
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T09:30:00Z",
+                "event_id": "ev-vf-1",
+                "host": "workstation-a",
+                "task_id": "NORMAL-1",
+                "job_id": "job-vf-1",
+                "parent_job_id": "job-norm-1",
+                "brief_version": "v1",
+                "event": "verify_passed",
+                "role": "VERIFY",
+                "reason_code": "ok",
+                "engine": "eng-a",
+                "model": "model-b",
+                "model_family": "beta",
+                "profile": "verify_cross",
+                "duration_sec": 10,
+                "usage": {"input_tokens": 1000, "output_tokens": 200}
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T10:00:00Z",
+                "event_id": "ev-int-l1",
+                "host": "workstation-a",
+                "task_id": l1_task,
+                "event": "interactive_turn",
+                "role": "L1",
+                "engine": "eng-a",
+                "model": "model-a",
+                "model_family": "alpha",
+                "profile": "general",
+                "duration_sec": 12,
+                "usage": {"input_tokens": 1200, "cache_read_tokens": 400, "output_tokens": 300},
+                "summary": "Must never expand"
+            }),
+            serde_json::json!({
+                "ts": "2026-12-20T11:00:00Z",
+                "event_id": "ev-int-l2",
+                "host": "laptop-b",
+                "task_id": l2_task,
+                "event": "interactive_turn",
+                "role": "L2_INTERACTIVE",
+                "engine": "eng-a",
+                "model": "model-b",
+                "model_family": "beta",
+                "profile": "general",
+                "duration_sec": 15,
+                "usage": {"input_tokens": 800, "output_tokens": 200},
+                "summary": "Must never expand either"
+            }),
+        ];
+        fs::write(
+            home.join("root/runs/all.jsonl"),
+            events.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "home/root"
+
+[engines.eng-a]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "eng-a" }]
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let handle = StatsTestHandle::open_with_options(
+            worker.clone(),
+            vec!["daily".into()],
+            StatsSection::Overview,
+            now_secs,
+            Some(glib::TimeZone::utc()),
+            |_| {},
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+        });
+
+        let ctrl = handle.controller().unwrap();
+        let win = handle.window().unwrap();
+
+        // Overview: symmetric dual donuts (2 Donut charts + 1 Outcome SegmentedBar).
+        assert_eq!(ctrl.chart_count(), 3);
+        assert_eq!(ctrl.donut_count(), 2);
+        assert_eq!(ctrl.legend_dot_count(), 13);
+
+        // Runs module: 6 status buttons and interactive rows are non-expandable with teal dot & role prefix.
+        ctrl.select_section(StatsSection::Runs);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        let seg_buttons = {
+            let mut btns = Vec::new();
+            collect_buttons_in_widget(ctrl.page_widget().upcast_ref(), &mut btns);
+            btns.into_iter()
+                .filter(|b| b.has_css_class("stats-seg-btn"))
+                .count()
+        };
+        assert_eq!(seg_buttons, 6);
+
+        // Filter to Interactive only.
+        ctrl.set_runs_status_filter(StatsRunStatusFilter::Interactive);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+
+        let mut buttons = Vec::new();
+        collect_buttons_in_widget(ctrl.page_widget().upcast_ref(), &mut buttons);
+        assert!(
+            buttons
+                .iter()
+                .all(|b| !b.has_css_class("stats-run-row-btn")),
+            "interactive rows must not be wrapped in expandable buttons"
+        );
+
+        let mut labels = Vec::new();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let expected_l1_prefix = format!(
+            "{} {}",
+            text(Key::StatsRoleL1),
+            l1_task.chars().take(11).collect::<String>()
+        );
+        let expected_l2_prefix = format!(
+            "{} {}",
+            text(Key::StatsRoleL2),
+            l2_task.chars().take(11).collect::<String>()
+        );
+        let l1_lbl = labels
+            .iter()
+            .find(|l| l.text() == expected_l1_prefix)
+            .expect("missing L1 interactive prefix label");
+        assert_eq!(l1_lbl.tooltip_text().as_deref(), Some(l1_task));
+        let l2_lbl = labels
+            .iter()
+            .find(|l| l.text() == expected_l2_prefix)
+            .expect("missing L2 interactive prefix label");
+        assert_eq!(l2_lbl.tooltip_text().as_deref(), Some(l2_task));
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.text() == text(Key::StatsEventInteractiveTurn))
+        );
+
+        // Count teal event dots (expect 2).
+        fn count_class(w: &gtk4::Widget, class: &str) -> usize {
+            let mut n = usize::from(w.has_css_class(class));
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                n += count_class(&c, class);
+                child = c.next_sibling();
+            }
+            n
+        }
+        assert_eq!(
+            count_class(ctrl.page_widget().upcast_ref(), "teal"),
+            2,
+            "expected 2 teal dots for interactive rows"
+        );
+
+        // Attempting to expand an interactive row programmatically is ignored.
+        ctrl.toggle_run_expanded("ev-int-l1");
+        assert!(!ctrl.expanded_run_ids().contains("ev-int-l1"));
+
+        // Verify 840x560 narrow window sizing holds cleanly without panic/rebound.
+        win.set_default_size(840, 560);
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        ctrl.set_runs_status_filter(StatsRunStatusFilter::All);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        // Normal row still expands cleanly.
+        ctrl.toggle_run_expanded("ev-del-1");
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert!(ctrl.expanded_run_ids().contains("ev-del-1"));
+        labels.clear();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        assert!(labels.iter().any(|l| l.text() == "Normal delivery summary"));
+
+        drop(ctrl);
+        win.close();
+        drop(win);
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(20));
             handle.controller().is_none()
@@ -21334,35 +21810,36 @@ general = [{ engine = "local" }]
         assert_eq!(text_in(3), ["Median Duration", "42s", "P90 42s"]);
         assert!(text_in(2)[2].starts_with("Cache Hit 50.0%"));
         assert!(text_in(2)[2].ends_with("Input 500 · Output 100"));
-        let role_share =
-            find_widget_with_class(ctrl.page_widget().upcast_ref(), "stats-role-share")
-                .unwrap()
-                .downcast::<gtk4::Grid>()
-                .unwrap();
-        for (row, role) in [(1, "L3"), (3, "Verify"), (5, "Handoff")] {
-            assert_eq!(labels_in(&role_share.child_at(0, row).unwrap()), [role]);
-            assert!(
-                role_share
-                    .child_at(0, row + 1)
-                    .unwrap()
-                    .has_css_class("stats-role-share-bar")
-            );
-            for column in [1, 2] {
-                let header = role_share.child_at(column, 0).unwrap();
-                let cell = role_share.child_at(column, row).unwrap();
-                assert_eq!(header.width(), cell.width());
-                let expected_share = if row == 1 { "100.0%" } else { "0.0%" };
-                assert_eq!(labels_in(&cell)[1], expected_share);
-            }
-        }
         assert!(
-            role_share.child_at(0, 7).is_none(),
-            "expected one row per role"
+            find_widget_with_class(ctrl.page_widget().upcast_ref(), "stats-role-share").is_none(),
+            "legacy stats-role-share grid must be removed"
         );
-        assert_eq!(
-            role_share.child_at(1, 0).unwrap().width(),
-            role_share.child_at(2, 0).unwrap().width()
+        assert!(
+            find_widget_with_class(ctrl.page_widget().upcast_ref(), "stats-role-share-bar")
+                .is_none(),
+            "legacy stats-role-share-bar must be removed"
         );
+        assert_eq!(ctrl.chart_count(), 2); // filtered run is Delivered only, so Outcome card is empty
+        assert_eq!(ctrl.donut_count(), 2);
+        let role_title = {
+            let mut labels = Vec::new();
+            collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+            labels
+                .into_iter()
+                .find(|l| l.text() == "Role Share")
+                .unwrap()
+        };
+        let role_card = role_title.parent().unwrap().parent().unwrap();
+        let role_texts = labels_in(&role_card);
+        for (role, share) in [
+            ("L1", "0.0%"),
+            ("L2", "0.0%"),
+            ("L3", "100.0%"),
+            ("Verify", "0.0%"),
+        ] {
+            let pos = role_texts.iter().position(|t| t == role).unwrap();
+            assert_eq!(role_texts[pos + 2], share, "role {role}: {role_texts:?}");
+        }
 
         choose("remote");
         wait_loaded();

@@ -64,6 +64,7 @@ impl StatsSection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatsRunStatusFilter {
     All,
+    Interactive,
     Passed,
     Rework,
     Blocked,
@@ -71,8 +72,9 @@ pub enum StatsRunStatusFilter {
 }
 
 impl StatsRunStatusFilter {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::All,
+        Self::Interactive,
         Self::Passed,
         Self::Rework,
         Self::Blocked,
@@ -254,8 +256,7 @@ pub fn median(values: &[f64]) -> Option<f64> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum StatsTokenKind {
     Input,
-    CacheRead,
-    CacheWrite,
+    Cache,
     Output,
     Reasoning,
 }
@@ -267,15 +268,16 @@ pub struct StatsTokenCompositionSlice {
     pub share: f64,
 }
 
-/// 5 non-overlapping token categories. `Output` represents non-reasoning text output
-/// (`output.saturating_sub(reasoning)`) so that when `reasoning <= output`, the sum of
-/// all 5 slices equals `input + cache_read + cache_write + output` token-for-token.
+/// 4 non-overlapping token categories. `Cache` merges `cache_read` and `cache_write`,
+/// and `Output` represents non-reasoning text output (`output.saturating_sub(reasoning)`)
+/// so that when `reasoning <= output`, the sum of all 4 slices equals
+/// `input + cache_read + cache_write + output` token-for-token.
 pub fn token_composition(totals: &TokenTotals) -> Vec<StatsTokenCompositionSlice> {
+    let cache = totals.cache_read.saturating_add(totals.cache_write);
     let text_output = totals.output.saturating_sub(totals.reasoning);
     let values = [
         (StatsTokenKind::Input, totals.input),
-        (StatsTokenKind::CacheRead, totals.cache_read),
-        (StatsTokenKind::CacheWrite, totals.cache_write),
+        (StatsTokenKind::Cache, cache),
         (StatsTokenKind::Output, text_output),
         (StatsTokenKind::Reasoning, totals.reasoning),
     ];
@@ -298,33 +300,34 @@ pub fn token_composition(totals: &TokenTotals) -> Vec<StatsTokenCompositionSlice
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum StatsRoleKind {
+    L1,
+    L2,
     L3,
     Verify,
-    Handoff,
 }
 
 impl StatsRoleKind {
-    pub const ALL: [Self; 3] = [Self::L3, Self::Verify, Self::Handoff];
+    pub const ALL: [Self; 4] = [Self::L1, Self::L2, Self::L3, Self::Verify];
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatsRoleSlice {
     pub role: StatsRoleKind,
     pub run_count: usize,
-    pub run_share: f64,
     pub tokens: u128,
     pub token_share: f64,
 }
 
 pub fn role_kind_for_event(event: EventKind) -> StatsRoleKind {
     match event {
+        EventKind::InteractiveTurn
+        | EventKind::HandoffStarted
+        | EventKind::HandoffDelivered
+        | EventKind::HandoffEscalated => StatsRoleKind::L2,
         EventKind::VerifyStarted
         | EventKind::VerifyPassed
         | EventKind::VerifyRework
         | EventKind::NeedsHuman => StatsRoleKind::Verify,
-        EventKind::HandoffStarted | EventKind::HandoffDelivered | EventKind::HandoffEscalated => {
-            StatsRoleKind::Handoff
-        }
         EventKind::Dispatched
         | EventKind::Replied
         | EventKind::Aborted
@@ -334,20 +337,36 @@ pub fn role_kind_for_event(event: EventKind) -> StatsRoleKind {
         | EventKind::HumanSignedOff
         | EventKind::LightDone
         | EventKind::ManualOverride
-        | EventKind::InteractiveTurn
         | EventKind::Failed => StatsRoleKind::L3,
     }
 }
 
 pub fn role_kind_for_run(run: &Run) -> StatsRoleKind {
-    if matches!(run.latest_event, EventKind::Failed | EventKind::Aborted)
-        && run
-            .profile
-            .as_deref()
-            .map(|p| p.trim().to_ascii_lowercase())
-            .is_some_and(|p| p.starts_with("verify"))
-    {
-        return StatsRoleKind::Verify;
+    match run.latest_event {
+        EventKind::InteractiveTurn => {
+            return if run.role == anulus_core::Role::L1 {
+                StatsRoleKind::L1
+            } else {
+                StatsRoleKind::L2
+            };
+        }
+        EventKind::Failed | EventKind::Aborted => {
+            if run.role == anulus_core::Role::L2Handoff {
+                return StatsRoleKind::L2;
+            }
+            if run.role == anulus_core::Role::Verify {
+                return StatsRoleKind::Verify;
+            }
+            if run
+                .profile
+                .as_deref()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .is_some_and(|p| p.starts_with("verify"))
+            {
+                return StatsRoleKind::Verify;
+            }
+        }
+        _ => {}
     }
     role_kind_for_event(run.latest_event)
 }
@@ -361,7 +380,6 @@ pub fn role_breakdown(runs: &[Run]) -> Vec<StatsRoleSlice> {
         let entry = token_sums.entry(role).or_default();
         *entry = entry.saturating_add(run_tokens(run));
     }
-    let total_runs = runs.len();
     let total_tokens: u128 = token_sums
         .values()
         .fold(0u128, |acc, v| acc.saturating_add(*v));
@@ -373,11 +391,6 @@ pub fn role_breakdown(runs: &[Run]) -> Vec<StatsRoleSlice> {
             StatsRoleSlice {
                 role,
                 run_count,
-                run_share: if total_runs > 0 {
-                    run_count as f64 / total_runs as f64
-                } else {
-                    0.0
-                },
                 tokens,
                 token_share: if total_tokens > 0 {
                     tokens as f64 / total_tokens as f64
@@ -591,17 +604,20 @@ pub struct StatsQualitySummary {
 }
 
 pub fn quality_summary(report: &StatsReport) -> StatsQualitySummary {
-    let delivered_from_runs = report
+    let runs: Vec<&Run> = report
         .runs
+        .iter()
+        .filter(|r| r.latest_event != EventKind::InteractiveTurn)
+        .collect();
+    let delivered_from_runs = runs
         .iter()
         .filter(|r| r.latest_event == EventKind::Delivered)
         .count();
-    let gap_blocked_count = report
-        .runs
+    let gap_blocked_count = runs
         .iter()
         .filter(|r| r.latest_event == EventKind::GapBlocked)
         .count();
-    let delivered_count = if report.runs.is_empty() {
+    let delivered_count = if runs.is_empty() {
         report.overall.deliveries
     } else {
         delivered_from_runs
@@ -614,9 +630,7 @@ pub fn quality_summary(report: &StatsReport) -> StatsQualitySummary {
     let verify_passed_count = if has_overall_verify {
         report.overall.verify_passed
     } else {
-        report
-            .runs
-            .iter()
+        runs.iter()
             .filter(|r| {
                 matches!(
                     r.latest_event,
@@ -628,9 +642,7 @@ pub fn quality_summary(report: &StatsReport) -> StatsQualitySummary {
     let verify_rework_count = if has_overall_verify {
         report.overall.verify_rework
     } else {
-        report
-            .runs
-            .iter()
+        runs.iter()
             .filter(|r| r.latest_event == EventKind::VerifyRework)
             .count()
     };
@@ -638,32 +650,29 @@ pub fn quality_summary(report: &StatsReport) -> StatsQualitySummary {
     let verify_intercept_rate =
         (verify_denom > 0).then(|| verify_rework_count as f64 / verify_denom as f64);
 
-    let runs_verify_rework = report
-        .runs
+    let runs_verify_rework = runs
         .iter()
         .filter(|r| r.latest_event == EventKind::VerifyRework)
         .count();
-    let runs_tech_bug = report
-        .runs
+    let runs_tech_bug = runs
         .iter()
         .filter(|r| {
             r.latest_event == EventKind::VerifyRework && r.reason_code == Some(ReasonCode::TechBug)
         })
         .count();
 
-    let tech_bug_count = if !report.runs.is_empty()
-        && (!has_overall_verify || runs_verify_rework == verify_rework_count)
-    {
-        runs_tech_bug.min(verify_rework_count)
-    } else if let Some(overall_rate) = report.overall.tech_bug_rework_rate
-        && overall_rate.is_finite()
-        && verify_denom > 0
-    {
-        let inferred = (overall_rate * verify_denom as f64).round().max(0.0) as usize;
-        inferred.min(verify_rework_count)
-    } else {
-        runs_tech_bug.min(verify_rework_count)
-    };
+    let tech_bug_count =
+        if !runs.is_empty() && (!has_overall_verify || runs_verify_rework == verify_rework_count) {
+            runs_tech_bug.min(verify_rework_count)
+        } else if let Some(overall_rate) = report.overall.tech_bug_rework_rate
+            && overall_rate.is_finite()
+            && verify_denom > 0
+        {
+            let inferred = (overall_rate * verify_denom as f64).round().max(0.0) as usize;
+            inferred.min(verify_rework_count)
+        } else {
+            runs_tech_bug.min(verify_rework_count)
+        };
     let spec_rework_count = verify_rework_count.saturating_sub(tech_bug_count);
 
     let tech_bug_rework_rate = if let Some(overall_rate) = report.overall.tech_bug_rework_rate {
@@ -1139,6 +1148,7 @@ pub fn host_distribution(runs: &[Run]) -> Vec<StatsHostSummary> {
 pub fn matches_status_filter(event: EventKind, filter: StatsRunStatusFilter) -> bool {
     match filter {
         StatsRunStatusFilter::All => true,
+        StatsRunStatusFilter::Interactive => event == EventKind::InteractiveTurn,
         StatsRunStatusFilter::Passed => matches!(
             event,
             EventKind::Delivered
