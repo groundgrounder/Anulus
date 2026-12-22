@@ -367,24 +367,84 @@ public final class AppStore {
     }
 
     public func reloadConfiguration() async {
-        await reloadConfiguration {
-            WindowCloseGuard.confirm(hasUnsavedFile: $0, reloading: true)
+        guard !isShutDown, !isReloading else { return }
+        if host == nil {
+            isReloading = true
+            defer { isReloading = false }
+            await start()
+            return
+        }
+        let outcome = await reloadHostInPlace()
+        guard outcome == .reloaded, let openSettings = settingsWindowController.activeStore else { return }
+        await replaceOpenSettingsStore(preserving: openSettings, externalConfigChanged: false)
+    }
+
+    private enum ConfigReloadOutcome {
+        case reloaded
+        case failed
+        case skipped
+    }
+
+    private func reloadHostInPlace() async -> ConfigReloadOutcome {
+        guard !isShutDown, !isReloading, let host else { return .skipped }
+        isReloading = true
+        defer { isReloading = false }
+
+        let generation = startGeneration
+        let configPath = launchOptions.configPath
+        let homeDir = launchOptions.homeDir
+        let login = await loginEnvironment()
+        guard !isShutDown, self.host === host, generation == startGeneration else { return .skipped }
+        let mergedPath = effectiveAgentPath(
+            loginPath: login.path,
+            currentPath: ProcessInfo.processInfo.environment["PATH"],
+            homeDir: homeDir
+        )
+        let proxies = resolveInheritedProxy(login.proxyEnvironment)
+        let result = await Task.detached(priority: .userInitiated) {
+            Result {
+                try host.setInheritedProxyEnv(env: proxies)
+                let nextChoices = try host.reloadConfig()
+                let nextOverview = try host.overview()
+                let externalEditor = (try? host.runtimeSettings())?.externalEditor
+                let fingerprint = AppStore.readConfigDiskFingerprint(at: configPath)
+                return (nextChoices, nextOverview, externalEditor, fingerprint)
+            }
+        }.value
+        guard !isShutDown, self.host === host, generation == startGeneration else { return .skipped }
+
+        switch result {
+        case let .success((nextChoices, nextOverview, externalEditor, fingerprint)):
+            resolvedPathEnv = mergedPath
+            choices = nextChoices
+            cachedExternalEditor = externalEditor
+            loadedConfigFingerprint = fingerprint
+            configLoadError = nil
+            globalErrorBanner = nil
+            applyOverview(nextOverview)
+            return .reloaded
+        case let .failure(error):
+            globalErrorBanner = ErrorLocalizer.localizeHostError(error)
+            return .failed
         }
     }
 
-    func reloadConfiguration(confirm: (Bool) -> Bool) async {
-        guard !isShutDown, !isReloading else { return }
-        isReloading = true
-        defer { isReloading = false }
-        let requiresConfirmation = await requiresShutdownConfirmation()
-        guard !isShutDown else { return }
-        if requiresConfirmation && !confirm(inspector.hasUnsavedEdits) { return }
-
-        await shutdownHostOnly().value
-        guard !isShutDown else { return }
-        shutdownTask = nil
-        inspector = FileInspectorStore()
-        await start()
+    private func replaceOpenSettingsStore(
+        preserving previous: SettingsStore,
+        externalConfigChanged: Bool
+    ) async {
+        guard !isShutDown, settingsWindowController.activeStore === previous else { return }
+        let refreshed = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
+        refreshed.activeTab = previous.activeTab
+        refreshed.externalConfigChanged = externalConfigChanged
+        settingsWindowController.replaceStore(
+            refreshed,
+            autoLoad: false,
+            colorScheme: colorSchemePreference,
+            increasedContrastOverride: inspectIncreasedContrastOverride,
+            reduceTransparencyOverride: inspectReduceTransparencyOverride
+        )
+        await refreshed.load()
     }
 
     public var activeRunningSessionCount: Int {
@@ -445,16 +505,6 @@ public final class AppStore {
         return await Task.detached(priority: .userInitiated) {
             host.hasActiveSessions() || host.hasRunningWork()
         }.value
-    }
-
-    private func reloadHostSilentlyForExternalConfig() async {
-        guard !isShutDown, !isReloading else { return }
-        isReloading = true
-        defer { isReloading = false }
-        await shutdownHostOnly(preserveSettingsWindow: true).value
-        guard !isShutDown else { return }
-        shutdownTask = nil
-        await start()
     }
 
     @discardableResult
@@ -1223,24 +1273,16 @@ public final class AppStore {
         guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === settingsStore else { return }
 
         if Self.configFingerprintChanged(from: loadedConfigFingerprint, to: currentFingerprint) {
-            let hasActive = await hasActiveSessionsForConfigReload()
+            let outcome = await reloadHostInPlace()
             guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === settingsStore else { return }
-            if !hasActive {
-                await reloadHostSilentlyForExternalConfig()
-                guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === settingsStore else { return }
-                let refreshed = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
-                refreshed.activeTab = settingsStore.activeTab
-                settingsWindowController.replaceStore(
-                    refreshed,
-                    autoLoad: false,
-                    colorScheme: colorSchemePreference,
-                    increasedContrastOverride: inspectIncreasedContrastOverride,
-                    reduceTransparencyOverride: inspectReduceTransparencyOverride
-                )
-                await refreshed.load()
+            switch outcome {
+            case .reloaded:
+                await replaceOpenSettingsStore(preserving: settingsStore, externalConfigChanged: false)
                 return
-            } else {
+            case .failed:
                 settingsStore.externalConfigChanged = true
+            case .skipped:
+                break
             }
         } else {
             settingsStore.externalConfigChanged = false
@@ -1257,23 +1299,15 @@ public final class AppStore {
         guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === existingStore else { return }
         guard Self.configFingerprintChanged(from: loadedConfigFingerprint, to: currentFingerprint) else { return }
 
-        let hasActive = await hasActiveSessionsForConfigReload()
+        let outcome = await reloadHostInPlace()
         guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === existingStore else { return }
-        if !hasActive {
-            await reloadHostSilentlyForExternalConfig()
-            guard !Task.isCancelled, !isShutDown, settingsWindowController.activeStore === existingStore else { return }
-            let refreshed = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
-            refreshed.activeTab = existingStore.activeTab
-            settingsWindowController.replaceStore(
-                refreshed,
-                autoLoad: false,
-                colorScheme: colorSchemePreference,
-                increasedContrastOverride: inspectIncreasedContrastOverride,
-                reduceTransparencyOverride: inspectReduceTransparencyOverride
-            )
-            await refreshed.load()
-        } else {
+        switch outcome {
+        case .reloaded:
+            await replaceOpenSettingsStore(preserving: existingStore, externalConfigChanged: false)
+        case .failed:
             existingStore.externalConfigChanged = true
+        case .skipped:
+            break
         }
     }
 

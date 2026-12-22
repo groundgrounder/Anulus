@@ -188,6 +188,9 @@ public enum ErrorLocalizer {
         if lower.contains("changed on disk") || lower.contains("configuration conflict") {
             return LocalizedSessionError(message: L10n.string("settings.error.disk_conflict"), retryable: false)
         }
+        if lower.contains("has an active session, job, or directory lock") {
+            return LocalizedSessionError(message: L10n.string("error.reload_active_workspace"), retryable: false)
+        }
         if lower.contains("already running") {
             return LocalizedSessionError(message: L10n.string("error.session_already_running"), retryable: false)
         }

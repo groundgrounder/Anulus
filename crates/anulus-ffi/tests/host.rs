@@ -1600,3 +1600,126 @@ esac
         assert!(format!("{error:?}").contains("cancelled"), "{error:?}");
     });
 }
+
+#[test]
+fn reload_config_keeps_live_session_and_rejects_invalid_or_active_workspace_edits() {
+    let fixture = Fixture::new();
+    let config_path = fixture.root.join("config.toml");
+    let original = fs::read_to_string(&config_path).unwrap();
+    let idle_dir = fixture.root.join("idle");
+    fs::create_dir(&idle_dir).unwrap();
+
+    let host = fixture.host();
+    let bus_before = host.bus_address().unwrap();
+    let session = host.open_session(Fixture::request()).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Ready);
+
+    let updated = original
+        .replace(
+            "[level1]",
+            "confirm_before_dispatch = true\nexternal_editor = [\"hx\"]\n\n[level1]",
+        )
+        .replace(
+            "EXAMPLE_API_KEY = \"offline-engine-secret\"",
+            "EXAMPLE_API_KEY = \"offline-engine-secret\"\nEXAMPLE_RELOAD_SECRET = \"ffi-reload-secret\"",
+        )
+        .replace(
+            "general = [{engine = \"example\"}]",
+            "general = [{engine = \"example\"}]\nfast = [{engine = \"example\"}]",
+        )
+        .replace(
+            "[profiles]",
+            r#"[engines.extra]
+program = "python3"
+protocol = "codex"
+codex_sandbox = "workspace-write"
+codex_approval_policy = "on-request"
+
+[profiles]"#,
+        )
+        + "\n[[level2]]\nid = \"idle\"\npath = \"idle\"\n";
+    fs::write(&config_path, &updated).unwrap();
+
+    let choices = host.reload_config().unwrap();
+    assert!(choices.profiles.contains(&"fast".to_string()));
+    assert!(choices.engines.contains(&"extra".to_string()));
+    let settings = host.runtime_settings().unwrap();
+    assert!(settings.confirm_before_dispatch);
+    assert_eq!(settings.external_editor, Some(vec!["hx".into()]));
+    assert!(
+        host.configured_workspaces()
+            .unwrap()
+            .level2
+            .iter()
+            .any(|ws| ws.id == "idle")
+    );
+    assert_eq!(host.bus_address().unwrap(), bus_before);
+    assert_eq!(
+        host.session_protocol(session.clone())
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionStateInfo::Ready
+    );
+    let updated_title = host
+        .update_session_title(session.clone(), "Title ffi-reload-secret".into())
+        .unwrap();
+    assert_eq!(updated_title.title, "Title [redacted]");
+
+    // Invalid TOML must not echo secrets or interrupt the running session.
+    fs::write(
+        &config_path,
+        format!("[engines.example.protocol_env]\nLEAKED = \"{ENGINE_VALUE}-toml-secret\"\n[broken"),
+    )
+    .unwrap();
+    let err = host.reload_config().unwrap_err();
+    assert!(matches!(err, AnulusFfiError::Invalid { .. }), "{err:?}");
+    let err_text = err.to_string();
+    assert!(!err_text.contains(ENGINE_VALUE), "{err_text}");
+    assert!(!err_text.contains("toml-secret"), "{err_text}");
+    assert_eq!(
+        host.runtime_settings().unwrap().external_editor,
+        Some(vec!["hx".into()])
+    );
+    assert_eq!(
+        host.session_protocol(session.clone())
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionStateInfo::Ready
+    );
+
+    // Modifying the workspace with an active session must be rejected cleanly.
+    let moved = updated.replace(
+        &format!("id = \"{WORKSPACE}\"\npath = \"{WORKSPACE}\""),
+        &format!("id = \"{WORKSPACE}\"\npath = \"moved\""),
+    );
+    fs::write(&config_path, &moved).unwrap();
+    let err = host.reload_config().unwrap_err();
+    assert!(matches!(err, AnulusFfiError::Invalid { .. }), "{err:?}");
+    assert!(
+        err.to_string()
+            .contains("has an active session, job, or directory lock"),
+        "{err}"
+    );
+    assert_eq!(
+        host.session_protocol(session.clone())
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionStateInfo::Ready
+    );
+    assert_eq!(
+        host.configured_workspaces()
+            .unwrap()
+            .level2
+            .iter()
+            .find(|ws| ws.id == WORKSPACE)
+            .unwrap()
+            .path,
+        WORKSPACE
+    );
+
+    host.close_host();
+    assert!(matches!(host.reload_config(), Err(AnulusFfiError::Closed)));
+}

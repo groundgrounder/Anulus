@@ -146,22 +146,14 @@ public enum WindowCloseGuard {
     }
 
     @MainActor
-    static func confirm(hasUnsavedFile: Bool, reloading: Bool = false) -> Bool {
+    static func confirm(hasUnsavedFile: Bool) -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        if reloading {
-            alert.messageText = L10n.string("reload.alert.title")
-            alert.informativeText = hasUnsavedFile
-                ? L10n.string("reload.alert.unsaved_message")
-                : L10n.string("reload.alert.message")
-            alert.addButton(withTitle: L10n.string("menu.reload_config"))
-        } else {
-            alert.messageText = L10n.string("quit.alert.title")
-            alert.informativeText = hasUnsavedFile
-                ? L10n.string("quit.alert.unsaved_message")
-                : L10n.string("quit.alert.message")
-            alert.addButton(withTitle: L10n.string("action.quit"))
-        }
+        alert.messageText = L10n.string("quit.alert.title")
+        alert.informativeText = hasUnsavedFile
+            ? L10n.string("quit.alert.unsaved_message")
+            : L10n.string("quit.alert.message")
+        alert.addButton(withTitle: L10n.string("action.quit"))
         alert.addButton(withTitle: L10n.string("action.cancel"))
         return alert.runModal() == .alertFirstButtonReturn
     }

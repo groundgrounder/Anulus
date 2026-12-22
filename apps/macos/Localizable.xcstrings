@@ -595,6 +595,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "待发送队列已满，请等待当前消息处理完成后再试。" } }
       }
     },
+    "error.reload_active_workspace": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Cannot reload: a workspace with an active session, job, or directory lock was changed. Restore it or finish the active work before reloading." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法热重载配置：存在活跃会话、作业或目录锁的工作区被修改。请恢复原配置或待相关工作结束后再重载。" } }
+      }
+    },
     "error.resume_unavailable": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "This historical session cannot be resumed. Retry connection or start a new session." } },
@@ -1157,24 +1163,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "仍有未保存的文件编辑或运行中的任务。退出会放弃未保存内容并中止正在进行的任务。" } }
       }
     },
-    "reload.alert.message": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Reloading will stop running tasks and clear queued messages." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新加载会中止运行中的任务并清空排队消息。" } }
-      }
-    },
-    "reload.alert.title": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Reload configuration?" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新加载配置？" } }
-      }
-    },
-    "reload.alert.unsaved_message": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Reloading will discard file edits, stop running tasks, and clear queued messages." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新加载会放弃未保存的文件编辑、中止运行中的任务并清空排队消息。" } }
-      }
-    },
     "receipt.dismiss": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Mark Handled" } },
@@ -1333,8 +1321,8 @@
     },
     "settings.external_change.message": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "config.toml was changed on disk while sessions are active. Reload configuration to apply the latest file." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "磁盘上的 config.toml 已被外部修改。当前仍有活跃会话，重新加载配置后即可应用最新文件。" } }
+        "en": { "stringUnit": { "state": "translated", "value": "config.toml changed on disk, but automatic hot reload could not be applied. Check syntax or active workspace changes, then reload configuration." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "磁盘上的 config.toml 已变更，但自动热重载未生效。请检查语法或活跃工作区变更后再重新加载配置。" } }
       }
     },
     "settings.general.confirm_dispatch": {

@@ -4269,6 +4269,36 @@ struct MarkdownEditorSettingsStatsTests {
         defer { L10n.resetConfigurationForTesting() }
 
         let fixture = try SettingsAndStatsHostFixture()
+        let mockScript = fixture.root.appending(path: "mock_acp.py")
+        let mockPython = """
+        import json, sys
+        for raw in sys.stdin:
+            frame = json.loads(raw)
+            method = frame.get("method")
+            if method == "initialize":
+                print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}},
+                }}), flush=True)
+            elif method == "session/new":
+                print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
+                    "sessionId": "live-acp-1",
+                }}), flush=True)
+            elif method == "session/close":
+                print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {}}), flush=True)
+                break
+        """
+        try Data(mockPython.utf8).write(to: mockScript)
+        let configWithLiveEngine = try String(contentsOf: fixture.config, encoding: .utf8) + """
+
+        [engines.live-acp]
+        program = "python3"
+        protocol = "acp"
+        protocol_args = ["-u", "\(mockScript.path)"]
+        enforce_landlock = false
+        """
+        try Data(configWithLiveEngine.utf8).write(to: fixture.config, options: .atomic)
+
         let options = LaunchOptions(
             configPath: fixture.config.path,
             dataDir: fixture.dataDir.path,
@@ -4276,9 +4306,11 @@ struct MarkdownEditorSettingsStatsTests {
         )
         let app = AppStore(launchOptions: options)
         let openCount = Mutex<Int>(0)
+        let openedHandle = Mutex<AnulusHostHandle?>(nil)
         app.hostOpener = { _, _ in
             openCount.withLock { $0 += 1 }
             let handle = try fixture.open()
+            openedHandle.withLock { $0 = handle }
             let choices = try handle.choices()
             let overview = try handle.overview()
             let editor = (try? handle.runtimeSettings())?.externalEditor
@@ -4312,7 +4344,7 @@ struct MarkdownEditorSettingsStatsTests {
         await app.openSettingsWindowAndPrepare()
         #expect(app.settingsWindow === settingsWindow)
 
-        // Case 1: External edit to config.toml with 0 active sessions silently reloads host & refreshes Settings.
+        // Case 1: External edit to config.toml with 0 active sessions hot-reloads in place (no host restart).
         app.closeSettingsWindow()
         let updatedToml1 = try String(contentsOf: fixture.config, encoding: .utf8)
             .replacingOccurrences(of: "confirm_before_dispatch = false", with: "confirm_before_dispatch = true")
@@ -4320,37 +4352,74 @@ struct MarkdownEditorSettingsStatsTests {
         try Data(updatedToml1.utf8).write(to: fixture.config, options: .atomic)
 
         await app.openSettingsWindowAndPrepare()
-        #expect(openCount.withLock { $0 } == 2)
+        #expect(openCount.withLock { $0 } == 1)
         let reloadedStore = try #require(app.activeSettingsStore)
         #expect(reloadedStore.confirmBeforeDispatch == true)
         #expect(reloadedStore.externalEditorText == "code --wait")
         #expect(!reloadedStore.externalConfigChanged)
 
-        // Case 2: External edit to config.toml while an active session exists preserves session & shows amber banner.
-        app.closeSettingsWindow()
-        var activeOverview = app.overview
-        activeOverview.sessions = [
-            makeSampleSession(
-                id: "live-session-1",
-                role: .l2Interactive,
-                workspace: SettingsAndStatsHostFixture.workspaceAlpha,
-                state: .running
-            ),
-        ]
-        app.applyOverview(activeOverview)
+        // Open a real live session in ws-alpha.
+        let handle = try #require(openedHandle.withLock { $0 })
+        let liveSessionId = try handle.openSession(request: SessionRequestInput(
+            role: .l2Interactive,
+            workspace: SettingsAndStatsHostFixture.workspaceAlpha,
+            profile: "general",
+            stackOverride: [StackCandidateInput(engine: "live-acp", model: nil, modelFamily: nil)],
+            modelOverride: nil,
+            proxyOverride: .forceDisable,
+            label: "live-reload-check",
+            permissionMode: nil
+        ))
+        let deadline = ContinuousClock.now + .seconds(8)
+        while ContinuousClock.now < deadline {
+            if (try? handle.sessionProtocol(sessionId: liveSessionId))?.state == .ready {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect((try handle.sessionProtocol(sessionId: liveSessionId))?.state == .ready)
+        await app.refreshOverview()
         #expect(await app.hasActiveSessionsForConfigReload())
 
+        // Case 2: External non-workspace edit while a session is active hot-reloads automatically without restart.
+        app.closeSettingsWindow()
         let updatedToml2 = updatedToml1
             .replacingOccurrences(of: #"external_editor = ["code", "--wait"]"#, with: #"external_editor = ["hx"]"#)
         try Data(updatedToml2.utf8).write(to: fixture.config, options: .atomic)
 
         await app.openSettingsWindowAndPrepare()
-        // Host was NOT silently restarted and active session stays untouched.
-        #expect(openCount.withLock { $0 } == 2)
-        #expect(app.overview.sessions.contains { $0.sessionId == "live-session-1" })
+        #expect(openCount.withLock { $0 } == 1)
+        #expect(app.overview.sessions.contains { $0.sessionId == liveSessionId })
+        #expect((try handle.sessionProtocol(sessionId: liveSessionId))?.state == .ready)
+        #expect(app.globalErrorBanner == nil)
+        let hotReloadedStore = try #require(app.activeSettingsStore)
+        #expect(!hotReloadedStore.externalConfigChanged)
+        #expect(hotReloadedStore.externalEditorText == "hx")
+
+        // Case 3: External edit modifying an active workspace fails hot-reload, keeps session & old config, and shows banner.
+        app.closeSettingsWindow()
+        let movedActiveToml = updatedToml2.replacingOccurrences(
+            of: "id = \"\(SettingsAndStatsHostFixture.workspaceAlpha)\"\npath = \"\(SettingsAndStatsHostFixture.workspaceAlpha)\"",
+            with: "id = \"\(SettingsAndStatsHostFixture.workspaceAlpha)\"\npath = \"moved-alpha\""
+        )
+        try Data(movedActiveToml.utf8).write(to: fixture.config, options: .atomic)
+
+        await app.openSettingsWindowAndPrepare()
+        #expect(openCount.withLock { $0 } == 1)
+        #expect(app.overview.sessions.contains { $0.sessionId == liveSessionId })
+        #expect((try handle.sessionProtocol(sessionId: liveSessionId))?.state == .ready)
         let warnedStore = try #require(app.activeSettingsStore)
         #expect(warnedStore.externalConfigChanged == true)
-        #expect(warnedStore.externalEditorText == "code --wait")
+        #expect(warnedStore.externalEditorText == "hx")
+        #expect(app.globalErrorBanner?.message == L10n.string("error.reload_active_workspace"))
+
+        // Case 4: Manual reload with invalid TOML keeps session alive and old config intact.
+        try Data("confirm_before_dispatch = [broken".utf8).write(to: fixture.config, options: .atomic)
+        await app.reloadConfiguration()
+        #expect(openCount.withLock { $0 } == 1)
+        #expect((try handle.sessionProtocol(sessionId: liveSessionId))?.state == .ready)
+        #expect(app.globalErrorBanner != nil)
+        #expect((try handle.runtimeSettings()).externalEditor == ["hx"])
     }
 
     private func makeSampleSession(

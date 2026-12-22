@@ -2465,3 +2465,149 @@ fn dispatched_job_never_retries_after_reaching_ready_and_starting_first_turn() {
     }
     assert!(saw_failed, "expected L2 to receive failed receipt");
 }
+
+#[test]
+fn reload_config_applies_changes_in_place_and_updates_filter() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let config_path = fixture.root.path().join("config.toml");
+    let bus_before = host.bus_address();
+    let idle_dir = fixture.root.path().join("idle");
+    fs::create_dir(&idle_dir).unwrap();
+
+    let updated = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace(
+            "confirm_before_dispatch = true",
+            "confirm_before_dispatch = false",
+        )
+        .replace(
+            "default_family = \"review\"",
+            "default_family = \"review\"\n\n[engines.mock.protocol_env]\nFIXTURE_RELOAD_SECRET = \"reload-live-secret\"",
+        )
+        .replace(
+            "verify_strict = [{engine = \"review\", model_family = \"review\"}]",
+            "verify_strict = [{engine = \"review\", model_family = \"review\"}]\nfast = [{engine = \"mock\"}]",
+        )
+        + r#"
+[[level2]]
+id = "idle"
+path = "idle"
+
+[proxy]
+strict_direct = true
+default_profile = "reload"
+
+[proxy.profiles.reload.env]
+HTTPS_PROXY = "http://reload-user:reload-proxy-pass@127.0.0.1:9"
+"#;
+    fs::write(&config_path, &updated).unwrap();
+
+    host.reload_config(&config_path).unwrap();
+
+    assert_eq!(host.bus_address(), bus_before);
+    assert_eq!(
+        host.session_protocol(&fixture.parent).unwrap().state,
+        SessionState::Ready
+    );
+    let settings = host.runtime_settings();
+    assert!(!settings.confirm_before_dispatch);
+    assert!(settings.proxy.strict_direct);
+    assert!(host.configured_profiles().contains_key("fast"));
+    assert_eq!(
+        host.configured_engines()["mock"].protocol_env["FIXTURE_RELOAD_SECRET"],
+        "reload-live-secret"
+    );
+    assert!(
+        host.configured_workspaces()
+            .level2
+            .iter()
+            .any(|ws| ws.id == "idle")
+    );
+    let filter = host.runtime_output_filter();
+    assert_eq!(
+        filter.text("leaked reload-live-secret".into()),
+        "leaked [redacted]"
+    );
+    assert_eq!(
+        filter.text("leaked reload-proxy-pass".into()),
+        "leaked [redacted]"
+    );
+}
+
+#[test]
+fn reload_config_rejects_syntax_errors_and_active_workspace_changes_without_disconnect() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let config_path = fixture.root.path().join("config.toml");
+    let original = fs::read_to_string(&config_path).unwrap();
+
+    // Invalid TOML syntax leaves the live session and previous config intact.
+    fs::write(&config_path, "confirm_before_dispatch = [broken").unwrap();
+    assert!(host.reload_config(&config_path).is_err());
+    assert_eq!(
+        host.session_protocol(&fixture.parent).unwrap().state,
+        SessionState::Ready
+    );
+    assert!(host.runtime_settings().confirm_before_dispatch);
+
+    // Modifying the active workspace path is rejected.
+    let moved = original
+        .replace(
+            "confirm_before_dispatch = true",
+            "confirm_before_dispatch = false",
+        )
+        .replace(
+            "id = \"area\"\npath = \"area\"",
+            "id = \"area\"\npath = \"moved\"",
+        );
+    fs::write(&config_path, &moved).unwrap();
+    let error = host.reload_config(&config_path).unwrap_err();
+    assert!(matches!(error, HostError::Invalid(_)), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("has an active session, job, or directory lock"),
+        "{error}"
+    );
+    assert_eq!(
+        host.session_protocol(&fixture.parent).unwrap().state,
+        SessionState::Ready
+    );
+    assert!(host.runtime_settings().confirm_before_dispatch);
+    assert_eq!(
+        host.configured_workspaces()
+            .level2
+            .iter()
+            .find(|ws| ws.id == "area")
+            .unwrap()
+            .path,
+        "area"
+    );
+
+    // Deleting the active workspace is also rejected.
+    let deleted = original
+        .replace(
+            "[[level2]]\nid = \"area\"\npath = \"area\"\n\n[[level3]]\nid = \"area/code\"\npath = \"code\"\nlevel2 = \"area\"\n",
+            "",
+        );
+    fs::write(&config_path, &deleted).unwrap();
+    let error = host.reload_config(&config_path).unwrap_err();
+    assert!(matches!(error, HostError::Invalid(_)), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("has an active session, job, or directory lock"),
+        "{error}"
+    );
+    assert_eq!(
+        host.session_protocol(&fixture.parent).unwrap().state,
+        SessionState::Ready
+    );
+    assert!(
+        host.configured_workspaces()
+            .level2
+            .iter()
+            .any(|ws| ws.id == "area")
+    );
+}

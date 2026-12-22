@@ -20,7 +20,7 @@ use anulus_core::{
 use std::{
     collections::BTreeMap,
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -110,6 +110,7 @@ impl From<ApprovalDecisionInput> for ApprovalDecision {
 struct OpenHost {
     host: AnulusHost,
     config_path: PathBuf,
+    home_dir: PathBuf,
     filter: Arc<RuntimeOutputFilter>,
 }
 
@@ -192,7 +193,8 @@ impl AnulusHostHandle {
     ) -> Result<Arc<Self>, AnulusFfiError> {
         let config_path = std::path::absolute(config_path)
             .map_err(|_| AnulusFfiError::invalid("invalid config_path"))?;
-        let config = load_config(&config_path, Path::new(&home_dir))?;
+        let home_dir = PathBuf::from(home_dir);
+        let config = load_config(&config_path, &home_dir)?;
         let mut options = HostOptions::new(host_id, mcp_program.into(), skills_root.into());
         if let Some(data_dir) = data_dir {
             options = options.with_data_dir(data_dir.into());
@@ -211,6 +213,7 @@ impl AnulusHostHandle {
             inner: RwLock::new(Some(OpenHost {
                 host,
                 config_path,
+                home_dir,
                 filter,
             })),
             streams: Mutex::new(Vec::new()),
@@ -261,6 +264,16 @@ impl AnulusHostHandle {
 
     pub fn choices(&self) -> Result<HostChoicesInfo, AnulusFfiError> {
         self.with_open(|open| Ok(open.choices()))
+    }
+
+    pub fn reload_config(&self) -> Result<HostChoicesInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            let config = load_config(&open.config_path, &open.home_dir)?;
+            open.host
+                .apply_config(config)
+                .map_err(|error| open.settings_error(error))?;
+            Ok(open.choices())
+        })
     }
 
     pub fn overview(&self) -> Result<HostOverviewInfo, AnulusFfiError> {

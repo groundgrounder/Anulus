@@ -365,6 +365,7 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
         artifactVersion: String?,
         summary: String
     ) throws -> String { "evt-stub" }
+    override func reloadConfig() throws -> HostChoicesInfo { try choices() }
     override func resumeHistorySession(historySessionId: String, request: SessionRequestInput) throws -> String {
         throw AnulusFfiError.Operation(message: "stub")
     }

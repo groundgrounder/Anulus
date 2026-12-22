@@ -484,6 +484,27 @@ impl AnulusHost {
         Ok(())
     }
 
+    /// Replace the active configuration in place without interrupting live sessions.
+    pub fn apply_config(&self, loaded: Config) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .validate_workspace_changes(&loaded)
+            .map_err(|error| HostError::invalid(error.to_string()))?;
+        state.config = loaded;
+        state.output_filter.remember_config(&state.config);
+        Ok(())
+    }
+
+    /// Load `path` from disk outside the state lock and apply it in place.
+    pub fn reload_config(&self, path: &Path) -> Result<()> {
+        let home_dir = self.state.lock().unwrap().config.home_dir().to_path_buf();
+        let loaded = Config::load(path, &home_dir).map_err(|error| match error {
+            ConfigError::Workspace(message) => HostError::invalid(message),
+            error => HostError::operation(error),
+        })?;
+        self.apply_config(loaded)
+    }
+
     pub fn record_human_event(
         &self,
         workspace: &str,

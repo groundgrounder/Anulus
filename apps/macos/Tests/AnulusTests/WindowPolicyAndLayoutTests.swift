@@ -832,44 +832,53 @@ struct WindowPolicyAndLayoutTests {
         #expect(host.closeCount == 1)
     }
 
-    @Test("Configuration reload can be cancelled while work or file edits are present")
-    func reloadConfirmationPreservesStateOnCancel() async throws {
+    @Test("Configuration reload hot-reloads in place without closing host, interrupting work, or losing edits")
+    func reloadHotReloadsWithoutInterruptingWorkOrEdits() async throws {
         let host = LifecycleStubHost()
         host.running = true
+        host.nextReloadChoices = HostChoicesInfo(profiles: ["reloaded"], engines: ["mock"])
         let app = AppStore()
+        app.loginEnvironment = {
+            LoginShellEnvironment.Snapshot(path: "/reload/bin", proxyEnvironment: ["HTTP_PROXY": "http://reloaded.invalid"])
+        }
+        app.resolveInheritedProxy = { $0 }
         var overview = AppStore.emptyOverview
         overview.workspaces = [WorkspaceOverviewInfo(id: "workspace", path: "/tmp", role: .l2Interactive, parent: nil)]
+        host.overviewValue = overview
         app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["sample"], engines: []), initialOverview: overview)
-        var confirmations: [Bool] = []
-        await app.reloadConfiguration { unsaved in
-            confirmations.append(unsaved)
-            return false
-        }
-        #expect(confirmations == [false])
-        #expect(host.closeCount == 0)
-        #expect(app.overview.workspaces == overview.workspaces)
-        #expect(app.choices.profiles == ["sample"])
+        app.globalErrorBanner = LocalizedSessionError(message: "stale", retryable: true)
 
-        host.running = false
         let url = FileManager.default.temporaryDirectory.appending(path: "anulus-reload-\(UUID())")
         try Data("original".utf8).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
         await app.inspector.openFile(at: url, line: nil, preferredMode: .source)
         app.inspector.draftText = "unsaved"
-        await app.reloadConfiguration { unsaved in
-            confirmations.append(unsaved)
-            return false
-        }
-        #expect(confirmations == [false, true])
-        #expect(app.inspector.draftText == "unsaved")
+
+        await app.reloadConfiguration()
         #expect(host.closeCount == 0)
+        #expect(host.reloadCount == 1)
+        #expect(host.proxyUpdates == [["HTTP_PROXY": "http://reloaded.invalid"]])
+        #expect(app.inspector.draftText == "unsaved")
+        #expect(app.overview.workspaces == overview.workspaces)
+        #expect(app.choices.profiles == ["reloaded"])
+        #expect(app.globalErrorBanner == nil)
+
+        // When reload fails because an active workspace changed, state stays intact and banner shows localized error.
+        host.reloadError = AnulusFfiError.Invalid(
+            message: "workspace workspace has an active session, job, or directory lock and cannot be changed"
+        )
+        await app.reloadConfiguration()
+        #expect(host.closeCount == 0)
+        #expect(host.reloadCount == 2)
+        #expect(app.inspector.draftText == "unsaved")
+        #expect(app.choices.profiles == ["reloaded"])
+        #expect(app.globalErrorBanner?.message == L10n.string("error.reload_active_workspace"))
         await app.shutdown().value
     }
 
-    @Test("Startup and reload each send a fresh proxy snapshot to the opened host")
+    @Test("Startup and reload each send a fresh proxy snapshot without restarting the opened host")
     func startupAndReloadSendProxyEnvironment() async throws {
         let first = LifecycleStubHost()
-        let second = LifecycleStubHost()
         let app = AppStore()
         let inputs = OSAllocatedUnfairLock(initialState: [
             LoginShellEnvironment.Snapshot(path: "/first/bin", proxyEnvironment: ["HTTP_PROXY": "http://first.invalid"]),
@@ -877,15 +886,18 @@ struct WindowPolicyAndLayoutTests {
         ])
         app.loginEnvironment = { inputs.withLock { $0.removeFirst() } }
         app.resolveInheritedProxy = { $0 }
-        app.hostOpener = { _, path in
-            let host = path.hasPrefix("/first/bin:") ? first : second
-            return (host, HostChoicesInfo(profiles: [], engines: []), AppStore.emptyOverview, nil)
+        app.hostOpener = { _, _ in
+            (first, HostChoicesInfo(profiles: [], engines: []), AppStore.emptyOverview, nil)
         }
         await app.start()
         #expect(first.proxyUpdates == [["HTTP_PROXY": "http://first.invalid"]])
-        await app.reloadConfiguration { _ in false }
-        #expect(first.closeCount == 1)
-        #expect(second.proxyUpdates == [["HTTP_PROXY": "http://second.invalid"]])
+        await app.reloadConfiguration()
+        #expect(first.closeCount == 0)
+        #expect(first.reloadCount == 1)
+        #expect(first.proxyUpdates == [
+            ["HTTP_PROXY": "http://first.invalid"],
+            ["HTTP_PROXY": "http://second.invalid"],
+        ])
         await app.shutdown().value
     }
 
@@ -1703,11 +1715,37 @@ struct WindowPolicyAndLayoutTests {
 private final class LifecycleStubHost: BaseStubHostHandle, @unchecked Sendable {
     private let lock = NSLock()
     private var closed = 0
+    private var reloads = 0
     private var proxies: [[String: String]] = []
+    private var _overview: HostOverviewInfo = AppStore.emptyOverview
+    private var _reloadChoices: HostChoicesInfo = HostChoicesInfo(profiles: [], engines: [])
+    private var _reloadError: Error?
     var proxyUpdates: [[String: String]] { lock.withLock { proxies } }
+    var reloadCount: Int { lock.withLock { reloads } }
+    var overviewValue: HostOverviewInfo {
+        get { lock.withLock { _overview } }
+        set { lock.withLock { _overview = newValue } }
+    }
+    var nextReloadChoices: HostChoicesInfo {
+        get { lock.withLock { _reloadChoices } }
+        set { lock.withLock { _reloadChoices = newValue } }
+    }
+    var reloadError: Error? {
+        get { lock.withLock { _reloadError } }
+        set { lock.withLock { _reloadError = newValue } }
+    }
 
     override func setInheritedProxyEnv(env: [String: String]) throws {
         lock.withLock { proxies.append(env) }
+    }
+
+    override func reloadConfig() throws -> HostChoicesInfo {
+        let error: Error? = lock.withLock {
+            reloads += 1
+            return _reloadError
+        }
+        if let error { throw error }
+        return lock.withLock { _reloadChoices }
     }
 
     private var mainThread = false
@@ -1731,7 +1769,7 @@ private final class LifecycleStubHost: BaseStubHostHandle, @unchecked Sendable {
     }
 
     override func hasRunningWork() -> Bool { running }
-    override func overview() throws -> HostOverviewInfo { AppStore.emptyOverview }
+    override func overview() throws -> HostOverviewInfo { lock.withLock { _overview } }
     override func closeHost() {
         lock.withLock {
             closed += 1
