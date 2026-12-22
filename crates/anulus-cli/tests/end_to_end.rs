@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{self, Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -54,6 +54,18 @@ fn wait(mut check: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "mock condition timed out");
         thread::sleep(Duration::from_millis(15));
     }
+}
+
+fn read_locked_ledger(path: &Path) -> io::Result<String> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    file.lock_shared()?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
 }
 
 // Dispatched mock agents execute test commands in the running protocol turn.
@@ -321,8 +333,7 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn ledger(&self) -> String {
-        fs::read_to_string(self.root().join("workspace/runs/host-example.jsonl"))
-            .unwrap_or_default()
+        read_locked_ledger(&self.root().join("workspace/runs/host-example.jsonl")).unwrap()
     }
 }
 
@@ -1652,7 +1663,7 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn target_ledger(&self) -> String {
-        fs::read_to_string(self.root().join("target/runs/host-example.jsonl")).unwrap_or_default()
+        read_locked_ledger(&self.root().join("target/runs/host-example.jsonl")).unwrap()
     }
 }
 
@@ -1978,7 +1989,7 @@ fn a3_handoff_full_positive_loop_auto_worktree_verify_and_single_ledger() {
     // but zero dispatch/handoff/verify events leak into origin; target has full chain.
     let origin_ledger_path = fixture.root().join("origin/runs/host-example.jsonl");
     if origin_ledger_path.exists() {
-        let origin_ledger = fs::read_to_string(&origin_ledger_path).unwrap();
+        let origin_ledger = read_locked_ledger(&origin_ledger_path).unwrap();
         for line in origin_ledger.lines().filter(|line| !line.trim().is_empty()) {
             let record: Value = serde_json::from_str(line).unwrap();
             assert_eq!(record["event"], "interactive_turn", "{record}");

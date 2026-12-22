@@ -1,19 +1,20 @@
 use anulus_core::{
-    AccessMode, AnulusHost, Config, HistorySessionStatus, HostSessionEvent, ProtocolPermissionMode,
-    Role,
+    AccessMode, AnulusHost, Config, Event, EventKind, HistorySessionStatus, HostSessionEvent,
+    ProtocolPermissionMode, Role,
     agent::{
         AgentEvent, ApprovalDecision, ApprovalDisposition, EngineSessionId, PermissionMode,
         SessionState, TurnStatus,
     },
+    ledger::append_event,
     orchestrator::{HostOptions, SessionRequest, TurnOrigin},
 };
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, Barrier, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -60,6 +61,18 @@ fn wait<T>(mut check: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "protocol fixture timed out");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn read_locked_ledger(path: &Path) -> io::Result<String> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    file.lock_shared()?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
 }
 
 fn git(cwd: &Path, args: &[&str]) -> String {
@@ -703,8 +716,8 @@ fail = [{{engine = "fail"}}]
         self.response("anulus_status", json!({}))
     }
     fn ledger(&self, workspace: &str) -> Vec<Value> {
-        fs::read_to_string(self.root().join(format!("{workspace}/runs/offline.jsonl")))
-            .unwrap_or_default()
+        read_locked_ledger(&self.root().join(format!("{workspace}/runs/offline.jsonl")))
+            .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -2142,4 +2155,50 @@ fn failed_async_handoff_child_removes_created_worktree_and_branch() {
     });
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), fixture.initial_head);
     assert!(fixture.host().overview_status().unwrap().locks.is_empty());
+}
+
+#[test]
+fn locked_ledger_reads_never_observe_partial_lines_during_concurrent_appends() {
+    let directory = tempfile::tempdir().unwrap();
+    let ledger = directory.path().join("runs/offline.jsonl");
+    let writes = 64;
+    let summary = "x".repeat(5000);
+    let barrier = Arc::new(Barrier::new(2));
+    let writer_barrier = Arc::clone(&barrier);
+    let writer_ledger = ledger.clone();
+    let writer_summary = summary.clone();
+    let writer = thread::spawn(move || {
+        writer_barrier.wait();
+        for index in 0..writes {
+            let mut event = Event::new(
+                "test-host".into(),
+                format!("TASK-{index}"),
+                Role::L2Interactive,
+                EventKind::InteractiveTurn,
+            )
+            .unwrap();
+            event.summary = Some(writer_summary.clone());
+            assert!(serde_json::to_vec(&event).unwrap().len() > 4096);
+            append_event(&writer_ledger, &event).unwrap();
+        }
+    });
+    barrier.wait();
+    while !writer.is_finished() {
+        let contents = read_locked_ledger(&ledger).unwrap();
+        for line in contents.lines() {
+            serde_json::from_str::<Value>(line)
+                .unwrap_or_else(|error| panic!("partial ledger line observed: {error}"));
+        }
+    }
+    writer.join().unwrap();
+    let contents = read_locked_ledger(&ledger).unwrap();
+    let rows: Vec<Value> = contents
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), writes);
+    assert_eq!(
+        read_locked_ledger(&directory.path().join("missing.jsonl")).unwrap(),
+        ""
+    );
 }
