@@ -374,6 +374,78 @@ pub enum ApprovalDisposition {
     Expired,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct UserInputId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserInputFieldKind {
+    SingleSelect,
+    MultiSelect,
+    Boolean,
+    Text,
+    Integer,
+    Number,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserInputOption {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserInputField {
+    pub id: String,
+    pub header: Option<String>,
+    pub label: String,
+    pub description: Option<String>,
+    pub kind: UserInputFieldKind,
+    pub required: bool,
+    pub allow_other: bool,
+    pub is_secret: bool,
+    pub options: Vec<UserInputOption>,
+    pub default_values: Vec<String>,
+    pub default_bool: Option<bool>,
+    pub min_items: Option<usize>,
+    pub max_items: Option<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserInputRequest {
+    pub id: UserInputId,
+    pub turn: TurnId,
+    pub item: Option<ItemId>,
+    pub title: Option<String>,
+    pub fields: Vec<UserInputField>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct UserInputAnswer {
+    pub field_id: String,
+    pub values: Vec<String>,
+    pub bool_value: Option<bool>,
+}
+
+impl std::fmt::Debug for UserInputAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserInputAnswer").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UserInputResponse {
+    Submit(Vec<UserInputAnswer>),
+    Decline,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserInputDisposition {
+    Submitted,
+    Declined,
+    Cancelled,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExitOutcome {
     pub code: Option<i32>,
@@ -412,6 +484,11 @@ pub enum AgentEvent {
     ApprovalResolved {
         id: ApprovalId,
         disposition: ApprovalDisposition,
+    },
+    UserInputRequested(UserInputRequest),
+    UserInputResolved {
+        id: UserInputId,
+        disposition: UserInputDisposition,
     },
     UsageUpdated {
         turn: Option<TurnId>,

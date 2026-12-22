@@ -221,6 +221,99 @@ fn finish(stream: &SessionEventStream) -> Vec<HostSessionEventInfo> {
 }
 
 #[test]
+fn ffi_answers_acp_and_codex_questions_in_auto_approve_without_echoing_secrets() {
+    let fixture = Fixture::new();
+    let config = fixture.root.join("config.toml");
+    let content = fs::read_to_string(&config).unwrap().replace(
+        "protocol = \"codex\"",
+        &format!(
+            "protocol = \"codex\"\nprotocol_args = [\"-u\", {:?}, \"codex\", \"desktop\"]",
+            fixture.root.join("mock_protocol_engine.py"),
+        ),
+    );
+    fs::write(&config, content).unwrap();
+    let host = fixture.host();
+    for (engine, secret) in [("example", "unit-passphrase"), ("review", "xY")] {
+        let mut request = Fixture::request();
+        request.stack_override.push(StackCandidateInput {
+            engine: engine.into(),
+            model: None,
+            model_family: None,
+        });
+        request.permission_mode = Some(PermissionModeInfo::AutoApprove);
+        let session = host.open_session(request).unwrap();
+        wait_state(&host, &session, SessionStateInfo::Ready);
+        let stream = host.subscribe_session_events(session.clone()).unwrap();
+        host.submit_turn(session.clone(), "DEMO_INPUT".into())
+            .unwrap();
+        let mut requested = None;
+        eventually(|| {
+            requested = stream
+                .poll_events(100)
+                .events
+                .into_iter()
+                .find_map(|event| match event {
+                    HostSessionEventInfo::UserInputRequested { request } => Some(request),
+                    _ => None,
+                });
+            requested.is_some()
+        });
+        let request = requested.unwrap();
+        assert_eq!(
+            host.pending_user_inputs(session.clone()).unwrap(),
+            std::slice::from_ref(&request)
+        );
+        wait_state(&host, &session, SessionStateInfo::AwaitingApproval);
+        assert!(host.has_running_work());
+        assert!(request.fields[1].is_secret && request.fields[1].default_values.is_empty());
+        let display = format!("{request:?}");
+        assert!(!display.contains(ENGINE_VALUE));
+        assert!(!display.contains("hidden-fixture-default"));
+        assert!(matches!(
+            host.respond_user_input(session.clone(), request.id, Some(vec![])),
+            Err(AnulusFfiError::Invalid { .. })
+        ));
+        assert_eq!(host.pending_user_inputs(session.clone()).unwrap().len(), 1);
+        let answers = vec![
+            UserInputAnswerInput {
+                field_id: request.fields[0].id.clone(),
+                values: vec![request.fields[0].options[0].value.clone()],
+                bool_value: None,
+            },
+            UserInputAnswerInput {
+                field_id: request.fields[1].id.clone(),
+                values: vec![secret.into()],
+                bool_value: None,
+            },
+        ];
+        host.respond_user_input(session.clone(), request.id, Some(answers))
+            .unwrap();
+        let events = finish(&stream);
+        assert!(events.iter().any(|event| matches!(event,
+            HostSessionEventInfo::UserInputResolved { id, disposition: UserInputDispositionInfo::Submitted } if *id == request.id)));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HostSessionEventInfo::TurnFinished {
+                status: TurnStatusInfo::Completed,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|event| matches!(event,
+            HostSessionEventInfo::TextDelta { text, .. } if text.contains("Echo: [redacted]"))));
+        assert!(events.iter().any(|event| matches!(event,
+            HostSessionEventInfo::ToolUpdated { update } if format!("{update:?}").contains("Secret echo: [redacted]"))));
+        assert!(!format!("{events:?}").contains(secret));
+        assert!(
+            host.pending_user_inputs(session.clone())
+                .unwrap()
+                .is_empty()
+        );
+        wait_state(&host, &session, SessionStateInfo::Ready);
+    }
+    host.close_host();
+}
+
+#[test]
 fn inherited_proxy_applies_only_in_inherit_mode_and_can_be_cleared() {
     let fixture = Fixture::with_proxy_rule(false, false);
     let host = fixture.host();

@@ -1487,6 +1487,7 @@ impl ChatSessionView {
                 self.mark_transcript_dirty();
                 self.scroll_to_bottom_if_sticky();
             }
+            AgentEvent::UserInputRequested(_) | AgentEvent::UserInputResolved { .. } => {}
             AgentEvent::ApprovalResolved { id, disposition } => {
                 if let Some(hidden) = self.hidden_auto_approvals.borrow_mut().remove(&id) {
                     if disposition != ApprovalDisposition::Allowed {

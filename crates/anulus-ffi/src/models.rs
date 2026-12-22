@@ -8,6 +8,7 @@ use anulus_core::{
         ApprovalDisposition, ApprovalOptionKind, Capabilities, ModelOption, PermissionMode,
         ReplayedEntry, ReplayedEntryKind, SessionControls, SessionState,
         SubagentInfo as AgentSubagentInfo, ThoughtLevelOption, TurnStatus, TurnUsage, UsageScope,
+        UserInputAnswer, UserInputDisposition, UserInputFieldKind, UserInputRequest,
     },
     engines::Observability,
     guardrails::WorkspaceLock,
@@ -77,6 +78,112 @@ mapped_enum!(
     RejectOnce,
     RejectAlways
 );
+
+mapped_enum!(
+    UserInputFieldKindInfo,
+    UserInputFieldKind,
+    SingleSelect,
+    MultiSelect,
+    Boolean,
+    Text,
+    Integer,
+    Number
+);
+mapped_enum!(
+    UserInputDispositionInfo,
+    UserInputDisposition,
+    Submitted,
+    Declined,
+    Cancelled
+);
+
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct UserInputOptionInfo {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct UserInputFieldInfo {
+    pub id: String,
+    pub header: Option<String>,
+    pub label: String,
+    pub description: Option<String>,
+    pub kind: UserInputFieldKindInfo,
+    pub required: bool,
+    pub allow_other: bool,
+    pub is_secret: bool,
+    pub options: Vec<UserInputOptionInfo>,
+    pub default_values: Vec<String>,
+    pub default_bool: Option<bool>,
+    pub min_items: Option<u64>,
+    pub max_items: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct UserInputRequestInfo {
+    pub id: u64,
+    pub turn_id: u64,
+    pub item_id: Option<u64>,
+    pub title: Option<String>,
+    pub fields: Vec<UserInputFieldInfo>,
+}
+
+impl From<UserInputRequest> for UserInputRequestInfo {
+    fn from(request: UserInputRequest) -> Self {
+        Self {
+            id: request.id.0,
+            turn_id: request.turn.0,
+            item_id: request.item.map(|item| item.0),
+            title: request.title,
+            fields: request
+                .fields
+                .into_iter()
+                .map(|field| UserInputFieldInfo {
+                    id: field.id,
+                    header: field.header,
+                    label: field.label,
+                    description: field.description,
+                    kind: field.kind.into(),
+                    required: field.required,
+                    allow_other: field.allow_other,
+                    is_secret: field.is_secret,
+                    options: field
+                        .options
+                        .into_iter()
+                        .map(|option| UserInputOptionInfo {
+                            value: option.value,
+                            label: option.label,
+                            description: option.description,
+                        })
+                        .collect(),
+                    default_values: field.default_values,
+                    default_bool: field.default_bool,
+                    min_items: field.min_items.map(|value| value as u64),
+                    max_items: field.max_items.map(|value| value as u64),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, uniffi::Record)]
+pub struct UserInputAnswerInput {
+    pub field_id: String,
+    pub values: Vec<String>,
+    pub bool_value: Option<bool>,
+}
+
+impl From<UserInputAnswerInput> for UserInputAnswer {
+    fn from(answer: UserInputAnswerInput) -> Self {
+        Self {
+            field_id: answer.field_id,
+            values: answer.values,
+            bool_value: answer.bool_value,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct SessionExitInfo {

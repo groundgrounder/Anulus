@@ -3,12 +3,15 @@ use crate::{
     HostOverviewInfo, ObservabilityInfo, PermissionModeInfo, ProfileConfigEntryInfo,
     ProtocolKindInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo, RoleInfo,
     RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo, SessionEventStream,
-    SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo, WorkspacesConfigInfo,
-    models::brief_version, scrub::scrub_json, settings::load_config, stats,
+    SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo, UserInputAnswerInput,
+    UserInputRequestInfo, WorkspacesConfigInfo, models::brief_version, scrub::scrub_json,
+    settings::load_config, stats,
 };
 use anulus_core::{
     AnulusHost, StackCandidate, StatsReport,
-    agent::{Adapter, ApprovalDecision, ApprovalId, EngineSessionId},
+    agent::{
+        Adapter, ApprovalDecision, ApprovalId, EngineSessionId, UserInputId, UserInputResponse,
+    },
     config::proxy::ProxyOverride,
     orchestrator::{HostError, HostOptions, RuntimeOutputFilter, SessionRequest},
     routing::{ProfileDescriptions, Profiles},
@@ -367,6 +370,31 @@ impl AnulusHostHandle {
     ) -> Result<(), AnulusFfiError> {
         self.with_host(|host| {
             host.decide_approval(&session_id, ApprovalId(approval_id), decision.into())
+        })
+    }
+
+    pub fn respond_user_input(
+        &self,
+        session_id: String,
+        id: u64,
+        answers: Option<Vec<UserInputAnswerInput>>,
+    ) -> Result<(), AnulusFfiError> {
+        let response = answers.map_or(UserInputResponse::Decline, |answers| {
+            UserInputResponse::Submit(answers.into_iter().map(Into::into).collect())
+        });
+        self.with_host(|host| host.respond_user_input(&session_id, UserInputId(id), response))
+    }
+
+    pub fn pending_user_inputs(
+        &self,
+        session_id: String,
+    ) -> Result<Vec<UserInputRequestInfo>, AnulusFfiError> {
+        self.with_host(|host| {
+            Ok(host
+                .pending_user_inputs(&session_id)?
+                .into_iter()
+                .map(Into::into)
+                .collect())
         })
     }
 

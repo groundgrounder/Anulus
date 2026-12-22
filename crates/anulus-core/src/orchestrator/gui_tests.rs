@@ -1,6 +1,6 @@
 use super::*;
 use crate::{HomeMode, RuntimeSettings, ledger::TaskStatus};
-use anulus_agent::{AgentEvent, PermissionMode, SessionState, TurnStatus};
+use anulus_agent::{AgentEvent, PermissionMode, SessionState, TurnStatus, UserInputResponse};
 use std::sync::mpsc::RecvTimeoutError;
 
 const MOCK_ACP: &str = r#"import json, os, sys, threading, time
@@ -63,6 +63,13 @@ for raw in sys.stdin:
         }}), flush=True)
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
+        if text == "user-input" or (text.startswith("[ANULUS START]") and Path("ask-user-input").is_file()):
+            pending = frame
+            print(json.dumps({"jsonrpc": "2.0", "method":"elicitation/create", "id":"native-input", "params":{
+                "sessionId": session, "message":"Enter a passphrase",
+                "requestedSchema":{"required":["code"],"properties":{"code":{"type":"string","format":"password"}}},
+            }}), flush=True)
+            continue
         if text == "no-usage":
             reply(frame, {"stopReason": "end_turn", "usage": {"inputTokens": 0, "cachedReadTokens": 0}})
             continue
@@ -98,6 +105,16 @@ for raw in sys.stdin:
             pending = frame
         else:
             finish(frame, "end_turn")
+    elif frame.get("id") == "native-input":
+        if frame["result"]["action"] == "accept":
+            code = frame["result"]["content"]["code"]
+            for text in ("Echo " + code[:3], code[3:]):
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": session, "update": {"sessionUpdate":"agent_message_chunk",
+                    "content":{"type":"text","text":text}},
+                }}), flush=True)
+        finish(pending, "end_turn")
+        pending = None
     elif method == "session/cancel" and pending is not None:
         finish(pending, "cancelled")
         pending = None
@@ -242,6 +259,61 @@ verify_strict = [{{engine = "review", model_family = "review"}}]
             result["session_id"].as_str().unwrap().into(),
         )
     }
+}
+
+#[test]
+fn host_keeps_dispatched_user_input_pending_and_redacts_the_answer() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("code/one/ask-user-input"), "").unwrap();
+    let (job, session) = fixture.dispatch("one");
+    let host = &fixture.host;
+    host.confirm_dispatch(&job, true).unwrap();
+    let (_, stream) = host.subscribe_session_events(&session).unwrap();
+    wait(|| {
+        host.pending_user_inputs(&session)
+            .is_ok_and(|inputs| inputs.len() == 1)
+    });
+    let request = host.pending_user_inputs(&session).unwrap().pop().unwrap();
+    let overview = host.overview_status().unwrap();
+    assert!(overview.tasks[0].derived.awaiting_approval);
+    let session_overview = host.session_protocol(&session).unwrap();
+    assert_eq!(session_overview.state, SessionState::AwaitingApproval);
+    assert!(session_overview.pending_approvals.is_empty());
+    assert!(host.has_running_work());
+
+    let secret = "test-user-input-passphrase";
+    host.respond_user_input(
+        &session,
+        request.id,
+        UserInputResponse::Submit(vec![anulus_agent::UserInputAnswer {
+            field_id: request.fields[0].id.clone(),
+            values: vec![secret.into()],
+            bool_value: None,
+        }]),
+    )
+    .unwrap();
+    let mut text = String::new();
+    loop {
+        match stream.recv_timeout(Duration::from_secs(5)).unwrap() {
+            HostSessionEvent::Agent(AgentEvent::TextDelta { text: next, .. }) => {
+                text.push_str(&next)
+            }
+            HostSessionEvent::Agent(AgentEvent::TurnFinished { status, .. }) => {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(text, "Echo [redacted]");
+    assert!(host.pending_user_inputs(&session).unwrap().is_empty());
+    assert!(
+        !host.overview_status().unwrap().tasks[0]
+            .derived
+            .awaiting_approval
+    );
+    let ledger = fs::read_to_string(fixture.root.path().join("area/runs/sample.jsonl")).unwrap();
+    assert!(!ledger.contains(secret));
 }
 
 #[test]

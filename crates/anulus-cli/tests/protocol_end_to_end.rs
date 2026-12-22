@@ -208,6 +208,41 @@ fn run_terminal_streams_approves_dispatches_verifies_and_closes() {
 }
 
 #[test]
+fn run_terminal_prompts_for_answers_and_can_decline_a_form() {
+    let mut fixture = Fixture::new();
+    drop(fixture.host.take());
+    let mut terminal = Terminal::start(&fixture);
+    terminal.read_through("[ready]");
+    terminal.send("DEMO_INPUT");
+    terminal.read_through("[input] Preferences");
+    terminal.read_through("2. Blue");
+    terminal.send("/status");
+    terminal.read_through("\"pending_user_inputs\":1");
+    terminal.send("9");
+    terminal.read_through("Choose one of the numbered options.");
+    terminal.send("2");
+    terminal.read_through("Enter the passphrase");
+    terminal.send("terminal-fixture-answer");
+    terminal.read_through("[turn Completed]");
+    assert!(
+        terminal
+            .seen
+            .contains("INPUT received blue. Echo: [redacted].")
+    );
+    assert!(!terminal.seen.contains("terminal-fixture-answer"));
+    terminal.send("DEMO_INPUT");
+    terminal.read_through("[input] Preferences");
+    terminal.send("/skip");
+    terminal.read_through("INPUT decline");
+    terminal.read_through("[turn Completed]");
+    terminal.send("/status");
+    terminal.read_through("\"pending_user_inputs\":0");
+    terminal.send("/quit");
+    terminal.read_through("Session closed.");
+    assert!(wait(|| terminal.child.try_wait().unwrap()).success());
+}
+
+#[test]
 fn undelivered_verify_batch_receipt_is_recovered_and_acknowledged_in_scope() {
     use std::os::unix::fs::PermissionsExt;
     let mut fixture = Fixture::with_history(true);

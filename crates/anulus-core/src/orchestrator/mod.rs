@@ -171,6 +171,10 @@ pub struct RuntimeOutputFilter {
 }
 
 impl RuntimeOutputFilter {
+    fn remember_user_input(&self, value: &str) {
+        remember_secret(&mut self.secrets.write().unwrap(), value);
+    }
+
     fn remember_config(&self, config: &Config) {
         let configured = config
             .engines
@@ -857,6 +861,42 @@ impl AnulusHost {
             .unwrap()
             .protocol_session(session_id)?
             .decide(approval_id, decision)
+    }
+
+    pub fn respond_user_input(
+        &self,
+        session_id: &str,
+        id: anulus_agent::UserInputId,
+        response: anulus_agent::UserInputResponse,
+    ) -> Result<()> {
+        let reply = self
+            .state
+            .lock()
+            .unwrap()
+            .protocol_session(session_id)?
+            .respond_user_input(id, response)?;
+        reply
+            .recv()
+            .map_err(HostError::operation)?
+            .map_err(|mut error| {
+                self.runtime_output_filter().redact_error(&mut error);
+                if error.code == anulus_agent::ErrorCode::InvalidInput {
+                    HostError::invalid(error.to_string())
+                } else {
+                    HostError::operation(error)
+                }
+            })
+    }
+
+    pub fn pending_user_inputs(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<anulus_agent::UserInputRequest>> {
+        let state = self.state.lock().unwrap();
+        if state.exited.contains_key(session_id) {
+            return Ok(Vec::new());
+        }
+        Ok(state.protocol_session(session_id)?.pending_user_inputs())
     }
 
     pub fn subscribe_session_events(

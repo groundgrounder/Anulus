@@ -1,7 +1,7 @@
 use crate::{
     ApprovalDispositionInfo, ApprovalOptionKindInfo, CapabilitiesInfo, QueuedUserTurnInfo,
     SessionControlsInfo, SubagentInfo, TurnOriginInfo, TurnStatusInfo, TurnUsageInfo,
-    scrub::scrub_json,
+    UserInputDispositionInfo, UserInputRequestInfo, scrub::scrub_json,
 };
 use anulus_core::{
     HostSessionEvent,
@@ -145,6 +145,13 @@ pub enum HostSessionEventInfo {
         requested: bool,
         group_reaped: bool,
     },
+    UserInputRequested {
+        request: UserInputRequestInfo,
+    },
+    UserInputResolved {
+        id: u64,
+        disposition: UserInputDispositionInfo,
+    },
 }
 
 impl HostSessionEventInfo {
@@ -263,6 +270,13 @@ impl HostSessionEventInfo {
                     },
                 },
                 AgentEvent::ApprovalResolved { id, disposition } => Self::ApprovalResolved {
+                    id: id.0,
+                    disposition: disposition.into(),
+                },
+                AgentEvent::UserInputRequested(request) => Self::UserInputRequested {
+                    request: request.into(),
+                },
+                AgentEvent::UserInputResolved { id, disposition } => Self::UserInputResolved {
                     id: id.0,
                     disposition: disposition.into(),
                 },

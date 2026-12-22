@@ -39,6 +39,7 @@ active = None
 serial = 0
 total = 0
 approval = "approval"
+user_input_id = "fixture-input"
 release = None
 item = None
 turn_model = None
@@ -393,8 +394,36 @@ def turn_desktop(text):
     finish()
 
 
+def ask_user_input():
+    protected = os.environ.get("EXAMPLE_ENGINE_VALUE", "green")
+    if ACP:
+        event("elicitation/create", {
+            "sessionId": session, "mode": "form", "message": f"Preferences {protected}",
+            "requestedSchema": {"type": "object", "required": ["q1", "q2"], "properties": {
+                "q1": {"type": "string", "title": "Choose a colour",
+                       "enum": [protected, "blue"], "enumNames": ["Green", "Blue"]},
+                "q2": {"type": "string", "title": "Enter the passphrase",
+                       "format": "password", "default": "hidden-fixture-default"},
+            }},
+        }, user_input_id + str(serial))
+    else:
+        event("item/tool/requestUserInput", {
+            "threadId": session, "turnId": item, "itemId": "input-item", "isBlocking": True,
+            "questions": [
+                {"id": "q1", "header": "Colour", "question": "Choose a colour",
+                 "options": [{"label": "Green", "description": "A colour"}],
+                 "isOther": True, "isSecret": False},
+                {"id": "q2", "header": "Passphrase", "question": "Enter the passphrase",
+                 "options": None, "isOther": False, "isSecret": True},
+            ],
+        }, user_input_id + str(serial))
+
+
 def turn(text):
     global release
+    if text == "DEMO_INPUT":
+        ask_user_input()
+        return
     if MODE == "interactive":
         turn_interactive(text)
         return
@@ -649,6 +678,34 @@ def handle(frame):
             finish(cancelled=True)
     elif method == "session/close":
         reply(frame, {})
+    elif frame.get("id") == user_input_id + str(serial):
+        result = frame["result"]
+        if ACP:
+            if result["action"] != "accept":
+                say("INPUT " + result["action"])
+                if result["action"] != "cancel":
+                    finish()
+                return
+            colour = result["content"]["q1"]
+            secret = result["content"]["q2"]
+            assert colour in {os.environ.get("EXAMPLE_ENGINE_VALUE", "green"), "blue"}
+        else:
+            if not result["answers"]:
+                say("INPUT declined")
+                finish()
+                return
+            colour = result["answers"]["q1"]["answers"][0]
+            secret = result["answers"]["q2"]["answers"][0]
+        say(f"INPUT received {colour}. Echo: " + secret[:3])
+        say(secret[3:] + ".")
+        if ACP:
+            tool_update("input-tool", "Checked input", "completed", f"Secret echo: {secret}")
+        else:
+            codex("item/completed", item={
+                "id": "input-tool", "type": "commandExecution", "command": "Check input",
+                "status": "completed", "aggregatedOutput": f"Secret echo: {secret}",
+            })
+        finish()
     elif frame.get("id") == approval:
         if MODE == "desktop":
             result = frame.get("result", {})

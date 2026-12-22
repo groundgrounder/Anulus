@@ -270,9 +270,7 @@ impl State {
             };
             let protocol = self.protocol_overview(&job.session_id);
             let awaiting = job.phase == Phase::AwaitingApproval
-                || protocol
-                    .as_ref()
-                    .is_some_and(|item| !item.pending_approvals.is_empty());
+                || self.awaiting_approval(&job.session_id);
             json!({
                 "job_id":job.id, "task_id":job.task, "workspace":job.workspace, "target_workspace":job.target,
                 "origin_workspace":job.handoff.as_ref().map(|meta| meta.origin.as_str()),

@@ -1,6 +1,7 @@
 mod replay;
 
 use crate::protocol::controls::{self, AcpControls, Control};
+use crate::protocol::user_input::UserInputRoute;
 use crate::protocol::{self, Approval, ApprovalRoute, Choice, Finish, Protocol, Update, allowed};
 use crate::wire::{self, Lines, Message};
 use crate::*;
@@ -199,6 +200,7 @@ enum Command {
     Submit(TurnInput, Reply<TurnId>),
     Cancel(TurnId, Reply<()>),
     Decide(ApprovalId, ApprovalDecision, Reply<()>),
+    RespondUserInput(UserInputId, UserInputResponse, Reply<()>),
     SetControl(Control, String, Reply<()>),
     SetPermissionMode(PermissionMode, Reply<()>),
 }
@@ -214,6 +216,14 @@ impl SessionHandle {
 
     pub fn decide(&self, id: ApprovalId, decision: ApprovalDecision) -> RuntimeResult<()> {
         self.call(|reply| Command::Decide(id, decision, reply))
+    }
+
+    pub fn respond_user_input(
+        &self,
+        id: UserInputId,
+        response: UserInputResponse,
+    ) -> RuntimeResult<()> {
+        self.call(|reply| Command::RespondUserInput(id, response, reply))
     }
 
     /// Signal shutdown from a caller that cannot wait for the worker to join.
@@ -335,6 +345,7 @@ struct Worker {
     turn_serial: u64,
     item_serial: u64,
     approval_serial: u64,
+    user_input_serial: u64,
     late_controls: BTreeMap<u64, &'static str>,
     active: Option<Active>,
     previous_turns: VecDeque<String>,
@@ -364,6 +375,8 @@ struct Active {
     session_usage: Option<TurnUsage>,
     unspecified_usage: Option<TurnUsage>,
     approvals: BTreeMap<ApprovalId, PendingApproval>,
+    user_inputs: BTreeMap<UserInputId, PendingUserInput>,
+    input_wait_started: Option<Instant>,
     answered: Vec<Value>,
     items: BTreeMap<String, Item>,
     error_emitted: bool,
@@ -380,6 +393,47 @@ struct PendingApproval {
     wire_id: Value,
     approval: Approval,
     begun: Instant,
+}
+
+struct PendingUserInput {
+    wire_id: Value,
+    route: UserInputRoute,
+    request: UserInputRequest,
+}
+
+#[derive(Clone, Copy)]
+enum RequestRoute {
+    Approval(ApprovalRoute),
+    UserInput(UserInputRoute),
+}
+
+impl RequestRoute {
+    fn for_method(adapter: Adapter, method: &str) -> Option<Self> {
+        Some(match (adapter, method) {
+            (Adapter::Acp, "session/request_permission") => {
+                Self::Approval(ApprovalRoute::AcpPermission)
+            }
+            (Adapter::Acp, "elicitation/create")
+            | (Adapter::Codex, "mcpServer/elicitation/request") => {
+                Self::UserInput(UserInputRoute::Form)
+            }
+            (Adapter::Codex, "item/tool/requestUserInput") => {
+                Self::UserInput(UserInputRoute::CodexTool)
+            }
+            (
+                Adapter::Codex,
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
+            ) => Self::Approval(ApprovalRoute::Codex),
+            _ => return None,
+        })
+    }
+
+    fn decline(self) -> Value {
+        match self {
+            Self::Approval(route) => route.result(None),
+            Self::UserInput(route) => route.result(UserInputDisposition::Declined),
+        }
+    }
 }
 
 enum WaitMode<'a> {
@@ -427,6 +481,7 @@ impl Worker {
             turn_serial: 0,
             item_serial: 0,
             approval_serial: 0,
+            user_input_serial: 0,
             late_controls: BTreeMap::new(),
             active: None,
             previous_turns: VecDeque::new(),
@@ -731,15 +786,10 @@ impl Worker {
     }
 
     fn refuse_opening_request(&mut self, id: &Value, method: &str) -> RuntimeResult<()> {
-        let refusal = match method {
-            "elicitation/create" => ApprovalRoute::AcpForm,
-            "session/request_permission" => ApprovalRoute::AcpPermission,
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                ApprovalRoute::Codex
-            }
-            _ => return self.unsupported(id),
+        let Some(route) = RequestRoute::for_method(self.protocol.adapter, method) else {
+            return self.unsupported(id);
         };
-        self.respond(id, refusal.result(None))
+        self.respond(id, route.decline())
     }
 
     fn configure_acp_thought_level(&mut self) -> RuntimeResult<()> {
@@ -871,6 +921,9 @@ impl Worker {
             }
             Command::Decide(id, decision, reply) => {
                 let _ = reply.send(self.decide(id, decision));
+            }
+            Command::RespondUserInput(id, response, reply) => {
+                let _ = reply.send(self.respond_user_input(id, response));
             }
             Command::SetControl(control, value, reply) => {
                 let _ = reply.send(self.set_control(control, value, commands));
@@ -1098,6 +1151,8 @@ impl Worker {
             session_usage: None,
             unspecified_usage: None,
             approvals: BTreeMap::new(),
+            user_inputs: BTreeMap::new(),
+            input_wait_started: None,
             answered: Vec::new(),
             items: BTreeMap::new(),
             error_emitted: false,
@@ -1118,7 +1173,9 @@ impl Worker {
             return Ok(());
         }
         active.cancel_requested = true;
-        let rejected = self.reject_approvals(ApprovalDisposition::Cancelled, true);
+        let rejected = self
+            .clear_user_inputs(true)
+            .and(self.reject_approvals(ApprovalDisposition::Cancelled, true));
         let interrupted = match self.protocol.adapter {
             Adapter::Acp => self
                 .send(json!({"method":"session/cancel","params":{"sessionId":self.session().0}}))
@@ -1204,9 +1261,15 @@ impl Worker {
                 if !active.heard {
                     active.begun = active.last_activity;
                 }
-                (true, active.approvals.is_empty())
+                (
+                    true,
+                    active.approvals.is_empty() && active.user_inputs.is_empty(),
+                )
             } else {
-                (false, active.approvals.is_empty())
+                (
+                    false,
+                    active.approvals.is_empty() && active.user_inputs.is_empty(),
+                )
             }
         };
         if empty && self.state() == SessionState::AwaitingApproval {
@@ -1264,6 +1327,69 @@ impl Worker {
             .is_some_and(|limit| now.duration_since(pending.begun) >= limit)
     }
 
+    fn respond_user_input(
+        &mut self,
+        id: UserInputId,
+        response: UserInputResponse,
+    ) -> RuntimeResult<()> {
+        let pending = self
+            .active
+            .as_ref()
+            .and_then(|active| active.user_inputs.get(&id))
+            .ok_or_else(|| RuntimeError::new(ErrorCode::InvalidInput, "user_input"))?;
+        let (result, disposition) = match response {
+            UserInputResponse::Submit(answers) => (
+                pending.route.submit(&pending.request.fields, &answers)?,
+                UserInputDisposition::Submitted,
+            ),
+            UserInputResponse::Decline => (
+                pending.route.result(UserInputDisposition::Declined),
+                UserInputDisposition::Declined,
+            ),
+        };
+        let wire_id = pending.wire_id.clone();
+        self.respond(&wire_id, result)?;
+        self.resolve_user_input(id, disposition);
+        Ok(())
+    }
+
+    fn resolve_user_input(&mut self, id: UserInputId, disposition: UserInputDisposition) {
+        let active = self.active.as_mut().unwrap();
+        let pending = active.user_inputs.remove(&id).unwrap();
+        active.answered.push(pending.wire_id);
+        let now = self.clock.now();
+        active.last_activity = now;
+        if active.user_inputs.is_empty() {
+            if let Some(started) = active.input_wait_started.take() {
+                active.started += now.duration_since(started);
+            }
+            if active.approvals.is_empty() && self.state() == SessionState::AwaitingApproval {
+                self.set_state(SessionState::Running);
+            }
+        }
+        self.events
+            .emit(AgentEvent::UserInputResolved { id, disposition });
+    }
+
+    fn clear_user_inputs(&mut self, write: bool) -> RuntimeResult<()> {
+        let mut result = Ok(());
+        let ids = self
+            .active
+            .iter()
+            .flat_map(|active| active.user_inputs.keys().copied())
+            .collect::<Vec<_>>();
+        let disposition = UserInputDisposition::Cancelled;
+        for id in ids {
+            let pending = &self.active.as_ref().unwrap().user_inputs[&id];
+            if write {
+                let wire_id = pending.wire_id.clone();
+                result = result.and(self.respond(&wire_id, pending.route.result(disposition)));
+            }
+            self.resolve_user_input(id, disposition);
+        }
+        result
+    }
+
     fn timeout_stage(&self) -> Option<&'static str> {
         self.active.as_ref()?.timed_out_stage
     }
@@ -1297,6 +1423,9 @@ impl Worker {
             return Ok(());
         }
         let active = self.active.as_ref().unwrap();
+        if !active.user_inputs.is_empty() {
+            return Ok(());
+        }
         let now = self.clock.now();
         let stage = if self
             .timeouts
@@ -1554,42 +1683,53 @@ impl Worker {
     }
 
     fn inbound_request(&mut self, id: Value, method: &str, params: &Value) -> RuntimeResult<()> {
-        let route = match (self.protocol.adapter, method) {
-            (Adapter::Acp, "elicitation/create") => ApprovalRoute::AcpForm,
-            (Adapter::Acp, "session/request_permission") => ApprovalRoute::AcpPermission,
-            (
-                Adapter::Codex,
-                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
-            ) => ApprovalRoute::Codex,
-            _ => return self.unsupported(&id),
+        let Some(route) = RequestRoute::for_method(self.protocol.adapter, method) else {
+            return self.unsupported(&id);
         };
         if self.protocol.session_of(params) != Some(self.session().0.as_str()) {
-            return self.respond(&id, route.result(None));
+            return self.respond(&id, route.decline());
         }
         let Some(active) = self.active.as_mut() else {
-            return self.respond(&id, route.result(None));
+            return self.respond(&id, route.decline());
         };
         if self.protocol.adapter == Adapter::Codex
+            && !(method == "mcpServer/elicitation/request" && params["turnId"].is_null())
             && (active.external.is_none()
                 || params["turnId"].as_str() != active.external.as_deref())
         {
-            return self.respond(&id, route.result(None));
+            return self.respond(&id, route.decline());
         }
         if active.answered.contains(&id)
             || active
                 .approvals
                 .values()
                 .any(|pending| pending.wire_id == id)
+            || active
+                .user_inputs
+                .values()
+                .any(|pending| pending.wire_id == id)
         {
             return Ok(());
         }
-        if active.answered.len() >= MAX_ITEMS {
-            self.respond(&id, route.result(None))?;
+        if active.answered.len() + active.approvals.len() + active.user_inputs.len() >= MAX_ITEMS {
+            self.respond(&id, route.decline())?;
             return Err(RuntimeError::new(ErrorCode::QueueFull, "approval_history"));
         }
+        if matches!(route, RequestRoute::UserInput(_)) {
+            if id.as_str().is_some_and(|id| id.len() > 4096) {
+                return self.respond(&id, route.decline());
+            }
+            if !protocol::user_input::within_budget(params) {
+                active.answered.push(id.clone());
+                return self.respond(&id, route.decline());
+            }
+        }
         let Some(approval) = self.protocol.approval(method, params) else {
+            if let RequestRoute::UserInput(route) = route {
+                return self.inbound_user_input(id, route, method, params);
+            }
             active.answered.push(id.clone());
-            return self.respond(&id, route.result(None));
+            return self.respond(&id, route.decline());
         };
         active.last_activity = self.clock.now();
         let can_allow = approval.choices.iter().any(allowed);
@@ -1600,7 +1740,7 @@ impl Worker {
         {
             active.heard = true;
             active.answered.push(id.clone());
-            return self.respond(&id, route.result(denial(&approval.choices)));
+            return self.respond(&id, approval.route.result(denial(&approval.choices)));
         }
         self.approval_serial += 1;
         let approval_id = ApprovalId(self.approval_serial);
@@ -1634,6 +1774,60 @@ impl Worker {
         if self.protocol.mode == PermissionMode::AutoApprove {
             self.auto_decide(approval_id)?;
         }
+        Ok(())
+    }
+
+    fn inbound_user_input(
+        &mut self,
+        wire_id: Value,
+        route: UserInputRoute,
+        method: &str,
+        params: &Value,
+    ) -> RuntimeResult<()> {
+        let active = self.active.as_mut().unwrap();
+        if active.cancel_requested || active.user_inputs.len() >= MAX_APPROVALS {
+            let disposition = if active.cancel_requested {
+                UserInputDisposition::Cancelled
+            } else {
+                UserInputDisposition::Declined
+            };
+            active.answered.push(wire_id.clone());
+            return self.respond(&wire_id, route.result(disposition));
+        }
+        let Some(form) = self.protocol.user_input(method, params) else {
+            active.answered.push(wire_id.clone());
+            return self.respond(&wire_id, route.result(UserInputDisposition::Declined));
+        };
+        self.user_input_serial += 1;
+        let id = UserInputId(self.user_input_serial);
+        let turn = active.id;
+        let item = form
+            .item
+            .as_deref()
+            .map(|raw| self.item(raw).map(|item| item.id))
+            .transpose()?;
+        let request = UserInputRequest {
+            id,
+            turn,
+            item,
+            title: form.title,
+            fields: form.fields,
+        };
+        let active = self.active.as_mut().unwrap();
+        let now = self.clock.now();
+        active.input_wait_started.get_or_insert(now);
+        active.last_activity = now;
+        active.heard = true;
+        active.user_inputs.insert(
+            id,
+            PendingUserInput {
+                wire_id,
+                route,
+                request: request.clone(),
+            },
+        );
+        self.set_state(SessionState::AwaitingApproval);
+        self.events.emit(AgentEvent::UserInputRequested(request));
         Ok(())
     }
 
@@ -1749,7 +1943,9 @@ impl Worker {
     }
 
     fn finish(&mut self, mut finish: Finish, write: bool) -> RuntimeResult<()> {
-        let rejected = self.reject_approvals(ApprovalDisposition::Cancelled, write);
+        let rejected = self
+            .clear_user_inputs(write)
+            .and(self.reject_approvals(ApprovalDisposition::Cancelled, write));
         if let Some(usage) = finish.usage {
             self.usage(usage);
         }
@@ -2099,6 +2295,8 @@ fn essential(event: &AgentEvent) -> bool {
         event,
         AgentEvent::ApprovalRequested(_)
             | AgentEvent::ApprovalResolved { .. }
+            | AgentEvent::UserInputRequested(_)
+            | AgentEvent::UserInputResolved { .. }
             | AgentEvent::TurnFinished { .. }
             | AgentEvent::Error(_)
             | AgentEvent::Exited(_)

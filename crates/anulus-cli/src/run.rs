@@ -1,6 +1,9 @@
 use anulus_core::{
     AnulusHost, HostSessionEvent, ProtocolPermissionMode, Role, StackCandidate,
-    agent::{AgentEvent, ApprovalDecision, ApprovalId, ItemId, SessionState},
+    agent::{
+        AgentEvent, ApprovalDecision, ApprovalId, ItemId, SessionState, UserInputAnswer,
+        UserInputField, UserInputFieldKind, UserInputRequest, UserInputResponse,
+    },
     orchestrator::{HostError, HostOptions, RuntimeOutputFilter, SessionRequest, TurnOrigin},
 };
 use serde_json::json;
@@ -9,8 +12,10 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, IsTerminal, Write},
+    os::fd::AsFd,
     path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, mpsc},
     thread,
     time::Duration,
@@ -27,7 +32,7 @@ const OPTIONS: &[&str] = &[
     "--title",
     "--skills-root",
 ];
-const COMMANDS: &str = "/help  /status  /cancel  /dismiss <receipt_id>  /quit  /exit";
+const COMMANDS: &str = "/help  /status  /cancel  /skip  /dismiss <receipt_id>  /quit  /exit";
 
 pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let path = args.next().ok_or("run needs a configuration path")?;
@@ -166,6 +171,61 @@ enum Approval {
     Dispatch(String),
 }
 
+struct PendingInput {
+    session: String,
+    request: UserInputRequest,
+    index: usize,
+    answers: Vec<UserInputAnswer>,
+    prompted: bool,
+}
+
+struct TerminalEcho {
+    child: Child,
+    control: Option<ChildStdin>,
+}
+
+impl TerminalEcho {
+    fn disable() -> io::Result<Option<Self>> {
+        if !io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        // The helper restores echo when the control pipe closes, including on interruption.
+        let terminal = io::stdin().as_fd().try_clone_to_owned()?;
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                r#"
+settings=$(stty -g <&2) || exit 1
+trap 'stty "$settings" <&2' EXIT
+trap 'exit 0' HUP INT TERM
+stty -echo <&2 || exit 1
+printf 'ready\n'
+IFS= read -r control
+"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(terminal))
+            .spawn()?;
+        let output = child.stdout.take().expect("terminal helper stdout");
+        let control = child.stdin.take();
+        let guard = Self { child, control };
+        let mut line = String::new();
+        io::BufReader::new(output).read_line(&mut line)?;
+        if line != "ready\n" {
+            return Err(io::Error::other("Cannot hide terminal input"));
+        }
+        Ok(Some(guard))
+    }
+}
+
+impl Drop for TerminalEcho {
+    fn drop(&mut self) {
+        self.control.take();
+        let _ = self.child.wait();
+    }
+}
+
 struct Terminal<'a> {
     host: &'a AnulusHost,
     filter: Arc<RuntimeOutputFilter>,
@@ -174,6 +234,9 @@ struct Terminal<'a> {
     streams: BTreeMap<String, mpsc::Receiver<HostSessionEvent>>,
     seen: BTreeSet<String>,
     approvals: VecDeque<(Approval, String)>,
+    user_inputs: VecDeque<PendingInput>,
+    echo: Option<TerminalEcho>,
+    discard_answer: bool,
     tool_states: BTreeMap<(String, ItemId), String>,
     prompted: Option<Approval>,
 }
@@ -193,6 +256,9 @@ impl<'a> Terminal<'a> {
             streams: BTreeMap::new(),
             seen: BTreeSet::new(),
             approvals: VecDeque::new(),
+            user_inputs: VecDeque::new(),
+            echo: None,
+            discard_answer: false,
             tool_states: BTreeMap::new(),
             prompted: None,
         }
@@ -246,6 +312,11 @@ impl<'a> Terminal<'a> {
                 for event in history {
                     self.event(&id, event)?;
                 }
+                if let Ok(requests) = self.host.pending_user_inputs(&id) {
+                    for request in requests {
+                        self.queue_user_input(&id, request);
+                    }
+                }
             }
         }
         let mut events = Vec::new();
@@ -282,7 +353,12 @@ impl<'a> Terminal<'a> {
             Approval::Dispatch(id) => pending.iter().any(|request| request.job_id == *id),
             Approval::Engine(_, _) => true,
         });
-        if let Some((approval, prompt)) = self.approvals.front()
+        if self.discard_answer {
+            return Ok(());
+        }
+        if self.user_inputs.front().is_some() {
+            self.prompt_user_input()?;
+        } else if let Some((approval, prompt)) = self.approvals.front()
             && self.prompted.as_ref() != Some(approval)
         {
             self.line(&format!("[approval] {prompt} [y/N]"))?;
@@ -292,12 +368,23 @@ impl<'a> Terminal<'a> {
     }
 
     fn input(&mut self, line: String) -> Result<bool, Box<dyn Error>> {
+        if std::mem::take(&mut self.discard_answer) {
+            self.restore_echo()?;
+            return Ok(false);
+        }
         let command = line.trim();
         match command {
             "/quit" | "/exit" => return Ok(true),
             "/help" => self.line(COMMANDS)?,
             "/status" => self.status()?,
-            "/cancel" => self.report(self.host.cancel_turn(&self.session))?,
+            "/cancel" => {
+                self.restore_echo()?;
+                let session = self
+                    .user_inputs
+                    .front()
+                    .map_or(&self.session, |pending| &pending.session);
+                self.report(self.host.cancel_turn(session))?;
+            }
             _ if command.starts_with("/dismiss ") => {
                 let id = command["/dismiss ".len()..].trim();
                 let overview = self.host.overview_status()?;
@@ -311,6 +398,11 @@ impl<'a> Terminal<'a> {
                     self.line("Receipt is unavailable in this workspace.")?;
                 }
             }
+            "/skip" if self.user_inputs.front().is_some() => {
+                self.restore_echo()?;
+                self.submit_user_input(UserInputResponse::Decline)?;
+            }
+            _ if self.user_inputs.front().is_some() => self.answer_user_input(line)?,
             _ if !self.approvals.is_empty() => {
                 let allow = match command.to_ascii_lowercase().as_str() {
                     "y" | "yes" => true,
@@ -344,6 +436,151 @@ impl<'a> Terminal<'a> {
         Ok(false)
     }
 
+    fn queue_user_input(&mut self, session: &str, request: UserInputRequest) {
+        if !self
+            .user_inputs
+            .iter()
+            .any(|pending| pending.session == session && pending.request.id == request.id)
+        {
+            self.user_inputs.push_back(PendingInput {
+                session: session.into(),
+                request,
+                index: 0,
+                answers: Vec::new(),
+                prompted: false,
+            });
+            self.prompted = None;
+        }
+    }
+
+    fn prompt_user_input(&mut self) -> io::Result<()> {
+        let pending = self.user_inputs.front_mut().unwrap();
+        if pending.prompted {
+            return Ok(());
+        }
+        let field = &pending.request.fields[pending.index];
+        if field.is_secret {
+            self.echo = TerminalEcho::disable()?;
+        }
+        pending.prompted = true;
+        let mut lines = Vec::new();
+        if pending.index == 0 {
+            let title = pending
+                .request
+                .title
+                .as_deref()
+                .unwrap_or("The agent has a question");
+            lines.push(format!("[input] {title}"));
+        }
+        if let Some(header) = &field.header {
+            lines.push(header.clone());
+        }
+        lines.push(field.label.clone());
+        lines.extend(field.description.iter().cloned());
+        for (index, option) in field.options.iter().enumerate() {
+            let mut label = format!("  {}. {}", index + 1, option.label);
+            if let Some(description) = &option.description {
+                label.push_str(&format!(" ({description})"));
+            }
+            lines.push(label);
+        }
+        let hint = match field.kind {
+            UserInputFieldKind::SingleSelect if field.allow_other => {
+                "Enter an option number or your own answer"
+            }
+            UserInputFieldKind::SingleSelect => "Enter an option number",
+            UserInputFieldKind::MultiSelect => "Enter option numbers separated by commas",
+            UserInputFieldKind::Boolean => "Enter yes or no",
+            UserInputFieldKind::Integer => "Enter a whole number",
+            UserInputFieldKind::Number => "Enter a number",
+            UserInputFieldKind::Text => "Enter your answer",
+        };
+        lines.push(hint.into());
+        if field.kind == UserInputFieldKind::MultiSelect {
+            lines.extend(field.min_items.map(|min| format!("Choose at least {min}.")));
+            lines.extend(field.max_items.map(|max| format!("Choose at most {max}.")));
+        }
+        if let Some(default) = field
+            .default_bool
+            .map(|value| value.to_string())
+            .or_else(|| {
+                (!field.default_values.is_empty()).then(|| {
+                    field
+                        .default_values
+                        .iter()
+                        .map(|value| {
+                            field
+                                .options
+                                .iter()
+                                .find(|option| option.value == *value)
+                                .map_or(value.as_str(), |option| option.label.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+            })
+        {
+            lines.push(format!("Press Enter for the default ({default})."));
+        } else if !field.required {
+            lines.push("Press Enter to leave this field blank.".into());
+        }
+        lines.push("Type /skip to decline the request.".into());
+        if field.kind == UserInputFieldKind::Text || field.allow_other {
+            lines.push("Use // to enter a literal leading slash.".into());
+        }
+        for line in lines {
+            self.line(&line)?;
+        }
+        Ok(())
+    }
+
+    fn restore_echo(&mut self) -> io::Result<()> {
+        if let Some(echo) = self.echo.take() {
+            drop(echo);
+            self.line("")?;
+        }
+        Ok(())
+    }
+
+    fn answer_user_input(&mut self, mut line: String) -> io::Result<()> {
+        self.restore_echo()?;
+        let pending = self.user_inputs.front_mut().unwrap();
+        pending.prompted = false;
+        let field = &pending.request.fields[pending.index];
+        if line.starts_with("//") {
+            line.remove(0);
+        }
+        match field_answer(field, line) {
+            Ok(answer) => pending.answers.extend(answer),
+            Err(message) => return self.line(message),
+        }
+        pending.index += 1;
+        if pending.index == pending.request.fields.len() {
+            let answers = std::mem::take(&mut pending.answers);
+            self.submit_user_input(UserInputResponse::Submit(answers))?;
+        }
+        Ok(())
+    }
+
+    fn submit_user_input(&mut self, response: UserInputResponse) -> io::Result<()> {
+        let pending = self.user_inputs.front_mut().unwrap();
+        match self
+            .host
+            .respond_user_input(&pending.session, pending.request.id, response)
+        {
+            Ok(()) => {
+                self.user_inputs.pop_front();
+            }
+            Err(error) => {
+                pending.index = 0;
+                pending.answers.clear();
+                pending.prompted = false;
+                return self.line(&format!("[error] {error}"));
+            }
+        }
+        Ok(())
+    }
+
     fn status(&self) -> io::Result<()> {
         let overview = match self.host.overview_status() {
             Ok(overview) => overview,
@@ -365,7 +602,13 @@ impl<'a> Terminal<'a> {
             .filter(|receipt| receipt.workspace == self.workspace)
             .collect();
         self.line(
-            &json!({"active_jobs":jobs,"locks":locks,"undelivered_receipts":receipts}).to_string(),
+            &json!({
+                "active_jobs":jobs,
+                "locks":locks,
+                "undelivered_receipts":receipts,
+                "pending_user_inputs":self.user_inputs.len(),
+            })
+            .to_string(),
         )
     }
 
@@ -426,6 +669,22 @@ impl<'a> Terminal<'a> {
                     let approval = Approval::Engine(id.into(), approval_id);
                     self.approvals.retain(|(existing, _)| *existing != approval);
                 }
+                AgentEvent::UserInputRequested(request) => self.queue_user_input(id, request),
+                AgentEvent::UserInputResolved { id: input, .. } => {
+                    if self.echo.is_some()
+                        && self.user_inputs.front().is_some_and(|pending| {
+                            pending.session == id
+                                && pending.request.id == input
+                                && pending.prompted
+                                && pending.request.fields[pending.index].is_secret
+                        })
+                    {
+                        self.discard_answer = true;
+                        self.line("This question closed. Press Enter to continue.")?;
+                    }
+                    self.user_inputs
+                        .retain(|pending| pending.session != id || pending.request.id != input);
+                }
                 AgentEvent::Error(error) => {
                     let message = error.to_string();
                     let lower = message.to_ascii_lowercase();
@@ -476,6 +735,66 @@ impl<'a> Terminal<'a> {
         writeln!(out, "{}", safe(&self.filter, text.into(), true))?;
         out.flush()
     }
+}
+
+fn field_answer(
+    field: &UserInputField,
+    line: String,
+) -> Result<Option<UserInputAnswer>, &'static str> {
+    use UserInputFieldKind::*;
+    let option = |text: &str| {
+        let index = text.trim().parse::<usize>().ok()?.checked_sub(1)?;
+        Some(field.options.get(index)?.value.clone())
+    };
+    let mut answer = UserInputAnswer {
+        field_id: field.id.clone(),
+        values: Vec::new(),
+        bool_value: None,
+    };
+    if line.is_empty() && (!field.default_values.is_empty() || field.default_bool.is_some()) {
+        answer.values.clone_from(&field.default_values);
+        answer.bool_value = field.default_bool;
+    } else if line.is_empty() && !field.required {
+        return Ok(None);
+    } else {
+        match field.kind {
+            SingleSelect => {
+                let value = option(&line).or_else(|| field.allow_other.then_some(line));
+                answer
+                    .values
+                    .push(value.ok_or("Choose one of the numbered options.")?);
+            }
+            MultiSelect => {
+                if !line.trim().is_empty() {
+                    answer.values = line
+                        .split(',')
+                        .map(option)
+                        .collect::<Option<_>>()
+                        .ok_or("Enter the listed option numbers, separated by commas.")?;
+                }
+                let count = answer.values.len();
+                if count < field.min_items.unwrap_or(0)
+                    || count > field.max_items.unwrap_or(field.options.len())
+                    || answer.values.iter().collect::<BTreeSet<_>>().len() != count
+                {
+                    return Err("Choose the required number of distinct options.");
+                }
+            }
+            Boolean => {
+                answer.bool_value = Some(match line.trim().to_ascii_lowercase().as_str() {
+                    "y" | "yes" | "true" => true,
+                    "n" | "no" | "false" => false,
+                    _ => return Err("Enter yes or no."),
+                });
+            }
+            Integer if line.trim().parse::<i64>().is_err() => return Err("Enter a whole number."),
+            Number if !line.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
+                return Err("Enter a finite number.");
+            }
+            Text | Integer | Number => answer.values.push(line),
+        }
+    }
+    Ok(Some(answer))
 }
 
 fn safe(filter: &RuntimeOutputFilter, text: String, multiline: bool) -> String {

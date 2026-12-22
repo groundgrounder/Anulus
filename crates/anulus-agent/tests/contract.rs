@@ -1635,7 +1635,7 @@ fn form(peer: &Peer, id: i32, choices: Value) {
 }
 
 #[test]
-fn acp_approval_forms_allow_decline_and_reject_unrelated_enums() {
+fn acp_approval_forms_preserve_approval_choices_and_route_other_enums_to_user_input() {
     let (session, peer) = acp();
     let turn = started(&session, "form");
     let prompt = peer.call("session/prompt");
@@ -1658,11 +1658,376 @@ fn acp_approval_forms_allow_decline_and_reject_unrelated_enums() {
         );
     }
     form(&peer, 2, json!(["Green", "Blue"]));
+    let request = user_input(&session, turn);
+    assert_eq!(request.fields[0].kind, UserInputFieldKind::SingleSelect);
+    session
+        .respond_user_input(request.id, UserInputResponse::Decline)
+        .unwrap();
     let reply = peer.outbound.recv_timeout(WAIT).unwrap();
     assert_eq!(reply["result"], json!({"action":"decline"}));
+    user_input_resolved(&session, request.id, UserInputDisposition::Declined);
     peer.acp_finish(&prompt, "end_turn", None);
     finished(&session, turn, TurnStatus::Completed);
     peer.close_acp(&session);
+}
+
+fn user_input(session: &SessionHandle, turn: TurnId) -> UserInputRequest {
+    let AgentEvent::UserInputRequested(request) = next(session) else {
+        panic!("expected a user input request");
+    };
+    assert_eq!(request.turn, turn);
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+    request
+}
+
+fn answer(field_id: &str, values: &[&str]) -> UserInputAnswer {
+    UserInputAnswer {
+        field_id: field_id.into(),
+        values: values.iter().map(|value| (*value).into()).collect(),
+        bool_value: None,
+    }
+}
+
+fn acp_input(peer: &Peer, id: impl serde::Serialize, schema: Value) {
+    peer.frame(
+        json!({"jsonrpc":"2.0","method":"elicitation/create","id":id,"params":{
+            "sessionId":"acp-engine","message":"Preferences","requestedSchema":schema,
+        }}),
+    );
+}
+
+fn user_input_resolved(
+    session: &SessionHandle,
+    id: UserInputId,
+    disposition: UserInputDisposition,
+) {
+    assert_eq!(
+        next(session),
+        AgentEvent::UserInputResolved { id, disposition }
+    );
+}
+
+#[test]
+fn acp_user_input_pauses_deadlines_in_auto_approve_and_validates_typed_answers() {
+    let (session, peer, clock, turn) = timed_acp();
+    let prompt = peer.call("session/prompt");
+    session
+        .set_permission_mode(PermissionMode::AutoApprove)
+        .unwrap();
+    acp_input(
+        &peer,
+        "form",
+        json!({"type":"object","required":["q1","q2","q3","q4","q5","q10"],"properties":{
+            "q10":{"type":"number","default":1.25},
+            "q4":{"type":"string","format":"password","default":"do-not-show"},
+            "q2":{"type":"array","minItems":1,"maxItems":2,"items":{"anyOf":[
+                {"const":"a","title":"Alpha","description":"First option"},{"const":"b","title":"Beta"},
+            ]}},
+            "q1":{"type":"string","title":"Colour","description":"Choose one","enum":["b","g"],"enumNames":["Blue","Green"],"default":"g"},
+            "q5":{"type":"integer","default":9},
+            "q3":{"type":"boolean","default":false},
+            "q11":{"type":"string","oneOf":[{"const":"x","title":"Extra"}]},
+        }}),
+    );
+    let request = user_input(&session, turn);
+    assert_eq!(request.title.as_deref(), Some("Preferences"));
+    assert_eq!(
+        request
+            .fields
+            .iter()
+            .map(|field| field.id.as_str())
+            .collect::<Vec<_>>(),
+        ["q1", "q2", "q3", "q4", "q5", "q10", "q11"]
+    );
+    assert_eq!(request.fields[0].options[1].label, "Green");
+    assert_eq!(request.fields[0].default_values, ["g"]);
+    assert_eq!(request.fields[1].min_items, Some(1));
+    assert_eq!(request.fields[1].max_items, Some(2));
+    assert_eq!(
+        request.fields[1].options[0].description.as_deref(),
+        Some("First option")
+    );
+    assert_eq!(request.fields[2].default_bool, Some(false));
+    assert!(request.fields[3].is_secret && request.fields[3].default_values.is_empty());
+    assert_eq!(request.fields[4].default_values, ["9"]);
+    assert_eq!(request.fields[5].default_values, ["1.25"]);
+    assert!(!request.fields[6].required);
+
+    clock.advance();
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(40))
+            .is_err()
+    );
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+
+    let answers = vec![
+        answer("q1", &["b"]),
+        answer("q2", &["a", "b"]),
+        UserInputAnswer {
+            bool_value: Some(false),
+            ..answer("q3", &[])
+        },
+        answer("q4", &["secret answer"]),
+        answer("q5", &["-7"]),
+        answer("q10", &["2.5"]),
+    ];
+    for (index, invalid) in [
+        (0, answer("q1", &["unknown"])),
+        (1, answer("q2", &[])),
+        (1, answer("q2", &["b", "c"])),
+        (1, answer("q2", &["a", "a"])),
+        (2, answer("q3", &["false"])),
+        (4, answer("q5", &["1.5"])),
+        (4, answer("q5", &["9223372036854775808"])),
+        (5, answer("q10", &["NaN"])),
+        (5, answer("q10", &["inf"])),
+        (5, answer("q5", &["7"])),
+    ] {
+        let mut retry = answers.clone();
+        retry[index] = invalid;
+        assert_eq!(
+            session
+                .respond_user_input(request.id, UserInputResponse::Submit(retry))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+    }
+    assert_eq!(
+        session
+            .respond_user_input(request.id, UserInputResponse::Submit(vec![]))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+    assert!(peer.outbound.try_recv().is_err());
+    session
+        .respond_user_input(request.id, UserInputResponse::Submit(answers))
+        .unwrap();
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap(),
+        json!({
+            "jsonrpc":"2.0","id":"form","result":{"action":"accept","content":{
+                "q1":"b","q2":["a","b"],"q3":false,"q4":"secret answer","q5":-7,"q10":2.5,
+            }},
+        })
+    );
+    user_input_resolved(&session, request.id, UserInputDisposition::Submitted);
+    assert_eq!(session.state(), SessionState::Running);
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_user_input_declines_invalid_or_excessive_requests_and_cleans_up_on_close() {
+    let (session, peer) = acp();
+    let turn = started(&session, "form limits");
+    peer.call("session/prompt");
+    let schema = json!({"properties":{"q":{"type":"string"}}});
+    for (id, mut params) in [
+        (31, json!({"mode":"url"})),
+        (32, json!({"sessionId":"wrong"})),
+        (
+            33,
+            json!({"requestedSchema":{"properties":{"q":{"type":"object"}}}}),
+        ),
+        (
+            34,
+            json!({"requestedSchema":{"properties":{"q":{"type":"string","enum":vec!["x";65]}}}}),
+        ),
+        (
+            35,
+            json!({"requestedSchema":{"properties":{"x".repeat(4097):{"type":"string"}}}}),
+        ),
+        (
+            36,
+            json!({"requestedSchema":{"properties":(0..33).map(|i| (i.to_string(),json!({"type":"string"}))).collect::<serde_json::Map<_,_>>()}}),
+        ),
+    ] {
+        if params.get("sessionId").is_none() {
+            params["sessionId"] = json!("acp-engine");
+        }
+        if params.get("requestedSchema").is_none() {
+            params["requestedSchema"] = schema.clone();
+        }
+        peer.frame(json!({"jsonrpc":"2.0","method":"elicitation/create","id":id,"params":params}));
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap()["result"],
+            json!({"action":"decline"})
+        );
+    }
+    let ids: Vec<_> = (101..109)
+        .map(|id| {
+            acp_input(&peer, id, schema.clone());
+            user_input(&session, turn).id
+        })
+        .collect();
+    acp_input(&peer, 110, schema.clone());
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap()["result"],
+        json!({"action":"decline"})
+    );
+    acp_input(&peer, 101, schema);
+    session.close().unwrap();
+    for (wire, id) in (101..109).zip(ids) {
+        let result = peer.outbound.recv_timeout(WAIT).unwrap();
+        assert_eq!(result["id"], wire);
+        assert_eq!(result["result"], json!({"action":"cancel"}));
+        user_input_resolved(&session, id, UserInputDisposition::Cancelled);
+    }
+    peer.call("session/close");
+    assert!(matches!(next(&session), AgentEvent::TurnFinished {
+        turn: actual, status: TurnStatus::Cancelled, ..
+    } if actual == turn));
+    assert!(matches!(next(&session), AgentEvent::Exited(exit) if exit.requested));
+}
+
+#[test]
+fn acp_user_input_resolves_on_cancel_and_transport_exit() {
+    for disconnect in [false, true] {
+        let (session, peer) = acp();
+        let turn = started(&session, "cancel form");
+        let prompt = peer.call("session/prompt");
+        acp_input(&peer, 37, json!({"properties":{"q":{"type":"string"}}}));
+        let input = user_input(&session, turn);
+        if disconnect {
+            peer.inbound.send(TransportEvent::Eof).unwrap();
+        } else {
+            session.cancel(turn).unwrap();
+            assert_eq!(
+                peer.outbound.recv_timeout(WAIT).unwrap()["result"],
+                json!({"action":"cancel"})
+            );
+            peer.call("session/cancel");
+            peer.acp_finish(&prompt, "cancelled", None);
+        }
+        user_input_resolved(&session, input.id, UserInputDisposition::Cancelled);
+        if disconnect {
+            assert!(matches!(next(&session), AgentEvent::TurnFinished {
+                turn: actual, status: TurnStatus::Failed, ..
+            } if actual == turn));
+            assert!(
+                matches!(next(&session), AgentEvent::Error(error) if error.code == ErrorCode::TransportClosed)
+            );
+            assert!(matches!(next(&session), AgentEvent::Exited(_)));
+        } else {
+            finished(&session, turn, TurnStatus::Cancelled);
+            peer.close_acp(&session);
+        }
+    }
+}
+
+#[test]
+fn codex_user_input_routes_tool_answers_and_mcp_form_by_thread_and_turn() {
+    let (session, peer) = codex();
+    session
+        .set_permission_mode(PermissionMode::AutoApprove)
+        .unwrap();
+    let turn = started(&session, "questions");
+    let prompt = peer.call("turn/start");
+    peer.codex_ack(&prompt, "input-turn");
+    let questions = json!([
+        {"id":"colour","header":"Colour","question":"Which colour?","isOther":true,"isSecret":false,
+         "options":[{"label":"Red","description":"A warm colour"}]},
+        {"id":"code","header":"Code","question":"Enter a code","isSecret":true,"isOther":false,"options":null},
+    ]);
+    let mut tool = json!({"method":"item/tool/requestUserInput","id":"tool","params":{
+        "threadId":"codex-engine","turnId":"input-turn","itemId":"question-item","isBlocking":true,"questions":questions,
+    }});
+    for (key, value) in [("threadId", "wrong-thread"), ("turnId", "wrong-turn")] {
+        let mut bad = tool.clone();
+        bad["params"][key] = json!(value);
+        assert_eq!(
+            {
+                peer.frame(bad);
+                peer.outbound.recv_timeout(WAIT).unwrap()["result"].clone()
+            },
+            json!({"answers":{}})
+        );
+    }
+    let mcp = json!({"method":"mcpServer/elicitation/request","id":"mcp","params":{
+        "threadId":"codex-engine","mode":"form","message":"Confirm",
+        "requestedSchema":{"required":["ready"],"properties":{"ready":{"type":"boolean"}}},
+    }});
+    let mut url = mcp.clone();
+    url["params"]["mode"] = json!("url");
+    url["id"] = json!("url");
+    peer.frame(url);
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap()["result"],
+        json!({"action":"decline"})
+    );
+    peer.frame(tool.clone());
+    let request = user_input(&session, turn);
+    assert!(request.item.is_some());
+    assert_eq!(request.fields[0].header.as_deref(), Some("Colour"));
+    assert!(request.fields[0].allow_other);
+    assert_eq!(
+        request.fields[0].options[0].description.as_deref(),
+        Some("A warm colour")
+    );
+    assert!(request.fields[1].is_secret);
+    peer.frame(mcp);
+    let form = user_input(&session, turn);
+    session
+        .respond_user_input(
+            request.id,
+            UserInputResponse::Submit(vec![
+                answer("colour", &["custom"]),
+                answer("code", &["passcode"]),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap(),
+        json!({"id":"tool","result":{
+            "answers":{"colour":{"answers":["custom"]},"code":{"answers":["passcode"]}},
+        }})
+    );
+    user_input_resolved(&session, request.id, UserInputDisposition::Submitted);
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+    session
+        .respond_user_input(
+            form.id,
+            UserInputResponse::Submit(vec![UserInputAnswer {
+                bool_value: Some(true),
+                ..answer("ready", &[])
+            }]),
+        )
+        .unwrap();
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap(),
+        json!({"id":"mcp","result":{
+            "action":"accept","content":{"ready":true},
+        }})
+    );
+    user_input_resolved(&session, form.id, UserInputDisposition::Submitted);
+    tool["id"] = json!("decline");
+    peer.frame(tool.clone());
+    let declined = user_input(&session, turn);
+    session
+        .respond_user_input(declined.id, UserInputResponse::Decline)
+        .unwrap();
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap()["result"],
+        json!({"answers":{}})
+    );
+    user_input_resolved(&session, declined.id, UserInputDisposition::Declined);
+    tool["id"] = json!("cancel");
+    peer.frame(tool);
+    let cancelled = user_input(&session, turn);
+    session.cancel(turn).unwrap();
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap(),
+        json!({"id":"cancel","result":{"answers":{}}})
+    );
+    user_input_resolved(&session, cancelled.id, UserInputDisposition::Cancelled);
+    peer.call("turn/interrupt");
+    peer.codex_finish("input-turn", "interrupted");
+    finished(&session, turn, TurnStatus::Cancelled);
 }
 
 #[test]

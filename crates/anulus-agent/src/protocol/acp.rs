@@ -269,11 +269,14 @@ fn form(params: &Value) -> Option<Approval> {
     if params.get("mode").is_some_and(|mode| mode != "form") || properties.len() != 1 {
         return None;
     }
-    let choices: Vec<_> = properties.get("value")?["enum"]
-        .as_array()?
+    let values = properties.get("value")?["enum"].as_array()?;
+    if values.len() > user_input::MAX_OPTIONS {
+        return None;
+    }
+    let choices: Vec<_> = values
         .iter()
         .map(|value| {
-            let value = value.as_str()?;
+            let value = user_input::text(value)?;
             let normalized = value.trim().to_ascii_lowercase().replace([' ', '-'], "_");
             let kind = match normalized.as_str() {
                 "approve" | "allow" | "accept" | "approve_once" | "allow_once" | "accept_once"
@@ -286,7 +289,7 @@ fn form(params: &Value) -> Option<Approval> {
                 "deny_always" | "reject_always" | "always_deny" => ApprovalOptionKind::RejectAlways,
                 _ => return None,
             };
-            Some(Choice::new(value, value, kind))
+            Some(Choice::new(&value, &value, kind))
         })
         .collect::<Option<_>>()?;
     if !choices.iter().any(allowed) || !choices.iter().any(|choice| !allowed(choice)) {
@@ -294,12 +297,19 @@ fn form(params: &Value) -> Option<Approval> {
     }
     Some(Approval {
         route: ApprovalRoute::AcpForm,
-        title: string(&params["message"]),
+        title: user_input::text(&params["message"]),
         item: None,
         tool_kind: None,
         paths: Vec::new(),
         choices,
     })
+}
+
+pub(super) fn user_input(params: &Value) -> Option<user_input::InputForm> {
+    if params.get("mode").is_some_and(|mode| mode != "form") {
+        return None;
+    }
+    user_input::form(params)
 }
 
 pub(crate) fn text_chunks(content: &Value) -> impl Iterator<Item = &str> {

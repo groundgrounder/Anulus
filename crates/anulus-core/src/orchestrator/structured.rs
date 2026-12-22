@@ -8,7 +8,7 @@ use anulus_agent::{
     AccessScope, Adapter, AgentEvent, AgentRuntime, ApprovalDecision, ApprovalId, Capabilities,
     EngineSessionId, ErrorCode, ExitOutcome, ItemId, McpServer, PermissionMode, ReplayedEntry,
     RuntimeError, SessionConfig, SessionControls, SessionHandle, SessionState, TurnId, TurnInput,
-    TurnStatus, TurnUsage, UsageScope,
+    TurnStatus, TurnUsage, UsageScope, UserInputId, UserInputRequest, UserInputResponse,
 };
 use serde::Serialize;
 use std::{
@@ -561,12 +561,19 @@ struct PendingDelta {
     text: String,
 }
 
+struct PendingUserInput {
+    request: UserInputRequest,
+    field_ids: BTreeMap<String, String>,
+    option_values: BTreeMap<String, BTreeMap<String, String>>,
+}
+
 struct SessionView {
     state: SessionState,
     observed: Observability,
     session_confirmed_model: Option<String>,
     capabilities: Option<Capabilities>,
     approvals: BTreeSet<ApprovalId>,
+    user_inputs: BTreeMap<UserInputId, PendingUserInput>,
     inbox: VecDeque<QueuedTurn>,
     next_queued_id: u64,
     permission_mode: PermissionMode,
@@ -606,6 +613,7 @@ impl Default for SessionView {
             session_confirmed_model: None,
             capabilities: None,
             approvals: BTreeSet::new(),
+            user_inputs: BTreeMap::new(),
             inbox: VecDeque::new(),
             next_queued_id: 1,
             permission_mode: PermissionMode::Interactive,
@@ -639,15 +647,120 @@ impl Default for SessionView {
 }
 
 impl SessionView {
-    fn redact(&self, mut event: HostSessionEvent) -> HostSessionEvent {
-        let scrub = |text: &mut String| {
-            if let Some(token) = self.secret_token.as_deref().filter(|t| !t.is_empty())
-                && text.contains(token)
+    fn scrub(&self, text: &mut String) {
+        if let Some(token) = self.secret_token.as_deref().filter(|t| !t.is_empty())
+            && text.contains(token)
+        {
+            *text = text.replace(token, "[redacted]");
+        }
+        self.output_filter.scrub(text);
+    }
+
+    fn redact_user_input(&self, request: &mut UserInputRequest) {
+        let scrub = |text: &mut String| self.scrub(text);
+        request.title.iter_mut().for_each(scrub);
+        for field in &mut request.fields {
+            scrub(&mut field.label);
+            field
+                .header
+                .iter_mut()
+                .chain(&mut field.description)
+                .for_each(scrub);
+            if field
+                .default_values
+                .iter()
+                .any(|value| self.contains_secret(value))
             {
-                *text = text.replace(token, "[redacted]");
+                field.default_values.clear();
             }
-            *text = self.output_filter.text(std::mem::take(text));
-        };
+            for option in &mut field.options {
+                scrub(&mut option.label);
+                option.description.iter_mut().for_each(scrub);
+            }
+        }
+    }
+
+    fn contains_secret(&self, value: &str) -> bool {
+        let mut scrubbed = value.to_owned();
+        self.scrub(&mut scrubbed);
+        scrubbed != value
+    }
+
+    fn present_user_input(&self, mut request: UserInputRequest) -> PendingUserInput {
+        let mut ids: BTreeSet<_> = request
+            .fields
+            .iter()
+            .map(|field| field.id.clone())
+            .collect();
+        let mut field_ids = BTreeMap::new();
+        let mut option_values = BTreeMap::new();
+        for (index, field) in request.fields.iter_mut().enumerate() {
+            if self.contains_secret(&field.id) {
+                let id = input_alias(&mut ids, format!("[field {}]", index + 1));
+                field_ids.insert(id.clone(), std::mem::replace(&mut field.id, id));
+            }
+            let mut values: BTreeSet<_> = field
+                .options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect();
+            for (index, option) in field.options.iter_mut().enumerate() {
+                if self.contains_secret(&option.value) {
+                    let value = input_alias(&mut values, format!("[option {}]", index + 1));
+                    option_values
+                        .entry(field.id.clone())
+                        .or_insert_with(BTreeMap::new)
+                        .insert(value.clone(), std::mem::replace(&mut option.value, value));
+                }
+            }
+        }
+        self.redact_user_input(&mut request);
+        PendingUserInput {
+            request,
+            field_ids,
+            option_values,
+        }
+    }
+
+    fn prepare_user_input(
+        &self,
+        id: UserInputId,
+        response: &mut UserInputResponse,
+    ) -> anulus_agent::RuntimeResult<()> {
+        let pending = self
+            .user_inputs
+            .get(&id)
+            .ok_or_else(|| RuntimeError::new(ErrorCode::InvalidInput, "user_input"))?;
+        if let UserInputResponse::Submit(answers) = response {
+            pending.request.validate_answers(answers)?;
+            for answer in answers {
+                let is_secret = pending
+                    .request
+                    .fields
+                    .iter()
+                    .any(|field| field.id == answer.field_id && field.is_secret);
+                if let Some(options) = pending.option_values.get(&answer.field_id) {
+                    for value in &mut answer.values {
+                        if let Some(original) = options.get(value) {
+                            value.clone_from(original);
+                        }
+                    }
+                }
+                if let Some(original) = pending.field_ids.get(&answer.field_id) {
+                    answer.field_id.clone_from(original);
+                }
+                if is_secret {
+                    for value in &answer.values {
+                        self.output_filter.remember_user_input(value);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn redact(&self, mut event: HostSessionEvent) -> HostSessionEvent {
+        let scrub = |text: &mut String| self.scrub(text);
         match &mut event {
             HostSessionEvent::TurnSubmitted { text, .. } => scrub(text),
             HostSessionEvent::QueueUpdated(items) => {
@@ -727,6 +840,9 @@ impl SessionView {
                     scrub(title);
                 }
             }
+            HostSessionEvent::Agent(AgentEvent::UserInputRequested(request)) => {
+                self.redact_user_input(request);
+            }
             _ => {}
         }
         event
@@ -750,6 +866,10 @@ impl SessionView {
         if matches!(event, HostSessionEvent::QueueUpdated(_)) {
             self.history
                 .retain(|past| !matches!(past, HostSessionEvent::QueueUpdated(_)));
+        }
+        if let HostSessionEvent::Agent(AgentEvent::UserInputResolved { id, .. }) = &event {
+            self.history.retain(|past| !matches!(past,
+                HostSessionEvent::Agent(AgentEvent::UserInputRequested(request)) if request.id == *id));
         }
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
@@ -872,6 +992,13 @@ impl SessionView {
     }
 }
 
+fn input_alias(used: &mut BTreeSet<String>, mut value: String) -> String {
+    while !used.insert(value.clone()) {
+        value.push('_');
+    }
+    value
+}
+
 pub(super) enum SessionChange {
     Model(String),
     ThoughtLevel(String),
@@ -883,7 +1010,14 @@ enum Control {
     Change(SessionChange, Sender<anulus_agent::RuntimeResult<()>>),
     Cancel,
     Decide(ApprovalId, ApprovalDecision),
-    Close { cancel: bool },
+    RespondUserInput(
+        UserInputId,
+        UserInputResponse,
+        Sender<anulus_agent::RuntimeResult<()>>,
+    ),
+    Close {
+        cancel: bool,
+    },
 }
 
 pub(super) struct HistorySession {
@@ -1180,6 +1314,7 @@ impl ProtocolSession {
         view.active
             || view.state == SessionState::Cancelling
             || !view.approvals.is_empty()
+            || !view.user_inputs.is_empty()
             || !view.inbox.is_empty()
     }
 
@@ -1199,6 +1334,28 @@ impl ProtocolSession {
             return Err(HostError::invalid("protocol approval is no longer pending"));
         }
         self.send(Control::Decide(id, decision))
+    }
+
+    pub fn respond_user_input(
+        &self,
+        id: UserInputId,
+        response: UserInputResponse,
+    ) -> Result<Receiver<anulus_agent::RuntimeResult<()>>> {
+        let (reply, result) = mpsc::channel();
+        self.send(Control::RespondUserInput(id, response, reply))?;
+        Ok(result)
+    }
+
+    pub fn pending_user_inputs(&self) -> Vec<UserInputRequest> {
+        let view = self.view.lock().unwrap();
+        view.user_inputs
+            .values()
+            .map(|pending| {
+                let mut request = pending.request.clone();
+                view.redact_user_input(&mut request);
+                request
+            })
+            .collect()
     }
 
     fn send(&self, control: Control) -> Result<()> {
@@ -1270,7 +1427,8 @@ impl ProtocolSession {
     }
 
     pub fn awaiting_approval(&self) -> bool {
-        !self.view.lock().unwrap().approvals.is_empty()
+        let view = self.view.lock().unwrap();
+        !view.approvals.is_empty() || !view.user_inputs.is_empty()
     }
 
     pub fn was_ready(&self) -> bool {
@@ -1395,6 +1553,7 @@ fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exi
     view.active_turn = None;
     view.clear_inbox();
     view.approvals.clear();
+    view.user_inputs.clear();
     view.exit_requested = exit.requested || view.closing;
     view.exit = Some(SessionExit {
         exit_code: exit.code,
@@ -1486,7 +1645,7 @@ fn drain_handle_events(
             }
             event => event,
         };
-        let event = HostSessionEvent::Agent(event);
+        let mut event = HostSessionEvent::Agent(event);
         let history_event = view.lock().unwrap().redact(event.clone());
         record_history(view, history, &history_event);
         let view_mutex = view;
@@ -1494,7 +1653,7 @@ fn drain_handle_events(
         let mut catalog_update: Option<(SessionControls, Arc<RuntimeOutputFilter>)> = None;
         let mut interactive_event = None;
         let mut finished_turn: Option<TurnStatus> = None;
-        if let HostSessionEvent::Agent(event) = &event {
+        if let HostSessionEvent::Agent(event) = &mut event {
             match event {
                 AgentEvent::Ready {
                     identity,
@@ -1567,6 +1726,23 @@ fn drain_handle_events(
                 }
                 AgentEvent::ApprovalResolved { id, .. } => {
                     view.approvals.remove(id);
+                }
+                AgentEvent::UserInputRequested(request) => {
+                    let pending = view.present_user_input(request.clone());
+                    request.clone_from(&pending.request);
+                    view.user_inputs.insert(request.id, pending);
+                    if !view.closing {
+                        view.state = SessionState::AwaitingApproval;
+                    }
+                }
+                AgentEvent::UserInputResolved { id, .. } => {
+                    view.user_inputs.remove(id);
+                    if view.state == SessionState::AwaitingApproval
+                        && view.user_inputs.is_empty()
+                        && view.approvals.is_empty()
+                    {
+                        view.state = SessionState::Running;
+                    }
                 }
                 AgentEvent::UsageUpdated {
                     turn,
@@ -1733,6 +1909,24 @@ fn run_session(
                     .as_ref()
                     .map_or(Ok(()), |turn| handle.cancel(turn.id)),
                 Control::Decide(id, decision) => handle.decide(id, decision),
+                Control::RespondUserInput(id, mut response, reply) => {
+                    let prepared = view.lock().unwrap().prepare_user_input(id, &mut response);
+                    let result = prepared.and_then(|()| handle.respond_user_input(id, response));
+                    let exited = drain_handle_events(
+                        &handle,
+                        view,
+                        history,
+                        catalog,
+                        interactive,
+                        &mut active,
+                        &mut usage,
+                    );
+                    let _ = reply.send(result);
+                    if exited {
+                        return;
+                    }
+                    continue;
+                }
                 Control::Close { cancel } => {
                     closing = true;
                     if cancel && let Some(turn) = &active {

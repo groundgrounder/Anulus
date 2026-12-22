@@ -1,6 +1,7 @@
 pub(crate) mod acp;
 pub(crate) mod codex;
 pub(crate) mod controls;
+pub(crate) mod user_input;
 
 use crate::*;
 use serde_json::{Map, Value, json};
@@ -315,6 +316,13 @@ impl Protocol {
         match self.adapter {
             Adapter::Acp => params["sessionId"].as_str(),
             Adapter::Codex => params["threadId"].as_str(),
+        }
+    }
+
+    pub fn user_input(&self, method: &str, params: &Value) -> Option<user_input::InputForm> {
+        match self.adapter {
+            Adapter::Acp => acp::user_input(params),
+            Adapter::Codex => codex::user_input(method, params),
         }
     }
 }

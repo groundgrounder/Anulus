@@ -1,5 +1,70 @@
 use super::*;
 
+pub(super) fn user_input(method: &str, params: &Value) -> Option<user_input::InputForm> {
+    use user_input::{InputForm, MAX_FIELDS, MAX_OPTIONS, text};
+    if method == "mcpServer/elicitation/request" {
+        return (params["mode"] == "form").then(|| user_input::form(params))?;
+    }
+    let questions = params["questions"].as_array()?;
+    if questions.is_empty() || questions.len() > MAX_FIELDS {
+        return None;
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let fields = questions
+        .iter()
+        .map(|question| {
+            let id = text(&question["id"]).filter(|id| !id.is_empty())?;
+            if !ids.insert(id.clone()) {
+                return None;
+            }
+            let options = match question.get("options") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(options) => {
+                    let options = options.as_array()?;
+                    if options.len() > MAX_OPTIONS {
+                        return None;
+                    }
+                    options
+                        .iter()
+                        .map(|option| {
+                            let label = text(&option["label"])?;
+                            Some(UserInputOption {
+                                value: label.clone(),
+                                label,
+                                description: text(&option["description"]),
+                            })
+                        })
+                        .collect::<Option<_>>()?
+                }
+            };
+            Some(UserInputField {
+                id,
+                header: text(&question["header"]),
+                label: text(&question["question"])?,
+                description: None,
+                kind: if options.is_empty() {
+                    UserInputFieldKind::Text
+                } else {
+                    UserInputFieldKind::SingleSelect
+                },
+                required: true,
+                allow_other: question["isOther"] == true,
+                is_secret: question["isSecret"] == true,
+                options,
+                default_values: Vec::new(),
+                default_bool: None,
+                min_items: None,
+                max_items: None,
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(InputForm {
+        title: None,
+        item: Some(text(&params["itemId"]).filter(|id| !id.is_empty())?),
+        fields,
+    })
+}
+
 pub(super) fn open(protocol: &Protocol, resume: Option<&EngineSessionId>) -> (&'static str, Value) {
     let mut config: Map<_, _> = protocol.codex_extra_config.clone().into_iter().collect();
     let mut mcp = config
