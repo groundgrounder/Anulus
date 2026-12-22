@@ -21821,8 +21821,7 @@ general = [{ engine = "local" }]
             .unwrap();
         let text_in = |column| labels_in(&kpis.child_at(column, 0).unwrap());
         assert_eq!(text_in(3), ["Median Duration", "42s", "P90 42s"]);
-        assert!(text_in(2)[2].starts_with("Cache Hit 50.0%"));
-        assert!(text_in(2)[2].ends_with("Input 500 · Output 100"));
+        assert_eq!(text_in(2)[2], "Cache Hit 50.0%");
         assert!(
             find_widget_with_class(ctrl.page_widget().upcast_ref(), "stats-role-share").is_none(),
             "legacy stats-role-share grid must be removed"
@@ -21858,11 +21857,9 @@ general = [{ engine = "local" }]
         wait_loaded();
         let band =
             find_widget_with_class(ctrl.page_widget().upcast_ref(), "stats-kpi-band").unwrap();
-        assert!(
-            labels_in(&band)
-                .iter()
-                .any(|label| label == "Avg $0.00/M · Median 42s")
-        );
+        let band_labels = labels_in(&band);
+        assert!(band_labels.iter().any(|label| label == "Avg $0.00/M"));
+        assert!(!band_labels.iter().any(|label| label.contains("Median 42s")));
         choose("Reset Filters");
         assert_eq!(title.subtitle(), "All Time");
         assert!(!filter.has_css_class("stats-filter-active"));
@@ -23305,7 +23302,6 @@ fn anl_lnx_12_presets_connection_probe_and_auth_required() {
             validate_draft_for_connection_probe,
         },
     };
-    use std::os::unix::fs::PermissionsExt;
 
     // 1. Single-source 13 presets and draft constructors.
     let presets = anulus_core::protocol_agent_presets();
@@ -23420,8 +23416,7 @@ fn anl_lnx_12_presets_connection_probe_and_auth_required() {
         std::fs::create_dir_all(root_dir.join("runs")).unwrap();
         let probe_log = temp.path().join("probe.log");
         let mock_script = temp.path().join("conn_probe_mock.py");
-        let script = r#"#!/usr/bin/env python3
-import json, os, sys, time
+        let script = r#"import json, os, sys, time
 log_path = os.environ.get("PROBE_LOG")
 if log_path:
     with open(log_path, "a", encoding="utf-8") as fh:
@@ -23452,7 +23447,6 @@ for line in sys.stdin:
         sys.stdout.flush()
 "#;
         std::fs::write(&mock_script, script).unwrap();
-        std::fs::set_permissions(&mock_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let config_path = temp.path().join("config.toml");
         std::fs::write(
@@ -23505,8 +23499,12 @@ protocol_args = ["-c", "true"]
         ctrl.set_visible_page("tools");
         ctrl.add_custom_engine();
         ctrl.set_id_text("unsaved-probe");
-        ctrl.set_command_text(mock_script.to_str().unwrap());
-        ctrl.set_args_text("ok");
+        ctrl.set_command_text("python3");
+        ctrl.set_args_text(&shell_words::join([
+            "-u",
+            mock_script.to_str().unwrap(),
+            "ok",
+        ]));
         ctrl.set_env_add_text(&format!("PROBE_LOG={}", probe_log.display()));
         pump_gtk_for(std::time::Duration::from_millis(60));
         assert!(
@@ -23537,7 +23535,11 @@ protocol_args = ["-c", "true"]
         assert!(ctrl.conn_result_visible() && ctrl.conn_result_is_ok());
 
         // Editing args invalidates result back to Idle.
-        ctrl.set_args_text("auth");
+        ctrl.set_args_text(&shell_words::join([
+            "-u",
+            mock_script.to_str().unwrap(),
+            "auth",
+        ]));
         assert_eq!(
             ctrl.conn_probe_state_for_selected(),
             ConnectionProbeState::Idle
@@ -23589,8 +23591,12 @@ protocol_args = ["-c", "true"]
         assert_eq!(calls_after, calls_before);
 
         // Cancel interrupts slow probe cleanly.
-        ctrl.set_command_text(mock_script.to_str().unwrap());
-        ctrl.set_args_text("slow");
+        ctrl.set_command_text("python3");
+        ctrl.set_args_text(&shell_words::join([
+            "-u",
+            mock_script.to_str().unwrap(),
+            "slow",
+        ]));
         ctrl.test_selected_connection();
         assert_eq!(
             ctrl.conn_probe_state_for_selected(),
