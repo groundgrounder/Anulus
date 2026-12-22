@@ -448,9 +448,7 @@ fn build_timeouts(config: &Config) -> anulus_agent::Timeouts {
         timeouts.first_response = Duration::from_secs(seconds);
     }
     if let Some(seconds) = config.turn_idle_timeout_sec {
-        timeouts.turn_idle = Duration::from_secs(seconds);
-    } else if timeouts.first_response > timeouts.turn_idle {
-        timeouts.turn_idle = timeouts.first_response;
+        timeouts.turn_idle = Some(Duration::from_secs(seconds));
     }
     if let Some(seconds) = config.turn_timeout_sec {
         timeouts.turn = Some(Duration::from_secs(seconds));
@@ -2694,7 +2692,7 @@ general = [{{ engine = "example" }}]
     }
 
     #[test]
-    fn build_timeouts_wires_first_response_and_raises_default_idle() {
+    fn build_timeouts_keeps_idle_disabled_unless_explicit() {
         let root = tempfile::tempdir().unwrap();
         let parse = |extra: &str| {
             Config::parse(
@@ -2707,22 +2705,22 @@ general = [{{ engine = "example" }}]
 
         let defaults = build_timeouts(&parse(""));
         assert_eq!(defaults.first_response, Duration::from_secs(300));
-        assert_eq!(defaults.turn_idle, Duration::from_secs(600));
+        assert_eq!(defaults.turn_idle, None);
         assert_eq!(defaults.turn, None);
 
         let short_first = build_timeouts(&parse("first_response_timeout_sec = 120\n"));
         assert_eq!(short_first.first_response, Duration::from_secs(120));
-        assert_eq!(short_first.turn_idle, Duration::from_secs(600));
+        assert_eq!(short_first.turn_idle, None);
 
-        let raised_idle = build_timeouts(&parse("first_response_timeout_sec = 900\n"));
-        assert_eq!(raised_idle.first_response, Duration::from_secs(900));
-        assert_eq!(raised_idle.turn_idle, Duration::from_secs(900));
+        let high_first = build_timeouts(&parse("first_response_timeout_sec = 900\n"));
+        assert_eq!(high_first.first_response, Duration::from_secs(900));
+        assert_eq!(high_first.turn_idle, None);
 
         let explicit_idle = build_timeouts(&parse(
             "first_response_timeout_sec = 900\nturn_idle_timeout_sec = 120\nturn_timeout_sec = 1800\n",
         ));
         assert_eq!(explicit_idle.first_response, Duration::from_secs(900));
-        assert_eq!(explicit_idle.turn_idle, Duration::from_secs(120));
+        assert_eq!(explicit_idle.turn_idle, Some(Duration::from_secs(120)));
         assert_eq!(explicit_idle.turn, Some(Duration::from_secs(1800)));
     }
 }

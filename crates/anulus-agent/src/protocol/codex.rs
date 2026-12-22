@@ -147,7 +147,12 @@ pub(super) fn updates(method: &str, params: &Value) -> RuntimeResult<Vec<Update>
                 thought,
             }]
         }
-        "item/started" | "item/completed" => tool(&params["item"]).into_iter().collect(),
+        "item/started" => tool(&params["item"], Some("in_progress"))
+            .into_iter()
+            .collect(),
+        "item/completed" => tool(&params["item"], Some("completed"))
+            .into_iter()
+            .collect(),
         "turn/plan/updated" => vec![Update::Plan {
             explanation: bounded_text(params["explanation"].as_str(), 2048),
             entries: super::bounded_plan_entries(&params["plan"], "step", "status"),
@@ -225,10 +230,14 @@ fn usage(value: &Value, scope: UsageScope) -> Option<TurnUsage> {
     (!usage.is_empty()).then_some(usage)
 }
 
-fn tool(value: &Value) -> Option<Update> {
+fn tool(value: &Value, default_status: Option<&str>) -> Option<Update> {
+    let mut tool = tool_fields(value)?;
+    if tool.status.is_none() {
+        tool.status = default_status.map(str::to_owned);
+    }
     Some(Update::Tool {
         item: string(&value["id"])?,
-        tool: tool_fields(value)?,
+        tool,
     })
 }
 

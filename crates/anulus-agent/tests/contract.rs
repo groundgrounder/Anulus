@@ -653,7 +653,7 @@ fn codex_retry_notice_is_silent_and_refreshes_turn_activity() {
     let session = runtime([engine])
         .with_clock(clock.clone())
         .with_timeouts(Timeouts {
-            turn_idle: Duration::from_secs(10),
+            turn_idle: Some(Duration::from_secs(10)),
             ..Timeouts::default()
         })
         .start(config(Adapter::Codex))
@@ -1096,7 +1096,7 @@ fn timed_acp() -> (SessionHandle, Peer, ManualClock, TurnId) {
     let session = runtime([mock])
         .with_clock(clock.clone())
         .with_timeouts(Timeouts {
-            turn_idle: Duration::from_secs(10),
+            turn_idle: Some(Duration::from_secs(10)),
             turn: Some(Duration::from_secs(40)),
             approval: Some(Duration::from_secs(25)),
             ..Timeouts::default()
@@ -1140,7 +1140,8 @@ fn default_active_turn_continues_past_an_hour() {
     let (engine, peer) = mock(ACP);
     let clock = ManualClock::new();
     assert_eq!(Timeouts::default().turn, None);
-    assert_eq!(Timeouts::default().turn_idle, Duration::from_secs(600));
+    assert_eq!(Timeouts::default().turn_idle, None);
+    assert_eq!(Timeouts::default().first_response, Duration::from_secs(300));
     let session = runtime([engine])
         .with_clock(clock.clone())
         .start(config(Adapter::Acp))
@@ -1157,6 +1158,213 @@ fn default_active_turn_continues_past_an_hour() {
     peer.acp_finish(&prompt, "end_turn", None);
     finished(&session, turn, TurnStatus::Completed);
     peer.close_acp(&session);
+}
+
+#[test]
+fn default_turn_idle_allows_long_silence_after_first_response_while_keeping_first_response() {
+    let (engine, peer) = mock(ACP);
+    let clock = ManualClock::new();
+    assert_eq!(Timeouts::default().turn_idle, None);
+    assert_eq!(Timeouts::default().first_response, Duration::from_secs(300));
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .start(config(Adapter::Acp))
+        .unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+
+    // Cold-start silence still hits first_response.
+    let first = started(&session, "cold start");
+    let first_prompt = peer.call("session/prompt");
+    clock.advance_by(300);
+    peer.call("session/cancel");
+    clock.advance_by(1);
+    peer.acp_finish(&first_prompt, "cancelled", None);
+    expect_turn_timeout(&session, first, "first_response");
+    assert_eq!(session.state(), SessionState::Ready);
+
+    // Once the first response arrives, default turn_idle (None) never times out on silence.
+    let second = started(&session, "background wait");
+    let second_prompt = peer.call("session/prompt");
+    activity(&session, &peer);
+    clock.advance_by(4000);
+    peer.frame(
+        json!({"jsonrpc":"2.0","id":"after-silence","method":"fixture/barrier","params":{}}),
+    );
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap()["id"],
+        "after-silence"
+    );
+    assert!(
+        session
+            .events()
+            .recv_timeout(Duration::from_millis(30))
+            .is_err()
+    );
+    peer.acp_finish(&second_prompt, "end_turn", None);
+    finished(&session, second, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn explicit_turn_idle_pauses_during_active_acp_tool_and_resumes_after_terminal() {
+    for (initial_status, terminal_status) in
+        [(Some("in_progress"), "completed"), (None, "COMPLETED")]
+    {
+        let (engine, peer) = mock(ACP);
+        let clock = ManualClock::new();
+        let session = runtime([engine])
+            .with_clock(clock.clone())
+            .with_timeouts(Timeouts {
+                turn_idle: Some(Duration::from_secs(10)),
+                turn: None,
+                ..Timeouts::default()
+            })
+            .start(config(Adapter::Acp))
+            .unwrap();
+        peer.init(Adapter::Acp, "session/new");
+        ready(&session);
+        let turn = started(&session, "long tool");
+        let prompt = peer.call("session/prompt");
+
+        let mut call = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tool-1",
+            "title": "Run slow command",
+            "kind": "execute"
+        });
+        if let Some(status) = initial_status {
+            call["status"] = json!(status);
+        }
+        peer.update("acp-engine", call);
+        assert!(matches!(next(&session), AgentEvent::ToolUpdated(_)));
+
+        clock.advance_by(35);
+        peer.frame(
+            json!({"jsonrpc":"2.0","id":"during-tool","method":"fixture/barrier","params":{}}),
+        );
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap()["id"],
+            "during-tool"
+        );
+        assert!(
+            session
+                .events()
+                .recv_timeout(Duration::from_millis(30))
+                .is_err()
+        );
+
+        peer.update(
+            "acp-engine",
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": terminal_status
+            }),
+        );
+        assert!(matches!(next(&session), AgentEvent::ToolUpdated(_)));
+
+        clock.advance_by(9);
+        peer.frame(
+            json!({"jsonrpc":"2.0","id":"after-tool-9s","method":"fixture/barrier","params":{}}),
+        );
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap()["id"],
+            "after-tool-9s"
+        );
+        assert!(
+            session
+                .events()
+                .recv_timeout(Duration::from_millis(30))
+                .is_err()
+        );
+
+        clock.advance_by(1);
+        peer.call("session/cancel");
+        clock.advance_by(1);
+        peer.acp_finish(&prompt, "cancelled", None);
+        expect_turn_timeout(&session, turn, "turn_idle");
+        assert_eq!(session.state(), SessionState::Ready);
+        peer.close_acp(&session);
+    }
+}
+
+#[test]
+fn explicit_turn_idle_pauses_during_active_codex_tool_and_resumes_after_terminal() {
+    let cases = [
+        (
+            json!({"id":"cmd-1","type":"commandExecution","command":"sleep 35","status":"inProgress"}),
+            json!({"id":"cmd-1","type":"commandExecution","command":"sleep 35","status":"completed"}),
+        ),
+        (
+            json!({"id":"search-1","type":"webSearch","query":"anulus"}),
+            json!({"id":"search-1","type":"webSearch","query":"anulus"}),
+        ),
+    ];
+    for (started_item, completed_item) in cases {
+        let (engine, peer) = mock(Handshake::Codex);
+        let clock = ManualClock::new();
+        let session = runtime([engine])
+            .with_clock(clock.clone())
+            .with_timeouts(Timeouts {
+                turn_idle: Some(Duration::from_secs(10)),
+                turn: None,
+                ..Timeouts::default()
+            })
+            .start(config(Adapter::Codex))
+            .unwrap();
+        peer.init(Adapter::Codex, "thread/start");
+        ready(&session);
+        let turn = started(&session, "codex tool");
+        let prompt = peer.call("turn/start");
+        peer.codex_ack(&prompt, "codex-turn");
+
+        peer.frame(json!({"method":"item/started","params":{
+            "threadId":"codex-engine","turnId":"codex-turn","item":started_item
+        }}));
+        assert!(matches!(next(&session), AgentEvent::ToolUpdated(_)));
+
+        clock.advance_by(35);
+        peer.frame(json!({"id":"during-codex-tool","method":"fixture/barrier","params":{}}));
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap()["id"],
+            "during-codex-tool"
+        );
+        assert!(
+            session
+                .events()
+                .recv_timeout(Duration::from_millis(30))
+                .is_err()
+        );
+
+        peer.frame(json!({"method":"item/completed","params":{
+            "threadId":"codex-engine","turnId":"codex-turn","item":completed_item
+        }}));
+        assert!(matches!(next(&session), AgentEvent::ToolUpdated(_)));
+
+        clock.advance_by(9);
+        peer.frame(json!({"id":"after-codex-tool-9s","method":"fixture/barrier","params":{}}));
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap()["id"],
+            "after-codex-tool-9s"
+        );
+        assert!(
+            session
+                .events()
+                .recv_timeout(Duration::from_millis(30))
+                .is_err()
+        );
+
+        clock.advance_by(1);
+        assert_eq!(
+            peer.call("turn/interrupt")["params"]["turnId"],
+            "codex-turn"
+        );
+        peer.codex_finish("codex-turn", "interrupted");
+        expect_turn_timeout(&session, turn, "turn_idle");
+        assert_eq!(session.state(), SessionState::Ready);
+        session.close().unwrap();
+    }
 }
 
 #[test]
@@ -1203,7 +1411,7 @@ fn timeout_cancel_preserves_the_deadline_stage_on_cancel_send_failure() {
     let session = runtime([engine])
         .with_clock(clock.clone())
         .with_timeouts(Timeouts {
-            turn_idle: Duration::from_secs(10),
+            turn_idle: Some(Duration::from_secs(10)),
             ..Timeouts::default()
         })
         .start(config(Adapter::Acp))
@@ -3412,7 +3620,7 @@ fn matching_protocol_progress_keeps_each_turn_alive() {
             .with_clock(clock.clone())
             .with_timeouts(Timeouts {
                 first_response: Duration::from_secs(12),
-                turn_idle: Duration::from_secs(10),
+                turn_idle: Some(Duration::from_secs(10)),
                 turn: Some(Duration::from_secs(45)),
                 ..Timeouts::default()
             })
@@ -3832,7 +4040,10 @@ fn codex_live_and_replayed_tools_share_titles_and_bounded_content() {
             panic!("missing live tool {index}");
         };
         assert_eq!(live.kind, replay.tool_kind);
-        assert_eq!(live.status, replay.status);
+        assert_eq!(
+            live.status.as_deref(),
+            replay.status.as_deref().or(Some("completed"))
+        );
         assert_eq!(live.title.as_deref(), Some(titles[index]));
         assert_eq!(live.title, replay.title);
         assert_eq!(live.content, replay.content);

@@ -492,6 +492,8 @@ impl AnulusHost {
             .map_err(|error| HostError::invalid(error.to_string()))?;
         state.config = loaded;
         state.output_filter.remember_config(&state.config);
+        let timeouts = build_timeouts(&state.config);
+        state.agent_runtime = Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts));
         Ok(())
     }
 

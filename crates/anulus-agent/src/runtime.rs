@@ -70,6 +70,10 @@ impl AgentRuntime {
         self
     }
 
+    pub fn timeouts(&self) -> Timeouts {
+        self.timeouts
+    }
+
     /// Run only the initialize exchange and reap the process before returning.
     pub fn probe(&self, config: SessionConfig) -> RuntimeResult<ProbeOutcome> {
         self.probe_inner(config, None)
@@ -382,11 +386,40 @@ struct Active {
     error_emitted: bool,
 }
 
+impl Active {
+    fn has_active_tool(&self) -> bool {
+        self.items.values().any(|item| {
+            item.is_tool && !item.status.as_deref().is_some_and(is_terminal_tool_status)
+        })
+    }
+}
+
 struct Item {
     id: ItemId,
+    is_tool: bool,
     kind: Option<String>,
     title: Option<String>,
     status: Option<String>,
+}
+
+fn is_terminal_tool_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed"
+            | "failed"
+            | "cancelled"
+            | "canceled"
+            | "error"
+            | "errored"
+            | "declined"
+            | "denied"
+            | "rejected"
+            | "aborted"
+            | "done"
+            | "succeeded"
+            | "success"
+            | "ok"
+    )
 }
 
 struct PendingApproval {
@@ -1434,7 +1467,12 @@ impl Worker {
         {
             "turn"
         } else if active.approvals.is_empty() {
-            if now.duration_since(active.last_activity) >= self.timeouts.turn_idle {
+            if !active.has_active_tool()
+                && self
+                    .timeouts
+                    .turn_idle
+                    .is_some_and(|limit| now.duration_since(active.last_activity) >= limit)
+            {
                 "turn_idle"
             } else if !active.heard
                 && now.duration_since(active.begun) >= self.timeouts.first_response
@@ -1856,6 +1894,7 @@ impl Worker {
             Update::Tool { item, tool } => {
                 let turn = self.active.as_ref().unwrap().id;
                 let item = self.item(&item)?;
+                item.is_tool = true;
                 item.kind = tool.kind.or(item.kind.take());
                 item.title = tool.title.or(item.title.take());
                 item.status = tool.status.or(item.status.take());
@@ -1896,6 +1935,7 @@ impl Worker {
             self.item_serial += 1;
             Item {
                 id: ItemId(self.item_serial),
+                is_tool: false,
                 kind: None,
                 title: None,
                 status: None,

@@ -2536,6 +2536,53 @@ HTTPS_PROXY = "http://reload-user:reload-proxy-pass@127.0.0.1:9"
 }
 
 #[test]
+fn reload_config_refreshes_runtime_timeouts_without_interrupting_live_session() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let config_path = fixture.root.path().join("config.toml");
+
+    {
+        let initial = host.state.lock().unwrap().agent_runtime.timeouts();
+        assert_eq!(initial.first_response, Duration::from_secs(300));
+        assert_eq!(initial.turn_idle, None);
+        assert_eq!(initial.turn, None);
+    }
+
+    let updated = format!(
+        "first_response_timeout_sec = 420\nturn_idle_timeout_sec = 90\nturn_timeout_sec = 1800\n{}",
+        fs::read_to_string(&config_path).unwrap()
+    );
+    fs::write(&config_path, updated).unwrap();
+
+    host.reload_config(&config_path).unwrap();
+
+    assert_eq!(
+        host.session_protocol(&fixture.parent).unwrap().state,
+        SessionState::Ready
+    );
+    let refreshed = host.state.lock().unwrap().agent_runtime.timeouts();
+    assert_eq!(refreshed.first_response, Duration::from_secs(420));
+    assert_eq!(refreshed.turn_idle, Some(Duration::from_secs(90)));
+    assert_eq!(refreshed.turn, Some(Duration::from_secs(1800)));
+
+    let cleared = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("turn_idle_timeout_sec = 90\n", "");
+    fs::write(&config_path, cleared).unwrap();
+
+    host.reload_config(&config_path).unwrap();
+
+    assert_eq!(
+        host.session_protocol(&fixture.parent).unwrap().state,
+        SessionState::Ready
+    );
+    let after_clear = host.state.lock().unwrap().agent_runtime.timeouts();
+    assert_eq!(after_clear.first_response, Duration::from_secs(420));
+    assert_eq!(after_clear.turn_idle, None);
+    assert_eq!(after_clear.turn, Some(Duration::from_secs(1800)));
+}
+
+#[test]
 fn reload_config_rejects_syntax_errors_and_active_workspace_changes_without_disconnect() {
     let fixture = Fixture::new();
     let host = &fixture.host;
