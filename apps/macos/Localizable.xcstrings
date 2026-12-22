@@ -2243,12 +2243,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "结果" } }
       }
     },
-    "stats.column.run_share": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Run Share" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "运行占比" } }
-      }
-    },
     "stats.column.runs": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Runs" } },
@@ -2945,12 +2939,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "累计 %@ 次运行" } }
       }
     },
-    "stats.role.handoff": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Handoff" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跨区协作" } }
-      }
-    },
     "stats.role.l1": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "L1" } },
@@ -2965,14 +2953,14 @@
     },
     "stats.role.l3": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "L3 Execution" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "三级执行" } }
+        "en": { "stringUnit": { "state": "translated", "value": "L3" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "三级" } }
       }
     },
     "stats.role.verify": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Verification" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "独立验收" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Verify" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "验收" } }
       }
     },
     "stats.runs.count": {

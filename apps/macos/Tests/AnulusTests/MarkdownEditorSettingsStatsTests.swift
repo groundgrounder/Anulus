@@ -2651,7 +2651,8 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(!statsViewSource.contains("stats.role.detail"))
         #expect(!statsViewSource.contains("private var headerBar"))
         #expect(!statsViewSource.contains(".regularMaterial"))
-        #expect(statsViewSource.contains("stats.column.run_share"))
+        #expect(!statsViewSource.contains("stats.column.run_share"))
+        #expect(!statsViewSource.contains("stats.role.handoff"))
         #expect(statsViewSource.contains("stats.column.token_share"))
 
         // Mount Overview with zero handoff runs at narrow 840x560 width to verify Role Share renders cleanly.
@@ -2677,13 +2678,22 @@ struct MarkdownEditorSettingsStatsTests {
         statsWin.setContentSize(StatsWindowController.minimumSize)
         await pumpTestWindow(statsWin)
         await pumpTestWindow(statsWin)
-        #expect(StatsAnalytics.roleBreakdown(from: zeroHandoffRuns).first(where: { $0.role == .handoff })?.runCount == 0)
+        let zeroHandoffRoles = StatsAnalytics.roleBreakdown(from: zeroHandoffRuns)
+        #expect(zeroHandoffRoles.map(\.role) == [.l1, .l2, .l3, .verify])
+        #expect(zeroHandoffRoles.first(where: { $0.role == .l2 })?.runCount == 2)
+        let noL2Runs = zeroHandoffRuns.filter { $0.latestEvent != .interactiveTurn }
+        let noL2Roles = StatsAnalytics.roleBreakdown(from: noL2Runs)
+        #expect(noL2Roles.map(\.role) == [.l1, .l2, .l3, .verify])
+        #expect(noL2Roles.first(where: { $0.role == .l2 })?.runCount == 0)
+        #expect(noL2Roles.first(where: { $0.role == .l2 })?.tokens == 0)
+        #expect(noL2Roles.first(where: { $0.role == .l2 })?.tokenShare == 0)
     }
 
-    @Test("The five role rows and interactive filter fit both stats window sizes in English and Chinese")
+    @Test("The four role rows and interactive filter fit both stats window sizes in English and Chinese")
     func interactiveStatsFitBothWindowSizes() async throws {
         defer { L10n.resetConfigurationForTesting() }
         let showcase = SnapshotRunner.makeShowcaseStatsReport()
+        let evidenceDir = ProcessInfo.processInfo.environment["ANULUS_STATS_EVIDENCE_DIR"]
         for (language, recognitionLanguage) in [("en", "en-US"), ("zh-Hans", "zh-Hans")] {
             L10n.configure(language: language)
             let store = StatsStore(host: nil, knownWorkspaces: showcase.workspaces)
@@ -2717,19 +2727,51 @@ struct MarkdownEditorSettingsStatsTests {
                 await pumpTestWindow(window)
                 let roleLabels = [
                     L10n.string("stats.role.l1"), L10n.string("stats.role.l2"), L10n.string("stats.role.l3"),
-                    L10n.string("stats.role.verify"), L10n.string("stats.role.handoff"),
+                    L10n.string("stats.role.verify"),
                 ]
+                window.makeFirstResponder(nil)
+                await pumpTestWindow(window)
                 let overview = try renderedText(useLanguageCorrection: true, customWords: roleLabels)
                 let roleRows = try roleLabels.map { label in
-                    let suffix = label.count >= 4 && language == "zh-Hans"
-                        ? String(label.dropFirst())
-                        : label
                     return try #require(overview.first { item in
-                        item.bounds.minX > 0.55 && (item.text.contains(label) || item.text.hasSuffix(suffix))
+                        let normalized = item.text
+                            .replacingOccurrences(of: "З", with: "3")
+                            .replacingOccurrences(of: "з", with: "3")
+                        let matchesLabel = normalized == label
+                            || normalized.hasSuffix(label)
+                            || normalized.contains(label + " ")
+                            || normalized.contains(" " + label + " ")
+                        return item.bounds.minX > 0.55 && matchesLabel
                     }, "Missing role '\(label)' (\(language) \(size))")
                 }
                 for (top, bottom) in zip(roleRows, roleRows.dropFirst()) {
                     #expect(top.bounds.minY > bottom.bounds.maxY)
+                }
+                let overviewText = overview.map(\.text).joined(separator: " ")
+                #expect(!overviewText.contains("Run Share") && !overviewText.contains("运行占比"))
+                #expect(!overviewText.contains("Handoff") && !overviewText.contains("跨区协作"))
+
+                if let evidenceDir {
+                    let widthLabel = size == StatsWindowController.defaultSize ? "wide" : "narrow"
+                    let languageLabel = language == "zh-Hans" ? "zh" : "en"
+                    if languageLabel == "zh" || (widthLabel == "wide" && languageLabel == "en") {
+                        let view = try #require(window.contentView)
+                        let bounds = view.bounds
+                        let bitmap = try #require(NSBitmapImageRep(
+                            bitmapDataPlanes: nil, pixelsWide: Int(bounds.width * 2), pixelsHigh: Int(bounds.height * 2),
+                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+                        ))
+                        bitmap.size = bounds.size
+                        view.cacheDisplay(in: bounds, to: bitmap)
+                        let data = try #require(bitmap.representation(using: .png, properties: [:]))
+                        let output = URL(fileURLWithPath: evidenceDir, isDirectory: true)
+                        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                        try data.write(
+                            to: output.appending(path: "stats-overview-light-\(widthLabel)-\(languageLabel)@2x.png"),
+                            options: .atomic
+                        )
+                    }
                 }
 
                 store.selectedSection = .runs
@@ -2746,6 +2788,37 @@ struct MarkdownEditorSettingsStatsTests {
                 #expect(filter.bounds.maxX < query.bounds.minX && query.bounds.maxX < count.bounds.minX)
                 #expect(count.bounds.maxX < 0.985)
                 #expect(abs(filter.bounds.midY - count.bounds.midY) < 0.02)
+            }
+
+            if language == "zh-Hans", let evidenceDir {
+                let darkStore = StatsStore(host: nil, knownWorkspaces: showcase.workspaces)
+                darkStore.seedOfflineShowcase(report: showcase.report, workspaces: showcase.workspaces, hosts: showcase.hosts)
+                let darkController = StatsWindowController()
+                defer { darkController.teardown() }
+                darkController.present(store: darkStore, autoLoad: false, colorScheme: .dark)
+                let darkWindow = try #require(darkController.window)
+                darkWindow.setContentSize(StatsWindowController.defaultSize)
+                darkStore.selectedSection = .overview
+                await pumpTestWindow(darkWindow)
+                await pumpTestWindow(darkWindow)
+                darkWindow.makeFirstResponder(nil)
+                await pumpTestWindow(darkWindow)
+                let view = try #require(darkWindow.contentView)
+                let bounds = view.bounds
+                let bitmap = try #require(NSBitmapImageRep(
+                    bitmapDataPlanes: nil, pixelsWide: Int(bounds.width * 2), pixelsHigh: Int(bounds.height * 2),
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+                ))
+                bitmap.size = bounds.size
+                view.cacheDisplay(in: bounds, to: bitmap)
+                let data = try #require(bitmap.representation(using: .png, properties: [:]))
+                let output = URL(fileURLWithPath: evidenceDir, isDirectory: true)
+                try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                try data.write(
+                    to: output.appending(path: "stats-overview-dark-wide-zh@2x.png"),
+                    options: .atomic
+                )
             }
         }
     }
@@ -2847,7 +2920,10 @@ struct MarkdownEditorSettingsStatsTests {
         let emptyComp = StatsAnalytics.tokenComposition(from: emptyTokens)
         #expect(emptyComp.count == 5)
         #expect(emptyComp.allSatisfy { $0.tokens == 0 && $0.share == 0 })
-        #expect(StatsAnalytics.roleBreakdown(from: []).allSatisfy { $0.runCount == 0 && $0.runShare == 0 })
+        let emptyRoles = StatsAnalytics.roleBreakdown(from: [])
+        #expect(StatsRoleKind.allCases == [.l1, .l2, .l3, .verify])
+        #expect(emptyRoles.map(\.role) == [.l1, .l2, .l3, .verify])
+        #expect(emptyRoles.allSatisfy { $0.runCount == 0 && $0.tokens == 0 && $0.tokenShare == 0 })
         #expect(StatsAnalytics.outcomeBreakdown(from: []).allSatisfy { $0.count == 0 && $0.share == 0 })
         #expect(StatsAnalytics.usageTrend(from: [], timeZone: shanghai).points.isEmpty)
         let emptyRhythm = StatsAnalytics.rhythmSummary(from: [], timeZone: shanghai)
@@ -2909,9 +2985,13 @@ struct MarkdownEditorSettingsStatsTests {
         ]
 
         let roles = StatsAnalytics.roleBreakdown(from: runs)
+        #expect(roles.map(\.role) == [.l1, .l2, .l3, .verify])
+        #expect(roles.first(where: { $0.role == .l2 })?.runCount == 1)
+        #expect(StatsAnalytics.roleKind(for: .handoffDelivered) == .l2)
         #expect(roles.first(where: { $0.role == .l3 })?.runCount == 3)
         #expect(roles.first(where: { $0.role == .verify })?.runCount == 4)
-        #expect(roles.first(where: { $0.role == .handoff })?.runCount == 1)
+        #expect(abs(roles.reduce(0.0) { $0 + $1.tokens } - runs.reduce(0.0) { $0 + StatsAnalytics.runTokens($1) }) < 0.0001)
+        #expect(abs(roles.reduce(0.0) { $0 + $1.tokenShare } - 1.0) < 0.0001)
 
         let outcomes = StatsAnalytics.outcomeBreakdown(from: runs)
         #expect(outcomes.first(where: { $0.kind == .passed })?.count == 2) // verifyPassed + needsHuman
@@ -3318,9 +3398,11 @@ struct MarkdownEditorSettingsStatsTests {
         let roleSlices = StatsAnalytics.roleBreakdown(from: [
             verifyProfileFailed, generalProfileFailed, verifyRoleAborted, handoffRoleFailed,
         ])
+        #expect(roleSlices.map(\.role) == [.l1, .l2, .l3, .verify])
         #expect(roleSlices.first(where: { $0.role == .verify })?.runCount == 2)
         #expect(roleSlices.first(where: { $0.role == .l3 })?.runCount == 1)
-        #expect(roleSlices.first(where: { $0.role == .handoff })?.runCount == 1)
+        #expect(roleSlices.first(where: { $0.role == .l2 })?.runCount == 1)
+        #expect(StatsAnalytics.roleKind(for: handoffRoleFailed) == .l2)
 
         // 5. Token composition splits non-reasoning text output (output - reasoning) from reasoning without double counting,
         // matches StatsFormatter.totalTokens exactly when reasoning <= output, and clamps to 0 when reasoning > output.
@@ -3365,10 +3447,11 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(showcase.byProfile.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
         #expect(showcase.byWorkspace.reduce(UInt64(0)) { $0 + $1.metrics.totalRuns } == runTotal)
         let showcaseRoles = StatsAnalytics.roleBreakdown(from: showcase.runs)
-        #expect(showcaseRoles.map(\.role) == [.l1, .l2, .l3, .verify, .handoff])
+        #expect(showcaseRoles.map(\.role) == [.l1, .l2, .l3, .verify])
         #expect(showcaseRoles[0].runCount == 2 && showcaseRoles[0].tokens > 0)
-        #expect(showcaseRoles[1].runCount == 2 && showcaseRoles[1].tokens > 0)
+        #expect(showcaseRoles[1].runCount == 4 && showcaseRoles[1].tokens > 0)
         #expect(showcaseRoles.reduce(0) { $0 + $1.runCount } == showcase.runs.count)
+        #expect(abs(showcaseRoles.reduce(0.0) { $0 + $1.tokenShare } - 1.0) < 0.0001)
         #expect(StatsAnalytics.outcomeBreakdown(from: showcase.runs) == StatsAnalytics.outcomeBreakdown(from: dispatched))
         let dispatchReport = StatsReportInfo(
             overall: showcase.overall, byModelFamily: showcase.byModelFamily, byModel: showcase.byModel,

@@ -30,7 +30,6 @@ public enum StatsRoleKind: String, CaseIterable, Identifiable, Sendable {
     case l2
     case l3
     case verify
-    case handoff
 
     public var id: String { rawValue }
 }
@@ -38,7 +37,6 @@ public enum StatsRoleKind: String, CaseIterable, Identifiable, Sendable {
 public struct StatsRoleSlice: Equatable, Identifiable, Sendable {
     public let role: StatsRoleKind
     public let runCount: Int
-    public let runShare: Double
     public let tokens: Double
     public let tokenShare: Double
 
@@ -47,13 +45,11 @@ public struct StatsRoleSlice: Equatable, Identifiable, Sendable {
     public nonisolated init(
         role: StatsRoleKind,
         runCount: Int,
-        runShare: Double,
         tokens: Double,
         tokenShare: Double
     ) {
         self.role = role
         self.runCount = runCount
-        self.runShare = runShare
         self.tokens = tokens
         self.tokenShare = tokenShare
     }
@@ -398,12 +394,10 @@ public enum StatsAnalytics {
 
     public nonisolated static func roleKind(for event: EventKindInfo) -> StatsRoleKind {
         switch event {
-        case .interactiveTurn:
+        case .interactiveTurn, .handoffStarted, .handoffDelivered, .handoffEscalated:
             return .l2
         case .verifyStarted, .verifyPassed, .verifyRework, .needsHuman:
             return .verify
-        case .handoffStarted, .handoffDelivered, .handoffEscalated:
-            return .handoff
         case .dispatched, .replied, .aborted, .delivered, .gapBlocked, .externalBlocked,
              .humanSignedOff, .lightDone, .manualOverride, .failed:
             return .l3
@@ -415,7 +409,7 @@ public enum StatsAnalytics {
         case .interactiveTurn:
             return run.role == .l1 ? .l1 : .l2
         case .failed, .aborted:
-            if run.role == .l2Handoff { return .handoff }
+            if run.role == .l2Handoff { return .l2 }
             if run.role == .verify { return .verify }
             let profile = run.profile?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if profile?.hasPrefix("verify") == true { return .verify }
@@ -469,7 +463,6 @@ public enum StatsAnalytics {
             counts[role, default: 0] += 1
             tokenSums[role, default: 0] += runTokens(run)
         }
-        let totalRuns = runs.count
         let totalTokens = tokenSums.values.reduce(0.0, +)
         return StatsRoleKind.allCases.map { role in
             let runCount = counts[role] ?? 0
@@ -477,7 +470,6 @@ public enum StatsAnalytics {
             return StatsRoleSlice(
                 role: role,
                 runCount: runCount,
-                runShare: totalRuns > 0 ? Double(runCount) / Double(totalRuns) : 0,
                 tokens: tokens,
                 tokenShare: totalTokens > 0 ? tokens / totalTokens : 0
             )
