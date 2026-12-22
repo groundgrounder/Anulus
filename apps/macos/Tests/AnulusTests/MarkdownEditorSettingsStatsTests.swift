@@ -4646,6 +4646,440 @@ struct MarkdownEditorSettingsStatsTests {
         store.connectionProbeStateByDraftId[secondCodexId] = .failed(L10n.string("error.auth_required"))
         await pumpTestWindow(settingsWin)
     }
+
+    // MARK: - 10. ANL-MAC-10 Single-Container Cross-Paragraph Selection & Window Selection Exclusivity
+
+    @Test("RichTextAttributedBuilder merges whole block with continuous spacing, quote depth, pills, and offset-safe links")
+    func richTextWholeBlockBuilderAndLayoutManager() throws {
+        let heading = "标题 H2"
+        let p1 = "第一段包含 `code_a` 与 [本地文档](docs/a.md:10) 以及中文 🚀。"
+        let p2 = "第二段包含 **加粗** 与 [外部站点](https://example.com/guide)。"
+        let listItem = "• 缩进列表项"
+        let q1 = "连续引用第一行含 `quote_fn()`"
+        let q2 = "连续引用第二行"
+        let qNested = "嵌套引用层级二"
+
+        let paragraphs = [heading, p1, p2, listItem, q1, q2, qNested]
+        let fullText = paragraphs.joined(separator: "\n")
+
+        var scalarPos = 0
+        var metas: [ParagraphInfo] = []
+        var spans: [InlineSpanInfo] = []
+        var links: [LinkSpanInfo] = []
+
+        func addRange(in para: String, needle: String, offset: Int) -> (UInt64, UInt64)? {
+            guard let r = para.range(of: needle) else { return nil }
+            let start = offset + para[..<r.lowerBound].unicodeScalars.count
+            let end = start + needle.unicodeScalars.count
+            return (UInt64(start), UInt64(end))
+        }
+
+        for (idx, para) in paragraphs.enumerated() {
+            let start = scalarPos
+            let end = start + para.unicodeScalars.count
+            let headingLevel: UInt8? = idx == 0 ? 2 : nil
+            let isList = idx == 3
+            let isQuote = idx >= 4
+            let indent: UInt8 = idx == 3 ? 1 : (idx == 6 ? 2 : (isQuote ? 1 : 0))
+            metas.append(ParagraphInfo(
+                start: UInt64(start),
+                end: UInt64(end),
+                indentLevel: indent,
+                headingLevel: headingLevel,
+                isQuote: isQuote,
+                isListItem: isList
+            ))
+            if idx == 1 {
+                if let (s, e) = addRange(in: para, needle: "code_a", offset: start) {
+                    spans.append(InlineSpanInfo(start: s, end: e, kind: .inlineCode))
+                }
+                if let (s, e) = addRange(in: para, needle: "本地文档", offset: start) {
+                    links.append(LinkSpanInfo(
+                        start: s,
+                        end: e,
+                        destination: "docs/a.md:10",
+                        target: .localPath(path: "docs/a.md", line: 10, col: nil)
+                    ))
+                }
+            } else if idx == 2 {
+                if let (s, e) = addRange(in: para, needle: "加粗", offset: start) {
+                    spans.append(InlineSpanInfo(start: s, end: e, kind: .bold))
+                }
+                if let (s, e) = addRange(in: para, needle: "外部站点", offset: start) {
+                    links.append(LinkSpanInfo(
+                        start: s,
+                        end: e,
+                        destination: "https://example.com/guide",
+                        target: .externalUri(uri: "https://example.com/guide")
+                    ))
+                }
+            } else if idx == 4 {
+                if let (s, e) = addRange(in: para, needle: "quote_fn()", offset: start) {
+                    spans.append(InlineSpanInfo(start: s, end: e, kind: .inlineCode))
+                }
+            }
+            scalarPos = end + 1 // "\n"
+        }
+
+        let block = RichTextBlockInfo(text: fullText, spans: spans, links: links, paragraphs: metas)
+        let built = RichTextAttributedBuilder.attributedString(
+            for: block,
+            compact: false,
+            dark: false,
+            increasedContrast: false
+        )
+
+        #expect(built.attributedString.string == fullText)
+        #expect(built.links.count == 2)
+
+        // Verify cross-paragraph flattened links & tooltips resolve with zero offset drift.
+        let nsString = built.attributedString.string as NSString
+        let mapper = ScalarUTF16Mapper(built.attributedString.string)
+        for (idx, link) in built.links.enumerated() {
+            let range = try #require(mapper.nsRange(scalarStart: Int(link.start), scalarEnd: Int(link.end)))
+            let url = try #require(built.attributedString.attribute(.link, at: range.location, effectiveRange: nil) as? URL)
+            #expect(url.scheme == RichTextAttributedBuilder.linkScheme)
+            #expect(Int(url.lastPathComponent) == idx)
+            let tooltip = built.attributedString.attribute(.toolTip, at: range.location, effectiveRange: nil) as? String
+            if idx == 0 {
+                #expect(nsString.substring(with: range) == "本地文档")
+                #expect(tooltip == "docs/a.md:10")
+                #expect(RichTextAttributedBuilder.resolveClickAction(for: link) == .localDestination("docs/a.md:10"))
+            } else {
+                #expect(nsString.substring(with: range) == "外部站点")
+                #expect(tooltip == "https://example.com/guide")
+                #expect(RichTextAttributedBuilder.resolveClickAction(for: link) == .externalURL(URL(string: "https://example.com/guide")!))
+            }
+        }
+
+        // Verify paragraph spacing, indents, and quote depth attributes.
+        let hRange = nsString.range(of: heading)
+        let p1Range = nsString.range(of: p1)
+        let listRange = nsString.range(of: listItem)
+        let q1Range = nsString.range(of: q1)
+        let q2Range = nsString.range(of: q2)
+        let qNestedRange = nsString.range(of: qNested)
+
+        let hStyle = try #require(built.attributedString.attribute(.paragraphStyle, at: hRange.location, effectiveRange: nil) as? NSParagraphStyle)
+        let p1Style = try #require(built.attributedString.attribute(.paragraphStyle, at: p1Range.location, effectiveRange: nil) as? NSParagraphStyle)
+        let listStyle = try #require(built.attributedString.attribute(.paragraphStyle, at: listRange.location, effectiveRange: nil) as? NSParagraphStyle)
+        let q1Style = try #require(built.attributedString.attribute(.paragraphStyle, at: q1Range.location, effectiveRange: nil) as? NSParagraphStyle)
+        let q2Style = try #require(built.attributedString.attribute(.paragraphStyle, at: q2Range.location, effectiveRange: nil) as? NSParagraphStyle)
+        let qNestedStyle = try #require(built.attributedString.attribute(.paragraphStyle, at: qNestedRange.location, effectiveRange: nil) as? NSParagraphStyle)
+
+        #expect(hStyle.paragraphSpacingBefore == 0)
+        #expect(hStyle.paragraphSpacing == 6)
+        #expect(p1Style.paragraphSpacingBefore == 3.5)
+        #expect(p1Style.paragraphSpacing == 8)
+        #expect(listStyle.firstLineHeadIndent == 16)
+        #expect(listStyle.headIndent == 16)
+        #expect(q1Style.firstLineHeadIndent == 12)
+        #expect(q1Style.paragraphSpacing == 5)
+        #expect(q2Style.paragraphSpacingBefore == 0)
+        #expect(qNestedStyle.firstLineHeadIndent == 26)
+        #expect(qNestedStyle.paragraphSpacing == 0)
+
+        #expect(built.attributedString.attribute(.anulusQuoteDepth, at: hRange.location, effectiveRange: nil) == nil)
+        #expect(built.attributedString.attribute(.anulusQuoteDepth, at: p1Range.location, effectiveRange: nil) == nil)
+        #expect(built.attributedString.attribute(.anulusQuoteDepth, at: listRange.location, effectiveRange: nil) == nil)
+        #expect(built.attributedString.attribute(.anulusQuoteDepth, at: q1Range.location, effectiveRange: nil) as? Int == 1)
+        #expect(built.attributedString.attribute(.anulusQuoteDepth, at: q2Range.location, effectiveRange: nil) as? Int == 1)
+        #expect(built.attributedString.attribute(.anulusQuoteDepth, at: qNestedRange.location, effectiveRange: nil) as? Int == 2)
+
+        // Verify inline code pills and quote bars coexist and draw cleanly without crashing.
+        var pillCount = 0
+        var hasSharpBg = false
+        built.attributedString.enumerateAttribute(
+            .anulusInlineCodePill,
+            in: NSRange(location: 0, length: built.attributedString.length),
+            options: []
+        ) { value, range, _ in
+            if (value as? Bool) == true {
+                pillCount += 1
+                if built.attributedString.attribute(.backgroundColor, at: range.location, effectiveRange: nil) != nil {
+                    hasSharpBg = true
+                }
+            }
+        }
+        #expect(pillCount == 2)
+        #expect(!hasSharpBg)
+
+        let storage = NSTextStorage(attributedString: built.attributedString)
+        let lm = RichInlinePillLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 460, height: 800))
+        container.lineFragmentPadding = 0
+        lm.addTextContainer(container)
+        storage.addLayoutManager(lm)
+        lm.ensureLayout(for: container)
+
+        let glyphRange = lm.glyphRange(for: container)
+        let origin = NSPoint(x: 3, y: 1.5)
+        let pillRects = lm.inlineCodePillRects(forGlyphRange: glyphRange, at: origin)
+        let quoteRects = lm.quoteBarRects(forGlyphRange: glyphRange, at: origin)
+        #expect(pillRects.count == 2)
+        #expect(quoteRects.count == 2)
+        let depth1Bar = try #require(quoteRects.first { abs($0.minX - origin.x) < 0.5 })
+        let depth2Bar = try #require(quoteRects.first { abs($0.minX - (origin.x + 14.0)) < 0.5 })
+        #expect(depth1Bar.width == 2.0)
+        #expect(depth1Bar.height > depth2Bar.height)
+        #expect(depth2Bar.minY > depth1Bar.maxY)
+
+        // Render drawBackground directly into a bitmap context to verify zero crashes and drawn pixels.
+        let canvasSize = NSSize(width: 480, height: 320)
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(canvasSize.width * 2),
+            pixelsHigh: Int(canvasSize.height * 2),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        rep.size = canvasSize
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        lm.drawBackground(forGlyphRange: glyphRange, at: origin)
+        lm.drawGlyphs(forGlyphRange: glyphRange, at: origin)
+        NSGraphicsContext.restoreGraphicsState()
+        var nonEmptyPixels = 0
+        for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+            for x in stride(from: 0, to: rep.pixelsWide, by: 2) {
+                if let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.05 {
+                    nonEmptyPixels += 1
+                }
+            }
+        }
+        #expect(nonEmptyPixels > 100)
+    }
+
+    @Test("RichTextBlockView mounts a single NSTextView supporting cross-paragraph selection, reflow, and optional 2x evidence snapshots")
+    func richTextBlockSingleContainerAndEvidence() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let markdown = """
+        ## 跨段文本选择验收
+
+        第一段介绍单容器 `RichTextBlockView` 如何将连续段落合并到同一视图，并支持点击 [设计文档](docs/design.md:42) 与中文混排 🚀。
+
+        第二段继续说明 **加粗**、*斜体* 与 [外部参考](https://example.com/spec) 如何在跨段拖选后通过 `⌘C` 完整复制。
+
+        - 列表项一：保持既有缩进与行距
+          - 嵌套子项：包含 `firstLineHeadIndent`
+        - 列表项二：链接索引无偏移
+
+        > 引用第一行：左侧 2pt 圆角竖条复用 `ChromePalette.guideLine` 绘制。
+        > 引用第二行：与上一行无缝衔接，可与正文连续拖选。
+        """
+        let prepared = await MarkdownRenderPipeline.shared.prepare(
+            source: markdown,
+            mmd: false,
+            dark: false,
+            contentWidth: 540,
+            compact: false,
+            baseDir: nil
+        )
+        let richBlock: RichTextBlockInfo = try #require(prepared.blocks.compactMap { block in
+            if case let .richText(info) = block { return info }
+            return nil
+        }.first)
+
+        var openedLocal: [String] = []
+        var openedExternal: [URL] = []
+
+        func makeHostView(dark: Bool) -> some View {
+            VStack(alignment: .leading, spacing: 0) {
+                RichTextBlockView(
+                    block: richBlock,
+                    compact: false,
+                    dark: dark,
+                    increasedContrast: false,
+                    onOpenLink: { openedLocal.append($0) },
+                    onOpenExternalURL: { openedExternal.append($0) }
+                )
+            }
+            .padding(20)
+            .frame(width: 580, alignment: .leading)
+            .background(Color(nsColor: dark ? NSColor(srgbRed: 0.118, green: 0.122, blue: 0.133, alpha: 1) : NSColor(srgbRed: 0.976, green: 0.980, blue: 0.988, alpha: 1)))
+            .environment(\.colorScheme, dark ? .dark : .light)
+        }
+
+        let lightWindow = mountTestWindow(makeHostView(dark: false), size: NSSize(width: 580, height: 340))
+        defer { lightWindow.close() }
+        lightWindow.simulatesKeyWindow = true
+        await pumpTestWindow(lightWindow)
+        await pumpTestWindow(lightWindow)
+
+        let textViews = collectAppKitViews(RichParagraphTextView.self, in: lightWindow.contentView)
+        #expect(textViews.count == 1)
+        let tv = try #require(textViews.first)
+        #expect(tv.focusRingType == .none)
+        #expect(lightWindow.firstResponder !== tv)
+
+        // Verify width reflow increases height smoothly when constrained narrower.
+        let wideHeight = tv.measureHeight(forWidth: 540)
+        let narrowHeight = tv.measureHeight(forWidth: 260)
+        #expect(narrowHeight > wideHeight)
+        _ = tv.measureHeight(forWidth: 540)
+
+        // Verify continuous cross-paragraph selection from paragraph 1 into paragraph 2 and quote.
+        let fullNS = tv.string as NSString
+        let startIdx = fullNS.range(of: "单容器").location
+        let endMarker = fullNS.range(of: "无缝衔接")
+        #expect(startIdx != NSNotFound)
+        #expect(endMarker.location != NSNotFound)
+        let crossRange = NSRange(location: startIdx, length: NSMaxRange(endMarker) - startIdx)
+
+        #expect(lightWindow.makeFirstResponder(tv))
+        tv.setSelectedRange(crossRange)
+        let selectedText = fullNS.substring(with: tv.selectedRange())
+        #expect(tv.selectedRange() == crossRange)
+        #expect(selectedText.contains("第一段") == false)
+        #expect(selectedText.contains("单容器"))
+        #expect(selectedText.contains("\n"))
+        #expect(selectedText.contains("第二段"))
+        #expect(selectedText.contains("无缝衔接"))
+
+        // Verify delegate link click resolution across paragraphs.
+        var clickedCount = 0
+        tv.textStorage?.enumerateAttribute(.link, in: NSRange(location: 0, length: fullNS.length), options: []) { value, range, _ in
+            guard let url = value as? URL else { return }
+            clickedCount += 1
+            let handled = tv.delegate?.textView?(tv, clickedOnLink: url, at: range.location) ?? false
+            #expect(handled)
+        }
+        #expect(clickedCount == 2)
+        #expect(openedLocal.contains("./docs/design.md:42") || openedLocal.contains("docs/design.md:42"))
+        #expect(openedExternal.contains(URL(string: "https://example.com/spec")!))
+
+        if let evidenceDir = ProcessInfo.processInfo.environment["ANULUS_MARKDOWN_EVIDENCE_DIR"] {
+            let outputDir = URL(fileURLWithPath: evidenceDir, isDirectory: true)
+            try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+            func capture2x(_ view: NSView, filename: String) throws {
+                view.layoutSubtreeIfNeeded()
+                let bounds = view.bounds
+                let bitmap = try #require(NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: Int(bounds.width * 2),
+                    pixelsHigh: Int(bounds.height * 2),
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                ))
+                bitmap.size = bounds.size
+                view.cacheDisplay(in: bounds, to: bitmap)
+                let data = try #require(bitmap.representation(using: .png, properties: [:]))
+                try data.write(to: outputDir.appending(path: filename), options: .atomic)
+            }
+
+            let lightHeight = max(240, ceil(wideHeight + 48))
+            lightWindow.setContentSize(NSSize(width: 580, height: lightHeight))
+            await pumpTestWindow(lightWindow)
+            let lightContent = try #require(lightWindow.contentView)
+            try capture2x(lightContent, filename: "markdown-single-container-light.png")
+
+            let darkWindow = mountTestWindow(makeHostView(dark: true), size: NSSize(width: 580, height: lightHeight))
+            defer { darkWindow.close() }
+            darkWindow.appearance = NSAppearance(named: .darkAqua)
+            darkWindow.simulatesKeyWindow = true
+            await pumpTestWindow(darkWindow)
+            await pumpTestWindow(darkWindow)
+            let darkTV = try #require(findAppKitView(RichParagraphTextView.self, in: darkWindow.contentView))
+            #expect(darkWindow.makeFirstResponder(darkTV))
+            darkTV.setSelectedRange(crossRange)
+            await pumpTestWindow(darkWindow)
+            let darkContent = try #require(darkWindow.contentView)
+            try capture2x(darkContent, filename: "markdown-single-container-dark.png")
+        }
+    }
+
+    @Test("Same-window read-only selection coordinator enforces exclusivity while preserving inactive-window selections")
+    func readOnlySelectionExclusivityAndWindowDeactivation() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let window1 = NonIntrusiveTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window1.close() }
+        window1.simulatesKeyWindow = true
+
+        let containerView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 320))
+        let tvA = RichParagraphTextView(frame: NSRect(x: 16, y: 200, width: 600, height: 80))
+        tvA.isEditable = false
+        tvA.isSelectable = true
+        tvA.string = "Alpha paragraph for selection exclusivity testing."
+
+        let tvB = RichParagraphTextView(frame: NSRect(x: 16, y: 100, width: 600, height: 80))
+        tvB.isEditable = false
+        tvB.isSelectable = true
+        tvB.string = "Beta paragraph inside the same window."
+
+        let otherControl = NSTextField(frame: NSRect(x: 16, y: 20, width: 300, height: 28))
+        containerView.addSubview(tvA)
+        containerView.addSubview(tvB)
+        containerView.addSubview(otherControl)
+        window1.contentView = containerView
+        TestWindowSupport.present(window1)
+
+        // Separate window should keep its own independent selection.
+        let window2 = NonIntrusiveTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 180),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window2.close() }
+        window2.simulatesKeyWindow = true
+        let tvOtherWin = RichParagraphTextView(frame: NSRect(x: 16, y: 20, width: 380, height: 80))
+        tvOtherWin.isEditable = false
+        tvOtherWin.isSelectable = true
+        tvOtherWin.string = "Separate window selectable paragraph."
+        window2.contentView = tvOtherWin
+        TestWindowSupport.present(window2)
+
+        tvOtherWin.setSelectedRange(NSRange(location: 0, length: 8))
+        #expect(tvOtherWin.selectedRange().length == 8)
+
+        // 1. Selecting A then selecting B via setSelectedRange clears A.
+        #expect(window1.makeFirstResponder(tvA))
+        tvA.setSelectedRange(NSRange(location: 0, length: 10))
+        #expect(tvA.selectedRange() == NSRange(location: 0, length: 10))
+        #expect(tvOtherWin.selectedRange().length == 8)
+
+        tvB.setSelectedRange(NSRange(location: 5, length: 9))
+        #expect(tvA.selectedRange().length == 0)
+        #expect(tvB.selectedRange() == NSRange(location: 5, length: 9))
+        #expect(tvOtherWin.selectedRange().length == 8)
+
+        // 2. Focusing A clears B (first ensure B actually holds first responder so focus transitions to A).
+        #expect(window1.makeFirstResponder(tvB))
+        tvB.setSelectedRange(NSRange(location: 5, length: 9))
+        #expect(tvB.selectedRange() == NSRange(location: 5, length: 9))
+        #expect(window1.makeFirstResponder(tvA))
+        #expect(tvB.selectedRange().length == 0)
+        tvA.setSelectedRange(NSRange(location: 2, length: 6))
+        #expect(tvA.selectedRange().length == 6)
+
+        // 3. Resigning first responder to another control in the same key window clears A.
+        #expect(window1.makeFirstResponder(otherControl))
+        #expect(tvA.selectedRange().length == 0)
+
+        // 4. When the window is NOT key (app switched / deactivated), resigning preserves selection.
+        #expect(window1.makeFirstResponder(tvB))
+        tvB.setSelectedRange(NSRange(location: 0, length: 12))
+        window1.simulatesKeyWindow = false
+        #expect(window1.makeFirstResponder(nil))
+        #expect(tvB.selectedRange() == NSRange(location: 0, length: 12))
+        #expect(tvOtherWin.selectedRange().length == 8)
+    }
 }
 
 @MainActor

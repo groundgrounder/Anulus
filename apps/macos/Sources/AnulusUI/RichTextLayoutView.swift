@@ -48,6 +48,8 @@ public struct ScalarUTF16Mapper: Sendable {
 public extension NSAttributedString.Key {
     /// Marks inline code spans for custom continuous 4.5pt rounded-pill drawing in `RichInlinePillLayoutManager`.
     static let anulusInlineCodePill = NSAttributedString.Key("AnulusInlineCodePill")
+    /// Marks blockquote paragraphs with their 1-based bar depth for continuous left-bar drawing.
+    static let anulusQuoteDepth = NSAttributedString.Key("AnulusQuoteDepth")
 }
 
 /// Shared native color palette for Core Text rich text, callouts, tables, syntax tokens, and Mermaid overlays.
@@ -289,6 +291,164 @@ public enum RichTextAttributedBuilder {
         alignment: NSTextAlignment = .natural,
         forceBold: Bool = false
     ) -> NSAttributedString {
+        buildAttributedSlice(
+            slice,
+            compact: compact,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            alignment: alignment,
+            forceBold: forceBold,
+            linkIndexOffset: 0
+        )
+    }
+
+    public nonisolated static func attributedString(
+        for block: RichTextBlockInfo,
+        compact: Bool,
+        dark: Bool,
+        increasedContrast: Bool,
+        alignment: NSTextAlignment = .natural,
+        forceBold: Bool = false
+    ) -> (attributedString: NSAttributedString, links: [LinkSpanInfo]) {
+        let slices = slices(from: block)
+        guard !slices.isEmpty else {
+            return (NSAttributedString(), [])
+        }
+        let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: increasedContrast)
+        let merged = NSMutableAttributedString()
+        var flattenedLinks: [LinkSpanInfo] = []
+        var scalarCursor = 0
+
+        for (index, slice) in slices.enumerated() {
+            let isFirst = index == 0
+            let isLast = index + 1 == slices.count
+            let quoteIndent: UInt8? = slice.isQuote ? (slice.indentLevel > 0 ? slice.indentLevel - 1 : 0) : nil
+            let prevQuoteIndent: UInt8? = index > 0 && slices[index - 1].isQuote
+                ? (slices[index - 1].indentLevel > 0 ? slices[index - 1].indentLevel - 1 : 0)
+                : nil
+            let nextQuoteIndent: UInt8? = index + 1 < slices.count && slices[index + 1].isQuote
+                ? (slices[index + 1].indentLevel > 0 ? slices[index + 1].indentLevel - 1 : 0)
+                : nil
+
+            let spacing: (top: CGFloat, bottom: CGFloat)
+            let indent: CGFloat
+            let quoteDepth: Int?
+            if let currentQuote = quoteIndent {
+                let startsGroup = prevQuoteIndent != currentQuote
+                let endsGroup = nextQuoteIndent != currentQuote
+                spacing = (
+                    top: startsGroup ? (isFirst ? 0 : (compact ? 4 : 6)) : 0,
+                    bottom: endsGroup ? (isLast ? 0 : (compact ? 4 : 6)) : (compact ? 3 : 5)
+                )
+                indent = CGFloat(currentQuote) * 14.0 + 12.0
+                quoteDepth = Int(currentQuote) + 1
+            } else {
+                spacing = verticalMargins(for: slice, isFirst: isFirst, isLast: isLast, compact: compact)
+                indent = CGFloat(slice.indentLevel) * 16.0
+                quoteDepth = nil
+            }
+
+            let paragraphStyle = NSMutableParagraphStyle()
+            paragraphStyle.alignment = alignment
+            paragraphStyle.lineSpacing = slice.headingLevel != nil ? 3.0 : (compact ? 4.5 : 5.5)
+            paragraphStyle.lineBreakMode = .byWordWrapping
+            paragraphStyle.paragraphSpacingBefore = spacing.top
+            paragraphStyle.paragraphSpacing = spacing.bottom
+            paragraphStyle.firstLineHeadIndent = indent
+            paragraphStyle.headIndent = indent
+
+            let sliceAttr = NSMutableAttributedString(
+                attributedString: buildAttributedSlice(
+                    slice,
+                    compact: compact,
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    alignment: alignment,
+                    forceBold: forceBold,
+                    linkIndexOffset: flattenedLinks.count
+                )
+            )
+            let sliceRange = NSRange(location: 0, length: sliceAttr.length)
+            sliceAttr.addAttribute(.paragraphStyle, value: paragraphStyle, range: sliceRange)
+            if let quoteDepth {
+                sliceAttr.addAttribute(.anulusQuoteDepth, value: quoteDepth, range: sliceRange)
+            }
+            merged.append(sliceAttr)
+
+            for link in slice.links {
+                flattenedLinks.append(LinkSpanInfo(
+                    start: UInt64(scalarCursor) + link.start,
+                    end: UInt64(scalarCursor) + link.end,
+                    destination: link.destination,
+                    target: link.target
+                ))
+            }
+            scalarCursor += slice.text.unicodeScalars.count
+
+            if !isLast {
+                let baseFontSize: CGFloat = {
+                    if let heading = slice.headingLevel {
+                        return headingSize(level: heading, compact: compact)
+                    }
+                    return compact ? 13.5 : 14.0
+                }()
+                let baseWeight: NSFont.Weight = {
+                    if let heading = slice.headingLevel {
+                        return heading <= 2 ? .bold : .semibold
+                    }
+                    return forceBold ? .semibold : .regular
+                }()
+                var newlineAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: baseFontSize, weight: baseWeight),
+                    .foregroundColor: slice.headingLevel != nil
+                        ? palette.headingText
+                        : (slice.isQuote ? palette.quoteText : palette.bodyText),
+                    .paragraphStyle: paragraphStyle,
+                ]
+                if let quoteDepth {
+                    newlineAttrs[.anulusQuoteDepth] = quoteDepth
+                }
+                merged.append(NSAttributedString(string: "\n", attributes: newlineAttrs))
+                scalarCursor += 1
+            }
+        }
+
+        return (merged, flattenedLinks)
+    }
+
+    public nonisolated static func verticalMargins(
+        for slice: RichParagraphSlice,
+        isFirst: Bool,
+        isLast: Bool,
+        compact: Bool
+    ) -> (top: CGFloat, bottom: CGFloat) {
+        var top: CGFloat
+        var bottom: CGFloat
+        if let heading = slice.headingLevel {
+            let idx = min(max(Int(heading), 1), 6) - 1
+            let table: [(CGFloat, CGFloat)] = compact
+                ? [(10, 5), (8, 4), (6, 3), (5, 3), (4, 2), (3, 2)]
+                : [(14, 7), (12, 6), (9, 4.5), (7, 3.5), (5.5, 3), (4.5, 2.5)]
+            (top, bottom) = table[idx]
+        } else if slice.isListItem {
+            (top, bottom) = compact ? (1.5, 3.5) : (2, 4.5)
+        } else {
+            (top, bottom) = compact ? (2.5, 6) : (3.5, 8)
+        }
+        if isFirst { top = 0 }
+        if isLast { bottom = 0 }
+        return (top, bottom)
+    }
+
+    private nonisolated static func buildAttributedSlice(
+        _ slice: RichParagraphSlice,
+        compact: Bool,
+        dark: Bool,
+        increasedContrast: Bool,
+        alignment: NSTextAlignment,
+        forceBold: Bool,
+        linkIndexOffset: Int
+    ) -> NSAttributedString {
         let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: increasedContrast)
         let baseFontSize: CGFloat = {
             if let heading = slice.headingLevel {
@@ -392,7 +552,7 @@ public enum RichTextAttributedBuilder {
             guard let range = mapper.nsRange(scalarStart: Int(link.start), scalarEnd: Int(link.end)) else {
                 continue
             }
-            if let url = URL(string: "\(linkScheme)://idx/\(index)") {
+            if let url = URL(string: "\(linkScheme)://idx/\(linkIndexOffset + index)") {
                 attributed.addAttribute(.link, value: url, range: range)
                 let tooltip: String
                 switch resolveClickAction(for: link) {
@@ -500,30 +660,14 @@ public struct RichTextParagraphView: NSViewRepresentable {
     }
 
     public func makeNSView(context: Context) -> RichParagraphTextView {
-        let storage = context.coordinator.textStorage
         let layoutManager = RichInlinePillLayoutManager()
         let container = NSTextContainer(size: NSSize(width: 480, height: CGFloat.greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         container.widthTracksTextView = false
         layoutManager.addTextContainer(container)
-        storage.addLayoutManager(layoutManager)
+        context.coordinator.textStorage.addLayoutManager(layoutManager)
 
-        let textView = RichParagraphTextView(frame: .zero, textContainer: container)
-        textView.delegate = context.coordinator
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.isRichText = true
-        textView.drawsBackground = false
-        textView.isHorizontallyResizable = false
-        textView.isVerticallyResizable = false
-        textView.textContainerInset = NSSize(width: 3, height: 1.5)
-        textView.importsGraphics = false
-        textView.allowsUndo = false
-        textView.isAutomaticLinkDetectionEnabled = false
-        textView.isAutomaticDataDetectionEnabled = false
-        textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        textView.setContentHuggingPriority(.required, for: .vertical)
-
+        let textView = RichParagraphTextView.makeReadOnly(textContainer: container, delegate: context.coordinator)
         context.coordinator.applyContent(to: textView)
         return textView
     }
@@ -609,53 +753,149 @@ public struct RichTextParagraphView: NSViewRepresentable {
         }
 
         public func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-            let url: URL?
-            if let asURL = link as? URL {
-                url = asURL
-            } else if let asString = link as? String {
-                url = URL(string: asString)
-            } else {
-                url = nil
-            }
-            guard let url else { return false }
-            if url.scheme == RichTextAttributedBuilder.linkScheme,
-               let index = Int(url.lastPathComponent),
-               index >= 0, index < parent.slice.links.count {
-                let linkSpan = parent.slice.links[index]
-                switch RichTextAttributedBuilder.resolveClickAction(for: linkSpan) {
-                case let .externalURL(external):
-                    if let handler = parent.onOpenExternalURL {
-                        handler(external)
-                    } else {
-                        NSWorkspace.shared.open(external)
-                    }
-                case let .localDestination(destination):
-                    parent.onOpenLink(destination)
-                }
-                return true
-            }
-            if let external = RichTextAttributedBuilder.validatedExternalURL(url.absoluteString) {
-                if let handler = parent.onOpenExternalURL {
-                    handler(external)
-                } else {
-                    NSWorkspace.shared.open(external)
-                }
-                return true
-            }
-            return false
+            RichTextLinkHandler.handle(
+                link: link,
+                links: parent.slice.links,
+                onOpenLink: parent.onOpenLink,
+                onOpenExternalURL: parent.onOpenExternalURL
+            )
         }
     }
 }
 
+private enum RichTextLinkHandler {
+    @MainActor
+    static func handle(
+        link: Any,
+        links: [LinkSpanInfo],
+        onOpenLink: (String) -> Void,
+        onOpenExternalURL: ((URL) -> Void)?
+    ) -> Bool {
+        let url: URL?
+        if let asURL = link as? URL {
+            url = asURL
+        } else if let asString = link as? String {
+            url = URL(string: asString)
+        } else {
+            url = nil
+        }
+        guard let url else { return false }
+        if url.scheme == RichTextAttributedBuilder.linkScheme,
+           let index = Int(url.lastPathComponent),
+           index >= 0, index < links.count {
+            let linkSpan = links[index]
+            switch RichTextAttributedBuilder.resolveClickAction(for: linkSpan) {
+            case let .externalURL(external):
+                if let handler = onOpenExternalURL {
+                    handler(external)
+                } else {
+                    NSWorkspace.shared.open(external)
+                }
+            case let .localDestination(destination):
+                onOpenLink(destination)
+            }
+            return true
+        }
+        if let external = RichTextAttributedBuilder.validatedExternalURL(url.absoluteString) {
+            if let handler = onOpenExternalURL {
+                handler(external)
+            } else {
+                NSWorkspace.shared.open(external)
+            }
+            return true
+        }
+        return false
+    }
+}
+
 /// Custom `NSLayoutManager` drawing continuous 4.5pt rounded pills for inline code spans
-/// instead of sharp rectangular TextKit background boxes.
+/// and continuous 2pt rounded vertical bars for blockquote runs.
 public final class RichInlinePillLayoutManager: NSLayoutManager {
     public nonisolated static let inlineCodeCornerRadius: CGFloat = ChromeMetrics.inlineCodeCornerRadius
     public nonisolated static let horizontalPadding: CGFloat = 2.75
     public nonisolated static let verticalPadding: CGFloat = 1.25
+    public nonisolated static let quoteBarWidth: CGFloat = 2.0
+    public nonisolated static let quoteBarCornerRadius: CGFloat = 1.0
+    public nonisolated static let quoteIndentStep: CGFloat = 14.0
 
     public var darkTheme: Bool = false
     public var increasedContrast: Bool = false
+
+    public func quoteBarRects(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) -> [NSRect] {
+        guard let storage = textStorage, storage.length > 0 else { return [] }
+        let visibleCharRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        guard visibleCharRange.length > 0 else { return [] }
+
+        var rects: [NSRect] = []
+        var visitedRanges: [NSRange] = []
+
+        storage.enumerateAttribute(.anulusQuoteDepth, in: visibleCharRange, options: []) { value, range, _ in
+            guard let depth = value as? Int, depth > 0, range.length > 0 else { return }
+            var runStart = range.location
+            var runEnd = NSMaxRange(range)
+            while runStart > 0 {
+                var effective = NSRange()
+                let prev = storage.attribute(.anulusQuoteDepth, at: runStart - 1, effectiveRange: &effective) as? Int
+                guard prev == depth else { break }
+                runStart = effective.location
+            }
+            while runEnd < storage.length {
+                var effective = NSRange()
+                let next = storage.attribute(.anulusQuoteDepth, at: runEnd, effectiveRange: &effective) as? Int
+                guard next == depth else { break }
+                runEnd = NSMaxRange(effective)
+            }
+            let fullRange = NSRange(location: runStart, length: runEnd - runStart)
+            if visitedRanges.contains(where: { NSEqualRanges($0, fullRange) }) {
+                return
+            }
+            visitedRanges.append(fullRange)
+
+            let fullGlyphRange = self.glyphRange(forCharacterRange: fullRange, actualCharacterRange: nil)
+            guard fullGlyphRange.location != NSNotFound, fullGlyphRange.length > 0 else { return }
+
+            var topY: CGFloat?
+            var bottomY: CGFloat?
+            self.enumerateLineFragments(forGlyphRange: fullGlyphRange) { lineRect, _, _, lineGlyphRange, _ in
+                let intersection = NSIntersectionRange(fullGlyphRange, lineGlyphRange)
+                guard intersection.length > 0 else { return }
+                let charIntersection = self.characterRange(forGlyphRange: intersection, actualGlyphRange: nil)
+                let trimmed = Self.trimmingTrailingNewlines(in: storage, range: charIntersection)
+                let metricCharRange = trimmed.length > 0 ? trimmed : charIntersection
+                var maxAscender: CGFloat = 0
+                var maxDescender: CGFloat = 0
+                storage.enumerateAttribute(.font, in: metricCharRange, options: []) { fontVal, _, _ in
+                    let font = (fontVal as? NSFont) ?? NSFont.systemFont(ofSize: 13.5)
+                    maxAscender = max(maxAscender, font.ascender)
+                    maxDescender = max(maxDescender, abs(font.descender))
+                }
+                let glyphLoc = self.location(forGlyphAt: intersection.location)
+                let baselineY = origin.y + lineRect.minY + glyphLoc.y
+                let lineTop = baselineY - maxAscender
+                let lineBottom = baselineY + maxDescender
+                topY = topY.map { min($0, lineTop) } ?? lineTop
+                bottomY = bottomY.map { max($0, lineBottom) } ?? lineBottom
+            }
+            guard let top = topY, let bottom = bottomY, bottom > top else { return }
+            let barX = origin.x + CGFloat(depth - 1) * Self.quoteIndentStep
+            rects.append(NSRect(x: barX, y: top, width: Self.quoteBarWidth, height: bottom - top))
+        }
+        return rects
+    }
+
+    private static func trimmingTrailingNewlines(in storage: NSTextStorage, range: NSRange) -> NSRange {
+        let string = storage.string as NSString
+        var length = range.length
+        while length > 0 {
+            let ch = string.character(at: range.location + length - 1)
+            if ch == 0x0A || ch == 0x0D {
+                length -= 1
+            } else {
+                break
+            }
+        }
+        return NSRange(location: range.location, length: length)
+    }
 
     public func inlineCodePillRects(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) -> [NSRect] {
         guard let storage = textStorage, storage.length > 0 else { return [] }
@@ -695,8 +935,24 @@ public final class RichInlinePillLayoutManager: NSLayoutManager {
 
     public override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        let quoteRects = quoteBarRects(forGlyphRange: glyphsToShow, at: origin)
+        if !quoteRects.isEmpty {
+            let guideColor = NSColor(ChromePalette.guideLine(dark: darkTheme, increasedContrast: increasedContrast))
+            ctx.saveGState()
+            ctx.setFillColor(guideColor.cgColor)
+            for rect in quoteRects {
+                let clamped = min(Self.quoteBarCornerRadius, rect.width / 2, rect.height / 2)
+                let path = CGPath(roundedRect: rect, cornerWidth: clamped, cornerHeight: clamped, transform: nil)
+                ctx.addPath(path)
+                ctx.fillPath()
+            }
+            ctx.restoreGState()
+        }
+
         let rects = inlineCodePillRects(forGlyphRange: glyphsToShow, at: origin)
-        guard !rects.isEmpty, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        guard !rects.isEmpty else { return }
         let palette = MarkdownVisualPalette.forTheme(dark: darkTheme, increasedContrast: increasedContrast)
         let radius = Self.inlineCodeCornerRadius
 
@@ -727,8 +983,129 @@ public final class RichInlinePillLayoutManager: NSLayoutManager {
     }
 }
 
-/// Embedded read-only Core Text / TextKit text view that passes scroll events to enclosing `ScrollView`.
+/// Window-scoped coordinator ensuring at most one read-only `RichParagraphTextView` holds a selection per `NSWindow`.
+@MainActor
+public final class ReadOnlySelectionCoordinator {
+    public static let shared = ReadOnlySelectionCoordinator()
+
+    private final class WeakTextView {
+        weak var value: RichParagraphTextView?
+        init(_ value: RichParagraphTextView) {
+            self.value = value
+        }
+    }
+
+    private var activeByWindow: [ObjectIdentifier: WeakTextView] = [:]
+
+    public func claim(_ textView: RichParagraphTextView) {
+        guard let window = textView.window else { return }
+        pruneDeadEntries()
+        let windowID = ObjectIdentifier(window)
+        if let previous = activeByWindow[windowID]?.value, previous !== textView {
+            previous.clearSelectionWithoutNotification()
+        }
+        activeByWindow[windowID] = WeakTextView(textView)
+    }
+
+    public func releaseIfCurrent(_ textView: RichParagraphTextView, in window: NSWindow? = nil) {
+        guard let targetWindow = window ?? textView.window else {
+            pruneDeadEntries()
+            return
+        }
+        let windowID = ObjectIdentifier(targetWindow)
+        if let current = activeByWindow[windowID]?.value {
+            if current === textView {
+                activeByWindow.removeValue(forKey: windowID)
+            }
+        } else {
+            activeByWindow.removeValue(forKey: windowID)
+        }
+    }
+
+    private func pruneDeadEntries() {
+        activeByWindow = activeByWindow.filter { $0.value.value != nil }
+    }
+}
+
+/// Embedded read-only Core Text / TextKit text view that passes scroll events to enclosing `ScrollView`
+/// and coordinates single-selection exclusivity within its hosting `NSWindow`.
 public final class RichParagraphTextView: NSTextView {
+    private var isClearingSelection = false
+    private var isMeasuringHeight = false
+
+    static func makeReadOnly(
+        textContainer: NSTextContainer,
+        delegate: NSTextViewDelegate
+    ) -> RichParagraphTextView {
+        let textView = RichParagraphTextView(frame: .zero, textContainer: textContainer)
+        textView.delegate = delegate
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = true
+        textView.drawsBackground = false
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = false
+        textView.textContainerInset = NSSize(width: 3, height: 1.5)
+        textView.focusRingType = .none
+        textView.importsGraphics = false
+        textView.allowsUndo = false
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.isAutomaticDataDetectionEnabled = false
+        textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textView.setContentHuggingPriority(.required, for: .vertical)
+        return textView
+    }
+
+    fileprivate func clearSelectionWithoutNotification() {
+        guard !isClearingSelection, selectedRange().length > 0 else { return }
+        isClearingSelection = true
+        defer { isClearingSelection = false }
+        setSelectedRange(NSRange(location: 0, length: 0))
+    }
+
+    public override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            ReadOnlySelectionCoordinator.shared.claim(self)
+        }
+        return accepted
+    }
+
+    public override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned, let window, window.isKeyWindow {
+            clearSelectionWithoutNotification()
+            ReadOnlySelectionCoordinator.shared.releaseIfCurrent(self, in: window)
+        }
+        return resigned
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        ReadOnlySelectionCoordinator.shared.claim(self)
+        super.mouseDown(with: event)
+    }
+
+    public override func setSelectedRange(
+        _ charRange: NSRange,
+        affinity: NSSelectionAffinity,
+        stillSelecting stillSelectingFlag: Bool
+    ) {
+        super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelectingFlag)
+        guard !isClearingSelection else { return }
+        if charRange.length > 0 {
+            ReadOnlySelectionCoordinator.shared.claim(self)
+        } else {
+            ReadOnlySelectionCoordinator.shared.releaseIfCurrent(self)
+        }
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let oldWindow = window, oldWindow !== newWindow {
+            ReadOnlySelectionCoordinator.shared.releaseIfCurrent(self, in: oldWindow)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     public override func scrollWheel(with event: NSEvent) {
         nextResponder?.scrollWheel(with: event)
     }
@@ -751,8 +1128,20 @@ public final class RichParagraphTextView: NSTextView {
         let insetW = textContainerInset.width * 2
         let insetH = textContainerInset.height * 2
         let clamped = max(24, width - insetW)
-        if abs(container.containerSize.width - clamped) > 0.25 {
-            container.containerSize = NSSize(width: clamped, height: CGFloat.greatestFiniteMagnitude)
+        let originalSize = container.containerSize
+        let targetSize = NSSize(width: clamped, height: CGFloat.greatestFiniteMagnitude)
+        let needsResize = abs(originalSize.width - targetSize.width) > 0.25 || originalSize.height < 1_000_000
+        isMeasuringHeight = true
+        defer {
+            isMeasuringHeight = false
+            if needsResize {
+                container.containerSize = originalSize
+                layoutManager.textContainerChangedGeometry(container)
+            }
+        }
+        if needsResize {
+            container.containerSize = targetSize
+            layoutManager.textContainerChangedGeometry(container)
         }
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container)
@@ -761,6 +1150,7 @@ public final class RichParagraphTextView: NSTextView {
 
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        guard !isMeasuringHeight else { return }
         if let container = textContainer, newSize.width > 1 {
             let targetWidth = max(24, newSize.width - textContainerInset.width * 2)
             let target = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
@@ -771,7 +1161,8 @@ public final class RichParagraphTextView: NSTextView {
     }
 }
 
-/// Renders an entire `RichTextBlockInfo` with blockquote grouping, nested list indentation, and native selection.
+/// Renders an entire `RichTextBlockInfo` inside a single read-only selectable `RichParagraphTextView`
+/// with continuous cross-paragraph selection, blockquote left bars, nested list indentation, and inline code pills.
 public struct RichTextBlockView: View {
     let block: RichTextBlockInfo
     let compact: Bool
@@ -802,122 +1193,139 @@ public struct RichTextBlockView: View {
         self.onOpenExternalURL = onOpenExternalURL
     }
 
-    private enum GroupedItem: Identifiable {
-        case paragraph(id: Int, slice: RichParagraphSlice)
-        case quoteGroup(id: Int, indentLevel: UInt8, slices: [RichParagraphSlice])
-
-        var id: Int {
-            switch self {
-            case let .paragraph(id, _): return id
-            case let .quoteGroup(id, _, _): return id
-            }
-        }
-    }
-
     public var body: some View {
-        let groups = groupedItems(from: RichTextAttributedBuilder.slices(from: block))
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(groups.enumerated()), id: \.element.id) { index, item in
-                let isFirst = index == 0
-                let isLast = index + 1 == groups.count
-                switch item {
-                case let .paragraph(_, slice):
-                    let spacing = verticalMargins(for: slice, isFirst: isFirst, isLast: isLast)
-                    RichTextParagraphView(
-                        slice: slice,
-                        compact: compact,
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        alignment: alignment,
-                        forceBold: forceBold,
-                        onOpenLink: onOpenLink,
-                        onOpenExternalURL: onOpenExternalURL
-                    )
-                    .padding(.leading, CGFloat(slice.indentLevel) * 16)
-                    .padding(.top, spacing.top)
-                    .padding(.bottom, spacing.bottom)
-
-                case let .quoteGroup(_, indentLevel, slices):
-                    HStack(alignment: .top, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 1, style: .continuous)
-                            .fill(ChromePalette.guideLine(dark: dark, increasedContrast: increasedContrast))
-                            .frame(width: 2)
-                        VStack(alignment: .leading, spacing: compact ? 3 : 5) {
-                            ForEach(Array(slices.enumerated()), id: \.offset) { _, slice in
-                                RichTextParagraphView(
-                                    slice: slice,
-                                    compact: compact,
-                                    dark: dark,
-                                    increasedContrast: increasedContrast,
-                                    alignment: alignment,
-                                    forceBold: forceBold,
-                                    onOpenLink: onOpenLink,
-                                    onOpenExternalURL: onOpenExternalURL
-                                )
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.leading, CGFloat(indentLevel) * 14)
-                    .padding(.top, isFirst ? 0 : (compact ? 4 : 6))
-                    .padding(.bottom, isLast ? 0 : (compact ? 4 : 6))
-                }
-            }
+        if !block.text.isEmpty {
+            RichTextBlockRepresentable(
+                block: block,
+                compact: compact,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                alignment: alignment,
+                forceBold: forceBold,
+                onOpenLink: onOpenLink,
+                onOpenExternalURL: onOpenExternalURL
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct RichTextBlockRepresentable: NSViewRepresentable {
+    let block: RichTextBlockInfo
+    let compact: Bool
+    let dark: Bool
+    let increasedContrast: Bool
+    var alignment: NSTextAlignment = .natural
+    var forceBold: Bool = false
+    let onOpenLink: (String) -> Void
+    var onOpenExternalURL: ((URL) -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
     }
 
-    private func groupedItems(from slices: [RichParagraphSlice]) -> [GroupedItem] {
-        var result: [GroupedItem] = []
-        var quoteBuffer: [RichParagraphSlice] = []
-        var quoteIndent: UInt8 = 0
-        var nextId = 0
+    func makeNSView(context: Context) -> RichParagraphTextView {
+        let layoutManager = RichInlinePillLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 480, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        layoutManager.addTextContainer(container)
+        context.coordinator.textStorage.addLayoutManager(layoutManager)
 
-        func flushQuotes() {
-            guard !quoteBuffer.isEmpty else { return }
-            result.append(.quoteGroup(id: nextId, indentLevel: quoteIndent, slices: quoteBuffer))
-            nextId += 1
-            quoteBuffer.removeAll()
-        }
-
-        for slice in slices {
-            if slice.isQuote {
-                let effectiveIndent = slice.indentLevel > 0 ? slice.indentLevel - 1 : 0
-                if !quoteBuffer.isEmpty && quoteIndent != effectiveIndent {
-                    flushQuotes()
-                }
-                quoteIndent = effectiveIndent
-                quoteBuffer.append(slice)
-            } else {
-                flushQuotes()
-                result.append(.paragraph(id: nextId, slice: slice))
-                nextId += 1
-            }
-        }
-        flushQuotes()
-        return result
+        let textView = RichParagraphTextView.makeReadOnly(textContainer: container, delegate: context.coordinator)
+        context.coordinator.applyContent(to: textView)
+        return textView
     }
 
-    private func verticalMargins(
-        for slice: RichParagraphSlice,
-        isFirst: Bool,
-        isLast: Bool
-    ) -> (top: CGFloat, bottom: CGFloat) {
-        var top: CGFloat
-        var bottom: CGFloat
-        if let heading = slice.headingLevel {
-            let idx = min(max(Int(heading), 1), 6) - 1
-            let table: [(CGFloat, CGFloat)] = compact
-                ? [(10, 5), (8, 4), (6, 3), (5, 3), (4, 2), (3, 2)]
-                : [(14, 7), (12, 6), (9, 4.5), (7, 3.5), (5.5, 3), (4.5, 2.5)]
-            (top, bottom) = table[idx]
-        } else if slice.isListItem {
-            (top, bottom) = compact ? (1.5, 3.5) : (2, 4.5)
+    func updateNSView(_ textView: RichParagraphTextView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.applyContent(to: textView)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView textView: RichParagraphTextView,
+        context: Context
+    ) -> CGSize? {
+        context.coordinator.parent = self
+        context.coordinator.applyContent(to: textView)
+        let targetWidth: CGFloat
+        if let proposed = proposal.width, proposed.isFinite, proposed > 1 {
+            targetWidth = proposed
         } else {
-            (top, bottom) = compact ? (2.5, 6) : (3.5, 8)
+            let natural = textView.naturalSingleLineWidth()
+            targetWidth = max(40, natural)
         }
-        if isFirst { top = 0 }
-        if isLast { bottom = 0 }
-        return (top, bottom)
+        let height = textView.measureHeight(forWidth: targetWidth)
+        return CGSize(width: targetWidth, height: max(16, ceil(height)))
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        let textStorage = NSTextStorage()
+        var parent: RichTextBlockRepresentable
+        private var lastRenderKey: RenderKey?
+        private var flattenedLinks: [LinkSpanInfo] = []
+
+        private struct RenderKey: Equatable {
+            let block: RichTextBlockInfo
+            let compact: Bool
+            let dark: Bool
+            let increasedContrast: Bool
+            let alignment: NSTextAlignment
+            let forceBold: Bool
+        }
+
+        init(parent: RichTextBlockRepresentable) {
+            self.parent = parent
+        }
+
+        func applyContent(to textView: RichParagraphTextView) {
+            let key = RenderKey(
+                block: parent.block,
+                compact: parent.compact,
+                dark: parent.dark,
+                increasedContrast: parent.increasedContrast,
+                alignment: parent.alignment,
+                forceBold: parent.forceBold
+            )
+            guard key != lastRenderKey else { return }
+            lastRenderKey = key
+
+            let palette = MarkdownVisualPalette.forTheme(
+                dark: parent.dark,
+                increasedContrast: parent.increasedContrast
+            )
+            if let pillLayout = textView.layoutManager as? RichInlinePillLayoutManager {
+                pillLayout.darkTheme = parent.dark
+                pillLayout.increasedContrast = parent.increasedContrast
+            }
+            textView.linkTextAttributes = [
+                .foregroundColor: palette.linkText,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .underlineColor: palette.linkText.withAlphaComponent(0.35),
+                .cursor: NSCursor.pointingHand,
+            ]
+            let built = RichTextAttributedBuilder.attributedString(
+                for: parent.block,
+                compact: parent.compact,
+                dark: parent.dark,
+                increasedContrast: parent.increasedContrast,
+                alignment: parent.alignment,
+                forceBold: parent.forceBold
+            )
+            flattenedLinks = built.links
+            textView.textStorage?.setAttributedString(built.attributedString)
+            textView.invalidateIntrinsicContentSize()
+        }
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            RichTextLinkHandler.handle(
+                link: link,
+                links: flattenedLinks,
+                onOpenLink: parent.onOpenLink,
+                onOpenExternalURL: parent.onOpenExternalURL
+            )
+        }
     }
 }
