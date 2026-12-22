@@ -759,6 +759,163 @@ fn acp_and_codex_plan_notifications_emit_normalized_entries() {
 }
 
 #[test]
+fn acp_step_tool_call_emits_plan_without_tool_row() {
+    let (session, peer) = acp();
+    let turn = started(&session, "steps");
+    let prompt = peer.call("session/prompt");
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call","toolCallId":"steps-1","kind":"other",
+        "title":"Run update_steps","status":"in_progress","rawInput":{"steps":[
+            {"title":"Read sources","status":"done"},
+            {"title":"Check tests","status":"InProgress"},
+            {"title":"Patch code","status":"pending"},
+            {"title":"Skip docs","status":"SKIPPED"},
+            {"title":"Verify","status":"failed"}
+        ]}}),
+    );
+    assert!(matches!(next(&session), AgentEvent::PlanUpdated {
+        turn: actual, explanation: None, entries
+    } if actual == turn && entries == [
+        PlanEntry { content: "Read sources".into(), status: PlanEntryStatus::Completed },
+        PlanEntry { content: "Check tests".into(), status: PlanEntryStatus::InProgress },
+        PlanEntry { content: "Patch code".into(), status: PlanEntryStatus::Pending },
+        PlanEntry { content: "Skip docs".into(), status: PlanEntryStatus::Skipped },
+        PlanEntry { content: "Verify".into(), status: PlanEntryStatus::Failed },
+    ]));
+    peer.text("after-steps");
+    assert!(matches!(next(&session), AgentEvent::TextDelta { text, .. } if text == "after-steps"));
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_step_tool_updates_are_silent_unless_failed() {
+    let (session, peer) = acp();
+    let turn = started(&session, "updates");
+    let prompt = peer.call("session/prompt");
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call","toolCallId":"steps-1","kind":"other",
+        "title":"Run update_steps","status":"in_progress",
+        "rawInput":{"steps":[{"title":"Read sources","status":"in_progress"}]}}),
+    );
+    assert!(
+        matches!(next(&session), AgentEvent::PlanUpdated { entries, .. }
+        if entries == [PlanEntry { content: "Read sources".into(), status: PlanEntryStatus::InProgress }])
+    );
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"steps-1","kind":"other",
+        "title":"Run update_steps","status":"completed"}),
+    );
+    peer.text("after-completed");
+    assert!(
+        matches!(next(&session), AgentEvent::TextDelta { text, .. } if text == "after-completed")
+    );
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"steps-1","kind":"other",
+        "title":"Run update_steps","status":"failed",
+        "content":[{"type":"text","text":"update_steps failed"}]}),
+    );
+    assert!(matches!(next(&session), AgentEvent::ToolUpdated(update)
+        if update.turn == turn && update.title.as_deref() == Some("Run update_steps")
+            && update.status.as_deref() == Some("failed")
+            && update.content == ["update_steps failed"]));
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_step_tools_and_plan_accept_vendor_fields() {
+    let (session, peer) = acp();
+    let turn = started(&session, "compat");
+    let prompt = peer.call("session/prompt");
+    let raw = json!({"todos":[
+        {"content":"Read sources","status":"completed"},
+        {"content":"Check tests","status":"in_progress"}
+    ]});
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call","toolCallId":"todo-1","kind":"other",
+        "title":"Run TodoWrite","status":"in_progress","rawInput":raw.to_string()}),
+    );
+    assert!(matches!(next(&session), AgentEvent::PlanUpdated {
+        turn: actual, explanation: None, entries
+    } if actual == turn && entries == [
+        PlanEntry { content: "Read sources".into(), status: PlanEntryStatus::Completed },
+        PlanEntry { content: "Check tests".into(), status: PlanEntryStatus::InProgress },
+    ]));
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call","toolCallId":"plan-1","kind":"other",
+        "status":"in_progress","rawInput":{"tool":"update_plan","explanation":"Plan ready",
+        "plan":[
+            {"step":"Read sources","status":"completed"},
+            {"step":"Check tests","status":"pending"}
+        ]}}),
+    );
+    assert!(matches!(next(&session), AgentEvent::PlanUpdated {
+        turn: actual, explanation: Some(explanation), entries
+    } if actual == turn && explanation == "Plan ready" && entries == [
+        PlanEntry { content: "Read sources".into(), status: PlanEntryStatus::Completed },
+        PlanEntry { content: "Check tests".into(), status: PlanEntryStatus::Pending },
+    ]));
+    for (key, status, expected) in [
+        ("entries", "completed", PlanEntryStatus::Completed),
+        ("steps", "pending", PlanEntryStatus::Pending),
+        ("plan", "skipped", PlanEntryStatus::Skipped),
+    ] {
+        let mut update = json!({"sessionUpdate":"plan","explanation":"note"});
+        update[key] = json!([{"title":format!("Step {key}"),"status":status}]);
+        peer.update("acp-engine", update);
+        assert!(matches!(next(&session), AgentEvent::PlanUpdated {
+            turn: actual, explanation: Some(explanation), entries
+        } if actual == turn && explanation == "note" && entries == [
+            PlanEntry { content: format!("Step {key}"), status: expected }
+        ]));
+    }
+    peer.text("after-plan");
+    assert!(matches!(next(&session), AgentEvent::TextDelta { text, .. } if text == "after-plan"));
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_empty_steps_clear_plan() {
+    let (session, peer) = acp();
+    let turn = started(&session, "clear");
+    let prompt = peer.call("session/prompt");
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call","toolCallId":"steps-1","kind":"other",
+        "title":"update_steps","status":"in_progress",
+        "rawInput":{"steps":[{"title":"Read sources","status":"in_progress"}]}}),
+    );
+    assert!(
+        matches!(next(&session), AgentEvent::PlanUpdated { entries, .. }
+        if entries == [PlanEntry { content: "Read sources".into(), status: PlanEntryStatus::InProgress }])
+    );
+    peer.update(
+        "acp-engine",
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"steps-1","kind":"other",
+        "title":"Run update_steps","status":"completed","rawInput":{"steps":[]}}),
+    );
+    assert!(matches!(next(&session), AgentEvent::PlanUpdated {
+        turn: actual, explanation: None, entries
+    } if actual == turn && entries.is_empty()));
+    peer.text("cleared");
+    assert!(matches!(next(&session), AgentEvent::TextDelta { text, .. } if text == "cleared"));
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
 fn built_in_subagent_metadata_is_emitted_and_anulus_tools_are_excluded() {
     let (session, peer) = acp();
     let turn = started(&session, "spawn");
