@@ -184,6 +184,57 @@ def install_mock(root):
         '            "loadSession": True, "mcpCapabilities": {"stdio": True}, "sessionCapabilities": {"close": {}},\n'
         '        }} if ACP else {"serverInfo": {"name": "codex-mock", "title": "Codex Mock", "version": "1.0.0"}})',
     )
+    source = source.replace(
+        '    if text == "DEMO_INPUT":\n'
+        '        ask_user_input()\n'
+        '        return',
+        '    if text == "DEMO_INPUT":\n'
+        '        ask_user_input()\n'
+        '        return\n'
+        '    if text == "DEMO_ASK_ACP":\n'
+        '        event("elicitation/create", {\n'
+        '            "sessionId": session, "mode": "form", "message": "配置部署参数",\n'
+        '            "requestedSchema": {"type": "object", "required": ["mode", "features", "confirm", "token"], "properties": {\n'
+        '                "mode": {"type": "string", "title": "部署策略", "description": "选择本次发布方式",\n'
+        '                         "oneOf": [{"const": "canary", "title": "灰度发布", "description": "先切 10% 流量验证"},\n'
+        '                                   {"const": "full", "title": "全量发布", "description": "直接替换全部节点"}]},\n'
+        '                "features": {"type": "array", "title": "启用组件", "minItems": 1, "maxItems": 2,\n'
+        '                             "items": {"oneOf": [{"const": "trace", "title": "链路追踪", "description": "采样调用耗时"},\n'
+        '                                                 {"const": "audit", "title": "操作日志", "description": "记录关键动作"}]}},\n'
+        '                "confirm": {"type": "boolean", "title": "保留回滚窗口"},\n'
+        '                "token": {"type": "string", "title": "访问凭据", "format": "password", "default": "never-prefill-secret"},\n'
+        '            }},\n'
+        '        }, "demo-ask-" + str(serial))\n'
+        '        return\n'
+        '    if text == "DEMO_ASK_CODEX":\n'
+        '        event("item/tool/requestUserInput", {\n'
+        '            "threadId": session, "turnId": item, "itemId": "ask-codex", "isBlocking": True,\n'
+        '            "questions": [\n'
+        '                {"id": "target", "header": "目标环境", "question": "选择执行环境",\n'
+        '                 "options": [{"label": "预发环境", "description": "隔离验证节点"},\n'
+        '                             {"label": "演示环境", "description": "只读展示数据"}],\n'
+        '                 "isOther": True, "isSecret": False},\n'
+        '                {"id": "secret", "header": "凭据", "question": "输入临时口令",\n'
+        '                 "options": None, "isOther": False, "isSecret": True},\n'
+        '            ],\n'
+        '        }, "demo-ask-" + str(serial))\n'
+        '        return',
+    )
+    source = source.replace(
+        '    elif frame.get("id") == user_input_id + str(serial):',
+        '    elif str(frame.get("id", "")).startswith("demo-ask-"):\n'
+        '        result = frame.get("result", {})\n'
+        '        if ACP:\n'
+        '            action = result.get("action", "decline")\n'
+        '            log_desktop_turn({"kind": "demo_ask", "protocol": "acp", "result": result})\n'
+        '            say("已收到配置" if action == "accept" else "已跳过配置")\n'
+        '        else:\n'
+        '            answers = result.get("answers", {})\n'
+        '            log_desktop_turn({"kind": "demo_ask", "protocol": "codex", "result": result})\n'
+        '            say("已收到环境" if answers else "已跳过环境")\n'
+        '        finish()\n'
+        '    elif frame.get("id") == user_input_id + str(serial):',
+    )
     mock.write_text(source, encoding="utf-8")
     return mock
 
@@ -2800,6 +2851,93 @@ def run_tray(root, output):
         watcher.close()
 
 
+def run_user_input(root, scheme, output):
+    """Targeted visual & E2E verification for native GTK4 inline user-input cards."""
+    desktop = Desktop(root, scheme, output)
+    try:
+        # 1. ACP rich multi-field form in AutoApprove mode (must still prompt + amber sidebar pill).
+        session = open_named_l2(desktop, 250, 192, "ask-acp", "studio", perm_steps=2)
+        row = desktop.session_row(session)
+        assert row and row["protocol"]["permission_mode"] == "auto_approve", row
+        desktop.send_chat("DEMO_ASK_ACP")
+        wait(
+            lambda: (r := desktop.session_row(session))
+            and r["protocol"]["state"] == "awaiting_approval"
+            and not r["protocol"]["pending_approvals"],
+            "ACP user-input request did not enter awaiting_approval under AutoApprove",
+        )
+        time.sleep(0.55)
+        desktop.capture(f"user-input-pending-{scheme}.png")
+
+        if scheme == "light":
+            # Measured centers on 1280x800 viewport for the 4-field ACP card.
+            desktop.click(358, 122)  # Boolean Yes (保留回滚窗口)
+            time.sleep(0.08)
+            desktop.click(448, 224)  # MultiSelect option 0 (链路追踪)
+            time.sleep(0.08)
+            desktop.click(448, 428)  # SingleSelect option 0 (灰度发布)
+            time.sleep(0.08)
+            desktop.click(486, 596)  # PasswordEntry (访问凭据)
+            time.sleep(0.08)
+            desktop.type("desktop-secret-val")
+            time.sleep(0.15)
+            desktop.click(846, 644)  # Submit button (.suggested-action)
+            wait(
+                lambda: any(item.get("kind") == "demo_ask" for item in desktop.turns(session)),
+                "clicking Submit did not resolve DEMO_ASK_ACP",
+            )
+            ask_item = next(item for item in desktop.turns(session) if item.get("kind") == "demo_ask")
+            assert ask_item["result"]["action"] == "accept", ask_item
+            assert ask_item["result"]["content"]["token"] == "desktop-secret-val", ask_item
+            wait(
+                lambda: (r := desktop.session_row(session)) and r["protocol"]["state"] == "ready",
+                "session did not return to ready after submitting user input",
+            )
+            time.sleep(0.4)
+            desktop.capture("user-input-resolved-light.png")
+        else:
+            # First skip the pending ACP dark session so it closes cleanly with zero order dependency.
+            desktop.click(356, 644)
+            wait(
+                lambda: (r := desktop.session_row(session)) and r["protocol"]["state"] == "ready",
+                "ACP dark session did not return to ready after Skip",
+            )
+            # Dark mode: verify Codex requestUserInput with allow_other ("其他") and Skip/Decline closure.
+            codex = open_named_l2(desktop, 250, 192, "ask-codex", "studio", engine_index=1, perm_steps=2)
+            desktop.send_chat("DEMO_ASK_CODEX")
+            wait(
+                lambda: (r := desktop.session_row(codex))
+                and r["protocol"]["state"] == "awaiting_approval"
+                and not r["protocol"]["pending_approvals"],
+                "Codex user-input request did not enter awaiting_approval",
+            )
+            time.sleep(0.55)
+            # Click "其他" row (third option row inside Codex card) to expand custom Entry.
+            desktop.click(448, 369)
+            time.sleep(0.3)
+            desktop.type("staging-eu")
+            time.sleep(0.25)
+            desktop.capture("user-input-other-dark.png")
+            # Click Skip (shifts down by ~34px after "其他" entry expands) to verify Decline closure cleanly.
+            desktop.click(356, 550)
+            wait(
+                lambda: any(item.get("kind") == "demo_ask" for item in desktop.turns(codex)),
+                "clicking Skip did not resolve DEMO_ASK_CODEX",
+            )
+            ask_item = next(item for item in desktop.turns(codex) if item.get("kind") == "demo_ask")
+            assert ask_item["result"]["answers"] == {}, ask_item
+            wait(
+                lambda: (r := desktop.session_row(codex)) and r["protocol"]["state"] == "ready",
+                "Codex dark session did not return to ready after Skip",
+            )
+
+        desktop.click(1252, 26)
+        wait(lambda: desktop.proc.poll() is not None, "user-input-only window did not exit")
+        assert desktop.proc.returncode == 0
+    finally:
+        desktop.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
@@ -2811,9 +2949,15 @@ def main():
     parser.add_argument("--stats-only", action="store_true")
     parser.add_argument("--english-only", action="store_true")
     parser.add_argument("--tray-only", action="store_true")
+    parser.add_argument("--user-input-only", action="store_true")
     args = parser.parse_args()
     check_x11()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.user_input_only:
+        for scheme in ("light", "dark"):
+            with tempfile.TemporaryDirectory() as root:
+                run_user_input(Path(root), scheme, args.output)
+        return
     if args.tray_only:
         with tempfile.TemporaryDirectory() as root:
             run_tray(Path(root), args.output)

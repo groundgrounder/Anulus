@@ -403,6 +403,8 @@ pub fn session_state(session: &SessionOverview) -> (Key, &'static str) {
         (Key::ReplyLabel, "attention")
     } else if session.protocol.exit.is_some() || session.protocol.state == SessionState::Exited {
         (Key::ExitedLabel, "inactive")
+    } else if session.protocol.state == SessionState::AwaitingApproval {
+        (Key::ChatUserInputAwaitingLabel, "attention")
     } else if session.protocol.state == SessionState::Ready {
         (Key::ReadyLabel, "ready")
     } else {

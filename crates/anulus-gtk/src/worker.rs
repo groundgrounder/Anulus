@@ -385,6 +385,32 @@ impl Backend {
             .map(Some)
             .map_err(|error| self.error(error))
     }
+
+    pub fn pending_user_inputs(
+        &self,
+        session_id: &str,
+    ) -> Vec<anulus_core::agent::UserInputRequest> {
+        let Some(host) = self.host.as_ref() else {
+            return Vec::new();
+        };
+        let mut requests = host.pending_user_inputs(session_id).unwrap_or_default();
+        let filter = host.runtime_output_filter();
+        for request in &mut requests {
+            scrub_user_input_request(request, Some(&filter));
+        }
+        requests
+    }
+
+    pub fn respond_user_input(
+        &self,
+        session_id: &str,
+        id: anulus_core::agent::UserInputId,
+        response: anulus_core::agent::UserInputResponse,
+    ) -> Outcome<()> {
+        self.host()?
+            .respond_user_input(session_id, id, response)
+            .map_err(|error| self.error(error))
+    }
 }
 
 pub fn problem(error: impl std::fmt::Display) -> String {
@@ -555,6 +581,26 @@ pub fn scrub_subagent_info(subagent: &mut SubagentInfo, filter: Option<&RuntimeO
     redact_runtime_opt(&mut subagent.agent_id, filter);
     redact_runtime_opt(&mut subagent.prompt, filter);
     redact_runtime_opt(&mut subagent.agent_status, filter);
+}
+
+pub fn scrub_user_input_request(
+    request: &mut anulus_core::agent::UserInputRequest,
+    filter: Option<&RuntimeOutputFilter>,
+) {
+    redact_runtime_opt(&mut request.title, filter);
+    for field in &mut request.fields {
+        if field.is_secret {
+            field.default_values.clear();
+            field.default_bool = None;
+        }
+        redact_runtime_opt(&mut field.header, filter);
+        field.label = redact_runtime_text(&field.label, filter);
+        redact_runtime_opt(&mut field.description, filter);
+        for option in &mut field.options {
+            option.label = redact_runtime_text(&option.label, filter);
+            redact_runtime_opt(&mut option.description, filter);
+        }
+    }
 }
 
 pub fn scrub_replayed_entries(entries: &mut [ReplayedEntry], filter: Option<&RuntimeOutputFilter>) {

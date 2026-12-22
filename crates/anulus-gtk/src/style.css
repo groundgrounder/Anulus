@@ -1198,6 +1198,196 @@ button.chat-approval-always:hover {
   background-color: alpha(currentColor, 0.06);
 }
 
+/* Native inline user-input card (Adwaita hairline surface) */
+.chat-user-input-card {
+  border-radius: 10px;
+  border: 1px solid alpha(currentColor, 0.14);
+  background-color: alpha(currentColor, 0.035);
+  padding: 10px 13px;
+  margin: 4px 0;
+}
+
+.chat-user-input-card.resolved {
+  border: none;
+  background-color: transparent;
+  padding: 2px 0;
+  opacity: 0.68;
+}
+
+.chat-user-input-resolved {
+  min-height: 22px;
+}
+
+.chat-user-input-resolved-title,
+.chat-user-input-resolved-summary {
+  font-size: 0.88em;
+}
+
+.chat-user-input-resolved-sep {
+  font-size: 0.84em;
+  opacity: 0.50;
+}
+
+.chat-user-input-resolved-status {
+  font-size: 0.84em;
+  font-weight: 500;
+  opacity: 0.88;
+}
+
+.chat-user-input-icon {
+  color: @warning_color;
+}
+
+.chat-user-input-title {
+  font-size: 0.96em;
+  font-weight: 600;
+  line-height: 1.32;
+}
+
+.chat-user-input-sep {
+  background-color: alpha(currentColor, 0.10);
+  min-height: 1px;
+}
+
+.chat-user-input-header {
+  font-size: 0.76em;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.08);
+  color: alpha(currentColor, 0.82);
+}
+
+.chat-user-input-required {
+  font-size: 0.76em;
+  font-weight: 600;
+  color: @warning_color;
+}
+
+.chat-user-input-constraint {
+  font-size: 0.76em;
+  opacity: 0.64;
+}
+
+.chat-user-input-label {
+  font-size: 0.94em;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.chat-user-input-desc {
+  font-size: 0.84em;
+  opacity: 0.68;
+  line-height: 1.35;
+}
+
+button.chat-user-input-option {
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background-color: transparent;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button.chat-user-input-option:hover {
+  background-color: alpha(currentColor, 0.05);
+}
+
+button.chat-user-input-option.selected {
+  background-color: alpha(@accent_bg_color, 0.12);
+  border-color: alpha(@accent_color, 0.36);
+}
+
+.chat-user-input-indicator {
+  border: 1.5px solid alpha(currentColor, 0.34);
+  background-color: transparent;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.chat-user-input-indicator.single {
+  border-radius: 999px;
+}
+
+.chat-user-input-indicator.multi {
+  border-radius: 4px;
+}
+
+.chat-user-input-indicator.selected {
+  border-color: @accent_color;
+  background-color: alpha(@accent_color, 0.14);
+}
+
+.chat-user-input-indicator-mark {
+  min-width: 0;
+  min-height: 0;
+  background-color: transparent;
+}
+
+.chat-user-input-indicator.single.selected .chat-user-input-indicator-mark {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: @accent_color;
+}
+
+.chat-user-input-indicator.multi.selected {
+  background-color: @accent_color;
+  border-color: @accent_color;
+}
+
+.chat-user-input-indicator.multi.selected .chat-user-input-indicator-mark {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 1.5px;
+  background-color: @accent_fg_color;
+}
+
+.chat-user-input-option-label {
+  font-size: 0.90em;
+  line-height: 1.32;
+}
+
+.chat-user-input-option-desc {
+  font-size: 0.80em;
+  opacity: 0.66;
+  line-height: 1.30;
+}
+
+.chat-user-input-bool-group togglebutton.chat-user-input-bool-btn,
+button.chat-user-input-bool-btn {
+  min-width: 64px;
+  padding: 4px 14px;
+}
+
+.chat-user-input-entry {
+  min-height: 30px;
+}
+
+.chat-user-input-error,
+.chat-user-input-form-error {
+  font-size: 0.82em;
+  color: @destructive_color;
+}
+
+.chat-user-input-form-error {
+  padding: 6px 9px;
+  border-radius: 7px;
+  background-color: alpha(@destructive_color, 0.10);
+  border: 1px solid alpha(@destructive_color, 0.24);
+}
+
+.chat-user-input-actions {
+  margin-top: 2px;
+}
+
+.chat-user-input-submit {
+  min-width: 72px;
+}
+
+.chat-user-input-skip {
+  min-width: 64px;
+}
+
 /* Assistant reply footer */
 .chat-reply-footer {
   margin-top: 2px;

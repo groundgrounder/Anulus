@@ -23985,3 +23985,704 @@ general = [{ engine = "beta" }]
     assert!(backend.reload_config().is_err());
     assert!(host_before.configured_engines().contains_key("beta"));
 }
+
+fn sample_user_input_field(
+    id: &str,
+    kind: anulus_core::agent::UserInputFieldKind,
+    required: bool,
+) -> anulus_core::agent::UserInputField {
+    anulus_core::agent::UserInputField {
+        id: id.into(),
+        header: None,
+        label: format!("Field {id}"),
+        description: None,
+        kind,
+        required,
+        allow_other: false,
+        is_secret: false,
+        options: Vec::new(),
+        default_values: Vec::new(),
+        default_bool: None,
+        min_items: None,
+        max_items: None,
+    }
+}
+
+#[test]
+fn anl_lnx_13_user_input_validator_covers_all_six_kinds_and_redaction() {
+    use anulus_core::agent::{UserInputFieldKind, UserInputId, UserInputOption, UserInputRequest};
+    use chat::user_input::{
+        MAX_TEXT_BYTES, UserInputFieldDraft, UserInputFormDraft, redacted_summary,
+        sanitized_request, validate_form,
+    };
+
+    // 1. SingleSelect with duplicate labels distinguishes options by index, plus allow_other blank guard.
+    let mut dup_single = sample_user_input_field("dup", UserInputFieldKind::SingleSelect, true);
+    dup_single.allow_other = true;
+    dup_single.options = vec![
+        UserInputOption {
+            value: "opt_a".into(),
+            label: "Same Label".into(),
+            description: Some("first".into()),
+        },
+        UserInputOption {
+            value: "opt_b".into(),
+            label: "Same Label".into(),
+            description: Some("second".into()),
+        },
+    ];
+    let mut multi = sample_user_input_field("multi", UserInputFieldKind::MultiSelect, true);
+    multi.min_items = Some(1);
+    multi.max_items = Some(2);
+    multi.options = vec![
+        UserInputOption {
+            value: "x".into(),
+            label: "X".into(),
+            description: None,
+        },
+        UserInputOption {
+            value: "y".into(),
+            label: "Y".into(),
+            description: None,
+        },
+        UserInputOption {
+            value: "z".into(),
+            label: "Z".into(),
+            description: None,
+        },
+    ];
+    let flag = sample_user_input_field("flag", UserInputFieldKind::Boolean, true);
+    let mut secret = sample_user_input_field("secret", UserInputFieldKind::Text, true);
+    secret.is_secret = true;
+    secret.default_values = vec!["leaked-default".into()];
+    secret.default_bool = Some(true);
+    let int_field = sample_user_input_field("count", UserInputFieldKind::Integer, true);
+    let num_field = sample_user_input_field("ratio", UserInputFieldKind::Number, true);
+    let opt_text = sample_user_input_field("note", UserInputFieldKind::Text, false);
+
+    let raw_req = UserInputRequest {
+        id: UserInputId(42),
+        turn: anulus_core::agent::TurnId(1),
+        item: None,
+        title: Some("Check".into()),
+        fields: vec![
+            dup_single, multi, flag, secret, int_field, num_field, opt_text,
+        ],
+    };
+    let req = sanitized_request(&raw_req);
+    assert!(req.fields[3].default_values.is_empty());
+    assert!(req.fields[3].default_bool.is_none());
+
+    // Initial draft has zero secret default and unselected boolean.
+    let mut draft = UserInputFormDraft::from_request(&raw_req);
+    assert_eq!(draft.fields["secret"].text_value, "");
+    assert_eq!(draft.fields["flag"].bool_value, None);
+    let debug_str = format!("{draft:?}");
+    assert!(!debug_str.contains("leaked-default"));
+
+    // Blank required fields & blank "Other" rejected.
+    draft.fields.get_mut("dup").unwrap().using_other = true;
+    draft.fields.get_mut("dup").unwrap().other_text = "   ".into();
+    let err = validate_form(&req, &draft).unwrap_err();
+    for key in ["dup", "multi", "flag", "secret", "count", "ratio"] {
+        assert!(
+            err.field_errors.contains_key(key),
+            "missing error for {key}"
+        );
+    }
+    assert!(!err.field_errors.contains_key("note"));
+
+    // MultiSelect > max_items, invalid integer, NaN/inf number, and >4096-byte text rejected.
+    *draft.fields.get_mut("dup").unwrap() = UserInputFieldDraft {
+        selected_single_index: Some(1),
+        ..Default::default()
+    };
+    draft
+        .fields
+        .get_mut("multi")
+        .unwrap()
+        .selected_multi_indices = [0, 1, 2].into();
+    draft.fields.get_mut("flag").unwrap().bool_value = Some(false);
+    draft.fields.get_mut("secret").unwrap().text_value = "s".repeat(MAX_TEXT_BYTES + 1);
+    draft.fields.get_mut("count").unwrap().text_value = "3.14".into();
+    draft.fields.get_mut("ratio").unwrap().text_value = "NaN".into();
+    let err = validate_form(&req, &draft).unwrap_err();
+    for key in ["multi", "secret", "count", "ratio"] {
+        assert!(
+            err.field_errors.contains_key(key),
+            "expected error for {key}"
+        );
+    }
+    assert!(!err.field_errors.contains_key("dup"));
+    assert!(!err.field_errors.contains_key("flag"));
+
+    draft.fields.get_mut("ratio").unwrap().text_value = "inf".into();
+    assert!(
+        validate_form(&req, &draft)
+            .unwrap_err()
+            .field_errors
+            .contains_key("ratio")
+    );
+
+    // Valid answers succeed, distinguish duplicate label by index, keep false boolean, and mask secret.
+    draft
+        .fields
+        .get_mut("multi")
+        .unwrap()
+        .selected_multi_indices = [0, 2].into();
+    draft.fields.get_mut("secret").unwrap().text_value = "top-secret-pw".into();
+    draft.fields.get_mut("count").unwrap().text_value = "-12".into();
+    draft.fields.get_mut("ratio").unwrap().text_value = "1.5e-2".into();
+    let answers = validate_form(&req, &draft).unwrap();
+    let by_id: std::collections::BTreeMap<_, _> =
+        answers.iter().map(|a| (a.field_id.as_str(), a)).collect();
+    assert_eq!(by_id["dup"].values, vec!["opt_b"]);
+    assert_eq!(by_id["multi"].values, vec!["x", "z"]);
+    assert_eq!(by_id["flag"].bool_value, Some(false));
+    assert_eq!(by_id["secret"].values, vec!["top-secret-pw"]);
+    assert_eq!(by_id["count"].values, vec!["-12"]);
+    assert_eq!(by_id["ratio"].values, vec!["1.5e-2"]);
+    let summary = redacted_summary(&req, &answers);
+    assert!(!summary.contains("top-secret-pw"));
+    assert!(summary.contains(i18n::text(i18n::Key::ChatUserInputSecretMasked)));
+    assert!(summary.contains("Same Label"));
+    assert!(summary.contains("-12"));
+    assert!(summary.contains("1.5e-2"));
+}
+
+#[test]
+fn anl_lnx_13_xvfb_state_machine_auto_approve_dual_pending_recovery_and_sidebar() {
+    use anulus_core::{
+        AccessMode, HostSessionEvent, ProtocolKind, ProtocolSessionOverview, Role, SessionOverview,
+        agent::{
+            AgentEvent, ApprovalDisposition, ApprovalId, ApprovalOption, ApprovalOptionKind,
+            ApprovalRequest, ExitOutcome, PermissionMode, SessionControls, SessionState, TurnId,
+            UserInputDisposition, UserInputFieldKind, UserInputId, UserInputOption,
+            UserInputRequest,
+        },
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let worker = worker::Worker::new();
+        let view = chat::ChatSessionView::new(
+            &worker,
+            "sess-uinput".into(),
+            ws.clone(),
+            ws.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+
+        let make_overview = |state: SessionState, pending_approvals: Vec<u64>| SessionOverview {
+            session_id: "sess-uinput".into(),
+            label: None,
+            title: None,
+            brief_version: None,
+            role: Role::L2Interactive,
+            workspace: "studio".into(),
+            cwd: ws.clone(),
+            engine: "acp-mock".into(),
+            model: Some("m1".into()),
+            requested_model: None,
+            job_id: None,
+            task_id: None,
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state,
+                pending_approvals,
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::AutoApprove,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: SessionControls::default(),
+                active_turn: Some(1),
+                capabilities: None,
+                engine_session_id: None,
+                exit: None,
+            },
+        };
+
+        // Sidebar returns amber Input Needed state when AwaitingApproval has no pending approvals.
+        let (sb_key, sb_class) =
+            sidebar::session_state(&make_overview(SessionState::AwaitingApproval, Vec::new()));
+        assert_eq!(sb_key, i18n::Key::ChatUserInputAwaitingLabel);
+        assert_eq!(sb_class, "attention");
+        let (ap_key, ap_class) =
+            sidebar::session_state(&make_overview(SessionState::AwaitingApproval, vec![7]));
+        assert_eq!(ap_key, i18n::Key::ApprovalLabel);
+        assert_eq!(ap_class, "attention");
+
+        // AutoApprove immunity: user input still renders and enters AwaitingApproval.
+        view.sync_overview(&make_overview(SessionState::Ready, Vec::new()));
+        assert_eq!(view.test_permission_mode(), PermissionMode::AutoApprove);
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnStarted {
+            turn: TurnId(1),
+        }));
+
+        let mut choice = sample_user_input_field("color", UserInputFieldKind::SingleSelect, true);
+        choice.allow_other = true;
+        choice.options = vec![UserInputOption {
+            value: "green".into(),
+            label: "Green".into(),
+            description: Some("Fresh".into()),
+        }];
+        let mut multi = sample_user_input_field("tags", UserInputFieldKind::MultiSelect, true);
+        multi.min_items = Some(1);
+        multi.max_items = Some(2);
+        multi.options = vec![
+            UserInputOption {
+                value: "fast".into(),
+                label: "Fast".into(),
+                description: None,
+            },
+            UserInputOption {
+                value: "clean".into(),
+                label: "Clean".into(),
+                description: None,
+            },
+        ];
+        let flag = sample_user_input_field("flag", UserInputFieldKind::Boolean, true);
+        let mut pw = sample_user_input_field("pw", UserInputFieldKind::Text, true);
+        pw.is_secret = true;
+        pw.default_values = vec!["must-not-prefill".into()];
+        let req = UserInputRequest {
+            id: UserInputId(11),
+            turn: TurnId(1),
+            item: None,
+            title: Some("Preferences".into()),
+            fields: vec![choice, multi, flag, pw],
+        };
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputRequested(
+            req.clone(),
+        )));
+        // Idempotent cold-mount replay does not duplicate or wipe the card.
+        view.apply_pending_user_inputs(vec![req.clone()]);
+        assert_eq!(view.test_pending_user_input_count(), 1);
+        assert_eq!(view.test_session_state(), SessionState::AwaitingApproval);
+
+        let card = view
+            .turn_card(TurnId(1))
+            .unwrap()
+            .user_input_card(UserInputId(11))
+            .unwrap();
+        assert_eq!(card.field_entry_is_secret("pw"), Some(true));
+        assert_eq!(card.field_entry_text("pw").as_deref(), Some(""));
+
+        // Invalid submit keeps card pending with inline error and preserves draft for retry.
+        assert!(card.click_other_option("color"));
+        assert!(card.set_other_entry_text("color", "   "));
+        card.submit_button().emit_clicked();
+        assert!(!card.field_error_text("color").is_empty());
+        assert!(!card.field_error_text("tags").is_empty());
+        assert!(!card.field_error_text("flag").is_empty());
+        assert!(!card.field_error_text("pw").is_empty());
+        assert!(!card.is_submitting());
+
+        assert!(card.set_other_entry_text("color", "amber"));
+        assert!(card.click_multi_option("tags", 0));
+        assert!(card.click_bool("flag", true));
+        assert!(card.click_single_option("color", 0));
+        let secret = "super-secret-value-13";
+        assert!(card.set_field_entry_text("pw", secret));
+        view.test_submit_user_input_error(UserInputId(11), "temporary error");
+        assert_eq!(card.form_error_text(), "temporary error");
+        assert_eq!(card.field_entry_text("pw").as_deref(), Some(secret));
+
+        // Dual pending guard: approval + user input both pending.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalRequested(
+            ApprovalRequest {
+                id: ApprovalId(50),
+                turn: TurnId(1),
+                item: None,
+                title: Some("Run tool".into()),
+                options: vec![ApprovalOption {
+                    kind: ApprovalOptionKind::RejectOnce,
+                    label: "Deny".into(),
+                }],
+            },
+        )));
+        assert_eq!(view.test_session_state(), SessionState::AwaitingApproval);
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+            id: ApprovalId(50),
+            disposition: ApprovalDisposition::Denied,
+        }));
+        // User input is still pending -> MUST remain AwaitingApproval.
+        assert_eq!(view.test_session_state(), SessionState::AwaitingApproval);
+
+        // Resolving user input wipes PasswordEntry + draft and transcript has zero secret plaintext.
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputResolved {
+            id: UserInputId(11),
+            disposition: UserInputDisposition::Submitted,
+        }));
+        assert_eq!(view.test_pending_user_input_count(), 0);
+        assert_eq!(view.test_session_state(), SessionState::Running);
+        assert!(card.is_resolved());
+        assert_eq!(
+            card.resolved_status_text(),
+            i18n::text(i18n::Key::ChatUserInputSubmittedLabel)
+        );
+        assert!(card.draft_is_empty());
+        assert_eq!(card.field_entry_text("pw").as_deref(), Some(""));
+        assert!(!view.transcript_json_snapshot().contains(secret));
+
+        // Exit cancels any still-pending user input and wipes its password entry.
+        let mut pw2 = sample_user_input_field("pw2", UserInputFieldKind::Text, true);
+        pw2.is_secret = true;
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputRequested(
+            UserInputRequest {
+                id: UserInputId(12),
+                turn: TurnId(1),
+                item: None,
+                title: Some("Second".into()),
+                fields: vec![pw2],
+            },
+        )));
+        let card2 = view
+            .turn_card(TurnId(1))
+            .unwrap()
+            .user_input_card(UserInputId(12))
+            .unwrap();
+        assert!(card2.set_field_entry_text("pw2", "wipe-on-exit"));
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::Exited(ExitOutcome {
+            code: Some(0),
+            signal: None,
+            requested: true,
+            group_reaped: true,
+        })));
+        assert!(card2.is_resolved());
+        assert_eq!(card2.disposition(), Some(UserInputDisposition::Cancelled));
+        assert_eq!(card2.field_entry_text("pw2").as_deref(), Some(""));
+        assert_eq!(view.test_pending_user_input_count(), 0);
+    });
+}
+
+#[test]
+fn anl_lnx_13_e2e_dual_protocol_user_input_pure_sh() {
+    use anulus_core::{
+        HostSessionEvent, ProtocolPermissionMode, Role,
+        agent::{AgentEvent, SessionState, TurnId, TurnStatus, UserInputDisposition},
+        orchestrator::SessionRequest,
+    };
+
+    const ACP_SH: &str = r#"#!/bin/sh
+prompt_id=""
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-u1"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            prompt_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":901,"method":"elicitation/create","params":{"sessionId":"acp-u1","mode":"form","message":"Preferences","requestedSchema":{"type":"object","required":["q1","q2"],"properties":{"q1":{"type":"string","title":"Choose color","enum":["green","blue"],"enumNames":["Green","Blue"]},"q2":{"type":"string","title":"Passphrase","format":"password","default":"hidden-default"}}}}}\n'
+            ;;
+        *'"id":901'*)
+            if [ -n "${MOCK_LOG:-}" ]; then
+                printf '%s\n' "$line" >> "$MOCK_LOG"
+            fi
+            case "$line" in
+                *'"action":"accept"'*)
+                    q1=$(printf '%s\n' "$line" | sed -n 's/.*"q1":"\([^"]*\)".*/\1/p')
+                    q2=$(printf '%s\n' "$line" | sed -n 's/.*"q2":"\([^"]*\)".*/\1/p')
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-u1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ECHO %s %s"}}}}\n' "$q1" "$q2"
+                    ;;
+                *)
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-u1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"DECLINED"}}}}\n'
+                    ;;
+            esac
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt_id"
+            ;;
+    esac
+done
+"#;
+
+    const CODEX_SH: &str = r#"#!/bin/sh
+turn_id=0
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"id":%s,"result":{"userAgent":"codex-sh"}}\n' "$id"
+            ;;
+        *'"method":"thread/start"'*)
+            id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"id":%s,"result":{"thread":{"id":"codex-u1"}}}\n' "$id"
+            ;;
+        *'"method":"turn/start"'*)
+            id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            turn_id=$((turn_id + 1))
+            printf '{"id":%s,"result":{"turn":{"id":"t%s"}}}\n' "$id" "$turn_id"
+            printf '{"method":"turn/started","params":{"threadId":"codex-u1","turn":{"id":"t%s"}}}\n' "$turn_id"
+            printf '{"id":902,"method":"item/tool/requestUserInput","params":{"threadId":"codex-u1","turnId":"t%s","itemId":"ask1","questions":[{"id":"q1","header":"Color","question":"Choose color","options":[{"label":"Green","description":"A color"}],"isOther":true,"isSecret":false},{"id":"q2","header":"Passphrase","question":"Enter passphrase","options":null,"isOther":false,"isSecret":true}]}}\n' "$turn_id"
+            ;;
+        *'"id":902'*)
+            if [ -n "${MOCK_LOG:-}" ]; then
+                printf '%s\n' "$line" >> "$MOCK_LOG"
+            fi
+            case "$line" in
+                *'"answers":{}'*)
+                    printf '{"method":"item/agentMessage/delta","params":{"threadId":"codex-u1","turnId":"t%s","itemId":"msg1","delta":"DECLINED"}}\n' "$turn_id"
+                    ;;
+                *)
+                    q1=$(printf '%s\n' "$line" | sed -n 's/.*"q1":{"answers":\["\([^"]*\)"\]}.*/\1/p')
+                    q2=$(printf '%s\n' "$line" | sed -n 's/.*"q2":{"answers":\["\([^"]*\)"\]}.*/\1/p')
+                    printf '{"method":"item/agentMessage/delta","params":{"threadId":"codex-u1","turnId":"t%s","itemId":"msg1","delta":"ECHO %s %s"}}\n' "$turn_id" "$q1" "$q2"
+                    ;;
+            esac
+            printf '{"method":"turn/completed","params":{"threadId":"codex-u1","turn":{"id":"t%s","status":"completed"}}}\n' "$turn_id"
+            ;;
+    esac
+done
+"#;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        for (engine_name, protocol, script_body, expected_choice) in [
+            ("acp-sh", "acp", ACP_SH, "blue"),
+            ("codex-sh", "codex", CODEX_SH, "Green"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let root_dir = temp.path().join("root");
+            let runs = root_dir.join("runs");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&runs).unwrap();
+            let mock_script = temp.path().join(format!("{engine_name}.sh"));
+            let mock_log = temp.path().join(format!("{engine_name}.log"));
+            std::fs::write(&mock_script, script_body).unwrap();
+            let config_path = temp.path().join("config.toml");
+            let config = format!(
+                r#"
+[level1]
+id = "daily"
+path = "{}"
+
+[engines.{engine_name}]
+program = "/bin/sh"
+protocol = "{protocol}"
+protocol_args = ["{}"]
+
+[engines.{engine_name}.protocol_env]
+MOCK_LOG = "{}"
+
+[profiles]
+general = [{{ engine = "{engine_name}" }}]
+"#,
+                root_dir.display(),
+                mock_script.display(),
+                mock_log.display(),
+            );
+            std::fs::write(&config_path, config).unwrap();
+            let cfg = anulus_core::Config::load(&config_path, &home).unwrap();
+            let options = anulus_core::orchestrator::HostOptions::new(
+                "test-host",
+                temp.path().join("anulus-cli"),
+                temp.path().join("skills"),
+            );
+            let host = std::sync::Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
+            let worker = worker::Worker::new();
+            let seed_host = host.clone();
+            let seed_cfg = config_path.clone();
+            worker.post(move |state| {
+                state.host = Some(seed_host);
+                state.config_path = seed_cfg;
+            });
+
+            let mut req = SessionRequest::new(Role::L1, "daily", "general");
+            req.permission_mode = Some(ProtocolPermissionMode::AutoApprove);
+            let session_id = host.open_session(req).unwrap();
+            let (_, rx) = host.subscribe_session_events(&session_id).unwrap();
+
+            let view = chat::ChatSessionView::new(
+                &worker,
+                session_id.clone(),
+                root_dir.clone(),
+                home.clone(),
+                chat::ChatSessionCallbacks::noop(),
+            );
+            // Wait for Ready, then submit turn 1 (submit flow).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                while let Ok(ev) = rx.try_recv() {
+                    view.apply_event(ev);
+                }
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                if view.test_session_state() == SessionState::Ready {
+                    break;
+                }
+            }
+            assert_eq!(
+                view.test_session_state(),
+                SessionState::Ready,
+                "{engine_name}"
+            );
+            host.submit_turn(&session_id, "ask".into()).unwrap();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut req_id = None;
+            while std::time::Instant::now() < deadline {
+                while let Ok(ev) = rx.try_recv() {
+                    if let HostSessionEvent::Agent(AgentEvent::UserInputRequested(r)) = &ev {
+                        req_id = Some(r.id);
+                    }
+                    view.apply_event(ev);
+                }
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                if req_id.is_some() && view.test_pending_user_input_count() == 1 {
+                    break;
+                }
+            }
+            let req_id = req_id.expect("user input requested");
+            assert_eq!(view.test_session_state(), SessionState::AwaitingApproval);
+
+            let card = view
+                .turn_card(TurnId(1))
+                .unwrap()
+                .user_input_card(req_id)
+                .unwrap();
+            assert_eq!(card.field_entry_is_secret("q2"), Some(true));
+            assert_eq!(card.field_entry_text("q2").as_deref(), Some(""));
+            let choice_index = if engine_name == "acp-sh" { 1 } else { 0 };
+            assert!(card.click_single_option("q1", choice_index));
+            let secret = format!("sh-secret-{engine_name}-99");
+            assert!(card.set_field_entry_text("q2", &secret));
+            card.submit_button().emit_clicked();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut streamed = String::new();
+            let mut resolved = false;
+            let mut finished = false;
+            while std::time::Instant::now() < deadline {
+                while let Ok(ev) = rx.try_recv() {
+                    match &ev {
+                        HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. }) => {
+                            streamed.push_str(text);
+                        }
+                        HostSessionEvent::Agent(AgentEvent::UserInputResolved {
+                            disposition,
+                            ..
+                        }) => {
+                            assert_eq!(*disposition, UserInputDisposition::Submitted);
+                            resolved = true;
+                        }
+                        HostSessionEvent::Agent(AgentEvent::TurnFinished { status, .. }) => {
+                            assert_eq!(*status, TurnStatus::Completed);
+                            finished = true;
+                        }
+                        _ => {}
+                    }
+                    view.apply_event(ev);
+                }
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                if resolved && finished {
+                    break;
+                }
+            }
+            assert!(
+                resolved && finished,
+                "{engine_name}: resolved={resolved} finished={finished}"
+            );
+            assert!(
+                streamed.contains(expected_choice),
+                "{engine_name}: {streamed}"
+            );
+            assert!(streamed.contains("[redacted]"), "{engine_name}: {streamed}");
+            assert!(
+                !streamed.contains(&secret),
+                "{engine_name}: leaked secret in {streamed}"
+            );
+            assert!(card.is_resolved());
+            assert!(
+                card.resolved_summary_text()
+                    .contains(i18n::text(i18n::Key::ChatUserInputSecretMasked))
+            );
+            assert!(!card.resolved_summary_text().contains(&secret));
+            assert!(!view.transcript_json_snapshot().contains(&secret));
+            let log_text = std::fs::read_to_string(&mock_log).unwrap();
+            assert!(
+                log_text.contains(expected_choice),
+                "{engine_name}: {log_text}"
+            );
+            assert!(log_text.contains(&secret), "{engine_name}: {log_text}");
+
+            // Turn 2: skip flow returns Decline and finishes turn cleanly.
+            host.submit_turn(&session_id, "ask again".into()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut req_id_2 = None;
+            while std::time::Instant::now() < deadline {
+                while let Ok(ev) = rx.try_recv() {
+                    if let HostSessionEvent::Agent(AgentEvent::UserInputRequested(r)) = &ev {
+                        req_id_2 = Some(r.id);
+                    }
+                    view.apply_event(ev);
+                }
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                if req_id_2.is_some() && view.test_pending_user_input_count() == 1 {
+                    break;
+                }
+            }
+            let req_id_2 = req_id_2.expect("second user input requested");
+            let card2 = view
+                .turn_card(TurnId(2))
+                .unwrap()
+                .user_input_card(req_id_2)
+                .unwrap();
+            card2.skip_button().emit_clicked();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut declined = false;
+            let mut finished2 = false;
+            let mut streamed2 = String::new();
+            while std::time::Instant::now() < deadline {
+                while let Ok(ev) = rx.try_recv() {
+                    match &ev {
+                        HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. }) => {
+                            streamed2.push_str(text);
+                        }
+                        HostSessionEvent::Agent(AgentEvent::UserInputResolved {
+                            disposition,
+                            ..
+                        }) => {
+                            assert_eq!(*disposition, UserInputDisposition::Declined);
+                            declined = true;
+                        }
+                        HostSessionEvent::Agent(AgentEvent::TurnFinished { status, .. }) => {
+                            assert_eq!(*status, TurnStatus::Completed);
+                            finished2 = true;
+                        }
+                        _ => {}
+                    }
+                    view.apply_event(ev);
+                }
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                if declined && finished2 {
+                    break;
+                }
+            }
+            assert!(
+                declined && finished2,
+                "{engine_name}: declined={declined} finished2={finished2}"
+            );
+            assert!(streamed2.contains("DECLINED"), "{engine_name}: {streamed2}");
+            assert_eq!(card2.disposition(), Some(UserInputDisposition::Declined));
+
+            view.teardown();
+            let _ = host.kill_session(&session_id);
+        }
+    });
+}

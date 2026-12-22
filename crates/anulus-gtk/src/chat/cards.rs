@@ -2,6 +2,7 @@ use super::transcript::{
     TranscriptApproval, TranscriptAssistant, TranscriptBlock, TranscriptTool,
     sync_flat_fields_from_blocks,
 };
+use super::user_input::{UserInputCard, UserInputDeclineCallback, UserInputSubmitCallback};
 use crate::{
     i18n::{Key, text},
     location::{self, Location},
@@ -17,7 +18,7 @@ use anulus_core::{
     agent::{
         ApprovalDecision, ApprovalDisposition, ApprovalId, ApprovalOptionKind, ApprovalRequest,
         ItemId, PlanEntry, PlanEntryStatus, StructuredContent, SubagentInfo, ToolUpdate, TurnId,
-        TurnStatus, TurnUsage,
+        TurnStatus, TurnUsage, UserInputDisposition, UserInputId, UserInputRequest,
     },
 };
 use gtk4::{gdk, gio, glib, pango, prelude::*};
@@ -2292,6 +2293,7 @@ enum TurnBlockEntry {
     TraceGroup(Rc<TraceGroup>),
     Subagent(Rc<SubagentCard>),
     Approval(Rc<ApprovalRow>),
+    UserInput(Rc<UserInputCard>),
     TextSegment(Rc<TextSegmentBlock>),
 }
 
@@ -2301,14 +2303,15 @@ impl TurnBlockEntry {
             Self::TraceGroup(group) => group.widget.clone().upcast(),
             Self::Subagent(card) => card.widget.clone().upcast(),
             Self::Approval(row) => row.widget.clone().upcast(),
+            Self::UserInput(card) => card.widget.clone().upcast(),
             Self::TextSegment(seg) => seg.widget.clone().upcast(),
         }
     }
 }
 
 /// Borderless assistant reply with chronologically interleaved blocks (`TraceGroup`,
-/// `SubagentCard`, `ApprovalRow`, `TextSegmentBlock`), throttled streaming Markdown,
-/// and confirmed metadata footer.
+/// `SubagentCard`, `ApprovalRow`, `UserInputCard`, `TextSegmentBlock`), throttled streaming
+/// Markdown, and confirmed metadata footer.
 pub struct AssistantTurnCard {
     pub widget: gtk4::Box,
     blocks_box: gtk4::Box,
@@ -2325,6 +2328,8 @@ pub struct AssistantTurnCard {
     final_usage: RefCell<Option<TurnUsage>>,
     on_open: OpenLocationCallback,
     on_decide: ApprovalDecisionCallback,
+    on_user_input_submit: RefCell<Option<UserInputSubmitCallback>>,
+    on_user_input_decline: RefCell<Option<UserInputDeclineCallback>>,
     on_rendered: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
@@ -2392,6 +2397,8 @@ impl AssistantTurnCard {
             final_usage: RefCell::new(None),
             on_open,
             on_decide,
+            on_user_input_submit: RefCell::new(None),
+            on_user_input_decline: RefCell::new(None),
             on_rendered: RefCell::new(None),
         });
 
@@ -2592,6 +2599,109 @@ impl AssistantTurnCard {
         false
     }
 
+    pub fn set_user_input_callbacks(
+        &self,
+        on_submit: UserInputSubmitCallback,
+        on_decline: UserInputDeclineCallback,
+    ) {
+        *self.on_user_input_submit.borrow_mut() = Some(on_submit);
+        *self.on_user_input_decline.borrow_mut() = Some(on_decline);
+    }
+
+    pub fn add_user_input(&self, request: &UserInputRequest) -> bool {
+        if self.blocks.borrow().iter().any(|block| {
+            matches!(block, TurnBlockEntry::UserInput(card) if card.request_id() == request.id)
+        }) {
+            return false;
+        }
+        let on_submit = self
+            .on_user_input_submit
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| Rc::new(|_, _, _| {}));
+        let on_decline = self
+            .on_user_input_decline
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| Rc::new(|_| {}));
+        let card = UserInputCard::new(request, on_submit, on_decline);
+        self.append_block(TurnBlockEntry::UserInput(card));
+        true
+    }
+
+    pub fn resolve_user_input(
+        &self,
+        id: UserInputId,
+        disposition: UserInputDisposition,
+        summary: Option<&str>,
+    ) -> bool {
+        for block in self.blocks.borrow().iter() {
+            if let TurnBlockEntry::UserInput(card) = block
+                && card.request_id() == id
+            {
+                card.resolve(disposition, summary);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_user_input_submitting(&self, id: UserInputId, submitting: bool) -> bool {
+        for block in self.blocks.borrow().iter() {
+            if let TurnBlockEntry::UserInput(card) = block
+                && card.request_id() == id
+            {
+                card.set_submitting(submitting);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_user_input_error(&self, id: UserInputId, message: &str) -> bool {
+        for block in self.blocks.borrow().iter() {
+            if let TurnBlockEntry::UserInput(card) = block
+                && card.request_id() == id
+            {
+                card.set_error(message);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn cancel_pending_user_inputs(&self) -> usize {
+        let mut count = 0;
+        for block in self.blocks.borrow().iter() {
+            if let TurnBlockEntry::UserInput(card) = block
+                && !card.is_resolved()
+            {
+                card.resolve(UserInputDisposition::Cancelled, None);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn has_focused_user_input_entry(&self) -> bool {
+        self.blocks.borrow().iter().any(
+            |block| matches!(block, TurnBlockEntry::UserInput(card) if card.has_focused_entry()),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn user_input_card(&self, id: UserInputId) -> Option<Rc<UserInputCard>> {
+        self.blocks.borrow().iter().find_map(|block| {
+            if let TurnBlockEntry::UserInput(card) = block
+                && card.request_id() == id
+            {
+                Some(card.clone())
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn append_text_item(&self, item: ItemId, delta: &str) {
         if delta.is_empty() {
             return;
@@ -2702,6 +2812,8 @@ impl AssistantTurnCard {
                         transcript_blocks.push(TranscriptBlock::Approval(appr));
                     }
                 }
+                // Never persist user-input answers (especially secrets) to transcripts.
+                TurnBlockEntry::UserInput(_) => {}
                 TurnBlockEntry::TextSegment(seg) => {
                     let text = seg.raw_text();
                     if !text.is_empty() {
@@ -2748,7 +2860,9 @@ impl AssistantTurnCard {
                 match block {
                     TurnBlockEntry::TraceGroup(group) => group.seal(),
                     TurnBlockEntry::TextSegment(seg) => segs.push(seg.clone()),
-                    TurnBlockEntry::Subagent(_) | TurnBlockEntry::Approval(_) => {}
+                    TurnBlockEntry::Subagent(_)
+                    | TurnBlockEntry::Approval(_)
+                    | TurnBlockEntry::UserInput(_) => {}
                 }
             }
             segs
@@ -2776,7 +2890,7 @@ impl AssistantTurnCard {
                 TurnBlockEntry::TraceGroup(group) => group.apply_theme(dark),
                 TurnBlockEntry::Subagent(card) => card.apply_theme(dark),
                 TurnBlockEntry::TextSegment(seg) => seg.apply_theme(dark),
-                TurnBlockEntry::Approval(_) => {}
+                TurnBlockEntry::Approval(_) | TurnBlockEntry::UserInput(_) => {}
             }
         }
     }
@@ -2793,11 +2907,17 @@ impl AssistantTurnCard {
 
     pub fn teardown(&self) {
         for block in self.blocks.borrow().iter() {
-            if let TurnBlockEntry::TextSegment(seg) = block {
-                seg.teardown();
+            match block {
+                TurnBlockEntry::TextSegment(seg) => seg.teardown(),
+                TurnBlockEntry::UserInput(card) => card.clear_draft_and_secrets(),
+                TurnBlockEntry::TraceGroup(_)
+                | TurnBlockEntry::Subagent(_)
+                | TurnBlockEntry::Approval(_) => {}
             }
         }
         self.blocks.borrow_mut().clear();
+        self.on_user_input_submit.borrow_mut().take();
+        self.on_user_input_decline.borrow_mut().take();
         self.on_rendered.borrow_mut().take();
     }
 
@@ -2810,6 +2930,7 @@ impl AssistantTurnCard {
                 TurnBlockEntry::TraceGroup(_) => "trace",
                 TurnBlockEntry::Subagent(_) => "subagent",
                 TurnBlockEntry::Approval(_) => "approval",
+                TurnBlockEntry::UserInput(_) => "user_input",
                 TurnBlockEntry::TextSegment(_) => "text",
             })
             .collect()

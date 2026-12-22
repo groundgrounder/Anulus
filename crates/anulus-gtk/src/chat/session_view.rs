@@ -6,6 +6,7 @@ use super::{
     composer::{ChatComposer, ComposerCallbacks, SubmittedDraft, is_unmodified_escape},
     errors::{LocalizedError, localize_host_error_with_filter, localize_runtime_error_with_filter},
     transcript::{self, TranscriptAssistant, TranscriptEntry},
+    user_input::{UserInputDeclineCallback, UserInputSubmitCallback},
 };
 use crate::{
     i18n::{Key, text},
@@ -13,7 +14,7 @@ use crate::{
     window::clear,
     worker::{
         Outcome, Worker, redact_runtime_text, sanitize_credentials_in_error,
-        scrub_replayed_entries, scrub_subagent_info,
+        scrub_replayed_entries, scrub_subagent_info, scrub_user_input_request,
     },
 };
 use anulus_core::{
@@ -22,7 +23,8 @@ use anulus_core::{
         AgentEvent, ApprovalDecision, ApprovalDisposition, ApprovalId, ApprovalOptionKind,
         ApprovalRequest, Capabilities, EngineSessionId, ExitOutcome, PermissionMode, PlanEntry,
         ReplayedEntry, RuntimeError, SessionControls, SessionState, ToolUpdate, TurnId, TurnStatus,
-        TurnUsage, UsageScope,
+        TurnUsage, UsageScope, UserInputAnswer, UserInputDisposition, UserInputId,
+        UserInputRequest, UserInputResponse,
     },
     orchestrator::RuntimeOutputFilter,
 };
@@ -142,6 +144,7 @@ impl TimelineBottomTracking {
 type BootstrapData = (
     Option<String>,
     (Vec<HostSessionEvent>, Receiver<HostSessionEvent>),
+    Vec<UserInputRequest>,
 );
 
 enum TimelineItem {
@@ -199,6 +202,9 @@ pub struct ChatSessionView {
     active_turn: Cell<Option<TurnId>>,
     pending_approvals: RefCell<BTreeSet<ApprovalId>>,
     hidden_auto_approvals: RefCell<BTreeMap<ApprovalId, ApprovalRequest>>,
+    pending_user_inputs: RefCell<BTreeMap<UserInputId, UserInputRequest>>,
+    resolved_user_inputs: RefCell<BTreeSet<UserInputId>>,
+    pending_user_input_summaries: RefCell<BTreeMap<UserInputId, String>>,
     user_bubbles: RefCell<Vec<UserBubble>>,
     gov_cards: RefCell<Vec<GovernanceCard>>,
     capabilities: RefCell<Option<Capabilities>>,
@@ -238,6 +244,8 @@ pub struct ChatSessionView {
     scroll_confirm_source: RefCell<Option<glib::SourceId>>,
     callbacks: ChatSessionCallbacks,
     on_decide: ApprovalDecisionCallback,
+    on_user_input_submit: UserInputSubmitCallback,
+    on_user_input_decline: UserInputDeclineCallback,
     on_card_rendered: Rc<dyn Fn()>,
     #[cfg(test)]
     cancel_count: Cell<usize>,
@@ -526,6 +534,22 @@ impl ChatSessionView {
                 }
             })
         };
+        let on_user_input_submit: UserInputSubmitCallback = {
+            let holder = self_holder.clone();
+            Rc::new(move |req_id, answers, summary| {
+                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                    view.submit_user_input(req_id, answers, summary);
+                }
+            })
+        };
+        let on_user_input_decline: UserInputDeclineCallback = {
+            let holder = self_holder.clone();
+            Rc::new(move |req_id| {
+                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                    view.decline_user_input(req_id);
+                }
+            })
+        };
         let on_card_rendered: Rc<dyn Fn()> = {
             let holder = self_holder.clone();
             Rc::new(move || {
@@ -594,6 +618,9 @@ impl ChatSessionView {
             active_turn: Cell::new(None),
             pending_approvals: RefCell::new(BTreeSet::new()),
             hidden_auto_approvals: RefCell::new(BTreeMap::new()),
+            pending_user_inputs: RefCell::new(BTreeMap::new()),
+            resolved_user_inputs: RefCell::new(BTreeSet::new()),
+            pending_user_input_summaries: RefCell::new(BTreeMap::new()),
             user_bubbles: RefCell::new(Vec::new()),
             gov_cards: RefCell::new(Vec::new()),
             capabilities: RefCell::new(None),
@@ -633,6 +660,8 @@ impl ChatSessionView {
             scroll_confirm_source: RefCell::new(None),
             callbacks,
             on_decide,
+            on_user_input_submit,
+            on_user_input_decline,
             on_card_rendered,
             #[cfg(test)]
             cancel_count: Cell::new(0),
@@ -703,6 +732,13 @@ impl ChatSessionView {
             .is_some_and(|w| w.visible_dialog().is_some())
     }
 
+    pub fn has_focused_user_input_entry(&self) -> bool {
+        self.turns
+            .borrow()
+            .values()
+            .any(|card| card.has_focused_user_input_entry())
+    }
+
     pub fn handle_escape_key(
         self: &Rc<Self>,
         key: gdk::Key,
@@ -711,6 +747,7 @@ impl ChatSessionView {
         if !is_unmodified_escape(key, mods)
             || !self.widget.is_visible()
             || self.composer.is_ime_preediting()
+            || self.has_focused_user_input_entry()
             || self.has_visible_popover()
             || self.has_visible_window_dialog()
             || !self.can_cancel_with_escape()
@@ -794,20 +831,26 @@ impl ChatSessionView {
         let id = self.session_id.clone();
         self.worker.call(
             move |state| {
-                let host = state.host.as_ref()?;
-                let transcript = host.load_session_transcript(&id).ok().flatten();
-                let subscription = host.subscribe_session_events(&id)?;
-                Some((transcript, subscription))
+                let transcript = state
+                    .host
+                    .as_ref()?
+                    .load_session_transcript(&id)
+                    .ok()
+                    .flatten();
+                let subscription = state.host.as_ref()?.subscribe_session_events(&id)?;
+                let pending_inputs = state.pending_user_inputs(&id);
+                Some((transcript, subscription, pending_inputs))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |loaded: Option<BootstrapData>| {
-                    if let Some((transcript_json, (history, receiver))) = loaded {
+                    if let Some((transcript_json, (history, receiver), pending_inputs)) = loaded {
                         if let Some(raw) = transcript_json {
                             this.restore_from_transcript_json(&raw);
                         }
                         this.apply_initial_events(history);
+                        this.apply_pending_user_inputs(pending_inputs);
                         this.start_polling(receiver);
                     }
                 }
@@ -817,6 +860,7 @@ impl ChatSessionView {
 
     pub fn apply_initial_events(self: &Rc<Self>, events: Vec<HostSessionEvent>) {
         let mut duplicate_approvals = BTreeSet::new();
+        let mut duplicate_user_inputs = BTreeSet::new();
         if self.restored_history.get() && !self.is_resumed.get() {
             let stored: Vec<((TurnOrigin, String), bool)> = {
                 let timeline = self.timeline.borrow();
@@ -880,9 +924,34 @@ impl ChatSessionView {
                 {
                     continue;
                 }
+                HostSessionEvent::Agent(AgentEvent::UserInputRequested(request))
+                    if self.completed_turns.borrow().contains(&request.turn) =>
+                {
+                    duplicate_user_inputs.insert(request.id);
+                    continue;
+                }
+                HostSessionEvent::Agent(AgentEvent::UserInputResolved { id, .. })
+                    if duplicate_user_inputs.contains(id) =>
+                {
+                    continue;
+                }
                 _ => {}
             }
             self.apply_event(event);
+        }
+    }
+
+    pub fn apply_pending_user_inputs(self: &Rc<Self>, requests: Vec<UserInputRequest>) {
+        for request in requests {
+            if self.completed_turns.borrow().contains(&request.turn)
+                || self.resolved_user_inputs.borrow().contains(&request.id)
+                || self.pending_user_inputs.borrow().contains_key(&request.id)
+            {
+                continue;
+            }
+            self.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputRequested(
+                request,
+            )));
         }
     }
 
@@ -985,6 +1054,10 @@ impl ChatSessionView {
                         width,
                         self.callbacks.on_open.clone(),
                         self.on_decide.clone(),
+                    );
+                    card.set_user_input_callbacks(
+                        self.on_user_input_submit.clone(),
+                        self.on_user_input_decline.clone(),
                     );
                     card.set_on_rendered(self.on_card_rendered.clone());
                     card.populate_from_transcript(assistant);
@@ -1328,7 +1401,11 @@ impl ChatSessionView {
                 }
                 self.ensure_turn_card(turn);
                 self.active_turn.set(Some(turn));
-                self.session_state.set(SessionState::Running);
+                if self.pending_approvals.borrow().is_empty()
+                    && self.pending_user_inputs.borrow().is_empty()
+                {
+                    self.session_state.set(SessionState::Running);
+                }
                 self.composer.set_ready(true);
                 self.sync_composer_busy();
                 self.mark_transcript_dirty();
@@ -1392,7 +1469,11 @@ impl ChatSessionView {
                 self.welcome_box.set_visible(false);
                 self.ensure_turn_card(turn);
                 self.active_turn.set(Some(turn));
-                self.session_state.set(SessionState::Running);
+                if self.pending_approvals.borrow().is_empty()
+                    && self.pending_user_inputs.borrow().is_empty()
+                {
+                    self.session_state.set(SessionState::Running);
+                }
                 self.composer.set_ready(true);
                 self.sync_composer_busy();
                 self.scroll_to_bottom_if_sticky();
@@ -1468,6 +1549,7 @@ impl ChatSessionView {
                         .insert(request.id, request);
                     if self.session_state.get() == SessionState::AwaitingApproval
                         && self.pending_approvals.borrow().is_empty()
+                        && self.pending_user_inputs.borrow().is_empty()
                     {
                         self.session_state.set(if self.active_turn.get().is_some() {
                             SessionState::Running
@@ -1487,7 +1569,52 @@ impl ChatSessionView {
                 self.mark_transcript_dirty();
                 self.scroll_to_bottom_if_sticky();
             }
-            AgentEvent::UserInputRequested(_) | AgentEvent::UserInputResolved { .. } => {}
+            AgentEvent::UserInputRequested(mut request) => {
+                if self.completed_turns.borrow().contains(&request.turn)
+                    || self.resolved_user_inputs.borrow().contains(&request.id)
+                    || self.pending_user_inputs.borrow().contains_key(&request.id)
+                {
+                    return;
+                }
+                let filter = self.worker.output_filter();
+                scrub_user_input_request(&mut request, filter.as_deref());
+                // Strictly immune to AutoApprove: always render the inline card and await input.
+                self.welcome_box.set_visible(false);
+                self.pending_user_inputs
+                    .borrow_mut()
+                    .insert(request.id, request.clone());
+                self.session_state.set(SessionState::AwaitingApproval);
+                self.sync_composer_busy();
+                let card = self.ensure_turn_card(request.turn);
+                card.add_user_input(&request);
+                self.scroll_to_bottom_if_sticky();
+            }
+            AgentEvent::UserInputResolved { id, disposition } => {
+                self.resolved_user_inputs.borrow_mut().insert(id);
+                self.pending_user_inputs.borrow_mut().remove(&id);
+                let submitted_summary = self
+                    .pending_user_input_summaries
+                    .borrow_mut()
+                    .remove(&id)
+                    .filter(|_| disposition == UserInputDisposition::Submitted);
+                if self.pending_approvals.borrow().is_empty()
+                    && self.pending_user_inputs.borrow().is_empty()
+                    && self.session_state.get() == SessionState::AwaitingApproval
+                {
+                    self.session_state.set(if self.active_turn.get().is_some() {
+                        SessionState::Running
+                    } else {
+                        SessionState::Ready
+                    });
+                    self.sync_composer_busy();
+                }
+                for card in self.turns.borrow().values() {
+                    if card.resolve_user_input(id, disposition, submitted_summary.as_deref()) {
+                        break;
+                    }
+                }
+                self.scroll_to_bottom_if_sticky();
+            }
             AgentEvent::ApprovalResolved { id, disposition } => {
                 if let Some(hidden) = self.hidden_auto_approvals.borrow_mut().remove(&id) {
                     if disposition != ApprovalDisposition::Allowed {
@@ -1501,6 +1628,7 @@ impl ChatSessionView {
                     }
                     if self.session_state.get() == SessionState::AwaitingApproval
                         && self.pending_approvals.borrow().is_empty()
+                        && self.pending_user_inputs.borrow().is_empty()
                     {
                         self.session_state.set(if self.active_turn.get().is_some() {
                             SessionState::Running
@@ -1513,6 +1641,7 @@ impl ChatSessionView {
                 }
                 self.pending_approvals.borrow_mut().remove(&id);
                 if self.pending_approvals.borrow().is_empty()
+                    && self.pending_user_inputs.borrow().is_empty()
                     && self.session_state.get() == SessionState::AwaitingApproval
                 {
                     self.session_state.set(if self.active_turn.get().is_some() {
@@ -1584,6 +1713,19 @@ impl ChatSessionView {
                     .borrow_mut()
                     .retain(|_, request| request.turn != turn);
                 let card = self.ensure_turn_card(turn);
+                card.cancel_pending_user_inputs();
+                let cancelled_ids: Vec<UserInputId> = self
+                    .pending_user_inputs
+                    .borrow()
+                    .iter()
+                    .filter(|(_, req)| req.turn == turn)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in cancelled_ids {
+                    self.pending_user_inputs.borrow_mut().remove(&id);
+                    self.resolved_user_inputs.borrow_mut().insert(id);
+                    self.pending_user_input_summaries.borrow_mut().remove(&id);
+                }
                 card.finalize(
                     status,
                     resolved_model.as_ref().map(|m| m.0.as_str()),
@@ -1601,7 +1743,12 @@ impl ChatSessionView {
                 }
                 self.pending_approvals.borrow_mut().clear();
                 if !self.exited.get() {
-                    self.session_state.set(SessionState::Ready);
+                    self.session_state
+                        .set(if self.pending_user_inputs.borrow().is_empty() {
+                            SessionState::Ready
+                        } else {
+                            SessionState::AwaitingApproval
+                        });
                 }
                 self.sync_composer_busy();
                 if self.pending_pref_restore.get() {
@@ -1634,6 +1781,10 @@ impl ChatSessionView {
             width,
             self.callbacks.on_open.clone(),
             self.on_decide.clone(),
+        );
+        card.set_user_input_callbacks(
+            self.on_user_input_submit.clone(),
+            self.on_user_input_decline.clone(),
         );
         card.set_on_rendered(self.on_card_rendered.clone());
         self.messages_box.append(&card.widget);
@@ -1764,6 +1915,14 @@ impl ChatSessionView {
         }
         self.pending_approvals.borrow_mut().clear();
         self.hidden_auto_approvals.borrow_mut().clear();
+        for id in self.pending_user_inputs.borrow().keys().copied() {
+            self.resolved_user_inputs.borrow_mut().insert(id);
+        }
+        self.pending_user_inputs.borrow_mut().clear();
+        self.pending_user_input_summaries.borrow_mut().clear();
+        for card in self.turns.borrow().values() {
+            card.cancel_pending_user_inputs();
+        }
         self.pending_permission_modes.borrow_mut().clear();
         self.plan_bar.clear();
         self.exited.set(true);
@@ -1955,6 +2114,7 @@ impl ChatSessionView {
             let mut next_state = session.protocol.state;
             if next_state == SessionState::AwaitingApproval
                 && self.pending_approvals.borrow().is_empty()
+                && self.pending_user_inputs.borrow().is_empty()
             {
                 let hidden = self.hidden_auto_approvals.borrow();
                 let only_hidden_approvals = !hidden.is_empty()
@@ -2458,6 +2618,87 @@ impl ChatSessionView {
         );
     }
 
+    fn submit_user_input(
+        self: &Rc<Self>,
+        req_id: UserInputId,
+        answers: Vec<UserInputAnswer>,
+        redacted_summary: String,
+    ) {
+        if !self.pending_user_inputs.borrow().contains_key(&req_id) {
+            return;
+        }
+        self.pending_user_input_summaries
+            .borrow_mut()
+            .insert(req_id, redacted_summary);
+        for card in self.turns.borrow().values() {
+            if card.set_user_input_submitting(req_id, true) {
+                break;
+            }
+        }
+        let id = self.session_id.clone();
+        self.worker.call::<Outcome<()>>(
+            move |state| state.respond_user_input(&id, req_id, UserInputResponse::Submit(answers)),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    if let Err(error) = result {
+                        this.pending_user_input_summaries
+                            .borrow_mut()
+                            .remove(&req_id);
+                        if this.pending_user_inputs.borrow().contains_key(&req_id) {
+                            let filter = this.worker.output_filter();
+                            let localized =
+                                localize_host_error_with_filter(&error, filter.as_deref());
+                            let message = localized.display_text();
+                            for card in this.turns.borrow().values() {
+                                if card.set_user_input_error(req_id, &message) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            ),
+        );
+    }
+
+    fn decline_user_input(self: &Rc<Self>, req_id: UserInputId) {
+        if !self.pending_user_inputs.borrow().contains_key(&req_id) {
+            return;
+        }
+        self.pending_user_input_summaries
+            .borrow_mut()
+            .remove(&req_id);
+        for card in self.turns.borrow().values() {
+            if card.set_user_input_submitting(req_id, true) {
+                break;
+            }
+        }
+        let id = self.session_id.clone();
+        self.worker.call::<Outcome<()>>(
+            move |state| state.respond_user_input(&id, req_id, UserInputResponse::Decline),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    if let Err(error) = result
+                        && this.pending_user_inputs.borrow().contains_key(&req_id)
+                    {
+                        let filter = this.worker.output_filter();
+                        let localized = localize_host_error_with_filter(&error, filter.as_deref());
+                        let message = localized.display_text();
+                        for card in this.turns.borrow().values() {
+                            if card.set_user_input_error(req_id, &message) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            ),
+        );
+    }
+
     pub fn show_runtime_error(&self, error: &RuntimeError) {
         let filter = self.worker.output_filter();
         self.show_localized_error(localize_runtime_error_with_filter(error, filter.as_deref()));
@@ -2736,6 +2977,9 @@ impl ChatSessionView {
         self.turns.borrow_mut().clear();
         self.turn_usage.borrow_mut().clear();
         self.hidden_auto_approvals.borrow_mut().clear();
+        self.pending_user_inputs.borrow_mut().clear();
+        self.resolved_user_inputs.borrow_mut().clear();
+        self.pending_user_input_summaries.borrow_mut().clear();
         self.pending_permission_modes.borrow_mut().clear();
         self.pending_submits.borrow_mut().clear();
         self.restoring_prefs_in_flight.set(false);
@@ -2921,6 +3165,23 @@ impl ChatSessionView {
     #[cfg(test)]
     pub fn test_permission_in_flight(&self) -> bool {
         self.permission_in_flight.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_pending_user_input_count(&self) -> usize {
+        self.pending_user_inputs.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub fn test_submit_user_input_error(self: &Rc<Self>, req_id: UserInputId, message: &str) {
+        self.pending_user_input_summaries
+            .borrow_mut()
+            .remove(&req_id);
+        for card in self.turns.borrow().values() {
+            if card.set_user_input_error(req_id, message) {
+                break;
+            }
+        }
     }
 }
 
