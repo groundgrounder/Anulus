@@ -4290,6 +4290,281 @@ struct MarkdownEditorSettingsStatsTests {
             )
         )
     }
+    @Test("13 single-source presets, passive zero-probe isolation, connection test lifecycle, anti-staleness, and auth_required localization")
+    func settingsPresetsAndConnectionTestLifecycle() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        defer { L10n.resetConfigurationForTesting() }
+
+        final class ProbeStubHost: BaseStubHostHandle, @unchecked Sendable {
+            let probeCalls = Mutex<[(engine: EngineConfigEntryInfo, proxyToml: String?, strictDirect: Bool?, hasCancel: Bool)]>([])
+            var handler: (@Sendable (EngineConfigEntryInfo, String?, Bool?, ProtocolProbeCancellation?) throws -> ProtocolProbeInfo)?
+
+            override init() {
+                super.init()
+                setProbeProtocolEngineHandler { [weak self] engine, proxyToml, strictDirect, _, cancellation in
+                    guard let self else { throw AnulusFfiError.Closed }
+                    self.probeCalls.withLock {
+                        $0.append((engine, proxyToml, strictDirect, cancellation != nil))
+                    }
+                    guard let handler = self.handler else {
+                        throw AnulusFfiError.Operation(message: "unconfigured")
+                    }
+                    return try handler(engine, proxyToml, strictDirect, cancellation)
+                }
+            }
+
+            required init(unsafeFromHandle handle: UInt64) {
+                fatalError("Use init()")
+            }
+        }
+
+        let stubHost = ProbeStubHost()
+        let store = SettingsStore(
+            host: stubHost,
+            discoverProvider: { _ in
+                [
+                    DiscoveredAgentInfo(
+                        id: "kiro",
+                        displayName: "Kiro CLI",
+                        command: "kiro-cli",
+                        resolvedPath: "/usr/local/bin/kiro-cli",
+                        protocol: .acp,
+                        adapter: .configured,
+                        defaultArgs: ["acp"]
+                    ),
+                ]
+            },
+            probeProvider: { _, _ in CommandProbeInfo(executable: true, resolvedPath: "/usr/local/bin/sample") }
+        )
+        defer { store.teardown() }
+
+        // 1. Single-source 13 presets from Rust, zero hardcoding, zero auto-probe on passive actions.
+        #expect(store.protocolPresets.count == 13)
+        let codexPreset = try #require(store.protocolPresets.first { $0.id == "codex" })
+        #expect(codexPreset.protocol == .codex)
+        #expect(codexPreset.defaultArgs == ["app-server", "--stdio"])
+        let claudePreset = try #require(store.protocolPresets.first { $0.id == "claude-code" })
+        #expect(claudePreset.command == "claude-agent-acp")
+        let kiroPreset = try #require(store.protocolPresets.first { $0.id == "kiro" })
+        #expect(kiroPreset.command == "kiro-cli")
+
+        await store.load()
+        let firstCodexId = store.addPresetTool(codexPreset)
+        let secondCodexId = store.addPresetTool(codexPreset)
+        #expect(firstCodexId != secondCodexId)
+        let firstDraft = try #require(store.drafts.first { $0.id == firstCodexId })
+        let secondDraft = try #require(store.drafts.first { $0.id == secondCodexId })
+        #expect(firstDraft.engineId == "codex")
+        #expect(secondDraft.engineId == "codex-2")
+        #expect(firstDraft.program == "codex")
+        #expect(firstDraft.protocolKind == .codex)
+        #expect(firstDraft.base.adapter == .codex)
+        #expect(firstDraft.argsText == "app-server --stdio")
+
+        _ = store.addCustomTool()
+        store.selectDraft(firstCodexId)
+        store.updateSelectedDraft { $0.argsText = "app-server --stdio" }
+        _ = store.addDiscoveredAgent(
+            DiscoveredAgentInfo(
+                id: "kiro",
+                displayName: "Kiro CLI",
+                command: "kiro-cli",
+                resolvedPath: "/usr/local/bin/kiro-cli",
+                protocol: .acp,
+                adapter: .configured,
+                defaultArgs: ["acp"]
+            )
+        )
+        store.rescanDiscoveredAgents()
+        #expect(stubHost.probeCalls.withLock { $0 }.isEmpty)
+
+        // 2. Local validation blocks illegal drafts without launching any process.
+        store.selectDraft(firstCodexId)
+        store.updateSelectedDraft { $0.program = "   " }
+        #expect(store.testToolConnection(for: firstCodexId) == nil)
+        if case let .failed(message) = store.connectionProbeState(for: firstCodexId) {
+            #expect(!message.isEmpty)
+        } else {
+            Issue.record("Expected failed state for empty command")
+        }
+        store.updateSelectedDraft { $0.program = "codex"; $0.engineId = "bad id" }
+        #expect(store.testToolConnection(for: firstCodexId) == nil)
+        store.updateSelectedDraft { $0.engineId = "codex"; $0.argsText = "\"unterminated" }
+        #expect(store.testToolConnection(for: firstCodexId) == nil)
+        store.updateSelectedDraft { $0.argsText = "app-server --stdio"; $0.envEntries = [EnvEntryDraft(key: "ANULUS_BAD", value: "1")] }
+        #expect(store.testToolConnection(for: firstCodexId) == nil)
+        #expect(stubHost.probeCalls.withLock { $0 }.isEmpty)
+
+        // 3. Valid unsaved draft passes proxyToml & strictDirect snapshots and shows server info + capabilities.
+        store.updateSelectedDraft { $0.envEntries = [] }
+        store.proxyToml = "[profiles.test.env]\nhttp_proxy = \"http://127.0.0.1:7890\""
+        store.strictDirect = true
+        let sampleInfo = ProtocolProbeInfo(
+            protocol: .codex,
+            serverName: "codex-app-server",
+            serverVersion: "0.25.0",
+            serverTitle: "Codex",
+            capabilities: CapabilitiesInfo(
+                loadSession: true,
+                resumeSession: false,
+                closeSession: false,
+                mcpStdio: true,
+                mcpHttp: false,
+                mcpSse: false,
+                interactiveApproval: false,
+                readOnly: true
+            ),
+            authMethods: []
+        )
+        stubHost.handler = { _, _, _, _ in sampleInfo }
+        let okTask = try #require(store.testToolConnection(for: firstCodexId))
+        await okTask.value
+        #expect(store.connectionProbeState(for: firstCodexId) == .succeeded(sampleInfo))
+        let lastCall = try #require(stubHost.probeCalls.withLock { $0.last })
+        #expect(lastCall.engine.id == "codex")
+        #expect(lastCall.proxyToml == store.proxyToml)
+        #expect(lastCall.strictDirect == true)
+        #expect(lastCall.hasCancel)
+
+        // 4. Editing connection fields or proxy immediately invalidates stale result.
+        store.updateSelectedDraft { $0.argsText = "app-server" }
+        #expect(store.connectionProbeState(for: firstCodexId) == .idle)
+        await store.testToolConnection(for: firstCodexId)?.value
+        #expect(store.connectionProbeState(for: firstCodexId) == .succeeded(sampleInfo))
+        store.proxyToml = ""
+        #expect(store.connectionProbeState(for: firstCodexId) == .idle)
+        await store.testToolConnection(for: firstCodexId)?.value
+        #expect(store.connectionProbeState(for: firstCodexId) == .succeeded(sampleInfo))
+        store.strictDirect = false
+        #expect(store.connectionProbeState(for: firstCodexId) == .idle)
+
+        // 5. auth_required error localization in both languages, never leaking secret values.
+        for language in ["en", "zh-Hans"] {
+            L10n.configure(language: language)
+            let expectedAuth = L10n.string("error.auth_required")
+            #expect(expectedAuth != "error.auth_required")
+            let protoErr = ErrorLocalizer.localizeProtocolError(code: "ProtocolError", detail: "auth_required")
+            #expect(protoErr.message == expectedAuth)
+            #expect(!protoErr.retryable)
+            let rawErr = ErrorLocalizer.localizeRawHostError("auth_required")
+            #expect(rawErr.message == expectedAuth)
+            #expect(!rawErr.retryable)
+
+            stubHost.handler = { _, _, _, _ in
+                throw AnulusFfiError.Operation(message: "auth_required secret-token-xyz")
+            }
+            await store.testToolConnection(for: firstCodexId)?.value
+            if case let .failed(msg) = store.connectionProbeState(for: firstCodexId) {
+                #expect(msg == expectedAuth)
+                #expect(!msg.contains("secret-token-xyz"))
+            } else {
+                Issue.record("Expected auth_required failure in \(language)")
+            }
+
+            stubHost.handler = { _, _, _, _ in
+                throw AnulusFfiError.Operation(message: "boom secret-token-xyz")
+            }
+            await store.testToolConnection(for: firstCodexId)?.value
+            if case let .failed(msg) = store.connectionProbeState(for: firstCodexId) {
+                #expect(!msg.contains("secret-token-xyz"))
+            } else {
+                Issue.record("Expected generic failure in \(language)")
+            }
+        }
+
+        // 6. Explicit cancel & switching tools prevent stale writeback.
+        let cancelGate = BackgroundCallGate()
+        defer { cancelGate.release() }
+        stubHost.handler = { _, _, _, _ in
+            cancelGate.waitForRelease()
+            return sampleInfo
+        }
+        let cancelledTask = try #require(store.testToolConnection(for: firstCodexId))
+        try await waitUntilAsync(timeout: .seconds(3)) { cancelGate.hasStarted }
+        #expect(store.connectionProbeState(for: firstCodexId) == .probing)
+        store.cancelToolConnectionTest(for: firstCodexId)
+        #expect(store.connectionProbeState(for: firstCodexId) == .idle)
+        cancelGate.release()
+        await cancelledTask.value
+        #expect(store.connectionProbeState(for: firstCodexId) == .idle)
+
+        let switchGate = BackgroundCallGate()
+        defer { switchGate.release() }
+        stubHost.handler = { _, _, _, _ in
+            switchGate.waitForRelease()
+            return sampleInfo
+        }
+        let switchTask = try #require(store.testToolConnection(for: firstCodexId))
+        try await waitUntilAsync(timeout: .seconds(3)) { switchGate.hasStarted }
+        store.selectDraft(secondCodexId)
+        switchGate.release()
+        await switchTask.value
+        #expect(store.connectionProbeState(for: firstCodexId) == .idle)
+        #expect(store.connectionProbeState(for: secondCodexId) == .idle)
+
+        // Deleting a tool clears its connection probe state.
+        store.selectDraft(firstCodexId)
+        store.deleteSelectedTool()
+        #expect(store.connectionProbeState(for: firstCodexId) == .idle)
+
+        // Verify all 13 presets use clean display names without redundant protocol suffixes.
+        for preset in store.protocolPresets {
+            #expect(!preset.displayName.contains("(ACP)"))
+            #expect(!preset.displayName.contains("(Codex)"))
+        }
+
+        // Mount SettingsView inside SettingsWindowController to verify real AppKit controls render cleanly.
+        L10n.configure(language: "zh-Hans")
+        let settingsController = SettingsWindowController()
+        defer { settingsController.teardown() }
+        store.activeTab = .tools
+        settingsController.present(
+            store: store,
+            autoLoad: false,
+            colorScheme: .light,
+            onReloadConfig: {},
+            onSaved: { _, _, _ in }
+        )
+        let settingsWin = try #require(settingsController.window)
+        await pumpTestWindow(settingsWin)
+        await pumpTestWindow(settingsWin)
+        // Verify server name/version fallback & strict true-only capability labels.
+        #expect(SettingsView.connectionServerDisplayText(for: sampleInfo) == "Codex 0.25.0")
+        let fallbackInfo = ProtocolProbeInfo(
+            protocol: .acp,
+            serverName: nil,
+            serverVersion: nil,
+            serverTitle: "  ",
+            capabilities: CapabilitiesInfo(
+                loadSession: false,
+                resumeSession: false,
+                closeSession: true,
+                mcpStdio: false,
+                mcpHttp: true,
+                mcpSse: true,
+                interactiveApproval: false,
+                readOnly: false
+            ),
+            authMethods: []
+        )
+        #expect(SettingsView.connectionServerDisplayText(for: fallbackInfo) == L10n.string("settings.protocol.acp"))
+        #expect(SettingsView.connectionCapabilityLabels(for: fallbackInfo.capabilities).isEmpty)
+        #expect(
+            SettingsView.connectionCapabilityLabels(for: sampleInfo.capabilities)
+                == [
+                    L10n.string("settings.tool.connection.cap_resume"),
+                    L10n.string("settings.tool.connection.cap_mcp"),
+                    L10n.string("settings.tool.connection.cap_read_only"),
+                ]
+        )
+
+        let popups = collectAppKitViews(NSPopUpButton.self, in: settingsWin.contentView)
+        #expect(!popups.isEmpty)
+        store.connectionProbeStateByDraftId[secondCodexId] = .succeeded(sampleInfo)
+        await pumpTestWindow(settingsWin)
+        store.connectionProbeStateByDraftId[secondCodexId] = .failed(L10n.string("error.auth_required"))
+        await pumpTestWindow(settingsWin)
+    }
 }
 
 @MainActor

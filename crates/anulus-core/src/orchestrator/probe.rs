@@ -92,13 +92,18 @@ impl AnulusHost {
                 .map(|key| (key.into(), None)),
         );
 
-        for value in engine.protocol_env.values() {
-            remember_secret(&mut secrets, value);
+        for (key, value) in &engine.protocol_env {
+            remember_env_value(&mut secrets, key, value);
+            if specific_secret(value) {
+                remember_secret(&mut secrets, value);
+            }
         }
         if let ProxyPlan::Enabled(profile) = &proxy {
             for (key, value) in &profile.env {
-                remember_secret(&mut secrets, value);
                 remember_env_value(&mut secrets, key, value);
+                if specific_secret(value) {
+                    remember_secret(&mut secrets, value);
+                }
             }
         }
         let command = apply_proxy_to_protocol_with_inherited(
@@ -127,7 +132,6 @@ impl AnulusHost {
                 .iter()
                 .filter_map(|(key, value)| Some((key.clone(), value.clone()?))),
         );
-        let launch_values: Vec<_> = command.env.values().flatten().cloned().collect();
         let config = SessionConfig {
             adapter: match protocol {
                 ProtocolKind::Acp => Adapter::Acp,
@@ -160,14 +164,6 @@ impl AnulusHost {
         cwd.close()
             .map_err(|_| HostError::operation("could not remove protocol probe directory"))?;
         let mut outcome = outcome.map_err(|mut error| {
-            {
-                let mut secrets = filter.secrets.write().unwrap();
-                for value in parent.into_values().chain(launch_values) {
-                    if let Some(value) = value.to_str() {
-                        remember_secret(&mut secrets, value);
-                    }
-                }
-            }
             filter.redact_error(&mut error);
             HostError::operation(error)
         })?;
@@ -180,9 +176,7 @@ impl AnulusHost {
         .flatten()
         .chain(&mut outcome.auth_methods)
         {
-            // A 256-byte UTF-8 field can end up to three bytes below its limit.
-            let finished = label.len() < 253;
-            *label = filter.take_text(label, finished);
+            *label = filter.take_text(label, true);
         }
         Ok(outcome)
     }

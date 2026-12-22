@@ -1081,19 +1081,38 @@ public struct SettingsView: View {
         .accessibilityLabel(L10n.format("settings.tools.add_named", agent.displayName))
     }
 
+    @ViewBuilder
+    private func addToolMenuItems() -> some View {
+        ForEach(model.protocolPresets, id: \.id) { preset in
+            Button(preset.displayName) {
+                _ = model.addPresetTool(preset)
+            }
+        }
+        if !model.protocolPresets.isEmpty {
+            Divider()
+        }
+        Button(L10n.string("settings.tools.add_custom_menu")) {
+            _ = model.addCustomTool()
+        }
+    }
+
     private var masterBottomBar: some View {
         HStack(spacing: 4) {
-            SettingsHoverIconButton(
-                icon: "plus",
-                title: L10n.string("settings.tools.add_custom"),
-                size: 24,
-                iconSize: 12,
-                dark: dark,
-                increasedContrast: increasedContrast,
-                reduceTransparency: reduceTransparency
-            ) {
-                _ = model.addCustomTool()
+            Menu {
+                addToolMenuItems()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L10n.string("settings.tools.add_tool"))
+            .accessibilityLabel(L10n.string("settings.tools.add_tool"))
+            .accessibilityIdentifier("settings-tools-add-menu")
 
             SettingsHoverIconButton(
                 icon: "minus",
@@ -1144,6 +1163,7 @@ public struct SettingsView: View {
                             .padding(.horizontal, 2)
 
                         toolCoreFormCard(draft)
+                        toolConnectionCard(draft)
                         toolCatalogCard(draft)
                         let references = model.profilesReferencingTool(draft.id)
                         if !references.isEmpty {
@@ -1175,10 +1195,14 @@ public struct SettingsView: View {
                 Text(L10n.string("settings.tools.empty"))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.secondary)
-                Button(L10n.string("settings.tools.add_custom")) {
-                    _ = model.addCustomTool()
+                Menu {
+                    addToolMenuItems()
+                } label: {
+                    Label(L10n.string("settings.tools.add_tool"), systemImage: "plus")
                 }
                 .controlSize(.small)
+                .fixedSize()
+                .accessibilityIdentifier("settings-tools-empty-add-menu")
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -1330,6 +1354,147 @@ public struct SettingsView: View {
             }
             .accessibilityIdentifier("settings-probe-not-found")
         }
+    }
+
+    private func toolConnectionCard(_ draft: EngineDraftItem) -> some View {
+        let state = model.connectionProbeState(for: draft.id)
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.string("settings.tool.connection.title"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                    if case .probing = state {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text(L10n.string("settings.tool.connection.probing"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if case .idle = state {
+                        Text(L10n.string("settings.tool.connection.idle_hint"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if case .probing = state {
+                    Button(L10n.string("action.cancel")) {
+                        model.cancelToolConnectionTest(for: draft.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("settings-tool-connection-cancel")
+                } else {
+                    Button(L10n.string("settings.tool.connection.test")) {
+                        model.testToolConnection(for: draft.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("settings-tool-connection-test")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            switch state {
+            case .idle, .probing:
+                EmptyView()
+            case let .succeeded(info):
+                cardRowDivider
+                let caps = Self.connectionCapabilityLabels(for: info.capabilities)
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(ChromePalette.success(dark: dark))
+                    Text(Self.connectionServerDisplayText(for: info))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if !caps.isEmpty {
+                        HStack(spacing: 5) {
+                            ForEach(caps, id: \.self) { label in
+                                Text(label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        Capsule().fill(
+                                            ChromePalette.badgeFill(
+                                                dark: dark,
+                                                increasedContrast: increasedContrast,
+                                                reduceTransparency: reduceTransparency
+                                            )
+                                        )
+                                    )
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .accessibilityIdentifier("settings-tool-connection-succeeded")
+            case let .failed(message):
+                cardRowDivider
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(ChromePalette.amber(dark: dark))
+                    Text(message)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(ChromePalette.amber(dark: dark).opacity(dark ? 0.12 : 0.07))
+                .accessibilityIdentifier("settings-tool-connection-failed")
+            }
+        }
+        .background(shape.fill(cardFill))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(cardBorder, lineWidth: hairline))
+        .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
+    }
+
+    static func connectionServerDisplayText(for info: ProtocolProbeInfo) -> String {
+        let baseName = [info.serverTitle, info.serverName]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+            ?? (info.protocol == .codex
+                ? L10n.string("settings.protocol.codex")
+                : L10n.string("settings.protocol.acp"))
+        if let version = info.serverVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !version.isEmpty {
+            return "\(baseName) \(version)"
+        }
+        return baseName
+    }
+
+    static func connectionCapabilityLabels(for capabilities: CapabilitiesInfo) -> [String] {
+        var labels: [String] = []
+        if capabilities.loadSession || capabilities.resumeSession {
+            labels.append(L10n.string("settings.tool.connection.cap_resume"))
+        }
+        if capabilities.mcpStdio {
+            labels.append(L10n.string("settings.tool.connection.cap_mcp"))
+        }
+        if capabilities.interactiveApproval {
+            labels.append(L10n.string("settings.tool.connection.cap_approval"))
+        }
+        if capabilities.readOnly {
+            labels.append(L10n.string("settings.tool.connection.cap_read_only"))
+        }
+        return labels
     }
 
     private func toolCatalogCard(_ draft: EngineDraftItem) -> some View {

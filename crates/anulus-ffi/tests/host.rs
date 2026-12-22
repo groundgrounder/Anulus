@@ -1436,3 +1436,74 @@ esac
             .any(|engine| engine.id == "unsaved")
     );
 }
+
+#[test]
+fn ffi_draft_probe_clamps_timeout_bounds() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let marker = fixture.root.join("clamp-started");
+    let make_draft = |mode: &str| {
+        let mut engine = host.configured_engines().unwrap().remove(0);
+        engine.id = "timeout-probe".into();
+        engine.program = "/bin/sh".into();
+        engine.protocol_args = vec![
+            "-c".into(),
+            r#"
+IFS= read -r request || exit 2
+touch "$1"
+case "$2" in
+  sleep) exec /bin/sleep 120 ;;
+  fast)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Fast","version":"1.2.3"}}}'
+    ;;
+esac
+"#
+            .into(),
+            "probe".into(),
+            marker.to_str().unwrap().into(),
+            mode.into(),
+        ];
+        engine.protocol_env = [("NO_COLOR".into(), "1".into())].into();
+        engine
+    };
+
+    // Lower bound: values below 500ms must clamp up to at least 500ms rather than timing out immediately.
+    let start = Instant::now();
+    let err = host
+        .probe_protocol_engine(make_draft("sleep"), None, None, Some(1), None)
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        format!("{err:?}").contains("Timeout") || format!("{err:?}").contains("timeout"),
+        "{err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(450),
+        "expected timeout clamped to >=500ms, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "expected timeout clamped well below 8s default, got {elapsed:?}"
+    );
+    fs::remove_file(&marker).unwrap();
+
+    // Upper bound: values above 30_000ms must clamp cleanly without overflow and allow fast probes & cancellation.
+    let ok = host
+        .probe_protocol_engine(make_draft("fast"), None, None, Some(u32::MAX), None)
+        .unwrap();
+    assert_eq!(ok.server_name.as_deref(), Some("Fast"));
+    assert_eq!(ok.server_version.as_deref(), Some("1.2.3"));
+    fs::remove_file(&marker).unwrap();
+
+    let cancel = ProtocolProbeCancellation::new();
+    thread::scope(|scope| {
+        let token = cancel.clone();
+        let worker = scope.spawn(|| {
+            host.probe_protocol_engine(make_draft("sleep"), None, None, Some(u32::MAX), Some(token))
+        });
+        eventually(|| marker.exists());
+        cancel.cancel();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(format!("{error:?}").contains("cancelled"), "{error:?}");
+    });
+}

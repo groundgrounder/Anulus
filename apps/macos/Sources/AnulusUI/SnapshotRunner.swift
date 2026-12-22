@@ -1164,7 +1164,30 @@ public enum SnapshotRunner {
             discovered: discovered,
             probeState: .found("/opt/homebrew/bin/codex"),
             engineCatalog: engineCatalog,
-            expandedCatalogEngines: expandCatalog ? ["codex"] : []
+            expandedCatalogEngines: expandCatalog ? ["codex"] : [],
+            connectionProbeStateByEngineId: expandCatalog
+                ? [
+                    "codex": .succeeded(
+                        ProtocolProbeInfo(
+                            protocol: .codex,
+                            serverName: "codex-app-server",
+                            serverVersion: "0.25.0",
+                            serverTitle: "Codex",
+                            capabilities: CapabilitiesInfo(
+                                loadSession: true,
+                                resumeSession: true,
+                                closeSession: true,
+                                mcpStdio: true,
+                                mcpHttp: false,
+                                mcpSse: false,
+                                interactiveApproval: true,
+                                readOnly: true
+                            ),
+                            authMethods: []
+                        )
+                    ),
+                ]
+                : [:]
         )
         let targetProfile = selectedProfileName ?? "code"
         store.selectedProfileId = store.profiles.first { $0.name == targetProfile }?.id

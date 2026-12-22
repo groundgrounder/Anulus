@@ -16,6 +16,12 @@ public enum ErrorLocalizer {
     public static func localizeProtocolError(
         code: String, stage: String? = nil, detail: String? = nil
     ) -> LocalizedSessionError {
+        if let detailLower = detail?.lowercased(), detailLower.contains("auth_required") {
+            return LocalizedSessionError(
+                message: L10n.string("error.auth_required"),
+                retryable: false
+            )
+        }
         let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let base: LocalizedSessionError
         switch (stage, normalized) {
@@ -170,6 +176,9 @@ public enum ErrorLocalizer {
 
     public static func localizeRawHostError(_ raw: String) -> LocalizedSessionError {
         let lower = raw.lowercased()
+        if lower.contains("auth_required") {
+            return LocalizedSessionError(message: L10n.string("error.auth_required"), retryable: false)
+        }
         if lower.contains("config_path") || lower.contains("host_id") {
             return LocalizedSessionError(message: L10n.string("error.startup_config"), retryable: false)
         }

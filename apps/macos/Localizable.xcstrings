@@ -529,6 +529,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "该审批请求已过期，请重新触发所需操作。" } }
       }
     },
+    "error.auth_required": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Authentication required. Sign in with this CLI tool first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "需要登录认证，请先在该命令行工具中完成登录。" } }
+      }
+    },
     "error.codex_network": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Couldn’t reach the service. Check your network or proxy settings and retry." } },
@@ -1691,6 +1697,72 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "可执行命令" } }
       }
     },
+    "settings.tool.connection.cap_approval": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Approval" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "审批" } }
+      }
+    },
+    "settings.tool.connection.cap_mcp": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "MCP" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "MCP" } }
+      }
+    },
+    "settings.tool.connection.cap_read_only": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Read-Only" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "只读" } }
+      }
+    },
+    "settings.tool.connection.cap_resume": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Resume" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "恢复会话" } }
+      }
+    },
+    "settings.tool.connection.cancelled": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Connection test cancelled" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已取消连接测试" } }
+      }
+    },
+    "settings.tool.connection.failed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Connection test failed. Check the command and try again." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "连接测试失败。请检查启动命令后重试。" } }
+      }
+    },
+    "settings.tool.connection.idle_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Verifies startup handshake without saving" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无需保存即可验证启动握手" } }
+      }
+    },
+    "settings.tool.connection.invalid_draft": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Fix the tool settings before testing the connection" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请先修正工具参数，再测试连接" } }
+      }
+    },
+    "settings.tool.connection.probing": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Testing…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在测试…" } }
+      }
+    },
+    "settings.tool.connection.test": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Test Connection" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "测试连接" } }
+      }
+    },
+    "settings.tool.connection.title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Connection Test" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "连接测试" } }
+      }
+    },
     "settings.tool.command_placeholder": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "codex" } },
@@ -1799,10 +1871,16 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "+ 添加" } }
       }
     },
-    "settings.tools.add_custom": {
+    "settings.tools.add_custom_menu": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "New Custom Tool" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "新建自定义工具" } }
+        "en": { "stringUnit": { "state": "translated", "value": "Custom…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自定义…" } }
+      }
+    },
+    "settings.tools.add_tool": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Add Tool" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "添加工具" } }
       }
     },
     "settings.tools.add_named": {

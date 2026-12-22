@@ -269,6 +269,13 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     private let catalogStubLock = NSLock()
     private var _cachedCatalogHandler: (@Sendable () throws -> [EngineCatalogEntryInfo])?
     private var _probeCatalogHandler: (@Sendable (String) throws -> EngineCatalogEntryInfo)?
+    private var _probeProtocolEngineHandler: (@Sendable (
+        EngineConfigEntryInfo,
+        String?,
+        Bool?,
+        UInt32?,
+        ProtocolProbeCancellation?
+    ) throws -> ProtocolProbeInfo)?
 
     init() {
         super.init(noHandle: .init())
@@ -284,6 +291,18 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
 
     func setProbeEngineCatalogHandler(_ handler: (@Sendable (String) throws -> EngineCatalogEntryInfo)?) {
         catalogStubLock.withLock { _probeCatalogHandler = handler }
+    }
+
+    func setProbeProtocolEngineHandler(
+        _ handler: (@Sendable (
+            EngineConfigEntryInfo,
+            String?,
+            Bool?,
+            UInt32?,
+            ProtocolProbeCancellation?
+        ) throws -> ProtocolProbeInfo)?
+    ) {
+        catalogStubLock.withLock { _probeProtocolEngineHandler = handler }
     }
 
     override func busAddress() throws -> String { "" }
@@ -321,6 +340,18 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     override func probeEngineCatalog(engine: String) throws -> EngineCatalogEntryInfo {
         if let handler = catalogStubLock.withLock({ _probeCatalogHandler }) {
             return try handler(engine)
+        }
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+    override func probeProtocolEngine(
+        engine: EngineConfigEntryInfo,
+        proxyToml: String?,
+        strictDirect: Bool?,
+        timeoutMs: UInt32?,
+        cancellation: ProtocolProbeCancellation?
+    ) throws -> ProtocolProbeInfo {
+        if let handler = catalogStubLock.withLock({ _probeProtocolEngineHandler }) {
+            return try handler(engine, proxyToml, strictDirect, timeoutMs, cancellation)
         }
         throw AnulusFfiError.Operation(message: "stub")
     }

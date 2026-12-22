@@ -148,6 +148,29 @@ public struct EngineDraftItem: Identifiable, Equatable, Sendable {
         return fromExisting(base)
     }
 
+    public static func fromPreset(_ preset: ProtocolAgentPresetInfo, assignedId: String) -> EngineDraftItem {
+        let base = EngineConfigEntryInfo(
+            id: assignedId,
+            program: preset.command,
+            adapter: preset.adapter,
+            homeMode: nil,
+            readOnlyArgs: [],
+            enforceLandlock: nil,
+            modelArg: nil,
+            defaultFamily: nil,
+            protocol: preset.protocol,
+            protocolArgs: preset.defaultArgs,
+            protocolReadOnlyArgs: [],
+            protocolModelArg: nil,
+            protocolEnv: [:],
+            protocolEnvUnset: [],
+            protocolPermissionMode: nil,
+            codexSandbox: nil,
+            codexApprovalPolicy: nil
+        )
+        return fromExisting(base)
+    }
+
     public static func custom(assignedId: String) -> EngineDraftItem {
         let base = EngineConfigEntryInfo(
             id: assignedId,
@@ -658,6 +681,44 @@ public enum SettingsValidation {
         }
         return localized
     }
+
+    /// Maps protocol draft connection probe errors strictly to humanized copy without echoing secrets.
+    public static func localizeConnectionProbeError(_ error: Error) -> String {
+        if let ffi = error as? AnulusFfiError {
+            switch ffi {
+            case let .Invalid(message), let .Operation(message):
+                let lower = message.lowercased()
+                if lower.contains("auth_required") {
+                    return L10n.string("error.auth_required")
+                }
+                if lower.contains("invalid proxy_toml") {
+                    return L10n.string("settings.error.proxy_toml")
+                }
+                if lower.contains("cancelled") || lower.contains("canceled") {
+                    return L10n.string("settings.tool.connection.cancelled")
+                }
+                if lower.contains("invalid protocol engine draft") {
+                    return L10n.string("settings.tool.connection.invalid_draft")
+                }
+            case .Closed:
+                return L10n.string("error.transport_closed")
+            case .Guardrail:
+                return L10n.string("settings.tool.connection.failed")
+            }
+        }
+        let localized = ErrorLocalizer.localizeHostError(error).message
+        if localized == L10n.string("error.generic") {
+            return L10n.string("settings.tool.connection.failed")
+        }
+        return localized
+    }
+}
+
+public enum ConnectionProbeState: Equatable, Sendable {
+    case idle
+    case probing
+    case succeeded(ProtocolProbeInfo)
+    case failed(String)
 }
 
 /// Observable controller for the native macOS Master-Detail Settings sheet.
@@ -672,9 +733,21 @@ public final class SettingsStore {
 
     // General fields
     public var confirmBeforeDispatch: Bool = false
-    public var strictDirect: Bool = false
+    public var strictDirect: Bool = false {
+        didSet {
+            if !isApplyingLoaded && oldValue != strictDirect {
+                invalidateAllConnectionProbes()
+            }
+        }
+    }
     public var externalEditorText: String = ""
-    public var proxyToml: String = ""
+    public var proxyToml: String = "" {
+        didSet {
+            if !isApplyingLoaded && oldValue != proxyToml {
+                invalidateAllConnectionProbes()
+            }
+        }
+    }
 
     // Workspaces state
     public var level1Workspace = WorkspaceDraftItem(workspaceId: "root", path: "~/root")
@@ -684,9 +757,11 @@ public final class SettingsStore {
     // Tools Master-Detail state
     public var drafts: [EngineDraftItem] = []
     public var selectedDraftId: UUID?
+    public private(set) var protocolPresets: [ProtocolAgentPresetInfo] = []
     public var discoveredAgents: [DiscoveredAgentInfo] = []
     public var isScanningDiscovered: Bool = false
     public var commandProbeState: CommandProbeState = .idle
+    public var connectionProbeStateByDraftId: [UUID: ConnectionProbeState] = [:]
     public var catalogByEngine: [String: EngineCatalogEntryInfo] = [:]
     public var probingEngineIds: Set<String> = []
     public var catalogErrorByEngine: [String: String] = [:]
@@ -705,10 +780,15 @@ public final class SettingsStore {
     public let homeDir: String
     private let discoverProvider: @Sendable (String?) -> [DiscoveredAgentInfo]
     private let probeProvider: @Sendable (String, String?) -> CommandProbeInfo
+    private let protocolPresetsProvider: @Sendable () -> [ProtocolAgentPresetInfo]
     @ObservationIgnored private(set) var probeTask: Task<Void, Never>?
     @ObservationIgnored private var probeGeneration: UInt64 = 0
+    @ObservationIgnored private var connectionProbeTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var connectionProbeCancellations: [UUID: ProtocolProbeCancellation] = [:]
+    @ObservationIgnored private var connectionProbeGenerations: [UUID: UInt64] = [:]
     @ObservationIgnored private var catalogProbeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogProbeGenerations: [String: UInt64] = [:]
+    @ObservationIgnored private var isApplyingLoaded = false
     private var scanTask: Task<Void, Never>?
     private var isTornDown = false
     private var cachedResolvedByCommand: [String: CommandProbeInfo] = [:]
@@ -718,13 +798,16 @@ public final class SettingsStore {
         pathEnv: String? = nil,
         homeDir: String = NSHomeDirectory(),
         discoverProvider: @escaping @Sendable (String?) -> [DiscoveredAgentInfo] = discoverProtocolAgentsFfi,
-        probeProvider: @escaping @Sendable (String, String?) -> CommandProbeInfo = probeCommandExecutable
+        probeProvider: @escaping @Sendable (String, String?) -> CommandProbeInfo = probeCommandExecutable,
+        protocolPresetsProvider: @escaping @Sendable () -> [ProtocolAgentPresetInfo] = protocolAgentPresets
     ) {
         self.host = host
         self.pathEnv = pathEnv
         self.homeDir = homeDir
         self.discoverProvider = discoverProvider
         self.probeProvider = probeProvider
+        self.protocolPresetsProvider = protocolPresetsProvider
+        self.protocolPresets = protocolPresetsProvider()
     }
 
     public var selectedDraftIndex: Int? {
@@ -845,6 +928,9 @@ public final class SettingsStore {
         engineCatalog: [EngineCatalogEntryInfo] = []
     ) {
         loadFailed = false
+        isApplyingLoaded = true
+        defer { isApplyingLoaded = false }
+        invalidateAllConnectionProbes()
         confirmBeforeDispatch = settings.confirmBeforeDispatch
         strictDirect = settings.strictDirect
         externalEditorText = settings.externalEditor.map { formatShellArguments(args: $0) } ?? ""
@@ -916,7 +1002,8 @@ public final class SettingsStore {
         discovered: [DiscoveredAgentInfo],
         probeState: CommandProbeState,
         engineCatalog: [EngineCatalogEntryInfo] = [],
-        expandedCatalogEngines: Set<String> = []
+        expandedCatalogEngines: Set<String> = [],
+        connectionProbeStateByEngineId: [String: ConnectionProbeState] = [:]
     ) {
         isOfflineShowcase = true
         activeTab = tab
@@ -930,11 +1017,113 @@ public final class SettingsStore {
             profiles: profiles,
             engineCatalog: engineCatalog
         )
+        for draft in drafts {
+            if let state = connectionProbeStateByEngineId[draft.engineId] {
+                connectionProbeStateByDraftId[draft.id] = state
+            }
+        }
         catalogExpandedByEngine = expandedCatalogEngines
         discoveredAgents = discovered
         isScanningDiscovered = false
         invalidateCommandProbe()
         commandProbeState = probeState
+    }
+
+    // MARK: - On-Demand Protocol Connection Test
+
+    public func connectionProbeState(for draftId: UUID) -> ConnectionProbeState {
+        connectionProbeStateByDraftId[draftId] ?? .idle
+    }
+
+    /// Explicitly runs an initialize handshake against the current (possibly unsaved) draft.
+    /// Never triggered automatically by opening Settings, switching tools, editing fields, or scanning.
+    @discardableResult
+    public func testToolConnection(for draftId: UUID) -> Task<Void, Never>? {
+        guard !isTornDown, let draft = drafts.first(where: { $0.id == draftId }) else {
+            return nil
+        }
+        invalidateConnectionProbe(for: draftId)
+
+        guard let host else {
+            connectionProbeStateByDraftId[draftId] = .failed(L10n.string("settings.error.no_host"))
+            return nil
+        }
+
+        let engineEntry: EngineConfigEntryInfo
+        do {
+            engineEntry = try draft.toEngineConfigEntry()
+        } catch {
+            connectionProbeStateByDraftId[draftId] = .failed(SettingsValidation.localizeSaveError(error))
+            return nil
+        }
+
+        let cancellation = ProtocolProbeCancellation()
+        let proxyTomlSnapshot = proxyToml
+        let strictDirectSnapshot = strictDirect
+        let generation = (connectionProbeGenerations[draftId] ?? 0) &+ 1
+        connectionProbeGenerations[draftId] = generation
+        connectionProbeCancellations[draftId] = cancellation
+        connectionProbeStateByDraftId[draftId] = .probing
+
+        let task = Task { [weak self] in
+            let result: Result<ProtocolProbeInfo, Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    try host.probeProtocolEngine(
+                        engine: engineEntry,
+                        proxyToml: proxyTomlSnapshot,
+                        strictDirect: strictDirectSnapshot,
+                        timeoutMs: nil,
+                        cancellation: cancellation
+                    )
+                }
+            }.value
+            guard let self,
+                  !self.isTornDown,
+                  !Task.isCancelled,
+                  self.connectionProbeGenerations[draftId] == generation else {
+                return
+            }
+            self.connectionProbeTasks.removeValue(forKey: draftId)
+            self.connectionProbeCancellations.removeValue(forKey: draftId)
+            switch result {
+            case let .success(info):
+                self.connectionProbeStateByDraftId[draftId] = .succeeded(info)
+            case let .failure(error):
+                self.connectionProbeStateByDraftId[draftId] = .failed(
+                    SettingsValidation.localizeConnectionProbeError(error)
+                )
+            }
+        }
+        connectionProbeTasks[draftId] = task
+        return task
+    }
+
+    public func cancelToolConnectionTest(for draftId: UUID) {
+        invalidateConnectionProbe(for: draftId)
+    }
+
+    private func invalidateConnectionProbe(for draftId: UUID, removeState: Bool = false) {
+        connectionProbeGenerations[draftId] = (connectionProbeGenerations[draftId] ?? 0) &+ 1
+        if let cancellation = connectionProbeCancellations.removeValue(forKey: draftId) {
+            cancellation.cancel()
+        }
+        if let task = connectionProbeTasks.removeValue(forKey: draftId) {
+            task.cancel()
+        }
+        if removeState {
+            connectionProbeStateByDraftId.removeValue(forKey: draftId)
+        } else {
+            connectionProbeStateByDraftId[draftId] = .idle
+        }
+    }
+
+    private func invalidateAllConnectionProbes() {
+        let activeIds = Set(connectionProbeTasks.keys)
+            .union(connectionProbeCancellations.keys)
+            .union(connectionProbeStateByDraftId.keys)
+        for id in activeIds {
+            invalidateConnectionProbe(for: id, removeState: true)
+        }
     }
 
     // MARK: - Engine Model Catalog Cache & On-Demand Probe
@@ -1221,22 +1410,52 @@ public final class SettingsStore {
 
     public func selectDraft(_ id: UUID) {
         guard selectedDraftId != id else { return }
+        if let previousId = selectedDraftId {
+            invalidateConnectionProbe(for: previousId)
+        }
         selectedDraftId = id
         scheduleCommandProbe(immediate: true)
     }
 
     public func updateSelectedDraft(_ mutate: (inout EngineDraftItem) -> Void) {
         guard let idx = selectedDraftIndex else { return }
-        let oldProgram = drafts[idx].program
+        let previous = drafts[idx]
         mutate(&drafts[idx])
+        let updated = drafts[idx]
         errorMessage = nil
-        if drafts[idx].program != oldProgram {
+        let connectionChanged = previous.engineId != updated.engineId
+            || previous.protocolKind != updated.protocolKind
+            || previous.program != updated.program
+            || previous.argsText != updated.argsText
+            || previous.envEntries != updated.envEntries
+            || previous.envUnsetText != updated.envUnsetText
+        if connectionChanged {
+            invalidateConnectionProbe(for: updated.id)
+        }
+        if updated.program != previous.program {
             scheduleCommandProbe(immediate: false)
         }
     }
 
     @discardableResult
+    public func addPresetTool(_ preset: ProtocolAgentPresetInfo) -> UUID {
+        if let previousId = selectedDraftId {
+            invalidateConnectionProbe(for: previousId)
+        }
+        let nextId = SettingsValidation.uniqueEngineId(base: preset.id, existing: drafts)
+        let draft = EngineDraftItem.fromPreset(preset, assignedId: nextId)
+        drafts.append(draft)
+        selectedDraftId = draft.id
+        errorMessage = nil
+        scheduleCommandProbe(immediate: true)
+        return draft.id
+    }
+
+    @discardableResult
     public func addCustomTool() -> UUID {
+        if let previousId = selectedDraftId {
+            invalidateConnectionProbe(for: previousId)
+        }
         let nextId = SettingsValidation.uniqueEngineId(base: "custom", existing: drafts)
         let draft = EngineDraftItem.custom(assignedId: nextId)
         drafts.append(draft)
@@ -1248,6 +1467,9 @@ public final class SettingsStore {
 
     @discardableResult
     public func addDiscoveredAgent(_ agent: DiscoveredAgentInfo) -> UUID {
+        if let previousId = selectedDraftId {
+            invalidateConnectionProbe(for: previousId)
+        }
         invalidateCommandProbe()
         let nextId = SettingsValidation.uniqueEngineId(base: agent.id, existing: drafts)
         let draft = EngineDraftItem.fromDiscovered(agent, assignedId: nextId)
@@ -1265,6 +1487,7 @@ public final class SettingsStore {
     public func deleteSelectedTool() {
         guard let idx = selectedDraftIndex else { return }
         let removed = drafts.remove(at: idx)
+        invalidateConnectionProbe(for: removed.id, removeState: true)
         for row in profiles.indices {
             profiles[row].candidates.removeAll { $0.toolId == removed.id }
         }
@@ -1554,6 +1777,7 @@ public final class SettingsStore {
     public func teardown() {
         isTornDown = true
         invalidateCommandProbe()
+        invalidateAllConnectionProbes()
         scanTask?.cancel()
         for task in catalogProbeTasks.values {
             task.cancel()

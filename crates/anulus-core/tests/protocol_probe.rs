@@ -166,3 +166,78 @@ if [ "$2" = cancel ]; then exec /bin/sleep 120; fi
     assert!(host.configured_engines().is_empty());
     assert_eq!(fs::read_dir(root_path.join("project")).unwrap().count(), 0);
 }
+
+#[test]
+fn draft_probe_preserves_short_env_substrings_and_full_255_byte_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    fs::create_dir(root_path.join("project")).unwrap();
+    let title_255 = format!("{}sample", "x".repeat(249));
+    assert_eq!(title_255.len(), 255);
+    let script = root_path.join("meta-agent");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+IFS= read -r request || exit 2
+case "$request" in *'"method":"initialize"'*) ;; *) exit 3 ;; esac
+case "$1" in
+  success)
+    printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Meta","version":"1.2.3","title":"{title_255}"}},"authMethods":[{{"name":"OAuth"}}]}}}}\n'
+    ;;
+  http_error)
+    printf '{{"jsonrpc":"2.0","id":1,"error":{{"code":-32603,"message":"HTTP 401 %s"}}}}\n' "$DRAFT_VALUE"
+    ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = Config::parse(
+        "[level1]\nid = 'root'\npath = 'project'\n",
+        &root_path,
+        &root_path,
+    )
+    .unwrap();
+    let host = AnulusHost::new(
+        config,
+        HostOptions::new("probe-meta", "/bin/false".into(), root_path.join("skills"))
+            .with_path_env(root_path.clone().into_os_string())
+            .with_data_dir(root_path.join("data")),
+    )
+    .unwrap();
+    let engine = |mode: &str| -> EngineConfig {
+        toml::from_str(&format!(
+            "program = 'meta-agent'\nprotocol = 'acp'\nprotocol_args = [{mode:?}]\n[protocol_env]\nNO_COLOR = '1'\nSHLVL = '1'\nDRAFT_VALUE = 'sample-draft-value'"
+        ))
+        .unwrap()
+    };
+
+    let outcome = host
+        .probe_protocol_engine(
+            "meta",
+            engine("success"),
+            None,
+            None,
+            Duration::from_secs(3),
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome.server.version.as_deref(), Some("1.2.3"));
+    assert_eq!(outcome.server.title.as_deref(), Some(title_255.as_str()));
+
+    let error = host
+        .probe_protocol_engine(
+            "meta",
+            engine("http_error"),
+            None,
+            None,
+            Duration::from_secs(3),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("HTTP 401 [redacted]"), "{error}");
+    assert!(!error.contains("sample-draft-value"), "{error}");
+}
