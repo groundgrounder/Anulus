@@ -1446,6 +1446,137 @@ struct SidebarAndControlsTests {
         #expect(oneWaySession.permissionMode == .autoApprove)
     }
 
+    @Test("Composer model pill hugs short labels and caps long labels without squeezing trailing controls")
+    func composerModelPillHugAndCapLayout() async throws {
+        let shortName = "Gemini Neon"
+        let thoughtName = "Extra"
+        let longName = "Claude Sonnet 4.5 Extended Enterprise Preview With Deep Reasoning Mode"
+
+        let wideShort = try await measureComposerPill(
+            modelName: shortName,
+            thoughtName: thoughtName,
+            size: NSSize(width: 720, height: 600)
+        )
+        #expect(wideShort.cap == 320)
+        #expect(wideShort.pill.width > 60 && wideShort.pill.width < 200)
+        #expect(wideShort.pill.width < wideShort.cap)
+
+        let wideLong = try await measureComposerPill(
+            modelName: longName,
+            thoughtName: thoughtName,
+            size: NSSize(width: 720, height: 600)
+        )
+        #expect(wideLong.cap == 320)
+        #expect(wideLong.pill.width <= wideLong.cap + 0.5)
+        #expect(wideLong.pill.width > wideShort.pill.width + 100)
+        #expect(wideLong.permission.width == wideShort.permission.width)
+        #expect(wideLong.send.width == wideShort.send.width)
+        #expect(wideLong.permission.minX >= wideLong.pill.maxX + 10)
+        #expect(wideLong.send.minX >= wideLong.permission.maxX)
+        #expect(wideLong.permission.width > 20)
+        #expect(wideLong.send.width >= 24)
+
+        let narrowShort = try await measureComposerPill(
+            modelName: shortName,
+            thoughtName: thoughtName,
+            size: NSSize(width: 440, height: 600)
+        )
+        let narrowLong = try await measureComposerPill(
+            modelName: longName,
+            thoughtName: thoughtName,
+            size: NSSize(width: 440, height: 600)
+        )
+        #expect(narrowShort.cap < 320)
+        #expect(narrowLong.cap == narrowShort.cap)
+        #expect(narrowShort.pill.width > 60 && narrowShort.pill.width < 200)
+        #expect(narrowLong.pill.width <= narrowLong.cap + 0.5)
+        #expect(narrowLong.pill.width > narrowShort.pill.width + 100)
+        #expect(narrowLong.permission.width == narrowShort.permission.width)
+        #expect(narrowLong.send.width == narrowShort.send.width)
+        #expect(narrowLong.permission.minX >= narrowLong.pill.maxX + 10)
+        #expect(narrowLong.send.minX >= narrowLong.permission.maxX)
+    }
+
+    private struct ComposerPillFrames {
+        let cap: CGFloat
+        let pill: NSRect
+        let permission: NSRect
+        let send: NSRect
+    }
+
+    @MainActor
+    private func measureComposerPill(
+        modelName: String,
+        thoughtName: String,
+        size: NSSize
+    ) async throws -> ComposerPillFrames {
+        TestWindowSupport.ensureBackgroundHost()
+        let app = AppStore(
+            launchOptions: LaunchOptions(configPath: "/tmp/c.toml", dataDir: "/tmp/d", homeDir: "/tmp")
+        )
+        defer { app.shutdown() }
+        app.isLoading = false
+
+        let controls = SessionControlsInfo(
+            models: [
+                ModelOptionInfo(
+                    id: "model-pill",
+                    name: modelName,
+                    description: nil,
+                    thoughtLevels: [],
+                    defaultThoughtLevelId: nil
+                ),
+            ],
+            thoughtLevels: [
+                ThoughtLevelOptionInfo(id: "extra", name: thoughtName, description: nil),
+            ],
+            currentModelId: "model-pill",
+            currentThoughtLevelId: "extra",
+            modelConfigId: "model",
+            thoughtLevelConfigId: "thought_level"
+        )
+        var sessionOverview = makeSession(
+            id: "s-pill", role: .l2Interactive, workspace: "ws-pill", state: .ready
+        )
+        sessionOverview.protocol.controls = controls
+        let overview = HostOverviewInfo(
+            workspaces: [WorkspaceOverviewInfo(id: "ws-pill", path: "/tmp", role: .l2Interactive, parent: nil)],
+            tasks: [],
+            sessions: [sessionOverview],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        )
+        app.applyOverview(overview)
+        app.selectSession("s-pill")
+
+        let window = mountTestWindow(CenterPaneView(store: app), size: size)
+        defer { window.close() }
+        for _ in 0..<4 {
+            await pumpTestWindow(window)
+        }
+
+        // SwiftUI hosts the model pill as a key-view proxy whose frame is the rendered pill bounds.
+        let root = try #require(window.contentView)
+        let pillView = try #require(findViewByClassName(containing: "KeyViewProxy", in: root))
+        let pill = pillView.convert(pillView.bounds, to: root)
+        #expect(abs(pill.height - 24) <= 0.5)
+        let permissionView = try #require(findViewByClassName(containing: "AppKitPopUpAdaptor", in: root))
+        let permission = permissionView.convert(permissionView.bounds, to: root)
+        let focusRings = collectAppKitViews(NSView.self, in: root) {
+            NSStringFromClass(type(of: $0)).contains("FocusRingView")
+        }
+        let sendView = try #require(
+            focusRings.max { $0.convert($0.bounds, to: root).maxX < $1.convert($1.bounds, to: root).maxX }
+        )
+        let send = sendView.convert(sendView.bounds, to: root)
+        let rowWidth = min(size.width - 52, ChromeMetrics.chatColumnMaxWidth)
+        let cap = ComposerControlLayout.resolve(availableWidth: rowWidth).maxModelButtonWidth
+        return ComposerPillFrames(cap: cap, pill: pill, permission: permission, send: send)
+    }
+
     @Test("Sidebar attention state and window subtitle surface awaiting user input")
     func sidebarUserInputAttentionAndWindowSubtitle() async throws {
         L10n.configure(language: "zh-Hans")

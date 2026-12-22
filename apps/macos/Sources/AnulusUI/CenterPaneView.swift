@@ -560,6 +560,39 @@ public enum ComposerControlLayout {
     }
 }
 
+/// Caps the width proposal for a single child and reports the child's fitted size, so short
+/// labels hug their content while oversized labels truncate at `maxWidth`.
+private struct MaxWidthCapLayout: Layout {
+    let maxWidth: CGFloat
+
+    private func cappedProposal(_ proposal: ProposedViewSize) -> ProposedViewSize {
+        let width: CGFloat
+        if let proposed = proposal.width, proposed.isFinite {
+            width = min(proposed, maxWidth)
+        } else {
+            width = maxWidth
+        }
+        return ProposedViewSize(width: width, height: proposal.height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        return child.sizeThatFits(cappedProposal(proposal))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        let fitted = child.sizeThatFits(
+            ProposedViewSize(width: min(bounds.width, maxWidth), height: bounds.height)
+        )
+        child.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: fitted.width, height: fitted.height)
+        )
+    }
+}
+
 // MARK: - Docked Hairline Frameless Composer
 
 private struct DockedComposerView: View {
@@ -711,57 +744,58 @@ private struct DockedComposerView: View {
         }()
 
         return HStack(spacing: 8) {
-            Button {
-                session.modelPopoverPresented.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Text(modelDisplay)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let thoughtDisplay, !thoughtDisplay.isEmpty {
-                        Text("·")
+            MaxWidthCapLayout(maxWidth: metrics.maxModelButtonWidth) {
+                Button {
+                    session.modelPopoverPresented.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(modelDisplay)
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.quaternary)
-                            .fixedSize()
-                        Text(thoughtDisplay)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
-                            .truncationMode(.tail)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .truncationMode(.middle)
+                        if let thoughtDisplay, !thoughtDisplay.isEmpty {
+                            Text("·")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.quaternary)
+                                .fixedSize()
+                            Text(thoughtDisplay)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        if hasChoices {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
                     }
-                    if hasChoices {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(
+                        Capsule()
+                            .fill(modelPillHovered && controlsEditable
+                                  ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast)
+                                  : .clear)
+                    )
+                    .contentShape(.capsule)
                 }
-                .padding(.horizontal, 7)
-                .frame(height: 24)
-                .frame(maxWidth: metrics.maxModelButtonWidth, alignment: .leading)
-                .background(
-                    Capsule()
-                        .fill(modelPillHovered && controlsEditable
-                              ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast)
-                              : .clear)
-                )
-                .contentShape(.capsule)
-            }
-            .buttonStyle(.plain)
-            .disabled(!controlsEditable)
-            .onHover { modelPillHovered = $0 }
-            .help(modelHelp)
-            .accessibilityLabel(modelHelp)
-            .accessibilityIdentifier("composer-model-pill")
-            .popover(isPresented: $session.modelPopoverPresented, arrowEdge: .top) {
-                ModelThoughtPopoverView(
-                    controls: session.controls,
-                    onSelectModel: { modelId in session.selectModel(modelId) },
-                    onSelectThoughtLevel: { levelId in session.selectThoughtLevel(levelId) }
-                )
+                .buttonStyle(.plain)
+                .disabled(!controlsEditable)
+                .onHover { modelPillHovered = $0 }
+                .help(modelHelp)
+                .accessibilityLabel(modelHelp)
+                .accessibilityIdentifier("composer-model-pill")
+                .popover(isPresented: $session.modelPopoverPresented, arrowEdge: .top) {
+                    ModelThoughtPopoverView(
+                        controls: session.controls,
+                        onSelectModel: { modelId in session.selectModel(modelId) },
+                        onSelectThoughtLevel: { levelId in session.selectThoughtLevel(levelId) }
+                    )
+                }
             }
 
             Spacer(minLength: 6)
