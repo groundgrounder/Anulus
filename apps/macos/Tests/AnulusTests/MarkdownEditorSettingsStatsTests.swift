@@ -2654,6 +2654,15 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(!statsViewSource.contains("stats.column.run_share"))
         #expect(!statsViewSource.contains("stats.role.handoff"))
         #expect(statsViewSource.contains("stats.column.token_share"))
+        #expect(!statsViewSource.contains("stats.token.cache_write"))
+        #expect(!statsViewSource.contains("case .cacheWrite"))
+        let roleShareStart = try #require(statsViewSource.range(of: "private func roleShareCard"))
+        let roleShareTail = statsViewSource[roleShareStart.lowerBound...]
+        let nextFunction = try #require(roleShareTail.dropFirst().range(of: "private func "))
+        let roleShareBody = String(roleShareTail[..<nextFunction.lowerBound])
+        #expect(roleShareBody.contains("SectorMark("))
+        #expect(!roleShareBody.contains("ProgressView"))
+        #expect(!roleShareBody.contains("stats.column.token_share"))
 
         // Mount Overview with zero handoff runs at narrow 840x560 width to verify Role Share renders cleanly.
         let zeroHandoffRuns = SnapshotRunner.makeShowcaseStatsReport().report.runs.filter {
@@ -2750,6 +2759,7 @@ struct MarkdownEditorSettingsStatsTests {
                 let overviewText = overview.map(\.text).joined(separator: " ")
                 #expect(!overviewText.contains("Run Share") && !overviewText.contains("运行占比"))
                 #expect(!overviewText.contains("Handoff") && !overviewText.contains("跨区协作"))
+                #expect(!overviewText.contains("缓存写入") && !overviewText.contains("Cache Write"))
 
                 if let evidenceDir {
                     let widthLabel = size == StatsWindowController.defaultSize ? "wide" : "narrow"
@@ -2820,6 +2830,31 @@ struct MarkdownEditorSettingsStatsTests {
                     options: .atomic
                 )
             }
+        }
+
+        if let evidenceDir {
+            let output = URL(fileURLWithPath: evidenceDir, isDirectory: true)
+            let evidenceFiles = [
+                "stats-overview-light-wide-zh@2x.png",
+                "stats-overview-dark-wide-zh@2x.png",
+                "stats-overview-light-narrow-zh@2x.png",
+                "stats-overview-light-wide-en@2x.png",
+            ]
+            for name in evidenceFiles {
+                #expect(FileManager.default.fileExists(atPath: output.appending(path: name).path))
+            }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+            process.arguments = ["-a", "256"] + evidenceFiles
+            process.currentDirectoryURL = output
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            let digestData = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+            let manifest = String(decoding: digestData, as: UTF8.self)
+            try manifest.write(to: output.appending(path: "evidence.sha256"), atomically: true, encoding: .utf8)
         }
     }
 
@@ -2918,7 +2953,8 @@ struct MarkdownEditorSettingsStatsTests {
         // 1. Empty boundaries
         let emptyTokens = StatsTokenTotalsInfo(input: "0", output: "0", cacheRead: "0", cacheWrite: "0", reasoning: "0")
         let emptyComp = StatsAnalytics.tokenComposition(from: emptyTokens)
-        #expect(emptyComp.count == 5)
+        #expect(emptyComp.count == 4)
+        #expect(emptyComp.map(\.kind) == [.input, .cacheRead, .output, .reasoning])
         #expect(emptyComp.allSatisfy { $0.tokens == 0 && $0.share == 0 })
         let emptyRoles = StatsAnalytics.roleBreakdown(from: [])
         #expect(StatsRoleKind.allCases == [.l1, .l2, .l3, .verify])
@@ -2951,18 +2987,21 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(emptyQuality.techBugReworkRate == nil)
         #expect(StatsAnalytics.efficiencyMatrix(from: emptyReport).points.isEmpty)
 
-        // 2. Token composition (5 non-overlapping slices sum to StatsFormatter.totalTokens)
+        // 2. Token composition (4 non-overlapping slices; cacheWrite folds into input and sum equals StatsFormatter.totalTokens)
         let tokens = StatsTokenTotalsInfo(input: "100", output: "100", cacheRead: "700", cacheWrite: "100", reasoning: "50")
         let comp = StatsAnalytics.tokenComposition(from: tokens)
-        #expect(comp.map(\.kind) == [.input, .cacheRead, .cacheWrite, .output, .reasoning])
+        #expect(comp.count == 4)
+        #expect(comp.map(\.kind) == [.input, .cacheRead, .output, .reasoning])
         #expect(abs(comp.reduce(0.0) { $0 + $1.tokens } - StatsFormatter.totalTokens(tokens)) < 0.0001)
+        #expect(abs(comp[0].tokens - 200.0) < 0.0001)
+        #expect(abs(comp[1].tokens - 700.0) < 0.0001)
+        #expect(abs(comp[2].tokens - 50.0) < 0.0001)
         #expect(abs(comp[3].tokens - 50.0) < 0.0001)
-        #expect(abs(comp[4].tokens - 50.0) < 0.0001)
-        #expect(abs(comp[0].share - 0.10) < 0.0001)
+        #expect(abs(comp[0].share - 0.20) < 0.0001)
         #expect(abs(comp[1].share - 0.70) < 0.0001)
-        #expect(abs(comp[2].share - 0.10) < 0.0001)
+        #expect(abs(comp[2].share - 0.05) < 0.0001)
         #expect(abs(comp[3].share - 0.05) < 0.0001)
-        #expect(abs(comp[4].share - 0.05) < 0.0001)
+        #expect(abs(comp.reduce(0.0) { $0 + $1.share } - 1.0) < 0.0001)
 
         // 3. Role share, verification outcomes, cross-year streak & night boundary (19:00-04:59 in Asia/Shanghai UTC+8)
         // Asia/Shanghai local times:
@@ -3415,6 +3454,8 @@ struct MarkdownEditorSettingsStatsTests {
         )
         let normalSlices = StatsAnalytics.tokenComposition(from: normalTotals)
         let normalSum = normalSlices.reduce(0.0) { $0 + $1.tokens }
+        #expect(normalSlices.map(\.kind) == [.input, .cacheRead, .output, .reasoning])
+        #expect(abs((normalSlices.first { $0.kind == .input }?.tokens ?? -1) - 1_600.0) < 0.0001)
         #expect(abs(normalSum - StatsFormatter.totalTokens(normalTotals)) < 0.0001)
         #expect(abs(normalSum - 7_000.0) < 0.0001)
         #expect(abs((normalSlices.first { $0.kind == .output }?.tokens ?? -1) - 250.0) < 0.0001)
@@ -3429,6 +3470,8 @@ struct MarkdownEditorSettingsStatsTests {
             reasoning: "80"
         )
         let clampedSlices = StatsAnalytics.tokenComposition(from: clampedTotals)
+        #expect(clampedSlices.map(\.kind) == [.input, .cacheRead, .output, .reasoning])
+        #expect(abs((clampedSlices.first { $0.kind == .input }?.tokens ?? -1) - 150.0) < 0.0001)
         #expect(abs((clampedSlices.first { $0.kind == .output }?.tokens ?? -1) - 0.0) < 0.0001)
         #expect(abs((clampedSlices.first { $0.kind == .reasoning }?.tokens ?? -1) - 80.0) < 0.0001)
         #expect(abs(clampedSlices.reduce(0.0) { $0 + $1.tokens } - 430.0) < 0.0001)
@@ -3473,6 +3516,7 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(showcaseQuality.techBugCount + showcaseQuality.specReworkCount == showcase.overall.verifyRework)
         #expect(showcaseQuality.techBugCount == showcase.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.techBug })
         let showcaseComposition = StatsAnalytics.tokenComposition(from: showcase.overall.tokens)
+        #expect(showcaseComposition.map(\.kind) == [.input, .cacheRead, .output, .reasoning])
         #expect(showcaseComposition.allSatisfy { $0.tokens > 0 })
         #expect(abs(showcaseComposition.reduce(0.0) { $0 + $1.tokens } - StatsFormatter.totalTokens(showcase.overall.tokens)) < 0.0001)
         #expect(showcaseComposition.reduce(0.0) { $0 + $1.tokens } == 2_733_641_000.0)

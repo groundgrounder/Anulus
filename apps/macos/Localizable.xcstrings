@@ -3143,12 +3143,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "缓存读取" } }
       }
     },
-    "stats.token.cache_write": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Cache Write" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "缓存写入" } }
-      }
-    },
     "stats.token.input": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Input" } },

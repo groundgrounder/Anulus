@@ -52,7 +52,6 @@ private extension StatsTokenKind {
         switch self {
         case .input: L10n.string("stats.token.input")
         case .cacheRead: L10n.string("stats.token.cache_read")
-        case .cacheWrite: L10n.string("stats.token.cache_write")
         case .output: L10n.string("stats.token.output")
         case .reasoning: L10n.string("stats.token.reasoning")
         }
@@ -62,7 +61,6 @@ private extension StatsTokenKind {
         switch self {
         case .input: return .accentColor
         case .cacheRead: return ChromePalette.success(dark: dark)
-        case .cacheWrite: return Color(nsColor: .systemIndigo)
         case .output: return ChromePalette.amber(dark: dark)
         case .reasoning: return Color(nsColor: .systemPurple)
         }
@@ -669,70 +667,67 @@ public struct StatsView: View {
     }
 
     private func roleShareCard(_ slices: [StatsRoleSlice]) -> some View {
-        let totalTokens = slices.reduce(0.0) { $0 + $1.tokens }
+        let nonZero = slices.filter { $0.tokens > 0 }
+        let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
+        let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
         let compact = isCompactOverview
-        let percentWidth: CGFloat = compact ? 36 : 40
+        let donutSize = tokenDonutSize
         return chartCard(title: L10n.string("stats.section.role_share")) {
-            if totalTokens <= 0 {
+            if nonZero.isEmpty {
                 emptyChartPlaceholder
             } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                        Text(L10n.string("stats.column.token_share"))
+                HStack(alignment: .center, spacing: compact ? 10 : 14) {
+                    Chart(nonZero) { slice in
+                        SectorMark(
+                            angle: .value(
+                                L10n.string("stats.column.tokens"),
+                                max(slice.tokenShare, minVisualShare)
+                            ),
+                            innerRadius: .ratio(0.62),
+                            angularInset: angularInset
+                        )
+                        .cornerRadius(2)
+                        .foregroundStyle(slice.role.color(dark: dark))
                     }
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .chartLegend(.hidden)
+                    .frame(width: donutSize, height: donutSize)
 
-                    VStack(alignment: .leading, spacing: compact ? 8 : 9) {
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(slices) { slice in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 0) {
-                                    HStack(spacing: 5) {
-                                        Circle()
-                                            .fill(slice.role.color(dark: dark))
-                                            .frame(width: 7, height: 7)
-                                        Text(slice.role.title)
-                                            .font(.system(size: compact ? 11 : 11.5, weight: .medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                            .layoutPriority(1)
-                                    }
-                                    Spacer(minLength: 6)
-                                    HStack(spacing: 3) {
-                                        Text(StatsFormatter.compactTokens(slice.tokens))
-                                            .font(.system(size: compact ? 11 : 11.5, weight: .medium))
-                                            .foregroundStyle(.primary)
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                        Text(StatsFormatter.formatPercent(slice.tokenShare))
-                                            .font(.system(size: compact ? 10.5 : 11))
-                                            .foregroundStyle(.secondary)
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                            .frame(width: percentWidth, alignment: .trailing)
-                                    }
+                            HStack(spacing: 0) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(slice.role.color(dark: dark))
+                                        .frame(width: 7, height: 7)
+                                    Text(slice.role.title)
+                                        .font(.system(size: compact ? 11 : 11.5))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .layoutPriority(1)
                                 }
-
-                                ProgressView(value: min(max(slice.tokenShare, 0), 1))
-                                    .progressViewStyle(StatsProgressStyle(
-                                        tint: slice.role.color(dark: dark),
-                                        track: ChromePalette.inputSlot(
-                                            dark: dark,
-                                            increasedContrast: increasedContrast,
-                                            reduceTransparency: reduceTransparency
-                                        )
-                                    ))
-                                    .accessibilityLabel(slice.role.title)
-                                    .accessibilityValue(StatsFormatter.formatPercent(slice.tokenShare))
+                                Spacer(minLength: 4)
+                                HStack(spacing: compact ? 4 : 6) {
+                                    Text(StatsFormatter.compactTokens(slice.tokens))
+                                        .font(.system(size: compact ? 11 : 11.5, weight: .medium))
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Text(StatsFormatter.formatPercent(slice.tokenShare))
+                                        .font(.system(size: compact ? 10.5 : 11))
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .frame(width: compact ? 36 : 40, alignment: .trailing)
+                                }
                             }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel(slice.role.title)
+                            .accessibilityValue(StatsFormatter.formatPercent(slice.tokenShare))
                             .accessibilityIdentifier("stats-role-row-\(slice.role.rawValue)")
                         }
                     }
-                    Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity)
                 }
                 .frame(minHeight: 158)
             }
