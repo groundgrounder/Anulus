@@ -25,16 +25,16 @@ Anulus organizes work into three directory tiers backed by two local state files
 - **Level 2 workspace** (`level2`): One folder per domain or project storing `plan.yaml`, briefs, and run ledgers; used for planning, dispatch, and verification review.
 - **Level 3 workspace** (`level3`): Points to an actual code repository or deliverable directory for execution and read-only verification.
 
-Any workspace can run standalone manual sessions at any time. Larger tasks use the replaceable built-in [Workflow v2](workflow/README.md) suite (`L1` / `L2` / `L3` / `VERIFY`), which supports single and parallel batch dispatch, mid-execution `gap_blocked` pauses with in-place `anulus_reply`, automatic heterogeneous verification (`auto_verify`), and one-hop cross-workspace `L2 ↔ L2` handoffs.
+Any workspace can run standalone manual sessions at any time. Larger tasks use the replaceable built-in [Workflow v2](workflow/README.md) suite (`L1` / `L2` / `L3` / `VERIFY`), which supports single and parallel batch dispatch, mid-execution `gap_blocked` pauses with in-place `anulus_reply`, automatic heterogeneous verification (`auto_verify`), and one-hop cross-workspace `L2 ↔ L2` handoffs. Automatic verification is enabled by default and can be skipped via Settings or `skip_auto_verify` in `config.toml` while keeping explicit manual `VERIFY` dispatches; configuration edits hot-reload in place without interrupting running sessions.
 
-The host enforces directory read/write locks, a global clean-worktree gate (`ERR_DIRTY_WORKTREE`), dual read-only checks (engine sandbox plus host path and Git state checks), monotonic brief versions, and cycle/retry circuit breakers; `L2_HANDOFF` write dispatches automatically create a sibling `git worktree`. See [process.md](workflow/process.md) for the role-flow diagram and [protocol.md](workflow/protocol.md) for the full schema, state derivation, and error codes.
+The host enforces directory read/write locks, a global clean-worktree gate (`ERR_DIRTY_WORKTREE`), dual read-only checks (engine sandbox plus host path and Git state checks), monotonic brief versions, and cycle/retry circuit breakers; `L2_HANDOFF` write dispatches automatically create a sibling `git worktree` for Git repositories, use directory write locks for non-Git directories, and can complete lightweight non-code handoffs directly. See [process.md](workflow/process.md) for the role-flow diagram and [protocol.md](workflow/protocol.md) for the full schema, state derivation, and error codes.
 
 ## Workbench
 
 Native clients run on macOS 26.0+ (AppKit / SwiftUI) and Linux (GTK4 / libadwaita) with no WebView:
 
-- **Workspace navigation**: Tiered workspace tree, active and historical sessions, parallel batch progress, and live awaiting-approval indicators.
-- **Structured conversation**: Streaming Markdown, syntax-highlighted code blocks, 22 native Rust Mermaid diagram kinds (`anulus-diagram`), collapsible thought and tool traces, built-in subagent cards, live step checklists, inline tool approvals, live model/thought-level switching, and cold session resume.
+- **Workspace navigation**: Tiered workspace tree, active and historical sessions, active child session badges, parallel batch progress, and live awaiting-approval indicators.
+- **Structured conversation**: Streaming Markdown, syntax-highlighted code blocks, 22 native Rust Mermaid diagram kinds (`anulus-diagram`), collapsible thought and tool traces, built-in subagent cards, live step checklists, inline tool approvals, native interactive question forms (single-select, multi-select, free text, and masked secret inputs that are never skipped by auto-approve mode), live model/thought-level switching, and cold session resume.
 - **File inspector**: Directory tree with lazy expansion, Markdown and image previews, syntax-highlighted source viewing and editing, external editor launch, and file manager reveal.
 - **Background retention**: Closing the window hides Anulus to the macOS menu bar or Linux system tray so active sessions continue running.
 
@@ -44,7 +44,7 @@ Anulus connects to local ACP tools and native Codex `app-server` CLIs, with 13 b
 
 In `config.toml`, only two fallback routes are required by the protocol: `general` (default execution) and `verify` (default verification). Additional routes such as `fast`, `code`, `analysis`, `writing`, or custom names can be added, renamed, or removed freely, with optional `[profile_descriptions]` surfaced to `L2` inside `anulus_status`.
 
-Verification routing skips candidates from the executor's model family whenever a known heterogeneous candidate is configured, falling back to a different tool when model families are unknown. Available models and thought levels are cached passively from live sessions and can also be probed explicitly on demand. Optional process-local proxy rules match by tool (`engines`), model family (`model_families`), or model prefix (`models`).
+Verification routing skips candidates from the executor's model family whenever a known heterogeneous candidate is configured, falling back to another tool when model families are unknown. Available models and thought levels are cached passively from live sessions and can also be probed explicitly on demand. Optional process-local proxy rules match by tool (`engines`), model family (`model_families`), or model prefix (`models`).
 
 ## Statistics
 
@@ -62,7 +62,7 @@ The standalone Statistics window provides five modules: Overview, Usage, Quality
 
 ## CLI
 
-The `anulus` binary exposes five public subcommands, and `anulus run` reuses the same host runtime, dispatch flow, approvals, verification, and receipt protocol as the desktop app:
+The `anulus` binary exposes five public subcommands, and `anulus run` reuses the same host runtime, dispatch flow, approvals, interactive questions, verification, and receipt protocol as the desktop app:
 
 | Command | Purpose |
 | --- | --- |
@@ -100,9 +100,11 @@ nix run github:groundgrounder/Anulus
 nix profile add github:groundgrounder/Anulus
 ```
 
-Create an empty folder and set it as the level 1 workspace (either through the Settings UI or a minimal `config.toml` containing only `[level1]`), then start a standalone session in any workspace. To learn the built-in workflow or set up a first project, open a session in the **level 1 workspace** and ask the agent to explain usage from the bundled specs or initialize a level 2 project directory and `plan.yaml`.
+### Configuration
 
-Save a minimal `config.toml` (for full options including `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]`, and `[proxy]`, see [example.toml](crates/anulus-core/src/config/example.toml)):
+Create an empty folder and set it as the level 1 workspace via the Settings UI or a minimal `config.toml` containing only `[level1]`, then start a standalone session in any workspace. To learn the built-in workflow or set up a first project, open a session in the **level 1 workspace** and ask the agent to explain usage from the bundled specs or initialize a level 2 project directory and `plan.yaml`.
+
+Save a minimal `config.toml`. For full options including `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]`, and `[proxy]`, see [example.toml](crates/anulus-core/src/config/example.toml):
 
 ```toml
 home_mode = "native"

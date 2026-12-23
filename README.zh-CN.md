@@ -8,7 +8,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-zh-dark.png">
-    <img src="docs/images/workspace-zh-light.png" alt="Anulus 主工作台实机图，展示三级工作区树、带行内审批与原生 Mermaid 图表的流式对话，以及文件树" width="100%">
+    <img src="docs/images/workspace-zh-light.png" alt="Anulus 主工作台，展示三级工作区树、带行内审批与原生 Mermaid 图表的流式对话，以及文件树" width="100%">
   </picture>
 </p>
 <p align="center"><sub>演示工作区：三栏原生工作台、结构化流式对话和原生 Mermaid 图表渲染。</sub></p>
@@ -25,16 +25,16 @@ Anulus 将工作划分为三层工作区，并维护两份本地状态文件：`
 - **二级工作区**（`level2`）：按领域或项目建立，存放 `plan.yaml`、任务书和运行账本，用于方案讨论、派发和验收。
 - **三级工作区**（`level3`）：指向实际代码仓库或成品目录，供执行和只读验收使用。
 
-任意工作区都可以随时开启手动单会话。复杂任务使用内置可替换的 [Workflow v2](workflow/README.md) 套件（`L1` / `L2` / `L3` / `VERIFY`），支持单发和并行批派发、执行中途 `gap_blocked` 暂停及 `anulus_reply` 原位回复、自动独立异构验收（`auto_verify`），以及跨工作区单跳 `L2 ↔ L2` 交接。
+任意工作区都可以随时开启手动单会话。复杂任务使用内置可替换的 [Workflow v2](workflow/README.md) 套件（`L1` / `L2` / `L3` / `VERIFY`），支持单发和并行批派发、执行中途 `gap_blocked` 暂停及 `anulus_reply` 原位回复、自动独立异构验收（`auto_verify`），以及跨工作区单跳 `L2 ↔ L2` 交接。自动独立验收默认开启，可在设置或 `config.toml` 中开启 `skip_auto_verify` 按需跳过，并保留显式手动派发 `VERIFY`；配置修改后支持就地热重载，不中断运行中会话。
 
-宿主强制执行目录读写锁、全局脏工作树门禁（`ERR_DIRTY_WORKTREE`）、只读双重约束（工具沙盒加宿主路径和 Git 状态校验）、任务书版本单调递增，以及环路和重试熔断；`L2_HANDOFF` 写派发会自动创建同级 `git worktree`。角色流转图见 [process.md](workflow/process.md)，完整契约、状态派生和错误码见 [protocol.md](workflow/protocol.md)。
+宿主强制执行目录读写锁、全局脏工作树门禁（`ERR_DIRTY_WORKTREE`）、只读双重约束（工具沙盒加宿主路径和 Git 状态校验）、任务书版本单调递增，以及环路和重试熔断；`L2_HANDOFF` 写派发对 Git 仓库自动创建同级 `git worktree`，对非 Git 目录改用目录写锁，并支持非代码轻量交接直接办结。角色流转图见 [process.md](workflow/process.md)，完整契约、状态派生和错误码见 [protocol.md](workflow/protocol.md)。
 
 ## 工作台
 
 macOS 26.0+（AppKit / SwiftUI）和 Linux（GTK4 / libadwaita）均提供原生客户端，无 WebView：
 
-- **工作区导航**：呈现三层工作区树、活跃会话、历史会话、并行批进度和待确认状态灯。
-- **结构化对话**：流式渲染 Markdown、语法高亮代码块、22 类原生 Rust Mermaid 图表（`anulus-diagram`）、可折叠思考和工具轨迹、内置子代理卡片、实时步骤清单、行内审批、模型和思考档位切换，以及冷恢复。
+- **工作区导航**：呈现三层工作区树、活跃会话、历史会话、活跃子会话计数、并行批进度和待确认状态灯。
+- **结构化对话**：流式渲染 Markdown、语法高亮代码块、22 类原生 Rust Mermaid 图表（`anulus-diagram`）、可折叠思考和工具轨迹、内置子代理卡片、实时步骤清单、行内审批、原生交互提问表单（单选、多选、自由输入与密码掩码，不受自动放行模式跳过）、模型和思考档位切换，以及冷恢复。
 - **文件预览**：提供延迟展开的目录树、Markdown 和图片预览、语法高亮源码阅读/编辑，并支持外部编辑器打开和文件管理器定位。
 - **后台留存**：关闭主窗口后隐藏到 macOS 菜单栏或 Linux 系统托盘，活跃会话继续在后台运行。
 
@@ -62,7 +62,7 @@ Anulus 接入本机 ACP 工具和原生 Codex `app-server`，内置 13 项主流
 
 ## 命令行
 
-`anulus` 二进制提供 5 个公开子命令；`anulus run` 与桌面端复用同一套宿主运行时、派发、审批、验收和回执协议：
+`anulus` 二进制提供 5 个公开子命令；`anulus run` 与桌面端复用同一套宿主运行时、派发、审批、交互提问、验收和回执协议：
 
 | 命令 | 用途 |
 | --- | --- |
@@ -99,6 +99,8 @@ xattr -dr com.apple.quarantine /Applications/Anulus.app
 nix run github:groundgrounder/Anulus
 nix profile add github:groundgrounder/Anulus
 ```
+
+### 配置
 
 新建一个空文件夹设为一级工作区（通过图形设置页或仅含 `[level1]` 的最小 `config.toml` 均可启动），随后在任意工作区都可以直接新建单会话使用。如需了解内置工作流或搭建第一个项目，在**一级工作区**新建一个会话，直接让 Agent 结合随包内置的规范说明用法，或协助初始化二级项目目录和 `plan.yaml`。
 
