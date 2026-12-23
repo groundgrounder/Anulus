@@ -93,10 +93,14 @@ MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压�
   - 调用 `anulus_handoff(target_workspace, handoff_path, kind, summary)` 交付目标工作区，可通过 `anulus_status` 查询自己发起的出站 Handoff 进展，等待目标 `L2_HANDOFF` 评估派修完毕后原路回执 `delivered`（或拒单 `escalated`）；撞排期或需跨线取舍时记入 `open_questions` 交一级/用户统筹。
 - **受理跨区 Handoff（`ANULUS_ROLE=L2_HANDOFF`）**：
   - 读取只读环境变量 `ANULUS_HANDOFF_PATH`、`ANULUS_HANDOFF_KIND`、`ANULUS_HANDOFF_ORIGIN` 与 `ANULUS_JOB_ID`，**严禁改写发起方的现象报告原件**，独立评估归属、排期与范围：
-    - 确认属本区管辖、不撞主排期且未命中第 3 节停顿判断准则 → 在本区 `prompts/` 落盘精简任务书，调 `anulus_dispatch(role="L3", access_mode="write", auto_verify=true, ...)` 派本线 L3 修复（传入本区干净 `level3` 主仓路径时，宿主自动在同级目录创建 `<repo>-handoff-<slug>` 隔离 worktree 与 `handoff/<slug>` 分支并在回执返回实际 `execution_cwd` 与 `worktree_branch`；若遇返工 `v2`，直接复用该干净 linked worktree 路径即可）。
+    - 确认属本区管辖、不撞主排期且未命中第 3 节停顿判断准则时，按任务形态选择两条合法办理路径之一：
+      1. **轻量直办路径（本区 L2 轻量文档、简报或制作单交付）**：直接在本区 L2 目录落盘并自验，可按需调 `anulus_record_event(event="light_done")` 记账（`L2_HANDOFF` 仅限 `light_done`，严禁提交 `human_signed_off` 或 `manual_override`），再调 `anulus_report_outcome(job_id=ANULUS_JOB_ID, status="delivered", reason_code="ok", report_path=..., artifact_version=..., summary=...)` 原路交付（宿主对 `L2_HANDOFF` 回传的 `report_path` 仅执行只读校验，不改写交付件正文）。
+      2. **L3 派发路径（需改代码仓或执行 L3 重任务）**：在本区 `prompts/` 落盘精简任务书，调 `anulus_dispatch(role="L3", access_mode="write", auto_verify=true, ...)` 派本线 L3 执行：
+         - 传入本区干净 Git `level3` 主仓（单仓根或容器内子仓）路径时，宿主自动在同级目录创建 `<repo>-handoff-<slug>` 隔离 worktree 与 `handoff/<slug>` 分支并在回执返回实际 `execution_cwd` 与 `worktree_branch`（返工 `v2` 直接复用该干净 linked worktree）；
+         - 传入纯非 Git `level3` 目录（路径向上至 `level3` 根含两端均无 `.git` 标记）时，宿主不创建 worktree，直接由目录互斥写锁保护执行（含损坏或越界 `.git` 标记仍返 `ERR_DIRTY_WORKTREE`）；
+         - `VERIFY` 通过后，保留隔离 worktree 与修复分支待负责人/用户审阅合流（**严禁自动合入 `main` 或自动删除含提交的 worktree/分支**），立即调 `anulus_report_outcome(job_id=ANULUS_JOB_ID, status="delivered", reason_code="ok", report_path=..., artifact_version=..., summary=...)` 原路回执发起方完成闭环。
     - 受后台无人值守防失控护栏约束：单任务返工与 `gap_blocked` 热答复上限为 `handoff_retry_limit`（默认 `2`），单次 Handoff 会话总 `L3` 写派发上限为 `handoff_retry_limit + 1`（默认 `3`）。
     - 遇 `ERR_DIRTY_WORKTREE` 等可核查环境问题时，先核查目录与工作树状态，必要时改用合法的干净隔离 worktree 重试一次（仍在 `handoff_retry_limit` 与总 `L3` 写派发上限内）。
-    - `VERIFY` 通过后，保留隔离 worktree 与修复分支待负责人/用户审阅合流（**严禁自动合入 `main` 或自动删除含提交的 worktree/分支**），立即调 `anulus_report_outcome(job_id=ANULUS_JOB_ID, status="delivered", reason_code="ok", report_path=..., artifact_version=..., summary=...)` 原路回执发起方完成闭环。
     - 仅在撞排期、不属于本区、触达硬边界（含 `ERR_RETRY_LIMIT`、`ERR_CYCLE_DETECTED`、`ERR_MAX_DEPTH`、`ERR_UNAUTHORIZED`、`ERR_ROLE_FORBIDDEN` 等）或重试后仍无解时，调 `anulus_report_outcome(job_id=ANULUS_JOB_ID, status="escalated", reason_code=..., summary=...)` 说明原因退回，不在无人后台无限空转。
   - **严禁调用 `anulus_handoff` 二次转包给第三个 L2（最多 1 跳）**。
 

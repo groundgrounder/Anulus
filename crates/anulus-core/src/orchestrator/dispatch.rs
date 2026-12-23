@@ -882,6 +882,7 @@ fn prepare_checkout(
     if caller == Role::L2Handoff {
         match git::plan_handoff_write(path_env, &job.cwd, root)? {
             git::WorktreePlan::ReuseLinked { branch } => prepared.branch = branch,
+            git::WorktreePlan::DirectNonGit => {}
             git::WorktreePlan::CreateIsolated { repo_root, subdir } if start => {
                 prepared.created = Some(git::create_isolated_worktree(
                     path_env, &repo_root, &subdir, &job.task,

@@ -145,7 +145,7 @@ fn all_tool_permissions_match_the_wire_contract() {
         ),
         (
             Role::L2Handoff,
-            [true, true, false, false, true, true, false],
+            [true, true, true, false, true, true, false],
         ),
         (Role::L3, [false, false, false, false, true, true, false]),
         (

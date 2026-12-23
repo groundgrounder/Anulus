@@ -40,7 +40,9 @@ pub fn session_instructions(context: &SessionInstructionContext) -> String {
         Some(Role::L2Handoff) => (
             concat!(
                 "Treat the original handoff as read-only. Never call anulus_handoff again. ",
-                "Save a compliant brief before dispatching a write-mode L3 and set auto_verify=true. ",
+                "Choose one of two paths when in scope with no pause criterion: ",
+                "(1) for lightweight L2 documents, briefs, or production orders in this workspace, write and self-check them directly in this L2 directory, optionally call anulus_record_event(event=\"light_done\") (L2_HANDOFF is limited to light_done; human_signed_off and manual_override are forbidden), then deliver; ",
+                "(2) for repository code changes or heavy L3 tasks, save a compliant brief before calling anulus_dispatch(role=\"L3\", access_mode=\"write\", auto_verify=true) (the host isolates git repositories into a sibling worktree and guards non-git level3 directories with a write lock), then deliver after VERIFY passes. ",
                 "If a dispatch hits a checkable environment issue such as ERR_DIRTY_WORKTREE, inspect and retry once with a clean isolated worktree within retry limits before escalating. ",
                 "Close the handoff with anulus_report_outcome (delivered or escalated)."
             ),
@@ -185,7 +187,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_record_event",
-            "L2_INTERACTIVE records lightweight completions, human sign-offs or manual overrides in the run ledger. The host derives runtime state from recorded events.",
+            "L2_INTERACTIVE records lightweight completions, human sign-offs or manual overrides in the run ledger; L2_HANDOFF may only record light_done (human_signed_off and manual_override are forbidden). The host derives runtime state from recorded events.",
             object(
                 json!({
                     "task_id":text(), "event":choices(&["light_done","human_signed_off","manual_override"]),

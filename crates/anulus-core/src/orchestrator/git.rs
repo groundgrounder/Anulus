@@ -25,6 +25,8 @@ pub(super) enum WorktreePlan {
     ReuseLinked { branch: Option<String> },
     /// Handoff targeting the main registered level3 repository: create a sibling worktree on start.
     CreateIsolated { repo_root: PathBuf, subdir: PathBuf },
+    /// Handoff targeting a pure non-Git level3 directory guarded by directory write locks.
+    DirectNonGit,
 }
 
 pub(super) struct GitReadOnlySnapshot {
@@ -398,10 +400,15 @@ pub(super) fn plan_handoff_write(
     }
 
     let Some(toplevel) = worktree_toplevel(path_env, &cwd_canonical)? else {
-        return Err(dirty(format!(
-            "L2_HANDOFF write dispatch requires a clean git repository at {}",
-            cwd_canonical.display()
-        )));
+        if !cwd_canonical.starts_with(&project_canonical)
+            || has_git_marker_between(&cwd_canonical, &project_canonical)
+        {
+            return Err(dirty(format!(
+                "L2_HANDOFF write dispatch target {} is outside the level3 workspace or has an invalid .git marker",
+                cwd_canonical.display()
+            )));
+        }
+        return Ok(WorktreePlan::DirectNonGit);
     };
     if !toplevel.starts_with(&project_canonical) {
         return Err(dirty(format!(
@@ -437,6 +444,24 @@ pub(super) fn plan_handoff_write(
         repo_root: toplevel,
         subdir,
     })
+}
+
+fn has_git_marker_between(cwd: &Path, project_root: &Path) -> bool {
+    let mut current = cwd;
+    loop {
+        match fs::symlink_metadata(current.join(".git")) {
+            Ok(_) => return true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+        if current == project_root {
+            return false;
+        }
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
 }
 
 /// Create a sibling linked worktree (`<repo>-handoff-<slug>`) and branch (`handoff/<slug>`).

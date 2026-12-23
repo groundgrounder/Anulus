@@ -86,7 +86,7 @@ impl State {
         if let (Some(report), Some(artifact)) = (&result.report, &result.artifact)
             && (job.role != Role::L2Handoff || !artifact.trim().is_empty())
         {
-            if job.read_only_snapshot.is_some() {
+            if job.read_only_snapshot.is_some() || job.role == Role::L2Handoff {
                 crate::ledger::validate_report_artifact(artifact).map_err(HostError::operation)?;
                 fs::read_to_string(report).map_err(HostError::operation)?;
             } else {
@@ -765,6 +765,9 @@ impl State {
 
     pub(super) fn record(&mut self, identity: &Identity, request: Record) -> Result<Value> {
         let workspace = self.governance(identity)?.to_owned();
+        if identity.role == Role::L2Handoff && request.event != EventKind::LightDone {
+            return Err(denied("L2_HANDOFF may only record light_done events"));
+        }
         self.record_manual(
             &workspace,
             identity.role,

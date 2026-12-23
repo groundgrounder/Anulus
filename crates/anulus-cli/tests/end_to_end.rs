@@ -1064,7 +1064,11 @@ fn mcp_initialize_exposes_role_contracts_without_credentials() {
                 "handoff_path: handoff.md",
                 "original handoff as read-only",
                 "Never call anulus_handoff again",
+                "lightweight L2 documents, briefs, or production orders",
+                "anulus_record_event(event=\"light_done\")",
+                "L2_HANDOFF is limited to light_done",
                 "auto_verify=true",
+                "guards non-git level3 directories with a write lock",
                 "ERR_DIRTY_WORKTREE",
                 "clean isolated worktree",
                 "anulus_report_outcome (delivered or escalated)",
@@ -1192,7 +1196,7 @@ fn mcp_tools_list_retains_six_tools_and_describes_their_contracts() {
         (
             "anulus_record_event",
             &[],
-            "human sign-offs",
+            "L2_HANDOFF may only record light_done",
             &["task_id", "event"],
         ),
         ("anulus_status", &[], "caller.skill_path", &[]),
@@ -2689,7 +2693,8 @@ fn a4_global_dirty_worktree_gate_and_clean_or_readonly_allowances() {
     fixture.key(&clean_ho_session, "DELIVER");
     fixture.wait_for_handoff_receipt(&handoff_session, "task=FIX-01");
 
-    // 5. Non-Git directory: L2_INTERACTIVE write allowed, L2_HANDOFF write rejected with ERR_DIRTY_WORKTREE.
+    // 5. Non-Git level3 directory: both L2_INTERACTIVE and L2_HANDOFF write dispatches succeed
+    // without creating a worktree, protected by directory write locks and handoff retry caps.
     let plain_dir = fixture.root().join("plain");
     let plain_interactive = fixture.target(
         "anulus_dispatch",
@@ -2709,6 +2714,7 @@ fn a4_global_dirty_worktree_gate_and_clean_or_readonly_allowances() {
     fixture.key(&plain_session, "DELIVER");
     fixture.wait_for(&fixture.target_l2, "task=PLAIN");
 
+    let plain_canonical = plain_dir.canonicalize().unwrap();
     let plain_handoff = call(
         &handoff_cred,
         "anulus_dispatch",
@@ -2722,7 +2728,34 @@ fn a4_global_dirty_worktree_gate_and_clean_or_readonly_allowances() {
             "auto_verify": false
         }),
     );
-    assert_eq!(plain_handoff["error_code"], "ERR_DIRTY_WORKTREE");
+    assert_eq!(plain_handoff["ok"], true, "{plain_handoff}");
+    assert_eq!(plain_handoff["worktree_branch"], Value::Null);
+    assert_eq!(
+        PathBuf::from(plain_handoff["execution_cwd"].as_str().unwrap()),
+        plain_canonical
+    );
+    assert!(sibling_worktrees(&plain_dir).is_empty());
+    let plain_ho_session = plain_handoff["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&plain_ho_session, "MOCK INPUT [ANULUS START]");
+
+    // Exclusive directory write lock blocks a concurrent write dispatch to the same non-Git directory.
+    let locked_plain = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "W2",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": plain_dir,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(locked_plain["error_code"], "ERR_WORKSPACE_LOCKED");
+
+    fixture.key(&plain_ho_session, "DELIVER");
+    fixture.wait_for_handoff_receipt(&handoff_session, "task=W1");
 
     // 6. Unborn Git repo (no HEAD commit): L2_HANDOFF write rejected with ERR_DIRTY_WORKTREE.
     let unborn_handoff = call(
@@ -2739,4 +2772,181 @@ fn a4_global_dirty_worktree_gate_and_clean_or_readonly_allowances() {
         }),
     );
     assert_eq!(unborn_handoff["error_code"], "ERR_DIRTY_WORKTREE");
+
+    // Non-Git write dispatches still count toward handoff_retry_limit + 1 (FIX-01 + W1 + W2 = 3; W3 hits limit).
+    let plain_handoff_2 = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "W2",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": plain_dir,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(plain_handoff_2["ok"], true, "{plain_handoff_2}");
+    let plain_ho_session_2 = plain_handoff_2["session_id"].as_str().unwrap().to_owned();
+    fixture.wait_for(&plain_ho_session_2, "MOCK INPUT [ANULUS START]");
+    fixture.key(&plain_ho_session_2, "DELIVER");
+    fixture.wait_for_handoff_receipt(&handoff_session, "task=W2");
+
+    let plain_handoff_3 = call(
+        &handoff_cred,
+        "anulus_dispatch",
+        json!({
+            "role": "L3",
+            "task_id": "W3",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": plain_dir,
+            "access_mode": "write",
+            "auto_verify": false
+        }),
+    );
+    assert_eq!(plain_handoff_3["error_code"], "ERR_RETRY_LIMIT");
+}
+
+#[test]
+fn l2_handoff_lightweight_doc_direct_delivery_and_event_guardrails() {
+    let fixture = HandoffFixture::new(false, 2);
+    let origin_handoff_file = fixture
+        .root()
+        .join("origin/handoffs/2026-12-14-to-target-bug.md");
+    let origin_before = fs::read(&origin_handoff_file).unwrap();
+
+    let handoff = fixture.origin(
+        "anulus_handoff",
+        json!({
+            "target_workspace": "target",
+            "handoff_path": "handoffs/2026-12-14-to-target-bug.md",
+            "kind": "delivery_request",
+            "summary": "issue a lightweight production brief in target L2"
+        }),
+    );
+    assert_eq!(handoff["ok"], true, "{handoff}");
+    let handoff_job = handoff["job_id"].as_str().unwrap().to_owned();
+    let handoff_session = handoff["session_id"].as_str().unwrap().to_owned();
+    let handoff_cred = fixture.credentials(&handoff_session);
+    fixture.wait_for(&handoff_session, "MOCK INPUT [ANULUS START]");
+
+    // L2_HANDOFF writes the lightweight delivery doc directly in the target L2 directory.
+    let target_handoffs = fixture.root().join("target/handoffs");
+    fs::create_dir_all(&target_handoffs).unwrap();
+    let delivery_rel = "handoffs/2026-12-23-to-origin-brief.md";
+    let delivery_file = fixture.root().join("target").join(delivery_rel);
+    let delivery_body = "# Lightweight Production Brief\n\nApproved schedule and deliverables.\n";
+    fs::write(&delivery_file, delivery_body).unwrap();
+
+    // L2_HANDOFF cannot forge human_signed_off or manual_override events.
+    for forbidden in ["human_signed_off", "manual_override"] {
+        let denied = call(
+            &handoff_cred,
+            "anulus_record_event",
+            json!({
+                "task_id": "DOC-01",
+                "event": forbidden,
+                "report_path": delivery_rel,
+                "artifact_version": "v2",
+                "summary": "must be denied"
+            }),
+        );
+        assert_eq!(
+            denied["error_code"], "ERR_ROLE_FORBIDDEN",
+            "{forbidden}: {denied}"
+        );
+    }
+
+    // L2_HANDOFF may record light_done in the target ledger.
+    let light = call(
+        &handoff_cred,
+        "anulus_record_event",
+        json!({
+            "task_id": "DOC-01",
+            "event": "light_done",
+            "report_path": delivery_rel,
+            "artifact_version": "v2",
+            "summary": "lightweight brief drafted and checked"
+        }),
+    );
+    assert_eq!(light["ok"], true, "{light}");
+
+    // Deliver referencing the target L2 doc with artifact_version: must NOT rewrite file body.
+    let delivered = call(
+        &handoff_cred,
+        "anulus_report_outcome",
+        json!({
+            "job_id": handoff_job,
+            "status": "delivered",
+            "reason_code": "ok",
+            "report_path": delivery_rel,
+            "artifact_version": "v2",
+            "summary": "production brief delivered directly"
+        }),
+    );
+    assert_eq!(delivered["ok"], true, "{delivered}");
+    fixture.key(&handoff_session, "FINISH");
+
+    fixture.wait_for(&fixture.origin_l2, "[ANULUS OUTCOME]");
+    let origin_out = fixture.transcript(&fixture.origin_l2);
+    assert_eq!(origin_out.matches("[ANULUS OUTCOME]").count(), 1);
+    assert!(origin_out.contains("role=L2_HANDOFF"));
+    assert!(origin_out.contains("status=delivered"));
+    assert!(origin_out.contains("artifact=\"v2\""));
+    assert!(origin_out.contains(delivery_rel));
+
+    // Both origin handoff and target delivery doc remain byte-for-byte intact.
+    assert_eq!(fs::read(&origin_handoff_file).unwrap(), origin_before);
+    assert_eq!(fs::read_to_string(&delivery_file).unwrap(), delivery_body);
+    assert!(
+        !fs::read_to_string(&delivery_file)
+            .unwrap()
+            .contains("> HO-")
+    );
+
+    // Target ledger contains handoff_started, light_done, and handoff_delivered with accurate role/counts.
+    let events: Vec<Value> = fixture
+        .target_ledger()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|row| row["event"] == "handoff_started" && row["job_id"] == handoff_job)
+    );
+    assert!(events.iter().any(|row| {
+        row["event"] == "light_done"
+            && row["task_id"] == "DOC-01"
+            && row["role"] == "L2_HANDOFF"
+            && row["report_path"] == delivery_rel
+            && row["artifact_version"] == "v2"
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|row| row["event"] == "handoff_delivered" && row["job_id"] == handoff_job)
+    );
+    assert!(!events.iter().any(|row| {
+        matches!(
+            row["event"].as_str(),
+            Some("human_signed_off" | "manual_override")
+        )
+    }));
+
+    let stats_output = Command::new(BIN)
+        .args([
+            "stats",
+            fixture.config.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(stats_output.status.success());
+    let stats: Value = serde_json::from_slice(&stats_output.stdout).unwrap();
+    assert_eq!(stats["overall"]["total_runs"], 1, "{stats}");
 }

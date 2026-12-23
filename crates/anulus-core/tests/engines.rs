@@ -83,6 +83,11 @@ fn build_session_prompt_formats_l3_verify_and_handoff_without_leaking_secrets() 
             .starts_with("[ANULUS START] role=L2_HANDOFF job=job-42 origin=origin kind=bug_report")
     );
     assert!(handoff.contains("ANULUS_HANDOFF_PATH"));
+    assert!(handoff.contains("lightweight L2 documents, briefs, or production orders"));
+    assert!(handoff.contains("anulus_record_event(event=\"light_done\")"));
+    assert!(handoff.contains("L2_HANDOFF is limited to light_done"));
+    assert!(handoff.contains("non-git level3 directories with an exclusive write lock"));
+    assert!(handoff.contains("status=\"escalated\""));
     assert!(handoff.contains("Never call anulus_handoff."));
     assert!(!handoff.contains("super-secret-token"));
     assert_eq!(

@@ -2529,9 +2529,24 @@ verify_standard = [{{ engine = "verifier" }}]
             }
         );
 
-        // 3. Non-git directory inside container is rejected with ERR_DIRTY_WORKTREE.
-        let plain_err = git::plan_handoff_write(None, &plain_dir, &container).unwrap_err();
-        assert_eq!(plain_err.response()["error_code"], "ERR_DIRTY_WORKTREE");
+        // 3. Pure non-git directory inside container uses DirectNonGit; corrupt .git markers stay rejected.
+        assert_eq!(
+            git::plan_handoff_write(None, &plain_dir, &container).unwrap(),
+            git::WorktreePlan::DirectNonGit
+        );
+        let corrupt_git = container.join("corrupt-git");
+        let corrupt_sub = corrupt_git.join("nested");
+        fs::create_dir_all(&corrupt_sub).unwrap();
+        fs::write(
+            corrupt_git.join(".git"),
+            "gitdir: /nonexistent/anulus-corrupt-git\n",
+        )
+        .unwrap();
+        for candidate in [&corrupt_git, &corrupt_sub] {
+            let err = git::plan_handoff_write(None, candidate, &container).unwrap_err();
+            assert_eq!(err.response()["error_code"], "ERR_DIRTY_WORKTREE");
+            assert!(err.to_string().contains("invalid .git marker"));
+        }
 
         // 4. Embedded linked worktree pointing to outside-repo is NOT trusted and is rejected.
         assert!(!git::linked_worktree(&escaped_wt, &container));

@@ -68,7 +68,7 @@ pub fn check_permission(role: Role, tool: Tool) -> Result<(), GuardrailError> {
         Role::L2Interactive => !matches!(tool, AnulusReportOutcome),
         Role::L2Handoff => matches!(
             tool,
-            AnulusDispatch | AnulusReply | AnulusReportOutcome | AnulusStatus
+            AnulusDispatch | AnulusReply | AnulusRecordEvent | AnulusReportOutcome | AnulusStatus
         ),
         Role::L3 | Role::Verify => matches!(tool, AnulusReportOutcome | AnulusStatus),
     };

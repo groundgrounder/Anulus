@@ -47,7 +47,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 |---|---|---|---|---|---|---|---|
 | `L1` | **拒绝** | **拒绝** | **拒绝** | **拒绝** | **拒绝** | 允许（全局只读，含活跃作业与锁占用） | 拒绝 |
 | `L2_INTERACTIVE` | 允许（本线单发/并行复数 `L3`、`VERIFY`） | 允许（本线挂起 L3） | 允许（本线轻量/签收） | 允许（他区 `L2_HANDOFF`） | 不适用 | 允许（含己方出站 Handoff） | 允许（本工作区） |
-| `L2_HANDOFF` | 允许（本线，强制双轨 worktree + 返工与总写派发轮次护栏） | 允许（开工前或执行中途缺口，受轮次护栏约束） | 拒绝 | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 | 拒绝 |
+| `L2_HANDOFF` | 允许（本线，Git 仓双轨强制 worktree、非 Git `level3` 写锁保护 + 返工与总写派发轮次护栏） | 允许（开工前或执行中途缺口，受轮次护栏约束） | 允许（**仅限 `light_done`**；拒绝 `human_signed_off` / `manual_override`） | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 | 拒绝 |
 | `L3` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） | 拒绝 |
 | `VERIFY` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） | 拒绝 |
 
@@ -181,11 +181,12 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 - `stack_override` 可为候选指定 `thought_level`。ACP 会在引擎提供对应档位时应用该值，Codex 会将其作为 `turn/start` 的 `effort`。
 - `access_mode`：默认 `write`（`VERIFY` 强制 `read_only`）。**读写分离锁**：同一执行目录允许多个 `read_only` 作业共享读锁并行（如双盲全量测试、多模型盲审）；`write` 作业独占目标目录写锁，并发写任务须分配各自独立的 `git worktree` 或目录。
 - **全局写派发脏工作树门禁（`ERR_DIRTY_WORKTREE`）**：对任意角色发起的 `access_mode="write"` 派发，若目标 `execution_cwd` 位于 Git 工作树内且 `git status --porcelain=v1 --untracked-files=normal` 非空（存在未提交的跟踪修改、暂存修改或未忽略新文件），宿主一律拦截并返回 `ERR_DIRTY_WORKTREE`；`read_only`（含 `VERIFY`）与非 Git 目录不拦。
-- **`L2_HANDOFF` 双轨强制 `git worktree` 隔离与总写派发上限**：`level3` 支持单个独立 Git 仓库根目录，也支持包含多个独立 Git 子仓的容器根目录（容器内按 `execution_cwd` 所在子仓根执行隔离，严禁借父仓子目录或外部 linked worktree 逃逸出 `level3`）。`L2_HANDOFF` 发起 `access_mode="write"` 派发时绝不允许直接在主仓目录施工：
-  1. **轨道 1（自动隔离）**：传入已注册 `level3` 单仓根或容器内子仓路径（非 linked worktree）时，宿主校验所在子仓根为干净 Git 仓且存在有效 `HEAD`（脏、非 Git、无 `HEAD` 或指向外部父仓子目录均返回 `ERR_DIRTY_WORKTREE`），在启动作业时自动于该子仓同级目录创建 `<repo>-handoff-<slug>` 与独立分支 `handoff/<slug>`，映射子目录偏移并返回实际 `execution_cwd` 与 `worktree_branch`；若在拉起引擎进程前失败则回滚清理该空 worktree 与分支；
-  2. **轨道 2（兼容预建）**：传入该单仓或容器内任一子仓的既有合法 linked worktree（含返工 `v2` 复用）时，校验干净后直接放行；
-  3. **结单保留原则**：无论 `delivered`、`escalated` 或 `failed`，宿主严禁自动合入 `main`、严禁自动删除已产生提交的 worktree 或分支；
-  4. **单次 Handoff 总写派发上限**：除单任务返工与 `gap_blocked` 热答复受 `handoff_retry_limit`（默认 `2`）约束外，单次 `L2_HANDOFF` 会话内允许发起的 `L3` 写派发总数上限为 `handoff_retry_limit + 1`（默认最多 `3` 次），防止切换 `task_id` 绕过上限无限空转；触顶返回 `ERR_RETRY_LIMIT`。
+- **`L2_HANDOFF` 双轨强制 `git worktree` 隔离、非 Git `level3` 写锁直派与总写派发上限**：`level3` 支持单个独立 Git 仓库根目录、包含多个独立 Git 子仓的容器根目录（容器内按 `execution_cwd` 所在子仓根执行隔离，严禁借父仓子目录或外部 linked worktree 逃逸出 `level3`），以及纯非 Git `level3` 目录（如媒体/业务/创作重资产目录）。`L2_HANDOFF` 发起 `access_mode="write"` 派发时绝不允许直接在 Git 主仓目录施工：
+  1. **轨道 1（Git 自动隔离）**：传入已注册 `level3` 单仓根或容器内子仓路径（非 linked worktree）且位于 Git 仓库内时，宿主校验所在子仓根为干净 Git 仓且存在有效 `HEAD`（脏、无 `HEAD`、损坏 `.git` 或指向外部父仓子目录均返回 `ERR_DIRTY_WORKTREE`），在启动作业时自动于该子仓同级目录创建 `<repo>-handoff-<slug>` 与独立分支 `handoff/<slug>`，映射子目录偏移并返回实际 `execution_cwd` 与 `worktree_branch`；若在拉起引擎进程前失败则回滚清理该空 worktree 与分支；
+  2. **轨道 2（Git 兼容预建）**：传入该单仓或容器内任一子仓的既有合法 linked worktree（含返工 `v2` 复用）时，校验干净后直接放行；
+  3. **纯非 Git `level3` 直派**：当 `execution_cwd` 不在 Git 工作树内时，宿主核验其位于已注册 `level3` 根目录内且从 `execution_cwd` 向上至 `level3` 根（含两端）均不存在 `.git` 标记（防损坏 `.git` 绕过；否则返 `ERR_DIRTY_WORKTREE`），不建 worktree（`worktree_branch` 为 `null`），沿用既有目录互斥写锁、`handoff_retry_limit` 与 `auto_verify` 护栏；
+  4. **结单保留原则**：无论 `delivered`、`escalated` 或 `failed`，宿主严禁自动合入 `main`、严禁自动删除已产生提交的 worktree 或分支；
+  5. **单次 Handoff 总写派发上限**：除单任务返工与 `gap_blocked` 热答复受 `handoff_retry_limit`（默认 `2`）约束外，单次 `L2_HANDOFF` 会话内允许发起的 `L3` 写派发总数上限为 `handoff_retry_limit + 1`（默认最多 `3` 次），防止切换 `task_id` 绕过上限无限空转；触顶返回 `ERR_RETRY_LIMIT`。
 - `batch_id` 与 `notify_mode`：L2 并行启动复数 L3 时可传入相同 `batch_id` 分组（并在侧栏汇总展示进度）。`notify_mode="each"`（默认）谁先结单先回注；`notify_mode="on_batch_complete"` 时，宿主在整批所有作业均结单后一次性打包汇总唤醒 L2。
 - `auto_verify`：仅对 `role="L3"` 生效。代码/正文交付默认 `true`（L3 提交 `delivered` 后宿主直接按 `verify_profile` 的性价比异构链衔接隔离 `VERIFY`，验收完一次性唤醒 L2）；只读测试/调研/双盲验证类三级任务可显式设为 `false`。`skip_auto_verify` 默认 `false`；用户开启后，宿主跳过 L3 交付后的自动独立验收并直接向 L2 投递 `role=L3 status=delivered`（L2 核查 L3 报告后自主决定后续推进，仍可在需要时显式手动调用 `anulus_dispatch(role="VERIFY")`）。
 - 宿主校验 `brief_version` 单调递增（`initial` 须为 `v1`，`rework` 须为上一版 `+1`；同一 `batch_id` 下并行多路可共用同一 `brief_version` 但各自独立 `report_path`），防止误覆写历史任务书。
@@ -249,7 +250,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 **各角色合法 `status` 与 `report_path` 规则**：
 - `L3`：`delivered`｜`gap_blocked`（开工前或执行中途保留当前工作树现状，保活挂起向 L2 发送协作包并等待 `anulus_reply`；不越过 L2 自行找用户）｜`external_blocked`｜`failed`（`delivered` 须命中预留报告路径并带 `artifact_version`）
 - `VERIFY`：`passed`｜`rework`（必填 `reason_code`：`tech_bug` / `spec_gap` / `env_issue`）｜`needs_human`（`reason_code="human_gate"`，客观标记「自动化/可核验项已全部通过、下列项目本次无法自动验证」，不强制中断，由 L2 决定确认时机）｜`failed`（`passed`/`rework` 须命中预留验收报告路径并带 `artifact_version`）
-- `L2_HANDOFF`：`delivered`（`reason_code="ok"`）｜`escalated`（`reason_code != "ok"`）｜`failed`（`reason_code != "ok"`）；`report_path` 均可选，若提供须位于目标工作区内（带 `artifact_version` 时幂等补齐 1 行轻抬头）。遇 `ERR_DIRTY_WORKTREE` 等可核查环境问题时，可先核查并改用合法干净 worktree 重试一次（仍在派发上限内），仅在撞排期、超范围、触达硬边界或重试无解时回执 `escalated`。宿主在 `L2_HANDOFF` 结单或未回执退出时，写目标区账本、回收凭证、**连带中止并释锁该 `L2_HANDOFF` 尚未结束的子 `L3`/`VERIFY` 会话**，并向发起方 `L2_INTERACTIVE` 投递单行 `[ANULUS OUTCOME]`。
+- `L2_HANDOFF`：`delivered`（`reason_code="ok"`）｜`escalated`（`reason_code != "ok"`）｜`failed`（`reason_code != "ok"`）；`report_path` 均可选，若提供须位于目标工作区内（同时提供非空 `artifact_version` 时仅执行 `artifact_version` 合法性校验与 UTF-8 只读读取校验，**不改写目标文件内容、不注入合成 `> HO-...` 抬头**，避免污染制作单/交接单或既有交付件正文）。遇 `ERR_DIRTY_WORKTREE` 等可核查环境问题时，可先核查并改用合法干净 worktree 重试一次（仍在派发上限内），仅在撞排期、超范围、触达硬边界或重试无解时回执 `escalated`。宿主在 `L2_HANDOFF` 结单或未回执退出时，写目标区账本、回收凭证、**连带中止并释锁该 `L2_HANDOFF` 尚未结束的子 `L3`/`VERIFY` 会话**，并向发起方 `L2_INTERACTIVE` 投递单行 `[ANULUS OUTCOME]`。
 
 **批汇总与兜底**：
 - 属于 `notify_mode="on_batch_complete"` 的单个成员结单时，宿主写入账本并更新侧栏进度，待整批所有作业结单后再一次性打包 `[ANULUS BATCH OUTCOME]` 唤醒原 L2（若某成员出现 `gap_blocked` 需即刻答复，则立即单条通知 L2 不阻塞整批）。
@@ -257,7 +258,9 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 ### 6.4 `anulus_record_event`（非子会话闭环）
 
-仅由 `L2_INTERACTIVE` 调用，用于将无需拉起子会话的轻量交付或人工裁决写入 `runs/<host>.jsonl`（GUI 人工签收按钮底层执行同一动作）：
+由 `L2_INTERACTIVE` 或 `L2_HANDOFF` 调用，用于将无需拉起子会话的轻量交付或人工裁决写入 `runs/<host>.jsonl`（GUI 人工签收按钮底层执行同一动作）：
+- `L2_INTERACTIVE`：允许 `light_done | human_signed_off | manual_override`；
+- `L2_HANDOFF`：**仅允许 `light_done`**（用于本区 L2 轻量文档/简报/制作单交付落账）；传入 `human_signed_off` 或 `manual_override` 一律返回 `ERR_ROLE_FORBIDDEN`，防止无人后台伪造人工签收或人工覆写。
 ```json
 {
   "task_id": "DOC-01",
@@ -272,7 +275,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 仅由 `L2_INTERACTIVE` 调用（`L1`/`L2_HANDOFF`/`L3`/`VERIFY` 在参数校验前即返回 `ERR_ROLE_FORBIDDEN`，硬约束 L2→L2 最多 1 跳）。当 L2(A) 发现问题归属其他工作区时，**只描述现象与复现事实**落盘发起方 `handoffs/*.md` 常规文件，调用本工具交付目标工作区。宿主校验 `target_workspace` 为已配置 `level2` 工作区、校验 `call_chain` 无环（`A → A` 返回 `ERR_CYCLE_DETECTED`）且深度合法、校验 `handoff_path` 位于发起方 `handoffs/` 目录且为既有 `.md` 常规文件（不改写原件）。
 
-宿主优先按 `handoff` 画像（未配置回落 `general`）在目标区拉起独立受理态 `L2_HANDOFF`（不打断或覆盖目标区前台 `L2_INTERACTIVE`；遵循 `confirm_before_dispatch` 开关），分配独立 `job_id`、`session_id` 与任务标识（如 `HO-<8 hex>`），注入 `ANULUS_HANDOFF_PATH`、`ANULUS_HANDOFF_KIND`、`ANULUS_HANDOFF_ORIGIN` 并仅向目标区账本追加 `handoff_started` → `handoff_delivered` / `handoff_escalated` / `failed`（不双写发起方账本，避免 `stats` 重复计次）。目标 `L2_HANDOFF` 独立评估后可派本线 L3 修复（双轨强制 worktree 隔离）并衔接 VERIFY，通过后调 `anulus_report_outcome(status="delivered", reason_code="ok", ...)` 原路回执发起方；撞排期、超范围、需人拍板或触达护栏上限时返回 `escalated`。
+宿主优先按 `handoff` 画像（未配置回落 `general`）在目标区拉起独立受理态 `L2_HANDOFF`（不打断或覆盖目标区前台 `L2_INTERACTIVE`；遵循 `confirm_before_dispatch` 开关），分配独立 `job_id`、`session_id` 与任务标识（如 `HO-<8 hex>`），注入 `ANULUS_HANDOFF_PATH`、`ANULUS_HANDOFF_KIND`、`ANULUS_HANDOFF_ORIGIN` 并仅向目标区账本追加 `handoff_started` → `handoff_delivered` / `handoff_escalated` / `failed`（不双写发起方账本，避免 `stats` 重复计次）。目标 `L2_HANDOFF` 独立评估后可走两条合法办理路径：① 本区 L2 轻量文档/简报/制作单交付且未命中停顿准则时，直接落盘自验、按需调 `anulus_record_event(event="light_done")` 记账并 `anulus_report_outcome(status="delivered", reason_code="ok", report_path=..., ...)` 原路交付（不改写交付件正文）；② 需改代码仓或执行 L3 重任务时，写任务书派本线 L3（Git 仓双轨强制 worktree 隔离；纯非 Git `level3` 目录由互斥写锁保护）并衔接 `VERIFY`，通过后调 `anulus_report_outcome(status="delivered", reason_code="ok", ...)` 原路回执发起方；撞排期、超范围、需人拍板或触达护栏上限时返回 `escalated`。
 
 **输入参数**：
 ```json
@@ -329,7 +332,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 | `ERR_CYCLE_DETECTED` | 目标工作区已在服务端 `call_chain` 中 | 宿主防失控熔断：停止当前调用链并停下回报用户 |
 | `ERR_MAX_DEPTH` | 调用链超最大深度（`L2 → L2 → L3/VERIFY` 上限 3 层） | 宿主防失控熔断：停止继续扩展调用链并停下回报用户 |
 | `ERR_WORKSPACE_LOCKED` | 目标目录存在互斥锁冲突（`write` 与任何活跃读/写锁互斥；`read_only` 与活跃写锁互斥） | L2 可自处：等待结束、调整执行顺序、改为 `read_only`（如适用）或改走隔离 worktree 后重试；确无解再上报用户 |
-| `ERR_DIRTY_WORKTREE` | 写派发目标 Git 工作树存在未提交改动（`git status --porcelain=v1 --untracked-files=normal` 非空），或 `L2_HANDOFF` 写派发指向非 Git / 无有效 `HEAD` 目录 | L2 可自处：先排查目录状态，清理/提交或改用合法干净 linked worktree / `read_only` 后重试（`L2_HANDOFF` 在派发上限内可核查重试一次）；确无解再上报用户或回执 `escalated` |
+| `ERR_DIRTY_WORKTREE` | 写派发目标 Git 工作树存在未提交改动（`git status --porcelain=v1 --untracked-files=normal` 非空），或 `L2_HANDOFF` 写派发指向无有效 `HEAD` 的 Git 仓、含损坏/逃逸 `.git` 标记的目录（或越界出 `level3` 根 / 外部父仓子目录）；路径向上至 `level3` 根均无 `.git` 的纯非 Git `level3` 目录改由写锁保护放行 | L2 可自处：先排查目录状态，清理/提交或改用合法干净 linked worktree / `read_only` 后重试（`L2_HANDOFF` 在派发上限内可核查重试一次）；确无解再上报用户或回执 `escalated` |
 | `ERR_BRIEF_VERSION_CONFLICT` | `brief_version` 覆盖已有历史版本或跳号 | L2 可自处：按 `anulus_status` 返回的下一合法版本补齐或更新任务书后重试 |
 | `ERR_RETRY_LIMIT` | 触达极端死循环工程兜底上限（前台 `L2_INTERACTIVE` 高阈值），或无人后台 `L2_HANDOFF` 返工/热答复上限（`handoff_retry_limit`）或总 `L3` 写派发上限（`handoff_retry_limit + 1`）已满 | 宿主防失控熔断：停止自动流转，打包历史差距交用户拍板（`L2_HANDOFF` 向发起方返回 `escalated`） |
 | `ERR_HUMAN_GATE_REQUIRED` | 用户主动开启派发前确认开关（`confirm_before_dispatch`），或在 `anulus_report_outcome` 中 `needs_human` 的 `reason_code` 非 `human_gate` | 开关命中时等待用户在桌面或终端确认（属硬边界）；若因回执枚举校验触发，补齐 `reason_code="human_gate"` 后重报 |
