@@ -26,6 +26,7 @@ struct SidebarAndControlsTests {
 
     private func makeSession(
         id: String,
+        label: String? = nil,
         role: RoleInfo,
         workspace: String,
         parentId: String? = nil,
@@ -42,7 +43,7 @@ struct SidebarAndControlsTests {
     ) -> SessionOverviewInfo {
         SessionOverviewInfo(
             sessionId: id,
-            label: nil,
+            label: label,
             title: nil,
             briefVersion: nil,
             role: role,
@@ -153,6 +154,283 @@ struct SidebarAndControlsTests {
         #expect(!parallelBatch.isAllVerify)
         #expect(parallelBatch.title == "并行执行 · TASK-03")
         #expect(parallelBatch.children.first?.visualState == .attention(reason: .waitingReply))
+    }
+
+    @Test("Sidebar parent rows aggregate active child sessions with attention, summary, and tooltip")
+    func sidebarActiveChildrenProjection() throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let parent = makeSession(
+            id: "parent", label: "主会话", role: .l2Interactive, workspace: "app",
+            state: .running, unread: 2
+        )
+        let running1 = makeSession(
+            id: "child-a", label: "甲", role: .l3, workspace: "app/code", parentId: "parent", state: .running
+        )
+        let running2 = makeSession(
+            id: "child-b", label: "乙", role: .l3, workspace: "app/code", parentId: "parent", state: .ready
+        )
+        let exitedState = makeSession(
+            id: "child-exited-state", label: "丙", role: .l3, workspace: "app/code",
+            parentId: "parent", state: .exited
+        )
+        let exitedFlag = makeSession(
+            id: "child-exited-flag", label: "丁", role: .l3, workspace: "app/code",
+            parentId: "parent", state: .running, exit: SessionExitInfo(exitCode: 0, signal: nil)
+        )
+        let unrelated = makeSession(
+            id: "child-other", label: "无关", role: .l3, workspace: "app/code",
+            parentId: "other-parent", state: .running
+        )
+
+        func makeOverview(_ sessions: [SessionOverviewInfo]) -> HostOverviewInfo {
+            HostOverviewInfo(
+                workspaces: [
+                    WorkspaceOverviewInfo(id: "app", path: "/tmp/app", role: .l2Interactive, parent: nil),
+                    WorkspaceOverviewInfo(id: "app/code", path: "/tmp/app/code", role: .l3, parent: "app"),
+                ],
+                tasks: [],
+                sessions: [parent] + sessions,
+                pendingDispatches: [],
+                batches: [],
+                locks: [],
+                undeliveredReceipts: [],
+                diagnostics: [:]
+            )
+        }
+        func parentNode(in overview: HostOverviewInfo) throws -> SidebarSessionNode {
+            let nodes = SidebarProjection.buildSections(from: overview).flatMap(\.workspaces).flatMap(\.sessions)
+            return try #require(nodes.first { $0.id == parent.sessionId })
+        }
+
+        let activeOverview = makeOverview([running1, running2, exitedState, exitedFlag, unrelated])
+        #expect(SidebarProjection.activeChildSessions(
+            in: activeOverview, parentSessionId: parent.sessionId
+        ).map(\.sessionId) == [running1.sessionId, running2.sessionId])
+
+        let node = try parentNode(in: activeOverview)
+        #expect(node.activeChildCount == 2)
+        #expect(!node.activeChildrenNeedAttention)
+        #expect(node.activeChildrenSummary == "活跃子会话：2（甲、乙）")
+        #expect(node.tooltip.contains("2 条未读回执"))
+        #expect(node.tooltip.hasSuffix(" · 活跃子会话：2（甲、乙）"))
+
+        let attentionChildren: [(String, SessionOverviewInfo)] = [
+            ("approval", makeSession(
+                id: "child-approval", label: "审批", role: .verify, workspace: "app/code",
+                parentId: "parent", state: .running, pendingApprovals: [1]
+            )),
+            ("userInput", makeSession(
+                id: "child-input", label: "输入", role: .l3, workspace: "app/code",
+                parentId: "parent", state: .awaitingApproval
+            )),
+            ("waitingReply", makeSession(
+                id: "child-reply", label: "回复", role: .l3, workspace: "app/code",
+                parentId: "parent", waitingReply: true
+            )),
+        ]
+        for (reason, child) in attentionChildren {
+            let attentionNode = try parentNode(in: makeOverview([running1, child]))
+            #expect(attentionNode.activeChildCount == 2, "\(reason)")
+            #expect(attentionNode.activeChildrenNeedAttention, "\(reason)")
+        }
+
+        let three = [running1, running2, makeSession(
+            id: "child-c", label: "C", role: .l3, workspace: "app/code", parentId: "parent"
+        )]
+        let threeNode = try parentNode(in: makeOverview(three))
+        #expect(threeNode.activeChildrenSummary == "活跃子会话：3（甲、乙、C）")
+        L10n.configure(language: "en")
+        let threeNodeEn = try parentNode(in: makeOverview(three))
+        #expect(threeNodeEn.activeChildrenSummary == "Active child sessions: 3 (甲, 乙, C)")
+
+        let four = three + [makeSession(
+            id: "child-d", label: "D", role: .l3, workspace: "app/code", parentId: "parent"
+        )]
+        let fourNodeEn = try parentNode(in: makeOverview(four))
+        #expect(fourNodeEn.activeChildrenSummary == "Active child sessions: 4 (甲, 乙, C, +1)")
+        L10n.configure(language: "zh-Hans")
+        let fourNode = try parentNode(in: makeOverview(four))
+        #expect(fourNode.activeChildrenSummary == "活跃子会话：4（甲、乙、C、+1）")
+        #expect(fourNode.tooltip.contains("活跃子会话：4（甲、乙、C、+1）"))
+
+        let exitedOverview = makeOverview([exitedState, exitedFlag])
+        let exitedNode = try parentNode(in: exitedOverview)
+        #expect(exitedNode.activeChildCount == 0)
+        #expect(!exitedNode.activeChildrenNeedAttention)
+        #expect(exitedNode.activeChildrenSummary == nil)
+        #expect(!exitedNode.tooltip.contains("活跃子会话"))
+
+        let defaultValueNode = SidebarSessionNode(
+            session: parent,
+            displayName: "主会话",
+            visualState: .running,
+            isReadOnlyLocked: false,
+            unreadCount: 0,
+            tooltip: "主会话",
+            directChildren: [],
+            batches: []
+        )
+        #expect(defaultValueNode.activeChildCount == 0)
+        #expect(!defaultValueNode.activeChildrenNeedAttention)
+        #expect(defaultValueNode.activeChildrenSummary == nil)
+    }
+
+    @Test("Sidebar renders active child badges for normal and attention parents")
+    func sidebarActiveChildrenRendering() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let normalParent = makeSession(
+            id: "parent-normal", label: "主会话", role: .l2Interactive, workspace: "app",
+            state: .running, unread: 3
+        )
+        let normalChild = makeSession(
+            id: "child-normal", label: "执行", role: .l3, workspace: "app/code",
+            parentId: "parent-normal", state: .running
+        )
+        let attentionParent = makeSession(
+            id: "parent-attention", label: "值班会话", role: .l2Interactive, workspace: "ops", state: .running
+        )
+        let attentionChild = makeSession(
+            id: "child-attention", label: "验收", role: .verify, workspace: "ops/code",
+            parentId: "parent-attention", state: .awaitingApproval
+        )
+        let exitedParent = makeSession(
+            id: "parent-exited", label: "结束会话", role: .l2Interactive, workspace: "done", state: .running
+        )
+        let exitedChild = makeSession(
+            id: "child-exited", label: "已退出", role: .l3, workspace: "done/code",
+            parentId: "parent-exited", state: .exited, exit: SessionExitInfo(exitCode: 0, signal: nil)
+        )
+
+        var overview = AppStore.emptyOverview
+        overview.workspaces = [
+            WorkspaceOverviewInfo(id: "app", path: "/tmp/app", role: .l2Interactive, parent: nil),
+            WorkspaceOverviewInfo(id: "app/code", path: "/tmp/app/code", role: .l3, parent: "app"),
+            WorkspaceOverviewInfo(id: "ops", path: "/tmp/ops", role: .l2Interactive, parent: nil),
+            WorkspaceOverviewInfo(id: "ops/code", path: "/tmp/ops/code", role: .l3, parent: "ops"),
+            WorkspaceOverviewInfo(id: "done", path: "/tmp/done", role: .l2Interactive, parent: nil),
+            WorkspaceOverviewInfo(id: "done/code", path: "/tmp/done/code", role: .l3, parent: "done"),
+        ]
+        overview.sessions = [
+            normalParent, normalChild, attentionParent, attentionChild, exitedParent, exitedChild,
+        ]
+        let app = AppStore()
+        defer { app.shutdown() }
+        app.isLoading = false
+        app.applyOverview(overview)
+        let controller = mountMainWindowController(store: app, size: NSSize(width: 1200, height: 760))
+        let window = try #require(controller.window)
+        defer { controller.teardown() }
+        await pumpTestWindow(window)
+        await pumpTestWindow(window)
+        let sidebarRoot = controller.splitController.sidebarHostingController.view
+        #expect(sidebarRoot.bounds.width > 0)
+        #expect(app.sidebarSections.flatMap(\.workspaces).flatMap(\.sessions).contains {
+            $0.id == "parent-normal" && $0.activeChildCount == 1 && !$0.activeChildrenNeedAttention
+        })
+        #expect(app.sidebarSections.flatMap(\.workspaces).flatMap(\.sessions).contains {
+            $0.id == "parent-attention" && $0.activeChildCount == 1 && $0.activeChildrenNeedAttention
+        })
+        #expect(app.sidebarSections.flatMap(\.workspaces).flatMap(\.sessions).contains {
+            $0.id == "parent-exited" && $0.activeChildCount == 0 && $0.activeChildrenSummary == nil
+        })
+
+        for dark in [false, true] {
+            let renderer = ImageRenderer(content: SidebarView(store: app)
+                .environment(\.colorScheme, dark ? .dark : .light)
+                .frame(width: 340, height: 520)
+                .background(ChromePalette.sidebarSurface(
+                    dark: dark, increasedContrast: false, reduceTransparency: true
+                )))
+            renderer.scale = 2
+            let image = try #require(renderer.cgImage)
+            #expect(image.width == 680 && image.height == 1040)
+        }
+    }
+
+    @Test("SessionStore background transcript parsing matches restoreFromTranscriptJSON and keeps metadata")
+    func sessionStoreBackgroundTranscriptParseMatchesRestore() throws {
+        let overview = makeSession(id: "s-bg", role: .l2Interactive, workspace: "app")
+        let turn = UUID()
+        let group = UUID()
+        let raw = TranscriptBlockMetadata.encode([
+            TranscriptSegment(
+                entry: .assistant(item: .init(
+                    text: "Alpha", thoughts: [],
+                    tools: [.init(title: "Scan", kind: "command", status: "completed", output: "ok")],
+                    approvals: [], status: .completed, model: "saved-model", usage: nil
+                )),
+                metadata: .init(turn: turn, traceGroup: group, textItem: 2)
+            ),
+            TranscriptSegment(
+                entry: .assistant(item: .init(
+                    text: "Beta", thoughts: [], tools: [], approvals: [],
+                    status: .completed, model: nil, usage: nil
+                )),
+                metadata: .init(turn: turn, textItem: 3)
+            ),
+        ])
+        let truncatedRaw = raw.replacingOccurrences(
+            of: "\"version\":1", with: "\"version\":1,\"truncated\":true"
+        )
+        #expect(truncatedRaw != raw)
+        #expect(truncatedRaw.contains("\"truncated\":true"))
+
+        let payload = SessionStore.parseRestoredTranscript(truncatedRaw)
+        #expect(payload.truncated)
+        #expect(payload.entries.count == 2)
+        #expect(payload.metadata.count == 2)
+        #expect(payload.metadata[0]?.traceGroup == group)
+        #expect(payload.metadata[0]?.turn == turn)
+
+        let sync = SessionStore(overview: overview, host: nil)
+        let background = SessionStore(overview: overview, host: nil)
+        #expect(sync.restoreFromTranscriptJSON(truncatedRaw))
+        #expect(background.applyRestoredTranscript(payload))
+        #expect(sync.transcriptTruncated)
+        #expect(background.transcriptTruncated)
+        #expect(sync.timeline.count == 1)
+        #expect(background.timeline.count == 1)
+
+        func assistantTurn(in store: SessionStore) throws -> AssistantTurnModel {
+            try #require(store.timeline.last.flatMap { item -> AssistantTurnModel? in
+                if case let .assistant(model) = item { return model }
+                return nil
+            })
+        }
+        let syncTurn = try assistantTurn(in: sync)
+        let backgroundTurn = try assistantTurn(in: background)
+        #expect(syncTurn.id == turn && backgroundTurn.id == turn)
+        #expect(syncTurn.text == "Alpha\n\nBeta")
+        #expect(backgroundTurn.text == syncTurn.text)
+        #expect(backgroundTurn.resolvedModel == syncTurn.resolvedModel)
+        #expect(syncTurn.resolvedModel == "saved-model")
+
+        let syncGroup = try #require(syncTurn.blocks.first?.traceGroup)
+        let backgroundGroup = try #require(backgroundTurn.blocks.first?.traceGroup)
+        #expect(syncGroup.id == group && backgroundGroup.id == group)
+        #expect(syncGroup.steps.map(\.title) == ["Scan"])
+        #expect(backgroundGroup.steps.map(\.title) == ["Scan"])
+        #expect(syncTurn.blocks.count == backgroundTurn.blocks.count)
+
+        func textItemIds(_ turn: AssistantTurnModel) -> [UInt64] {
+            turn.blocks.compactMap { block in
+                if case let .text(segment) = block { return segment.itemId }
+                return nil
+            }
+        }
+        #expect(textItemIds(syncTurn) == [2, 3])
+        #expect(textItemIds(backgroundTurn) == [2, 3])
+
+        let emptyPayload = SessionStore.parseRestoredTranscript("")
+        #expect(!emptyPayload.truncated && emptyPayload.entries.isEmpty)
+        let emptyStore = SessionStore(overview: overview, host: nil)
+        #expect(!emptyStore.applyRestoredTranscript(emptyPayload))
+        #expect(!emptyStore.restoreFromTranscriptJSON(""))
+        #expect(emptyStore.timeline.isEmpty)
     }
 
     @Test("ModelPickerLogic searches >=100 models and disambiguates duplicate names by provider")

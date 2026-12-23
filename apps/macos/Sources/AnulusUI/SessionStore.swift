@@ -462,9 +462,15 @@ public struct PlanChecklistModel: Equatable, Sendable {
     var currentStep: PlanEntryInfo? { entries.first { $0.status == .inProgress } }
 }
 
+struct RestoredTranscriptPayload: Sendable {
+    let entries: [TranscriptEntryInfo]
+    let metadata: [TranscriptBlockMetadata?]
+    let truncated: Bool
+}
+
 // Each ordered segment is a standard v1 assistant entry. Optional fields let the
 // macOS reader reassemble a turn while older readers can still display every segment.
-private struct TranscriptBlockMetadata: Codable, Sendable {
+struct TranscriptBlockMetadata: Codable, Sendable {
     var turn: UUID
     var traceGroup: UUID?
     var textItem: UInt64?
@@ -537,7 +543,7 @@ private struct TranscriptBlockMetadata: Codable, Sendable {
     }
 }
 
-private struct TranscriptSegment: Sendable {
+struct TranscriptSegment: Sendable {
     var entry: TranscriptEntryInfo
     var metadata: TranscriptBlockMetadata?
 }
@@ -808,13 +814,17 @@ public final class SessionStore {
         let generation = pollGeneration
         let sid = sessionId
         pollTask = Task { [weak self] in
-            let bootstrap: (String?, SessionEventStream, [UserInputRequestInfo])? = await Task.detached(priority: .userInitiated) {
+            let bootstrap: (RestoredTranscriptPayload?, SessionEventStream, [UserInputRequestInfo])? = await Task.detached(priority: .userInitiated) {
                 let saved = try? host.loadSessionTranscript(sessionId: sid)
                 guard let stream = try? host.subscribeSessionEvents(sessionId: sid) else {
                     return nil
                 }
                 let pendingInputs = (try? host.pendingUserInputs(sessionId: sid)) ?? []
-                return (saved, stream, pendingInputs)
+                let restored = saved.flatMap { raw -> RestoredTranscriptPayload? in
+                    guard !raw.isEmpty else { return nil }
+                    return Self.parseRestoredTranscript(raw)
+                }
+                return (restored, stream, pendingInputs)
             }.value
 
             defer {
@@ -827,10 +837,10 @@ public final class SessionStore {
                     self.stream = nil
                 }
             }
-            guard !Task.isCancelled, let (savedJSON, stream, pendingInputs) = bootstrap else { return }
+            guard !Task.isCancelled, let (restored, stream, pendingInputs) = bootstrap else { return }
             self?.stream = stream
-            if let savedJSON, !savedJSON.isEmpty, self?.restoredHistory == false {
-                _ = self?.restoreFromTranscriptJSON(savedJSON)
+            if let restored, self?.restoredHistory == false {
+                _ = self?.applyRestoredTranscript(restored)
             }
             self?.applyInitialEvents(stream.initialEvents(), pendingUserInputs: pendingInputs)
             if self?.isReady == true {
@@ -934,17 +944,33 @@ public final class SessionStore {
         maybeRestorePreferredControls()
     }
 
-    @discardableResult
-    public func restoreFromTranscriptJSON(_ raw: String) -> Bool {
+    nonisolated static func parseRestoredTranscript(_ raw: String) -> RestoredTranscriptPayload {
         let parsed = parseTranscriptJson(raw: raw)
-        if transcriptIsTruncated(raw: raw) {
+        let metadata = parsed.isEmpty
+            ? []
+            : TranscriptBlockMetadata.read(from: raw, count: parsed.count)
+        return RestoredTranscriptPayload(
+            entries: parsed,
+            metadata: metadata,
+            truncated: transcriptIsTruncated(raw: raw)
+        )
+    }
+
+    @discardableResult
+    func applyRestoredTranscript(_ payload: RestoredTranscriptPayload) -> Bool {
+        if payload.truncated {
             transcriptTruncated = true
         }
-        guard !parsed.isEmpty else { return false }
-        appendRestoredEntries(parsed, metadata: TranscriptBlockMetadata.read(from: raw, count: parsed.count))
+        guard !payload.entries.isEmpty else { return false }
+        appendRestoredEntries(payload.entries, metadata: payload.metadata)
         restoredHistory = true
         forceScrollToBottomCounter += 1
         return true
+    }
+
+    @discardableResult
+    public func restoreFromTranscriptJSON(_ raw: String) -> Bool {
+        applyRestoredTranscript(Self.parseRestoredTranscript(raw))
     }
 
     @discardableResult

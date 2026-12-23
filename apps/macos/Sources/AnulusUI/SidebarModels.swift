@@ -42,6 +42,9 @@ public struct SidebarSessionNode: Identifiable, Equatable, Sendable {
     public let tooltip: String
     public let directChildren: [SidebarSessionNode]
     public let batches: [SidebarBatchNode]
+    public let activeChildCount: Int
+    public let activeChildrenNeedAttention: Bool
+    public let activeChildrenSummary: String?
 
     public var canTerminate: Bool { visualState != .exited }
 
@@ -53,7 +56,10 @@ public struct SidebarSessionNode: Identifiable, Equatable, Sendable {
         unreadCount: UInt64,
         tooltip: String,
         directChildren: [SidebarSessionNode],
-        batches: [SidebarBatchNode]
+        batches: [SidebarBatchNode],
+        activeChildCount: Int = 0,
+        activeChildrenNeedAttention: Bool = false,
+        activeChildrenSummary: String? = nil
     ) {
         self.session = session
         self.displayName = displayName
@@ -63,6 +69,9 @@ public struct SidebarSessionNode: Identifiable, Equatable, Sendable {
         self.tooltip = tooltip
         self.directChildren = directChildren
         self.batches = batches
+        self.activeChildCount = activeChildCount
+        self.activeChildrenNeedAttention = activeChildrenNeedAttention
+        self.activeChildrenSummary = activeChildrenSummary
     }
 }
 
@@ -160,7 +169,7 @@ public enum SidebarProjection {
                 guard members.count > 1 || (batch.total > 1 && !members.isEmpty) else { continue }
                 batchedSessionIDs.formUnion(members.map(\.sessionId))
                 let memberNodes = members.map {
-                    buildSessionNode($0, isChild: true)
+                    buildSessionNode($0, isChild: true, overview: overview)
                 }
                 let allVerify = !memberNodes.isEmpty && memberNodes.allSatisfy { $0.session.role == .verify }
                 let prefix = allVerify
@@ -186,7 +195,13 @@ public enum SidebarProjection {
 
         let sessionNodes = workspaceSessions
             .filter { !batchedSessionIDs.contains($0.sessionId) }
-            .map { buildSessionNode($0, isChild: $0.parentSessionId != nil && $0.role != .l2Handoff) }
+            .map {
+                buildSessionNode(
+                    $0,
+                    isChild: $0.parentSessionId != nil && $0.role != .l2Handoff,
+                    overview: overview
+                )
+            }
 
         return SidebarWorkspaceNode(
             workspace: workspace,
@@ -198,7 +213,8 @@ public enum SidebarProjection {
 
     private static func buildSessionNode(
         _ session: SessionOverviewInfo,
-        isChild: Bool
+        isChild: Bool,
+        overview: HostOverviewInfo
     ) -> SidebarSessionNode {
         let name = sessionDisplayName(session, isChild: isChild)
         let state = visualState(for: session)
@@ -206,6 +222,13 @@ public enum SidebarProjection {
         let isReadOnly = session.role == .verify || session.protocol.accessMode == .readOnly
         let unread = session.protocol.pendingInboxCount
         let cwdLeaf = directoryLeafName(for: session.cwd)
+        let activeChildren = activeChildSessions(in: overview, parentSessionId: session.sessionId)
+        let activeChildCount = activeChildren.count
+        let activeChildrenNeedAttention = activeChildren.contains {
+            if case .attention = visualState(for: $0) { return true }
+            return false
+        }
+        let activeChildrenSummary = formatActiveChildrenSummary(activeChildren)
         var tipParts = [name]
         if let cwdLeaf {
             tipParts.append(cwdLeaf)
@@ -217,6 +240,9 @@ public enum SidebarProjection {
         if unread > 0 {
             tipParts.append(L10n.format("sidebar.unread_receipts", Int64(clamping: unread)))
         }
+        if let activeChildrenSummary {
+            tipParts.append(activeChildrenSummary)
+        }
         let tooltip = tipParts.joined(separator: " · ")
 
         return SidebarSessionNode(
@@ -227,8 +253,32 @@ public enum SidebarProjection {
             unreadCount: unread,
             tooltip: tooltip,
             directChildren: [],
-            batches: []
+            batches: [],
+            activeChildCount: activeChildCount,
+            activeChildrenNeedAttention: activeChildrenNeedAttention,
+            activeChildrenSummary: activeChildrenSummary
         )
+    }
+
+    public static func activeChildSessions(
+        in overview: HostOverviewInfo,
+        parentSessionId: String
+    ) -> [SessionOverviewInfo] {
+        overview.sessions.filter { child in
+            child.parentSessionId == parentSessionId
+                && child.protocol.exit == nil
+                && child.protocol.state != .exited
+        }
+    }
+
+    public static func formatActiveChildrenSummary(_ children: [SessionOverviewInfo]) -> String? {
+        guard !children.isEmpty else { return nil }
+        var names = children.prefix(3).map { sessionDisplayName($0, isChild: true) }
+        if children.count > names.count {
+            names.append("+\(children.count - names.count)")
+        }
+        let joined = names.joined(separator: L10n.string("sidebar.active_children.separator"))
+        return L10n.format("sidebar.active_children.summary", Int64(children.count), joined)
     }
 
     public static func directoryLeafName(for path: String) -> String? {

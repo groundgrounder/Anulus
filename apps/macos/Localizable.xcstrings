@@ -2171,6 +2171,18 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "已核对 bus_transport.rs:12，全部门禁通过且无残留进程，回执已回传上级工作区。" } }
       }
     },
+    "sidebar.active_children.separator": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": ", " } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "、" } }
+      }
+    },
+    "sidebar.active_children.summary": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Active child sessions: %lld (%@)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "活跃子会话：%lld（%@）" } }
+      }
+    },
     "sidebar.batch.parallel": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Parallel Run" } },

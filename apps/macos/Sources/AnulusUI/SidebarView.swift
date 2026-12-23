@@ -536,6 +536,48 @@ private struct SidebarSessionRow: View {
 
                 Spacer(minLength: 4)
 
+                if node.activeChildCount > 0 {
+                    let summary = node.activeChildrenSummary ?? "\(node.activeChildCount)"
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(node.activeChildrenNeedAttention
+                                ? ChromePalette.amber(dark: dark)
+                                : Color.accentColor)
+                            .frame(width: 5, height: 5)
+                        Text("\(node.activeChildCount)")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule()
+                            .fill(ChromePalette.badgeFill(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                ChromePalette.hairline(
+                                    dark: dark,
+                                    increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency
+                                ),
+                                lineWidth: ChromeMetrics.hairlineWidth(
+                                    increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency
+                                )
+                            )
+                    )
+                    .help(summary)
+                    .accessibilityLabel(summary)
+                    .accessibilityIdentifier("sidebar-active-children-\(node.id)")
+                }
+
                 if node.isReadOnlyLocked {
                     Image(systemName: "lock")
                         .font(.system(size: 10.5, weight: .medium))
