@@ -88,12 +88,32 @@ pub enum TranscriptEntry {
     Assistant(Box<TranscriptAssistant>),
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedTranscript {
+    pub entries: Vec<TranscriptEntry>,
+    pub truncated: bool,
+}
+
+pub fn parse_transcript(raw: &str) -> ParsedTranscript {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return ParsedTranscript::default();
+    };
+    if value.get("version").and_then(Value::as_u64) != Some(TRANSCRIPT_VERSION) {
+        return ParsedTranscript::default();
+    }
+    let Some(items) = value.get("entries").and_then(Value::as_array) else {
+        return ParsedTranscript::default();
+    };
+    let truncated = value.get("truncated").and_then(Value::as_bool) == Some(true);
+    ParsedTranscript {
+        entries: decode_entries(items),
+        truncated,
+    }
+}
+
+#[cfg(test)]
 pub fn transcript_is_truncated(raw: &str) -> bool {
-    serde_json::from_str::<Value>(raw).is_ok_and(|value| {
-        value.get("version").and_then(Value::as_u64) == Some(TRANSCRIPT_VERSION)
-            && value.get("entries").and_then(Value::as_array).is_some()
-            && value.get("truncated").and_then(Value::as_bool) == Some(true)
-    })
+    parse_transcript(raw).truncated
 }
 
 pub fn serialize_transcript(entries: &[TranscriptEntry]) -> String {
@@ -108,16 +128,12 @@ pub fn serialize_transcript(entries: &[TranscriptEntry]) -> String {
     .to_string()
 }
 
+#[cfg(test)]
 pub fn deserialize_transcript(raw: &str) -> Vec<TranscriptEntry> {
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    if value.get("version").and_then(Value::as_u64) != Some(TRANSCRIPT_VERSION) {
-        return Vec::new();
-    }
-    let Some(items) = value.get("entries").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+    parse_transcript(raw).entries
+}
+
+fn decode_entries(items: &[Value]) -> Vec<TranscriptEntry> {
     let mut out = Vec::new();
     let mut current_turn_key: Option<String> = None;
 
@@ -722,4 +738,64 @@ fn decode_usage(value: &Value) -> Option<TurnUsage> {
         cost,
         scope: UsageScope::Turn,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_transcript_handles_normal_truncated_bad_version_and_corrupt_json() {
+        let entries = vec![
+            TranscriptEntry::User {
+                text: "hello".into(),
+            },
+            TranscriptEntry::Governance {
+                origin: TurnOrigin::Dispatch,
+                text: "dispatched".into(),
+            },
+        ];
+        let normal_json = serialize_transcript(&entries);
+        let normal = parse_transcript(&normal_json);
+        assert!(!normal.truncated);
+        assert_eq!(normal.entries, entries);
+        assert!(!transcript_is_truncated(&normal_json));
+        assert_eq!(deserialize_transcript(&normal_json), entries);
+
+        let mut truncated_value: Value = serde_json::from_str(&normal_json).unwrap();
+        truncated_value["truncated"] = Value::Bool(true);
+        let truncated_json = truncated_value.to_string();
+        let truncated = parse_transcript(&truncated_json);
+        assert!(truncated.truncated);
+        assert_eq!(truncated.entries, entries);
+        assert!(transcript_is_truncated(&truncated_json));
+        assert_eq!(deserialize_transcript(&truncated_json), entries);
+
+        let bad_version = json!({
+            "version": 999,
+            "truncated": true,
+            "entries": [{ "kind": "user", "text": "ignored" }],
+        })
+        .to_string();
+        let parsed_bad = parse_transcript(&bad_version);
+        assert!(!parsed_bad.truncated);
+        assert!(parsed_bad.entries.is_empty());
+        assert!(!transcript_is_truncated(&bad_version));
+
+        let missing_entries = json!({
+            "version": TRANSCRIPT_VERSION,
+            "truncated": true,
+        })
+        .to_string();
+        assert_eq!(
+            parse_transcript(&missing_entries),
+            ParsedTranscript::default()
+        );
+
+        let corrupt = parse_transcript("{not valid json");
+        assert!(!corrupt.truncated);
+        assert!(corrupt.entries.is_empty());
+        assert!(!transcript_is_truncated("{not valid json"));
+        assert!(deserialize_transcript("{not valid json").is_empty());
+    }
 }

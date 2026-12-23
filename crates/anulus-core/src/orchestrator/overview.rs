@@ -3,9 +3,7 @@ use crate::{
     RuntimeSettings,
     config::{ConfigError, EngineConfig, SettingsMerge, WorkspacesConfig},
     guardrails::WorkspaceLock,
-    ledger::{
-        ActiveJob, DerivedTaskState, Plan, PlanTask, TaskStatus, derive_task_state, discover_plans,
-    },
+    ledger::{ActiveJob, DerivedTaskState, PlanTask, TaskStatus, derive_task_state},
     routing::{ProfileDescriptions, Profiles},
     stats::{StatsFilter, StatsReport, aggregate},
 };
@@ -492,6 +490,7 @@ impl AnulusHost {
             .map_err(|error| HostError::invalid(error.to_string()))?;
         state.config = loaded;
         state.output_filter.remember_config(&state.config);
+        state.plan_cache.lock().unwrap().clear();
         let timeouts = build_timeouts(&state.config);
         state.agent_runtime = Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts));
         Ok(())
@@ -669,12 +668,12 @@ impl State {
                 parent: None,
             });
             let mut planned: Vec<(Option<String>, Option<String>, PlanTask)> = Vec::new();
-            match discover_plans(&workspace.path) {
+            let discovered_plans = match self.discover_plans_cached(&workspace.path) {
                 Ok(discovered) => {
-                    for entry in discovered {
-                        match Plan::load(&entry.path) {
+                    for entry in &discovered {
+                        match self.load_plan_cached(&entry.path) {
                             Ok(plan) => {
-                                let rel_path = entry.plan_path;
+                                let rel_path = entry.plan_path.clone();
                                 for task in plan.tasks {
                                     planned.push((
                                         entry.project.clone(),
@@ -692,17 +691,21 @@ impl State {
                             }
                         }
                     }
+                    Some(discovered)
                 }
                 Err(error) => {
                     diagnostics.insert(format!("{}:plan", workspace.id), error.to_string());
+                    None
                 }
+            };
+            let events = match discovered_plans.as_deref() {
+                Some(discovered) => self.read_events_with_plans(&workspace.id, discovered),
+                None => self.read_events(Some(&workspace.id)),
             }
-            let events = self
-                .read_events(Some(&workspace.id))
-                .unwrap_or_else(|error| {
-                    diagnostics.insert(format!("{}:ledger", workspace.id), error.to_string());
-                    Vec::new()
-                });
+            .unwrap_or_else(|error| {
+                diagnostics.insert(format!("{}:ledger", workspace.id), error.to_string());
+                Vec::new()
+            });
             let workspace_jobs = self
                 .jobs
                 .values()

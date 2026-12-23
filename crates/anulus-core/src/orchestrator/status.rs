@@ -1,13 +1,14 @@
 use super::*;
 use crate::{
     ledger::{
-        ActiveJob, LedgerDirectory, LedgerFile, Plan, ScopedEvent, derive_task_state,
-        discover_plans, event_order, read_ledgers, read_workspace_ledgers,
+        ActiveJob, DiscoveredPlan, LedgerDirectory, LedgerError, LedgerFile, Plan, ScopedEvent,
+        derive_task_state, discover_plans, discover_plans_with_watched_dirs, event_order,
+        read_ledgers, read_workspace_ledgers,
     },
     routing::effective_profile_descriptions,
     stats::{StatsFilter, aggregate},
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, io};
 
 struct CachedLedgerFile {
     modified: SystemTime,
@@ -98,6 +99,139 @@ impl LedgerCache {
     }
 }
 
+struct CachedDiscovery {
+    watched_dirs: Vec<(PathBuf, SystemTime)>,
+    plans: Vec<DiscoveredPlan>,
+}
+
+struct CachedPlan {
+    modified: SystemTime,
+    len: u64,
+    plan: Plan,
+}
+
+/// Caches `plan.yaml` directory discovery and parsed plans using mtime/size metadata
+/// with a Git-style racily-clean guard window.
+pub(super) struct PlanCache {
+    discoveries: BTreeMap<PathBuf, CachedDiscovery>,
+    plans: BTreeMap<PathBuf, CachedPlan>,
+    racy_window: Duration,
+    pub(super) discovery_scans: usize,
+    pub(super) plan_reads: usize,
+}
+
+impl Default for PlanCache {
+    fn default() -> Self {
+        Self {
+            discoveries: BTreeMap::new(),
+            plans: BTreeMap::new(),
+            racy_window: Duration::from_secs(1),
+            discovery_scans: 0,
+            plan_reads: 0,
+        }
+    }
+}
+
+fn is_clean_mtime(now: SystemTime, mtime: SystemTime, racy_window: Duration) -> bool {
+    if racy_window.is_zero() {
+        return true;
+    }
+    now.duration_since(mtime)
+        .is_ok_and(|elapsed| elapsed >= racy_window)
+}
+
+impl PlanCache {
+    pub(super) fn clear(&mut self) {
+        self.discoveries.clear();
+        self.plans.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_racy_window(&mut self, window: Duration) {
+        self.racy_window = window;
+    }
+
+    pub(super) fn discover_cached(&mut self, root: &Path) -> io::Result<Vec<DiscoveredPlan>> {
+        let now = SystemTime::now();
+        if let Some(entry) = self.discoveries.get(root)
+            && !entry.watched_dirs.is_empty()
+            && entry.watched_dirs.iter().all(|(dir, prev_mtime)| {
+                fs::metadata(dir)
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|cur_mtime| {
+                        cur_mtime == *prev_mtime
+                            && is_clean_mtime(now, *prev_mtime, self.racy_window)
+                    })
+            })
+        {
+            return Ok(entry.plans.clone());
+        }
+        let (plans, watched_dirs) = discover_plans_with_watched_dirs(root)?;
+        self.discovery_scans += 1;
+        if let Some(previous) = self.discoveries.get(root) {
+            let active: BTreeSet<&Path> = plans.iter().map(|entry| entry.path.as_path()).collect();
+            for old in &previous.plans {
+                if !active.contains(old.path.as_path()) {
+                    self.plans.remove(&old.path);
+                }
+            }
+        }
+        if watched_dirs.is_empty() {
+            self.discoveries.remove(root);
+        } else {
+            self.discoveries.insert(
+                root.to_path_buf(),
+                CachedDiscovery {
+                    watched_dirs,
+                    plans: plans.clone(),
+                },
+            );
+        }
+        Ok(plans)
+    }
+
+    pub(super) fn load_plan_cached(
+        &mut self,
+        path: &Path,
+    ) -> std::result::Result<Plan, LedgerError> {
+        let now = SystemTime::now();
+        let meta = fs::metadata(path).ok().and_then(|meta| {
+            let modified = meta.modified().ok()?;
+            Some((modified, meta.len()))
+        });
+        if let Some((modified, len)) = meta
+            && is_clean_mtime(now, modified, self.racy_window)
+            && let Some(cached) = self.plans.get(path)
+            && cached.modified == modified
+            && cached.len == len
+        {
+            return Ok(cached.plan.clone());
+        }
+        self.plan_reads += 1;
+        match Plan::load(path) {
+            Ok(plan) => {
+                if let Some((modified, len)) = meta {
+                    self.plans.insert(
+                        path.to_path_buf(),
+                        CachedPlan {
+                            modified,
+                            len,
+                            plan: plan.clone(),
+                        },
+                    );
+                } else {
+                    self.plans.remove(path);
+                }
+                Ok(plan)
+            }
+            Err(error) => {
+                self.plans.remove(path);
+                Err(error)
+            }
+        }
+    }
+}
+
 /// Read the ledgers from the configured planning workspaces without starting a host.
 pub fn read_configured_ledgers(
     config: &Config,
@@ -117,6 +251,14 @@ pub fn read_configured_ledgers(
 fn ledger_directories<'a>(
     config: &'a Config,
     workspace: Option<&str>,
+) -> Result<Vec<(&'a str, PathBuf)>> {
+    collect_ledger_directories(config, workspace, discover_plans)
+}
+
+fn collect_ledger_directories<'a>(
+    config: &'a Config,
+    workspace: Option<&str>,
+    mut discover: impl FnMut(&Path) -> io::Result<Vec<DiscoveredPlan>>,
 ) -> Result<Vec<(&'a str, PathBuf)>> {
     if let Some(id) = workspace {
         config.project(id).map_err(HostError::operation)?;
@@ -145,7 +287,7 @@ fn ledger_directories<'a>(
             dirs.push((project.id.as_str(), cli));
         }
         // Read-only compatibility merge for legacy subproject `runs/` directories (never follow symlinks).
-        if let Ok(discovered) = discover_plans(&project.path) {
+        if let Ok(discovered) = discover(&project.path) {
             for entry in discovered {
                 if entry.project.is_none() {
                     continue;
@@ -167,8 +309,36 @@ fn ledger_directories<'a>(
 }
 
 impl State {
+    pub(super) fn discover_plans_cached(&self, root: &Path) -> io::Result<Vec<DiscoveredPlan>> {
+        self.plan_cache.lock().unwrap().discover_cached(root)
+    }
+
+    pub(super) fn load_plan_cached(&self, path: &Path) -> std::result::Result<Plan, LedgerError> {
+        self.plan_cache.lock().unwrap().load_plan_cached(path)
+    }
+
+    fn ledger_directories_cached(&self, workspace: Option<&str>) -> Result<Vec<(&str, PathBuf)>> {
+        collect_ledger_directories(&self.config, workspace, |root| {
+            self.discover_plans_cached(root)
+        })
+    }
+
     pub(super) fn read_events(&self, workspace: Option<&str>) -> Result<Vec<ScopedEvent>> {
-        let paths = ledger_directories(&self.config, workspace)?;
+        let paths = self.ledger_directories_cached(workspace)?;
+        self.read_events_from_directories(&paths)
+    }
+
+    pub(super) fn read_events_with_plans(
+        &self,
+        workspace: &str,
+        discovered: &[DiscoveredPlan],
+    ) -> Result<Vec<ScopedEvent>> {
+        let paths =
+            collect_ledger_directories(&self.config, Some(workspace), |_| Ok(discovered.to_vec()))?;
+        self.read_events_from_directories(&paths)
+    }
+
+    fn read_events_from_directories(&self, paths: &[(&str, PathBuf)]) -> Result<Vec<ScopedEvent>> {
         let directories = paths
             .iter()
             .map(|(workspace, directory)| LedgerDirectory {
@@ -448,7 +618,7 @@ impl State {
             .chain(&self.config.level2)
             .filter(|project| scope.is_none_or(|id| id == project.id))
         {
-            let discovered = match discover_plans(&project.path) {
+            let discovered = match self.discover_plans_cached(&project.path) {
                 Ok(entries) => entries,
                 Err(error) => {
                     diagnostics.push(json!({
@@ -460,7 +630,7 @@ impl State {
                 }
             };
             for entry in discovered {
-                let plan = match Plan::load(&entry.path) {
+                let plan = match self.load_plan_cached(&entry.path) {
                     Ok(plan) => plan,
                     Err(error) => {
                         let mut diag = json!({

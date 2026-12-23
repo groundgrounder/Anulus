@@ -154,7 +154,7 @@ enum ScrollIntent {
 }
 
 type BootstrapData = (
-    Option<String>,
+    Option<transcript::ParsedTranscript>,
     (Vec<HostSessionEvent>, Receiver<HostSessionEvent>),
     Vec<UserInputRequest>,
 );
@@ -859,7 +859,8 @@ impl ChatSessionView {
                     .as_ref()?
                     .load_session_transcript(&id)
                     .ok()
-                    .flatten();
+                    .flatten()
+                    .map(|raw| transcript::parse_transcript(&raw));
                 let subscription = state.host.as_ref()?.subscribe_session_events(&id)?;
                 let pending_inputs = state.pending_user_inputs(&id);
                 Some((transcript, subscription, pending_inputs))
@@ -868,9 +869,9 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |loaded: Option<BootstrapData>| {
-                    if let Some((transcript_json, (history, receiver), pending_inputs)) = loaded {
-                        if let Some(raw) = transcript_json {
-                            this.restore_from_transcript_json(&raw);
+                    if let Some((parsed_transcript, (history, receiver), pending_inputs)) = loaded {
+                        if let Some(parsed) = parsed_transcript {
+                            this.restore_parsed_transcript(parsed);
                         }
                         this.apply_initial_events(history);
                         this.apply_pending_user_inputs(pending_inputs);
@@ -1002,18 +1003,25 @@ impl ChatSessionView {
         *self.poll_source.borrow_mut() = Some(source);
     }
 
-    pub fn restore_from_transcript_json(self: &Rc<Self>, raw: &str) -> bool {
-        if transcript::transcript_is_truncated(raw) {
+    pub fn restore_parsed_transcript(
+        self: &Rc<Self>,
+        parsed: transcript::ParsedTranscript,
+    ) -> bool {
+        if parsed.truncated {
             self.truncated_strip.set_visible(true);
         }
-        let entries = transcript::deserialize_transcript(raw);
-        if entries.is_empty() {
+        if parsed.entries.is_empty() {
             return false;
         }
-        self.render_restored_entries(&entries, false);
+        self.render_restored_entries(&parsed.entries, false);
         self.restored_history.set(true);
         self.force_scroll_to_bottom();
         true
+    }
+
+    #[cfg(test)]
+    pub fn restore_from_transcript_json(self: &Rc<Self>, raw: &str) -> bool {
+        self.restore_parsed_transcript(transcript::parse_transcript(raw))
     }
 
     pub fn apply_acp_replay(self: &Rc<Self>, replayed: &[ReplayedEntry]) -> bool {

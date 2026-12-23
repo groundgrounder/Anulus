@@ -330,7 +330,18 @@ const MAX_PLAN_DISCOVERY_DEPTH: usize = 2;
 /// Discover root `plan.yaml` and subproject `plan.yaml` files up to depth 2.
 /// Never follows directory symlinks and skips hidden or non-project directories.
 pub fn discover_plans(root: &Path) -> io::Result<Vec<DiscoveredPlan>> {
+    discover_plans_with_watched_dirs(root).map(|(plans, _)| plans)
+}
+
+/// Discover root `plan.yaml` and subproject `plan.yaml` files up to depth 2,
+/// returning both the sorted plans and the mtimes of `root` and every scanned
+/// level-1 subdirectory so callers can validate directory caches cheaply.
+#[allow(clippy::type_complexity)]
+pub fn discover_plans_with_watched_dirs(
+    root: &Path,
+) -> io::Result<(Vec<DiscoveredPlan>, Vec<(PathBuf, SystemTime)>)> {
     let mut plans = Vec::new();
+    let mut watched_dirs = Vec::new();
     let root_plan = root.join("plan.yaml");
     if is_regular_non_symlink(&root_plan) {
         plans.push(DiscoveredPlan {
@@ -339,18 +350,22 @@ pub fn discover_plans(root: &Path) -> io::Result<Vec<DiscoveredPlan>> {
             path: root_plan,
         });
     }
+    let root_mtime = fs::metadata(root).and_then(|meta| meta.modified()).ok();
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(plans),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((plans, watched_dirs)),
         Err(error) => return Err(error),
     };
-    scan_plan_entries(entries, None, 1, &mut plans);
+    if let Some(mtime) = root_mtime {
+        watched_dirs.push((root.to_path_buf(), mtime));
+    }
+    scan_plan_entries(entries, None, 1, &mut plans, &mut watched_dirs);
     plans.sort_by(|a, b| {
         a.project
             .cmp(&b.project)
             .then_with(|| a.plan_path.cmp(&b.plan_path))
     });
-    Ok(plans)
+    Ok((plans, watched_dirs))
 }
 
 fn scan_plan_entries(
@@ -358,6 +373,7 @@ fn scan_plan_entries(
     prefix: Option<&str>,
     depth: usize,
     plans: &mut Vec<DiscoveredPlan>,
+    watched_dirs: &mut Vec<(PathBuf, SystemTime)>,
 ) {
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
@@ -386,10 +402,14 @@ fn scan_plan_entries(
                 path: candidate,
             });
         }
-        if depth < MAX_PLAN_DISCOVERY_DEPTH
-            && let Ok(children) = fs::read_dir(&dir)
-        {
-            scan_plan_entries(children, Some(&project), depth + 1, plans);
+        if depth < MAX_PLAN_DISCOVERY_DEPTH {
+            let mtime = fs::metadata(&dir).and_then(|meta| meta.modified()).ok();
+            if let Ok(children) = fs::read_dir(&dir) {
+                if let Some(mtime) = mtime {
+                    watched_dirs.push((dir.clone(), mtime));
+                }
+                scan_plan_entries(children, Some(&project), depth + 1, plans, watched_dirs);
+            }
         }
     }
 }

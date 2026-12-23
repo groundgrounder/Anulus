@@ -2952,3 +2952,166 @@ fn skip_auto_verify_bypasses_auto_verify_supports_hot_reload_and_keeps_manual_ve
         1
     );
 }
+
+#[test]
+fn plan_cache_reuses_scans_invalidates_changes_guards_racy_writes_and_drops_corrupt_plans() {
+    let root = tempfile::tempdir().unwrap();
+    let l1 = root.path().join("root");
+    let l2 = root.path().join("area");
+    let l3 = root.path().join("worker");
+    let skills = root.path().join("skills");
+    for dir in [&l1, &l2, &l3, &skills] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let area_plan = l2.join("plan.yaml");
+    fs::write(
+        &area_plan,
+        "tasks:\n  - id: T-INIT\n    title: Initial task\n",
+    )
+    .unwrap();
+    let source = format!(
+        r#"
+[level1]
+id = "root"
+path = {l1:?}
+
+[[level2]]
+id = "area"
+path = {l2:?}
+
+[[level3]]
+id = "area/worker"
+path = {l3:?}
+level2 = "area"
+
+[engines.engine-a]
+program = "engine-a"
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "engine-a" }}]
+"#
+    );
+    let config = Config::parse(&source, root.path(), root.path()).unwrap();
+    let host = AnulusHost::new(
+        config,
+        HostOptions::new("host-cache", root.path().join("anulus"), skills),
+    )
+    .unwrap();
+
+    let counters = || {
+        let state = host.state.lock().unwrap();
+        let cache = state.plan_cache.lock().unwrap();
+        (cache.discovery_scans, cache.plan_reads)
+    };
+    let task_ids = || {
+        let mut ids: Vec<String> = host
+            .overview_status()
+            .unwrap()
+            .tasks
+            .into_iter()
+            .map(|task| task.task_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    // ③ Default 1s racily-clean guard: rapid same-length overwrites never serve stale data.
+    assert_eq!(task_ids(), vec!["T-INIT"]);
+    let (scans_1, reads_1) = counters();
+    assert_eq!(scans_1, 2); // root + area (reused across overview and read_events)
+    assert_eq!(reads_1, 1);
+
+    fs::write(
+        &area_plan,
+        "tasks:\n  - id: T-NEXT\n    title: Initial task\n",
+    )
+    .unwrap();
+    assert_eq!(task_ids(), vec!["T-NEXT"]);
+    let (scans_2, reads_2) = counters();
+    assert!(scans_2 > scans_1);
+    assert!(reads_2 > reads_1);
+
+    // ① Steady state with racy_window = ZERO (simulating >1s mtime age): zero rescans/rereads.
+    host.state
+        .lock()
+        .unwrap()
+        .plan_cache
+        .lock()
+        .unwrap()
+        .set_racy_window(Duration::ZERO);
+    let (scans_base, reads_base) = counters();
+    assert_eq!(task_ids(), vec!["T-NEXT"]);
+    assert_eq!(counters(), (scans_base, reads_base));
+    assert_eq!(task_ids(), vec!["T-NEXT"]);
+    assert_eq!(counters(), (scans_base, reads_base));
+    assert_eq!(task_ids(), vec!["T-NEXT"]);
+    assert_eq!(counters(), (scans_base, reads_base));
+
+    // ② Modifying plan.yaml content (new len) immediately invalidates cached plan.
+    fs::write(
+        &area_plan,
+        "tasks:\n  - id: T-UPDATED\n    title: Updated plan task\n",
+    )
+    .unwrap();
+    assert_eq!(task_ids(), vec!["T-UPDATED"]);
+    let (scans_after_edit, reads_after_edit) = counters();
+    assert_eq!(scans_after_edit, scans_base); // directory mtime unchanged
+    assert_eq!(reads_after_edit, reads_base + 1);
+
+    // ② Adding and deleting a subproject plan.yaml immediately invalidates discovery cache.
+    let sub_dir = l2.join("subproj");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let sub_plan = sub_dir.join("plan.yaml");
+    fs::write(&sub_plan, "tasks:\n  - id: T-SUB\n    title: Subproject\n").unwrap();
+    assert_eq!(task_ids(), vec!["T-SUB", "T-UPDATED"]);
+    let (scans_after_add, reads_after_add) = counters();
+    assert_eq!(scans_after_add, scans_after_edit + 1);
+    assert_eq!(reads_after_add, reads_after_edit + 1);
+
+    fs::remove_file(&sub_plan).unwrap();
+    assert_eq!(task_ids(), vec!["T-UPDATED"]);
+    let (scans_after_del, reads_after_del) = counters();
+    assert_eq!(scans_after_del, scans_after_add + 1);
+    assert_eq!(reads_after_del, reads_after_add);
+
+    // ④ Corrupt plan.yaml evicts the old cached entry and surfaces diagnostics immediately.
+    fs::write(&area_plan, "tasks: [unterminated").unwrap();
+    let corrupt_overview = host.overview_status().unwrap();
+    assert!(corrupt_overview.tasks.is_empty());
+    assert!(corrupt_overview.diagnostics.contains_key("area:plan"));
+    let (scans_corrupt, reads_corrupt) = counters();
+    assert_eq!(reads_corrupt, reads_after_del + 1);
+
+    // Subsequent poll against unchanged corrupt file still reports diagnostic (not stale task).
+    let still_corrupt = host.overview_status().unwrap();
+    assert!(still_corrupt.tasks.is_empty());
+    assert!(still_corrupt.diagnostics.contains_key("area:plan"));
+    assert_eq!(counters(), (scans_corrupt, reads_corrupt + 1));
+
+    // Restoring valid YAML recovers cleanly.
+    fs::write(
+        &area_plan,
+        "tasks:\n  - id: T-FIXED\n    title: Fixed plan task\n",
+    )
+    .unwrap();
+    let recovered = host.overview_status().unwrap();
+    assert!(!recovered.diagnostics.contains_key("area:plan"));
+    assert_eq!(
+        recovered
+            .tasks
+            .iter()
+            .map(|t| t.task_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["T-FIXED"]
+    );
+
+    // Hot config reload clears plan cache entries.
+    let (scans_before_reload, reads_before_reload) = counters();
+    let reloaded = Config::parse(&source, root.path(), root.path()).unwrap();
+    host.apply_config(reloaded).unwrap();
+    assert_eq!(task_ids(), vec!["T-FIXED"]);
+    let (scans_after_reload, reads_after_reload) = counters();
+    assert_eq!(scans_after_reload, scans_before_reload + 2);
+    assert_eq!(reads_after_reload, reads_before_reload + 1);
+}

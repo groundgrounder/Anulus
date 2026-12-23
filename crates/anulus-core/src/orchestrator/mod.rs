@@ -543,6 +543,7 @@ impl AnulusHost {
             receipts,
             diagnostics: BTreeMap::new(),
             ledger_cache: Arc::default(),
+            plan_cache: Arc::default(),
             checkout_rollbacks: Vec::new(),
         }));
         let weak = Arc::downgrade(&state);
@@ -1100,6 +1101,7 @@ struct State {
     receipts: ReceiptStore,
     diagnostics: BTreeMap<String, String>,
     ledger_cache: Arc<Mutex<status::LedgerCache>>,
+    plan_cache: Arc<Mutex<status::PlanCache>>,
     checkout_rollbacks: Vec<git::WorktreeCreation>,
 }
 

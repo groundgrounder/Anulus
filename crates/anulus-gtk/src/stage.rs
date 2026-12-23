@@ -25,6 +25,8 @@ impl SessionStage {
         let stack = gtk4::Stack::new();
         stack.set_hexpand(true);
         stack.set_vexpand(true);
+        stack.set_hhomogeneous(false);
+        stack.set_vhomogeneous(false);
 
         let empty = adw::StatusPage::builder()
             .icon_name("system-run-symbolic")
@@ -269,5 +271,48 @@ impl SessionStage {
     #[cfg(test)]
     pub fn test_session_view(&self, id: &str) -> Option<Rc<ChatSessionView>> {
         self.sessions.borrow().get(id).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xvfb_stage_stack_is_non_homogeneous() {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+        assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+        assert_eq!(
+            std::env::var("ANULUS_GTK_ISOLATED_TEST").as_deref(),
+            Ok("1")
+        );
+        const CHILD: &str = "ANULUS_STAGE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test_name = concat!(module_path!(), "::xvfb_stage_stack_is_non_homogeneous")
+                .split_once("::")
+                .unwrap()
+                .1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name, "--nocapture"])
+                .env(CHILD, "1")
+                .env("G_DEBUG", "fatal-warnings")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        libadwaita::init().unwrap();
+        let stage = SessionStage::new();
+        assert!(!stage.stack.is_hhomogeneous());
+        assert!(!stage.stack.is_vhomogeneous());
     }
 }
