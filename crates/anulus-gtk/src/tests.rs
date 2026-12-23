@@ -25714,3 +25714,475 @@ fn anl_lnx_14_alert_detail_label_narrow_width_zero_warnings() {
         pump_gtk_for(std::time::Duration::from_millis(20));
     });
 }
+
+#[test]
+fn anl_lnx_15_active_child_sessions_filter_and_summary_truncation() {
+    use anulus_core::{
+        AccessMode, HostOverview, ProtocolKind, ProtocolSessionOverview, Role, SessionExit,
+        SessionOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+    };
+    use i18n::{Locale, LocaleGuard};
+
+    let make_protocol = |state: SessionState, exit: Option<SessionExit>| ProtocolSessionOverview {
+        protocol: ProtocolKind::Acp,
+        state,
+        pending_approvals: Vec::new(),
+        pending_inbox_count: 0,
+        queued_user_turns: Vec::new(),
+        permission_mode: PermissionMode::Interactive,
+        access_mode: AccessMode::Write,
+        permission_locked: false,
+        can_switch_permission_live: true,
+        controls: SessionControls::default(),
+        active_turn: None,
+        capabilities: None,
+        engine_session_id: None,
+        exit,
+    };
+    let make_session = |session_id: &str,
+                        role: Role,
+                        parent: Option<&str>,
+                        label: Option<&str>,
+                        task_id: Option<&str>,
+                        engine: &str,
+                        protocol: ProtocolSessionOverview| SessionOverview {
+        session_id: session_id.into(),
+        label: label.map(str::to_owned),
+        title: None,
+        brief_version: task_id.map(|_| "1".into()),
+        role,
+        workspace: "studio".into(),
+        cwd: std::path::PathBuf::from("/tmp/ws"),
+        engine: engine.into(),
+        model: None,
+        requested_model: None,
+        job_id: None,
+        task_id: task_id.map(str::to_owned),
+        governance_workspace: None,
+        parent_session_id: parent.map(str::to_owned),
+        parent_job_id: None,
+        handoff_origin: None,
+        batch_id: None,
+        waiting_reply: false,
+        protocol,
+    };
+
+    let mut sessions = vec![
+        make_session(
+            "sess-l2",
+            Role::L2Interactive,
+            None,
+            None,
+            None,
+            "primary",
+            make_protocol(SessionState::Ready, None),
+        ),
+        make_session(
+            "sess-l3",
+            Role::L3,
+            Some("sess-l2"),
+            None,
+            Some("ANL-CORE-13"),
+            "agy",
+            make_protocol(SessionState::Running, None),
+        ),
+        make_session(
+            "sess-handoff",
+            Role::L2Handoff,
+            Some("sess-l2"),
+            Some("Handoff A"),
+            None,
+            "primary",
+            make_protocol(SessionState::Running, None),
+        ),
+        make_session(
+            "sess-verify",
+            Role::Verify,
+            Some("sess-l2"),
+            None,
+            Some("DOC-01"),
+            "omp",
+            make_protocol(
+                SessionState::Running,
+                Some(SessionExit {
+                    exit_code: Some(0),
+                    signal: None,
+                }),
+            ),
+        ),
+        make_session(
+            "sess-exited-state",
+            Role::L3,
+            Some("sess-l2"),
+            None,
+            Some("OLD-01"),
+            "omp",
+            make_protocol(SessionState::Exited, None),
+        ),
+        make_session(
+            "sess-other-parent",
+            Role::L3,
+            Some("sess-other"),
+            None,
+            Some("OTHER-01"),
+            "omp",
+            make_protocol(SessionState::Running, None),
+        ),
+    ];
+    for (index, name) in ["A", "B", "C", "D"].into_iter().enumerate() {
+        sessions.push(make_session(
+            &format!("sess-big-{index}"),
+            Role::L3,
+            Some("sess-big"),
+            Some(name),
+            None,
+            "omp",
+            make_protocol(SessionState::Running, None),
+        ));
+    }
+    let overview = HostOverview {
+        workspaces: Vec::new(),
+        tasks: Vec::new(),
+        sessions,
+        pending_dispatches: Vec::new(),
+        batches: Vec::new(),
+        locks: Vec::new(),
+        undelivered_receipts: Vec::new(),
+        diagnostics: std::collections::BTreeMap::new(),
+    };
+
+    let active = sidebar::active_child_sessions(&overview, "sess-l2");
+    let ids: Vec<&str> = active
+        .iter()
+        .map(|session| session.session_id.as_str())
+        .collect();
+    assert_eq!(ids, ["sess-l3", "sess-handoff"]);
+    assert!(sidebar::active_child_sessions(&overview, "sess-missing").is_empty());
+
+    {
+        let _locale = LocaleGuard::enter(Locale::ZhHans);
+        assert_eq!(sidebar::format_active_children_summary(&[]), "");
+        assert_eq!(
+            sidebar::format_active_children_summary(&active),
+            "活跃子会话：2（ANL-CORE-13 · agy (v1)、Handoff A）"
+        );
+        let big = sidebar::active_child_sessions(&overview, "sess-big");
+        assert_eq!(big.len(), 4);
+        assert_eq!(
+            sidebar::format_active_children_summary(&big),
+            "活跃子会话：4（A、B、C、+1）"
+        );
+    }
+    {
+        let _locale = LocaleGuard::enter(Locale::En);
+        assert_eq!(
+            sidebar::format_active_children_summary(&active),
+            "Active child sessions: 2 (ANL-CORE-13 · agy (v1), Handoff A)"
+        );
+        let big = sidebar::active_child_sessions(&overview, "sess-big");
+        assert_eq!(
+            sidebar::format_active_children_summary(&big),
+            "Active child sessions: 4 (A, B, C, +1)"
+        );
+    }
+}
+
+#[test]
+fn anl_lnx_15_xvfb_sidebar_child_sessions_badge_attention_and_exit() {
+    use anulus_core::{
+        AccessMode, HostOverview, ProtocolKind, ProtocolSessionOverview, Role, SessionExit,
+        SessionOverview, WorkspaceOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l2_dir = root.join("l2");
+        let l3_dir = root.join("l3");
+        for folder in [&home, &l2_dir, &l3_dir] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "l2"
+
+[[level2]]
+id = "studio"
+path = "l2"
+
+[[level3]]
+id = "studio/repo"
+path = "l3"
+level2 = "studio"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestChildSessionsBadge")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        let make_protocol =
+            |state: SessionState, exit: Option<SessionExit>| ProtocolSessionOverview {
+                protocol: ProtocolKind::Acp,
+                state,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::Interactive,
+                access_mode: AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: SessionControls::default(),
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: None,
+                exit,
+            };
+        let make_session =
+            |session_id: &str,
+             role: Role,
+             workspace: &str,
+             parent: Option<&str>,
+             label: Option<&str>,
+             title: Option<&str>,
+             task_id: Option<&str>,
+             engine: &str,
+             protocol: ProtocolSessionOverview| SessionOverview {
+                session_id: session_id.into(),
+                label: label.map(str::to_owned),
+                title: title.map(str::to_owned),
+                brief_version: task_id.map(|_| "1".into()),
+                role,
+                workspace: workspace.into(),
+                cwd: root.to_path_buf(),
+                engine: engine.into(),
+                model: None,
+                requested_model: None,
+                job_id: None,
+                task_id: task_id.map(str::to_owned),
+                governance_workspace: None,
+                parent_session_id: parent.map(str::to_owned),
+                parent_job_id: None,
+                handoff_origin: None,
+                batch_id: None,
+                waiting_reply: false,
+                protocol,
+            };
+        let base_overview = HostOverview {
+            workspaces: vec![
+                WorkspaceOverview {
+                    id: "studio".into(),
+                    path: l2_dir.clone(),
+                    role: Role::L2Interactive,
+                    parent: None,
+                },
+                WorkspaceOverview {
+                    id: "studio/repo".into(),
+                    path: l3_dir.clone(),
+                    role: Role::L3,
+                    parent: Some("studio".into()),
+                },
+            ],
+            tasks: Vec::new(),
+            sessions: vec![
+                make_session(
+                    "sess-l2",
+                    Role::L2Interactive,
+                    "studio",
+                    None,
+                    None,
+                    Some("架构评审"),
+                    None,
+                    "primary",
+                    make_protocol(SessionState::Ready, None),
+                ),
+                make_session(
+                    "sess-nochild",
+                    Role::L2Interactive,
+                    "studio",
+                    None,
+                    None,
+                    Some("无子会话"),
+                    None,
+                    "primary",
+                    make_protocol(SessionState::Ready, None),
+                ),
+                make_session(
+                    "sess-l3",
+                    Role::L3,
+                    "studio/repo",
+                    Some("sess-l2"),
+                    None,
+                    None,
+                    Some("ANL-CORE-13"),
+                    "agy",
+                    make_protocol(SessionState::Running, None),
+                ),
+                make_session(
+                    "sess-handoff",
+                    Role::L2Handoff,
+                    "studio/repo",
+                    Some("sess-l2"),
+                    Some("Handoff A"),
+                    None,
+                    None,
+                    "primary",
+                    make_protocol(SessionState::Running, None),
+                ),
+                make_session(
+                    "sess-verify",
+                    Role::Verify,
+                    "studio/repo",
+                    Some("sess-l2"),
+                    None,
+                    None,
+                    Some("DOC-01"),
+                    "omp",
+                    make_protocol(
+                        SessionState::Running,
+                        Some(SessionExit {
+                            exit_code: Some(0),
+                            signal: None,
+                        }),
+                    ),
+                ),
+            ],
+            pending_dispatches: Vec::new(),
+            batches: Vec::new(),
+            locks: Vec::new(),
+            undelivered_receipts: Vec::new(),
+            diagnostics: std::collections::BTreeMap::new(),
+        };
+
+        let row_for = |tree: &gtk4::Widget, name: &str| -> gtk4::Widget {
+            for row in find_widgets_with_class(tree, "session-row") {
+                let mut labels = Vec::new();
+                collect_labels_in_widget(&row, &mut labels);
+                if labels
+                    .iter()
+                    .any(|label| label.has_css_class("session-name") && label.text() == name)
+                {
+                    return row;
+                }
+            }
+            panic!("missing session row for {name}");
+        };
+        let badge_count = |row: &gtk4::Widget| -> String {
+            let mut labels = Vec::new();
+            collect_labels_in_widget(row, &mut labels);
+            labels
+                .into_iter()
+                .find(|label| label.has_css_class("child-sessions-count"))
+                .expect("child-sessions-count label")
+                .text()
+                .to_string()
+        };
+
+        // 1. Idle L2 parent counts only active children (2), excluding exited VERIFY.
+        window.test_render_overview(base_overview.clone());
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        let tree = window.tree.upcast_ref::<gtk4::Widget>();
+        assert_eq!(
+            find_widgets_with_class(tree, "child-sessions-badge").len(),
+            1,
+            "only the parent row may render a child-sessions badge"
+        );
+        let parent_row = row_for(tree, "架构评审");
+        let badge = find_widget_with_class(&parent_row, "child-sessions-badge").unwrap();
+        assert_eq!(badge_count(&badge), "2");
+        let dot = find_widget_with_class(&badge, "child-sessions-dot").unwrap();
+        assert!(!dot.has_css_class("attention"));
+        let badge_tip = badge.tooltip_text().expect("badge tooltip").to_string();
+        assert!(
+            badge_tip.contains(text(Key::SidebarActiveChildrenLabel)),
+            "badge tooltip missing label: {badge_tip}"
+        );
+        assert!(badge_tip.contains("ANL-CORE-13 · agy (v1)"), "{badge_tip}");
+        assert!(badge_tip.contains("Handoff A"), "{badge_tip}");
+        let row_tip = parent_row.tooltip_text().expect("row tooltip").to_string();
+        assert!(row_tip.contains("架构评审"), "{row_tip}");
+        assert!(
+            row_tip.contains(text(Key::SidebarActiveChildrenLabel)),
+            "row tooltip missing active children summary: {row_tip}"
+        );
+        assert!(row_tip.contains("ANL-CORE-13 · agy (v1)"), "{row_tip}");
+        assert!(row_tip.contains("Handoff A"), "{row_tip}");
+
+        // 4. Row without children renders no badge.
+        let plain_row = row_for(tree, "无子会话");
+        assert!(find_widget_with_class(&plain_row, "child-sessions-badge").is_none());
+
+        // 2. An active child awaiting reply marks the dot as attention.
+        let mut attention = base_overview.clone();
+        attention
+            .sessions
+            .iter_mut()
+            .find(|session| session.session_id == "sess-l3")
+            .unwrap()
+            .waiting_reply = true;
+        window.test_render_overview(attention);
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        let tree = window.tree.upcast_ref::<gtk4::Widget>();
+        let parent_row = row_for(tree, "架构评审");
+        let badge = find_widget_with_class(&parent_row, "child-sessions-badge").unwrap();
+        assert_eq!(badge_count(&badge), "2");
+        let dot = find_widget_with_class(&badge, "child-sessions-dot").unwrap();
+        assert!(dot.has_css_class("attention"));
+
+        // 3. Once every child exits, the badge disappears.
+        let mut all_exited = base_overview.clone();
+        for session in &mut all_exited.sessions {
+            if session.session_id == "sess-l3" {
+                session.protocol.exit = Some(SessionExit {
+                    exit_code: Some(0),
+                    signal: None,
+                });
+            }
+            if session.session_id == "sess-handoff" {
+                session.protocol.state = SessionState::Exited;
+            }
+        }
+        window.test_render_overview(all_exited);
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        let tree = window.tree.upcast_ref::<gtk4::Widget>();
+        assert!(find_widgets_with_class(tree, "child-sessions-badge").is_empty());
+        let parent_row = row_for(tree, "架构评审");
+        assert!(
+            !parent_row
+                .tooltip_text()
+                .unwrap()
+                .contains(text(Key::SidebarActiveChildrenLabel))
+        );
+    });
+}

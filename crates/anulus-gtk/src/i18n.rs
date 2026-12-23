@@ -198,6 +198,8 @@ resources! {
     ExitedLabel => ("已退出", "Exited"),
     ApprovalLabel => ("待确认", "Pending Confirmation"),
     ReplyLabel => ("待回复", "Awaiting Reply"),
+    SidebarActiveChildrenLabel => ("活跃子会话", "Active child sessions"),
+    SidebarActiveChildrenSeparator => ("、", ", "),
     DispatchLabel => ("待确认派发", "Pending Approval"),
     DispatchSection => ("运行策略", "Runtime Policy"),
     AllowBtn => ("放行", "Allow"),

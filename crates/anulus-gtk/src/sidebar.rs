@@ -357,7 +357,8 @@ fn workspace_rows(
             let detail = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             detail.add_css_class("batch-children");
             for member in members {
-                detail.append(&session_row(window, member, true));
+                let active_children = active_child_sessions(overview, &member.session_id);
+                detail.append(&session_row(window, member, true, &active_children));
             }
 
             let expander = gtk4::Expander::new(None);
@@ -387,13 +388,55 @@ fn workspace_rows(
             continue;
         }
         let is_child = session.parent_session_id.is_some() && session.role != Role::L2Handoff;
-        sessions.append(&session_row(window, session, is_child));
+        let active_children = active_child_sessions(overview, &session.session_id);
+        sessions.append(&session_row(window, session, is_child, &active_children));
     }
 
     for expander in batch_widgets {
         sessions.append(&expander);
     }
     section.append(&sessions);
+}
+
+pub fn active_child_sessions<'a>(
+    overview: &'a HostOverview,
+    parent_session_id: &str,
+) -> Vec<&'a SessionOverview> {
+    overview
+        .sessions
+        .iter()
+        .filter(|child| {
+            child.parent_session_id.as_deref() == Some(parent_session_id)
+                && child.protocol.exit.is_none()
+                && child.protocol.state != SessionState::Exited
+        })
+        .collect()
+}
+
+const ACTIVE_CHILDREN_SUMMARY_LIMIT: usize = 3;
+
+pub fn format_active_children_summary(children: &[&SessionOverview]) -> String {
+    if children.is_empty() {
+        return String::new();
+    }
+    let mut names: Vec<String> = children
+        .iter()
+        .take(ACTIVE_CHILDREN_SUMMARY_LIMIT)
+        .map(|child| session_display_name(child, true))
+        .collect();
+    if let Some(rest) = children
+        .len()
+        .checked_sub(names.len())
+        .filter(|rest| *rest > 0)
+    {
+        names.push(format!("+{rest}"));
+    }
+    let joined = names.join(text(Key::SidebarActiveChildrenSeparator));
+    let detail = i18n::parenthesized(&joined);
+    i18n::colon_pair(
+        Key::SidebarActiveChildrenLabel,
+        &format!("{}{detail}", children.len()),
+    )
 }
 
 pub fn session_state(session: &SessionOverview) -> (Key, &'static str) {
@@ -454,7 +497,12 @@ fn session_tooltip(session: &SessionOverview, name: &str, state_key: Key) -> Str
     parts.join(" · ")
 }
 
-fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> gtk4::Box {
+fn session_row(
+    window: &Rc<Window>,
+    session: &SessionOverview,
+    child: bool,
+    active_children: &[&SessionOverview],
+) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     row.add_css_class("session-row");
     row.set_focusable(true);
@@ -493,6 +541,35 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
     name_label.add_css_class("session-name");
     content.append(&name_label);
 
+    let children_summary = if active_children.is_empty() {
+        None
+    } else {
+        Some(format_active_children_summary(active_children))
+    };
+    if let Some(summary) = children_summary.as_deref() {
+        let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        badge.add_css_class("child-sessions-badge");
+        badge.set_valign(gtk4::Align::Center);
+        let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        dot.add_css_class("child-sessions-dot");
+        dot.set_valign(gtk4::Align::Center);
+        if active_children
+            .iter()
+            .any(|child| session_state(child).1 == "attention")
+        {
+            dot.add_css_class("attention");
+        }
+        badge.append(&dot);
+        let count = gtk4::Label::new(Some(&active_children.len().to_string()));
+        count.add_css_class("child-sessions-count");
+        count.add_css_class("numeric");
+        count.set_valign(gtk4::Align::Center);
+        badge.append(&count);
+        badge.set_tooltip_text(Some(summary));
+        badge.update_property(&[gtk4::accessible::Property::Label(summary)]);
+        content.append(&badge);
+    }
+
     if is_session_read_only(session) {
         let lock = gtk4::Image::from_icon_name("changes-prevent-symbolic");
         lock.set_pixel_size(12);
@@ -520,7 +597,11 @@ fn session_row(window: &Rc<Window>, session: &SessionOverview, child: bool) -> g
         content.append(&inbox);
     }
 
-    let tooltip = session_tooltip(session, &name, state);
+    let mut tooltip = session_tooltip(session, &name, state);
+    if let Some(summary) = children_summary.as_deref() {
+        tooltip.push_str(" · ");
+        tooltip.push_str(summary);
+    }
     row.set_tooltip_text(Some(&tooltip));
     row.update_property(&[gtk4::accessible::Property::Label(&tooltip)]);
     row.append(&content);
