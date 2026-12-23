@@ -25528,13 +25528,14 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
             let req_id = UserInputId(21);
             let (view, win) = build_cold_view("sess-cold-manual", req_id, 300, false);
             win.present();
+            view.composer().input_view.grab_focus();
             let card_widget = view
                 .turn_card(TurnId(1))
                 .unwrap()
                 .user_input_widget(req_id)
                 .unwrap();
             wait_anchored_top(&view, &card_widget);
-            pump_gtk_for(std::time::Duration::from_millis(80));
+            pump_gtk_for(std::time::Duration::from_millis(400));
             assert_anchored_head(&view, &card_widget, "part 3a cold mounted card");
 
             let adj = view.test_scroll().vadjustment();
@@ -25563,9 +25564,66 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
                     .into(),
             }));
             pump_gtk_for(std::time::Duration::from_millis(80));
+            let max_scroll_after = (adj.upper() - adj.page_size()).max(adj.lower());
             assert!(
-                adj.value() >= manual_target - 1.0,
-                "manual scroll released anchor but later layout dragged back to card head: val={} manual={manual_target}",
+                (adj.value() - manual_target).abs() <= 2.0,
+                "manual scroll released anchor but later layout moved the viewport: val={} manual={manual_target}",
+                adj.value()
+            );
+            assert!(
+                adj.value() + 20.0 < max_scroll_after,
+                "manual scroll released anchor but later layout jumped to bottom: val={} max={max_scroll_after}",
+                adj.value()
+            );
+            view.teardown();
+            win.destroy();
+            pump_gtk_for(std::time::Duration::from_millis(20));
+        }
+
+        // Part 3a-subpixel: Subpixel manual scroll-up in an anchored long card also releases sticky-bottom.
+        {
+            let req_id = UserInputId(23);
+            let (view, win) = build_cold_view("sess-cold-subpixel", req_id, 700, false);
+            win.present();
+            view.composer().input_view.grab_focus();
+            let card_widget = view
+                .turn_card(TurnId(1))
+                .unwrap()
+                .user_input_widget(req_id)
+                .unwrap();
+            wait_anchored_top(&view, &card_widget);
+            pump_gtk_for(std::time::Duration::from_millis(400));
+            assert_anchored_head(&view, &card_widget, "part 3a-subpixel cold mounted card");
+
+            let adj = view.test_scroll().vadjustment();
+            let before = adj.value();
+            let subpixel_target = (before - 0.8).max(adj.lower());
+            assert!(
+                subpixel_target < before,
+                "test needs room above anchored position (val={before} lower={})",
+                adj.lower()
+            );
+            adj.set_value(subpixel_target);
+            pump_gtk_for(std::time::Duration::from_millis(40));
+            assert!(
+                !view.test_has_pending_user_input_anchor(),
+                "subpixel upward scroll must clear the pending user-input anchor"
+            );
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+                turn: TurnId(1),
+                item: ItemId(820),
+                text: "Extra paragraph after subpixel scroll must not jump to bottom.\n\n".into(),
+            }));
+            pump_gtk_for(std::time::Duration::from_millis(80));
+            let max_scroll_after = (adj.upper() - adj.page_size()).max(adj.lower());
+            assert!(
+                (adj.value() - subpixel_target).abs() <= 2.0,
+                "subpixel scroll released anchor but later layout moved the viewport: val={} target={subpixel_target}",
+                adj.value()
+            );
+            assert!(
+                adj.value() + 20.0 < max_scroll_after,
+                "subpixel scroll released anchor but later layout jumped to bottom: val={} max={max_scroll_after}",
                 adj.value()
             );
             view.teardown();
@@ -25578,13 +25636,14 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
             let req_id = UserInputId(22);
             let (view, win) = build_cold_view("sess-cold-resolved", req_id, 500, true);
             win.present();
+            view.composer().input_view.grab_focus();
             let card_widget = view
                 .turn_card(TurnId(1))
                 .unwrap()
                 .user_input_widget(req_id)
                 .unwrap();
             wait_anchored_top(&view, &card_widget);
-            pump_gtk_for(std::time::Duration::from_millis(80));
+            pump_gtk_for(std::time::Duration::from_millis(400));
             assert_anchored_head(&view, &card_widget, "part 3b cold mounted card");
 
             view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputResolved {
@@ -25597,7 +25656,11 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
             );
             wait_until(|| {
                 pump_gtk_for(std::time::Duration::from_millis(16));
+                let adj = view.test_scroll().vadjustment();
+                let max_scroll = (adj.upper() - adj.page_size()).max(adj.lower());
                 view.test_pending_user_input_count() == 0
+                    && adj.page_size() > 0.0
+                    && max_scroll - adj.value() <= 32.0
             });
             pump_gtk_for(std::time::Duration::from_millis(80));
             assert!(
@@ -25608,6 +25671,12 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
             assert!(
                 adj.page_size() > 0.0,
                 "resolved session view must keep a measured viewport"
+            );
+            let max_scroll_after = (adj.upper() - adj.page_size()).max(adj.lower());
+            assert!(
+                max_scroll_after - adj.value() <= 32.0,
+                "resolved long card must settle back at bottom: val={} max={max_scroll_after}",
+                adj.value()
             );
             view.teardown();
             win.destroy();

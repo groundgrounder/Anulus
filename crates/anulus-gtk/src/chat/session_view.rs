@@ -114,6 +114,12 @@ impl TimelineBottomTracking {
         self.last_upper = upper;
     }
 
+    pub fn on_anchor_top(&mut self, val: f64, upper: f64) {
+        self.stick_to_bottom = false;
+        self.anchor_value = val;
+        self.last_upper = upper;
+    }
+
     pub fn on_force_bottom(&mut self) {
         self.stick_to_bottom = true;
     }
@@ -781,10 +787,13 @@ impl ChatSessionView {
                         .on_programmatic_scroll(val, upper);
                     return;
                 }
-                this.pending_user_input_anchor.borrow_mut().take();
-                this.bottom_tracking
-                    .borrow_mut()
-                    .on_value_changed(val, page, upper);
+                let had_anchor = this.pending_user_input_anchor.borrow_mut().take().is_some();
+                let mut tracking = this.bottom_tracking.borrow_mut();
+                if had_anchor && !TimelineBottomTracking::is_at_bottom(val, page, upper) {
+                    tracking.on_anchor_top(val, upper);
+                } else {
+                    tracking.on_value_changed(val, page, upper);
+                }
             }
         ));
         vadj.connect_upper_notify(glib::clone!(
