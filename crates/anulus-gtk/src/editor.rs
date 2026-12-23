@@ -75,6 +75,11 @@ enum NonTextReason {
     BrokenImage,
 }
 
+enum OpenTarget {
+    Document(Document),
+    Directory(PathBuf),
+}
+
 struct Entry {
     path: PathBuf,
     name: String,
@@ -1197,7 +1202,7 @@ impl Editor {
                 let image_allowed = forced_mode.is_none();
                 let line = location.line;
                 move |state| {
-                    read_document(&path, image_allowed && line.is_none())
+                    read_open_target(&path, image_allowed && line.is_none())
                         .map_err(|error| state.error(error))
                 }
             },
@@ -1215,16 +1220,12 @@ impl Editor {
                         && this.is_dirty();
                     if edited_during_load {
                         match result {
-                            Ok(document) => {
-                                let mode = forced_mode.unwrap_or_else(|| {
-                                    initial_view_mode(&document.path, location.line)
-                                });
+                            Ok(target) => {
                                 this.confirm_discard(move |this| {
                                     if this.revision.get() != revision {
                                         return;
                                     }
-                                    this.render(document, mode);
-                                    this.locate(location.line, location.col);
+                                    this.show_open_target(target, &location, forced_mode);
                                 });
                             }
                             Err(error) => this.error(Key::FileError, &error),
@@ -1232,18 +1233,33 @@ impl Editor {
                         return;
                     }
                     match result {
-                        Ok(document) => {
-                            let mode = forced_mode.unwrap_or_else(|| {
-                                initial_view_mode(&document.path, location.line)
-                            });
-                            this.render(document, mode);
-                            this.locate(location.line, location.col);
-                        }
+                        Ok(target) => this.show_open_target(target, &location, forced_mode),
                         Err(error) => this.error(Key::FileError, &error),
                     }
                 }
             ),
         );
+    }
+
+    fn show_open_target(
+        self: &Rc<Self>,
+        target: OpenTarget,
+        location: &Location,
+        forced_mode: Option<ViewMode>,
+    ) {
+        match target {
+            OpenTarget::Document(document) => {
+                let mode =
+                    forced_mode.unwrap_or_else(|| initial_view_mode(&document.path, location.line));
+                self.render(document, mode);
+                self.locate(location.line, location.col);
+            }
+            OpenTarget::Directory(dir) => {
+                *self.root.borrow_mut() = Some(dir.clone());
+                self.update_root_path_hint();
+                self.browse(dir);
+            }
+        }
     }
 
     fn render(self: &Rc<Self>, mut document: Document, requested_mode: ViewMode) {
@@ -2025,6 +2041,19 @@ fn read_directory(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+fn read_open_target(path: &Path, svg_preview: bool) -> io::Result<OpenTarget> {
+    let path = path.canonicalize()?;
+    let metadata = fs::metadata(&path)?;
+    if metadata.is_dir() {
+        fs::read_dir(&path)?;
+        return Ok(OpenTarget::Directory(path));
+    }
+    if !metadata.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    read_document(&path, svg_preview).map(OpenTarget::Document)
+}
+
 fn read_document(path: &Path, svg_preview: bool) -> io::Result<Document> {
     let path = path.canonicalize()?;
     if !fs::metadata(&path)?.is_file() {
@@ -2415,33 +2444,145 @@ mod anl_lnx_07_tests {
             editor.locate(Some(1), None);
             editor.save_with_callback(|ok| assert!(ok));
         }
-        editor.browse(empty_dir.clone());
-        wait_for(
-            || {
-                editor.listing.first_child().is_some_and(|widget| {
-                    widget
-                        .downcast::<gtk4::Label>()
-                        .is_ok_and(|label| label.text() == text(Key::FileEmpty))
-                })
-            },
-            &empty_dir,
-        );
-        assert_label_min_widths(&editor.listing, "empty state");
-        for path in [root.join("missing.txt"), root] {
+        let listing_has = |expected: &str| {
+            let mut labels = Vec::new();
+            collect_label_widths(editor.listing.upcast_ref(), &mut labels);
+            labels.iter().any(|(label, _)| label == expected)
+        };
+        let missing = root.join("missing.txt");
+        editor.open(Location {
+            path: missing.clone(),
+            line: None,
+            col: None,
+        });
+        wait_for(|| window.visible_dialog().is_some(), &missing);
+        let dialog = window
+            .visible_dialog()
+            .unwrap()
+            .downcast::<adw::AlertDialog>()
+            .unwrap();
+        assert_eq!(dialog.heading().as_deref(), Some(text(Key::FileError)));
+        dialog.force_close();
+        wait_for(|| window.visible_dialog().is_none(), &missing);
+        assert_label_min_widths(&editor.listing, "file tree");
+
+        let note = root.join("note.txt");
+        fs::write(&note, "original\n").unwrap();
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        for dir in [&empty_dir, &root] {
             editor.open(Location {
-                path: path.clone(),
+                path: dir.clone(),
                 line: None,
                 col: None,
             });
-            wait_for(|| window.visible_dialog().is_some(), &path);
-            let dialog = window
-                .visible_dialog()
-                .unwrap()
-                .downcast::<adw::AlertDialog>()
-                .unwrap();
-            assert_eq!(dialog.heading().as_deref(), Some(text(Key::FileError)));
-            dialog.force_close();
+            let expected_listing = if dir == &empty_dir {
+                text(Key::FileEmpty).to_owned()
+            } else {
+                "sample.PNG".to_owned()
+            };
+            wait_for(
+                || {
+                    editor.stack.visible_child_name().as_deref() == Some("tree")
+                        && editor.reveal_target() == Some((dir.clone(), true))
+                        && listing_has(&expected_listing)
+                },
+                dir,
+            );
+            assert!(
+                window.visible_dialog().is_none(),
+                "unexpected alert opening directory {}",
+                dir.display()
+            );
+            assert_eq!(editor.stack.visible_child_name().as_deref(), Some("tree"));
+            assert_eq!(editor.reveal_target(), Some((dir.clone(), true)));
+            assert_eq!(
+                editor.test_root_path_text(),
+                abbreviate_home_path(dir, &home)
+            );
+            assert_label_min_widths(&editor.listing, "file tree");
+            if dir == &empty_dir {
+                assert_label_min_widths(&editor.listing, "empty state");
+            } else {
+                assert!(listing_has("empty"));
+                assert!(listing_has("note.txt"));
+            }
         }
+
+        editor.open(Location {
+            path: note.clone(),
+            line: None,
+            col: None,
+        });
+        wait_for(
+            || {
+                editor.test_document_path().as_deref() == Some(note.as_path())
+                    && editor.stack.visible_child_name().as_deref() == Some("source")
+            },
+            &note,
+        );
+        assert!(window.visible_dialog().is_none());
+        editor.test_set_buffer_text("dirty draft\n");
+        assert!(editor.is_dirty());
+
+        editor.open(Location {
+            path: empty_dir.clone(),
+            line: None,
+            col: None,
+        });
+        wait_for(|| window.visible_dialog().is_some(), &empty_dir);
+        let discard = window
+            .visible_dialog()
+            .unwrap()
+            .downcast::<adw::AlertDialog>()
+            .unwrap();
+        assert_eq!(discard.heading().as_deref(), Some(text(Key::DiscardTitle)));
+        discard.emit_by_name::<()>("response", &[&"cancel"]);
+        discard.force_close();
+        wait_for(|| window.visible_dialog().is_none(), &empty_dir);
+        assert_eq!(editor.test_value(), "dirty draft\n");
+        assert!(editor.is_dirty());
+        assert_eq!(editor.test_document_path().as_deref(), Some(note.as_path()));
+        assert_eq!(editor.stack.visible_child_name().as_deref(), Some("source"));
+        assert_eq!(editor.reveal_target(), Some((note.clone(), false)));
+        assert_eq!(
+            editor.test_root_path_text(),
+            abbreviate_home_path(&root, &home)
+        );
+
+        editor.open(Location {
+            path: empty_dir.clone(),
+            line: None,
+            col: None,
+        });
+        wait_for(|| window.visible_dialog().is_some(), &empty_dir);
+        let discard = window
+            .visible_dialog()
+            .unwrap()
+            .downcast::<adw::AlertDialog>()
+            .unwrap();
+        assert_eq!(discard.heading().as_deref(), Some(text(Key::DiscardTitle)));
+        discard.emit_by_name_with_details::<()>(
+            "response",
+            glib::Quark::from_str("accept"),
+            &[&"accept"],
+        );
+        discard.force_close();
+        wait_for(
+            || {
+                window.visible_dialog().is_none()
+                    && editor.stack.visible_child_name().as_deref() == Some("tree")
+                    && editor.reveal_target() == Some((empty_dir.clone(), true))
+                    && listing_has(text(Key::FileEmpty))
+            },
+            &empty_dir,
+        );
+        assert!(!editor.is_dirty());
+        assert_eq!(
+            editor.test_root_path_text(),
+            abbreviate_home_path(&empty_dir, &home)
+        );
         window.close();
     }
 
