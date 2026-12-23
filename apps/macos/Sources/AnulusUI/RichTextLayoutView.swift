@@ -1030,6 +1030,11 @@ public final class ReadOnlySelectionCoordinator {
 /// Embedded read-only Core Text / TextKit text view that passes scroll events to enclosing `ScrollView`
 /// and coordinates single-selection exclusivity within its hosting `NSWindow`.
 public final class RichParagraphTextView: NSTextView {
+    /// Shared inset used by read-only text views and static single-line width measurement.
+    public nonisolated static let readOnlyContainerInset = NSSize(width: 3, height: 1.5)
+    /// Extra horizontal margin covering inline-code pill overhang and rounding.
+    private nonisolated static let naturalWidthTrailingMargin: CGFloat = 4
+
     private var isClearingSelection = false
     private var isMeasuringHeight = false
 
@@ -1045,7 +1050,7 @@ public final class RichParagraphTextView: NSTextView {
         textView.drawsBackground = false
         textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = false
-        textView.textContainerInset = NSSize(width: 3, height: 1.5)
+        textView.textContainerInset = readOnlyContainerInset
         textView.focusRingType = .none
         textView.importsGraphics = false
         textView.allowsUndo = false
@@ -1112,7 +1117,17 @@ public final class RichParagraphTextView: NSTextView {
 
     public func naturalSingleLineWidth() -> CGFloat {
         guard let storage = textStorage, storage.length > 0 else { return 0 }
-        let framesetter = CTFramesetterCreateWithAttributedString(storage)
+        return Self.naturalSingleLineWidth(for: storage, containerInset: textContainerInset)
+    }
+
+    /// Measures a single-line natural width using the same attributed builder, inset,
+    /// and trailing margin as mounted `RichParagraphTextView` instances.
+    public nonisolated static func naturalSingleLineWidth(
+        for attributed: NSAttributedString,
+        containerInset: NSSize = readOnlyContainerInset
+    ) -> CGFloat {
+        guard attributed.length > 0 else { return 0 }
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
         let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
             framesetter,
             CFRange(location: 0, length: 0),
@@ -1120,7 +1135,26 @@ public final class RichParagraphTextView: NSTextView {
             CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
             nil
         )
-        return ceil(suggested.width) + textContainerInset.width * 2 + 4
+        return ceil(suggested.width) + containerInset.width * 2 + naturalWidthTrailingMargin
+    }
+
+    public nonisolated static func naturalSingleLineWidth(
+        for block: RichTextBlockInfo,
+        compact: Bool,
+        dark: Bool,
+        increasedContrast: Bool,
+        alignment: NSTextAlignment = .natural,
+        forceBold: Bool = false
+    ) -> CGFloat {
+        let built = RichTextAttributedBuilder.attributedString(
+            for: block,
+            compact: compact,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            alignment: alignment,
+            forceBold: forceBold
+        )
+        return naturalSingleLineWidth(for: built.attributedString)
     }
 
     public func measureHeight(forWidth width: CGFloat) -> CGFloat {

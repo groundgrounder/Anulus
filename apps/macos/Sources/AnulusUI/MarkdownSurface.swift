@@ -689,13 +689,68 @@ public struct MarkdownTableView: View {
     let increasedContrast: Bool
     let onOpenLink: (String) -> Void
     var onOpenExternalURL: ((URL) -> Void)?
+    private static let columnMinWidth: CGFloat = 84
+    private static let columnMaxWidth: CGFloat = 320
+    private static let cellHorizontalPadding: CGFloat = 10
 
     private var columnCount: Int {
         max(headers.count, rows.map(\.count).max() ?? 0)
     }
 
+    /// Deterministic per-column content widths: max single-line natural width across the column,
+    /// clamped to `[84, 320]`. All-empty columns resolve to `columnMinWidth`.
+    static func columnWidths(
+        headers: [RichTextBlockInfo],
+        rows: [[RichTextBlockInfo]],
+        alignments: [TableAlignmentInfo],
+        dark: Bool,
+        increasedContrast: Bool
+    ) -> [CGFloat] {
+        let cols = max(headers.count, rows.map(\.count).max() ?? 0)
+        guard cols > 0 else { return [] }
+        var widths = Array(repeating: CGFloat(0), count: cols)
+
+        func accumulate(_ cell: RichTextBlockInfo, column: Int, isHeader: Bool) {
+            guard !cell.text.isEmpty else { return }
+            let align = column < alignments.count ? alignments[column] : .left
+            let nsAlign: NSTextAlignment = {
+                switch align {
+                case .left: return .left
+                case .center: return .center
+                case .right: return .right
+                }
+            }()
+            let natural = RichParagraphTextView.naturalSingleLineWidth(
+                for: cell,
+                compact: true,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                alignment: nsAlign,
+                forceBold: isHeader
+            )
+            widths[column] = max(widths[column], natural)
+        }
+
+        for column in 0..<cols where column < headers.count {
+            accumulate(headers[column], column: column, isHeader: true)
+        }
+        for row in rows {
+            for column in 0..<min(cols, row.count) {
+                accumulate(row[column], column: column, isHeader: false)
+            }
+        }
+        return widths.map { min(max($0, columnMinWidth), columnMaxWidth) }
+    }
+
     public var body: some View {
         let cols = columnCount
+        let colWidths = Self.columnWidths(
+            headers: headers,
+            rows: rows,
+            alignments: alignments,
+            dark: dark,
+            increasedContrast: increasedContrast
+        )
         let hairline = ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
         let border = ChromePalette.codeBorder(dark: dark, increasedContrast: increasedContrast)
         let divider = ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast)
@@ -709,7 +764,12 @@ public struct MarkdownTableView: View {
                                 let cell = col < headers.count
                                     ? headers[col]
                                     : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
-                                tableCellView(cell, column: col, isHeader: true, isLastColumn: col + 1 == cols)
+                                tableCellView(
+                                    cell,
+                                    column: col,
+                                    width: colWidths[col],
+                                    isHeader: true
+                                )
                             }
                         }
                         .background(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
@@ -721,7 +781,12 @@ public struct MarkdownTableView: View {
                                 let cell = col < row.count
                                     ? row[col]
                                     : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
-                                tableCellView(cell, column: col, isHeader: false, isLastColumn: col + 1 == cols)
+                                tableCellView(
+                                    cell,
+                                    column: col,
+                                    width: colWidths[col],
+                                    isHeader: false
+                                )
                             }
                         }
                         .background(
@@ -735,6 +800,13 @@ public struct MarkdownTableView: View {
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
+                .overlay(alignment: .topLeading) {
+                    tableVerticalBoundaries(
+                        colWidths: colWidths,
+                        hairline: hairline,
+                        divider: divider
+                    )
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
                         .strokeBorder(border, lineWidth: hairline)
@@ -743,11 +815,33 @@ public struct MarkdownTableView: View {
         }
     }
 
+    private func tableVerticalBoundaries(
+        colWidths: [CGFloat],
+        hairline: CGFloat,
+        divider: Color
+    ) -> some View {
+        Canvas { context, size in
+            guard colWidths.count > 1 else { return }
+            var boundaryX: CGFloat = 0
+            for col in 0..<(colWidths.count - 1) {
+                boundaryX += colWidths[col] + Self.cellHorizontalPadding * 2
+                let rect = CGRect(
+                    x: boundaryX - hairline,
+                    y: 0,
+                    width: hairline,
+                    height: size.height
+                )
+                context.fill(Path(rect), with: .color(divider))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
     private func tableCellView(
         _ cell: RichTextBlockInfo,
         column: Int,
-        isHeader: Bool,
-        isLastColumn: Bool
+        width: CGFloat,
+        isHeader: Bool
     ) -> some View {
         let align = column < alignments.count ? alignments[column] : .left
         let frameAlignment: Alignment = {
@@ -764,12 +858,11 @@ public struct MarkdownTableView: View {
             case .right: return .right
             }
         }()
-        let hairline = ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
-        let divider = ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast)
 
         return Group {
             if cell.text.isEmpty {
-                Color.clear.frame(minWidth: 72, minHeight: 18)
+                Color.clear
+                    .frame(width: width, height: 18, alignment: frameAlignment)
             } else {
                 RichTextBlockView(
                     block: cell,
@@ -781,17 +874,12 @@ public struct MarkdownTableView: View {
                     onOpenLink: onOpenLink,
                     onOpenExternalURL: onOpenExternalURL,
                     fitContentWidth: true,
-                    maxNaturalWidth: 320
+                    maxNaturalWidth: Self.columnMaxWidth
                 )
-                .frame(minWidth: 84, maxWidth: 320, alignment: frameAlignment)
+                .frame(width: width, alignment: frameAlignment)
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, Self.cellHorizontalPadding)
         .padding(.vertical, isHeader ? 7 : 6)
-        .overlay(alignment: .trailing) {
-            if !isLastColumn {
-                Rectangle().fill(divider).frame(width: hairline)
-            }
-        }
     }
 }

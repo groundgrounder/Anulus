@@ -696,13 +696,14 @@ struct HorizontalScrollPassthroughTests {
     private func mountTable(
         rows: [[RichTextBlockInfo]],
         headers: [RichTextBlockInfo],
+        alignments: [TableAlignmentInfo]? = nil,
         dark: Bool = false,
         increasedContrast: Bool = false
     ) -> NonIntrusiveTestWindow {
         let content = ScrollView(.vertical) {
             LazyVStack(alignment: .leading, spacing: 12) {
                 MarkdownTableView(
-                    alignments: Array(repeating: .left, count: headers.count),
+                    alignments: alignments ?? Array(repeating: .left, count: headers.count),
                     headers: headers,
                     rows: rows,
                     dark: dark,
@@ -774,6 +775,20 @@ struct HorizontalScrollPassthroughTests {
         #expect(scrollView.canScrollHorizontally)
         #expect(documentView.bounds.height > 200)
         expectUnclippedCells(in: scrollView, expectedCellCount: (1 + 5) * 3)
+
+        for (filename, dark) in [
+            ("table-multiline-wide-light@2x.png", false),
+            ("table-multiline-wide-dark@2x.png", true),
+        ] {
+            try await captureTableEvidenceIfRequested(
+                filename: filename,
+                headers: headers,
+                rows: rows,
+                alignments: Array(repeating: .left, count: headers.count),
+                dark: dark,
+                windowSize: NSSize(width: 1080, height: 620)
+            )
+        }
     }
 
     @Test("Streaming table rows grow document and scroll view heights together with zero clipping")
@@ -838,5 +853,301 @@ struct HorizontalScrollPassthroughTests {
         #expect(scrollView.naturalContentSize.width < 420)
         #expect(!scrollView.canScrollHorizontally)
         expectUnclippedCells(in: scrollView, expectedCellCount: (1 + 3) * 3)
+    }
+
+    // MARK: - 7. Non-Uniform Column Widths and Streaming Expansion
+
+    private static func tableCell(_ text: String, inlineCode: String? = nil) -> RichTextBlockInfo {
+        var spans: [InlineSpanInfo] = []
+        if let inlineCode, let range = text.range(of: inlineCode) {
+            let start = UInt64(text[..<range.lowerBound].unicodeScalars.count)
+            let end = start + UInt64(inlineCode.unicodeScalars.count)
+            spans.append(InlineSpanInfo(start: start, end: end, kind: .inlineCode))
+        }
+        return RichTextBlockInfo(text: text, spans: spans, links: [], paragraphs: [])
+    }
+
+    private static func nonUniformTableHeaders() -> [RichTextBlockInfo] {
+        ["Check", "Target", "Result"].map { tableCell($0) }
+    }
+
+    private static func nonUniformTableRows() -> [[RichTextBlockInfo]] {
+        [
+            [
+                tableCell("Transport"),
+                tableCell("bus_transport.rs", inlineCode: "bus_transport.rs"),
+                tableCell("Pass"),
+            ],
+            [
+                tableCell("Diagram"),
+                tableCell("22 Mermaid kinds"),
+                tableCell(""),
+            ],
+            [
+                tableCell(""),
+                tableCell("128 checks"),
+                tableCell("Pass"),
+            ],
+        ]
+    }
+
+    private static func nonUniformTableAlignments() -> [TableAlignmentInfo] {
+        [.left, .center, .right]
+    }
+
+    private func renderedLineCount(of textView: RichParagraphTextView) -> Int {
+        guard let container = textView.textContainer, let layoutManager = textView.layoutManager else {
+            return 0
+        }
+        layoutManager.ensureLayout(for: container)
+        let glyphRange = layoutManager.glyphRange(for: container)
+        guard glyphRange.location != NSNotFound, glyphRange.length > 0 else { return 0 }
+        var lineCount = 0
+        layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { _, _, _, _, _ in
+            lineCount += 1
+        }
+        return lineCount
+    }
+
+    private func expectSingleLine(
+        _ textView: RichParagraphTextView,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        let lineCount = renderedLineCount(of: textView)
+        #expect(lineCount == 1, "Expected single line for \(textView.string), got \(lineCount)", sourceLocation: sourceLocation)
+        let singleLineHeight = textView.measureHeight(forWidth: 10_000)
+        let renderedHeight = textView.measureHeight(forWidth: textView.bounds.width)
+        #expect(
+            renderedHeight <= singleLineHeight + 0.5,
+            "Rendered height \(renderedHeight) exceeds single-line height \(singleLineHeight) for \(textView.string)",
+            sourceLocation: sourceLocation
+        )
+    }
+
+    private func captureTableEvidenceIfRequested(
+        filename: String,
+        headers: [RichTextBlockInfo],
+        rows: [[RichTextBlockInfo]],
+        alignments: [TableAlignmentInfo],
+        dark: Bool,
+        windowSize: NSSize
+    ) async throws {
+        guard let evidenceDir = ProcessInfo.processInfo.environment["ANULUS_EVIDENCE_DIR"],
+              !evidenceDir.isEmpty else { return }
+        let outputDir = URL(fileURLWithPath: evidenceDir, isDirectory: true)
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        let content = ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                MarkdownTableView(
+                    alignments: alignments,
+                    headers: headers,
+                    rows: rows,
+                    dark: dark,
+                    increasedContrast: false,
+                    onOpenLink: { _ in }
+                )
+            }
+            .padding(16)
+        }
+        .frame(width: windowSize.width, height: windowSize.height)
+        .background(Color(nsColor: dark
+            ? NSColor(srgbRed: 0.118, green: 0.122, blue: 0.133, alpha: 1)
+            : NSColor(srgbRed: 0.976, green: 0.980, blue: 0.988, alpha: 1)))
+        .environment(\.colorScheme, dark ? .dark : .light)
+
+        let window = mountTestWindow(content, size: windowSize)
+        defer { window.close() }
+        if dark {
+            window.appearance = NSAppearance(named: .darkAqua)
+        }
+        await pumpTableLayout(window)
+        await pumpTableLayout(window)
+
+        let rendered = try #require(window.contentView)
+        rendered.layoutSubtreeIfNeeded()
+        let bounds = rendered.bounds
+        let bitmap = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(bounds.width * 2),
+            pixelsHigh: Int(bounds.height * 2),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        bitmap.size = bounds.size
+        rendered.cacheDisplay(in: bounds, to: bitmap)
+        let data = try #require(bitmap.representation(using: .png, properties: [:]))
+        #expect(data.count > 4_096)
+        try data.write(to: outputDir.appending(path: filename), options: .atomic)
+    }
+
+    @Test("Non-uniform three-column table keeps content-driven widths, alignment, and single-line cells")
+    func nonUniformTableKeepsContentDrivenWidths() async throws {
+        let headers = Self.nonUniformTableHeaders()
+        let rows = Self.nonUniformTableRows()
+        let alignments = Self.nonUniformTableAlignments()
+        let window = mountTable(rows: rows, headers: headers, alignments: alignments)
+        defer { window.close() }
+
+        await pumpTableLayout(window)
+
+        let scrollViews = collectAppKitViews(HorizontalPassthroughNSScrollView.self, in: window.contentView)
+        #expect(scrollViews.count == 1)
+        guard let scrollView = scrollViews.first, let documentView = scrollView.documentView else {
+            Issue.record("Missing table scroll view or document view")
+            return
+        }
+
+        let expectedTextViewCount = 10
+        expectUnclippedCells(in: scrollView, expectedCellCount: expectedTextViewCount)
+        #expect(!scrollView.canScrollHorizontally)
+
+        let resolved = MarkdownTableView.columnWidths(
+            headers: headers,
+            rows: rows,
+            alignments: alignments,
+            dark: false,
+            increasedContrast: false
+        )
+        #expect(resolved.count == 3)
+        for width in resolved {
+            #expect(width >= 84 && width <= 320)
+        }
+        #expect(resolved[1] > resolved[0] + 20)
+        #expect(resolved[1] > resolved[2] + 20)
+
+        let docBounds = documentView.bounds
+        let expectedDocumentWidth = resolved.reduce(0) { $0 + $1 + 20 }
+        #expect(abs(docBounds.width - expectedDocumentWidth) <= 1.5)
+
+        let textViews = collectAppKitViews(RichParagraphTextView.self, in: documentView)
+        #expect(textViews.count == expectedTextViewCount)
+
+        let column0Right = resolved[0] + 20
+        let column1Right = column0Right + resolved[1] + 20
+        let column1Center = column0Right + (resolved[1] + 20) / 2
+        let tolerance: CGFloat = 1.5
+
+        for textView in textViews {
+            let rect = textView.convert(textView.bounds, to: documentView)
+            if rect.midX < column0Right {
+                #expect(abs(rect.minX - 10) <= tolerance, "Left-aligned cell \(textView.string) misaligned: \(rect)")
+            } else if rect.midX < column1Right {
+                #expect(abs(rect.midX - column1Center) <= tolerance, "Centered cell \(textView.string) misaligned: \(rect)")
+            } else {
+                #expect(abs(rect.maxX - (docBounds.width - 10)) <= tolerance, "Right-aligned cell \(textView.string) misaligned: \(rect)")
+            }
+        }
+
+        let busTextView = try #require(textViews.first { $0.string == "bus_transport.rs" })
+        let mermaidTextView = try #require(textViews.first { $0.string == "22 Mermaid kinds" })
+        expectSingleLine(busTextView)
+        expectSingleLine(mermaidTextView)
+
+        let staticBusWidth = RichParagraphTextView.naturalSingleLineWidth(
+            for: rows[0][1],
+            compact: true,
+            dark: false,
+            increasedContrast: false,
+            alignment: .center,
+            forceBold: false
+        )
+        #expect(abs(busTextView.naturalSingleLineWidth() - staticBusWidth) <= 0.01)
+
+        for (filename, dark) in [
+            ("table-nonuniform-light@2x.png", false),
+            ("table-nonuniform-dark@2x.png", true),
+        ] {
+            try await captureTableEvidenceIfRequested(
+                filename: filename,
+                headers: headers,
+                rows: rows,
+                alignments: alignments,
+                dark: dark,
+                windowSize: NSSize(width: 420, height: 230)
+            )
+        }
+    }
+
+    @Test("Streaming wider table row expands column, document, and scroll view geometry without clipping")
+    func streamingWiderRowExpandsColumnsAndGeometry() async throws {
+        let headers = ["Check", "Target", "Result"].map { Self.tableCell($0) }
+        let alignments = Array(repeating: TableAlignmentInfo.left, count: headers.count)
+        let initialRows = [[
+            Self.tableCell("Row 1"),
+            Self.tableCell("short"),
+            Self.tableCell("Pass"),
+        ]]
+        let model = StreamingTableModel(rows: initialRows)
+        let window = mountTestWindow(
+            StreamingTableView(model: model, headers: headers, dark: false, increasedContrast: false),
+            size: NSSize(width: 700, height: 720)
+        )
+        defer { window.close() }
+
+        await pumpTableLayout(window)
+
+        let scrollViews = collectAppKitViews(HorizontalPassthroughNSScrollView.self, in: window.contentView)
+        #expect(scrollViews.count == 1)
+        guard let scrollView = scrollViews.first, let documentView = scrollView.documentView else {
+            Issue.record("Missing streaming table scroll view or document view")
+            return
+        }
+
+        let initialWidths = MarkdownTableView.columnWidths(
+            headers: headers,
+            rows: initialRows,
+            alignments: alignments,
+            dark: false,
+            increasedContrast: false
+        )
+        #expect(initialWidths.allSatisfy { abs($0 - 84) <= 0.5 })
+        let initialFrameWidth = scrollView.frame.width
+        let initialFrameHeight = scrollView.frame.height
+        let initialDocumentWidth = documentView.frame.width
+        let initialDocumentHeight = documentView.frame.height
+        expectUnclippedCells(in: scrollView, expectedCellCount: (1 + 1) * 3)
+
+        let expandedRow = [
+            Self.tableCell("Expanded"),
+            Self.tableCell("Streaming wider row content expands the target column beyond the capped width and wraps across multiple lines without clipping any cell"),
+            Self.tableCell("Pass"),
+        ]
+        let grownRows = initialRows + [expandedRow]
+        model.rows = grownRows
+        await pumpTableLayout(window, rounds: 10)
+
+        let grownWidths = MarkdownTableView.columnWidths(
+            headers: headers,
+            rows: grownRows,
+            alignments: alignments,
+            dark: false,
+            increasedContrast: false
+        )
+        #expect(grownWidths[1] > initialWidths[1] + 20)
+        #expect(abs(grownWidths[1] - 320) <= 0.5)
+
+        let grownFrameWidth = scrollView.frame.width
+        let grownFrameHeight = scrollView.frame.height
+        let grownDocumentWidth = documentView.frame.width
+        let grownDocumentHeight = documentView.frame.height
+        #expect(grownFrameWidth > initialFrameWidth + 1)
+        #expect(grownFrameHeight > initialFrameHeight + 1)
+        #expect(grownDocumentWidth > initialDocumentWidth + 1)
+        #expect(grownDocumentHeight > initialDocumentHeight + 1)
+        #expect(abs(grownFrameWidth - grownDocumentWidth) <= 1)
+        #expect(abs((grownFrameHeight - initialFrameHeight) - (grownDocumentHeight - initialDocumentHeight)) <= 1)
+        expectUnclippedCells(in: scrollView, expectedCellCount: (1 + 2) * 3)
+        #expect(!scrollView.canScrollHorizontally)
+
+        let textViews = collectAppKitViews(RichParagraphTextView.self, in: documentView)
+        let wrappedTarget = try #require(textViews.first { $0.string.hasPrefix("Streaming wider row content") })
+        #expect(abs(wrappedTarget.bounds.width - 320) <= 1)
+        #expect(renderedLineCount(of: wrappedTarget) > 1)
     }
 }
