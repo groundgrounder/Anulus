@@ -117,7 +117,7 @@ fn build_cell_label(
     let label = gtk4::Label::new(None);
     label.set_use_markup(true);
     label.set_markup(&cell_to_pango_markup(cell, is_header, palette));
-    label.set_selectable(true);
+    crate::selection::enable_exclusive_selection(&label);
     label.set_wrap(false);
     label.set_hexpand(true);
     let (xalign, justify) = match align {

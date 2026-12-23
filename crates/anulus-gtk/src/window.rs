@@ -168,6 +168,39 @@ pub(crate) fn resume_after_exit_with_timeout(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WindowShortcut {
+    OpenSettings,
+    SaveFile,
+    ToggleLeftSidebar,
+    ToggleRightSidebar,
+    ReloadConfig,
+}
+
+/// Maps main-window keyboard shortcuts (without interfering with `Ctrl+Q` or `Ctrl+Alt+1..5`).
+pub(crate) fn window_shortcut(key: gdk::Key, state: gdk::ModifierType) -> Option<WindowShortcut> {
+    let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+    let alt = state.contains(gdk::ModifierType::ALT_MASK);
+    let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+    let super_key = state.contains(gdk::ModifierType::SUPER_MASK);
+    if super_key || shift || !ctrl {
+        return None;
+    }
+    if !alt {
+        return match key {
+            gdk::Key::comma => Some(WindowShortcut::OpenSettings),
+            gdk::Key::s | gdk::Key::S => Some(WindowShortcut::SaveFile),
+            gdk::Key::r | gdk::Key::R => Some(WindowShortcut::ReloadConfig),
+            _ => None,
+        };
+    }
+    match key {
+        gdk::Key::s | gdk::Key::S => Some(WindowShortcut::ToggleLeftSidebar),
+        gdk::Key::i | gdk::Key::I => Some(WindowShortcut::ToggleRightSidebar),
+        _ => None,
+    }
+}
+
 pub struct Window {
     pub widget: adw::ApplicationWindow,
     pub worker: Worker,
@@ -176,6 +209,7 @@ pub struct Window {
     pub expanded: RefCell<BTreeSet<(String, String)>>,
     pub collapsed_workspaces: RefCell<BTreeSet<String>>,
     pub ui_prefs: Rc<UiPrefsStore>,
+    left: adw::OverlaySplitView,
     right: adw::OverlaySplitView,
     stage: SessionStage,
     editor: Rc<Editor>,
@@ -342,6 +376,7 @@ impl Window {
             expanded: RefCell::new(BTreeSet::new()),
             collapsed_workspaces: RefCell::new(BTreeSet::new()),
             ui_prefs,
+            left,
             right,
             stage,
             editor,
@@ -679,6 +714,59 @@ impl Window {
 
     pub fn open_stats_section(self: &Rc<Self>, section: crate::stats::StatsSection) {
         crate::stats::open_section(self, section);
+    }
+
+    pub(crate) fn perform_window_shortcut(self: &Rc<Self>, action: WindowShortcut) {
+        match action {
+            WindowShortcut::OpenSettings => views::settings(self),
+            WindowShortcut::SaveFile => self.editor.save(),
+            WindowShortcut::ToggleLeftSidebar => {
+                self.left.set_show_sidebar(!self.left.shows_sidebar());
+            }
+            WindowShortcut::ToggleRightSidebar => {
+                self.right.set_show_sidebar(!self.right.shows_sidebar());
+            }
+            WindowShortcut::ReloadConfig => self.reload_config_in_place(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_left_sidebar_visible(&self) -> bool {
+        self.left.shows_sidebar()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_right_sidebar_visible(&self) -> bool {
+        self.right.shows_sidebar()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_settings_window_visible(&self) -> bool {
+        self.settings_window
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
+            .is_some_and(|w| w.is_visible())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_dispatch_shortcut(
+        self: &Rc<Self>,
+        key: gdk::Key,
+        state: gdk::ModifierType,
+    ) -> glib::Propagation {
+        if self.widget.visible_dialog().is_some() {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(section) = crate::stats::shortcut_section(key, state) {
+            self.open_stats_section(section);
+            return glib::Propagation::Stop;
+        }
+        if let Some(action) = window_shortcut(key, state) {
+            self.perform_window_shortcut(action);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
     }
 
     pub fn existing_stats_window(
@@ -1053,17 +1141,15 @@ impl Window {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, key, _, state| {
+                if this.widget.visible_dialog().is_some() {
+                    return glib::Propagation::Proceed;
+                }
                 if let Some(section) = crate::stats::shortcut_section(key, state) {
                     this.open_stats_section(section);
                     return glib::Propagation::Stop;
                 }
-                let is_ctrl_r = matches!(key, gdk::Key::r | gdk::Key::R)
-                    && state.contains(gdk::ModifierType::CONTROL_MASK)
-                    && !state.contains(gdk::ModifierType::ALT_MASK)
-                    && !state.contains(gdk::ModifierType::SHIFT_MASK)
-                    && !state.contains(gdk::ModifierType::SUPER_MASK);
-                if is_ctrl_r {
-                    this.reload_config_in_place();
+                if let Some(action) = window_shortcut(key, state) {
+                    this.perform_window_shortcut(action);
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
@@ -2895,15 +2981,24 @@ pub fn alert(parent: &impl IsA<gtk4::Widget>, title: Key, detail: Option<&str>) 
     alert_text(parent, text(title), detail);
 }
 
+pub(crate) fn build_alert_detail_label(detail: &str) -> gtk4::Label {
+    let safe_detail = sanitize_credentials_in_error(detail.to_owned());
+    let label = gtk4::Label::new(Some(&safe_detail));
+    crate::selection::enable_exclusive_selection(&label);
+    label.set_wrap(true);
+    label.set_wrap_mode(pango::WrapMode::WordChar);
+    label.set_width_chars(1);
+    label.set_max_width_chars(40);
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label
+}
+
 pub fn alert_text(parent: &impl IsA<gtk4::Widget>, title: &str, detail: Option<&str>) {
     let dialog = adw::AlertDialog::new(Some(title), None);
     if let Some(detail) = detail {
-        let safe_detail = sanitize_credentials_in_error(detail.to_owned());
         let list = gtk4::Expander::new(Some(text(Key::DiagDetails)));
-        let label = gtk4::Label::new(Some(&safe_detail));
-        label.set_selectable(true);
-        label.set_wrap(true);
-        label.set_max_width_chars(60);
+        let label = build_alert_detail_label(detail);
         list.set_child(Some(&label));
         dialog.set_extra_child(Some(&list));
     }

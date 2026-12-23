@@ -80,7 +80,7 @@ impl CodeBlockCard {
 
         let code_label = gtk4::Label::new(None);
         code_label.set_use_markup(true);
-        code_label.set_selectable(true);
+        crate::selection::enable_exclusive_selection(&code_label);
         code_label.set_wrap(false);
         code_label.set_xalign(0.0);
         code_label.set_yalign(0.0);

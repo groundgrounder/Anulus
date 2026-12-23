@@ -24686,3 +24686,741 @@ general = [{{ engine = "{engine_name}" }}]
         }
     });
 }
+
+#[test]
+fn anl_lnx_14_runs_pagination_load_more_scroll_reset_and_expand_preserves_limit() {
+    use anulus_core::ledger::Timestamp;
+    use gtk4::prelude::*;
+    use stats::{RUNS_PAGE_SIZE, StatsSection, StatsTestHandle};
+    use stats_analytics::StatsRunStatusFilter;
+    use std::fs;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let saved_locale = i18n::current_locale();
+        i18n::set_locale(i18n::Locale::ZhHans);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+
+        let total_runs = 1_000usize;
+        let mut lines = String::with_capacity(total_runs * 220);
+        for i in 0..total_runs {
+            let day = 1 + (i / 100);
+            let hour = (i / 4) % 24;
+            let min = i % 60;
+            let event = if i % 5 == 0 {
+                "verify_rework"
+            } else {
+                "delivered"
+            };
+            let secret_note = if i == 0 {
+                " summary with sk-supersecret1234567890"
+            } else {
+                ""
+            };
+            let rec = serde_json::json!({
+                "ts": format!("2026-12-{day:02}T{hour:02}:{min:02}:00Z"),
+                "event_id": format!("ev-page-{i:04}"),
+                "host": if i % 2 == 0 { "ws-a" } else { "ws-b" },
+                "task_id": if i == 42 { "NEEDLE-TASK".to_owned() } else { format!("TASK-{i:04}") },
+                "job_id": format!("job-page-{i:04}"),
+                "brief_version": "v1",
+                "event": event,
+                "role": "L3",
+                "engine": "eng-a",
+                "model": "model-a",
+                "model_family": "alpha",
+                "profile": "code",
+                "duration_sec": 12,
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+                "summary": format!("row {i}{secret_note}")
+            });
+            lines.push_str(&rec.to_string());
+            lines.push('\n');
+        }
+        fs::write(home.join("root/runs/all.jsonl"), lines).unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "home/root"
+
+[engines.eng-a]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "eng-a" }]
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(std::cell::Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let handle = StatsTestHandle::open_with_options(
+            worker,
+            vec!["daily".into()],
+            StatsSection::Runs,
+            now_secs,
+            Some(glib::TimeZone::utc()),
+            |_| {},
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+        });
+        let ctrl = handle.controller().unwrap();
+        let win = handle.window().unwrap();
+        win.set_default_size(960, 640);
+        win.present();
+        pump_gtk_for(std::time::Duration::from_millis(60));
+
+        assert_eq!(RUNS_PAGE_SIZE, 80);
+        assert_eq!(ctrl.filtered_runs_count(), 1_000);
+        assert_eq!(ctrl.rendered_runs_count(), 80);
+        assert!(
+            ctrl.runs_count_badge_text().contains("1,000"),
+            "badge should show full count, got {}",
+            ctrl.runs_count_badge_text()
+        );
+        let load_more_btn = ctrl
+            .runs_load_more_button()
+            .expect("expected load-more button");
+        assert!(
+            load_more_btn.label().unwrap_or_default().contains("920"),
+            "expected remaining 920, got {:?}",
+            load_more_btn.label()
+        );
+        let inner_before = ctrl.runs_inner_box().expect("expected runs inner box");
+
+        // Click load-more: appends page 2 in place without rebuilding the inner box.
+        load_more_btn.emit_clicked();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert_eq!(ctrl.rendered_runs_count(), 160);
+        assert_eq!(
+            ctrl.runs_inner_box().as_ref(),
+            Some(&inner_before),
+            "load-more must append incrementally without rebuilding table"
+        );
+        assert!(
+            ctrl.runs_load_more_button()
+                .and_then(|b| b.label())
+                .unwrap_or_default()
+                .contains("840")
+        );
+
+        // Scroll near bottom: triggers automatic incremental append.
+        let adj = ctrl.runs_scroller().vadjustment();
+        let max_scroll = (adj.upper() - adj.page_size()).max(adj.lower());
+        assert!(max_scroll > 0.0, "expected scrollable runs viewport");
+        adj.set_value(max_scroll);
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert_eq!(ctrl.rendered_runs_count(), 240);
+        assert_eq!(
+            ctrl.runs_inner_box().as_ref(),
+            Some(&inner_before),
+            "scroll autoload must append incrementally"
+        );
+
+        // Expanding a row preserves the loaded row count and redacts secrets.
+        ctrl.toggle_run_expanded("ev-page-0000");
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert_eq!(ctrl.rendered_runs_count(), 240);
+        let mut labels = Vec::new();
+        collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut labels);
+        let combined = labels
+            .iter()
+            .map(|l| l.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !combined.contains("sk-supersecret1234567890"),
+            "expanded summary must redact credentials"
+        );
+
+        // Changing status filter resets visible limit back to RUNS_PAGE_SIZE.
+        ctrl.set_runs_status_filter(StatsRunStatusFilter::Rework);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert_eq!(ctrl.filtered_runs_count(), 200);
+        assert_eq!(ctrl.rendered_runs_count(), 80);
+
+        // Search narrowing below one page hides the load-more button.
+        ctrl.set_runs_status_filter(StatsRunStatusFilter::All);
+        ctrl.set_runs_search_text("NEEDLE-TASK");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            ctrl.filtered_runs_count() == 1
+        });
+        assert_eq!(ctrl.filtered_runs_count(), 1);
+        assert_eq!(ctrl.rendered_runs_count(), 1);
+        assert!(ctrl.runs_load_more_button().is_none());
+
+        // Clearing search restores full count and initial page; loading more then switching
+        // sections resets back to RUNS_PAGE_SIZE.
+        ctrl.set_runs_search_text("");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            ctrl.filtered_runs_count() == 1_000
+        });
+        assert_eq!(ctrl.rendered_runs_count(), 80);
+        ctrl.runs_load_more_button().unwrap().emit_clicked();
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert_eq!(ctrl.rendered_runs_count(), 160);
+        ctrl.select_section(StatsSection::Overview);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        ctrl.select_section(StatsSection::Runs);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert_eq!(ctrl.rendered_runs_count(), 80);
+
+        // Verify English load-more text.
+        i18n::set_locale(i18n::Locale::En);
+        ctrl.set_runs_status_filter(StatsRunStatusFilter::Rework);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        let en_label = ctrl
+            .runs_load_more_button()
+            .and_then(|b| b.label())
+            .unwrap_or_default();
+        assert_eq!(en_label, "Load More (120 remaining)");
+
+        win.close();
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        i18n::set_locale(saved_locale);
+    });
+}
+
+#[test]
+fn anl_lnx_14_window_shortcut_mapping_pure() {
+    use gtk4::gdk;
+    use window::{WindowShortcut, window_shortcut};
+
+    let ctrl = gdk::ModifierType::CONTROL_MASK;
+    let ctrl_alt = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+    let ctrl_shift = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
+    let ctrl_super = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SUPER_MASK;
+
+    assert_eq!(
+        window_shortcut(gdk::Key::comma, ctrl),
+        Some(WindowShortcut::OpenSettings)
+    );
+    assert_eq!(
+        window_shortcut(gdk::Key::s, ctrl),
+        Some(WindowShortcut::SaveFile)
+    );
+    assert_eq!(
+        window_shortcut(gdk::Key::S, ctrl),
+        Some(WindowShortcut::SaveFile)
+    );
+    assert_eq!(
+        window_shortcut(gdk::Key::r, ctrl),
+        Some(WindowShortcut::ReloadConfig)
+    );
+    assert_eq!(
+        window_shortcut(gdk::Key::s, ctrl_alt),
+        Some(WindowShortcut::ToggleLeftSidebar)
+    );
+    assert_eq!(
+        window_shortcut(gdk::Key::S, ctrl_alt),
+        Some(WindowShortcut::ToggleLeftSidebar)
+    );
+    assert_eq!(
+        window_shortcut(gdk::Key::i, ctrl_alt),
+        Some(WindowShortcut::ToggleRightSidebar)
+    );
+    assert_eq!(
+        window_shortcut(gdk::Key::I, ctrl_alt),
+        Some(WindowShortcut::ToggleRightSidebar)
+    );
+
+    // Non-matching modifiers and existing shortcuts must stay unshadowed.
+    assert_eq!(
+        window_shortcut(gdk::Key::comma, gdk::ModifierType::empty()),
+        None
+    );
+    assert_eq!(window_shortcut(gdk::Key::s, ctrl_shift), None);
+    assert_eq!(window_shortcut(gdk::Key::s, ctrl_super), None);
+    assert_eq!(window_shortcut(gdk::Key::i, ctrl), None);
+    assert_eq!(window_shortcut(gdk::Key::comma, ctrl_alt), None);
+    assert_eq!(window_shortcut(gdk::Key::q, ctrl), None);
+    assert_eq!(window_shortcut(gdk::Key::_1, ctrl_alt), None);
+    assert_eq!(
+        stats::shortcut_section(gdk::Key::_1, ctrl_alt),
+        Some(stats::StatsSection::Overview)
+    );
+}
+
+#[test]
+fn anl_lnx_14_xvfb_window_shortcuts_and_dialog_guard() {
+    use gtk4::gdk;
+    use libadwaita::prelude::*;
+    use std::fs;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws_dir = root.join("workspace");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        let note_path = ws_dir.join("note.txt");
+        fs::write(&note_path, "initial").unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "daily"
+path = "{}"
+
+[engines.eng-a]
+program = "/bin/sh"
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "eng-a" }}]
+"#,
+                ws_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestShortcuts14")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let ctrl_alt = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+
+        // Toggle left & right sidebars via Ctrl+Alt+S / Ctrl+Alt+I.
+        let left_initial = window.test_left_sidebar_visible();
+        assert_eq!(
+            window.test_dispatch_shortcut(gdk::Key::s, ctrl_alt),
+            glib::Propagation::Stop
+        );
+        assert_eq!(window.test_left_sidebar_visible(), !left_initial);
+        assert_eq!(
+            window.test_dispatch_shortcut(gdk::Key::s, ctrl_alt),
+            glib::Propagation::Stop
+        );
+        assert_eq!(window.test_left_sidebar_visible(), left_initial);
+
+        let right_initial = window.test_right_sidebar_visible();
+        assert_eq!(
+            window.test_dispatch_shortcut(gdk::Key::i, ctrl_alt),
+            glib::Propagation::Stop
+        );
+        assert_eq!(window.test_right_sidebar_visible(), !right_initial);
+        assert_eq!(
+            window.test_dispatch_shortcut(gdk::Key::i, ctrl_alt),
+            glib::Propagation::Stop
+        );
+        assert_eq!(window.test_right_sidebar_visible(), right_initial);
+
+        // Ctrl+S is a safe no-op when clean/no file loaded.
+        assert_eq!(
+            window.test_dispatch_shortcut(gdk::Key::s, ctrl),
+            glib::Propagation::Stop
+        );
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        // Open file, edit buffer, press Ctrl+S -> saved to disk.
+        let editor = window.test_editor();
+        editor.open(location::Location {
+            path: note_path.clone(),
+            line: None,
+            col: None,
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            editor.test_document_path().as_deref() == Some(note_path.as_path())
+        });
+        editor.test_set_buffer_text("updated-via-shortcut");
+        assert!(editor.test_is_dirty());
+        assert_eq!(
+            window.test_dispatch_shortcut(gdk::Key::s, ctrl),
+            glib::Propagation::Stop
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !editor.test_is_dirty()
+        });
+        assert_eq!(
+            fs::read_to_string(&note_path).unwrap(),
+            "updated-via-shortcut"
+        );
+
+        // Modal dialog blocks shortcuts from leaking through.
+        let alert_dlg = libadwaita::AlertDialog::new(Some("Hold"), Some("Modal active"));
+        alert_dlg.add_response("close", "Close");
+        alert_dlg.present(Some(&window.widget));
+        pump_gtk_for(std::time::Duration::from_millis(40));
+        assert!(window.widget.visible_dialog().is_some());
+        assert_eq!(
+            window.test_dispatch_shortcut(gdk::Key::s, ctrl_alt),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(window.test_left_sidebar_visible(), left_initial);
+        assert_eq!(
+            window.test_dispatch_shortcut(gdk::Key::comma, ctrl),
+            glib::Propagation::Proceed
+        );
+        assert!(!window.test_settings_window_visible());
+        alert_dlg.force_close();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+
+        // Ctrl+, opens settings once modal dialog is closed.
+        assert_eq!(
+            window.test_dispatch_shortcut(gdk::Key::comma, ctrl),
+            glib::Propagation::Stop
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            window.test_settings_window_visible()
+        });
+
+        window.close_settings_window();
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(20));
+    });
+}
+
+#[test]
+fn anl_lnx_14_xvfb_exclusive_readonly_selection() {
+    use gtk4::prelude::*;
+
+    run_on_test_gtk(|| {
+        let win1 = gtk4::Window::builder()
+            .default_width(360)
+            .default_height(200)
+            .build();
+        let bx1 = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        let label_a = gtk4::Label::new(Some("Alpha selectable paragraph"));
+        let label_b = gtk4::Label::new(Some("Beta selectable paragraph"));
+        selection::enable_exclusive_selection(&label_a);
+        selection::enable_exclusive_selection(&label_b);
+        bx1.append(&label_a);
+        bx1.append(&label_b);
+        win1.set_child(Some(&bx1));
+        win1.present();
+
+        let win2 = gtk4::Window::builder()
+            .default_width(360)
+            .default_height(200)
+            .build();
+        let label_c = gtk4::Label::new(Some("Gamma in second window"));
+        selection::enable_exclusive_selection(&label_c);
+        win2.set_child(Some(&label_c));
+        win2.present();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+
+        let win1_root = label_a.root().expect("win1 root");
+        let win2_root = label_c.root().expect("win2 root");
+        let win1_obj: glib::Object = win1_root.clone().upcast();
+        let win2_obj: glib::Object = win2_root.clone().upcast();
+        assert_ne!(win1_obj, win2_obj);
+
+        let has_selection = |label: &gtk4::Label| {
+            label
+                .selection_bounds()
+                .is_some_and(|(start, end)| start != end)
+        };
+
+        // 1. Same-window mutual exclusion within win1.
+        label_a.select_region(0, 5);
+        pump_gtk_for(std::time::Duration::from_millis(15));
+        assert_eq!(label_a.selection_bounds(), Some((0, 5)));
+        assert_eq!(
+            selection::active_label_for_root(&win1_root),
+            Some(label_a.clone())
+        );
+
+        label_b.select_region(0, 5);
+        pump_gtk_for(std::time::Duration::from_millis(15));
+        assert!(
+            !has_selection(&label_a),
+            "label A selection should be cleared when label B is selected in the same window"
+        );
+        assert_eq!(label_b.selection_bounds(), Some((0, 5)));
+        assert_eq!(
+            selection::active_label_for_root(&win1_root),
+            Some(label_b.clone())
+        );
+
+        // 2. Cross-window per-Root isolation:
+        // On X11/Xvfb, GTK4's display-wide PRIMARY clipboard clears visual highlights
+        // across windows on its own; verify our coordinator never clears or overwrites win1.
+        label_c.select_region(0, 5);
+        pump_gtk_for(std::time::Duration::from_millis(15));
+        assert_eq!(
+            selection::active_label_for_root(&win1_root),
+            Some(label_b.clone())
+        );
+        assert_eq!(
+            selection::active_label_for_root(&win2_root),
+            Some(label_c.clone())
+        );
+        assert_eq!(
+            selection::register_active_for_root(&win1_obj, &label_a),
+            Some(label_b.clone()),
+            "same-root switch must return previous active label"
+        );
+        assert_eq!(
+            selection::register_active_for_root(&win2_obj, &label_c),
+            None,
+            "cross-root registration must not clear another root's label"
+        );
+        assert_eq!(
+            selection::active_label_for_root(&win1_root),
+            Some(label_a.clone())
+        );
+
+        // 3. Destroying win2 and triggering another selection prunes stale weak references.
+        let count_before_destroy = selection::tracked_root_count();
+        assert!(count_before_destroy >= 2);
+        drop(label_c);
+        drop(win2_obj);
+        drop(win2_root);
+        win2.destroy();
+        drop(win2);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+
+        label_b.select_region(0, 5);
+        pump_gtk_for(std::time::Duration::from_millis(15));
+        assert_eq!(
+            selection::active_label_for_root(&win1_root),
+            Some(label_b.clone())
+        );
+        assert!(
+            selection::tracked_root_count() < count_before_destroy,
+            "stale weak ref for destroyed window should be pruned"
+        );
+
+        win1.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(15));
+    });
+}
+
+#[test]
+fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
+    use anulus_core::{
+        HostSessionEvent,
+        agent::{AgentEvent, ItemId, TurnId, UserInputFieldKind, UserInputId, UserInputRequest},
+    };
+    use gtk4::prelude::*;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Part 1: Short UserInputCard stays sticky at bottom.
+        {
+            let worker = worker::Worker::new();
+            let view = chat::ChatSessionView::new(
+                &worker,
+                "sess-short-uinput".into(),
+                ws.clone(),
+                ws.clone(),
+                chat::ChatSessionCallbacks::noop(),
+            );
+            let win = gtk4::Window::builder()
+                .default_width(480)
+                .default_height(380)
+                .child(&view.widget)
+                .build();
+            win.present();
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnStarted {
+                turn: TurnId(1),
+            }));
+            for i in 0..8 {
+                view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+                    turn: TurnId(1),
+                    item: ItemId(i + 1),
+                    text: format!("Prior paragraph {i} with enough content to scroll.\n\n"),
+                }));
+            }
+            pump_gtk_for(std::time::Duration::from_millis(60));
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputRequested(
+                UserInputRequest {
+                    id: UserInputId(10),
+                    turn: TurnId(1),
+                    item: None,
+                    title: Some("Short Question".into()),
+                    fields: vec![sample_user_input_field(
+                        "confirm",
+                        UserInputFieldKind::Text,
+                        true,
+                    )],
+                },
+            )));
+            pump_gtk_for(std::time::Duration::from_millis(80));
+            let adj = view.test_scroll().vadjustment();
+            let max_scroll = (adj.upper() - adj.page_size()).max(adj.lower());
+            assert!(
+                max_scroll - adj.value() <= 32.0,
+                "short card should remain sticky at bottom: val={} max={max_scroll}",
+                adj.value()
+            );
+            view.teardown();
+            win.destroy();
+            pump_gtk_for(std::time::Duration::from_millis(20));
+        }
+
+        // Part 2: Tall UserInputCard anchors near the card head so title/first field stay visible.
+        {
+            let worker = worker::Worker::new();
+            let view = chat::ChatSessionView::new(
+                &worker,
+                "sess-tall-uinput".into(),
+                ws.clone(),
+                ws.clone(),
+                chat::ChatSessionCallbacks::noop(),
+            );
+            let win = gtk4::Window::builder()
+                .default_width(480)
+                .default_height(260)
+                .child(&view.widget)
+                .build();
+            win.present();
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnStarted {
+                turn: TurnId(1),
+            }));
+            for i in 0..8 {
+                view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+                    turn: TurnId(1),
+                    item: ItemId(100 + i),
+                    text: format!("History line {i} filling the viewport before prompt.\n\n"),
+                }));
+            }
+            pump_gtk_for(std::time::Duration::from_millis(60));
+
+            let fields: Vec<_> = (0..8)
+                .map(|idx| {
+                    let mut f =
+                        sample_user_input_field(&format!("q{idx}"), UserInputFieldKind::Text, true);
+                    f.label = format!("Question {idx}: detailed configuration value");
+                    f.description = Some(
+                        "Provide detailed instructions so this prompt card exceeds viewport height."
+                            .into(),
+                    );
+                    f
+                })
+                .collect();
+            let req_id = UserInputId(11);
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputRequested(
+                UserInputRequest {
+                    id: req_id,
+                    turn: TurnId(1),
+                    item: None,
+                    title: Some("Tall Multi-Question Form".into()),
+                    fields,
+                },
+            )));
+            pump_gtk_for(std::time::Duration::from_millis(120));
+
+            let card_widget = view
+                .turn_card(TurnId(1))
+                .unwrap()
+                .user_input_widget(req_id)
+                .unwrap();
+            let bounds = card_widget.compute_bounds(view.test_feed()).unwrap();
+            let card_y = f64::from(bounds.y());
+            let card_h = f64::from(bounds.height());
+            let adj = view.test_scroll().vadjustment();
+            let max_scroll = (adj.upper() - adj.page_size()).max(adj.lower());
+            assert!(
+                card_h > adj.page_size(),
+                "expected tall card ({card_h}) to exceed viewport ({})",
+                adj.page_size()
+            );
+            assert!(
+                adj.value() <= card_y + 2.0,
+                "card top ({card_y}) must stay visible in viewport (scroll val={})",
+                adj.value()
+            );
+            assert!(
+                adj.value() + 20.0 < max_scroll,
+                "tall card must not scroll all the way to bottom (val={} max={max_scroll})",
+                adj.value()
+            );
+            view.teardown();
+            win.destroy();
+            pump_gtk_for(std::time::Duration::from_millis(20));
+        }
+    });
+}
+
+#[test]
+fn anl_lnx_14_alert_detail_label_narrow_width_zero_warnings() {
+    use gtk4::{pango, prelude::*};
+
+    run_on_test_gtk(|| {
+        let long_path = format!("/var/data/{}", "a".repeat(120));
+        let label = window::build_alert_detail_label(&long_path);
+        assert!(label.is_selectable());
+        assert!(label.wraps());
+        assert_eq!(label.wrap_mode(), pango::WrapMode::WordChar);
+        assert_eq!(label.width_chars(), 1);
+        assert_eq!(label.max_width_chars(), 40);
+        let (min_width, _, _, _) = label.measure(gtk4::Orientation::Horizontal, -1);
+        assert!(
+            min_width <= 260,
+            "expected narrow AlertDialog detail label min_width <= 260, got {min_width}"
+        );
+
+        let win = gtk4::Window::builder()
+            .default_width(324)
+            .default_height(240)
+            .build();
+        win.present();
+        window::alert_text(&win, "Error", Some(&long_path));
+        pump_gtk_for(std::time::Duration::from_millis(60));
+        win.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(20));
+    });
+}

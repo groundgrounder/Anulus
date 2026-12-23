@@ -389,6 +389,8 @@ resources! {
     StatsRunsSearchPlaceholder => ("搜索任务、工作区、主机或模型…", "Search task, workspace, host, or model…"),
     StatsRunsCountPrefix => ("共", "Total"),
     StatsRunsCountUnit => ("条", "runs"),
+    StatsRunsLoadMorePrefix => ("加载更多（剩余", "Load More ("),
+    StatsRunsLoadMoreSuffix => ("条）", "remaining)"),
     StatsTimeColumn => ("时间", "Time"),
     StatsTaskColumn => ("任务", "Task"),
     StatsWorkspaceColumn => ("工作区", "Workspace"),

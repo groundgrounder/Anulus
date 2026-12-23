@@ -302,7 +302,7 @@ impl UserBubble {
         label.set_wrap(true);
         label.set_wrap_mode(pango::WrapMode::WordChar);
         label.set_xalign(0.0);
-        label.set_selectable(true);
+        crate::selection::enable_exclusive_selection(&label);
         label.set_vexpand(false);
         connect_path_links(&label, cwd.clone(), home, on_open);
 
@@ -409,7 +409,7 @@ impl GovernanceCard {
         body_label.set_wrap(true);
         body_label.set_wrap_mode(pango::WrapMode::WordChar);
         body_label.set_xalign(0.0);
-        body_label.set_selectable(true);
+        crate::selection::enable_exclusive_selection(&body_label);
         body_label.set_vexpand(false);
         connect_path_links(&body_label, cwd.clone(), home, on_open);
 
@@ -860,7 +860,7 @@ impl ThoughtRow {
         body_label.set_wrap(true);
         body_label.set_wrap_mode(pango::WrapMode::WordChar);
         body_label.set_xalign(0.0);
-        body_label.set_selectable(true);
+        crate::selection::enable_exclusive_selection(&body_label);
         body_label.set_vexpand(false);
         revealer.set_child(Some(&body_label));
         widget.append(&revealer);
@@ -968,7 +968,7 @@ impl ToolRow {
         output_label.set_wrap_mode(pango::WrapMode::WordChar);
         output_label.set_xalign(0.0);
         output_label.set_yalign(0.0);
-        output_label.set_selectable(true);
+        crate::selection::enable_exclusive_selection(&output_label);
         output_label.set_vexpand(false);
         connect_path_links(&output_label, cwd.clone(), home, on_open);
 
@@ -1199,7 +1199,7 @@ impl SubagentCard {
         prompt_label.set_wrap_mode(pango::WrapMode::WordChar);
         prompt_label.set_xalign(0.0);
         prompt_label.set_yalign(0.0);
-        prompt_label.set_selectable(true);
+        crate::selection::enable_exclusive_selection(&prompt_label);
         connect_path_links(&prompt_label, cwd.clone(), home.clone(), on_open.clone());
         let prompt_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -1227,7 +1227,7 @@ impl SubagentCard {
         output_label.set_wrap_mode(pango::WrapMode::WordChar);
         output_label.set_xalign(0.0);
         output_label.set_yalign(0.0);
-        output_label.set_selectable(true);
+        crate::selection::enable_exclusive_selection(&output_label);
         connect_path_links(&output_label, cwd.clone(), home, on_open);
         let output_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -2082,7 +2082,7 @@ impl TextSegmentBlock {
         stream_label.set_hexpand(true);
         stream_label.set_vexpand(false);
         stream_label.set_valign(gtk4::Align::Start);
-        stream_label.set_selectable(true);
+        crate::selection::enable_exclusive_selection(&stream_label);
         stream_label.set_visible(false);
         widget.append(&stream_label);
 
@@ -2627,6 +2627,15 @@ impl AssistantTurnCard {
         let card = UserInputCard::new(request, on_submit, on_decline);
         self.append_block(TurnBlockEntry::UserInput(card));
         true
+    }
+
+    pub fn user_input_widget(&self, id: UserInputId) -> Option<gtk4::Widget> {
+        self.blocks.borrow().iter().find_map(|block| match block {
+            TurnBlockEntry::UserInput(card) if card.request_id() == id => {
+                Some(card.widget.clone().upcast())
+            }
+            _ => None,
+        })
     }
 
     pub fn resolve_user_input(

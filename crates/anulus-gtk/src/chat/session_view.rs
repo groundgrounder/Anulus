@@ -114,6 +114,12 @@ impl TimelineBottomTracking {
         self.last_upper = upper;
     }
 
+    pub fn on_anchor_top(&mut self, val: f64, upper: f64) {
+        self.stick_to_bottom = false;
+        self.anchor_value = val;
+        self.last_upper = upper;
+    }
+
     pub fn on_force_bottom(&mut self) {
         self.stick_to_bottom = true;
     }
@@ -1586,8 +1592,13 @@ impl ChatSessionView {
                 self.session_state.set(SessionState::AwaitingApproval);
                 self.sync_composer_busy();
                 let card = self.ensure_turn_card(request.turn);
-                card.add_user_input(&request);
-                self.scroll_to_bottom_if_sticky();
+                if card.add_user_input(&request) {
+                    if let Some(widget) = card.user_input_widget(request.id) {
+                        self.scroll_to_user_input_if_sticky(&widget);
+                    } else {
+                        self.scroll_to_bottom_if_sticky();
+                    }
+                }
             }
             AgentEvent::UserInputResolved { id, disposition } => {
                 self.resolved_user_inputs.borrow_mut().insert(id);
@@ -2894,6 +2905,62 @@ impl ChatSessionView {
         ));
     }
 
+    fn scroll_to_user_input_if_sticky(self: &Rc<Self>, card_widget: &gtk4::Widget) {
+        if !self.bottom_tracking.borrow().is_sticky() {
+            return;
+        }
+        if !self.messages_box.is_mapped() {
+            self.scroll_to_bottom_if_sticky();
+            return;
+        }
+        let ticks = Cell::new(0u8);
+        let card_ref = card_widget.downgrade();
+        let view_weak = Rc::downgrade(self);
+        self.messages_box.add_tick_callback(move |_, _| {
+            let Some(this) = view_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !this.bottom_tracking.borrow().is_sticky() {
+                return glib::ControlFlow::Break;
+            }
+            let count = ticks.get();
+            if count < 1 {
+                // Wait one frame tick so GTK4 finishes allocating the new card's position
+                // inside `messages_box` before measuring `compute_bounds`.
+                ticks.set(count + 1);
+                return glib::ControlFlow::Continue;
+            }
+            let adj = this.scroll.vadjustment();
+            let lower = adj.lower();
+            let page = adj.page_size();
+            let upper = adj.upper();
+            let max_scroll = (upper - page).max(lower);
+            let anchor_target = if page > 0.0 && upper > page {
+                card_ref.upgrade().and_then(|card| {
+                    let bounds = card.compute_bounds(&this.messages_box)?;
+                    if bounds.height() <= 0.0 {
+                        return None;
+                    }
+                    let card_y = f64::from(bounds.y());
+                    (card_y < max_scroll).then(|| (card_y - 12.0).clamp(lower, max_scroll))
+                })
+            } else {
+                None
+            };
+            let target = anchor_target.unwrap_or(max_scroll);
+            this.suppressing_scroll.set(true);
+            adj.set_value(target);
+            let mut tracking = this.bottom_tracking.borrow_mut();
+            if anchor_target.is_some() {
+                tracking.on_anchor_top(adj.value(), adj.upper());
+            } else {
+                tracking.on_programmatic_scroll(adj.value(), adj.upper());
+            }
+            this.suppressing_scroll.set(false);
+            glib::ControlFlow::Break
+        });
+    }
+
     pub fn apply_theme(&self, dark: bool) {
         self.dark.set(dark);
         for bubble in self.user_bubbles.borrow().iter() {
@@ -3182,6 +3249,16 @@ impl ChatSessionView {
                 break;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn test_scroll(&self) -> &gtk4::ScrolledWindow {
+        &self.scroll
+    }
+
+    #[cfg(test)]
+    pub fn test_feed(&self) -> &gtk4::Box {
+        &self.messages_box
     }
 }
 

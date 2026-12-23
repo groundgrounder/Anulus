@@ -334,7 +334,7 @@ fn build_frontmatter_card(entries: &[(String, String)]) -> gtk4::Box {
         value_label.set_hexpand(true);
         value_label.set_wrap(true);
         value_label.set_wrap_mode(pango::WrapMode::WordChar);
-        value_label.set_selectable(true);
+        crate::selection::enable_exclusive_selection(&value_label);
 
         grid.attach(&key_label, 0, row as i32, 1, 1);
         grid.attach(&value_label, 1, row as i32, 1, 1);
@@ -475,7 +475,7 @@ impl RichTextView {
             label.set_yalign(0.0);
             label.set_hexpand(true);
             label.set_vexpand(false);
-            label.set_selectable(true);
+            crate::selection::enable_exclusive_selection(&label);
             label.add_css_class("markdown-rich-label");
             if meta.heading_level.is_some() {
                 label.add_css_class("markdown-rich-heading");

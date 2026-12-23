@@ -494,6 +494,9 @@ fn format_runs_value(runs: usize) -> String {
     )
 }
 
+pub(crate) const RUNS_PAGE_SIZE: usize = 80;
+const RUNS_AUTOLOAD_MARGIN: f64 = 160.0;
+
 fn format_runs_count_badge(count: usize) -> String {
     match current_locale() {
         Locale::ZhHans => format!(
@@ -506,6 +509,23 @@ fn format_runs_count_badge(count: usize) -> String {
             "{} {}",
             format_grouped(count as u64),
             text(Key::StatsRunsCountUnit)
+        ),
+    }
+}
+
+fn format_runs_load_more_label(remaining: usize) -> String {
+    match current_locale() {
+        Locale::ZhHans => format!(
+            "{} {} {}",
+            text(Key::StatsRunsLoadMorePrefix),
+            format_grouped(remaining as u64),
+            text(Key::StatsRunsLoadMoreSuffix)
+        ),
+        Locale::En => format!(
+            "{}{} {}",
+            text(Key::StatsRunsLoadMorePrefix),
+            format_grouped(remaining as u64),
+            text(Key::StatsRunsLoadMoreSuffix)
         ),
     }
 }
@@ -584,12 +604,17 @@ pub struct StatsController {
     export_error_banner: gtk4::Box,
     export_error_label: gtk4::Label,
     page: gtk4::Box,
+    scroller: gtk4::ScrolledWindow,
     // Persistent Runs module controls (avoid destroying search input on keystrokes)
     runs_toolbar: gtk4::Box,
     runs_status_buttons: Vec<(StatsRunStatusFilter, gtk4::ToggleButton)>,
     runs_search_entry: gtk4::SearchEntry,
     runs_count_badge: gtk4::Label,
     runs_table_host: gtk4::Box,
+    runs_inner_box: RefCell<Option<gtk4::Box>>,
+    runs_columns: RefCell<Option<RunsColumns>>,
+    runs_footer_box: RefCell<Option<gtk4::Box>>,
+    runs_load_more_btn: RefCell<Option<gtk4::Button>>,
     // Mutable state
     workspace_options: RefCell<Vec<Option<String>>>,
     host_options: RefCell<Vec<Option<String>>>,
@@ -603,6 +628,11 @@ pub struct StatsController {
     did_auto_expand: Cell<bool>,
     runs_status_filter: Cell<StatsRunStatusFilter>,
     runs_search_text: RefCell<String>,
+    runs_visible_limit: Cell<usize>,
+    runs_rendered_count: Cell<usize>,
+    runs_filtered_count: Cell<usize>,
+    runs_appending_page: Cell<bool>,
+    runs_last_scroll_value: Cell<f64>,
     expanded_run_ids: RefCell<BTreeSet<String>>,
     report: RefCell<Option<StatsReport>>,
     charts: RefCell<Vec<glib::WeakRef<StatsChartCanvas>>>,
@@ -819,11 +849,16 @@ fn present_window(
         export_error_banner,
         export_error_label,
         page,
+        scroller,
         runs_toolbar,
         runs_status_buttons,
         runs_search_entry,
         runs_count_badge,
         runs_table_host,
+        runs_inner_box: RefCell::new(None),
+        runs_columns: RefCell::new(None),
+        runs_footer_box: RefCell::new(None),
+        runs_load_more_btn: RefCell::new(None),
         workspace_options: RefCell::new(initial_ws),
         host_options: RefCell::new(vec![None]),
         active_section: Cell::new(initial_section),
@@ -836,6 +871,11 @@ fn present_window(
         did_auto_expand: Cell::new(false),
         runs_status_filter: Cell::new(StatsRunStatusFilter::All),
         runs_search_text: RefCell::new(String::new()),
+        runs_visible_limit: Cell::new(RUNS_PAGE_SIZE),
+        runs_rendered_count: Cell::new(0),
+        runs_filtered_count: Cell::new(0),
+        runs_appending_page: Cell::new(false),
+        runs_last_scroll_value: Cell::new(0.0),
         expanded_run_ids: RefCell::new(BTreeSet::new()),
         report: RefCell::new(None),
         charts: RefCell::new(Vec::new()),
@@ -1021,6 +1061,7 @@ impl StatsController {
                 move |btn| {
                     if btn.is_active() && this.runs_status_filter.get() != filter {
                         this.runs_status_filter.set(filter);
+                        this.reset_runs_pagination_and_scroll();
                         this.render_runs_table();
                     }
                 }
@@ -1034,10 +1075,37 @@ impl StatsController {
                 let query = entry.text().to_string();
                 if *this.runs_search_text.borrow() != query {
                     *this.runs_search_text.borrow_mut() = query;
+                    this.reset_runs_pagination_and_scroll();
                     this.render_runs_table();
                 }
             }
         ));
+
+        self.scroller
+            .vadjustment()
+            .connect_value_changed(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |adj| {
+                    let value = adj.value();
+                    let prev = this.runs_last_scroll_value.replace(value);
+                    if this.active_section.get() != StatsSection::Runs
+                        || this.runs_rendered_count.get() >= this.runs_filtered_count.get()
+                        || value <= prev
+                    {
+                        return;
+                    }
+                    let page_size = adj.page_size();
+                    let upper = adj.upper();
+                    if page_size <= 0.0 || upper <= page_size {
+                        return;
+                    }
+                    let max_scroll = (upper - page_size).max(adj.lower());
+                    if max_scroll - value <= RUNS_AUTOLOAD_MARGIN {
+                        this.load_more_runs();
+                    }
+                }
+            ));
 
         self.runs_search_entry.connect_stop_search(glib::clone!(
             #[weak(rename_to = this)]
@@ -1072,8 +1140,11 @@ impl StatsController {
         }
         self.syncing_nav.set(false);
         self.title.set_title(text(section_title_key(section)));
-        if changed && self.report.borrow().is_some() {
-            self.render();
+        if changed {
+            self.reset_runs_pagination_and_scroll();
+            if self.report.borrow().is_some() {
+                self.render();
+            }
         }
     }
 
@@ -1175,6 +1246,7 @@ impl StatsController {
                                 this.did_auto_expand.set(true);
                             }
                             *this.report.borrow_mut() = Some(report);
+                            this.reset_runs_pagination_and_scroll();
                             this.export_btn.set_sensitive(true);
                             this.render();
                         }
@@ -2509,6 +2581,14 @@ impl StatsController {
 
     // MARK: - Module 5: Runs
 
+    fn reset_runs_pagination_and_scroll(&self) {
+        self.runs_visible_limit.set(RUNS_PAGE_SIZE);
+        let adj = self.scroller.vadjustment();
+        let lower = adj.lower();
+        self.runs_last_scroll_value.set(lower);
+        adj.set_value(lower);
+    }
+
     fn render_runs_section(self: &Rc<Self>) {
         self.page.append(&self.runs_toolbar);
         self.page.append(&self.runs_table_host);
@@ -2520,14 +2600,22 @@ impl StatsController {
             return;
         }
         clear(&self.runs_table_host);
+        self.runs_inner_box.borrow_mut().take();
+        self.runs_columns.borrow_mut().take();
+        self.runs_footer_box.borrow_mut().take();
+        self.runs_load_more_btn.borrow_mut().take();
+        self.runs_rendered_count.set(0);
+        self.runs_filtered_count.set(0);
         let Some(report) = self.report.borrow().clone() else {
             return;
         };
         let query = self.runs_search_text.borrow().clone();
         let filtered =
             stats_analytics::filtered_runs(&report.runs, self.runs_status_filter.get(), &query);
+        let total = filtered.len();
+        self.runs_filtered_count.set(total);
         self.runs_count_badge
-            .set_text(&format_runs_count_badge(filtered.len()));
+            .set_text(&format_runs_count_badge(total));
 
         let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         inner.set_hexpand(true);
@@ -2564,15 +2652,97 @@ impl StatsController {
         inner.append(&header);
 
         let tz = self.time_zone();
-        if filtered.is_empty() {
+        let render_count = if filtered.is_empty() {
             inner.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
             inner.append(&empty_table_row());
+            0
         } else {
-            for run in filtered {
+            let limit = self.runs_visible_limit.get().max(RUNS_PAGE_SIZE);
+            let count = total.min(limit);
+            for run in filtered.iter().take(count) {
                 self.append_run_log_row(&inner, run, &tz, &cols);
             }
-        }
+            count
+        };
+        self.runs_rendered_count.set(render_count);
+        *self.runs_inner_box.borrow_mut() = Some(inner.clone());
+        *self.runs_columns.borrow_mut() = Some(cols);
         self.runs_table_host.append(&wrap_table_in_card(&inner));
+        self.sync_runs_load_more_footer(total.saturating_sub(render_count));
+    }
+
+    pub(crate) fn load_more_runs(self: &Rc<Self>) {
+        if self.active_section.get() != StatsSection::Runs || self.runs_appending_page.replace(true)
+        {
+            return;
+        }
+        let Some(report) = self.report.borrow().clone() else {
+            self.runs_appending_page.set(false);
+            return;
+        };
+        let query = self.runs_search_text.borrow().clone();
+        let filtered =
+            stats_analytics::filtered_runs(&report.runs, self.runs_status_filter.get(), &query);
+        let total = filtered.len();
+        self.runs_filtered_count.set(total);
+        let already = self.runs_rendered_count.get();
+        if already >= total {
+            self.sync_runs_load_more_footer(0);
+            self.runs_appending_page.set(false);
+            return;
+        }
+        let inner = self.runs_inner_box.borrow().clone();
+        let cols = self.runs_columns.borrow().clone();
+        let (Some(inner), Some(cols)) = (inner, cols) else {
+            let next_limit = (already + RUNS_PAGE_SIZE).min(total);
+            self.runs_visible_limit.set(next_limit);
+            self.runs_appending_page.set(false);
+            self.render_runs_table();
+            return;
+        };
+        let tz = self.time_zone();
+        let next_end = (already + RUNS_PAGE_SIZE).min(total);
+        for run in &filtered[already..next_end] {
+            self.append_run_log_row(&inner, run, &tz, &cols);
+        }
+        self.runs_rendered_count.set(next_end);
+        self.runs_visible_limit
+            .set(self.runs_visible_limit.get().max(next_end));
+        self.sync_runs_load_more_footer(total.saturating_sub(next_end));
+        self.runs_appending_page.set(false);
+    }
+
+    fn sync_runs_load_more_footer(self: &Rc<Self>, remaining: usize) {
+        if remaining == 0 {
+            if let Some(footer) = self.runs_footer_box.borrow_mut().take()
+                && footer.parent().as_ref() == Some(self.runs_table_host.upcast_ref())
+            {
+                self.runs_table_host.remove(&footer);
+            }
+            self.runs_load_more_btn.borrow_mut().take();
+            return;
+        }
+        let label = format_runs_load_more_label(remaining);
+        if let Some(btn) = self.runs_load_more_btn.borrow().as_ref() {
+            btn.set_label(&label);
+            return;
+        }
+        let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        footer.add_css_class("stats-runs-load-more-row");
+        footer.set_halign(gtk4::Align::Center);
+        let btn = gtk4::Button::with_label(&label);
+        btn.add_css_class("stats-runs-load-more-btn");
+        btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.load_more_runs();
+            }
+        ));
+        footer.append(&btn);
+        self.runs_table_host.append(&footer);
+        *self.runs_footer_box.borrow_mut() = Some(footer);
+        *self.runs_load_more_btn.borrow_mut() = Some(btn);
     }
 
     fn append_run_log_row(
@@ -2760,7 +2930,7 @@ impl StatsController {
             };
             summary_lbl.set_xalign(0.0);
             summary_lbl.set_wrap(true);
-            summary_lbl.set_selectable(true);
+            crate::selection::enable_exclusive_selection(&summary_lbl);
             detail_box.append(&summary_lbl);
 
             if let Some(reason) = run.reason_code {
@@ -2935,6 +3105,7 @@ impl BreakdownColumns {
     }
 }
 
+#[derive(Clone)]
 struct RunsColumns {
     chevron: gtk4::SizeGroup,
     time: gtk4::SizeGroup,
@@ -3749,12 +3920,37 @@ impl StatsController {
             btn.set_active(true);
         } else {
             self.runs_status_filter.set(filter);
+            self.reset_runs_pagination_and_scroll();
             self.render_runs_table();
         }
     }
 
     pub(crate) fn set_runs_search_text(self: &Rc<Self>, query: &str) {
         self.runs_search_entry.set_text(query);
+    }
+
+    pub(crate) fn rendered_runs_count(&self) -> usize {
+        self.runs_rendered_count.get()
+    }
+
+    pub(crate) fn filtered_runs_count(&self) -> usize {
+        self.runs_filtered_count.get()
+    }
+
+    pub(crate) fn runs_count_badge_text(&self) -> String {
+        self.runs_count_badge.text().into()
+    }
+
+    pub(crate) fn runs_load_more_button(&self) -> Option<gtk4::Button> {
+        self.runs_load_more_btn.borrow().clone()
+    }
+
+    pub(crate) fn runs_inner_box(&self) -> Option<gtk4::Box> {
+        self.runs_inner_box.borrow().clone()
+    }
+
+    pub(crate) fn runs_scroller(&self) -> &gtk4::ScrolledWindow {
+        &self.scroller
     }
 
     pub(crate) fn expanded_families(&self) -> BTreeSet<String> {

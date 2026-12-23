@@ -1583,7 +1583,7 @@ impl Editor {
         }
     }
 
-    fn save(self: &Rc<Self>) {
+    pub fn save(self: &Rc<Self>) {
         self.save_with_callback(|_| {});
     }
 

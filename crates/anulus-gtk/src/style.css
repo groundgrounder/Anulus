@@ -2164,6 +2164,16 @@ button.stats-run-row-btn:hover {
   font-size: 0.86em;
 }
 
+.stats-runs-load-more-row {
+  padding: 10px 0 4px 0;
+}
+
+.stats-runs-load-more-btn {
+  padding: 6px 16px;
+  border-radius: 999px;
+  font-size: 0.86em;
+}
+
 .stats-profile-badge {
   font-size: 0.72em;
   font-weight: 500;
