@@ -25248,7 +25248,10 @@ fn anl_lnx_14_xvfb_exclusive_readonly_selection() {
 fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
     use anulus_core::{
         HostSessionEvent,
-        agent::{AgentEvent, ItemId, TurnId, UserInputFieldKind, UserInputId, UserInputRequest},
+        agent::{
+            AgentEvent, ItemId, TurnId, UserInputDisposition, UserInputFieldKind, UserInputId,
+            UserInputRequest,
+        },
     };
     use gtk4::prelude::*;
 
@@ -25257,6 +25260,127 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
+
+        let long_fields = || -> Vec<anulus_core::agent::UserInputField> {
+            (0..8)
+                .map(|idx| {
+                    let mut f =
+                        sample_user_input_field(&format!("q{idx}"), UserInputFieldKind::Text, true);
+                    f.label = format!("Question {idx}: detailed configuration value");
+                    f.description = Some(
+                        "Provide detailed instructions so this prompt card exceeds viewport height."
+                            .into(),
+                    );
+                    f
+                })
+                .collect()
+        };
+
+        let anchored_top_metrics =
+            |view: &Rc<chat::ChatSessionView>, card: &gtk4::Widget| -> Option<(f64, f64, f64)> {
+                let bounds = card.compute_bounds(view.test_feed())?;
+                let card_y = f64::from(bounds.y());
+                let card_h = f64::from(bounds.height());
+                let adj = view.test_scroll().vadjustment();
+                let max_scroll = (adj.upper() - adj.page_size()).max(adj.lower());
+                (card.is_mapped()
+                    && card_h > adj.page_size()
+                    && adj.value() <= card_y + 2.0
+                    && adj.value() + 20.0 < max_scroll)
+                    .then_some((card_y, card_h, max_scroll))
+            };
+
+        let wait_anchored_top = |view: &Rc<chat::ChatSessionView>, card: &gtk4::Widget| {
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                anchored_top_metrics(view, card).is_some()
+            });
+        };
+
+        let assert_anchored_head = |view: &Rc<chat::ChatSessionView>,
+                                    card: &gtk4::Widget,
+                                    label: &str| {
+            let bounds = card
+                .compute_bounds(view.test_feed())
+                .unwrap_or_else(|| panic!("{label}: card must have bounds"));
+            let card_y = f64::from(bounds.y());
+            let card_h = f64::from(bounds.height());
+            let adj = view.test_scroll().vadjustment();
+            let max_scroll = (adj.upper() - adj.page_size()).max(adj.lower());
+            assert!(card.is_mapped(), "{label}: card must be mapped");
+            assert!(
+                card_h > adj.page_size(),
+                "{label}: expected tall card ({card_h}) to exceed viewport ({})",
+                adj.page_size()
+            );
+            assert!(
+                adj.value() <= card_y + 2.0,
+                "{label}: card top ({card_y}) must stay visible in viewport (scroll val={})",
+                adj.value()
+            );
+            assert!(
+                adj.value() + 20.0 < max_scroll,
+                "{label}: tall card must not scroll all the way to bottom (val={} max={max_scroll})",
+                adj.value()
+            );
+        };
+
+        let build_cold_view = |session_id: &str,
+                               req_id: UserInputId,
+                               item_base: u64,
+                               below_text: bool|
+         -> (Rc<chat::ChatSessionView>, gtk4::Window) {
+            let worker = worker::Worker::new();
+            let view = chat::ChatSessionView::new(
+                &worker,
+                session_id.into(),
+                ws.clone(),
+                ws.clone(),
+                chat::ChatSessionCallbacks::noop(),
+            );
+            let win = gtk4::Window::builder()
+                .default_width(480)
+                .default_height(260)
+                .child(&view.widget)
+                .build();
+            assert!(
+                !win.is_mapped(),
+                "{session_id}: cold mount must start unmapped"
+            );
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::TurnStarted {
+                turn: TurnId(1),
+            }));
+            for i in 0..8 {
+                view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+                    turn: TurnId(1),
+                    item: ItemId(item_base + i),
+                    text: format!("Cold history line {i} filling the viewport.\n\n"),
+                }));
+            }
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputRequested(
+                UserInputRequest {
+                    id: req_id,
+                    turn: TurnId(1),
+                    item: None,
+                    title: Some("Tall Multi-Question Form".into()),
+                    fields: long_fields(),
+                },
+            )));
+            if below_text {
+                let mut text = String::new();
+                for i in 0..12 {
+                    text.push_str(&format!(
+                            "Follow-up paragraph {i} below the prompt card with enough content to keep the viewport scrollable.\n\n"
+                        ));
+                }
+                view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+                    turn: TurnId(1),
+                    item: ItemId(item_base + 100),
+                    text,
+                }));
+            }
+            (view, win)
+        };
 
         // Part 1: Short UserInputCard stays sticky at bottom.
         {
@@ -25270,7 +25394,7 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
             );
             let win = gtk4::Window::builder()
                 .default_width(480)
-                .default_height(380)
+                .default_height(520)
                 .child(&view.widget)
                 .build();
             win.present();
@@ -25284,10 +25408,10 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
                     text: format!("Prior paragraph {i} with enough content to scroll.\n\n"),
                 }));
             }
-            pump_gtk_for(std::time::Duration::from_millis(60));
+            let short_req_id = UserInputId(10);
             view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputRequested(
                 UserInputRequest {
-                    id: UserInputId(10),
+                    id: short_req_id,
                     turn: TurnId(1),
                     item: None,
                     title: Some("Short Question".into()),
@@ -25298,9 +25422,40 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
                     )],
                 },
             )));
-            pump_gtk_for(std::time::Duration::from_millis(80));
+            let short_card = view
+                .turn_card(TurnId(1))
+                .unwrap()
+                .user_input_widget(short_req_id)
+                .unwrap();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                let adj = view.test_scroll().vadjustment();
+                let max_scroll = (adj.upper() - adj.page_size()).max(adj.lower());
+                view.turn_card(TurnId(1))
+                    .and_then(|turn| turn.surface())
+                    .is_some()
+                    && view.test_feed().is_mapped()
+                    && short_card.is_mapped()
+                    && short_card
+                        .compute_bounds(view.test_feed())
+                        .is_some_and(|bounds| bounds.height() > 0.0)
+                    && adj.page_size() > 0.0
+                    && adj.upper() > adj.page_size()
+                    && max_scroll - adj.value() <= 32.0
+            });
             let adj = view.test_scroll().vadjustment();
             let max_scroll = (adj.upper() - adj.page_size()).max(adj.lower());
+            let card_h = f64::from(
+                short_card
+                    .compute_bounds(view.test_feed())
+                    .unwrap()
+                    .height(),
+            );
+            assert!(
+                card_h < adj.page_size(),
+                "short card ({card_h}) must fit inside viewport ({})",
+                adj.page_size()
+            );
             assert!(
                 max_scroll - adj.value() <= 32.0,
                 "short card should remain sticky at bottom: val={} max={max_scroll}",
@@ -25337,20 +25492,14 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
                     text: format!("History line {i} filling the viewport before prompt.\n\n"),
                 }));
             }
-            pump_gtk_for(std::time::Duration::from_millis(60));
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                let adj = view.test_scroll().vadjustment();
+                view.test_feed().is_mapped()
+                    && adj.page_size() > 0.0
+                    && adj.upper() > adj.page_size()
+            });
 
-            let fields: Vec<_> = (0..8)
-                .map(|idx| {
-                    let mut f =
-                        sample_user_input_field(&format!("q{idx}"), UserInputFieldKind::Text, true);
-                    f.label = format!("Question {idx}: detailed configuration value");
-                    f.description = Some(
-                        "Provide detailed instructions so this prompt card exceeds viewport height."
-                            .into(),
-                    );
-                    f
-                })
-                .collect();
             let req_id = UserInputId(11);
             view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputRequested(
                 UserInputRequest {
@@ -25358,35 +25507,107 @@ fn anl_lnx_14_xvfb_long_user_input_card_scroll_and_short_card_sticky() {
                     turn: TurnId(1),
                     item: None,
                     title: Some("Tall Multi-Question Form".into()),
-                    fields,
+                    fields: long_fields(),
                 },
             )));
-            pump_gtk_for(std::time::Duration::from_millis(120));
-
             let card_widget = view
                 .turn_card(TurnId(1))
                 .unwrap()
                 .user_input_widget(req_id)
                 .unwrap();
-            let bounds = card_widget.compute_bounds(view.test_feed()).unwrap();
-            let card_y = f64::from(bounds.y());
-            let card_h = f64::from(bounds.height());
+            wait_anchored_top(&view, &card_widget);
+            pump_gtk_for(std::time::Duration::from_millis(80));
+            assert_anchored_head(&view, &card_widget, "part 2 tall card");
+            view.teardown();
+            win.destroy();
+            pump_gtk_for(std::time::Duration::from_millis(20));
+        }
+
+        // Part 3a: Cold-mounted unmapped long card anchors to card head, then manual scroll releases it.
+        {
+            let req_id = UserInputId(21);
+            let (view, win) = build_cold_view("sess-cold-manual", req_id, 300, false);
+            win.present();
+            let card_widget = view
+                .turn_card(TurnId(1))
+                .unwrap()
+                .user_input_widget(req_id)
+                .unwrap();
+            wait_anchored_top(&view, &card_widget);
+            pump_gtk_for(std::time::Duration::from_millis(80));
+            assert_anchored_head(&view, &card_widget, "part 3a cold mounted card");
+
             let adj = view.test_scroll().vadjustment();
             let max_scroll = (adj.upper() - adj.page_size()).max(adj.lower());
+            let card_y = f64::from(card_widget.compute_bounds(view.test_feed()).unwrap().y());
+            let manual_target = (card_y + 10.0).min(max_scroll);
             assert!(
-                card_h > adj.page_size(),
-                "expected tall card ({card_h}) to exceed viewport ({})",
-                adj.page_size()
+                manual_target > card_y + 4.0,
+                "test needs room below anchored card top (card_y={card_y} max={max_scroll})"
+            );
+            adj.set_value(manual_target);
+            pump_gtk_for(std::time::Duration::from_millis(40));
+            assert!(
+                !view.test_has_pending_user_input_anchor(),
+                "manual downward scroll must clear the pending user-input anchor"
             );
             assert!(
-                adj.value() <= card_y + 2.0,
-                "card top ({card_y}) must stay visible in viewport (scroll val={})",
+                adj.value() > card_y + 4.0,
+                "manual downward scroll must clear user-input anchor: val={} card_y={card_y}",
                 adj.value()
             );
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+                turn: TurnId(1),
+                item: ItemId(390),
+                text: "Extra paragraph after manual scroll must not re-anchor the card head.\n\n"
+                    .into(),
+            }));
+            pump_gtk_for(std::time::Duration::from_millis(80));
             assert!(
-                adj.value() + 20.0 < max_scroll,
-                "tall card must not scroll all the way to bottom (val={} max={max_scroll})",
+                adj.value() >= manual_target - 1.0,
+                "manual scroll released anchor but later layout dragged back to card head: val={} manual={manual_target}",
                 adj.value()
+            );
+            view.teardown();
+            win.destroy();
+            pump_gtk_for(std::time::Duration::from_millis(20));
+        }
+
+        // Part 3b: Cold-mounted unmapped long card releases anchor on UserInputResolved and settles at bottom.
+        {
+            let req_id = UserInputId(22);
+            let (view, win) = build_cold_view("sess-cold-resolved", req_id, 500, true);
+            win.present();
+            let card_widget = view
+                .turn_card(TurnId(1))
+                .unwrap()
+                .user_input_widget(req_id)
+                .unwrap();
+            wait_anchored_top(&view, &card_widget);
+            pump_gtk_for(std::time::Duration::from_millis(80));
+            assert_anchored_head(&view, &card_widget, "part 3b cold mounted card");
+
+            view.apply_event(HostSessionEvent::Agent(AgentEvent::UserInputResolved {
+                id: req_id,
+                disposition: UserInputDisposition::Submitted,
+            }));
+            assert!(
+                !view.test_has_pending_user_input_anchor(),
+                "UserInputResolved must clear the pending user-input anchor"
+            );
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                view.test_pending_user_input_count() == 0
+            });
+            pump_gtk_for(std::time::Duration::from_millis(80));
+            assert!(
+                !view.test_has_pending_user_input_anchor(),
+                "resolved long card must not restore its pending user-input anchor after layout settles"
+            );
+            let adj = view.test_scroll().vadjustment();
+            assert!(
+                adj.page_size() > 0.0,
+                "resolved session view must keep a measured viewport"
             );
             view.teardown();
             win.destroy();

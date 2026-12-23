@@ -114,12 +114,6 @@ impl TimelineBottomTracking {
         self.last_upper = upper;
     }
 
-    pub fn on_anchor_top(&mut self, val: f64, upper: f64) {
-        self.stick_to_bottom = false;
-        self.anchor_value = val;
-        self.last_upper = upper;
-    }
-
     pub fn on_force_bottom(&mut self) {
         self.stick_to_bottom = true;
     }
@@ -145,6 +139,12 @@ impl TimelineBottomTracking {
         }
         self.last_upper = upper;
     }
+}
+
+enum ScrollIntent {
+    Bottom,
+    AnchorTop(f64),
+    WaitForLayout,
 }
 
 type BootstrapData = (
@@ -243,6 +243,7 @@ pub struct ChatSessionView {
     dark: Cell<bool>,
     content_width: Cell<f64>,
     bottom_tracking: RefCell<TimelineBottomTracking>,
+    pending_user_input_anchor: RefCell<Option<glib::WeakRef<gtk4::Widget>>>,
     suppressing_scroll: Cell<bool>,
     scroll_pending: Cell<bool>,
     poll_source: RefCell<Option<glib::SourceId>>,
@@ -659,6 +660,7 @@ impl ChatSessionView {
             dark: Cell::new(dark),
             content_width: Cell::new(640.0),
             bottom_tracking: RefCell::new(TimelineBottomTracking::default()),
+            pending_user_input_anchor: RefCell::new(None),
             suppressing_scroll: Cell::new(false),
             scroll_pending: Cell::new(false),
             poll_source: RefCell::new(None),
@@ -779,6 +781,7 @@ impl ChatSessionView {
                         .on_programmatic_scroll(val, upper);
                     return;
                 }
+                this.pending_user_input_anchor.borrow_mut().take();
                 this.bottom_tracking
                     .borrow_mut()
                     .on_value_changed(val, page, upper);
@@ -790,6 +793,11 @@ impl ChatSessionView {
             move |_| this.scroll_to_bottom_if_sticky()
         ));
         vadj.connect_page_size_notify(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.scroll_to_bottom_if_sticky()
+        ));
+        self.messages_box.connect_map(glib::clone!(
             #[weak(rename_to = this)]
             self,
             move |_| this.scroll_to_bottom_if_sticky()
@@ -1603,6 +1611,22 @@ impl ChatSessionView {
             AgentEvent::UserInputResolved { id, disposition } => {
                 self.resolved_user_inputs.borrow_mut().insert(id);
                 self.pending_user_inputs.borrow_mut().remove(&id);
+                let cleared_anchor = self
+                    .pending_user_input_anchor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|anchor| {
+                        self.pending_user_inputs.borrow().is_empty()
+                            || anchor.upgrade().is_some_and(|anchored| {
+                                self.turns.borrow().values().any(|card| {
+                                    card.user_input_widget(id)
+                                        .is_some_and(|widget| anchored == widget)
+                                })
+                            })
+                    });
+                if cleared_anchor {
+                    self.pending_user_input_anchor.borrow_mut().take();
+                }
                 let submitted_summary = self
                     .pending_user_input_summaries
                     .borrow_mut()
@@ -1702,6 +1726,7 @@ impl ChatSessionView {
                 if !self.completed_turns.borrow_mut().insert(turn) {
                     return;
                 }
+                self.pending_user_input_anchor.borrow_mut().take();
                 let recorded = self.turn_usage.borrow_mut().remove(&turn);
                 let effective_usage = match usage {
                     Some(u) => match u.scope {
@@ -2862,6 +2887,7 @@ impl ChatSessionView {
     }
 
     fn force_scroll_to_bottom(self: &Rc<Self>) {
+        self.pending_user_input_anchor.borrow_mut().take();
         self.bottom_tracking.borrow_mut().on_force_bottom();
         self.scroll_to_bottom_if_sticky();
         if let Some(old) = self.scroll_confirm_source.borrow_mut().take() {
@@ -2894,7 +2920,11 @@ impl ChatSessionView {
                     return;
                 }
                 let adj = this.scroll.vadjustment();
-                let target = (adj.upper() - adj.page_size()).max(adj.lower());
+                let target = match this.resolve_scroll_intent() {
+                    ScrollIntent::WaitForLayout => return,
+                    ScrollIntent::AnchorTop(target) => target,
+                    ScrollIntent::Bottom => (adj.upper() - adj.page_size()).max(adj.lower()),
+                };
                 this.suppressing_scroll.set(true);
                 adj.set_value(target);
                 this.bottom_tracking
@@ -2905,60 +2935,45 @@ impl ChatSessionView {
         ));
     }
 
+    fn resolve_scroll_intent(&self) -> ScrollIntent {
+        let Some(anchor) = self.pending_user_input_anchor.borrow().clone() else {
+            return ScrollIntent::Bottom;
+        };
+        let Some(card) = anchor.upgrade() else {
+            self.pending_user_input_anchor.borrow_mut().take();
+            return ScrollIntent::Bottom;
+        };
+        if !self.messages_box.is_mapped() {
+            return ScrollIntent::WaitForLayout;
+        }
+        let adj = self.scroll.vadjustment();
+        let lower = adj.lower();
+        let page = adj.page_size();
+        let upper = adj.upper();
+        if page <= 0.0 || upper <= page {
+            return ScrollIntent::WaitForLayout;
+        }
+        let Some(bounds) = card.compute_bounds(&self.messages_box) else {
+            return ScrollIntent::WaitForLayout;
+        };
+        if bounds.height() <= 0.0 {
+            return ScrollIntent::WaitForLayout;
+        }
+        let max_scroll = (upper - page).max(lower);
+        let card_y = f64::from(bounds.y());
+        if card_y < max_scroll {
+            ScrollIntent::AnchorTop((card_y - 12.0).clamp(lower, max_scroll))
+        } else {
+            ScrollIntent::Bottom
+        }
+    }
+
     fn scroll_to_user_input_if_sticky(self: &Rc<Self>, card_widget: &gtk4::Widget) {
         if !self.bottom_tracking.borrow().is_sticky() {
             return;
         }
-        if !self.messages_box.is_mapped() {
-            self.scroll_to_bottom_if_sticky();
-            return;
-        }
-        let ticks = Cell::new(0u8);
-        let card_ref = card_widget.downgrade();
-        let view_weak = Rc::downgrade(self);
-        self.messages_box.add_tick_callback(move |_, _| {
-            let Some(this) = view_weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if !this.bottom_tracking.borrow().is_sticky() {
-                return glib::ControlFlow::Break;
-            }
-            let count = ticks.get();
-            if count < 1 {
-                // Wait one frame tick so GTK4 finishes allocating the new card's position
-                // inside `messages_box` before measuring `compute_bounds`.
-                ticks.set(count + 1);
-                return glib::ControlFlow::Continue;
-            }
-            let adj = this.scroll.vadjustment();
-            let lower = adj.lower();
-            let page = adj.page_size();
-            let upper = adj.upper();
-            let max_scroll = (upper - page).max(lower);
-            let anchor_target = if page > 0.0 && upper > page {
-                card_ref.upgrade().and_then(|card| {
-                    let bounds = card.compute_bounds(&this.messages_box)?;
-                    if bounds.height() <= 0.0 {
-                        return None;
-                    }
-                    let card_y = f64::from(bounds.y());
-                    (card_y < max_scroll).then(|| (card_y - 12.0).clamp(lower, max_scroll))
-                })
-            } else {
-                None
-            };
-            let target = anchor_target.unwrap_or(max_scroll);
-            this.suppressing_scroll.set(true);
-            adj.set_value(target);
-            let mut tracking = this.bottom_tracking.borrow_mut();
-            if anchor_target.is_some() {
-                tracking.on_anchor_top(adj.value(), adj.upper());
-            } else {
-                tracking.on_programmatic_scroll(adj.value(), adj.upper());
-            }
-            this.suppressing_scroll.set(false);
-            glib::ControlFlow::Break
-        });
+        *self.pending_user_input_anchor.borrow_mut() = Some(card_widget.downgrade());
+        self.scroll_to_bottom_if_sticky();
     }
 
     pub fn apply_theme(&self, dark: bool) {
@@ -3045,6 +3060,7 @@ impl ChatSessionView {
         self.turn_usage.borrow_mut().clear();
         self.hidden_auto_approvals.borrow_mut().clear();
         self.pending_user_inputs.borrow_mut().clear();
+        self.pending_user_input_anchor.borrow_mut().take();
         self.resolved_user_inputs.borrow_mut().clear();
         self.pending_user_input_summaries.borrow_mut().clear();
         self.pending_permission_modes.borrow_mut().clear();
@@ -3237,6 +3253,11 @@ impl ChatSessionView {
     #[cfg(test)]
     pub fn test_pending_user_input_count(&self) -> usize {
         self.pending_user_inputs.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub fn test_has_pending_user_input_anchor(&self) -> bool {
+        self.pending_user_input_anchor.borrow().is_some()
     }
 
     #[cfg(test)]
