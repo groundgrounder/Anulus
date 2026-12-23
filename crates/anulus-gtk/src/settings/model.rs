@@ -1256,6 +1256,7 @@ pub struct ValidatedSettings {
 
 pub struct SettingsSubmission {
     pub confirm: bool,
+    pub skip_auto_verify: bool,
     pub direct: bool,
     pub proxy: String,
     pub external: String,
@@ -1290,7 +1291,7 @@ impl SettingsSubmission {
         proxy.strict_direct = self.direct;
         let runtime = RuntimeSettings {
             confirm_before_dispatch: self.confirm,
-            skip_auto_verify: false,
+            skip_auto_verify: self.skip_auto_verify,
             proxy,
             external_editor,
         };

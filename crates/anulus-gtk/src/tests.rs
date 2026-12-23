@@ -5954,6 +5954,7 @@ HTTPS_PROXY = "{proxy_url}"
     );
     let invalid_sub = crate::settings::model::SettingsSubmission {
         confirm: true,
+        skip_auto_verify: false,
         direct: true,
         proxy: String::new(),
         external: String::new(),
@@ -5986,6 +5987,7 @@ HTTPS_PROXY = "{proxy_url}"
     );
     let valid_sub = crate::settings::model::SettingsSubmission {
         confirm: true,
+        skip_auto_verify: false,
         direct: true,
         proxy: format!("[profiles.corp.env]\nHTTPS_PROXY = \"{proxy_url}\"\n"),
         external: String::new(),
@@ -11399,6 +11401,7 @@ fn settings_4tab_model_workspaces_routing_and_error_classification() {
     // Empty built-ins are omitted on save; populated profiles preserve thought_level.
     let validated = SettingsSubmission {
         confirm: true,
+        skip_auto_verify: false,
         direct: false,
         proxy: String::new(),
         external: String::new(),
@@ -11426,6 +11429,7 @@ fn settings_4tab_model_workspaces_routing_and_error_classification() {
     });
     let err = SettingsSubmission {
         confirm: true,
+        skip_auto_verify: false,
         direct: false,
         proxy: String::new(),
         external: String::new(),
@@ -11452,6 +11456,7 @@ fn settings_4tab_model_workspaces_routing_and_error_classification() {
     });
     let ref_err = SettingsSubmission {
         confirm: true,
+        skip_auto_verify: false,
         direct: false,
         proxy: String::new(),
         external: String::new(),
@@ -11830,6 +11835,201 @@ verify = [{{ engine = "beta" }}]
             );
             assert_eq!(ctrl.active_tab(), SettingsTab::Workspaces);
         }
+        if let Some(window) = handle.window() {
+            window.close();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle.controller().is_none()
+        });
+
+        let cleared = Rc::new(Cell::new(false));
+        worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
+        });
+        win.close();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_16_general_skip_auto_verify_switch_save_reload_and_host_runtime() {
+    use anulus_core::Config;
+    use settings::SettingsTestHandle;
+    use std::{cell::Cell, fs, rc::Rc};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let l1 = root.join("l1");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(root.join("runs")).unwrap();
+        fs::create_dir_all(&l1).unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "l1"
+
+[engines.alpha]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "alpha" }]
+"#,
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            started.get()
+        });
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(640)
+            .build();
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            win.is_mapped()
+        });
+
+        let load_all = || {
+            let loaded = Config::load(&config_path, &home).unwrap();
+            (
+                loaded.runtime_settings(),
+                loaded.configured_workspaces().clone(),
+                loaded.engines,
+                loaded.profiles,
+            )
+        };
+
+        // 1. Default config loads with the switch off, then saving from the UI enables it.
+        let (runtime, workspaces, engines, profiles) = load_all();
+        assert!(!runtime.skip_auto_verify);
+        let handle = SettingsTestHandle::open_full_with_host(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            runtime,
+            workspaces,
+            engines,
+            profiles,
+            |_| {},
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        {
+            let ctrl = handle.controller().unwrap();
+            assert!(!ctrl.skip_auto_verify_active());
+            ctrl.set_skip_auto_verify_active(true);
+            assert!(ctrl.skip_auto_verify_active());
+            ctrl.trigger_save();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            handle.controller().is_none() && handle.window().is_none()
+        });
+
+        let disk = fs::read_to_string(&config_path).unwrap();
+        assert!(
+            disk.contains("skip_auto_verify = true"),
+            "saved config must persist skip_auto_verify: {disk}"
+        );
+        let loaded = Config::load(&config_path, &home).unwrap();
+        assert!(loaded.runtime_settings().skip_auto_verify);
+
+        let host_enabled = Rc::new(Cell::new(false));
+        let checked = Rc::new(Cell::new(false));
+        worker.call::<worker::Outcome<bool>>(
+            |state| Ok(state.host()?.runtime_settings().skip_auto_verify),
+            {
+                let host_enabled = host_enabled.clone();
+                let checked = checked.clone();
+                move |res| {
+                    host_enabled.set(res.expect("host runtime settings"));
+                    checked.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            checked.get()
+        });
+        assert!(host_enabled.get());
+
+        // 2. Reopen with skip_auto_verify = true, flip config on disk to false, reload from disk.
+        let (runtime, workspaces, engines, profiles) = load_all();
+        assert!(runtime.skip_auto_verify);
+        let handle = SettingsTestHandle::open_full_with_host(
+            &win,
+            worker.clone(),
+            home.clone(),
+            config_path.clone(),
+            runtime,
+            workspaces,
+            engines,
+            profiles,
+            |_| {},
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(
+            handle
+                .controller()
+                .is_some_and(|ctrl| ctrl.skip_auto_verify_active())
+        );
+
+        let disk_before = fs::read_to_string(&config_path).unwrap();
+        let disk_modified =
+            disk_before.replace("skip_auto_verify = true", "skip_auto_verify = false");
+        assert_ne!(disk_before, disk_modified);
+        fs::write(&config_path, &disk_modified).unwrap();
+        {
+            let ctrl = handle.controller().unwrap();
+            ctrl.reload_from_disk();
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|ctrl| !ctrl.skip_auto_verify_active())
+        });
+        assert!(
+            !Config::load(&config_path, &home)
+                .unwrap()
+                .runtime_settings()
+                .skip_auto_verify
+        );
+
         if let Some(window) = handle.window() {
             window.close();
         }
@@ -15978,6 +16178,7 @@ fn anl_lnx_03b_routing_descriptions_catalog_lookup_and_svg_gradient() {
     drafts[general_idx].custom_description = bad_281;
     let err = SettingsSubmission {
         confirm: false,
+        skip_auto_verify: false,
         direct: false,
         proxy: String::new(),
         external: String::new(),
@@ -15999,6 +16200,7 @@ fn anl_lnx_03b_routing_descriptions_catalog_lookup_and_svg_gradient() {
     drafts[general_idx].custom_description = "   ".into();
     let validated = SettingsSubmission {
         confirm: false,
+        skip_auto_verify: false,
         direct: false,
         proxy: String::new(),
         external: String::new(),

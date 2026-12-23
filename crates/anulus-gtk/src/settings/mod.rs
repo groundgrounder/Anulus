@@ -201,6 +201,7 @@ pub(crate) struct SettingsController {
     active_tab: Cell<SettingsTab>,
     // Tab 1: General controls
     confirm: adw::SwitchRow,
+    skip_auto_verify: adw::SwitchRow,
     direct: adw::SwitchRow,
     proxy: gtk4::TextBuffer,
     external: adw::EntryRow,
@@ -403,6 +404,11 @@ fn present_window(
         .active(snapshot.runtime.confirm_before_dispatch)
         .build();
     policy_group.add(&confirm);
+    let skip_auto_verify = adw::SwitchRow::builder()
+        .title(text(Key::SkipAutoVerifyLabel))
+        .active(snapshot.runtime.skip_auto_verify)
+        .build();
+    policy_group.add(&skip_auto_verify);
     general_page.add(&policy_group);
 
     let proxy_group = adw::PreferencesGroup::builder()
@@ -897,6 +903,7 @@ fn present_window(
         external_banner,
         active_tab: Cell::new(SettingsTab::General),
         confirm,
+        skip_auto_verify,
         direct,
         proxy,
         external,
@@ -1292,6 +1299,16 @@ impl SettingsController {
                     return;
                 }
                 this.invalidate_all_connection_probes(false);
+                this.clear_footer_error();
+            }
+        ));
+        self.skip_auto_verify.connect_active_notify(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if this.syncing_form.get() {
+                    return;
+                }
                 this.clear_footer_error();
             }
         ));
@@ -1712,6 +1729,8 @@ impl SettingsController {
         self.syncing_form.set(true);
         self.confirm
             .set_active(snapshot.runtime.confirm_before_dispatch);
+        self.skip_auto_verify
+            .set_active(snapshot.runtime.skip_auto_verify);
         self.direct.set_active(snapshot.runtime.proxy.strict_direct);
         self.proxy.set_text(&proxy_source);
         self.external.set_text(
@@ -3923,6 +3942,7 @@ impl SettingsController {
     fn submission(&self) -> SettingsSubmission {
         SettingsSubmission {
             confirm: self.confirm.is_active(),
+            skip_auto_verify: self.skip_auto_verify.is_active(),
             direct: self.direct.is_active(),
             proxy: buffer_text(&self.proxy),
             external: self.external.text().into(),
@@ -4320,7 +4340,7 @@ pub(crate) fn save_settings_submission(
         }
     }
 
-    let mut validated = submission.validate().map_err(|mut err| {
+    let validated = submission.validate().map_err(|mut err| {
         err.detail = scrub_detail(err.detail);
         err
     })?;
@@ -4331,7 +4351,6 @@ pub(crate) fn save_settings_submission(
     state
         .host()
         .and_then(|host| {
-            validated.runtime.skip_auto_verify = host.runtime_settings().skip_auto_verify;
             host.update_full_settings_with_descriptions(
                 validated.runtime,
                 validated.workspaces,
@@ -4466,6 +4485,14 @@ impl SettingsController {
 
     pub(crate) fn confirm_active(&self) -> bool {
         self.confirm.is_active()
+    }
+
+    pub(crate) fn skip_auto_verify_active(&self) -> bool {
+        self.skip_auto_verify.is_active()
+    }
+
+    pub(crate) fn set_skip_auto_verify_active(&self, active: bool) {
+        self.skip_auto_verify.set_active(active);
     }
 
     pub(crate) fn mutate_workspaces(self: &Rc<Self>, f: impl FnOnce(&mut WorkspacesDraft)) {

@@ -263,6 +263,7 @@ resources! {
     ProxyError => ("代理规则格式有误。请检查选项和值。", "Proxy configuration TOML is invalid. Check syntax and fields."),
     EditorError => ("外部编辑器命令中的引号不匹配", "Unmatched quotes in the external editor command"),
     DispatchConfirmLabel => ("派发前确认", "Confirm before dispatch"),
+    SkipAutoVerifyLabel => ("跳过自动验收", "Skip automatic verification"),
     ProxyRulesLabel => ("代理规则", "Proxy Rules"),
     ProxyRulesHint => ("使用 TOML 编辑代理配置。每条规则可匹配工具、模型家族或模型。", "Edit proxy profiles and rules in TOML. Rules match tools, model families, or models."),
     DirectLabel => ("未匹配时直连", "Direct connection when unmatched"),
