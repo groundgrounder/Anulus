@@ -1,8 +1,9 @@
 <p align="center">
-  <img src="data/icons/hicolor/scalable/apps/io.github.groundgrounder.Anulus.svg" alt="Anulus" width="76" height="76">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
+    <img src="docs/images/hero-light.svg" alt="Anulus — Native host for orchestrating local CLI agents" width="100%">
+  </picture>
 </p>
-<h1 align="center">Anulus</h1>
-<p align="center">Native host for orchestrating local CLI agents</p>
 <p align="center"><a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">

@@ -1,8 +1,9 @@
 <p align="center">
-  <img src="data/icons/hicolor/scalable/apps/io.github.groundgrounder.Anulus.svg" alt="Anulus" width="76" height="76">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-zh-dark.svg">
+    <img src="docs/images/hero-zh-light.svg" alt="Anulus — 面向本机 CLI Agent 的原生多工具编排宿主" width="100%">
+  </picture>
 </p>
-<h1 align="center">Anulus</h1>
-<p align="center">面向本机 CLI Agent 的原生多工具编排宿主</p>
 <p align="center"><a href="README.md">English</a></p>
 
 <p align="center">
