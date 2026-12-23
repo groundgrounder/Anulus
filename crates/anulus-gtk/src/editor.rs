@@ -188,6 +188,8 @@ impl Editor {
         warning.set_valign(gtk4::Align::Start);
         let explanation = gtk4::Label::new(Some(text(Key::ConflictMessage)));
         explanation.set_wrap(true);
+        explanation.set_wrap_mode(pango::WrapMode::WordChar);
+        explanation.set_width_chars(1);
         explanation.set_xalign(0.0);
         explanation.set_hexpand(true);
         banner_head.append(&warning);
@@ -604,7 +606,10 @@ impl Editor {
         )));
         details.add_css_class("dim-label");
         details.set_wrap(true);
+        details.set_wrap_mode(pango::WrapMode::WordChar);
+        details.set_width_chars(1);
         details.set_justify(gtk4::Justification::Center);
+        details.set_xalign(0.5);
         frame.append(&details);
         self.image_page.append(&frame);
     }
@@ -612,11 +617,17 @@ impl Editor {
     fn show_nontext(self: &Rc<Self>, file: &Path, bytes: u64, reason: NonTextReason) {
         let card = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         card.add_css_class("file-info-card");
-        card.set_halign(gtk4::Align::Center);
+        card.set_halign(gtk4::Align::Fill);
         card.set_valign(gtk4::Align::Center);
         card.set_hexpand(true);
         card.set_margin_top(32);
         card.set_margin_bottom(32);
+        let clamp = adw::Clamp::builder()
+            .maximum_size(360)
+            .tightening_threshold(240)
+            .hexpand(true)
+            .build();
+        clamp.set_child(Some(&card));
         let icon = gtk4::Image::from_icon_name(file_icon_name(file, false));
         icon.set_pixel_size(40);
         card.append(&icon);
@@ -626,6 +637,8 @@ impl Editor {
         title.add_css_class("title-3");
         title.set_wrap(true);
         title.set_wrap_mode(pango::WrapMode::WordChar);
+        title.set_width_chars(1);
+        title.set_justify(gtk4::Justification::Center);
         title.set_xalign(0.5);
         card.append(&title);
         let kind = gtk4::Label::new(Some(&format!(
@@ -634,6 +647,11 @@ impl Editor {
             format_size(bytes)
         )));
         kind.add_css_class("dim-label");
+        kind.set_wrap(true);
+        kind.set_wrap_mode(pango::WrapMode::WordChar);
+        kind.set_width_chars(1);
+        kind.set_justify(gtk4::Justification::Center);
+        kind.set_xalign(0.5);
         card.append(&kind);
         let path = gtk4::Label::new(Some(&relative_path_for(
             self.root.borrow().as_deref(),
@@ -642,6 +660,8 @@ impl Editor {
         path.add_css_class("dim-label");
         path.set_wrap(true);
         path.set_wrap_mode(pango::WrapMode::WordChar);
+        path.set_width_chars(1);
+        path.set_justify(gtk4::Justification::Center);
         path.set_xalign(0.5);
         card.append(&path);
         let message = match reason {
@@ -651,7 +671,10 @@ impl Editor {
         };
         let description = gtk4::Label::new(Some(text(message)));
         description.set_wrap(true);
+        description.set_wrap_mode(pango::WrapMode::WordChar);
+        description.set_width_chars(1);
         description.set_justify(gtk4::Justification::Center);
+        description.set_xalign(0.5);
         card.append(&description);
         let actions = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         actions.set_halign(gtk4::Align::Center);
@@ -671,7 +694,7 @@ impl Editor {
         actions.append(&open);
         actions.append(&reveal);
         card.append(&actions);
-        self.nontext_page.append(&card);
+        self.nontext_page.append(&clamp);
     }
 
     fn update_mode_toggle(&self) {
@@ -1949,10 +1972,11 @@ fn format_size(bytes: u64) -> String {
 
 fn centered_message(key: Key) -> gtk4::Label {
     let label = super::window::message(key);
-    label.set_halign(gtk4::Align::Center);
+    label.set_halign(gtk4::Align::Fill);
     label.set_valign(gtk4::Align::Center);
     label.set_vexpand(true);
     label.set_justify(gtk4::Justification::Center);
+    label.set_xalign(0.5);
     label.add_css_class("dim-label");
     label.add_css_class("file-empty-message");
     label
@@ -2126,6 +2150,32 @@ mod anl_lnx_07_tests {
         }
     }
 
+    fn collect_label_widths(widget: &gtk4::Widget, out: &mut Vec<(String, i32)>) {
+        if let Ok(label) = widget.clone().downcast::<gtk4::Label>() {
+            out.push((
+                label.text().to_string(),
+                label.measure(gtk4::Orientation::Horizontal, -1).0,
+            ));
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            collect_label_widths(&next, out);
+            child = next.next_sibling();
+        }
+    }
+
+    fn assert_label_min_widths(root: &impl IsA<gtk4::Widget>, page: &str) {
+        let mut widths = Vec::new();
+        collect_label_widths(root.upcast_ref(), &mut widths);
+        assert!(!widths.is_empty(), "{page} must contain labels");
+        for (text, width) in widths {
+            assert!(
+                width <= 260,
+                "{page} label {text:?} horizontal min width {width} exceeds 260px"
+            );
+        }
+    }
+
     #[test]
     fn opens_native_file_previews_on_x11() {
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -2165,6 +2215,8 @@ mod anl_lnx_07_tests {
         libadwaita::init().unwrap();
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
+        let empty_dir = root.join("empty");
+        fs::create_dir(&empty_dir).unwrap();
         let png = root.join("sample.PNG");
         let pixels =
             gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 32, 16)
@@ -2265,6 +2317,7 @@ mod anl_lnx_07_tests {
             );
             assert!(picture.can_shrink());
             assert_eq!(picture.content_fit(), gtk4::ContentFit::Contain);
+            assert_label_min_widths(&editor.image_page, "image preview");
             let details = frame
                 .last_child()
                 .unwrap()
@@ -2316,7 +2369,9 @@ mod anl_lnx_07_tests {
             assert!(
                 matches!(editor.document.borrow().as_ref().unwrap().content, DocumentContent::NonText { reason: actual, .. } if actual == reason)
             );
-            let card = editor.nontext_page.first_child().unwrap();
+            let clamp = editor.nontext_page.first_child().unwrap();
+            assert_label_min_widths(&editor.nontext_page, "nontext card");
+            let card = clamp.first_child().unwrap();
             let mut child = card.first_child();
             let labels: Vec<_> = std::iter::from_fn(|| {
                 let widget = child.take()?;
@@ -2360,6 +2415,18 @@ mod anl_lnx_07_tests {
             editor.locate(Some(1), None);
             editor.save_with_callback(|ok| assert!(ok));
         }
+        editor.browse(empty_dir.clone());
+        wait_for(
+            || {
+                editor.listing.first_child().is_some_and(|widget| {
+                    widget
+                        .downcast::<gtk4::Label>()
+                        .is_ok_and(|label| label.text() == text(Key::FileEmpty))
+                })
+            },
+            &empty_dir,
+        );
+        assert_label_min_widths(&editor.listing, "empty state");
         for path in [root.join("missing.txt"), root] {
             editor.open(Location {
                 path: path.clone(),

@@ -12,8 +12,11 @@ struct AnulusCoreSmokeTests {
             currentPath: "/current:/login",
             homeDir: "/sample"
         )
-        #expect(path.components(separatedBy: ":").prefix(6) == [
-            "/login", "/usr/bin", "/current", "/sample/.local/bin", "/sample/.cargo/bin", "/opt/homebrew/bin",
+        #expect(path.components(separatedBy: ":").prefix(17) == [
+            "/login", "/usr/bin", "/current", "/sample/.local/bin", "/sample/.cargo/bin",
+            "/sample/.npm-global/bin", "/sample/.bun/bin", "/sample/.opencode/bin", "/sample/.volta/bin",
+            "/sample/.claude/local", "/sample/.hermes/bin", "/sample/.mise/shims", "/sample/.asdf/shims",
+            "/sample/.fnm/aliases/default/bin", "/sample/.pnpm", "/sample/Library/pnpm", "/opt/homebrew/bin",
         ])
 
         let fixture = try TemporaryDirectory()

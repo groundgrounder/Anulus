@@ -256,7 +256,7 @@ impl Window {
         left_header.set_show_start_title_buttons(true);
         left_header.set_show_end_title_buttons(false);
         left_header.set_show_title(false);
-        let settings = icon_button("emblem-system-symbolic", Key::SettingsTitle);
+        let settings = icon_button("preferences-system-symbolic", Key::SettingsTitle);
         let stats = stats_icon_button(Key::StatsTitle);
         let diagnostics = icon_button("dialog-warning-symbolic", Key::DiagnosticsTitle);
         diagnostics.add_css_class("warning-icon");
@@ -2999,6 +2999,8 @@ pub fn clear(container: &gtk4::Box) {
 pub fn message(key: Key) -> gtk4::Label {
     let label = gtk4::Label::new(Some(text(key)));
     label.set_wrap(true);
+    label.set_wrap_mode(pango::WrapMode::WordChar);
+    label.set_width_chars(1);
     label.add_css_class("empty-message");
     label
 }

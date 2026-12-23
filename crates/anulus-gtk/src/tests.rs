@@ -2416,7 +2416,7 @@ general = [{ engine = "primary" }]
             assert!(collapse.is::<gtk4::ToggleButton>());
 
             for (btn, icon) in [
-                (&settings, "emblem-system-symbolic"),
+                (&settings, "preferences-system-symbolic"),
                 (&diagnostics, "dialog-warning-symbolic"),
             ] {
                 assert!(btn.has_css_class("flat"));
