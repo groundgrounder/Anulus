@@ -373,7 +373,13 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
         throw AnulusFfiError.Operation(message: "stub")
     }
     override func runtimeSettings() throws -> RuntimeSettingsInfo {
-        RuntimeSettingsInfo(confirmBeforeDispatch: false, strictDirect: false, proxyToml: "", externalEditor: nil)
+        RuntimeSettingsInfo(
+            confirmBeforeDispatch: false,
+            skipAutoVerify: false,
+            strictDirect: false,
+            proxyToml: "",
+            externalEditor: nil
+        )
     }
     override func saveAllSettings(
         settings: RuntimeSettingsUpdateInput,

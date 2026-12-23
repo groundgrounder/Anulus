@@ -1522,6 +1522,7 @@ struct WindowPolicyAndLayoutTests {
             tab: .general,
             settings: RuntimeSettingsInfo(
                 confirmBeforeDispatch: true,
+                skipAutoVerify: false,
                 strictDirect: false,
                 proxyToml: (1...18).map { "# line \($0)" }.joined(separator: "\n"),
                 externalEditor: ["zed", "--wait"]
@@ -1591,6 +1592,12 @@ struct WindowPolicyAndLayoutTests {
         #expect(settingsSplit.detailHostingController.sizingOptions == [])
         #expect(collectAppKitViews(NSVisualEffectView.self, in: settingsSplit.sidebarHostingController.view).isEmpty)
         #expect(collectAppKitViews(NSVisualEffectView.self, in: settingsSplit.detailHostingController.view).isEmpty)
+        #expect(settingsStore.skipAutoVerify == false)
+        let generalSwitches = collectAppKitViews(NSSwitch.self, in: settingsSplit.detailHostingController.view)
+        #expect(
+            generalSwitches.count == 3,
+            "Expected 3 policy switches (confirm dispatch, skip auto-verify, strict direct) in Settings General tab, found \(generalSwitches.count)"
+        )
 
         // Responsive window.title & zero focus ring across all 4 Settings tabs.
         for tab in SettingsTab.allCases {

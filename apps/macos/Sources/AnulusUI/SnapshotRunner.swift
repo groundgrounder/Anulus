@@ -1104,6 +1104,7 @@ public enum SnapshotRunner {
         let store = SettingsStore(host: nil, pathEnv: nil)
         let settings = RuntimeSettingsInfo(
             confirmBeforeDispatch: true,
+            skipAutoVerify: false,
             strictDirect: false,
             proxyToml: "# [proxy]\n# http = \"http://127.0.0.1:7890\"\n",
             externalEditor: ["zed", "--wait"]

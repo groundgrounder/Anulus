@@ -1338,6 +1338,7 @@ struct DesktopPolishAndWorkspacesTests {
         settings.profiles[custom].name = "verify_custom_review"
 
         settings.confirmBeforeDispatch = true
+        settings.skipAutoVerify = true
         _ = try #require(await settings.save())
         let profiles = try host.configuredProfiles()
         let saved = try #require(profiles.first { $0.id == "general" })
@@ -1347,6 +1348,7 @@ struct DesktopPolishAndWorkspacesTests {
         #expect(profiles.first { $0.id == "cheap" }?.candidates.first?.modelFamily == "example")
         #expect(profiles.contains { $0.id == "verify_custom_review" })
         #expect(try host.runtimeSettings().confirmBeforeDispatch)
+        #expect(try host.runtimeSettings().skipAutoVerify)
         #expect(try host.configuredWorkspaces().level3.map(\.id) == ["storage/media"])
 
         settings.selectDraft(sample.id)

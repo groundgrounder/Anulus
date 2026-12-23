@@ -1,4 +1,5 @@
 confirm_before_dispatch = false
+skip_auto_verify = false
 # Use "native" on a real desktop to inherit the user's HOME and CLI logins directly.
 home_mode = "isolated"
 interactive_retry_limit = 20

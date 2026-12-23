@@ -405,6 +405,7 @@ impl State {
                 &self.config.profile_descriptions,
             ));
             response["available_engines"] = json!(self.config.engines.keys().collect::<Vec<_>>());
+            response["skip_auto_verify"] = json!(self.config.skip_auto_verify);
         }
         if request.stats || request.group_by.is_some() {
             let selected = filtered_events.into_iter().cloned().collect::<Vec<_>>();
@@ -715,6 +716,7 @@ orphan_custom = "Should not leak when profile is absent"
             assert!(!descriptions.contains_key("custom_plain"));
             assert!(!descriptions.contains_key("orphan_custom"));
             assert!(!response.to_string().contains(secret));
+            assert_eq!(response.get("skip_auto_verify"), Some(&json!(false)));
         }
 
         for (session_id, role) in [("sess-l3", Role::L3), ("sess-verify", Role::Verify)] {
@@ -726,6 +728,7 @@ orphan_custom = "Should not leak when profile is absent"
             let response = state.status(&identity, empty_status_request()).unwrap();
             assert!(response.get("profile_descriptions").is_none());
             assert!(response.get("available_stacks").is_none());
+            assert!(response.get("skip_auto_verify").is_none());
         }
 
         let mut oversized = json!({

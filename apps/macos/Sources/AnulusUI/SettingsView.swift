@@ -347,6 +347,22 @@ public struct SettingsView: View {
                         cardRowDivider
 
                         HStack {
+                            Text(L10n.string("settings.general.skip_auto_verify"))
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Toggle("", isOn: $model.skipAutoVerify)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .accessibilityLabel(L10n.string("settings.general.skip_auto_verify"))
+                                .accessibilityIdentifier("settings-skip-auto-verify-toggle")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+
+                        cardRowDivider
+
+                        HStack {
                             Text(L10n.string("settings.general.strict_direct"))
                                 .font(.system(size: 13))
                                 .foregroundStyle(.primary)

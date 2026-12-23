@@ -1290,6 +1290,7 @@ impl SettingsSubmission {
         proxy.strict_direct = self.direct;
         let runtime = RuntimeSettings {
             confirm_before_dispatch: self.confirm,
+            skip_auto_verify: false,
             proxy,
             external_editor,
         };

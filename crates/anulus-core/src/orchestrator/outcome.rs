@@ -186,7 +186,10 @@ impl State {
                 live.result = Some(result.clone());
             }
             self.notify_outcome(job, &result);
-        } else if status == OutcomeStatus::Delivered && job.auto_verify {
+        } else if status == OutcomeStatus::Delivered
+            && job.auto_verify
+            && !self.config.skip_auto_verify
+        {
             self.retire(job);
             match self.auto_verify(job, &result) {
                 Ok(()) => {

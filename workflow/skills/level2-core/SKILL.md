@@ -49,6 +49,7 @@ MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压�
   - 长文起草、方案文档与文风润色 → 派 `writing`。
 - 验收默认使用 `verify`（也可按 `profile_descriptions` 选用自定义 `verify_*` 验收路由）。旧执行名称 `cheap`、`default`、`code_strict`、`hardcore` 和旧验收名称 `verify_cross`、`verify_standard`、`verify_strict` 继续兼容。分档、选型差异与回退规则见[协议](../../protocol.md)。
 - **单发**：调用 `anulus_dispatch`（代码/正文类任务开启 `auto_verify=true`，交付后由宿主自动衔接 `VERIFY` 并在验收完一次性唤醒 L2）。
+- **跳过自动验收开关**：`skip_auto_verify` 默认 `false`；用户开启后，宿主跳过 L3 交付后的自动独立验收并直接向 L2 投递 `role=L3 status=delivered`（L2 核查 L3 报告后自主决定后续推进，仍可在需要时显式手动调用 `anulus_dispatch(role="VERIFY")`）。
 - **并行复数派发**（如双盲全量测试、多视角审计或独立模块并行实现）：为同组任务分配共享 `batch_id`；只读任务设 `access_mode="read_only"`（共享读锁同目录并行），写入任务为每路分配独立 `git worktree` 或目录；需综合对照时设 `notify_mode="on_batch_complete"` 等待整批齐活后一次性唤醒。
 - **停顿与错误处置边界**：
   - **必须停下回报用户的硬边界**：不可逆外部副作用（建远端、推送、发版、公开发布、删除持久化数据等）；用户主动开启的 `confirm_before_dispatch` 确认开关；宿主防失控熔断与越权错误码（`ERR_CYCLE_DETECTED`、`ERR_MAX_DEPTH`、`ERR_RETRY_LIMIT`、`ERR_UNAUTHORIZED`、`ERR_ROLE_FORBIDDEN`）。

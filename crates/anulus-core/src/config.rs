@@ -80,6 +80,7 @@ pub struct Config {
     pub proxy: ProxyConfig,
     pub home_mode: HomeMode,
     pub confirm_before_dispatch: bool,
+    pub skip_auto_verify: bool,
     pub external_editor: Option<Vec<String>>,
     pub interactive_retry_limit: u32,
     pub handoff_retry_limit: u32,
@@ -107,6 +108,7 @@ struct RawConfig {
     proxy: ProxyConfig,
     home_mode: HomeMode,
     confirm_before_dispatch: bool,
+    skip_auto_verify: bool,
     external_editor: Option<Vec<String>>,
     interactive_retry_limit: u32,
     handoff_retry_limit: u32,
@@ -132,6 +134,7 @@ impl Default for RawConfig {
             proxy: ProxyConfig::default(),
             home_mode: HomeMode::Isolated,
             confirm_before_dispatch: false,
+            skip_auto_verify: false,
             external_editor: None,
             interactive_retry_limit: 20,
             handoff_retry_limit: 2,
@@ -430,6 +433,7 @@ pub struct TaskPaths {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RuntimeSettings {
     pub confirm_before_dispatch: bool,
+    pub skip_auto_verify: bool,
     pub proxy: ProxyConfig,
     pub external_editor: Option<Vec<String>>,
 }
@@ -602,6 +606,7 @@ impl Config {
             proxy: raw.proxy,
             home_mode: raw.home_mode,
             confirm_before_dispatch: raw.confirm_before_dispatch,
+            skip_auto_verify: raw.skip_auto_verify,
             external_editor: raw.external_editor,
             interactive_retry_limit: raw.interactive_retry_limit,
             handoff_retry_limit: raw.handoff_retry_limit,
@@ -668,6 +673,7 @@ impl Config {
     pub fn runtime_settings(&self) -> RuntimeSettings {
         RuntimeSettings {
             confirm_before_dispatch: self.confirm_before_dispatch,
+            skip_auto_verify: self.skip_auto_verify,
             proxy: self.proxy.clone(),
             external_editor: self.external_editor.clone(),
         }
@@ -683,6 +689,7 @@ impl Config {
 
     pub(crate) fn apply_runtime_settings(&mut self, settings: RuntimeSettings) {
         self.confirm_before_dispatch = settings.confirm_before_dispatch;
+        self.skip_auto_verify = settings.skip_auto_verify;
         self.proxy = settings.proxy;
         self.external_editor = settings.external_editor;
     }
@@ -806,6 +813,12 @@ impl Config {
                         &baseline.confirm_before_dispatch,
                         &settings.confirm_before_dispatch,
                         &disk_settings.confirm_before_dispatch,
+                    )?,
+                    skip_auto_verify: *merge_setting(
+                        "skip_auto_verify",
+                        &baseline.skip_auto_verify,
+                        &settings.skip_auto_verify,
+                        &disk_settings.skip_auto_verify,
                     )?,
                     proxy: merge_setting(
                         "proxy",
@@ -1327,5 +1340,83 @@ profile = "local"
                 .is_err()
         );
         assert_eq!(fs::read(&path).unwrap(), before_bytes);
+    }
+
+    #[test]
+    fn skip_auto_verify_defaults_false_round_trips_and_three_way_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, sample_config_toml()).unwrap();
+
+        let baseline = Config::load(&path, &home).unwrap();
+        assert!(!baseline.skip_auto_verify);
+        assert!(!baseline.runtime_settings().skip_auto_verify);
+
+        // Save round-trip flips skip_auto_verify to true and back.
+        let mut enabled = baseline.runtime_settings();
+        enabled.skip_auto_verify = true;
+        Config::save_runtime_settings(&path, &home, &enabled).unwrap();
+        let on_disk = Config::load(&path, &home).unwrap();
+        assert!(on_disk.skip_auto_verify);
+        assert!(on_disk.runtime_settings().skip_auto_verify);
+
+        // Three-way merge: unchanged form keeps disk change (false -> true).
+        let merged = baseline
+            .merge_all_settings(
+                &path,
+                SettingsMerge {
+                    settings: baseline.runtime_settings(),
+                    engines: baseline.engines.clone(),
+                    workspaces: None,
+                    profiles: None,
+                    profile_descriptions: None,
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(merged.skip_auto_verify);
+
+        // Three-way merge: changed form with unchanged disk applies form (true -> false).
+        let mut form_disabled = on_disk.runtime_settings();
+        form_disabled.skip_auto_verify = false;
+        let merged_form = on_disk
+            .merge_all_settings(
+                &path,
+                SettingsMerge {
+                    settings: form_disabled,
+                    engines: on_disk.engines.clone(),
+                    workspaces: None,
+                    profiles: None,
+                    profile_descriptions: None,
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(!merged_form.skip_auto_verify);
+        assert!(!Config::load(&path, &home).unwrap().skip_auto_verify);
+
+        // Three-way merge: matching concurrent edits (both false -> true) converge cleanly.
+        let mut disk_enabled = merged_form.runtime_settings();
+        disk_enabled.skip_auto_verify = true;
+        Config::save_runtime_settings(&path, &home, &disk_enabled).unwrap();
+        let mut form_enabled = baseline.runtime_settings();
+        form_enabled.skip_auto_verify = true;
+        let converged = baseline
+            .merge_all_settings(
+                &path,
+                SettingsMerge {
+                    settings: form_enabled,
+                    engines: baseline.engines.clone(),
+                    workspaces: None,
+                    profiles: None,
+                    profile_descriptions: None,
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(converged.skip_auto_verify);
+        assert!(Config::load(&path, &home).unwrap().skip_auto_verify);
     }
 }

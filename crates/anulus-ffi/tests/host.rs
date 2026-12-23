@@ -883,6 +883,7 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
     assert_eq!(engines[0].protocol_env["EXAMPLE_API_KEY"], ENGINE_VALUE);
     let update = RuntimeSettingsUpdateInput {
         confirm_before_dispatch: true,
+        skip_auto_verify: true,
         strict_direct: true,
         proxy_toml: settings.proxy_toml,
         external_editor: Some(vec!["sample-editor".into()]),
@@ -891,6 +892,7 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
         .unwrap();
     assert!(host.configured_engines().unwrap() == engines);
     assert!(host.runtime_settings().unwrap().strict_direct);
+    assert!(host.runtime_settings().unwrap().skip_auto_verify);
     let config = fixture.root.join("config.toml");
     let before = fs::read(&config).unwrap();
     assert!(
@@ -994,6 +996,7 @@ fn reports_proxy_error_and_external_settings_conflict() {
     let engines = host.configured_engines().unwrap();
     let mut changes = RuntimeSettingsUpdateInput {
         confirm_before_dispatch: settings.confirm_before_dispatch,
+        skip_auto_verify: settings.skip_auto_verify,
         strict_direct: settings.strict_direct,
         proxy_toml: "[profiles.bad]\npre_command = ''".into(),
         external_editor: settings.external_editor.clone(),
@@ -1119,12 +1122,14 @@ old = [{engine = "review"}]"#,
     let original = host.runtime_settings().unwrap();
     let baseline_update = RuntimeSettingsUpdateInput {
         confirm_before_dispatch: original.confirm_before_dispatch,
+        skip_auto_verify: original.skip_auto_verify,
         strict_direct: original.strict_direct,
         proxy_toml: original.proxy_toml,
         external_editor: original.external_editor,
     };
     let mut update = baseline_update.clone();
     update.confirm_before_dispatch = !update.confirm_before_dispatch;
+    update.skip_auto_verify = !update.skip_auto_verify;
     let mut workspaces = host.configured_workspaces().unwrap();
     workspaces.level2.push(WorkspaceConfigEntryInfo {
         id: "added".into(),
@@ -1196,6 +1201,7 @@ old = [{engine = "review"}]"#,
         settings.confirm_before_dispatch,
         update.confirm_before_dispatch
     );
+    assert_eq!(settings.skip_auto_verify, update.skip_auto_verify);
     let persisted: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
     assert_eq!(persisted["family_rules"], external_rules);
     assert_eq!(persisted["paths"], paths);
@@ -1617,7 +1623,7 @@ fn reload_config_keeps_live_session_and_rejects_invalid_or_active_workspace_edit
     let updated = original
         .replace(
             "[level1]",
-            "confirm_before_dispatch = true\nexternal_editor = [\"hx\"]\n\n[level1]",
+            "confirm_before_dispatch = true\nskip_auto_verify = true\nexternal_editor = [\"hx\"]\n\n[level1]",
         )
         .replace(
             "EXAMPLE_API_KEY = \"offline-engine-secret\"",
@@ -1645,6 +1651,7 @@ codex_approval_policy = "on-request"
     assert!(choices.engines.contains(&"extra".to_string()));
     let settings = host.runtime_settings().unwrap();
     assert!(settings.confirm_before_dispatch);
+    assert!(settings.skip_auto_verify);
     assert_eq!(settings.external_editor, Some(vec!["hx".into()]));
     assert!(
         host.configured_workspaces()

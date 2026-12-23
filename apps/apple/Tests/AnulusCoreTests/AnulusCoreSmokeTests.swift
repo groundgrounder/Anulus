@@ -259,11 +259,13 @@ struct AnulusCoreSmokeTests {
         #expect(try reopened.sessionReplayedEntries(sessionId: session).contains { $0.text == "Prior answer" })
 
         let settings = try reopened.runtimeSettings()
+        #expect(!settings.skipAutoVerify)
         var engines = try reopened.configuredEngines()
         #expect(engines.first?.protocolEnv["EXAMPLE_API_KEY"] == HostFixture.engineValue)
         #expect(settings.proxyToml.contains(HostFixture.proxyURL))
         let update = RuntimeSettingsUpdateInput(
             confirmBeforeDispatch: true,
+            skipAutoVerify: true,
             strictDirect: settings.strictDirect,
             proxyToml: settings.proxyToml,
             externalEditor: ["example-editor", "--wait"]
@@ -272,6 +274,7 @@ struct AnulusCoreSmokeTests {
         #expect(try reopened.configuredEngines() == engines)
         let saved = try reopened.runtimeSettings()
         #expect(saved.confirmBeforeDispatch)
+        #expect(saved.skipAutoVerify)
         #expect(saved.proxyToml == settings.proxyToml)
         #expect(saved.externalEditor == ["example-editor", "--wait"])
         let savedBytes = try Data(contentsOf: fixture.config)
@@ -525,6 +528,7 @@ struct AnulusCoreSmokeTests {
         let settings = try host.runtimeSettings()
         let update = RuntimeSettingsUpdateInput(
             confirmBeforeDispatch: !settings.confirmBeforeDispatch,
+            skipAutoVerify: !settings.skipAutoVerify,
             strictDirect: settings.strictDirect,
             proxyToml: settings.proxyToml,
             externalEditor: ["example-editor"]
@@ -633,7 +637,7 @@ struct AnulusCoreSmokeTests {
         try fixture.waitForState(.ready, host: host, session: session)
         let old = try host.runtimeSettings()
         let settings = RuntimeSettingsUpdateInput(
-            confirmBeforeDispatch: true, strictDirect: old.strictDirect,
+            confirmBeforeDispatch: true, skipAutoVerify: old.skipAutoVerify, strictDirect: old.strictDirect,
             proxyToml: old.proxyToml, externalEditor: nil
         )
         var workspaces = try host.configuredWorkspaces()
@@ -761,7 +765,7 @@ struct AnulusCoreSmokeTests {
         try fixture.waitForState(.ready, host: host, session: session)
         let settings = try host.runtimeSettings()
         let update = RuntimeSettingsUpdateInput(
-            confirmBeforeDispatch: true, strictDirect: settings.strictDirect,
+            confirmBeforeDispatch: true, skipAutoVerify: settings.skipAutoVerify, strictDirect: settings.strictDirect,
             proxyToml: settings.proxyToml, externalEditor: ["example-editor"]
         )
         var engines = try host.configuredEngines()

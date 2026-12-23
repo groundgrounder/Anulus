@@ -578,6 +578,7 @@ fn gui_settings_round_trip_and_invalid_edits_leave_file_in_place() {
     let new = RuntimeSettings {
         external_editor: Some(vec!["editor".into(), "--wait".into()]),
         confirm_before_dispatch: false,
+        skip_auto_verify: true,
         ..fixture.host.runtime_settings()
     };
     fixture
@@ -586,12 +587,14 @@ fn gui_settings_round_trip_and_invalid_edits_leave_file_in_place() {
         .unwrap();
     let read = Config::load(&path, fixture.root.path()).unwrap();
     assert!(!read.confirm_before_dispatch);
+    assert!(read.skip_auto_verify);
     assert_eq!(
         read.external_editor,
         Some(vec!["editor".into(), "--wait".into()])
     );
     assert_eq!(read.level2[0].id, "area");
     assert!(!fixture.host.runtime_settings().confirm_before_dispatch);
+    assert!(fixture.host.runtime_settings().skip_auto_verify);
     let saved = fs::read(&path).unwrap();
     for argv in [
         vec![],
@@ -2479,7 +2482,7 @@ fn reload_config_applies_changes_in_place_and_updates_filter() {
         .unwrap()
         .replace(
             "confirm_before_dispatch = true",
-            "confirm_before_dispatch = false",
+            "confirm_before_dispatch = false\nskip_auto_verify = true",
         )
         .replace(
             "default_family = \"review\"",
@@ -2512,6 +2515,7 @@ HTTPS_PROXY = "http://reload-user:reload-proxy-pass@127.0.0.1:9"
     );
     let settings = host.runtime_settings();
     assert!(!settings.confirm_before_dispatch);
+    assert!(settings.skip_auto_verify);
     assert!(settings.proxy.strict_direct);
     assert!(host.configured_profiles().contains_key("fast"));
     assert_eq!(
@@ -2724,4 +2728,227 @@ fn interactive_turn_falls_back_to_current_model_and_engine_default_family() {
     let unknown = no_default_recorder.event_for_test(None, None).unwrap();
     assert_eq!(unknown.model, None);
     assert_eq!(unknown.model_family, None);
+}
+
+#[test]
+fn skip_auto_verify_bypasses_auto_verify_supports_hot_reload_and_keeps_manual_verify() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let config_path = fixture.root.path().join("config.toml");
+    let (_, parent_events) = host.subscribe_session_events(&fixture.parent).unwrap();
+    let parent_identity = Identity {
+        session_id: fixture.parent.clone(),
+        role: Role::L2Interactive,
+        workspace: "area".into(),
+    };
+
+    // Helper: write a valid brief and confirm a write-mode L3 with auto_verify=true.
+    let dispatch_l3 = |task_id: &str, dir: &str| -> (String, String, PathBuf) {
+        let brief = fixture
+            .root
+            .path()
+            .join(format!("area/prompts/{task_id}-v1.md"));
+        fs::write(
+            brief,
+            "# Fixture\n\nScope: fixture checkout.\nA1: verify skip_auto_verify.\n",
+        )
+        .unwrap();
+        let dispatched = State::call(
+            &host.state,
+            &parent_identity,
+            Tool::AnulusDispatch,
+            json!({
+                "role": "L3",
+                "task_id": task_id,
+                "brief_version": "v1",
+                "tier": "strict",
+                "execution_cwd": fixture.root.path().join("code").join(dir),
+                "auto_verify": true,
+            }),
+        );
+        assert_eq!(dispatched["ok"], true, "{dispatched}");
+        let job_id = dispatched["job_id"].as_str().unwrap().to_owned();
+        let session_id = dispatched["session_id"].as_str().unwrap().to_owned();
+        host.confirm_dispatch(&job_id, true).unwrap();
+        let report_path = {
+            let state = host.state.lock().unwrap();
+            dispatch::result_path(Role::L3, &state.jobs[&job_id].paths).to_path_buf()
+        };
+        (job_id, session_id, report_path)
+    };
+
+    let wait_receipt = |needle: &str| -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match parent_events.recv_timeout(Duration::from_millis(50)) {
+                Ok(HostSessionEvent::TurnSubmitted {
+                    text,
+                    origin: TurnOrigin::Receipt,
+                    ..
+                }) if text.contains(needle) => return text,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        panic!("timed out waiting for receipt containing {needle}");
+    };
+
+    // 1. Pre-enable skip_auto_verify = true: delivered L3 skips VERIFY and returns directly to L2.
+    let mut settings = host.runtime_settings();
+    settings.skip_auto_verify = true;
+    host.update_runtime_settings(settings, Some(&config_path))
+        .unwrap();
+
+    let (job1, sess1, report1) = dispatch_l3("SKIP1", "one");
+    fs::write(&report1, "# Report\n\nA1: ok.\n").unwrap();
+    let outcome1 = State::call(
+        &host.state,
+        &Identity {
+            session_id: sess1,
+            role: Role::L3,
+            workspace: "area/code".into(),
+        },
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job1,
+            "status": "delivered",
+            "reason_code": "ok",
+            "artifact_version": "skip1-v1",
+            "summary": "Delivered without auto verify",
+        }),
+    );
+    assert_eq!(outcome1["ok"], true, "{outcome1}");
+    let receipt1 = wait_receipt(&job1);
+    assert!(receipt1.contains("role=L3"), "{receipt1}");
+    assert!(receipt1.contains("status=delivered"), "{receipt1}");
+    assert!(receipt1.contains("verify_report=null"), "{receipt1}");
+    {
+        let state = host.state.lock().unwrap();
+        assert!(
+            !state.jobs.values().any(|job| job.role == Role::Verify),
+            "no VERIFY job should be spawned when skip_auto_verify is true"
+        );
+    }
+
+    // 2. Hot-reload mid-flight: dispatch L3 while false, flip to true via reload_config before delivery.
+    let mut settings = host.runtime_settings();
+    settings.skip_auto_verify = false;
+    host.update_runtime_settings(settings, Some(&config_path))
+        .unwrap();
+    let (job2, sess2, report2) = dispatch_l3("SKIP2", "two");
+    let reloaded_toml = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("skip_auto_verify = false", "skip_auto_verify = true");
+    fs::write(&config_path, reloaded_toml).unwrap();
+    host.reload_config(&config_path).unwrap();
+    assert!(host.runtime_settings().skip_auto_verify);
+
+    fs::write(&report2, "# Report\n\nA1: hot reload ok.\n").unwrap();
+    let outcome2 = State::call(
+        &host.state,
+        &Identity {
+            session_id: sess2,
+            role: Role::L3,
+            workspace: "area/code".into(),
+        },
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job2,
+            "status": "delivered",
+            "reason_code": "ok",
+            "artifact_version": "skip2-v1",
+            "summary": "Delivered after hot reload",
+        }),
+    );
+    assert_eq!(outcome2["ok"], true, "{outcome2}");
+    let receipt2 = wait_receipt(&job2);
+    assert!(receipt2.contains("role=L3"), "{receipt2}");
+    assert!(receipt2.contains("status=delivered"), "{receipt2}");
+    {
+        let state = host.state.lock().unwrap();
+        assert!(
+            !state.jobs.values().any(|job| job.role == Role::Verify),
+            "hot-reloading skip_auto_verify=true must skip auto verification for in-flight L3"
+        );
+        let events = state.read_events(Some("area")).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|row| row.event.event == EventKind::VerifyStarted),
+            "ledger must not contain verify_started after skipped auto verification"
+        );
+    }
+
+    // 3. Explicit manual VERIFY dispatch remains unaffected when skip_auto_verify = true.
+    let manual_verify = State::call(
+        &host.state,
+        &parent_identity,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "VERIFY",
+            "task_id": "SKIP1",
+            "brief_version": "v1",
+            "tier": "strict",
+            "kind": "verify",
+            "execution_cwd": fixture.root.path().join("code/one"),
+            "verify_profile": "verify_strict",
+        }),
+    );
+    assert_eq!(manual_verify["ok"], true, "{manual_verify}");
+    let verify_job = manual_verify["job_id"].as_str().unwrap().to_owned();
+    let verify_sess = manual_verify["session_id"].as_str().unwrap().to_owned();
+    host.confirm_dispatch(&verify_job, true).unwrap();
+    let verify_report = {
+        let state = host.state.lock().unwrap();
+        dispatch::result_path(Role::Verify, &state.jobs[&verify_job].paths).to_path_buf()
+    };
+    fs::write(&verify_report, "# Verify\n\nA1: passed.\n").unwrap();
+    let verify_outcome = State::call(
+        &host.state,
+        &Identity {
+            session_id: verify_sess,
+            role: Role::Verify,
+            workspace: "area/code".into(),
+        },
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": verify_job,
+            "status": "passed",
+            "reason_code": "ok",
+            "artifact_version": "skip1-v1",
+            "summary": "Manual verify passed",
+        }),
+    );
+    assert_eq!(verify_outcome["ok"], true, "{verify_outcome}");
+    let verify_receipt = wait_receipt(&verify_job);
+    assert!(verify_receipt.contains("role=VERIFY"), "{verify_receipt}");
+    assert!(verify_receipt.contains("status=passed"), "{verify_receipt}");
+
+    let events = host
+        .state
+        .lock()
+        .unwrap()
+        .read_events(Some("area"))
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.event.event == EventKind::Delivered)
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.event.event == EventKind::VerifyStarted)
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.event.event == EventKind::VerifyPassed)
+            .count(),
+        1
+    );
 }

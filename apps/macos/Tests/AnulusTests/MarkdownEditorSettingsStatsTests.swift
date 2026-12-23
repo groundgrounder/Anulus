@@ -1263,6 +1263,7 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(settingsStore.errorMessage == nil)
         #expect(settingsStore.drafts.count == 2)
         #expect(settingsStore.confirmBeforeDispatch == false)
+        #expect(settingsStore.skipAutoVerify == false)
         #expect(settingsStore.strictDirect == false)
         #expect(settingsStore.externalEditorText.contains("zed"))
 
@@ -1383,6 +1384,7 @@ struct MarkdownEditorSettingsStatsTests {
             draft.envEntries = [EnvEntryDraft(key: "DEMO_MODE", value: "1")]
         }
         settingsStore.confirmBeforeDispatch = true
+        settingsStore.skipAutoVerify = true
         settingsStore.strictDirect = true
         let saved = try #require(await settingsStore.save())
         #expect(saved.choices.engines.contains("extra-cli"))
@@ -1391,6 +1393,7 @@ struct MarkdownEditorSettingsStatsTests {
 
         let reloadedSettings = try host.runtimeSettings()
         #expect(reloadedSettings.confirmBeforeDispatch)
+        #expect(reloadedSettings.skipAutoVerify)
         #expect(reloadedSettings.strictDirect)
         #expect(reloadedSettings.externalEditor == ["zed", "--wait"])
 
@@ -4687,6 +4690,7 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(!(settingsWindow.firstResponder is NSButton))
         let initialStore = try #require(app.activeSettingsStore)
         #expect(initialStore.confirmBeforeDispatch == false)
+        #expect(initialStore.skipAutoVerify == false)
         #expect(initialStore.externalEditorText == "zed --wait")
         #expect(!initialStore.externalConfigChanged)
 
@@ -4697,7 +4701,7 @@ struct MarkdownEditorSettingsStatsTests {
         // Case 1: External edit to config.toml with 0 active sessions hot-reloads in place (no host restart).
         app.closeSettingsWindow()
         let updatedToml1 = try String(contentsOf: fixture.config, encoding: .utf8)
-            .replacingOccurrences(of: "confirm_before_dispatch = false", with: "confirm_before_dispatch = true")
+            .replacingOccurrences(of: "confirm_before_dispatch = false", with: "confirm_before_dispatch = true\nskip_auto_verify = true")
             .replacingOccurrences(of: #"external_editor = ["zed", "--wait"]"#, with: #"external_editor = ["code", "--wait"]"#)
         try Data(updatedToml1.utf8).write(to: fixture.config, options: .atomic)
 
@@ -4705,6 +4709,7 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(openCount.withLock { $0 } == 1)
         let reloadedStore = try #require(app.activeSettingsStore)
         #expect(reloadedStore.confirmBeforeDispatch == true)
+        #expect(reloadedStore.skipAutoVerify == true)
         #expect(reloadedStore.externalEditorText == "code --wait")
         #expect(!reloadedStore.externalConfigChanged)
 

@@ -733,6 +733,7 @@ public final class SettingsStore {
 
     // General fields
     public var confirmBeforeDispatch: Bool = false
+    public var skipAutoVerify: Bool = false
     public var strictDirect: Bool = false {
         didSet {
             if !isApplyingLoaded && oldValue != strictDirect {
@@ -932,6 +933,7 @@ public final class SettingsStore {
         defer { isApplyingLoaded = false }
         invalidateAllConnectionProbes()
         confirmBeforeDispatch = settings.confirmBeforeDispatch
+        skipAutoVerify = settings.skipAutoVerify
         strictDirect = settings.strictDirect
         externalEditorText = settings.externalEditor.map { formatShellArguments(args: $0) } ?? ""
         proxyToml = settings.proxyToml
@@ -1703,6 +1705,7 @@ public final class SettingsStore {
 
         let updateInput = RuntimeSettingsUpdateInput(
             confirmBeforeDispatch: confirmBeforeDispatch,
+            skipAutoVerify: skipAutoVerify,
             strictDirect: strictDirect,
             proxyToml: proxyToml,
             externalEditor: parsedExternal

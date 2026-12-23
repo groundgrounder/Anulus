@@ -187,7 +187,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
   3. **结单保留原则**：无论 `delivered`、`escalated` 或 `failed`，宿主严禁自动合入 `main`、严禁自动删除已产生提交的 worktree 或分支；
   4. **单次 Handoff 总写派发上限**：除单任务返工与 `gap_blocked` 热答复受 `handoff_retry_limit`（默认 `2`）约束外，单次 `L2_HANDOFF` 会话内允许发起的 `L3` 写派发总数上限为 `handoff_retry_limit + 1`（默认最多 `3` 次），防止切换 `task_id` 绕过上限无限空转；触顶返回 `ERR_RETRY_LIMIT`。
 - `batch_id` 与 `notify_mode`：L2 并行启动复数 L3 时可传入相同 `batch_id` 分组（并在侧栏汇总展示进度）。`notify_mode="each"`（默认）谁先结单先回注；`notify_mode="on_batch_complete"` 时，宿主在整批所有作业均结单后一次性打包汇总唤醒 L2。
-- `auto_verify`：仅对 `role="L3"` 生效。代码/正文交付默认 `true`（L3 提交 `delivered` 后宿主直接按 `verify_profile` 的性价比异构链衔接隔离 `VERIFY`，验收完一次性唤醒 L2）；只读测试/调研/双盲验证类三级任务可显式设为 `false`。
+- `auto_verify`：仅对 `role="L3"` 生效。代码/正文交付默认 `true`（L3 提交 `delivered` 后宿主直接按 `verify_profile` 的性价比异构链衔接隔离 `VERIFY`，验收完一次性唤醒 L2）；只读测试/调研/双盲验证类三级任务可显式设为 `false`。`skip_auto_verify` 默认 `false`；用户开启后，宿主跳过 L3 交付后的自动独立验收并直接向 L2 投递 `role=L3 status=delivered`（L2 核查 L3 报告后自主决定后续推进，仍可在需要时显式手动调用 `anulus_dispatch(role="VERIFY")`）。
 - 宿主校验 `brief_version` 单调递增（`initial` 须为 `v1`，`rework` 须为上一版 `+1`；同一 `batch_id` 下并行多路可共用同一 `brief_version` 但各自独立 `report_path`），防止误覆写历史任务书。
 
 **返回（立即返回，不阻塞）**：

@@ -44,6 +44,7 @@ mapped_enum!(
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct RuntimeSettingsInfo {
     pub confirm_before_dispatch: bool,
+    pub skip_auto_verify: bool,
     pub strict_direct: bool,
     pub proxy_toml: String,
     pub external_editor: Option<Vec<String>>,
@@ -52,6 +53,7 @@ pub struct RuntimeSettingsInfo {
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct RuntimeSettingsUpdateInput {
     pub confirm_before_dispatch: bool,
+    pub skip_auto_verify: bool,
     pub strict_direct: bool,
     pub proxy_toml: String,
     pub external_editor: Option<Vec<String>>,
@@ -63,6 +65,7 @@ impl TryFrom<RuntimeSettings> for RuntimeSettingsInfo {
     fn try_from(value: RuntimeSettings) -> Result<Self, Self::Error> {
         Ok(Self {
             confirm_before_dispatch: value.confirm_before_dispatch,
+            skip_auto_verify: value.skip_auto_verify,
             strict_direct: value.proxy.strict_direct,
             proxy_toml: value
                 .proxy_toml()
@@ -81,6 +84,7 @@ impl TryFrom<RuntimeSettingsUpdateInput> for RuntimeSettings {
         proxy.strict_direct = value.strict_direct;
         Ok(Self {
             confirm_before_dispatch: value.confirm_before_dispatch,
+            skip_auto_verify: value.skip_auto_verify,
             proxy,
             external_editor: value.external_editor,
         })

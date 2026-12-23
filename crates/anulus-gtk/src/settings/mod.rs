@@ -4320,7 +4320,7 @@ pub(crate) fn save_settings_submission(
         }
     }
 
-    let validated = submission.validate().map_err(|mut err| {
+    let mut validated = submission.validate().map_err(|mut err| {
         err.detail = scrub_detail(err.detail);
         err
     })?;
@@ -4331,6 +4331,7 @@ pub(crate) fn save_settings_submission(
     state
         .host()
         .and_then(|host| {
+            validated.runtime.skip_auto_verify = host.runtime_settings().skip_auto_verify;
             host.update_full_settings_with_descriptions(
                 validated.runtime,
                 validated.workspaces,

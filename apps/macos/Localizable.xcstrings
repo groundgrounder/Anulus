@@ -1367,6 +1367,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "代理配置（TOML）" } }
       }
     },
+    "settings.general.skip_auto_verify": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Skip automatic verification" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跳过自动验收" } }
+      }
+    },
     "settings.general.strict_direct": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Strict direct connection when unmatched" } },
