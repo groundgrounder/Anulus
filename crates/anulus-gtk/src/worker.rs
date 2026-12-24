@@ -133,6 +133,21 @@ pub struct Choices {
     pub engines: Vec<String>,
 }
 
+pub enum StartupOutcome {
+    Ready(Choices),
+    MissingConfig(PathBuf),
+    Error {
+        config_path: PathBuf,
+        detail: String,
+    },
+}
+
+#[derive(Debug)]
+pub enum InitConfigError {
+    AlreadyExists,
+    Failed(String),
+}
+
 impl Backend {
     pub fn empty() -> Self {
         Self {
@@ -155,6 +170,45 @@ impl Backend {
             config_path,
             config_fingerprint,
             ..Self::empty()
+        }
+    }
+
+    pub fn start_or_detect_missing(&mut self, config_path: PathBuf, home: &Path) -> StartupOutcome {
+        self.config_path = config_path;
+        self.home = home.to_path_buf();
+        if Config::is_file_missing(&self.config_path) {
+            return StartupOutcome::MissingConfig(self.config_path.clone());
+        }
+        match self.start(self.config_path.clone(), home) {
+            Ok(choices) => StartupOutcome::Ready(choices),
+            Err(detail) => StartupOutcome::Error {
+                config_path: self.config_path.clone(),
+                detail,
+            },
+        }
+    }
+
+    pub fn initialize_minimal_and_start(
+        &mut self,
+        level1_path: &str,
+    ) -> Result<Choices, InitConfigError> {
+        let config_path = self.config_path.clone();
+        let home = self.home.clone();
+        match Config::initialize_minimal(&config_path, &home, "root", level1_path) {
+            Ok(_) => self
+                .start(config_path, &home)
+                .map_err(InitConfigError::Failed),
+            Err(anulus_core::config::ConfigError::Path { source, .. })
+                if source.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                Err(InitConfigError::AlreadyExists)
+            }
+            Err(error) => {
+                let raw_secrets = collect_raw_config_secrets(&config_path);
+                let detail =
+                    sanitize_config_error(redact_literal_secrets(error.to_string(), &raw_secrets));
+                Err(InitConfigError::Failed(detail))
+            }
         }
     }
 

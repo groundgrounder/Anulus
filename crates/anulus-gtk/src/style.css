@@ -2331,3 +2331,33 @@ progressbar.stats-share-bar.ok progress {
   padding: 18px 12px;
   font-size: 0.88em;
 }
+
+/* First-launch setup and configuration error controls */
+.setup-form {
+  padding: 4px 12px 12px;
+}
+
+.setup-meta-label {
+  font-size: 0.86em;
+  opacity: 0.72;
+}
+
+.setup-hint-label {
+  font-size: 0.86em;
+  opacity: 0.68;
+}
+
+.setup-error-label {
+  font-size: 0.88em;
+  color: @destructive_color;
+}
+
+.setup-start-btn {
+  margin-top: 4px;
+  padding: 8px 28px;
+}
+
+.setup-reload-btn {
+  margin-top: 4px;
+  padding: 6px 22px;
+}

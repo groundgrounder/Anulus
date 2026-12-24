@@ -1,12 +1,70 @@
 use crate::{
     chat::{ChatSessionCallbacks, ChatSessionInit, ChatSessionView},
-    i18n::{Key, text},
+    i18n::{self, Key, text},
+    settings::model::abbreviate_home_path,
     worker::Worker,
 };
 use anulus_core::SessionOverview;
-use gtk4::prelude::*;
+use gtk4::{pango, prelude::*};
 use libadwaita as adw;
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    path::Path,
+    rc::Rc,
+};
+
+pub const DEFAULT_SETUP_WORKSPACE: &str = "~/anulus-workspace";
+
+pub struct FirstLaunchControls {
+    entry: gtk4::Entry,
+    choose_btn: gtk4::Button,
+    start_btn: gtk4::Button,
+    error_label: gtk4::Label,
+    submitting: Cell<bool>,
+}
+
+impl FirstLaunchControls {
+    pub fn set_folder_path(&self, path: &str) {
+        self.entry.set_text(path);
+        self.clear_error();
+    }
+
+    pub fn set_busy(&self, busy: bool) {
+        self.submitting.set(busy);
+        self.entry.set_sensitive(!busy);
+        self.choose_btn.set_sensitive(!busy);
+        self.start_btn.set_sensitive(!busy);
+    }
+
+    pub fn show_error(&self, message: &str, detail: Option<&str>) {
+        self.error_label.set_text(message);
+        self.error_label.set_tooltip_text(detail);
+        self.error_label.set_visible(true);
+        self.set_busy(false);
+    }
+
+    pub fn clear_error(&self) {
+        self.error_label.set_visible(false);
+        self.error_label.set_tooltip_text(None);
+    }
+
+    #[cfg(test)]
+    pub fn folder_path(&self) -> String {
+        self.entry.text().to_string()
+    }
+}
+
+fn narrow_label(value: &str, css_class: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(value));
+    label.set_wrap(true);
+    label.set_wrap_mode(pango::WrapMode::WordChar);
+    label.set_width_chars(1);
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.add_css_class(css_class);
+    label
+}
 
 pub struct SessionStage {
     pub widget: gtk4::Box,
@@ -52,18 +110,185 @@ impl SessionStage {
         self.empty.set_title(text(Key::AppTitle));
         self.empty.set_description(Some(text(Key::SelectWorkspace)));
         self.empty.set_tooltip_text(None);
+        self.empty.set_child(None::<&gtk4::Widget>);
         if self.stack.visible_child_name().is_none() {
             self.stack.set_visible_child_name("welcome");
         }
     }
 
+    #[cfg(test)]
     pub fn show_config_missing(&self, detail: &str) {
         let safe_detail = crate::worker::sanitize_config_error(detail.to_owned());
         self.empty.set_icon_name(Some("dialog-warning-symbolic"));
         self.empty.set_title(text(Key::ConfigErrorTitle));
         self.empty.set_description(Some(text(Key::ConfigMissing)));
         self.empty.set_tooltip_text(Some(&safe_detail));
+        self.empty.set_child(None::<&gtk4::Widget>);
         self.stack.set_visible_child_name("welcome");
+    }
+
+    pub fn show_first_launch_setup(
+        &self,
+        config_path: &Path,
+        home: &Path,
+        on_submit: impl Fn(String, Rc<FirstLaunchControls>) + 'static,
+        on_choose_folder: impl Fn(Rc<FirstLaunchControls>) + 'static,
+    ) -> Rc<FirstLaunchControls> {
+        self.empty.set_icon_name(Some("folder-open-symbolic"));
+        self.empty.set_title(text(Key::SetupWelcomeTitle));
+        self.empty
+            .set_description(Some(text(Key::SetupWelcomeDescription)));
+        self.empty.set_tooltip_text(None);
+
+        let clamp = adw::Clamp::builder().maximum_size(440).build();
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        body.add_css_class("setup-form");
+
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let entry = gtk4::Entry::builder()
+            .placeholder_text(text(Key::SetupFolderPlaceholder))
+            .hexpand(true)
+            .build();
+        entry.set_text(DEFAULT_SETUP_WORKSPACE);
+        entry.add_css_class("settings-mono-input");
+
+        let choose_btn = gtk4::Button::with_label(text(Key::SetupChooseFolderBtn));
+        choose_btn.set_valign(gtk4::Align::Center);
+        row.append(&entry);
+        row.append(&choose_btn);
+        body.append(&row);
+
+        let abbreviated = abbreviate_home_path(config_path, home);
+        let config_label = narrow_label(
+            &i18n::colon_pair(Key::SetupConfigPathLabel, &abbreviated),
+            "dim-label",
+        );
+        config_label.add_css_class("setup-meta-label");
+        body.append(&config_label);
+
+        let error_label = narrow_label("", "setup-error-label");
+        error_label.set_visible(false);
+        body.append(&error_label);
+
+        let start_btn = gtk4::Button::with_label(text(Key::SetupStartBtn));
+        start_btn.add_css_class("suggested-action");
+        start_btn.add_css_class("pill");
+        start_btn.add_css_class("setup-start-btn");
+        start_btn.set_halign(gtk4::Align::Center);
+        body.append(&start_btn);
+
+        let hint_label = narrow_label(text(Key::SetupNextStepHint), "dim-label");
+        hint_label.add_css_class("setup-hint-label");
+        hint_label.set_justify(gtk4::Justification::Center);
+        hint_label.set_xalign(0.5);
+        body.append(&hint_label);
+
+        let controls = Rc::new(FirstLaunchControls {
+            entry,
+            choose_btn,
+            start_btn,
+            error_label,
+            submitting: Cell::new(false),
+        });
+
+        let on_submit = Rc::new(on_submit);
+        let submit = {
+            let controls = controls.clone();
+            let on_submit = on_submit.clone();
+            Rc::new(move || {
+                if controls.submitting.get() {
+                    return;
+                }
+                let path = controls.entry.text().trim().to_owned();
+                if path.is_empty() {
+                    controls.show_error(text(Key::SetupErrorGeneric), None);
+                    return;
+                }
+                controls.clear_error();
+                controls.set_busy(true);
+                on_submit(path, controls.clone());
+            })
+        };
+
+        {
+            let submit = submit.clone();
+            controls.start_btn.connect_clicked(move |_| submit());
+        }
+        {
+            let submit = submit;
+            controls.entry.connect_activate(move |_| submit());
+        }
+        {
+            let weak = Rc::downgrade(&controls);
+            controls.entry.connect_changed(move |_| {
+                if let Some(controls) = weak.upgrade()
+                    && !controls.submitting.get()
+                {
+                    controls.clear_error();
+                }
+            });
+        }
+        {
+            let choose_controls = controls.clone();
+            controls.choose_btn.connect_clicked(move |_| {
+                if !choose_controls.submitting.get() {
+                    on_choose_folder(choose_controls.clone());
+                }
+            });
+        }
+
+        clamp.set_child(Some(&body));
+        self.empty.set_child(Some(&clamp));
+        self.stack.set_visible_child_name("welcome");
+        controls
+    }
+
+    pub fn show_config_error(
+        &self,
+        config_path: &Path,
+        home: &Path,
+        description: &str,
+        detail: &str,
+        on_reload: impl Fn() + 'static,
+    ) {
+        let safe_detail = crate::worker::sanitize_config_error(detail.to_owned());
+        self.empty.set_icon_name(Some("dialog-warning-symbolic"));
+        self.empty.set_title(text(Key::ConfigErrorTitle));
+        self.empty.set_description(Some(description));
+        self.empty.set_tooltip_text(Some(&safe_detail));
+
+        let clamp = adw::Clamp::builder().maximum_size(440).build();
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        body.add_css_class("setup-form");
+
+        let abbreviated = abbreviate_home_path(config_path, home);
+        let config_label = narrow_label(
+            &i18n::colon_pair(Key::SetupConfigPathLabel, &abbreviated),
+            "dim-label",
+        );
+        config_label.add_css_class("setup-meta-label");
+        config_label.set_justify(gtk4::Justification::Center);
+        config_label.set_xalign(0.5);
+        body.append(&config_label);
+
+        let reload_btn = gtk4::Button::with_label(text(Key::ReloadBtn));
+        reload_btn.add_css_class("pill");
+        reload_btn.add_css_class("setup-reload-btn");
+        reload_btn.set_halign(gtk4::Align::Center);
+        reload_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            on_reload();
+        });
+        body.append(&reload_btn);
+
+        clamp.set_child(Some(&body));
+        self.empty.set_child(Some(&clamp));
+        self.stack.set_visible_child_name("welcome");
+    }
+
+    #[cfg(test)]
+    pub fn empty_status_page(&self) -> &adw::StatusPage {
+        &self.empty
     }
 
     #[cfg(test)]

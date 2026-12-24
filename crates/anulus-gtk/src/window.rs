@@ -9,7 +9,9 @@ use crate::{
     stage::SessionStage,
     tray::{GtkSleepInhibitor, SleepInhibitor, TrayCallbacks, TrayController},
     views,
-    worker::{Choices, Outcome, Worker, sanitize_credentials_in_error},
+    worker::{
+        Choices, InitConfigError, Outcome, StartupOutcome, Worker, sanitize_credentials_in_error,
+    },
 };
 use anulus_core::{
     AnulusHost, EventKind, HistorySessionStatus, HostOverview, ProtocolPermissionMode, Role,
@@ -249,6 +251,7 @@ pub struct Window {
     sleep_inhibitor: RefCell<Box<dyn SleepInhibitor>>,
     sleep_inhibit_active: Cell<bool>,
     active_running_count: Cell<usize>,
+    config_path: RefCell<PathBuf>,
     home: PathBuf,
 }
 
@@ -416,6 +419,7 @@ impl Window {
             sleep_inhibitor: RefCell::new(sleep_inhibitor),
             sleep_inhibit_active: Cell::new(false),
             active_running_count: Cell::new(0),
+            config_path: RefCell::new(options.config.clone()),
             home: options.home.clone(),
         });
         window.editor.set_callbacks(EditorCallbacks {
@@ -484,49 +488,160 @@ impl Window {
                 }
             }
         ));
-        window.worker.call::<Outcome<Choices>>(
-            move |state| state.start(options.config, &options.home),
+        window.start_host();
+        window
+    }
+
+    pub(crate) fn start_host(self: &Rc<Self>) {
+        let config_path = self.config_path.borrow().clone();
+        let home = self.home.clone();
+        self.worker.call::<StartupOutcome>(
+            move |state| state.start_or_detect_missing(config_path, &home),
             glib::clone!(
-                #[weak]
-                window,
-                move |result| match result {
-                    Ok(choices) => {
-                        *window.choices.borrow_mut() = Some(choices);
-                        window.stage.show_ready();
-                        window.render_context();
-                        window.refresh();
-                        if !window.closing.get() {
-                            if let Some(old) = window.refresh_source.borrow_mut().take() {
-                                old.remove();
-                            }
-                            let source = glib::timeout_add_local(
-                                Duration::from_millis(325),
-                                glib::clone!(
-                                    #[weak]
-                                    window,
-                                    #[upgrade_or]
-                                    glib::ControlFlow::Break,
-                                    move || {
-                                        if window.closing.get() {
-                                            window.refresh_source.borrow_mut().take();
-                                            return glib::ControlFlow::Break;
-                                        }
-                                        window.refresh();
-                                        glib::ControlFlow::Continue
-                                    }
-                                ),
-                            );
-                            *window.refresh_source.borrow_mut() = Some(source);
-                        }
+                #[weak(rename_to = window)]
+                self,
+                move |outcome| {
+                    if window.closing.get() {
+                        return;
                     }
-                    Err(error) => {
-                        window.stage.show_config_missing(&error);
-                        window.render_context();
-                    }
+                    window.apply_startup_outcome(outcome);
                 }
             ),
         );
-        window
+    }
+
+    fn apply_startup_outcome(self: &Rc<Self>, outcome: StartupOutcome) {
+        match outcome {
+            StartupOutcome::Ready(choices) => {
+                self.finish_host_start(choices);
+            }
+            StartupOutcome::MissingConfig(config_path) => {
+                *self.config_path.borrow_mut() = config_path.clone();
+                self.show_first_launch_setup(config_path);
+                self.render_context();
+            }
+            StartupOutcome::Error {
+                config_path,
+                detail,
+            } => {
+                *self.config_path.borrow_mut() = config_path.clone();
+                self.show_config_error_page(config_path, text(Key::ConfigMissing), &detail);
+                self.render_context();
+            }
+        }
+    }
+
+    pub(crate) fn finish_host_start(self: &Rc<Self>, choices: Choices) {
+        *self.choices.borrow_mut() = Some(choices);
+        self.stage.show_ready();
+        self.render_context();
+        self.refresh();
+        if !self.closing.get() {
+            if let Some(old) = self.refresh_source.borrow_mut().take() {
+                old.remove();
+            }
+            let source = glib::timeout_add_local(
+                Duration::from_millis(325),
+                glib::clone!(
+                    #[weak(rename_to = window)]
+                    self,
+                    #[upgrade_or]
+                    glib::ControlFlow::Break,
+                    move || {
+                        if window.closing.get() {
+                            window.refresh_source.borrow_mut().take();
+                            return glib::ControlFlow::Break;
+                        }
+                        window.refresh();
+                        glib::ControlFlow::Continue
+                    }
+                ),
+            );
+            *self.refresh_source.borrow_mut() = Some(source);
+        }
+    }
+
+    fn show_first_launch_setup(self: &Rc<Self>, config_path: PathBuf) {
+        let on_submit = glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |level1_path: String, controls: Rc<crate::stage::FirstLaunchControls>| {
+                window.worker.call::<Result<Choices, InitConfigError>>(
+                    move |state| state.initialize_minimal_and_start(&level1_path),
+                    glib::clone!(
+                        #[weak]
+                        window,
+                        move |result| {
+                            if window.closing.get() {
+                                return;
+                            }
+                            match result {
+                                Ok(choices) => {
+                                    window.finish_host_start(choices);
+                                    crate::settings::open_tab(
+                                        &window,
+                                        crate::settings::model::SettingsTab::Tools,
+                                    );
+                                }
+                                Err(InitConfigError::AlreadyExists) => {
+                                    let path = window.config_path.borrow().clone();
+                                    window.show_config_error_page(
+                                        path,
+                                        text(Key::SetupErrorAlreadyExists),
+                                        text(Key::SetupErrorAlreadyExists),
+                                    );
+                                    window.render_context();
+                                }
+                                Err(InitConfigError::Failed(detail)) => {
+                                    controls
+                                        .show_error(text(Key::SetupErrorGeneric), Some(&detail));
+                                }
+                            }
+                        }
+                    ),
+                );
+            }
+        );
+        let on_choose_folder = glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |controls: Rc<crate::stage::FirstLaunchControls>| {
+                let chooser = gtk4::FileDialog::builder()
+                    .title(text(Key::SettingsWorkspaceBrowseTitle))
+                    .build();
+                let parent = window.widget.clone();
+                let home = window.home.clone();
+                chooser.select_folder(Some(&parent), gio::Cancellable::NONE, move |result| {
+                    if let Ok(file) = result
+                        && let Some(dir) = file.path()
+                    {
+                        let abbreviated = crate::settings::model::abbreviate_home_path(&dir, &home);
+                        controls.set_folder_path(&abbreviated);
+                    }
+                });
+            }
+        );
+        self.stage
+            .show_first_launch_setup(&config_path, &self.home, on_submit, on_choose_folder);
+    }
+
+    fn show_config_error_page(
+        self: &Rc<Self>,
+        config_path: PathBuf,
+        description: &str,
+        detail: &str,
+    ) {
+        let on_reload = glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move || {
+                if !window.closing.get() {
+                    window.start_host();
+                }
+            }
+        );
+        self.stage
+            .show_config_error(&config_path, &self.home, description, detail, on_reload);
     }
 
     pub fn present(&self) {
@@ -630,6 +745,15 @@ impl Window {
             *self.settings_window.borrow_mut() = None;
         }
         existing
+    }
+
+    pub(crate) fn existing_settings_controller(
+        &self,
+    ) -> Option<Rc<crate::settings::SettingsController>> {
+        self.settings_controller
+            .borrow()
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
     }
 
     pub fn begin_settings_open(&self) -> bool {
@@ -954,6 +1078,13 @@ impl Window {
     #[cfg(test)]
     pub fn test_settings_window(&self) -> Option<adw::Window> {
         self.existing_settings_window()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_settings_controller(
+        &self,
+    ) -> Option<Rc<crate::settings::SettingsController>> {
+        self.existing_settings_controller()
     }
 
     #[cfg(test)]

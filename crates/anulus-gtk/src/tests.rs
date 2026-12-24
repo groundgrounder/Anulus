@@ -26485,3 +26485,332 @@ general = [{ engine = "primary" }]
         );
     });
 }
+
+#[test]
+fn anl_init_01b_first_launch_setup_and_broken_config_recovery() {
+    use i18n::{Key, Locale, LocaleGuard, text};
+    use settings::model::SettingsTab;
+
+    fn collect_entries(root: &gtk4::Widget, out: &mut Vec<gtk4::Entry>) {
+        if let Ok(entry) = root.clone().downcast::<gtk4::Entry>() {
+            out.push(entry);
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            collect_entries(&widget, out);
+            child = widget.next_sibling();
+        }
+    }
+
+    fn assert_narrow_labels(root: &gtk4::Widget, context: &str) {
+        let mut labels = Vec::new();
+        collect_labels_in_widget(root, &mut labels);
+        assert!(!labels.is_empty(), "{context}: expected labels");
+        for label in labels {
+            let (min_width, _, _, _) = label.measure(gtk4::Orientation::Horizontal, -1);
+            assert!(
+                min_width <= 260,
+                "{context}: label {:?} min_width {min_width} > 260",
+                label.text()
+            );
+        }
+    }
+
+    fn find_button_by_label(root: &gtk4::Widget, expected: &str) -> Option<gtk4::Button> {
+        let mut buttons = Vec::new();
+        collect_buttons_in_widget(root, &mut buttons);
+        buttons
+            .into_iter()
+            .find(|btn| btn.label().as_deref() == Some(expected))
+    }
+
+    fn find_label_with_class(root: &gtk4::Widget, class: &str) -> Option<gtk4::Label> {
+        let mut labels = Vec::new();
+        collect_labels_in_widget(root, &mut labels);
+        labels.into_iter().find(|lbl| lbl.has_css_class(class))
+    }
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+
+        // 1. Bilingual narrow-width checks on setup & config-error pages with a long config path.
+        let long_dir = tempfile::tempdir().unwrap();
+        let long_home = long_dir.path().join("home");
+        let long_cfg = long_home
+            .join(".config")
+            .join("a".repeat(80))
+            .join("anulus")
+            .join("config.toml");
+        for locale in [Locale::En, Locale::ZhHans] {
+            let _locale = LocaleGuard::enter(locale);
+            let probe_stage = stage::SessionStage::new();
+            let controls =
+                probe_stage.show_first_launch_setup(&long_cfg, &long_home, |_, _| {}, |_| {});
+            assert_eq!(controls.folder_path(), stage::DEFAULT_SETUP_WORKSPACE);
+            assert_eq!(
+                probe_stage.empty_status_page().title().as_str(),
+                text(Key::SetupWelcomeTitle)
+            );
+            assert_narrow_labels(
+                probe_stage.empty_status_page().upcast_ref(),
+                &format!("setup {locale:?}"),
+            );
+            controls.show_error(
+                text(Key::SetupErrorGeneric),
+                Some(&long_cfg.to_string_lossy()),
+            );
+            assert_narrow_labels(
+                probe_stage.empty_status_page().upcast_ref(),
+                &format!("setup-error-visible {locale:?}"),
+            );
+
+            probe_stage.show_config_error(
+                &long_cfg,
+                &long_home,
+                text(Key::ConfigMissing),
+                "broken = [",
+                || {},
+            );
+            assert_eq!(
+                probe_stage.empty_status_page().title().as_str(),
+                text(Key::ConfigErrorTitle)
+            );
+            assert_narrow_labels(
+                probe_stage.empty_status_page().upcast_ref(),
+                &format!("config-error {locale:?}"),
+            );
+        }
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestInit01B")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+
+        let _locale = LocaleGuard::enter(Locale::ZhHans);
+
+        // 2 & 3. Missing config.toml -> setup page -> invalid regular file fails inline -> valid dir creates config + opens Settings(Tools).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let config_path = home.join(".config").join("anulus").join("config.toml");
+            let regular_file = dir.path().join("not-a-dir.txt");
+            std::fs::write(&regular_file, b"hello").unwrap();
+            let valid_ws = home.join("my-workspace");
+
+            let window = window::Window::new(
+                &app,
+                Options {
+                    config: config_path.clone(),
+                    home: home.clone(),
+                    color: libadwaita::ColorScheme::Default,
+                },
+            );
+            window.present();
+
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_stage().empty_status_page().title().as_str()
+                    == text(Key::SetupWelcomeTitle)
+            });
+
+            let status = window.test_stage().empty_status_page();
+            let mut entries = Vec::new();
+            collect_entries(status.upcast_ref(), &mut entries);
+            assert_eq!(entries.len(), 1, "expected single folder entry");
+            let entry = &entries[0];
+            assert_eq!(entry.text().as_str(), stage::DEFAULT_SETUP_WORKSPACE);
+            let start_btn = find_button_by_label(status.upcast_ref(), text(Key::SetupStartBtn))
+                .expect("start button missing");
+            let err_label = find_label_with_class(status.upcast_ref(), "setup-error-label")
+                .expect("inline error label missing");
+            assert!(!err_label.is_visible());
+
+            // Submit blank path -> inline error without creating config.toml.
+            entry.set_text("   ");
+            start_btn.emit_clicked();
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            assert!(err_label.is_visible());
+            assert!(start_btn.is_sensitive());
+            assert!(!config_path.exists());
+
+            // Submit path pointing to an existing regular file -> inline error, button restored, no config.toml.
+            entry.set_text(&regular_file.to_string_lossy());
+            start_btn.emit_clicked();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                err_label.is_visible() && start_btn.is_sensitive()
+            });
+            assert!(!config_path.exists());
+            assert_eq!(
+                window.test_stage().empty_status_page().title().as_str(),
+                text(Key::SetupWelcomeTitle)
+            );
+
+            // Submit valid workspace directory -> atomic config creation, ready state, Settings opened on Tools tab.
+            entry.set_text(&valid_ws.to_string_lossy());
+            start_btn.emit_clicked();
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_overview().is_some() && window.test_settings_controller().is_some()
+            });
+
+            let written = std::fs::read_to_string(&config_path).expect("config.toml created");
+            assert!(written.contains("home_mode = \"native\""), "{written}");
+            assert!(written.contains("[level1]"), "{written}");
+            assert!(valid_ws.is_dir(), "workspace directory must be created");
+            assert!(
+                window.test_stage().empty_status_page().child().is_none(),
+                "setup controls must be cleared in ready state"
+            );
+            let mut tree_labels = Vec::new();
+            collect_labels_in_widget(window.tree.upcast_ref(), &mut tree_labels);
+            assert!(
+                tree_labels.iter().any(|lbl| lbl.text().as_str() == "root"),
+                "sidebar should contain root workspace"
+            );
+            let settings_ctrl = window
+                .test_settings_controller()
+                .expect("settings controller should be open");
+            assert_eq!(settings_ctrl.active_tab(), SettingsTab::Tools);
+
+            window.test_shutdown(&app);
+            pump_gtk_for(std::time::Duration::from_millis(20));
+        }
+
+        // 4. External broken config written while setup page is open -> Start refuses overwrite and switches to reloadable error page.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let config_path = home.join(".config").join("anulus").join("config.toml");
+            let ws_dir = home.join("ws");
+
+            let window = window::Window::new(
+                &app,
+                Options {
+                    config: config_path.clone(),
+                    home: home.clone(),
+                    color: libadwaita::ColorScheme::Default,
+                },
+            );
+            window.present();
+
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_stage().empty_status_page().title().as_str()
+                    == text(Key::SetupWelcomeTitle)
+            });
+
+            let broken_bytes = b"not valid toml = [[\n".to_vec();
+            std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+            std::fs::write(&config_path, &broken_bytes).unwrap();
+
+            let status = window.test_stage().empty_status_page();
+            let mut entries = Vec::new();
+            collect_entries(status.upcast_ref(), &mut entries);
+            entries[0].set_text(&ws_dir.to_string_lossy());
+            let start_btn = find_button_by_label(status.upcast_ref(), text(Key::SetupStartBtn))
+                .expect("start button missing");
+            start_btn.emit_clicked();
+
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_stage().empty_status_page().title().as_str()
+                    == text(Key::ConfigErrorTitle)
+            });
+
+            assert_eq!(
+                std::fs::read(&config_path).unwrap(),
+                broken_bytes,
+                "existing broken config.toml must not be overwritten"
+            );
+            assert_eq!(
+                window
+                    .test_stage()
+                    .empty_status_page()
+                    .description()
+                    .as_deref(),
+                Some(text(Key::SetupErrorAlreadyExists))
+            );
+            assert!(
+                find_button_by_label(
+                    window.test_stage().empty_status_page().upcast_ref(),
+                    text(Key::ReloadBtn),
+                )
+                .is_some(),
+                "error page must offer Reload button"
+            );
+
+            window.test_shutdown(&app);
+            pump_gtk_for(std::time::Duration::from_millis(20));
+        }
+
+        // 5. Existing broken config.toml starts directly in error state -> fixing externally + clicking Reload enters ready state.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let ws_dir = home.join("recovered-ws");
+            std::fs::create_dir_all(&ws_dir).unwrap();
+            let config_path = home.join(".config").join("anulus").join("config.toml");
+            std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+            std::fs::write(&config_path, "broken = [[\n").unwrap();
+
+            let window = window::Window::new(
+                &app,
+                Options {
+                    config: config_path.clone(),
+                    home: home.clone(),
+                    color: libadwaita::ColorScheme::Default,
+                },
+            );
+            window.present();
+
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_stage().empty_status_page().title().as_str()
+                    == text(Key::ConfigErrorTitle)
+            });
+
+            assert_eq!(
+                window
+                    .test_stage()
+                    .empty_status_page()
+                    .description()
+                    .as_deref(),
+                Some(text(Key::ConfigMissing))
+            );
+
+            // Fix config externally, then click Reload.
+            let fixed = format!(
+                "home_mode = \"native\"\n\n[level1]\nid = \"root\"\npath = \"{}\"\n",
+                ws_dir.display()
+            );
+            std::fs::write(&config_path, fixed).unwrap();
+
+            let reload_btn = find_button_by_label(
+                window.test_stage().empty_status_page().upcast_ref(),
+                text(Key::ReloadBtn),
+            )
+            .expect("reload button missing");
+            reload_btn.emit_clicked();
+
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_overview().is_some()
+            });
+
+            assert!(window.test_stage().empty_status_page().child().is_none());
+            let mut tree_labels = Vec::new();
+            collect_labels_in_widget(window.tree.upcast_ref(), &mut tree_labels);
+            assert!(
+                tree_labels.iter().any(|lbl| lbl.text().as_str() == "root"),
+                "reloaded window should render root workspace in sidebar"
+            );
+
+            window.test_shutdown(&app);
+            pump_gtk_for(std::time::Duration::from_millis(20));
+        }
+    });
+}

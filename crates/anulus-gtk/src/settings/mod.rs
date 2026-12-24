@@ -65,7 +65,14 @@ type SaveCallback = Box<
 type SavedCallback = Box<dyn Fn(Choices) + 'static>;
 
 pub fn open(window: &Rc<Window>) {
+    open_tab(window, SettingsTab::General);
+}
+
+pub fn open_tab(window: &Rc<Window>, initial_tab: SettingsTab) {
     if let Some(existing) = window.existing_settings_window() {
+        if let Some(ctrl) = window.existing_settings_controller() {
+            ctrl.switch_to_tab(initial_tab);
+        }
         existing.present();
         return;
     }
@@ -120,6 +127,9 @@ pub fn open(window: &Rc<Window>) {
                     return;
                 }
                 if let Some(existing) = window.existing_settings_window() {
+                    if let Some(ctrl) = window.existing_settings_controller() {
+                        ctrl.switch_to_tab(initial_tab);
+                    }
                     window.finish_settings_open(None, None);
                     existing.present();
                     return;
@@ -166,6 +176,7 @@ pub fn open(window: &Rc<Window>) {
                             worker,
                             home,
                             snapshot,
+                            initial_tab,
                             on_save,
                             on_saved,
                             Some(on_reloaded),
@@ -290,6 +301,7 @@ fn present_window(
     worker: Worker,
     home: PathBuf,
     snapshot: SettingsSnapshot,
+    initial_tab: SettingsTab,
     on_save: SaveCallback,
     on_saved: SavedCallback,
     on_reloaded: Option<SavedCallback>,
@@ -901,7 +913,7 @@ fn present_window(
         nav_rows,
         stack,
         external_banner,
-        active_tab: Cell::new(SettingsTab::General),
+        active_tab: Cell::new(initial_tab),
         confirm,
         skip_auto_verify,
         direct,
@@ -1030,7 +1042,7 @@ fn present_window(
         &add_exec_btn,
         &add_verify_btn,
     );
-    controller.switch_to_tab(SettingsTab::General);
+    controller.switch_to_tab(initial_tab);
     controller.populate_workspaces_ui();
     controller.rebuild_configured_list();
     controller.populate_detail_form();
@@ -4448,6 +4460,7 @@ impl SettingsTestHandle {
             worker,
             home,
             snapshot,
+            SettingsTab::General,
             on_save,
             Box::new(on_saved),
             None,
