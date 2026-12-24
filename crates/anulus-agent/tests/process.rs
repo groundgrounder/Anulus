@@ -283,7 +283,7 @@ wait "$child"
         assert!(!dir.0.join("unexpected-request").exists());
         let pids = fs::read_to_string(dir.0.join("child-pids")).unwrap();
         for pid in pids.split_whitespace() {
-            let status = Command::new("/bin/kill")
+            let status = Command::new("kill")
                 .args(["-0", pid])
                 .stderr(Stdio::null())
                 .status()
