@@ -507,6 +507,107 @@ fn validate_engines(
 }
 
 impl Config {
+    /// Report whether `path` names an absent configuration file without
+    /// dereferencing symbolic links or creating any directories.
+    pub fn is_file_missing(path: &Path) -> bool {
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        match fs::symlink_metadata(path) {
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+            Ok(_) => false,
+        }
+    }
+
+    /// Create a minimal native-home configuration and its workspace directory
+    /// without ever overwriting an existing filesystem entry at `path`.
+    pub fn initialize_minimal(
+        path: &Path,
+        home_dir: &Path,
+        level1_id: &str,
+        level1_path: &str,
+    ) -> Result<Self, ConfigError> {
+        if path.as_os_str().is_empty() {
+            return Err(ConfigError::Invalid(
+                "configuration file needs a parent".into(),
+            ));
+        }
+        let location = std::path::absolute(path).map_err(path_error("configuration file"))?;
+        let base = location
+            .parent()
+            .ok_or_else(|| ConfigError::Invalid("configuration file needs a parent".into()))?;
+        let id = level1_id.trim();
+        if id.is_empty() || id.contains('\0') {
+            return Err(ConfigError::Workspace("invalid workspace ID".into()));
+        }
+        let mut ids = BTreeSet::new();
+        validate_workspace_id(&mut ids, id)?;
+        let raw_path = level1_path.trim();
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            return Err(ConfigError::Workspace(format!(
+                "workspace {id}: invalid path"
+            )));
+        }
+        match fs::symlink_metadata(&location) {
+            Ok(_) => {
+                return Err(ConfigError::Path {
+                    context: "configuration file already exists".into(),
+                    source: io::Error::from(io::ErrorKind::AlreadyExists),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(path_error("configuration file")(error)),
+        }
+        let resolved_base = resolve_absolute(base).map_err(path_error("configuration base"))?;
+        let resolved_home = resolve_absolute(home_dir).map_err(path_error("home directory"))?;
+        let root = expand_home(raw_path, &resolved_home).map_err(path_error(raw_path))?;
+        let resolved_level1 =
+            resolve_absolute(&resolved_base.join(root)).map_err(path_error(raw_path))?;
+        match fs::symlink_metadata(&resolved_level1) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(ConfigError::Workspace(format!(
+                    "workspace {id}: path is not a directory"
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(path_error(raw_path)(error)),
+        }
+        let mut document = toml::Table::new();
+        document.insert("home_mode".into(), toml::Value::String("native".into()));
+        document.insert(
+            "level1".into(),
+            toml::Value::try_from(WorkspaceConfigEntry {
+                id: id.to_owned(),
+                path: raw_path.to_owned(),
+            })?,
+        );
+        let source = toml::to_string_pretty(&document)?;
+        let saved = Self::parse(&source, base, home_dir)?;
+        fs::create_dir_all(&saved.level1.path).map_err(path_error("workspace directory"))?;
+        fs::create_dir_all(base).map_err(path_error("configuration directory"))?;
+        let mut staged =
+            tempfile::NamedTempFile::new_in(base).map_err(path_error("stage configuration"))?;
+        staged
+            .write_all(source.as_bytes())
+            .map_err(path_error("write configuration"))?;
+        staged
+            .as_file()
+            .sync_all()
+            .map_err(path_error("sync configuration"))?;
+        staged.persist_noclobber(&location).map_err(|error| {
+            if error.error.kind() == io::ErrorKind::AlreadyExists {
+                ConfigError::Path {
+                    context: "configuration file already exists".into(),
+                    source: io::Error::from(io::ErrorKind::AlreadyExists),
+                }
+            } else {
+                path_error("write configuration")(error.error)
+            }
+        })?;
+        Ok(saved)
+    }
+
     /// Load a file. Relative workspace roots are relative to the configuration file.
     pub fn load(path: &Path, home_dir: &Path) -> Result<Self, ConfigError> {
         let source = fs::read_to_string(path).map_err(path_error(path.display().to_string()))?;
@@ -1197,6 +1298,7 @@ fn id_and_candidate_valid(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn sample_config_toml() -> &'static str {
         r#"
@@ -1418,5 +1520,200 @@ profile = "local"
             .unwrap();
         assert!(converged.skip_auto_verify);
         assert!(Config::load(&path, &home).unwrap().skip_auto_verify);
+    }
+
+    #[test]
+    fn is_file_missing_distinguishes_absent_from_every_existing_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!Config::is_file_missing(Path::new("")));
+        assert!(Config::is_file_missing(&root.join("missing.toml")));
+
+        let empty = root.join("empty.toml");
+        fs::write(&empty, b"").unwrap();
+        assert!(!Config::is_file_missing(&empty));
+
+        let corrupt = root.join("corrupt.toml");
+        fs::write(&corrupt, b"[level1\nbroken").unwrap();
+        assert!(!Config::is_file_missing(&corrupt));
+
+        let unreadable = root.join("unreadable.toml");
+        fs::write(&unreadable, b"x = 1").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!Config::is_file_missing(&unreadable));
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let directory = root.join("directory.toml");
+        fs::create_dir(&directory).unwrap();
+        assert!(!Config::is_file_missing(&directory));
+
+        let target = root.join("target.toml");
+        fs::write(&target, b"x = 1").unwrap();
+        let link = root.join("link.toml");
+        symlink(&target, &link).unwrap();
+        assert!(!Config::is_file_missing(&link));
+
+        let dangling = root.join("dangling.toml");
+        symlink(root.join("absent.toml"), &dangling).unwrap();
+        assert!(!Config::is_file_missing(&dangling));
+
+        let parent_file = root.join("parent-file");
+        fs::write(&parent_file, b"x = 1").unwrap();
+        assert!(!Config::is_file_missing(&parent_file.join("config.toml")));
+    }
+
+    #[test]
+    fn initialize_minimal_creates_native_config_and_workspace_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let path = root.join("nested/config/config.toml");
+        let saved =
+            Config::initialize_minimal(&path, &home, "  root  ", "  ~/my \"quoted\" workspace  ")
+                .unwrap();
+        assert_eq!(saved.home_mode, HomeMode::Native);
+        assert_eq!(saved.level1.id, "root");
+        assert_eq!(
+            saved.level1.path,
+            home.canonicalize().unwrap().join("my \"quoted\" workspace")
+        );
+        assert!(saved.level1.path.is_dir());
+        assert!(path.is_file());
+        let reloaded = Config::load(&path, &home).unwrap();
+        assert_eq!(reloaded.home_mode, HomeMode::Native);
+        assert_eq!(
+            reloaded.configured_workspaces().level1.path,
+            "~/my \"quoted\" workspace"
+        );
+        assert!(
+            Config::initialize_minimal(&path, &home, "root", "other")
+                .unwrap_err()
+                .to_string()
+                .contains("already exists")
+        );
+
+        let absolute_path = root.join("second/config.toml");
+        let absolute_ws = root.join("absolute \"ws\" dir");
+        let raw_absolute = format!("  {}  ", absolute_ws.display());
+        let saved =
+            Config::initialize_minimal(&absolute_path, &home, "area", &raw_absolute).unwrap();
+        assert_eq!(saved.level1.id, "area");
+        assert_eq!(saved.level1.path, absolute_ws);
+        assert!(absolute_ws.is_dir());
+        assert!(absolute_path.is_file());
+    }
+
+    #[test]
+    fn initialize_minimal_reuses_existing_non_empty_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let workspace = root.join("existing-workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("keep.txt"), b"keep").unwrap();
+        let config_dir = root.join("existing-config");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(config_dir.join("other.txt"), b"other").unwrap();
+        let path = config_dir.join("config.toml");
+
+        Config::initialize_minimal(&path, &home, "root", &workspace.to_string_lossy()).unwrap();
+        assert_eq!(fs::read(workspace.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(config_dir.join("other.txt")).unwrap(), b"other");
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn initialize_minimal_refuses_to_overwrite_existing_config_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let workspace = root.join("ws");
+        let workspace_arg = workspace.to_string_lossy().into_owned();
+
+        let corrupt = root.join("corrupt.toml");
+        let corrupt_bytes = b"[level1\nbroken".to_vec();
+        fs::write(&corrupt, &corrupt_bytes).unwrap();
+        let error =
+            Config::initialize_minimal(&corrupt, &home, "root", &workspace_arg).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Path { source, .. } if source.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read(&corrupt).unwrap(), corrupt_bytes);
+
+        let valid = root.join("valid.toml");
+        let valid_source = "home_mode = \"native\"\n[level1]\nid = \"old\"\npath = \"old-ws\"\n";
+        fs::write(&valid, valid_source).unwrap();
+        let error = Config::initialize_minimal(&valid, &home, "root", &workspace_arg).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Path { source, .. } if source.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read_to_string(&valid).unwrap(), valid_source);
+
+        let directory = root.join("config-dir.toml");
+        fs::create_dir(&directory).unwrap();
+        let error =
+            Config::initialize_minimal(&directory, &home, "root", &workspace_arg).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Path { source, .. } if source.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert!(directory.is_dir());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+
+        let target = root.join("link-target.toml");
+        let dangling = root.join("dangling.toml");
+        symlink(&target, &dangling).unwrap();
+        let error =
+            Config::initialize_minimal(&dangling, &home, "root", &workspace_arg).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Path { source, .. } if source.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
+        assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn initialize_minimal_rejects_invalid_inputs_before_creating_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let config_dir = root.join("absent-config");
+        let path = config_dir.join("config.toml");
+
+        for id in ["", "   ", "bad id", "bad\0id", "..", "."] {
+            let error = Config::initialize_minimal(&path, &home, id, "ws").unwrap_err();
+            assert!(matches!(error, ConfigError::Workspace(_)), "{id:?}");
+            assert!(!config_dir.exists());
+        }
+        for level1_path in ["", "   ", "bad\0path"] {
+            let error = Config::initialize_minimal(&path, &home, "root", level1_path).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Workspace(_)),
+                "{level1_path:?}"
+            );
+            assert!(!config_dir.exists());
+        }
+
+        let existing_file = root.join("plain-file");
+        fs::write(&existing_file, b"not a directory").unwrap();
+        let error =
+            Config::initialize_minimal(&path, &home, "root", &existing_file.to_string_lossy())
+                .unwrap_err();
+        assert!(matches!(error, ConfigError::Workspace(_)));
+        assert!(!config_dir.exists());
+        assert_eq!(fs::read(&existing_file).unwrap(), b"not a directory");
+
+        let error = Config::initialize_minimal(Path::new(""), &home, "root", "ws").unwrap_err();
+        assert!(matches!(error, ConfigError::Invalid(_)));
     }
 }

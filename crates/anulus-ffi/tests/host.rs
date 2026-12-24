@@ -1608,6 +1608,87 @@ esac
 }
 
 #[test]
+fn ffi_initializes_minimal_config_once_and_refuses_existing_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config_path = root.join("config").join("config.toml");
+    let workspace_path = root.join("workspace");
+    let config_string = config_path.to_string_lossy().into_owned();
+    let home_string = home.to_string_lossy().into_owned();
+    let workspace_string = workspace_path.to_string_lossy().into_owned();
+
+    assert!(is_config_file_missing(config_string.clone()));
+    assert!(!is_config_file_missing(String::new()));
+    initialize_minimal_config(
+        config_string.clone(),
+        home_string.clone(),
+        "  root  ".into(),
+        format!("  {workspace_string}  "),
+    )
+    .unwrap();
+    assert!(!is_config_file_missing(config_string.clone()));
+    assert!(workspace_path.is_dir());
+
+    let saved = anulus_core::Config::load(&config_path, &home).unwrap();
+    assert_eq!(saved.home_mode, anulus_core::HomeMode::Native);
+
+    let host = AnulusHostHandle::open(
+        config_string.clone(),
+        home_string.clone(),
+        "contract".into(),
+        "/usr/bin/false".into(),
+        root.join("skills").to_string_lossy().into_owned(),
+        Some(root.join("data").to_string_lossy().into_owned()),
+        None,
+    )
+    .unwrap();
+    let workspaces = host.configured_workspaces().unwrap();
+    assert_eq!(workspaces.level1.id, "root");
+    assert_eq!(workspaces.level1.path, workspace_string);
+    assert!(workspaces.level2.is_empty());
+    host.close_host();
+
+    let before = fs::read(&config_path).unwrap();
+    for (id, path) in [("other", workspace_string.as_str()), ("root", "other-ws")] {
+        let error = initialize_minimal_config(
+            config_string.clone(),
+            home_string.clone(),
+            id.into(),
+            path.into(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, AnulusFfiError::Invalid { .. }), "{error:?}");
+        assert_eq!(fs::read(&config_path).unwrap(), before);
+    }
+
+    let corrupt_path = root.join("corrupt.toml");
+    let corrupt_bytes = b"[level1\nbroken".to_vec();
+    fs::write(&corrupt_path, &corrupt_bytes).unwrap();
+    let error = initialize_minimal_config(
+        corrupt_path.to_string_lossy().into_owned(),
+        home_string.clone(),
+        "root".into(),
+        workspace_string.clone(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, AnulusFfiError::Invalid { .. }));
+    assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+
+    let fresh_dir = root.join("fresh");
+    let error = initialize_minimal_config(
+        fresh_dir.join("config.toml").to_string_lossy().into_owned(),
+        home_string,
+        "bad id".into(),
+        workspace_string,
+    )
+    .unwrap_err();
+    assert!(matches!(error, AnulusFfiError::Invalid { .. }));
+    assert!(!fresh_dir.exists());
+}
+
+#[test]
 fn reload_config_keeps_live_session_and_rejects_invalid_or_active_workspace_edits() {
     let fixture = Fixture::new();
     let config_path = fixture.root.join("config.toml");

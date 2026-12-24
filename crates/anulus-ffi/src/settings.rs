@@ -4,7 +4,7 @@ use anulus_core::{
     ProtocolPermissionMode, RuntimeSettings, WorkspaceConfigEntry, WorkspacesConfig,
     config::{ConfigError, EngineConfig, proxy::ProxyConfig},
 };
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, io, path::Path};
 
 macro_rules! mapped_enum {
     ($name:ident, $source:ident, $($variant:ident),+ $(,)?) => {
@@ -160,6 +160,40 @@ impl From<EngineConfigEntryInfo> for (String, EngineConfig) {
             },
         )
     }
+}
+
+#[uniffi::export]
+pub fn is_config_file_missing(config_path: String) -> bool {
+    Config::is_file_missing(Path::new(&config_path))
+}
+
+#[uniffi::export]
+pub fn initialize_minimal_config(
+    config_path: String,
+    home_dir: String,
+    level1_id: String,
+    level1_path: String,
+) -> Result<(), AnulusFfiError> {
+    Config::initialize_minimal(
+        Path::new(&config_path),
+        Path::new(&home_dir),
+        &level1_id,
+        &level1_path,
+    )
+    .map(|_| ())
+    .map_err(|error| match error {
+        ConfigError::Path { source, .. } => match source.kind() {
+            io::ErrorKind::AlreadyExists => AnulusFfiError::invalid("config_path already exists"),
+            io::ErrorKind::InvalidInput => AnulusFfiError::invalid("invalid config_path settings"),
+            _ => AnulusFfiError::operation("could not initialize config_path"),
+        },
+        ConfigError::Invalid(_) | ConfigError::Workspace(_) => {
+            AnulusFfiError::invalid("invalid config_path settings")
+        }
+        ConfigError::Toml(_) | ConfigError::Serialize(_) => {
+            AnulusFfiError::operation("could not initialize config_path")
+        }
+    })
 }
 
 pub(crate) fn load_config(path: &Path, home: &Path) -> Result<Config, AnulusFfiError> {
