@@ -1458,7 +1458,7 @@ case "$2" in
   error)
     printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"detail %s %s"}}\n' "$TEST_VALUE" "$http_proxy"
     ;;
-  cancel) exec /bin/sleep 120 ;;
+  cancel) exec sleep 120 ;;
 esac
 "#.into(),
             "probe".into(),
@@ -1551,7 +1551,7 @@ fn ffi_draft_probe_clamps_timeout_bounds() {
 IFS= read -r request || exit 2
 touch "$1"
 case "$2" in
-  sleep) exec /bin/sleep 120 ;;
+  sleep) exec sleep 120 ;;
   fast)
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Fast","version":"1.2.3"}}}'
     ;;

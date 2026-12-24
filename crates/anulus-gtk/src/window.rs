@@ -239,6 +239,7 @@ pub struct Window {
     selecting: RefCell<Option<String>>,
     refreshing: Cell<bool>,
     refresh_pending: Cell<bool>,
+    refresh_generation: Cell<u64>,
     refresh_source: RefCell<Option<glib::SourceId>>,
     closing: Cell<bool>,
     single_instance: bool,
@@ -407,6 +408,7 @@ impl Window {
             selecting: RefCell::new(None),
             refreshing: Cell::new(false),
             refresh_pending: Cell::new(false),
+            refresh_generation: Cell::new(0),
             refresh_source: RefCell::new(None),
             closing: Cell::new(false),
             single_instance,
@@ -1011,6 +1013,12 @@ impl Window {
 
     #[cfg(test)]
     pub fn test_render_overview(self: &Rc<Self>, overview: HostOverview) {
+        if let Some(source) = self.refresh_source.borrow_mut().take() {
+            source.remove();
+        }
+        self.refresh_generation
+            .set(self.refresh_generation.get().wrapping_add(1));
+        self.refresh_pending.set(false);
         self.render(overview);
     }
 
@@ -1944,6 +1952,7 @@ impl Window {
             self.refresh_pending.set(true);
             return;
         }
+        let generation = self.refresh_generation.get();
         self.worker.call(
             |state| state.overview_status(),
             glib::clone!(
@@ -1951,6 +1960,9 @@ impl Window {
                 self,
                 move |result| {
                     this.refreshing.set(false);
+                    if this.refresh_generation.get() != generation {
+                        return;
+                    }
                     if let Ok(overview) = result {
                         this.render(overview);
                     }

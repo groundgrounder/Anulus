@@ -43,7 +43,7 @@ case "$2" in
     ;;
 esac
 if IFS= read -r unexpected; then /usr/bin/touch "$1/unexpected"; fi
-if [ "$2" = cancel ]; then exec /bin/sleep 120; fi
+if [ "$2" = cancel ]; then exec sleep 120; fi
 "#,
     )
     .unwrap();

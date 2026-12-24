@@ -73,6 +73,12 @@ fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
         }))
         .expect("send GTK test job");
     if let Err(payload) = done_rx.recv().expect("receive GTK test result") {
+        if let Some(message) = payload.downcast_ref::<&str>() {
+            panic!("GTK test thread panicked: {message}");
+        }
+        if let Some(message) = payload.downcast_ref::<String>() {
+            panic!("GTK test thread panicked: {message}");
+        }
         std::panic::resume_unwind(payload);
     }
 }
@@ -6280,6 +6286,157 @@ general = [{ engine = "primary" }]
         });
         window.widget.destroy();
         pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn anl_ci_08_test_render_overview_stops_timer_and_drops_stale_refresh() {
+    use anulus_core::{
+        AccessMode, HostOverview, ProtocolKind, ProtocolSessionOverview, Role, SessionOverview,
+        WorkspaceOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestOverviewRefreshRace")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some() && !window.test_is_refreshing()
+        });
+
+        let synthetic = HostOverview {
+            workspaces: vec![WorkspaceOverview {
+                id: "synthetic-ws".into(),
+                path: ws.clone(),
+                role: Role::L2Interactive,
+                parent: None,
+            }],
+            tasks: Vec::new(),
+            sessions: vec![SessionOverview {
+                session_id: "sess-synthetic".into(),
+                label: Some("Synthetic Row".into()),
+                title: None,
+                brief_version: None,
+                role: Role::L2Interactive,
+                workspace: "synthetic-ws".into(),
+                cwd: ws.clone(),
+                engine: "primary".into(),
+                model: None,
+                requested_model: None,
+                job_id: None,
+                task_id: None,
+                governance_workspace: None,
+                parent_session_id: None,
+                parent_job_id: None,
+                handoff_origin: None,
+                batch_id: None,
+                waiting_reply: false,
+                protocol: ProtocolSessionOverview {
+                    protocol: ProtocolKind::Acp,
+                    state: SessionState::Ready,
+                    pending_approvals: Vec::new(),
+                    pending_inbox_count: 0,
+                    queued_user_turns: Vec::new(),
+                    permission_mode: PermissionMode::Interactive,
+                    access_mode: AccessMode::Write,
+                    permission_locked: false,
+                    can_switch_permission_live: true,
+                    controls: SessionControls::default(),
+                    active_turn: None,
+                    capabilities: None,
+                    engine_session_id: None,
+                    exit: None,
+                },
+            }],
+            pending_dispatches: Vec::new(),
+            batches: Vec::new(),
+            locks: Vec::new(),
+            undelivered_receipts: Vec::new(),
+            diagnostics: std::collections::BTreeMap::new(),
+        };
+
+        // Trigger a real refresh (in-flight on the worker) and immediately inject the
+        // synthetic overview; the stale callback and the 325ms timer must both be dropped.
+        window.test_trigger_refresh();
+        window.test_render_overview(synthetic);
+        pump_gtk_for(std::time::Duration::from_millis(500));
+
+        let overview = window.test_overview().expect("synthetic overview retained");
+        assert_eq!(overview.workspaces.len(), 1);
+        assert_eq!(overview.workspaces[0].id, "synthetic-ws");
+        assert_eq!(overview.sessions.len(), 1);
+        assert_eq!(overview.sessions[0].label.as_deref(), Some("Synthetic Row"));
+        let mut labels = Vec::new();
+        collect_labels_in_widget(window.tree.upcast_ref(), &mut labels);
+        let texts: Vec<String> = labels
+            .iter()
+            .map(|label| label.text().to_string())
+            .collect();
+        assert!(
+            texts.iter().any(|label| label == "Synthetic Row"),
+            "synthetic sidebar row was overwritten: {texts:?}"
+        );
+
+        // An explicit refresh after the race still works on the new generation.
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_is_refreshing()
+                && !window.test_refresh_pending()
+                && window.test_overview().is_some_and(|overview| {
+                    overview
+                        .workspaces
+                        .iter()
+                        .all(|workspace| workspace.id != "synthetic-ws")
+                })
+        });
+        let mut labels = Vec::new();
+        collect_labels_in_widget(window.tree.upcast_ref(), &mut labels);
+        let texts: Vec<String> = labels
+            .iter()
+            .map(|label| label.text().to_string())
+            .collect();
+        assert!(
+            !texts.iter().any(|label| label == "Synthetic Row"),
+            "explicit refresh did not replace synthetic sidebar row: {texts:?}"
+        );
     });
 }
 
