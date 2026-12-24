@@ -1965,7 +1965,8 @@ impl Window {
                 self,
                 move |result| {
                     this.refreshing.set(false);
-                    if this.refresh_generation.get() != generation {
+                    if this.refresh_generation.get() != generation || this.closing.get() {
+                        this.refresh_pending.set(false);
                         return;
                     }
                     if let Ok(overview) = result {

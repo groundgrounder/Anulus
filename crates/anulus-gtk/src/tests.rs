@@ -8304,6 +8304,7 @@ general = [{ engine = "primary" }]
             pump_gtk_for(std::time::Duration::from_millis(20));
             window.test_overview().is_some()
         });
+        window.test_pause_auto_refresh();
 
         // Attach host with data_dir enabled so transcript persistence writes into data_dir.
         let attached = Rc::new(Cell::new(false));
@@ -8385,6 +8386,245 @@ general = [{ engine = "primary" }]
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(16));
             cleared_win.get()
+        });
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(40));
+    });
+}
+
+#[test]
+fn anl_ci_10_in_flight_refresh_ignored_while_closing_preserves_dirty_view() {
+    use anulus_core::{
+        HistorySessionStatus, HostSessionEvent, ProtocolKind, Role, SessionHistoryEntry,
+        agent::{AgentEvent, ItemId, TurnId},
+        config::Config,
+        orchestrator::HostOptions,
+    };
+    use libadwaita::prelude::{AdwApplicationWindowExt, AdwDialogExt, AlertDialogExt};
+    use std::cell::Cell;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let session_id = "sess-close-refresh";
+        let sdir = data_dir.join("sessions").join(session_id);
+        std::fs::create_dir_all(&sdir).unwrap();
+        let meta = SessionHistoryEntry {
+            format: 1,
+            session_id: session_id.into(),
+            workspace: "daily".into(),
+            role: Role::L1,
+            engine: "primary".into(),
+            adapter: ProtocolKind::Acp,
+            external_session_id: Some("ext-close-refresh".into()),
+            label: None,
+            title: "TranscriptTest".into(),
+            model: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            status: HistorySessionStatus::Exited,
+            has_transcript: false,
+        };
+        std::fs::write(
+            sdir.join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let transcript_path = sdir.join("transcript.json");
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "daily"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let options = HostOptions::new(
+            "test-host",
+            std::path::PathBuf::from("/bin/true"),
+            root.to_path_buf(),
+        )
+        .with_data_dir(data_dir.clone());
+        let host = Arc::new(anulus_core::AnulusHost::new(cfg, options).unwrap());
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestInFlightRefreshClose")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home: home.clone(),
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some() && !window.test_is_refreshing()
+        });
+        window.test_pause_auto_refresh();
+
+        // Attach host with data_dir enabled so transcript persistence writes into data_dir.
+        let attached = Rc::new(Cell::new(false));
+        {
+            let host_clone = host.clone();
+            let attached = attached.clone();
+            window.worker.call(
+                move |state| state.host = Some(host_clone),
+                move |()| attached.set(true),
+            );
+        }
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        // transcript.json is a directory, forcing the close-time flush to fail.
+        std::fs::create_dir_all(&transcript_path).unwrap();
+        window.test_stage().open_session_view(
+            &window.worker,
+            chat::ChatSessionInit {
+                session_id: session_id.into(),
+                engine: "primary".into(),
+                cwd: ws.clone(),
+                home: home.clone(),
+                job_id: None,
+                requested_model: None,
+                is_resumed: false,
+                ui_prefs: window.ui_prefs.clone(),
+            },
+            chat::ChatSessionCallbacks::noop(),
+        );
+        window.test_stage().select_session(session_id);
+        let view = window
+            .test_stage()
+            .test_session_view(session_id)
+            .expect("opened session view");
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+            turn: TurnId(1),
+            item: ItemId(1),
+            text: "关窗时在途刷新不得驱逐未落盘消息".into(),
+        }));
+        assert!(view.test_transcript_dirty());
+
+        // Block the worker so the triggered refresh stays in flight while close-request runs.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = gate.clone();
+        let entered_worker = entered.clone();
+        window.worker.post(move |_| {
+            {
+                let mut e = entered_worker.0.lock().unwrap();
+                *e = true;
+                entered_worker.1.notify_all();
+            }
+            let mut open = gate_worker.0.lock().unwrap();
+            while !*open {
+                open = gate_worker.1.wait(open).unwrap();
+            }
+        });
+        {
+            let mut e = entered.0.lock().unwrap();
+            while !*e {
+                e = entered.1.wait(e).unwrap();
+            }
+        }
+
+        window.test_trigger_refresh();
+        assert!(window.test_is_refreshing());
+
+        let stopped: bool = window.widget.emit_by_name("close-request", &[]);
+        assert!(stopped);
+        assert!(window.test_is_closing());
+
+        // Release the gate: the in-flight refresh callback runs before request_quit's
+        // has_running_work() callback in FIFO order.
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_some()
+        });
+
+        // The late refresh must not render the overview and evict the dirty synthetic view.
+        assert!(
+            window.test_stage().test_session_view(session_id).is_some(),
+            "in-flight refresh evicted dirty view while closing"
+        );
+        assert!(view.test_transcript_dirty());
+        assert!(view.error_banner_visible());
+        assert_eq!(
+            view.error_banner_text(),
+            i18n::text(i18n::Key::ChatTranscriptSaveError)
+        );
+        let dialog = window
+            .widget
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .expect("close transcript failure dialog");
+        assert_eq!(
+            dialog.body().as_str(),
+            i18n::text(i18n::Key::CloseTranscriptSaveFailedMessage)
+        );
+
+        // Cancelling close restores closing and leaves explicit refresh usable.
+        dialog.emit_by_name::<()>("response", &[&"cancel"]);
+        dialog.force_close();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.visible_dialog().is_none()
+                && !window.test_is_closing()
+                && !window.test_is_refreshing()
+        });
+        assert!(!window.test_is_closing());
+        assert!(!window.test_is_refreshing());
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_is_refreshing()
+                && !window.test_refresh_pending()
+                && window.test_overview().is_some()
+                && window.test_stage().test_session_view(session_id).is_none()
+        });
+        assert!(window.test_overview().is_some());
+
+        let cleared = Rc::new(Cell::new(false));
+        window.worker.call(|state| state.clear_host(), {
+            let cleared = cleared.clone();
+            move |()| cleared.set(true)
+        });
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            cleared.get()
         });
         window.widget.destroy();
         pump_gtk_for(std::time::Duration::from_millis(40));
