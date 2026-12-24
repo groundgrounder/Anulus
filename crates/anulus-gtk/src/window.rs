@@ -1063,7 +1063,9 @@ impl Window {
                 self,
                 move |result| match result {
                     Ok(()) => this.refresh(),
-                    Err(error) => alert(&this.widget, Key::GenericError, Some(&error)),
+                    Err(error) => {
+                        alert(&this.widget, Key::GenericError, Some(&error));
+                    }
                 }
             ),
         );
@@ -2513,7 +2515,9 @@ impl Window {
                 self,
                 move |result| match result {
                     Ok(()) => this.refresh(),
-                    Err(error) => alert(&this.widget, Key::GenericError, Some(&error)),
+                    Err(error) => {
+                        alert(&this.widget, Key::GenericError, Some(&error));
+                    }
                 }
             ),
         );
@@ -2532,7 +2536,9 @@ impl Window {
                 self,
                 move |result| match result {
                     Ok(_) => this.refresh(),
-                    Err(error) => alert(&this.widget, Key::GenericError, Some(&error)),
+                    Err(error) => {
+                        alert(&this.widget, Key::GenericError, Some(&error));
+                    }
                 }
             ),
         );
@@ -2578,7 +2584,9 @@ impl Window {
                             this,
                             move |result| match result {
                                 Ok(_) => this.refresh(),
-                                Err(error) => alert(&this.widget, Key::GenericError, Some(&error)),
+                                Err(error) => {
+                                    alert(&this.widget, Key::GenericError, Some(&error));
+                                }
                             }
                         ),
                     );
@@ -2750,7 +2758,9 @@ impl Window {
                                 *this.selecting.borrow_mut() = Some(id);
                                 this.refresh();
                             }
-                            Err(error) => alert(&this.widget, Key::StartError, Some(&error)),
+                            Err(error) => {
+                                alert(&this.widget, Key::StartError, Some(&error));
+                            }
                         }
                     ),
                 );
@@ -2977,8 +2987,21 @@ pub fn question(
     dialog
 }
 
-pub fn alert(parent: &impl IsA<gtk4::Widget>, title: Key, detail: Option<&str>) {
-    alert_text(parent, text(title), detail);
+pub fn alert(
+    parent: &impl IsA<gtk4::Widget>,
+    title: Key,
+    detail: Option<&str>,
+) -> adw::AlertDialog {
+    if title == Key::DiagnosticsMessage {
+        present_alert_dialog(
+            parent,
+            text(Key::DiagnosticsTitle),
+            Some(text(title)),
+            detail,
+        )
+    } else {
+        alert_text(parent, text(title), detail)
+    }
 }
 
 pub(crate) fn build_alert_detail_label(detail: &str) -> gtk4::Label {
@@ -2994,8 +3017,13 @@ pub(crate) fn build_alert_detail_label(detail: &str) -> gtk4::Label {
     label
 }
 
-pub fn alert_text(parent: &impl IsA<gtk4::Widget>, title: &str, detail: Option<&str>) {
-    let dialog = adw::AlertDialog::new(Some(title), None);
+fn present_alert_dialog(
+    parent: &impl IsA<gtk4::Widget>,
+    heading: &str,
+    body: Option<&str>,
+    detail: Option<&str>,
+) -> adw::AlertDialog {
+    let dialog = adw::AlertDialog::new(Some(heading), body);
     if let Some(detail) = detail {
         let list = gtk4::Expander::new(Some(text(Key::DiagDetails)));
         let label = build_alert_detail_label(detail);
@@ -3005,6 +3033,17 @@ pub fn alert_text(parent: &impl IsA<gtk4::Widget>, title: &str, detail: Option<&
     dialog.add_response("close", text(Key::CloseBtn));
     dialog.set_close_response("close");
     dialog.present(Some(parent));
+    dialog
+}
+
+pub fn alert_text(
+    parent: &impl IsA<gtk4::Widget>,
+    title: &str,
+    detail: Option<&str>,
+) -> adw::AlertDialog {
+    let heading = text(Key::GenericError);
+    let body = (title != heading).then_some(title);
+    present_alert_dialog(parent, heading, body, detail)
 }
 
 pub fn icon_button(icon: &str, name: Key) -> gtk4::Button {

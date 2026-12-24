@@ -15100,7 +15100,11 @@ general = [{{ engine = "acp-no-resume" }}]
             .expect("resume unavailable alert dialog");
         assert_eq!(
             alert1.heading().as_deref(),
-            Some(i18n::text(i18n::Key::ChatErrResumeUnavailable))
+            Some(i18n::text(i18n::Key::GenericError))
+        );
+        assert_eq!(
+            alert1.body().as_str(),
+            i18n::text(i18n::Key::ChatErrResumeUnavailable)
         );
         alert1.force_close();
         wait_until(|| {
@@ -15239,7 +15243,11 @@ general = [{{ engine = "acp-no-resume" }}]
             .expect("history unavailable alert dialog");
         assert_eq!(
             alert2.heading().as_deref(),
-            Some(i18n::text(i18n::Key::ChatErrResumeUnavailable))
+            Some(i18n::text(i18n::Key::GenericError))
+        );
+        assert_eq!(
+            alert2.body().as_str(),
+            i18n::text(i18n::Key::ChatErrResumeUnavailable)
         );
         alert2.force_close();
         wait_until(|| {
@@ -15276,7 +15284,11 @@ general = [{{ engine = "acp-no-resume" }}]
             .expect("protocol external ID history unavailable alert dialog");
         assert_eq!(
             alert2b.heading().as_deref(),
-            Some(i18n::text(i18n::Key::ChatErrResumeUnavailable))
+            Some(i18n::text(i18n::Key::GenericError))
+        );
+        assert_eq!(
+            alert2b.body().as_str(),
+            i18n::text(i18n::Key::ChatErrResumeUnavailable)
         );
         alert2b.force_close();
         wait_until(|| {
@@ -15541,7 +15553,11 @@ general = [{{ engine = "acp-flush" }}]
             .expect("transcript save error dialog");
         assert_eq!(
             save_err_dialog.heading().as_deref(),
-            Some(i18n::text(i18n::Key::ChatTranscriptSaveError))
+            Some(i18n::text(i18n::Key::GenericError))
+        );
+        assert_eq!(
+            save_err_dialog.body().as_str(),
+            i18n::text(i18n::Key::ChatTranscriptSaveError)
         );
         save_err_dialog.force_close();
         wait_until(|| {
@@ -25892,6 +25908,7 @@ fn anl_lnx_14_alert_detail_label_narrow_width_zero_warnings() {
     use gtk4::{pango, prelude::*};
 
     run_on_test_gtk(|| {
+        install_test_css_once();
         let long_path = format!("/var/data/{}", "a".repeat(120));
         let label = window::build_alert_detail_label(&long_path);
         assert!(label.is_selectable());
@@ -25905,13 +25922,93 @@ fn anl_lnx_14_alert_detail_label_narrow_width_zero_warnings() {
             "expected narrow AlertDialog detail label min_width <= 260, got {min_width}"
         );
 
+        use i18n::{Key, Locale, LocaleGuard, text};
+        use libadwaita::prelude::{AdwDialogExt, AlertDialogExt};
+
         let win = gtk4::Window::builder()
             .default_width(324)
             .default_height(240)
             .build();
         win.present();
-        window::alert_text(&win, "Error", Some(&long_path));
-        pump_gtk_for(std::time::Duration::from_millis(60));
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        for locale in [Locale::En, Locale::ZhHans] {
+            let _locale = LocaleGuard::enter(locale);
+            for key in [
+                Key::FileError,
+                Key::ChatTranscriptSaveError,
+                Key::ChatErrResumeUnavailable,
+                Key::DiagnosticsMessage,
+                Key::GenericError,
+            ] {
+                let dialog = window::alert(&win, key, Some(&long_path));
+                pump_gtk_for(std::time::Duration::from_millis(60));
+                let expected_heading = if key == Key::DiagnosticsMessage {
+                    text(Key::DiagnosticsTitle)
+                } else {
+                    text(Key::GenericError)
+                };
+                assert_eq!(
+                    dialog.heading().as_deref(),
+                    Some(expected_heading),
+                    "{locale:?} {key:?} heading"
+                );
+                let expected_body = (key != Key::GenericError).then(|| text(key));
+                assert_eq!(
+                    dialog.body().as_str(),
+                    expected_body.unwrap_or(""),
+                    "{locale:?} {key:?} body"
+                );
+                let mut expanders = Vec::new();
+                collect_expanders_in_widget(dialog.upcast_ref(), &mut expanders);
+                assert_eq!(expanders.len(), 1, "{locale:?} {key:?} detail expander");
+                expanders[0].set_expanded(true);
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                let mut labels = Vec::new();
+                collect_labels_in_widget(dialog.upcast_ref(), &mut labels);
+                assert!(!labels.is_empty(), "{locale:?} {key:?} labels");
+                let label_texts: Vec<String> = labels
+                    .iter()
+                    .map(|label| label.text().to_string())
+                    .collect();
+                let heading_hits = label_texts
+                    .iter()
+                    .filter(|label| label.as_str() == expected_heading)
+                    .count();
+                assert!(
+                    heading_hits >= 1,
+                    "{locale:?} {key:?} must render heading {expected_heading:?}: {label_texts:?}"
+                );
+                let body_labels: Vec<&gtk4::Label> = labels
+                    .iter()
+                    .filter(|label| label.has_css_class("body"))
+                    .collect();
+                assert!(
+                    !body_labels.is_empty(),
+                    "{locale:?} {key:?} must expose a body label"
+                );
+                if let Some(body) = expected_body {
+                    assert!(
+                        body_labels.iter().any(|label| label.text() == body),
+                        "{locale:?} {key:?} must render body {body:?}: {label_texts:?}"
+                    );
+                } else {
+                    assert!(
+                        body_labels.iter().all(|label| label.text().is_empty()),
+                        "{locale:?} {key:?} must not duplicate generic error body: {label_texts:?}"
+                    );
+                }
+                for label in labels {
+                    let width = label.measure(gtk4::Orientation::Horizontal, -1).0;
+                    assert!(
+                        width <= 260,
+                        "{locale:?} {key:?} label {:?} horizontal min width {width} exceeds 260px",
+                        label.text()
+                    );
+                }
+                dialog.force_close();
+                pump_gtk_for(std::time::Duration::from_millis(30));
+            }
+        }
         win.destroy();
         pump_gtk_for(std::time::Duration::from_millis(20));
     });

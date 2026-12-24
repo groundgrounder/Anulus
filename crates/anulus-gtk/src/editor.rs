@@ -2461,7 +2461,9 @@ mod anl_lnx_07_tests {
             .unwrap()
             .downcast::<adw::AlertDialog>()
             .unwrap();
-        assert_eq!(dialog.heading().as_deref(), Some(text(Key::FileError)));
+        assert_eq!(dialog.heading().as_deref(), Some(text(Key::GenericError)));
+        assert_eq!(dialog.body().as_str(), text(Key::FileError));
+        assert_label_min_widths(&dialog, "file error alert");
         dialog.force_close();
         wait_for(|| window.visible_dialog().is_none(), &missing);
         assert_label_min_widths(&editor.listing, "file tree");
