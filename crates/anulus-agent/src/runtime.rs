@@ -1163,10 +1163,10 @@ impl Worker {
                 params["effort"] = json!(effort);
             }
         }
+        let now = self.clock.now();
         let prompt = self.request(method, params)?;
         self.turn_serial += 1;
         let id = TurnId(self.turn_serial);
-        let now = self.clock.now();
         self.active = Some(Active {
             id,
             prompt,
@@ -1210,16 +1210,24 @@ impl Worker {
             .clear_user_inputs(true)
             .and(self.reject_approvals(ApprovalDisposition::Cancelled, true));
         let interrupted = match self.protocol.adapter {
-            Adapter::Acp => self
-                .send(json!({"method":"session/cancel","params":{"sessionId":self.session().0}}))
-                .map(|()| self.cancel_sent()),
+            Adapter::Acp => {
+                let sent_at = self.clock.now();
+                self.send(
+                    json!({"method":"session/cancel","params":{"sessionId":self.session().0}}),
+                )
+                .map(|()| self.cancel_sent_at(sent_at))
+            }
             Adapter::Codex => self.interrupt(),
         };
         rejected.and(interrupted)
     }
 
     fn cancel_sent(&mut self) {
-        self.active.as_mut().unwrap().cancelling = Some(self.clock.now());
+        self.cancel_sent_at(self.clock.now());
+    }
+
+    fn cancel_sent_at(&mut self, at: Instant) {
+        self.active.as_mut().unwrap().cancelling = Some(at);
         self.set_state(SessionState::Cancelling);
     }
 
@@ -1231,13 +1239,14 @@ impl Worker {
             && active.cancel_requested
             && let Some(external) = &active.external
         {
+            let sent_at = self.clock.now();
             let id = self.request(
                 "turn/interrupt",
                 json!({"threadId":self.session().0,"turnId":external}),
             )?;
             self.active.as_mut().unwrap().interrupt = Some(id);
             if self.active.as_ref().unwrap().cancelling.is_none() {
-                self.cancel_sent();
+                self.cancel_sent_at(sent_at);
             }
         }
         Ok(())
@@ -1279,20 +1288,25 @@ impl Worker {
             ApprovalDisposition::Denied
         };
         let wire_id = pending.wire_id.clone();
+        let now = self.clock.now();
         self.respond(&wire_id, result)?;
-        self.resolve(id, disposition);
+        self.resolve_at(id, disposition, now);
         Ok(())
     }
 
     fn resolve(&mut self, id: ApprovalId, disposition: ApprovalDisposition) {
+        self.resolve_at(id, disposition, self.clock.now());
+    }
+
+    fn resolve_at(&mut self, id: ApprovalId, disposition: ApprovalDisposition, now: Instant) {
         let (resolved, empty) = {
             let active = self.active.as_mut().unwrap();
             let resolved = active.approvals.remove(&id);
             if let Some(pending) = resolved {
                 active.answered.push(pending.wire_id);
-                active.last_activity = self.clock.now();
+                active.last_activity = now;
                 if !active.heard {
-                    active.begun = active.last_activity;
+                    active.begun = now;
                 }
                 (
                     true,
@@ -1381,16 +1395,25 @@ impl Worker {
             ),
         };
         let wire_id = pending.wire_id.clone();
+        let now = self.clock.now();
         self.respond(&wire_id, result)?;
-        self.resolve_user_input(id, disposition);
+        self.resolve_user_input_at(id, disposition, now);
         Ok(())
     }
 
     fn resolve_user_input(&mut self, id: UserInputId, disposition: UserInputDisposition) {
+        self.resolve_user_input_at(id, disposition, self.clock.now());
+    }
+
+    fn resolve_user_input_at(
+        &mut self,
+        id: UserInputId,
+        disposition: UserInputDisposition,
+        now: Instant,
+    ) {
         let active = self.active.as_mut().unwrap();
         let pending = active.user_inputs.remove(&id).unwrap();
         active.answered.push(pending.wire_id);
-        let now = self.clock.now();
         active.last_activity = now;
         if active.user_inputs.is_empty() {
             if let Some(started) = active.input_wait_started.take() {

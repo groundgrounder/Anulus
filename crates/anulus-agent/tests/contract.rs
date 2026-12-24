@@ -25,6 +25,8 @@ const ACP: Handshake = Handshake::Acp {
     reject_resume: false,
 };
 
+type SendHook = Box<dyn FnMut(&str, &Value) + Send>;
+
 struct Mock {
     inbound: mpsc::Receiver<TransportEvent>,
     inject: mpsc::Sender<TransportEvent>,
@@ -32,6 +34,7 @@ struct Mock {
     polling: Option<mpsc::Sender<()>>,
     opening: Option<(&'static str, Value, Vec<Value>)>,
     fail_cancel_once: bool,
+    on_send: Option<SendHook>,
     handshake: Handshake,
     shutdown_timeouts: Arc<Mutex<Option<Timeouts>>>,
 }
@@ -56,6 +59,7 @@ fn mock(handshake: Handshake) -> (Mock, Peer) {
             polling: Some(polling),
             opening: None,
             fail_cancel_once: false,
+            on_send: None,
             handshake,
             shutdown_timeouts: shutdown_timeouts.clone(),
         },
@@ -77,6 +81,9 @@ impl Transport for Mock {
             return Err(RuntimeError::new(ErrorCode::QueueFull, "write"));
         }
         let _ = self.outbound.send(frame.clone());
+        if let Some(on_send) = self.on_send.as_mut() {
+            on_send(method, &frame);
+        }
         if self
             .opening
             .as_ref()
@@ -494,6 +501,58 @@ fn silent_handshake_and_first_turn_frame_expire_by_manual_clock() {
     clock.advance_by(1);
     expect_turn_timeout(&session, turn, "first_response");
     assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
+}
+
+#[test]
+fn cancel_and_interrupt_timestamp_before_transport_send() {
+    for adapter in [Adapter::Acp, Adapter::Codex] {
+        let codex = adapter == Adapter::Codex;
+        let (mut engine, peer) = mock(if codex { Handshake::Codex } else { ACP });
+        let clock = ManualClock::new();
+        let hook_clock = clock.clone();
+        engine.on_send = Some(Box::new(move |method, _| {
+            if matches!(method, "session/cancel" | "turn/interrupt") {
+                hook_clock.advance_by(4);
+            }
+        }));
+        let session = runtime([engine])
+            .with_clock(clock.clone())
+            .with_timeouts(Timeouts {
+                turn: Some(Duration::from_secs(10)),
+                cancel: Duration::from_secs(5),
+                ..Timeouts::default()
+            })
+            .start(config(adapter))
+            .unwrap();
+        peer.init(adapter, if codex { "thread/start" } else { "session/new" });
+        ready(&session);
+        let turn = started(&session, "cancel after timeout");
+        let prompt = peer.call(if codex {
+            "turn/start"
+        } else {
+            "session/prompt"
+        });
+        if codex {
+            peer.codex_ack(&prompt, "cancel-before-send");
+            peer.frame(json!({"id":214,"method":"fixture/ping","params":{}}));
+            assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], 214);
+        }
+        clock.advance_by(10);
+        peer.call(if codex {
+            "turn/interrupt"
+        } else {
+            "session/cancel"
+        });
+        assert!(
+            session
+                .events()
+                .recv_timeout(Duration::from_millis(30))
+                .is_err()
+        );
+        clock.advance_by(1);
+        expect_turn_timeout(&session, turn, "turn");
+        assert!(matches!(next(&session), AgentEvent::Exited(outcome) if !outcome.requested));
+    }
 }
 
 #[test]
