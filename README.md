@@ -14,21 +14,83 @@
 </p>
 <p align="center"><sub>Demo workspace showing the three-pane native workbench, structured streaming turns, and a rendered Mermaid diagram.</sub></p>
 
-Anulus is a desktop and terminal host for running multiple official CLI agents alongside local files. It keeps planning decisions, live sessions, file inspection, approvals, and execution statistics in one native interface without wrapping sessions in terminal emulators or embedded web views.
+Anulus is a native desktop and terminal host for running local CLI agents alongside your project files on macOS 26.0+ and Linux. It brings conversations, file inspection, approvals, planning, and execution statistics into one native interface without wrapping sessions in terminal emulators or embedded web views.
 
 As a single-user local interactive client, Anulus launches unmodified official CLI binaries directly over their public stdio protocols (ACP and Codex `app-server`). It does not extract credentials, relay API traffic through a proxy service, or bypass provider limits and approval prompts.
 
-## Orchestration
+## Quick Start
 
-Anulus organizes work into three directory tiers backed by two local state files: `plan.yaml` stores human-readable goals, schedules, and decisions, while `runs/<host>.jsonl` is an append-only execution ledger sharded by hostname to avoid sync conflicts.
+Follow these four steps to send your first message:
 
-- **Level 1 workspace** (`level1`): Any empty folder works; used for daily conversation, global status summaries, and workflow guidance.
-- **Level 2 workspace** (`level2`): One folder per domain or project storing `plan.yaml`, briefs, and run ledgers; used for planning, dispatch, and verification review.
-- **Level 3 workspace** (`level3`): Points to an actual code repository or deliverable directory for execution and read-only verification.
+1. **Prepare a CLI tool.** Anulus does not bundle models or API keys. Install and sign in to at least one supported official CLI in your terminal first (for example Codex, Claude Code / `claude-agent-acp`, OpenCode, or Gemini CLI).
 
-Any workspace can run standalone manual sessions at any time. Larger tasks use the replaceable built-in [Workflow v2](workflow/README.md) suite (`L1` / `L2` / `L3` / `VERIFY`), which supports single and parallel batch dispatch, mid-execution `gap_blocked` pauses with in-place `anulus_reply`, automatic heterogeneous verification (`auto_verify`), and one-hop cross-workspace `L2 ↔ L2` handoffs. Automatic verification is enabled by default and can be skipped via Settings or `skip_auto_verify` in `config.toml` while keeping explicit manual `VERIFY` dispatches; configuration edits hot-reload in place without interrupting running sessions.
+2. **Install Anulus.** Packages for `v0.3.0` are published on [GitHub Releases](https://github.com/groundgrounder/Anulus/releases) (six assets):
+   - `Anulus-0.3.0-arm64.dmg`
+   - `anulus-cli-0.3.0-arm64.tar.gz`
+   - `anulus-linux_0.3.0_amd64.deb`
+   - `anulus-linux-0.3.0-1.x86_64.rpm`
+   - `anulus-linux-0.3.0-x86_64-linux.tar.gz`
+   - `anulus-cli-0.3.0-x86_64-linux.tar.gz`
 
-The host enforces directory read/write locks, a global clean-worktree gate (`ERR_DIRTY_WORKTREE`), dual read-only checks (engine sandbox plus host path and Git state checks), monotonic brief versions, and cycle/retry circuit breakers; `L2_HANDOFF` write dispatches automatically create a sibling `git worktree` for Git repositories, use directory write locks for non-Git directories, and can complete lightweight non-code handoffs directly. See [process.md](workflow/process.md) for the role-flow diagram and [protocol.md](workflow/protocol.md) for the full schema, state derivation, and error codes.
+   On **macOS** (26.0+, Apple silicon), release builds use ad-hoc signing. After dragging `Anulus.app` into `/Applications`, clear the quarantine attribute before first launch:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Anulus.app
+   ```
+
+   On **Linux** (`x86_64`, Debian 13+ / Fedora 43+ / NixOS), you can install the release package above, or run directly with Nix flakes enabled:
+
+   ```sh
+   nix run github:groundgrounder/Anulus
+   nix profile add github:groundgrounder/Anulus
+   ```
+
+3. **First launch and adding a tool.** When `~/.config/anulus/config.toml` does not exist yet, launching Anulus opens the welcome setup screen (you can also override the path via `--config` or `$XDG_CONFIG_HOME/anulus/config.toml`; macOS also honors `ANULUS_CONFIG`). Choose a folder or keep the default (`~/anulus-workspace`), then click **Get Started**. Anulus creates `~/.config/anulus/config.toml` with `home_mode = "native"` (inheriting your existing CLI logins) and `[level1]`, reloads the host in place, and opens **Settings → Tools** automatically. Add an installed CLI from **Installed Locally** (or click `+` to pick from the 13 built-in presets), click **Test Connection** to verify the startup `initialize` handshake, then click **Save** to apply immediately.
+
+4. **Send your first message.** Return to the main window, click **New Session**, pick a workspace and tool, and start chatting while previewing or editing files and handling inline approvals and questions. Everyday single-session chats do not require a three-tier layout. When you need multi-project planning, task dispatch, and independent verification, add Level 2 / Level 3 folders and `general` / `verify` routes under **Settings → Workspaces** and **Settings → Routing**, or open a session in the Level 1 workspace and ask the agent to initialize project folders and `plan.yaml` using the bundled [Workflow v2](workflow/README.md).
+
+<details>
+<summary>CLI or manual configuration (optional)</summary>
+
+Save a minimal `~/.config/anulus/config.toml`:
+
+```toml
+home_mode = "native"
+[level1]
+id = "root"
+path = "~/anulus-workspace"
+```
+
+Validate it and launch a terminal session:
+
+```sh
+anulus check-config ~/.config/anulus/config.toml
+anulus run ~/.config/anulus/config.toml --workspace root
+```
+
+For full options—including `[[level2]]`, `[[level3]]`, `[engines.*]`, `[profiles]`, `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]`, and `[proxy]`—see [example.toml](crates/anulus-core/src/config/example.toml).
+
+</details>
+
+<details>
+<summary>Build from source</summary>
+
+```sh
+# Linux (inside nix develop on x86_64-linux)
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+./tools/test-linux.sh
+cargo build --workspace --locked
+
+# macOS (Apple silicon)
+./tools/test-macos.sh
+./tools/build-macos-app.sh --release
+
+# Public repository check
+python3 -B tools/check-public-tree.py
+```
+
+</details>
 
 ## Workbench
 
@@ -38,6 +100,18 @@ Native clients run on macOS 26.0+ (AppKit / SwiftUI) and Linux (GTK4 / libadwait
 - **Structured conversation**: Streaming Markdown, syntax-highlighted code blocks, 22 native Rust Mermaid diagram kinds (`anulus-diagram`), collapsible thought and tool traces, built-in subagent cards, live step checklists, inline tool approvals, native interactive question forms (single-select, multi-select, free text, and masked secret inputs that are never skipped by auto-approve mode), live model/thought-level switching, and cold session resume.
 - **File inspector**: Directory tree with lazy expansion, Markdown and image previews, syntax-highlighted source viewing and editing, external editor launch, and file manager reveal.
 - **Background retention**: Closing the window hides Anulus to the macOS menu bar or Linux system tray so active sessions continue running.
+
+## Orchestration
+
+Any workspace can run standalone manual sessions at any time. For complex multi-step work, enable the three-tier workspace layout with the replaceable built-in [Workflow v2](workflow/README.md) suite (`L1` / `L2` / `L3` / `VERIFY`), backed by two local state files: `plan.yaml` stores human-readable goals, schedules, and decisions, while `runs/<host>.jsonl` is an append-only execution ledger sharded by hostname to avoid sync conflicts.
+
+- **Level 1 workspace** (`level1`): Any empty folder works; used for daily conversation, global status summaries, and workflow guidance.
+- **Level 2 workspace** (`level2`): One folder per domain or project storing `plan.yaml`, briefs, and run ledgers; used for planning, dispatch, and verification review.
+- **Level 3 workspace** (`level3`): Points to an actual code repository or deliverable directory for execution and read-only verification.
+
+Workflow v2 supports single and parallel batch dispatch, mid-execution `gap_blocked` pauses with in-place `anulus_reply`, automatic heterogeneous verification (`auto_verify`), and one-hop cross-workspace `L2 ↔ L2` handoffs. Automatic verification is enabled by default and can be skipped via Settings or `skip_auto_verify` in `config.toml` while keeping explicit manual `VERIFY` dispatches; configuration edits hot-reload in place without interrupting running sessions.
+
+The host enforces directory read/write locks, a global clean-worktree gate (`ERR_DIRTY_WORKTREE`), dual read-only checks (engine sandbox plus host path and Git state checks), monotonic brief versions, and cycle/retry circuit breakers; `L2_HANDOFF` write dispatches automatically create a sibling `git worktree` for Git repositories, use directory write locks for non-Git directories, and can complete lightweight non-code handoffs directly. See [process.md](workflow/process.md) for the role-flow diagram and [protocol.md](workflow/protocol.md) for the full schema, state derivation, and error codes.
 
 ## Routing
 
@@ -72,95 +146,6 @@ The `anulus` binary exposes five public subcommands, and `anulus run` reuses the
 | `anulus stats <config.toml>` | Merge cross-host ledgers and print aggregated statistics with `--format json\|csv\|markdown`, `--workspace <id>`, and `--host <name>`. |
 | `anulus check-config <config.toml>` | Validate workspace topology, tool definitions, routing profiles, proxy rules, and path constraints. |
 | `anulus mcp` | Stdio MCP server mounted automatically into managed sessions, exposing seven host tools: `anulus_dispatch`, `anulus_reply`, `anulus_report_outcome`, `anulus_record_event`, `anulus_status`, `anulus_handoff`, and `anulus_ack_receipt`. When run outside a host (`ANULUS_BUS_ADDR` unset or empty), it completes handshakes silently with an empty tool list and rejects calls with `ERR_UNAUTHORIZED`. |
-
-## Installation
-
-Packages for `v0.3.0` are published on [GitHub Releases](https://github.com/groundgrounder/Anulus/releases). The release pipeline builds six assets:
-
-- `Anulus-0.3.0-arm64.dmg`
-- `anulus-cli-0.3.0-arm64.tar.gz`
-- `anulus-linux_0.3.0_amd64.deb`
-- `anulus-linux-0.3.0-1.x86_64.rpm`
-- `anulus-linux-0.3.0-x86_64-linux.tar.gz`
-- `anulus-cli-0.3.0-x86_64-linux.tar.gz`
-
-### macOS
-
-Requires macOS 26.0 or newer on Apple silicon. Release builds use ad-hoc signing; after dragging `Anulus.app` into `/Applications`, clear the quarantine attribute on first launch:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Anulus.app
-```
-
-### Linux
-
-Prebuilt packages target `x86_64` on Debian 13+ / Fedora 43+ / NixOS. With Nix flakes enabled, run or install directly:
-
-```sh
-nix run github:groundgrounder/Anulus
-nix profile add github:groundgrounder/Anulus
-```
-
-### Configuration
-
-Create an empty folder and set it as the level 1 workspace via the Settings UI or a minimal `config.toml` containing only `[level1]`, then start a standalone session in any workspace. To learn the built-in workflow or set up a first project, open a session in the **level 1 workspace** and ask the agent to explain usage from the bundled specs or initialize a level 2 project directory and `plan.yaml`.
-
-Save a minimal `config.toml`. For full options including `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]`, and `[proxy]`, see [example.toml](crates/anulus-core/src/config/example.toml):
-
-```toml
-home_mode = "native"
-evidence_root = "~/artifacts"
-
-[level1]
-id = "root"
-path = "~/work"
-
-[[level2]]
-id = "app/core"
-path = "~/work/app"
-
-[[level3]]
-id = "app/core/repo"
-path = "~/code/app"
-level2 = "app/core"
-
-[engines.codex]
-program = "codex"
-protocol = "codex"
-protocol_args = ["app-server", "--stdio"]
-default_family = "openai"
-
-[profiles]
-general = [{ engine = "codex" }]
-verify = [{ engine = "codex" }]
-```
-
-Validate the configuration and start either the terminal or desktop host:
-
-```sh
-anulus check-config config.toml
-anulus run config.toml --workspace app/core
-```
-
-<details>
-<summary>Build from source</summary>
-
-```sh
-# Linux (inside nix develop on x86_64-linux)
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-./tools/test-linux.sh
-cargo build --workspace --locked
-
-# macOS (Apple silicon)
-./tools/test-macos.sh
-./tools/build-macos-app.sh --release
-
-# Public repository check
-python3 -B tools/check-public-tree.py
-```
-
-</details>
 
 ## License
 

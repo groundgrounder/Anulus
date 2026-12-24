@@ -14,21 +14,83 @@
 </p>
 <p align="center"><sub>演示工作区：三栏原生工作台、结构化流式对话和原生 Mermaid 图表渲染。</sub></p>
 
-Anulus 是一个围绕本地文件和多 CLI 工具设计的桌面和终端宿主。它将规划决策、活跃会话、文件浏览、交互审批和运行统计集中到原生界面中，无需把会话放入终端模拟器或嵌入式 WebView。
+Anulus 是一个面向本机 CLI Agent 的原生桌面与终端宿主（支持 macOS 26.0+ 和 Linux）。它将对话会话、文件浏览、交互审批、规划决策和运行统计集中到原生界面中，无需把会话放入终端模拟器或嵌入式 WebView。
 
-作为本机单用户交互客户端，Anulus 通过公开的 stdio 协议（ACP 和 Codex `app-server`）直接调用本机未修改的官方 CLI 可执行文件。程序不提取凭据，不代理转发 API 流量，也不绕过服务限额或审批提示。
+作为本机单用户交互客户端，Anulus 通过公开的 stdio 协议（ACP 和 Codex `app-server`）直接运行本机已安装并登录的未修改官方 CLI 可执行文件。程序不提取凭据，不代理转发 API 流量，也不绕过服务限额或审批提示。
 
-## 编排机制
+## 快速开始
 
-Anulus 将工作划分为三层工作区，并维护两份本地状态文件：`plan.yaml` 保存目标、排期和决策，`runs/<host>.jsonl` 是按主机名分片的只追加账本，避免多机同步冲突。
+按以下 4 步即可发出第一条消息：
 
-- **一级工作区**（`level1`）：新建一个空文件夹即可，用于日常对话、全局状态汇总和工作流引导。
-- **二级工作区**（`level2`）：按领域或项目建立，存放 `plan.yaml`、任务书和运行账本，用于方案讨论、派发和验收。
-- **三级工作区**（`level3`）：指向实际代码仓库或成品目录，供执行和只读验收使用。
+1. **准备一个 CLI 工具。** Anulus 本身不内置模型或 API 密钥。请先在终端安装并登录至少一个支持的官方 CLI 工具（例如 Codex、Claude Code / `claude-agent-acp`、OpenCode 或 Gemini CLI）。
 
-任意工作区都可以随时开启手动单会话。复杂任务使用内置可替换的 [Workflow v2](workflow/README.md) 套件（`L1` / `L2` / `L3` / `VERIFY`），支持单发和并行批派发、执行中途 `gap_blocked` 暂停及 `anulus_reply` 原位回复、自动独立异构验收（`auto_verify`），以及跨工作区单跳 `L2 ↔ L2` 交接。自动独立验收默认开启，可在设置或 `config.toml` 中开启 `skip_auto_verify` 按需跳过，并保留显式手动派发 `VERIFY`；配置修改后支持就地热重载，不中断运行中会话。
+2. **安装 Anulus。** 公开版本 `v0.3.0` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
+   - `Anulus-0.3.0-arm64.dmg`
+   - `anulus-cli-0.3.0-arm64.tar.gz`
+   - `anulus-linux_0.3.0_amd64.deb`
+   - `anulus-linux-0.3.0-1.x86_64.rpm`
+   - `anulus-linux-0.3.0-x86_64-linux.tar.gz`
+   - `anulus-cli-0.3.0-x86_64-linux.tar.gz`
 
-宿主强制执行目录读写锁、全局脏工作树门禁（`ERR_DIRTY_WORKTREE`）、只读双重约束（工具沙盒加宿主路径和 Git 状态校验）、任务书版本单调递增，以及环路和重试熔断；`L2_HANDOFF` 写派发对 Git 仓库自动创建同级 `git worktree`，对非 Git 目录改用目录写锁，并支持非代码轻量交接直接办结。角色流转图见 [process.md](workflow/process.md)，完整契约、状态派生和错误码见 [protocol.md](workflow/protocol.md)。
+   **macOS**（要求 macOS 26.0+ 及 Apple 芯片）发布包采用 ad-hoc 签名；将 `Anulus.app` 拖入 `/Applications` 后，首次启动前执行以下命令放行：
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Anulus.app
+   ```
+
+   **Linux**（`x86_64`，Debian 13+ / Fedora 43+ / NixOS）除安装上述发布包外，启用 Nix flakes 后也可直接运行或安装：
+
+   ```sh
+   nix run github:groundgrounder/Anulus
+   nix profile add github:groundgrounder/Anulus
+   ```
+
+3. **首次启动并添加工具（图形界面）。** 若 `~/.config/anulus/config.toml` 尚不存在，启动 Anulus 会直接进入欢迎引导页（也可通过 `--config` 或 `$XDG_CONFIG_HOME/anulus/config.toml` 指定其他路径，macOS 同时支持 `ANULUS_CONFIG`）。选择或保留默认工作目录（`~/anulus-workspace`），点击 **「开始使用」**；应用会自动写入包含 `home_mode = "native"`（继承本机现有 CLI 登录态）和 `[level1]` 的默认 `~/.config/anulus/config.toml`，就地重载宿主并自动打开 **「设置 → 工具」**。从 **「本机已安装」** 列表直接添加已检测到的工具（或点击 `+` 从 13 项内置预设中选择），点击 **「测试连接」** 确认启动 `initialize` 握手后，点击 **「保存」** 即时热生效。
+
+4. **发出第一条消息。** 回到主窗口点击 **「新建会话」**，选定工作区和工具即可开始对话，在文件预览区查看或编辑文件，并处理行内审批与提问。日常单会话无需配置三层工作区；需要多项目规划、任务派发和独立验收时，再到 **「设置 → 工作区」** 和 **「设置 → 路由」** 添加二级/三级目录与 `general` / `verify` 路由，或在一级工作区新建会话，让 Agent 结合内置 [Workflow v2](workflow/README.md) 引导初始化项目目录与 `plan.yaml`。
+
+<details>
+<summary>终端 / 手动配置（可选）</summary>
+
+保存一份最小 `~/.config/anulus/config.toml`：
+
+```toml
+home_mode = "native"
+[level1]
+id = "root"
+path = "~/anulus-workspace"
+```
+
+校验配置并启动终端会话：
+
+```sh
+anulus check-config ~/.config/anulus/config.toml
+anulus run ~/.config/anulus/config.toml --workspace root
+```
+
+完整配置项（含 `[[level2]]`、`[[level3]]`、`[engines.*]`、`[profiles]`、`adapter`、`protocol_read_only_args`、`[profile_descriptions]`、`[[family_rules]]` 和 `[proxy]`）见 [example.toml](crates/anulus-core/src/config/example.toml)。
+
+</details>
+
+<details>
+<summary>从源码构建</summary>
+
+```sh
+# Linux（x86_64-linux 的 nix develop 环境）
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+./tools/test-linux.sh
+cargo build --workspace --locked
+
+# macOS（Apple 芯片）
+./tools/test-macos.sh
+./tools/build-macos-app.sh --release
+
+# 公开仓库检查
+python3 -B tools/check-public-tree.py
+```
+
+</details>
 
 ## 工作台
 
@@ -39,11 +101,23 @@ macOS 26.0+（AppKit / SwiftUI）和 Linux（GTK4 / libadwaita）均提供原生
 - **文件预览**：提供延迟展开的目录树、Markdown 和图片预览、语法高亮源码阅读/编辑，并支持外部编辑器打开和文件管理器定位。
 - **后台留存**：关闭主窗口后隐藏到 macOS 菜单栏或 Linux 系统托盘，活跃会话继续在后台运行。
 
+## 编排机制
+
+任意工作区都可以随时开启手动单会话；复杂任务再启用三层工作区与内置可替换的 [Workflow v2](workflow/README.md) 套件（`L1` / `L2` / `L3` / `VERIFY`）。宿主持久维护两份本地状态文件：`plan.yaml` 保存目标、排期和决策，`runs/<host>.jsonl` 是按主机名分片的只追加账本，避免多机同步冲突。
+
+- **一级工作区**（`level1`）：新建一个空文件夹即可，用于日常对话、全局状态汇总和工作流引导。
+- **二级工作区**（`level2`）：按领域或项目建立，存放 `plan.yaml`、任务书和运行账本，用于方案讨论、派发和验收。
+- **三级工作区**（`level3`）：指向实际代码仓库或成品目录，供执行和只读验收使用。
+
+Workflow v2 支持单发和并行批派发、执行中途 `gap_blocked` 暂停及 `anulus_reply` 原位回复、自动独立异构验收（`auto_verify`），以及跨工作区单跳 `L2 ↔ L2` 交接。自动独立验收默认开启，可在设置或 `config.toml` 中开启 `skip_auto_verify` 按需跳过，并保留显式手动派发 `VERIFY`；配置修改后支持就地热重载，不中断运行中会话。
+
+宿主强制执行目录读写锁、全局脏工作树门禁（`ERR_DIRTY_WORKTREE`）、只读双重约束（工具沙盒加宿主路径和 Git 状态校验）、任务书版本单调递增，以及环路和重试熔断；`L2_HANDOFF` 写派发对 Git 仓库自动创建同级 `git worktree`，对非 Git 目录改用目录写锁，并支持非代码轻量交接直接办结。角色流转图见 [process.md](workflow/process.md)，完整契约、状态派生和错误码见 [protocol.md](workflow/protocol.md)。
+
 ## 模型路由
 
-Anulus 接入本机 ACP 工具和原生 Codex `app-server`，内置 13 项主流预设（Antigravity, Oh My Pi, Codex, Claude Code, OpenCode, Hermes, Pi, Gemini CLI, GitHub Copilot, Kimi CLI, Qwen Code, Goose, Kiro CLI），支持只读扫描常见用户目录自动发现，并可在设置中按需测试连接（仅执行 `initialize` 握手，支持未保存草稿）。
+Anulus 接入本机 ACP 工具和原生 Codex `app-server`，内置 13 项主流预设（Antigravity、Oh My Pi、Codex、Claude Code、OpenCode、Hermes、Pi、Gemini CLI、GitHub Copilot、Kimi CLI、Qwen Code、Goose、Kiro CLI），支持只读扫描常见用户目录自动发现，并可在设置中按需测试连接（仅执行 `initialize` 握手，支持未保存草稿）。
 
-协议在 `config.toml` 中仅要求两条必选兜底路由：`general`（默认执行）和 `verify`（默认验收）。其余专项路由（如 `fast`, `code`, `analysis`, `writing` 或自定义名称）均可自由增删改名，并可通过可选的 `[profile_descriptions]` 在 `anulus_status` 中供 `L2` 选型参考。
+协议在 `config.toml` 中仅要求两条必选兜底路由：`general`（默认执行）和 `verify`（默认验收）。其余专项路由（如 `fast`、`code`、`analysis`、`writing` 或自定义名称）均可自由增删改名，并可通过可选的 `[profile_descriptions]` 在 `anulus_status` 中供 `L2` 选型参考。
 
 验收路由会跳过执行方同模型家族的候选；当执行方模型家族未知时，回退为跨工具选择。可用模型和思考档位来自会话被动缓存，也支持手动按需探测。可选的进程级代理规则支持按工具（`engines`）、模型家族（`model_families`）或模型前缀（`models`）匹配。
 
@@ -67,100 +141,11 @@ Anulus 接入本机 ACP 工具和原生 Codex `app-server`，内置 13 项主流
 
 | 命令 | 用途 |
 | --- | --- |
-| `anulus run <config.toml> --workspace <id>` | 针对已配置的 `level1` 或 `level2` 工作区启动交互式终端会话，支持 `--engine`, `--profile`, `--model`, `--thought`, `--permission`, `--resume`, `--title` 和 `--skills-root`。 |
+| `anulus run <config.toml> --workspace <id>` | 针对已配置的 `level1` 或 `level2` 工作区启动交互式终端会话，支持 `--engine`、`--profile`、`--model`、`--thought`、`--permission`、`--resume`、`--title` 和 `--skills-root`。 |
 | `anulus record <config.toml> --workspace <id> --task <task_id> --event <kind>` | 在宿主之外手动将任务或验收结果追加到 `runs/<host>.cli.jsonl`，支持模型、耗时、报告、产物版本和 Token 选项。 |
-| `anulus stats <config.toml>` | 合并跨主机账本并输出聚合统计，支持 `--format json\|csv\|markdown`, `--workspace <id>` 和 `--host <name>`。 |
+| `anulus stats <config.toml>` | 合并跨主机账本并输出聚合统计，支持 `--format json\|csv\|markdown`、`--workspace <id>` 和 `--host <name>`。 |
 | `anulus check-config <config.toml>` | 校验工作区拓扑、工具定义、模型路由、代理规则和路径约束。 |
-| `anulus mcp` | 由宿主自动挂载的 stdio MCP 服务，暴露 7 个工具：`anulus_dispatch`, `anulus_reply`, `anulus_report_outcome`, `anulus_record_event`, `anulus_status`, `anulus_handoff` 和 `anulus_ack_receipt`。在宿主之外独立运行（未设置或空置 `ANULUS_BUS_ADDR`）时，程序进入静默模式，正常完成握手并返回空工具列表，工具调用则返回 `ERR_UNAUTHORIZED`。 |
-
-## 安装
-
-公开版本 `v0.3.0` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
-
-- `Anulus-0.3.0-arm64.dmg`
-- `anulus-cli-0.3.0-arm64.tar.gz`
-- `anulus-linux_0.3.0_amd64.deb`
-- `anulus-linux-0.3.0-1.x86_64.rpm`
-- `anulus-linux-0.3.0-x86_64-linux.tar.gz`
-- `anulus-cli-0.3.0-x86_64-linux.tar.gz`
-
-### macOS
-
-要求 macOS 26.0+ 及 Apple 芯片。发布包采用 ad-hoc 签名；将 `Anulus.app` 拖入 `/Applications` 后，首次启动前执行以下命令放行：
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Anulus.app
-```
-
-### Linux
-
-预构建包面向 `x86_64` 架构（Debian 13+ / Fedora 43+ / NixOS）。启用 Nix flakes 后，可直接运行或安装：
-
-```sh
-nix run github:groundgrounder/Anulus
-nix profile add github:groundgrounder/Anulus
-```
-
-### 配置
-
-新建一个空文件夹设为一级工作区（通过图形设置页或仅含 `[level1]` 的最小 `config.toml` 均可启动），随后在任意工作区都可以直接新建单会话使用。如需了解内置工作流或搭建第一个项目，在**一级工作区**新建一个会话，直接让 Agent 结合随包内置的规范说明用法，或协助初始化二级项目目录和 `plan.yaml`。
-
-在洁净环境中保存一份最小 `config.toml`（完整示例含 `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]` 和 `[proxy]`，见 [example.toml](crates/anulus-core/src/config/example.toml)）：
-
-```toml
-home_mode = "native"
-evidence_root = "~/artifacts"
-
-[level1]
-id = "root"
-path = "~/work"
-
-[[level2]]
-id = "app/core"
-path = "~/work/app"
-
-[[level3]]
-id = "app/core/repo"
-path = "~/code/app"
-level2 = "app/core"
-
-[engines.codex]
-program = "codex"
-protocol = "codex"
-protocol_args = ["app-server", "--stdio"]
-default_family = "openai"
-
-[profiles]
-general = [{ engine = "codex" }]
-verify = [{ engine = "codex" }]
-```
-
-校验配置后即可启动终端或桌面宿主：
-
-```sh
-anulus check-config config.toml
-anulus run config.toml --workspace app/core
-```
-
-<details>
-<summary>从源码构建</summary>
-
-```sh
-# Linux（x86_64-linux 的 nix develop 环境）
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-./tools/test-linux.sh
-cargo build --workspace --locked
-
-# macOS（Apple 芯片）
-./tools/test-macos.sh
-./tools/build-macos-app.sh --release
-
-# 公开仓库检查
-python3 -B tools/check-public-tree.py
-```
-
-</details>
+| `anulus mcp` | 由宿主自动挂载的 stdio MCP 服务，暴露 7 个工具：`anulus_dispatch`、`anulus_reply`、`anulus_report_outcome`、`anulus_record_event`、`anulus_status`、`anulus_handoff` 和 `anulus_ack_receipt`。在宿主之外独立运行（未设置或空置 `ANULUS_BUS_ADDR`）时，程序进入静默模式，正常完成握手并返回空工具列表，工具调用则返回 `ERR_UNAUTHORIZED`。 |
 
 ## 许可证
 
