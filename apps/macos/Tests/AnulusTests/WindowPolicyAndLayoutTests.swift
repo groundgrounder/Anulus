@@ -791,11 +791,317 @@ struct WindowPolicyAndLayoutTests {
 
         let app = AppStore(launchOptions: options)
         await app.start()
-        #expect(app.configLoadError == L10n.string("error.startup_config"))
+        #expect(app.needsFirstLaunchSetup)
+        #expect(app.configLoadError == nil)
         try Data("[broken".utf8).write(to: config)
         await app.start()
+        #expect(!app.needsFirstLaunchSetup)
         #expect(app.configLoadError == L10n.string("error.startup_config"))
         await app.shutdown().value
+    }
+
+    @Test("ANL-INIT-01C: abbreviateHome and first-launch setup validation handle missing, empty, invalid, and symlink paths")
+    func firstLaunchAbbreviateHomeAndValidation() async throws {
+        defer { L10n.resetConfigurationForTesting() }
+        L10n.configure(language: "zh-Hans")
+
+        #expect(LaunchOptions.abbreviateHome("/sandbox/alice", homeDir: "/sandbox/alice") == "~")
+        #expect(LaunchOptions.abbreviateHome("/sandbox/alice/", homeDir: "/sandbox/alice/") == "~")
+        #expect(LaunchOptions.abbreviateHome("/sandbox/alice/.config/anulus/config.toml", homeDir: "/sandbox/alice/") == "~/.config/anulus/config.toml")
+        #expect(LaunchOptions.abbreviateHome("/sandbox/alice2/work", homeDir: "/sandbox/alice") == "/sandbox/alice2/work")
+        #expect(LaunchOptions.abbreviateHome("   ", homeDir: "/sandbox/alice") == "")
+        #expect(LaunchOptions.abbreviateHome("/opt/anulus", homeDir: "/sandbox/alice") == "/opt/anulus")
+
+        let root = FileManager.default.temporaryDirectory.appending(path: "anulus-init-val-\(UUID())")
+        let home = root.appending(path: "home")
+        let dataDir = root.appending(path: "data")
+        let config = home.appending(path: ".config/anulus/config.toml")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let resolvedHome = home.resolvingSymlinksInPath().path
+        let rawConfigInResolvedHome = resolvedHome + "/.config/anulus/config.toml"
+        #expect(LaunchOptions.abbreviateHome(rawConfigInResolvedHome, homeDir: home.path) == "~/.config/anulus/config.toml")
+
+        let options = LaunchOptions(configPath: config.path, dataDir: dataDir.path, homeDir: home.path)
+        let app = AppStore(launchOptions: options)
+        await app.start()
+        #expect(app.needsFirstLaunchSetup)
+        #expect(app.configLoadError == nil)
+        #expect(app.firstLaunchWorkspacePath == "~/anulus-workspace")
+
+        // Empty / whitespace path displays inline error without writing config.
+        await app.initializeMinimalConfiguration(level1Path: "   \t  ")
+        #expect(app.needsFirstLaunchSetup)
+        #expect(app.firstLaunchError == L10n.string("setup.error.generic"))
+        #expect(!FileManager.default.fileExists(atPath: config.path))
+
+        // Invalid path (parent is a regular file) keeps setup screen and displays inline error.
+        let blockingFile = root.appending(path: "not-a-directory")
+        try Data("x".utf8).write(to: blockingFile)
+        await app.initializeMinimalConfiguration(level1Path: blockingFile.appending(path: "workspace").path)
+        #expect(app.needsFirstLaunchSetup)
+        #expect(app.firstLaunchError == L10n.string("setup.error.generic"))
+        #expect(!FileManager.default.fileExists(atPath: config.path))
+
+        // Editing the mounted TextField clears the inline error.
+        let window = mountTestWindow(
+            CenterPaneView(store: app)
+                .environment(\.colorScheme, .light),
+            size: NSSize(width: 900, height: 640)
+        )
+        defer { window.close() }
+        await pumpTestWindow(window)
+        if let field = collectAppKitViews(NSTextField.self, in: window.contentView)
+            .first(where: { $0.isEditable }) {
+            field.stringValue = "~/my-workspace"
+            NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
+            await pumpTestWindow(window)
+            #expect(app.firstLaunchError == nil)
+        }
+        await app.shutdown().value
+
+        // Broken symlink must NOT enter first-launch setup; it must surface config error.
+        let symlinkConfig = root.appending(path: "broken-link.toml")
+        try FileManager.default.createSymbolicLink(
+            atPath: symlinkConfig.path,
+            withDestinationPath: root.appending(path: "does-not-exist.toml").path
+        )
+        let symlinkApp = AppStore(
+            launchOptions: LaunchOptions(configPath: symlinkConfig.path, dataDir: dataDir.path, homeDir: home.path)
+        )
+        await symlinkApp.start()
+        #expect(!symlinkApp.needsFirstLaunchSetup)
+        #expect(symlinkApp.configLoadError == L10n.string("error.startup_config"))
+        await symlinkApp.shutdown().value
+    }
+
+    @Test("ANL-INIT-01C: pre-existing config is never overwritten and reload recovers after repair")
+    func firstLaunchExistingConfigNeverOverwrittenAndReloadRecovers() async throws {
+        defer { L10n.resetConfigurationForTesting() }
+        L10n.configure(language: "zh-Hans")
+
+        let root = FileManager.default.temporaryDirectory.appending(path: "anulus-init-exists-\(UUID())")
+        let home = root.appending(path: "home")
+        let dataDir = root.appending(path: "data")
+        let workspace = root.appending(path: "workspace")
+        let config = home.appending(path: ".config/anulus/config.toml")
+        let tempValidConfig = root.appending(path: "valid-config.toml")
+        try FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let options = LaunchOptions(configPath: config.path, dataDir: dataDir.path, homeDir: home.path)
+        let app = AppStore(launchOptions: options)
+        let fallbackBinDir = try ensureMcpFallbackBinDir(in: root, homeDir: home.path)
+        if let fallbackBinDir {
+            app.loginEnvironment = { LoginShellEnvironment.Snapshot(path: fallbackBinDir.path, proxyEnvironment: [:]) }
+        }
+        await app.start()
+        #expect(app.needsFirstLaunchSetup)
+        #expect(app.configLoadError == nil)
+
+        // Externally write broken TOML after entering setup.
+        let originalBytes = Data("[broken\n".utf8)
+        try originalBytes.write(to: config)
+
+        await app.initializeMinimalConfiguration(level1Path: workspace.path)
+        let afterBytes = try Data(contentsOf: config)
+        #expect(afterBytes == originalBytes)
+        #expect(!app.needsFirstLaunchSetup)
+        #expect(app.firstLaunchError == nil)
+        #expect(app.configLoadError == L10n.string("setup.error.already_exists"))
+
+        // Repair the config file and reload; host should start cleanly.
+        try initializeMinimalConfig(
+            configPath: tempValidConfig.path,
+            homeDir: home.path,
+            level1Id: "root",
+            level1Path: workspace.path
+        )
+        try Data(contentsOf: tempValidConfig).write(to: config, options: .atomic)
+        await app.reloadConfiguration()
+        #expect(!app.needsFirstLaunchSetup)
+        #expect(app.configLoadError == nil)
+        #expect(app.overview.workspaces.contains(where: { $0.id == "root" }))
+        await app.shutdown().value
+    }
+
+    @Test("ANL-INIT-01C: end-to-end setup creates minimal config, starts host, and opens Settings Tools tab")
+    func firstLaunchEndToEndInitializesStartsAndOpensToolsTab() async throws {
+        defer { L10n.resetConfigurationForTesting() }
+        L10n.configure(language: "zh-Hans")
+
+        let root = FileManager.default.temporaryDirectory.appending(path: "anulus-init-e2e-\(UUID())")
+        let home = root.appending(path: "home")
+        let dataDir = root.appending(path: "data")
+        let workspace = root.appending(path: "workspace")
+        let config = home.appending(path: ".config/anulus/config.toml")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let options = LaunchOptions(configPath: config.path, dataDir: dataDir.path, homeDir: home.path)
+        let app = AppStore(launchOptions: options)
+        let fallbackBinDir = try ensureMcpFallbackBinDir(in: root, homeDir: home.path)
+        if let fallbackBinDir {
+            app.loginEnvironment = { LoginShellEnvironment.Snapshot(path: fallbackBinDir.path, proxyEnvironment: [:]) }
+        }
+        await app.start()
+        #expect(app.needsFirstLaunchSetup)
+        #expect(app.configLoadError == nil)
+        #expect(!FileManager.default.fileExists(atPath: config.path))
+
+        await app.initializeMinimalConfiguration(level1Path: workspace.path)
+        let toml = try String(contentsOf: config, encoding: .utf8)
+        #expect(toml.contains("home_mode = \"native\""))
+        #expect(toml.contains("[level1]"))
+        #expect(toml.contains("id = \"root\""))
+        var isDir: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: workspace.path, isDirectory: &isDir) && isDir.boolValue)
+
+        #expect(!app.needsFirstLaunchSetup)
+        #expect(app.firstLaunchError == nil)
+        #expect(app.configLoadError == nil)
+        #expect(app.overview.workspaces.contains(where: { $0.id == "root" }))
+        #expect(app.settingsWindow != nil)
+        #expect(app.settingsWindowController.isVisible)
+        #expect(app.activeSettingsStore?.activeTab == .tools)
+
+        // Switching an already-open Settings window back to .general and re-opening with initialTab: .tools syncs activeTab.
+        app.activeSettingsStore?.activeTab = .general
+        #expect(app.activeSettingsStore?.activeTab == .general)
+        await app.openSettingsWindowAndPrepare(initialTab: .tools)
+        #expect(app.activeSettingsStore?.activeTab == .tools)
+        await app.shutdown().value
+    }
+
+    @Test("ANL-INIT-01C: first-launch setup renders cleanly in light and dark modes with 2x Retina captures")
+    func firstLaunchSetupVisualCaptureLightAndDark() async throws {
+        defer { L10n.resetConfigurationForTesting() }
+
+        let size = NSSize(width: 960, height: 640)
+        let cases: [(filename: String, language: String, scheme: AppColorSchemePreference)] = [
+            ("first-launch-light@2x.png", "zh-Hans", .light),
+            ("first-launch-dark@2x.png", "zh-Hans", .dark),
+            ("first-launch-en-light@2x.png", "en", .light),
+        ]
+
+        let evidenceDir = ProcessInfo.processInfo.environment["ANULUS_EVIDENCE_DIR"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        if let evidenceDir {
+            try FileManager.default.createDirectory(at: evidenceDir, withIntermediateDirectories: true)
+        }
+
+        for entry in cases {
+            L10n.configure(language: entry.language)
+            let sampleHome = "/sandbox/example"
+            let options = LaunchOptions(
+                configPath: "\(sampleHome)/.config/anulus/config.toml",
+                dataDir: "\(sampleHome)/Library/Application Support/Anulus",
+                homeDir: sampleHome,
+                colorScheme: entry.scheme,
+                language: entry.language
+            )
+            let app = AppStore(launchOptions: options)
+            app.isLoading = false
+            app.needsFirstLaunchSetup = true
+            app.configLoadError = nil
+            app.firstLaunchWorkspacePath = "~/anulus-workspace"
+
+            let window = mountTestWindow(
+                CenterPaneView(store: app)
+                    .frame(width: size.width, height: size.height)
+                    .environment(\.colorScheme, entry.scheme == .dark ? .dark : .light),
+                size: size
+            )
+            defer {
+                window.close()
+                app.shutdown()
+            }
+            window.appearance = NSAppearance(named: entry.scheme == .dark ? .darkAqua : .aqua)
+            window.setContentSize(size)
+            await pumpTestWindow(window)
+            await pumpTestWindow(window)
+
+            let view = try #require(window.contentView)
+            let bounds = NSRect(origin: .zero, size: size)
+            #expect(
+                window.contentLayoutRect.size == size,
+                "Unexpected content layout size for \(entry.filename): \(window.contentLayoutRect.size)"
+            )
+            #expect(
+                view.bounds.width == size.width && view.bounds.height >= size.height && view.bounds.height <= size.height + 64,
+                "Unexpected content view bounds for \(entry.filename): \(view.bounds.size)"
+            )
+            let bitmap = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: Int(bounds.width * 2),
+                pixelsHigh: Int(bounds.height * 2),
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ))
+            bitmap.size = bounds.size
+            view.cacheDisplay(in: bounds, to: bitmap)
+            let cgImage = try #require(bitmap.cgImage)
+            #expect(cgImage.width == Int(size.width * 2) && cgImage.height == Int(size.height * 2))
+            assertRenderedBitmapNonBlank(cgImage)
+            let pngData = try #require(bitmap.representation(using: .png, properties: [:]))
+            #expect(pngData.count > 4_096)
+
+            let recognized = try recognizeWindowText(
+                cgImage,
+                in: window,
+                recognitionLanguages: entry.language == "zh-Hans" ? ["zh-Hans", "en-US"] : ["en-US"]
+            )
+            let joined = recognized.map(\.text).joined(separator: " ")
+            #expect(
+                joined.contains(L10n.string("setup.welcome.title")),
+                "Missing welcome title in \(entry.filename): \(joined)"
+            )
+            #expect(
+                joined.contains(L10n.string("setup.start")),
+                "Missing start button in \(entry.filename): \(joined)"
+            )
+
+            if let evidenceDir {
+                try pngData.write(to: evidenceDir.appending(path: entry.filename), options: .atomic)
+            }
+        }
+
+        if let evidenceDir {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+            process.arguments = ["-a", "256"] + cases.map(\.filename)
+            process.currentDirectoryURL = evidenceDir
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            let digestData = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+            let manifest = String(decoding: digestData, as: UTF8.self)
+            try manifest.write(to: evidenceDir.appending(path: "evidence.sha256"), atomically: true, encoding: .utf8)
+        }
+    }
+
+    private func ensureMcpFallbackBinDir(in root: URL, homeDir: String) throws -> URL? {
+        if RuntimeLocator.resolveMcpProgram(homeDir: homeDir) != nil {
+            return nil
+        }
+        let binDir = root.appending(path: "bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let helper = binDir.appending(path: "anulus")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        return binDir
     }
 
     @Test("Shutdown waits for a stale startup handle without publishing or closing it on the main thread")

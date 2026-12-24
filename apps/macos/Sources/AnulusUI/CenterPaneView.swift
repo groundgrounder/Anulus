@@ -56,7 +56,7 @@ public struct CenterPaneView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if let session = store.activeSession, store.configLoadError == nil {
+            if let session = store.activeSession, !store.needsFirstLaunchSetup, store.configLoadError == nil {
                 if let plan = session.planChecklist {
                     @Bindable var session = session
                     PlanChecklistBar(
@@ -94,6 +94,8 @@ public struct CenterPaneView: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if store.needsFirstLaunchSetup {
+            firstLaunchSetupState
         } else if let configError = store.configLoadError {
             configErrorState(message: configError)
         } else if let session = store.activeSession {
@@ -153,8 +155,176 @@ public struct CenterPaneView: View {
         .accessibilityIdentifier("global-error-banner")
     }
 
+    private var firstLaunchSetupState: some View {
+        let abbreviatedConfigPath = LaunchOptions.abbreviateHome(
+            store.launchOptions.configPath,
+            homeDir: store.launchOptions.homeDir
+        )
+        return VStack(spacing: 14) {
+            Image(systemName: "folder.badge.plus")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 6) {
+                Text(L10n.string("setup.welcome.title"))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+
+                Text(L10n.string("setup.welcome.description"))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    TextField(
+                        "",
+                        text: Binding(
+                            get: { store.firstLaunchWorkspacePath },
+                            set: { newValue in
+                                store.firstLaunchWorkspacePath = newValue
+                                if !store.isInitializingConfig {
+                                    store.firstLaunchError = nil
+                                }
+                            }
+                        ),
+                        prompt: Text(L10n.string("setup.folder.placeholder"))
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
+                            .fill(ChromePalette.inputSlot(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
+                            .strokeBorder(
+                                ChromePalette.codeBorder(
+                                    dark: dark,
+                                    increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency
+                                ),
+                                lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                            )
+                    )
+                    .disabled(store.isInitializingConfig)
+                    .onSubmit {
+                        Task {
+                            await store.initializeMinimalConfiguration(
+                                level1Path: store.firstLaunchWorkspacePath
+                            )
+                        }
+                    }
+                    .accessibilityLabel(L10n.string("setup.folder.placeholder"))
+                    .accessibilityIdentifier("first-launch-workspace-field")
+
+                    Button(L10n.string("setup.choose_folder")) {
+                        chooseFirstLaunchWorkspaceDirectory()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(store.isInitializingConfig)
+                    .accessibilityIdentifier("first-launch-choose-folder-button")
+                }
+
+                Text(L10n.format("setup.config_path", abbreviatedConfigPath))
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
+                            .fill(ChromePalette.codeSurface(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ))
+                    )
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .accessibilityIdentifier("first-launch-config-path")
+
+                if let error = store.firstLaunchError {
+                    Text(error)
+                        .font(.system(size: 12))
+                        .foregroundStyle(ChromePalette.danger(dark: dark))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .accessibilityIdentifier("first-launch-error-label")
+                }
+            }
+            .padding(.top, 2)
+
+            Button(L10n.string("setup.start")) {
+                Task {
+                    await store.initializeMinimalConfiguration(
+                        level1Path: store.firstLaunchWorkspacePath
+                    )
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            .disabled(store.isInitializingConfig)
+            .padding(.top, 2)
+            .accessibilityIdentifier("first-launch-start-button")
+
+            Text(L10n.string("setup.next_step_hint"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
+        }
+        .frame(maxWidth: 440)
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("first-launch-setup-view")
+    }
+
+    private func chooseFirstLaunchWorkspaceDirectory() {
+        guard !store.isInitializingConfig else { return }
+        let panel = NSOpenPanel()
+        panel.title = L10n.string("settings.workspace.browse_title")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        let trimmed = store.firstLaunchWorkspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let expanded = LaunchOptions.expandTilde(trimmed, homeDir: store.launchOptions.homeDir)
+            if FileManager.default.fileExists(atPath: expanded) {
+                panel.directoryURL = URL(fileURLWithPath: expanded, isDirectory: true)
+            }
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            store.firstLaunchWorkspacePath = LaunchOptions.abbreviateHome(
+                url.path,
+                homeDir: store.launchOptions.homeDir
+            )
+            store.firstLaunchError = nil
+        }
+    }
+
     private func configErrorState(message: String) -> some View {
-        VStack(spacing: 12) {
+        let abbreviatedConfigPath = LaunchOptions.abbreviateHome(
+            store.launchOptions.configPath,
+            homeDir: store.launchOptions.homeDir
+        )
+        return VStack(spacing: 12) {
             Image(systemName: "doc.badge.gearshape")
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(.secondary)
@@ -169,15 +339,19 @@ public struct CenterPaneView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
 
-            Text(store.launchOptions.configPath)
+            Text(abbreviatedConfigPath)
                 .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .textSelection(.enabled)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(
                     RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                        .fill(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
+                        .fill(ChromePalette.codeSurface(
+                            dark: dark,
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
+                        ))
                 )
 
             Button(L10n.string("action.reload")) {

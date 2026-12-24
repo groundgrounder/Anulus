@@ -150,10 +150,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     /// Brings an already-open Settings window to focus (respecting `InspectionWindowPolicy`).
     public func focusExistingWindow(
+        initialTab: SettingsTab? = nil,
         colorScheme: AppColorSchemePreference,
         increasedContrastOverride: Bool? = nil,
         reduceTransparencyOverride: Bool? = nil
     ) {
+        if let initialTab, let store = windowState.store {
+            store.activeTab = initialTab
+        }
         windowState.colorScheme = colorScheme
         if let increasedContrastOverride {
             windowState.increasedContrastOverride = increasedContrastOverride

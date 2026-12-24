@@ -1997,6 +1997,60 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "移除工作区" } }
       }
     },
+    "setup.choose_folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose Folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择文件夹" } }
+      }
+    },
+    "setup.config_path": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Config file: %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配置文件：%@" } }
+      }
+    },
+    "setup.error.already_exists": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The configuration file already exists and was not overwritten. Inspect it and reload." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配置文件已存在，未覆盖原文件。请检查后重新加载。" } }
+      }
+    },
+    "setup.error.generic": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Could not create the initial configuration. Check the folder path and permissions." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法创建初始配置，请检查文件夹路径或权限。" } }
+      }
+    },
+    "setup.folder.placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace folder path" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作目录路径" } }
+      }
+    },
+    "setup.next_step_hint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Settings will open automatically so you can add installed local CLI tools." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "创建后将自动打开设置页，可直接添加本机已安装的 CLI 工具。" } }
+      }
+    },
+    "setup.start": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Get Started" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "开始使用" } }
+      }
+    },
+    "setup.welcome.description": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Choose or enter an empty folder as your workspace. Anulus will create the initial configuration." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择或输入一个空文件夹作为工作目录，Anulus 将自动创建初始配置。" } }
+      }
+    },
+    "setup.welcome.title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Welcome to Anulus" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "欢迎使用 Anulus" } }
+      }
+    },
     "showcase.agent.output": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "The previous messages load under the original session." } },

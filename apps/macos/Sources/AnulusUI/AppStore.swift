@@ -49,7 +49,12 @@ public final class AppStore {
     var inspectReduceTransparencyOverride: Bool = false
     var inspectForceInactiveToolbar: Bool = false
 
+    public nonisolated static let defaultFirstLaunchWorkspacePath = "~/anulus-workspace"
     public var isLoading: Bool = true
+    public var needsFirstLaunchSetup: Bool = false
+    public var firstLaunchWorkspacePath: String = AppStore.defaultFirstLaunchWorkspacePath
+    public var firstLaunchError: String?
+    public var isInitializingConfig: Bool = false
     public var configLoadError: String?
     nonisolated static let emptyOverview = HostOverviewInfo(
         workspaces: [],
@@ -246,6 +251,10 @@ public final class AppStore {
         return baseline != current
     }
 
+    private enum FirstLaunchSentinelError: Error {
+        case missingConfig
+    }
+
     typealias OpenedHost = (any AnulusHostHandleProtocol, HostChoicesInfo, HostOverviewInfo, [String]?)
     typealias HostOpener = @Sendable (LaunchOptions, String) throws -> OpenedHost
     var hostOpener: HostOpener = AppStore.openHost
@@ -261,12 +270,61 @@ public final class AppStore {
         let generation = startGeneration
         isLoading = true
         configLoadError = nil
+        firstLaunchError = nil
         applyAppearanceToApplication()
 
         let task = Task { await startHost(generation: generation) }
         startupTask = task
         await task.value
         if generation == startGeneration { startupTask = nil }
+    }
+
+    /// Atomically creates the minimal first-launch config, starts the host, and opens Settings on Tools.
+    public func initializeMinimalConfiguration(level1Path: String) async {
+        guard !isShutDown, host == nil, !isInitializingConfig else { return }
+        let trimmed = level1Path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            firstLaunchError = L10n.string("setup.error.generic")
+            return
+        }
+
+        firstLaunchError = nil
+        isInitializingConfig = true
+        defer { isInitializingConfig = false }
+
+        let options = launchOptions
+        let generation = startGeneration
+        let result = await Task.detached(priority: .userInitiated) {
+            Result {
+                try initializeMinimalConfig(
+                    configPath: options.configPath,
+                    homeDir: options.homeDir,
+                    level1Id: "root",
+                    level1Path: trimmed
+                )
+            }
+        }.value
+        guard !isShutDown, generation == startGeneration else { return }
+
+        switch result {
+        case .success:
+            firstLaunchWorkspacePath = trimmed
+            await start()
+            guard !isShutDown, host != nil else { return }
+            needsFirstLaunchSetup = false
+            firstLaunchError = nil
+            isInitializingConfig = false
+            await openSettingsWindowAndPrepare(initialTab: .tools)
+        case let .failure(error):
+            if case let AnulusFfiError.Invalid(message) = error,
+               message.localizedCaseInsensitiveContains("already exists") {
+                needsFirstLaunchSetup = false
+                firstLaunchError = nil
+                configLoadError = L10n.string("setup.error.already_exists")
+            } else {
+                firstLaunchError = L10n.string("setup.error.generic")
+            }
+        }
     }
 
     private func startHost(generation: UInt64) async {
@@ -311,12 +369,21 @@ public final class AppStore {
                 externalEditor: externalEditor,
                 configFingerprint: fingerprint
             )
+        case .failure(FirstLaunchSentinelError.missingConfig):
+            needsFirstLaunchSetup = true
+            firstLaunchError = nil
+            configLoadError = nil
         case let .failure(error):
+            needsFirstLaunchSetup = false
+            firstLaunchError = nil
             configLoadError = ErrorLocalizer.localizeHostError(error).message
         }
     }
 
     private nonisolated static func openHost(options: LaunchOptions, pathEnv: String) throws -> OpenedHost {
+        if isConfigFileMissing(configPath: options.configPath) {
+            throw FirstLaunchSentinelError.missingConfig
+        }
         guard FileManager.default.isReadableFile(atPath: options.configPath) else {
             throw AnulusFfiError.Invalid(message: "could not read config_path")
         }
@@ -358,6 +425,8 @@ public final class AppStore {
         self.cachedExternalEditor = externalEditor
         self.loadedConfigFingerprint = configFingerprint ?? Self.readConfigDiskFingerprint(at: launchOptions.configPath)
         self.isLoading = false
+        self.needsFirstLaunchSetup = false
+        self.firstLaunchError = nil
         self.configLoadError = nil
         applyOverview(initialOverview)
         if inspector.rootURL == nil, let firstWS = initialOverview.workspaces.first {
@@ -546,6 +615,9 @@ public final class AppStore {
         loadingHistory = false
         clearSheets()
         isLoading = false
+        needsFirstLaunchSetup = false
+        firstLaunchError = nil
+        isInitializingConfig = false
         globalErrorBanner = nil
         notifyRunningStateChanged()
 
@@ -1206,8 +1278,11 @@ public final class AppStore {
     }
 
     /// Opens (or focuses) the native non-modal independent Settings window.
-    public func openSettingsWindow(seeded: SettingsStore? = nil) {
+    public func openSettingsWindow(seeded: SettingsStore? = nil, initialTab: SettingsTab? = nil) {
         if let seeded {
+            if let initialTab {
+                seeded.activeTab = initialTab
+            }
             settingsPrepareTask?.cancel()
             settingsPrepareTask = nil
             presentSettingsWindow(with: seeded, autoLoad: false)
@@ -1215,6 +1290,7 @@ public final class AppStore {
         }
         if settingsWindowController.isVisible, let existing = settingsWindowController.activeStore {
             settingsWindowController.focusExistingWindow(
+                initialTab: initialTab,
                 colorScheme: colorSchemePreference,
                 increasedContrastOverride: inspectIncreasedContrastOverride,
                 reduceTransparencyOverride: inspectReduceTransparencyOverride
@@ -1226,6 +1302,9 @@ public final class AppStore {
             return
         }
         let settingsStore = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
+        if let initialTab {
+            settingsStore.activeTab = initialTab
+        }
         if host != nil {
             settingsStore.isLoading = true
         }
@@ -1237,8 +1316,8 @@ public final class AppStore {
     }
 
     /// Async variant used by tests to await external-config fingerprint verification and initial load.
-    public func openSettingsWindowAndPrepare(seeded: SettingsStore? = nil) async {
-        openSettingsWindow(seeded: seeded)
+    public func openSettingsWindowAndPrepare(seeded: SettingsStore? = nil, initialTab: SettingsTab? = nil) async {
+        openSettingsWindow(seeded: seeded, initialTab: initialTab)
         await settingsPrepareTask?.value
     }
 

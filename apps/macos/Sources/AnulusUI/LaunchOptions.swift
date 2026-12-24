@@ -213,6 +213,38 @@ public struct LaunchOptions: Equatable, Sendable {
         }
         return path
     }
+
+    /// Abbreviates a leading `homeDir` prefix (or its symlink-resolved path) to `~` / `~/...`.
+    public static func abbreviateHome(_ path: String, homeDir: String) -> String {
+        var trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        let homeTrimmed = homeDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !homeTrimmed.isEmpty else { return trimmed }
+
+        var candidates: [String] = [homeTrimmed]
+        let canonicalHome = URL(fileURLWithPath: homeTrimmed).resolvingSymlinksInPath().path
+        if canonicalHome != homeTrimmed {
+            candidates.append(canonicalHome)
+        }
+        for candidate in candidates {
+            var clean = candidate
+            while clean.count > 1 && clean.hasSuffix("/") {
+                clean.removeLast()
+            }
+            if clean == "/" { continue }
+            if trimmed == clean {
+                return "~"
+            }
+            let prefix = clean + "/"
+            if trimmed.hasPrefix(prefix) {
+                return "~/" + String(trimmed.dropFirst(prefix.count))
+            }
+        }
+        return trimmed
+    }
 }
 
 /// Locates `anulus` MCP helper executable and `workflow/skills` root across bundle, repo, and PATH layouts.
