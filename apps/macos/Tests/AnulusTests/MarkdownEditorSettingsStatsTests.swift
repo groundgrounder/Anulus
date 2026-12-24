@@ -1188,17 +1188,30 @@ struct MarkdownEditorSettingsStatsTests {
                 }
 
                 // Check the visible output since SwiftUI buttons can be virtual accessibility elements.
-                let request = VNRecognizeTextRequest()
-                request.recognitionLanguages = ["en-US"]
-                try VNImageRequestHandler(cgImage: capture).perform([request])
-                let recognized = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
-                if url == png {
-                    #expect(recognized.contains("PNG"))
-                    #expect(recognized.contains("640"))
-                } else {
-                    #expect(recognized.contains("payload.bin"))
-                    #expect(recognized.contains(L10n.string("inspector.external_open")))
-                    #expect(recognized.contains(L10n.string("inspector.menu.reveal_in_finder")))
+                // Exercise both Vision OCR and the accessibility fallback used on headless virtualized hosts.
+                for preferAccessibilityFallback in [false, true] {
+                    let pathLabel = preferAccessibilityFallback ? "accessibility fallback" : "Vision OCR"
+                    let entries = try recognizeWindowText(
+                        capture,
+                        in: window,
+                        recognitionLanguages: ["en-US"],
+                        preferAccessibilityFallback: preferAccessibilityFallback
+                    )
+                    let recognized = entries.map(\.text).joined(separator: " ")
+                    if url == png {
+                        #expect(recognized.contains("PNG"), "\(pathLabel) missing PNG for \(name)-\(appearance)")
+                        #expect(recognized.contains("640"), "\(pathLabel) missing 640 for \(name)-\(appearance)")
+                    } else {
+                        #expect(recognized.contains("payload.bin"), "\(pathLabel) missing payload.bin for \(name)-\(appearance)")
+                        #expect(
+                            recognized.contains(L10n.string("inspector.external_open")),
+                            "\(pathLabel) missing external open for \(name)-\(appearance)"
+                        )
+                        #expect(
+                            recognized.contains(L10n.string("inspector.menu.reveal_in_finder")),
+                            "\(pathLabel) missing reveal in Finder for \(name)-\(appearance)"
+                        )
+                    }
                 }
             }
         }
@@ -3188,20 +3201,21 @@ struct MarkdownEditorSettingsStatsTests {
 
             func renderedText(
                 useLanguageCorrection: Bool = false,
-                customWords: [String] = []
-            ) throws -> [(text: String, bounds: CGRect)] {
+                customWords: [String] = [],
+                preferAccessibilityFallback: Bool = false
+            ) throws -> [RecognizedTextEntry] {
                 let view = try #require(window.contentView)
                 let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
                 view.cacheDisplay(in: view.bounds, to: bitmap)
                 let capture = try #require(bitmap.cgImage)
-                let request = VNRecognizeTextRequest()
-                request.recognitionLanguages = [recognitionLanguage]
-                request.usesLanguageCorrection = useLanguageCorrection
-                request.customWords = customWords
-                try VNImageRequestHandler(cgImage: capture).perform([request])
-                return (request.results ?? []).compactMap { observation in
-                    observation.topCandidates(1).first.map { ($0.string, observation.boundingBox) }
-                }
+                return try recognizeWindowText(
+                    capture,
+                    in: window,
+                    recognitionLanguages: [recognitionLanguage],
+                    useLanguageCorrection: useLanguageCorrection,
+                    customWords: customWords,
+                    preferAccessibilityFallback: preferAccessibilityFallback
+                )
             }
 
             for size in [StatsWindowController.defaultSize, StatsWindowController.minimumSize] {
@@ -3214,26 +3228,38 @@ struct MarkdownEditorSettingsStatsTests {
                 ]
                 window.makeFirstResponder(nil)
                 await pumpTestWindow(window)
-                let overview = try renderedText(useLanguageCorrection: true, customWords: roleLabels)
-                let roleRows = try roleLabels.map { label in
-                    return try #require(overview.first { item in
-                        let normalized = item.text
-                            .replacingOccurrences(of: "З", with: "3")
-                            .replacingOccurrences(of: "з", with: "3")
-                        let matchesLabel = normalized == label
-                            || normalized.hasSuffix(label)
-                            || normalized.contains(label + " ")
-                            || normalized.contains(" " + label + " ")
-                        return item.bounds.minX > 0.55 && matchesLabel
-                    }, "Missing role '\(label)' (\(language) \(size))")
+                func assertOverview(_ overview: [RecognizedTextEntry], pathLabel: String) throws {
+                    let roleRows = try roleLabels.map { label in
+                        return try #require(overview.first { item in
+                            let normalized = item.text
+                                .replacingOccurrences(of: "З", with: "3")
+                                .replacingOccurrences(of: "з", with: "3")
+                            let matchesLabel = normalized == label
+                                || normalized.hasSuffix(label)
+                                || normalized.contains(label + " ")
+                                || normalized.contains(" " + label + " ")
+                            return item.bounds.minX > 0.55 && matchesLabel
+                        }, "Missing role '\(label)' (\(language) \(size), \(pathLabel))")
+                    }
+                    for (top, bottom) in zip(roleRows, roleRows.dropFirst()) {
+                        #expect(
+                            top.bounds.minY > bottom.bounds.maxY,
+                            "Role rows out of order (\(language) \(size), \(pathLabel))"
+                        )
+                    }
+                    let overviewText = overview.map(\.text).joined(separator: " ")
+                    #expect(!overviewText.contains("Run Share") && !overviewText.contains("运行占比"))
+                    #expect(!overviewText.contains("Handoff") && !overviewText.contains("跨区协作"))
+                    #expect(!overviewText.contains("缓存写入") && !overviewText.contains("Cache Write"))
                 }
-                for (top, bottom) in zip(roleRows, roleRows.dropFirst()) {
-                    #expect(top.bounds.minY > bottom.bounds.maxY)
-                }
-                let overviewText = overview.map(\.text).joined(separator: " ")
-                #expect(!overviewText.contains("Run Share") && !overviewText.contains("运行占比"))
-                #expect(!overviewText.contains("Handoff") && !overviewText.contains("跨区协作"))
-                #expect(!overviewText.contains("缓存写入") && !overviewText.contains("Cache Write"))
+                try assertOverview(
+                    try renderedText(useLanguageCorrection: true, customWords: roleLabels),
+                    pathLabel: "Vision OCR"
+                )
+                try assertOverview(
+                    try renderedText(useLanguageCorrection: true, customWords: roleLabels, preferAccessibilityFallback: true),
+                    pathLabel: "accessibility fallback"
+                )
 
                 if let evidenceDir {
                     let widthLabel = size == StatsWindowController.defaultSize ? "wide" : "narrow"
@@ -3263,15 +3289,36 @@ struct MarkdownEditorSettingsStatsTests {
                 store.runsSearchText = "sess_"
                 window.makeFirstResponder(nil)
                 await pumpTestWindow(window)
-                let runs = try renderedText()
-                let filterLabel = L10n.string("stats.runs.filter.interactive")
-                let filter = try #require(runs.first { $0.text.contains(filterLabel) })
-                let query = try #require(runs.first { $0.text.contains("sess_") && $0.bounds.minX > 0.4 && $0.bounds.minY > 0.8 })
-                let countText = L10n.format("stats.runs.count", "4")
-                let count = try #require(runs.first { $0.text.replacingOccurrences(of: " ", with: "") == countText.replacingOccurrences(of: " ", with: "") })
-                #expect(filter.bounds.maxX < query.bounds.minX && query.bounds.maxX < count.bounds.minX)
-                #expect(count.bounds.maxX < 0.985)
-                #expect(abs(filter.bounds.midY - count.bounds.midY) < 0.02)
+                func assertRuns(_ runs: [RecognizedTextEntry], pathLabel: String) throws {
+                    let filterLabel = L10n.string("stats.runs.filter.interactive")
+                    let filter = try #require(
+                        runs.first { $0.text.contains(filterLabel) },
+                        "Missing runs filter (\(language) \(size), \(pathLabel))"
+                    )
+                    let query = try #require(
+                        runs.first { $0.text.contains("sess_") && $0.bounds.minX > 0.4 && $0.bounds.minY > 0.8 },
+                        "Missing runs query (\(language) \(size), \(pathLabel))"
+                    )
+                    let countText = L10n.format("stats.runs.count", "4")
+                    let count = try #require(
+                        runs.first {
+                            $0.text.replacingOccurrences(of: " ", with: "")
+                                == countText.replacingOccurrences(of: " ", with: "")
+                        },
+                        "Missing runs count (\(language) \(size), \(pathLabel))"
+                    )
+                    #expect(
+                        filter.bounds.maxX < query.bounds.minX && query.bounds.maxX < count.bounds.minX,
+                        "Runs toolbar horizontal order (\(language) \(size), \(pathLabel))"
+                    )
+                    #expect(count.bounds.maxX < 0.985, "Runs count clipped (\(language) \(size), \(pathLabel))")
+                    #expect(
+                        abs(filter.bounds.midY - count.bounds.midY) < 0.02,
+                        "Runs toolbar vertical alignment (\(language) \(size), \(pathLabel))"
+                    )
+                }
+                try assertRuns(try renderedText(), pathLabel: "Vision OCR")
+                try assertRuns(try renderedText(preferAccessibilityFallback: true), pathLabel: "accessibility fallback")
             }
 
             if language == "zh-Hans", let evidenceDir {
