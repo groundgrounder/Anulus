@@ -1012,13 +1012,18 @@ impl Window {
     }
 
     #[cfg(test)]
-    pub fn test_render_overview(self: &Rc<Self>, overview: HostOverview) {
+    pub fn test_pause_auto_refresh(&self) {
         if let Some(source) = self.refresh_source.borrow_mut().take() {
             source.remove();
         }
         self.refresh_generation
             .set(self.refresh_generation.get().wrapping_add(1));
         self.refresh_pending.set(false);
+    }
+
+    #[cfg(test)]
+    pub fn test_render_overview(self: &Rc<Self>, overview: HostOverview) {
+        self.test_pause_auto_refresh();
         self.render(overview);
     }
 

@@ -914,6 +914,32 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
     }
 }
 
+fn wait_until_step(step: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture timed out during {step}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn flush_dbus_subscriptions(conn: &gio::DBusConnection) {
+    conn.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.Peer",
+        "Ping",
+        None,
+        None,
+        gio::DBusCallFlags::NONE,
+        5_000,
+        gio::Cancellable::NONE,
+    )
+    .expect("flush D-Bus signal match rules");
+}
+
 #[test]
 fn xvfb_chat_composer_centering_ime_guard_cancel_and_file_drop() {
     run_on_test_gtk(|| {
@@ -2380,6 +2406,7 @@ general = [{ engine = "primary" }]
                 pump_gtk_for(std::time::Duration::from_millis(20));
                 window.test_overview().is_some()
             });
+            window.test_pause_auto_refresh();
 
             assert!(
                 find_widget_with_class(window.widget.upcast_ref(), "workspace-footer").is_none(),
@@ -22875,7 +22902,7 @@ fn tray_sni_dbusmenu_protocol_and_watcher_recovery_on_isolated_bus() {
                     move |_, _| owner_flag.set(true),
                     |_, _| {},
                 );
-                wait_until(|| {
+                wait_until_step("mock watcher bus name acquired", || {
                     pump_gtk_for(std::time::Duration::from_millis(10));
                     owner_acquired.get()
                 });
@@ -22935,7 +22962,8 @@ fn tray_sni_dbusmenu_protocol_and_watcher_recovery_on_isolated_bus() {
                     *slot.borrow_mut() = Some(res);
                 },
             );
-            wait_until(|| {
+            let step = format!("D-Bus {method} reply");
+            wait_until_step(&step, || {
                 pump_gtk_for(std::time::Duration::from_millis(10));
                 result_slot.borrow().is_some()
             });
@@ -22975,7 +23003,7 @@ fn tray_sni_dbusmenu_protocol_and_watcher_recovery_on_isolated_bus() {
         );
         let bus_name = tray.bus_name().to_owned();
 
-        wait_until(|| {
+        wait_until_step("tray registered with StatusNotifierWatcher", || {
             pump_gtk_for(std::time::Duration::from_millis(10));
             watcher1.registered_items.borrow().contains(&bus_name) && tray.host_available()
         });
@@ -23253,9 +23281,10 @@ fn tray_sni_dbusmenu_protocol_and_watcher_recovery_on_isolated_bus() {
             gio::DBusSignalFlags::NONE,
             move |sig| sig_log2.borrow_mut().push(sig.signal_name.to_owned()),
         );
+        flush_dbus_subscriptions(&client_conn);
 
         tray.update_running_count(2);
-        wait_until(|| {
+        wait_until_step("tray signals after update_running_count", || {
             pump_gtk_for(std::time::Duration::from_millis(10));
             let s = signals.borrow();
             [
@@ -23289,34 +23318,34 @@ fn tray_sni_dbusmenu_protocol_and_watcher_recovery_on_isolated_bus() {
         // 5. Host unregistered / re-registered signals update tray_host_available.
         watcher1.host_registered.set(false);
         watcher1.emit_host_signal("StatusNotifierHostUnregistered");
-        wait_until(|| {
+        wait_until_step("tray host unregistered event", || {
             pump_gtk_for(std::time::Duration::from_millis(10));
             !tray.host_available()
         });
 
         watcher1.host_registered.set(true);
         watcher1.emit_host_signal("StatusNotifierHostRegistered");
-        wait_until(|| {
+        wait_until_step("tray host registered event", || {
             pump_gtk_for(std::time::Duration::from_millis(10));
             tray.host_available()
         });
 
         // 6. Simulate Watcher crash and restart (Waybar reload) -> automatic re-registration.
         watcher1.stop();
-        wait_until(|| {
+        wait_until_step("tray host unavailable after watcher stop", || {
             pump_gtk_for(std::time::Duration::from_millis(10));
             !tray.host_available()
         });
 
         let watcher2 = MockWatcher::start(open_conn(), true);
-        wait_until(|| {
+        wait_until_step("tray re-registered after watcher restart", || {
             pump_gtk_for(std::time::Duration::from_millis(10));
             watcher2.registered_items.borrow().contains(&bus_name) && tray.host_available()
         });
 
         // 7. Teardown releases both D-Bus objects and the owned bus name cleanly.
         tray.teardown();
-        wait_until(|| {
+        wait_until_step("tray teardown releases bus name", || {
             pump_gtk_for(std::time::Duration::from_millis(10));
             let reply = call_async(
                 &client_conn,
@@ -23459,6 +23488,7 @@ general = [{ engine = "eng-a" }]
                 }
             },
         );
+        flush_dbus_subscriptions(&client_conn);
         let test_tray = tray::TrayController::start_on_connection(
             tray_conn.clone(),
             window.test_tray_callbacks(&app),
