@@ -98,6 +98,10 @@ impl ReceiptStore {
         self.flush()
     }
 
+    pub(super) fn flush_now(&mut self) -> Result<()> {
+        self.flush()
+    }
+
     fn flush(&mut self) -> Result<()> {
         if self.path.is_some() && !self.pending.is_empty() {
             self.retry_at = Instant::now() + Duration::from_secs(1);
@@ -190,10 +194,14 @@ impl State {
         result: &JobResult,
         envelope: String,
     ) -> Result<UndeliveredReceipt> {
-        let caller = &self.receipt_callers[&job.caller_session];
+        let workspace = self
+            .receipt_callers
+            .get(&job.caller_session)
+            .map(|caller| caller.workspace.clone())
+            .unwrap_or_else(|| job.workspace.clone());
         let mut receipt = json!(UndeliveredReceipt {
             receipt_id: new_id("receipt")?,
-            workspace: caller.workspace.clone(),
+            workspace,
             caller_session_id: job.caller_session.clone(),
             job_id: job.id.clone(),
             batch_id: job.batch.clone(),

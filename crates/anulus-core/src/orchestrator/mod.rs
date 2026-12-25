@@ -517,6 +517,7 @@ impl AnulusHost {
         let timeouts = build_timeouts(&config);
         let stopping = Arc::new(AtomicBool::new(false));
         let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let supervisor_thread = Arc::new(Mutex::new(None));
         let state = Arc::new(Mutex::new(State {
             config,
             output_filter,
@@ -524,6 +525,7 @@ impl AnulusHost {
             registry: registry.clone(),
             stopping: stopping.clone(),
             shutdown_requested: shutdown_requested.clone(),
+            supervisor_thread: supervisor_thread.clone(),
             bus_address: String::new(),
             locks: WorkspaceLockTable::default(),
             protocols: BTreeMap::new(),
@@ -532,10 +534,14 @@ impl AnulusHost {
             catalog: catalog.clone(),
             discarded_protocols: Vec::new(),
             pending_outcomes: BTreeMap::new(),
+            pending_auto_verify: BTreeMap::new(),
+            pending_completions: BTreeMap::new(),
             waiting_handoff_turns: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            closing_rollbacks: BTreeMap::new(),
             exited: BTreeMap::new(),
             exited_order: VecDeque::new(),
+            final_observed: BTreeMap::new(),
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             batches: BTreeMap::new(),
@@ -568,13 +574,22 @@ impl AnulusHost {
                             state.options.path_env.clone(),
                         )
                     };
-                    for created in rollbacks {
-                        git::rollback_isolated_worktree(path_env.as_deref(), &created);
+                    if !rollbacks.is_empty() {
+                        let mut completed = Vec::with_capacity(rollbacks.len());
+                        for pending in rollbacks {
+                            git::rollback_isolated_worktree(path_env.as_deref(), &pending.created);
+                            completed.push(pending);
+                        }
+                        let mut state = managed.lock().unwrap();
+                        for pending in completed {
+                            state.finish_rollback(pending);
+                        }
                     }
                     thread::park_timeout(TICK);
                 }
             })
             .map_err(HostError::operation)?;
+        *supervisor_thread.lock().unwrap() = Some(supervisor.thread().clone());
         Ok(Self {
             bus: Some(bus),
             state,
@@ -930,8 +945,14 @@ impl AnulusHost {
     /// Interrupt session work before a caller joins the host's workers.
     pub fn request_session_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::Release);
-        for session in self.state.lock().unwrap().protocols.values() {
+        let mut state = self.state.lock().unwrap();
+        let mut orphaned = Vec::new();
+        for session in state.protocols.values() {
             session.close(true);
+            orphaned.extend(session.take_orphaned_receipts());
+        }
+        if !orphaned.is_empty() {
+            state.retain_receipts(Ok(orphaned));
         }
     }
 
@@ -959,8 +980,40 @@ impl Drop for AnulusHost {
         for session in protocols.values().chain(&discarded) {
             session.close(true);
         }
-        for session in protocols.into_values().chain(discarded) {
-            session.join();
+        let mut orphaned = Vec::new();
+        let mut final_observed = BTreeMap::new();
+        for (id, session) in protocols {
+            let (_, observed, receipts) = session.join_with_final_state();
+            final_observed.insert(id, observed);
+            orphaned.extend(receipts);
+        }
+        for session in discarded {
+            let (_, _, receipts) = session.join_with_final_state();
+            orphaned.extend(receipts);
+        }
+        let (rollbacks, path_env) = {
+            let mut state = self.state.lock().unwrap();
+            state.final_observed.extend(final_observed);
+            if !orphaned.is_empty() {
+                state.retain_receipts(Ok(orphaned));
+            }
+            let pending_outcomes = std::mem::take(&mut state.pending_outcomes);
+            for (id, result) in pending_outcomes {
+                state.commit_pending_outcome(&id, result);
+            }
+            let pending_completions = std::mem::take(&mut state.pending_completions);
+            for (id, completion) in pending_completions {
+                state.finalize_job(&id, completion);
+            }
+            state.notify_batches();
+            let _ = state.receipts.flush_now();
+            (
+                std::mem::take(&mut state.checkout_rollbacks),
+                state.options.path_env.clone(),
+            )
+        };
+        for pending in rollbacks {
+            git::rollback_isolated_worktree(path_env.as_deref(), &pending.created);
         }
     }
 }
@@ -1026,6 +1079,7 @@ struct Job {
     kind: DispatchKind,
     access: AccessMode,
     cwd: PathBuf,
+    lock_path: PathBuf,
     paths: TaskPaths,
     chain: Vec<String>,
     stack: SelectedStack,
@@ -1040,6 +1094,7 @@ struct Job {
     summary: Option<String>,
     result: Option<JobResult>,
     gap_replies: u32,
+    gap_notified_turn: Option<u64>,
     startup_retries: u8,
     handoff: Option<handoff::HandoffMeta>,
     created_worktree: Option<git::WorktreeCreation>,
@@ -1073,6 +1128,19 @@ struct Batch {
     notified: bool,
 }
 
+struct PendingCompletion {
+    result: JobResult,
+    notify_caller: bool,
+}
+
+struct PendingRollback {
+    job_id: String,
+    session_id: String,
+    overview: SessionOverview,
+    history: Vec<HostSessionEvent>,
+    created: git::WorktreeCreation,
+}
+
 type ExitedSession = (SessionOverview, Vec<HostSessionEvent>);
 
 struct State {
@@ -1082,6 +1150,7 @@ struct State {
     registry: Arc<Registry>,
     stopping: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
+    supervisor_thread: Arc<Mutex<Option<thread::Thread>>>,
     bus_address: String,
     locks: WorkspaceLockTable,
     protocols: BTreeMap<String, ProtocolSession>,
@@ -1090,10 +1159,14 @@ struct State {
     catalog: Arc<EngineCatalogStore>,
     discarded_protocols: Vec<ProtocolSession>,
     pending_outcomes: BTreeMap<String, JobResult>,
+    pending_auto_verify: BTreeMap<String, JobResult>,
+    pending_completions: BTreeMap<String, PendingCompletion>,
     waiting_handoff_turns: BTreeMap<String, structured::SessionFeedback>,
     sessions: BTreeMap<String, Session>,
+    closing_rollbacks: BTreeMap<String, SessionOverview>,
     exited: BTreeMap<String, ExitedSession>,
     exited_order: VecDeque<String>,
+    final_observed: BTreeMap<String, Observability>,
     exit_retries: BTreeMap<String, (u8, Instant)>,
     jobs: BTreeMap<String, Job>,
     batches: BTreeMap<(String, String), Batch>,
@@ -1102,7 +1175,7 @@ struct State {
     diagnostics: BTreeMap<String, String>,
     ledger_cache: Arc<Mutex<status::LedgerCache>>,
     plan_cache: Arc<Mutex<status::PlanCache>>,
-    checkout_rollbacks: Vec<git::WorktreeCreation>,
+    checkout_rollbacks: Vec<PendingRollback>,
 }
 
 impl State {
@@ -1268,13 +1341,14 @@ impl State {
             } else {
                 None
             };
-        let protocol = ProtocolSession::spawn(
+        let protocol = ProtocolSession::spawn_with_wake(
             self.agent_runtime.clone(),
             protocol_launch,
             history_recorder,
             catalog_recorder,
             interactive_recorder,
             self.output_filter.clone(),
+            Some(self.supervisor_thread.clone()),
         )?;
         if let Some(history) = &self.history
             && let Err(error) = history.start(
@@ -1329,29 +1403,62 @@ impl State {
         Ok(())
     }
 
+    fn drain_orphaned_receipts(&mut self) {
+        let mut orphaned = Vec::new();
+        for session in self.protocols.values().chain(&self.discarded_protocols) {
+            orphaned.extend(session.take_orphaned_receipts());
+        }
+        if !orphaned.is_empty() {
+            self.retain_receipts(Ok(orphaned));
+        }
+    }
+
     fn tick(&mut self) {
+        self.drain_orphaned_receipts();
         if let Err(error) = self.receipts.retry() {
             self.diagnostics
                 .insert("undelivered_receipts".into(), error.to_string());
         }
-        for session in self
+        let finished_discarded: Vec<_> = self
             .discarded_protocols
             .extract_if(.., |session| session.is_finished())
-        {
-            session.join();
+            .collect();
+        let mut orphaned = Vec::new();
+        for session in finished_discarded {
+            let (_, _, receipts) = session.join_with_final_state();
+            orphaned.extend(receipts);
         }
-        let ready: Vec<_> = self
+        if !orphaned.is_empty() {
+            self.retain_receipts(Ok(orphaned));
+        }
+        let retiring_pending: Vec<_> = self
+            .pending_outcomes
+            .keys()
+            .filter_map(|id| {
+                let job = self.jobs.get(id)?;
+                let session = self.protocols.get(&job.session_id)?;
+                (!session.is_busy()).then(|| (id.clone(), job.session_id.clone()))
+            })
+            .collect();
+        for (job_id, session_id) in retiring_pending {
+            self.registry.revoke(&session_id);
+            if let Some(session) = self.protocols.get(&session_id) {
+                session.close(false);
+            } else if let Some(result) = self.pending_outcomes.remove(&job_id) {
+                self.commit_pending_outcome(&job_id, result);
+            }
+        }
+        let orphan_pending: Vec<_> = self
             .pending_outcomes
             .keys()
             .filter(|id| {
                 self.jobs
                     .get(*id)
-                    .and_then(|job| self.protocols.get(&job.session_id))
-                    .is_some_and(|session| !session.is_busy())
+                    .is_none_or(|job| !self.protocols.contains_key(&job.session_id))
             })
             .cloned()
             .collect();
-        for id in ready {
+        for id in orphan_pending {
             if let Some(result) = self.pending_outcomes.remove(&id) {
                 self.commit_pending_outcome(&id, result);
             }
@@ -1391,23 +1498,22 @@ impl State {
         let waiting = std::mem::take(&mut self.waiting_handoff_turns);
         for (id, feedback) in waiting {
             let job = &self.jobs[&id];
-            let waiting = job.phase == Phase::Running
-                && !self.pending_outcomes.contains_key(&id)
-                && self.jobs.values().any(|child| {
-                    child.caller_session == job.session_id && child.phase != Phase::Complete
-                });
-            if waiting {
-                let ready = self
-                    .protocols
-                    .get(&job.session_id)
-                    .is_some_and(ProtocolSession::is_idle);
-                if ready {
-                    self.handle_unreported_turn(&id, anulus_agent::TurnStatus::Completed, feedback);
-                } else {
-                    self.waiting_handoff_turns.insert(id, feedback);
-                }
+            if job.phase != Phase::Running || self.pending_outcomes.contains_key(&id) {
+                continue;
+            }
+            if self.handoff_has_waiting_child(job) {
+                self.waiting_handoff_turns.insert(id, feedback);
+            } else if self
+                .protocols
+                .get(&job.session_id)
+                .is_some_and(ProtocolSession::is_idle)
+            {
+                self.handle_unreported_turn(&id, anulus_agent::TurnStatus::Completed, feedback);
+            } else {
+                self.waiting_handoff_turns.insert(id, feedback);
             }
         }
+        self.drain_orphaned_receipts();
         self.notify_batches();
     }
 
@@ -1421,7 +1527,19 @@ impl State {
         if Instant::now() < deadline {
             return;
         }
-        if let Err(error) = self.on_exit(id, exit.clone()) {
+        let has_pending_outcome = self
+            .sessions
+            .get(id)
+            .and_then(|session| session.job_id.as_deref())
+            .is_some_and(|job_id| {
+                self.jobs
+                    .get(job_id)
+                    .is_some_and(|job| job.session_id == id)
+                    && self.pending_outcomes.contains_key(job_id)
+            });
+        if !has_pending_outcome
+            && let Err(error) = self.on_exit(id, exit.clone())
+        {
             let attempts = attempts + 1;
             if attempts < EXIT_ATTEMPTS {
                 let deadline = Instant::now() + Duration::from_millis(100 << (attempts - 1));
@@ -1437,18 +1555,75 @@ impl State {
         if let Some(protocol) = self.protocols.remove(id)
             && let Some(session) = self.sessions.remove(id)
         {
-            if let Some(job) = session.job_id.as_ref().and_then(|id| self.jobs.get_mut(id))
+            let mut exited_job_id = None;
+            let mut rollback = None;
+            if let Some(job_id) = session.job_id.as_deref()
+                && let Some(job) = self.jobs.get_mut(job_id)
                 && job.session_id == id
-                && let Some(checkout) = job.created_worktree.take()
-                && !protocol.was_ready()
             {
-                self.checkout_rollbacks.push(checkout);
+                exited_job_id = Some(job.id.clone());
+                if let Some(checkout) = job.created_worktree.take()
+                    && !protocol.was_ready()
+                {
+                    rollback = Some(checkout);
+                }
             }
             self.cancel_pending_dispatches(id);
-            let overview = self.structured_overview(id, &session, &protocol);
-            self.record_exited(id.into(), (overview, protocol.join()));
+            let overview = self.structured_overview_raw(id, &session, &protocol);
+            let (history, observed, orphaned) = protocol.join_with_final_state();
+            if !orphaned.is_empty() {
+                self.retain_receipts(Ok(orphaned));
+            }
+            if let (Some(job_id), Some(created)) = (exited_job_id.clone(), rollback) {
+                let mut closing_overview = overview.clone();
+                closing_overview.protocol.state = anulus_agent::SessionState::Closing;
+                closing_overview.protocol.exit = None;
+                self.closing_rollbacks
+                    .insert(id.into(), closing_overview);
+                self.final_observed.insert(id.into(), observed);
+                self.checkout_rollbacks.push(PendingRollback {
+                    job_id,
+                    session_id: id.into(),
+                    overview,
+                    history,
+                    created,
+                });
+            } else {
+                self.record_exited(id.into(), (overview, history));
+                if let Some(job_id) = exited_job_id {
+                    self.locks.release(&job_id);
+                    if let Some(pending) = self.pending_outcomes.remove(&job_id) {
+                        self.final_observed.insert(id.into(), observed);
+                        self.commit_pending_outcome(&job_id, pending);
+                        self.final_observed.remove(id);
+                    }
+                    if let Some(delivery) = self.pending_auto_verify.remove(&job_id) {
+                        self.launch_auto_verify(&job_id, delivery);
+                    }
+                    if let Some(completion) = self.pending_completions.remove(&job_id) {
+                        self.finalize_job(&job_id, completion);
+                    }
+                }
+            }
         }
         self.exit_retries.remove(id);
+    }
+
+    fn finish_rollback(&mut self, pending: PendingRollback) {
+        self.closing_rollbacks.remove(&pending.session_id);
+        let session_id = pending.session_id.clone();
+        self.record_exited(pending.session_id, (pending.overview, pending.history));
+        self.locks.release(&pending.job_id);
+        if let Some(outcome) = self.pending_outcomes.remove(&pending.job_id) {
+            self.commit_pending_outcome(&pending.job_id, outcome);
+        }
+        self.final_observed.remove(&session_id);
+        if let Some(delivery) = self.pending_auto_verify.remove(&pending.job_id) {
+            self.launch_auto_verify(&pending.job_id, delivery);
+        }
+        if let Some(completion) = self.pending_completions.remove(&pending.job_id) {
+            self.finalize_job(&pending.job_id, completion);
+        }
     }
 
     fn record_exited(&mut self, id: String, session: ExitedSession) {
@@ -1497,11 +1672,17 @@ impl State {
     }
 
     fn kill_live_session(&mut self, id: &str) -> Result<()> {
-        let session = self
-            .protocols
-            .get(id)
-            .ok_or_else(|| HostError::invalid("unknown live session"))?;
-        session.close(true);
+        let orphaned = {
+            let session = self
+                .protocols
+                .get(id)
+                .ok_or_else(|| HostError::invalid("unknown live session"))?;
+            session.close(true);
+            session.take_orphaned_receipts()
+        };
+        if !orphaned.is_empty() {
+            self.retain_receipts(Ok(orphaned));
+        }
         Ok(())
     }
 
@@ -1512,13 +1693,28 @@ impl State {
     }
 
     fn live_observability(&self, id: &str) -> Option<Observability> {
-        self.protocols.get(id).map(ProtocolSession::observed)
+        self.protocols
+            .get(id)
+            .map(ProtocolSession::observed)
+            .or_else(|| self.final_observed.get(id).cloned())
     }
 
     fn protocol_overview(&self, id: &str) -> Option<ProtocolSessionOverview> {
         self.protocols
             .get(id)
-            .map(ProtocolSession::overview)
+            .map(|protocol| {
+                let mut overview = protocol.overview();
+                if overview.state == anulus_agent::SessionState::Exited {
+                    overview.state = anulus_agent::SessionState::Closing;
+                    overview.exit = None;
+                }
+                overview
+            })
+            .or_else(|| {
+                self.closing_rollbacks
+                    .get(id)
+                    .map(|overview| overview.protocol.clone())
+            })
             .or_else(|| {
                 self.exited
                     .get(id)

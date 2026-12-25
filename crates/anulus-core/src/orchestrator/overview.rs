@@ -114,10 +114,13 @@ impl AnulusHost {
 
     pub fn has_running_work(&self) -> bool {
         let state = self.state.lock().unwrap();
-        state
-            .protocols
-            .values()
-            .any(ProtocolSession::has_running_work)
+        !state.pending_auto_verify.is_empty()
+            || !state.pending_completions.is_empty()
+            || !state.closing_rollbacks.is_empty()
+            || state
+                .protocols
+                .values()
+                .any(ProtocolSession::has_running_work)
             || state.jobs.values().any(|job| {
                 matches!(
                     job.phase,
@@ -595,7 +598,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn structured_overview(
+    pub(super) fn structured_overview_raw(
         &self,
         id: &str,
         session: &Session,
@@ -635,6 +638,20 @@ impl State {
             waiting_reply: job.is_some_and(|job| job.phase == Phase::GapBlocked),
             protocol: protocol.overview(),
         }
+    }
+
+    pub(super) fn structured_overview(
+        &self,
+        id: &str,
+        session: &Session,
+        protocol: &ProtocolSession,
+    ) -> SessionOverview {
+        let mut overview = self.structured_overview_raw(id, session, protocol);
+        if overview.protocol.state == anulus_agent::SessionState::Exited {
+            overview.protocol.state = anulus_agent::SessionState::Closing;
+            overview.protocol.exit = None;
+        }
+        overview
     }
 
     fn overview(&self, undelivered_receipts: Vec<UndeliveredReceipt>) -> HostOverview {
@@ -770,6 +787,7 @@ impl State {
                     .map(|protocol| self.structured_overview(id, session, protocol))
             })
             .collect();
+        sessions.extend(self.closing_rollbacks.values().cloned());
         sessions.extend(self.exited.values().map(|(session, _)| session.clone()));
         let pending_dispatches = self.pending_dispatches();
         let batches = self

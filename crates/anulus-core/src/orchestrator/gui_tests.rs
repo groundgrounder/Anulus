@@ -3115,3 +3115,666 @@ general = [{{ engine = "engine-a" }}]
     assert_eq!(scans_after_reload, scans_before_reload + 2);
     assert_eq!(reads_after_reload, reads_before_reload + 1);
 }
+
+fn init_fixture_git_repo(repo: &Path) {
+    use std::process::Command;
+    fs::create_dir_all(repo).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init"]);
+    fs::write(repo.join("README.md"), "initial\n").unwrap();
+    run(&["add", "."]);
+    run(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "Init",
+    ]);
+}
+
+#[test]
+fn same_git_repo_sibling_subdirs_share_worktree_root_lock_and_reject_dot_git() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let repo = fixture.root.path().join("code/git-repo");
+    let pkg_a = repo.join("pkg-a");
+    let pkg_b = repo.join("pkg-b");
+    fs::create_dir_all(&pkg_a).unwrap();
+    fs::create_dir_all(&pkg_b).unwrap();
+    fs::write(pkg_a.join("a.txt"), "a\n").unwrap();
+    fs::write(pkg_b.join("b.txt"), "b\n").unwrap();
+    init_fixture_git_repo(&repo);
+    let repo_canonical = repo.canonicalize().unwrap();
+    let pkg_a_canonical = pkg_a.canonicalize().unwrap();
+
+    for task in ["GIT-A", "GIT-B", "GIT-RO1", "GIT-RO2", "GIT-META"] {
+        fs::write(
+            fixture.root.path().join(format!("area/prompts/{task}-v1.md")),
+            "# Brief\n\nScope: repo.\nA1: verify.\n",
+        )
+        .unwrap();
+    }
+    let parent = caller(&fixture);
+
+    // Reject `<repo>/.git` as execution_cwd.
+    let dot_git = State::call(
+        &host.state,
+        &parent,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "GIT-META",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": repo.join(".git"),
+            "access_mode": "read_only",
+            "auto_verify": false,
+        }),
+    );
+    assert_eq!(dot_git["error_code"], "ERR_DIRTY_WORKTREE", "{dot_git}");
+
+    // Write dispatch on sibling `pkg-a` acquires lock on canonical `worktree_toplevel` (`repo`),
+    // while keeping the engine's `execution_cwd` inside `pkg-a`.
+    let write_a = State::call(
+        &host.state,
+        &parent,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "GIT-A",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": pkg_a,
+            "access_mode": "write",
+            "auto_verify": false,
+        }),
+    );
+    assert_eq!(write_a["ok"], true, "{write_a}");
+    let job_a = write_a["job_id"].as_str().unwrap().to_owned();
+    let sess_a = write_a["session_id"].as_str().unwrap().to_owned();
+    host.confirm_dispatch(&job_a, true).unwrap();
+    let overview = host.overview_status().unwrap();
+    assert_eq!(overview.locks.len(), 1);
+    assert_eq!(overview.locks[0].path, repo_canonical);
+    assert_eq!(
+        overview
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_a)
+            .unwrap()
+            .cwd,
+        pkg_a_canonical
+    );
+
+    // Sibling write dispatch on `pkg-b` must be blocked by the worktree-root write lock.
+    let write_b = State::call(
+        &host.state,
+        &parent,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "GIT-B",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": pkg_b,
+            "access_mode": "write",
+            "auto_verify": false,
+        }),
+    );
+    assert_eq!(write_b["ok"], true, "{write_b}");
+    let err_b = host
+        .confirm_dispatch(write_b["job_id"].as_str().unwrap(), true)
+        .unwrap_err();
+    assert!(
+        matches!(err_b, HostError::Guardrail(ref g) if g.error_code == crate::ErrorCode::ErrWorkspaceLocked),
+        "expected ERR_WORKSPACE_LOCKED, got {err_b:?}"
+    );
+    host.confirm_dispatch(write_b["job_id"].as_str().unwrap(), false)
+        .unwrap();
+
+    // Concurrent read-only dispatch on `pkg-b` is also blocked while `pkg-a` holds the write lock.
+    let ro_1 = State::call(
+        &host.state,
+        &parent,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "GIT-RO1",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": pkg_b,
+            "access_mode": "read_only",
+            "auto_verify": false,
+        }),
+    );
+    let err_ro = host
+        .confirm_dispatch(ro_1["job_id"].as_str().unwrap(), true)
+        .unwrap_err();
+    assert!(
+        matches!(err_ro, HostError::Guardrail(ref g) if g.error_code == crate::ErrorCode::ErrWorkspaceLocked),
+        "expected ERR_WORKSPACE_LOCKED, got {err_ro:?}"
+    );
+
+    // Once writer exits and releases the lock, two read-only dispatches on `pkg-a` and `pkg-b`
+    // share the worktree-root read-only lock concurrently.
+    host.kill_session(&sess_a).unwrap();
+    wait(|| host.session_protocol(&sess_a).unwrap().state == SessionState::Exited);
+    assert!(host.overview_status().unwrap().locks.is_empty());
+
+    host.confirm_dispatch(ro_1["job_id"].as_str().unwrap(), true)
+        .unwrap();
+    let ro_2 = State::call(
+        &host.state,
+        &parent,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "GIT-RO2",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": pkg_a,
+            "access_mode": "read_only",
+            "auto_verify": false,
+        }),
+    );
+    host.confirm_dispatch(ro_2["job_id"].as_str().unwrap(), true)
+        .unwrap();
+    let locks = host.overview_status().unwrap().locks;
+    assert_eq!(locks.len(), 2);
+    assert!(locks.iter().all(|lock| lock.path == repo_canonical && lock.access_mode == AccessMode::ReadOnly));
+}
+
+#[test]
+fn orphan_gap_blocked_l3_can_be_taken_over_by_new_l2_and_handoff_survives_child_gap_blocked() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+
+    // 1. Original L2 dispatches L3 jobs J1 & J2, both enter GapBlocked, then original L2 exits.
+    for task in ["ORPHAN-1", "ORPHAN-2"] {
+        fs::write(
+            fixture.root.path().join(format!("area/prompts/{task}-v1.md")),
+            "# Brief\n\nScope: checkout.\nA1: verify.\n",
+        )
+        .unwrap();
+    }
+    let parent1 = caller(&fixture);
+    let dispatch_and_block = |task: &str, dir: &str| -> (String, String) {
+        let resp = State::call(
+            &host.state,
+            &parent1,
+            Tool::AnulusDispatch,
+            json!({
+                "role": "L3",
+                "task_id": task,
+                "brief_version": "v1",
+                "tier": "standard",
+                "execution_cwd": fixture.root.path().join("code").join(dir),
+                "auto_verify": false,
+            }),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let job_id = resp["job_id"].as_str().unwrap().to_owned();
+        let sess_id = resp["session_id"].as_str().unwrap().to_owned();
+        host.confirm_dispatch(&job_id, true).unwrap();
+        let blocked = State::call(
+            &host.state,
+            &Identity {
+                session_id: sess_id.clone(),
+                role: Role::L3,
+                workspace: "area/code".into(),
+            },
+            Tool::AnulusReportOutcome,
+            json!({
+                "job_id": job_id,
+                "status": "gap_blocked",
+                "reason_code": "spec_gap",
+                "summary": "Waiting for clarification",
+            }),
+        );
+        assert_eq!(blocked["ok"], true, "{blocked}");
+        (job_id, sess_id)
+    };
+    let (job1, sess1) = dispatch_and_block("ORPHAN-1", "one");
+    let (job2, sess2) = dispatch_and_block("ORPHAN-2", "two");
+
+    // Close original L2 session.
+    host.kill_session(&fixture.parent).unwrap();
+    wait(|| host.session_protocol(&fixture.parent).unwrap().state == SessionState::Exited);
+
+    // Open a successor L2_INTERACTIVE in the same workspace and take over both orphan jobs.
+    let parent2_id = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait(|| host.session_protocol(&parent2_id).unwrap().state == SessionState::Ready);
+    let parent2 = Identity {
+        session_id: parent2_id.clone(),
+        role: Role::L2Interactive,
+        workspace: "area".into(),
+    };
+
+    // Resume takeover transfers caller_session to parent2 and transitions job1 back to Running.
+    let resumed = State::call(
+        &host.state,
+        &parent2,
+        Tool::AnulusReply,
+        json!({
+            "job_id": job1,
+            "action": "resume",
+            "message": "Takeover clarification",
+        }),
+    );
+    assert_eq!(resumed["ok"], true, "{resumed}");
+    assert_eq!(resumed["status"], "running");
+    {
+        let state = host.state.lock().unwrap();
+        assert_eq!(state.jobs[&job1].caller_session, parent2_id);
+        assert_eq!(state.jobs[&job1].phase, Phase::Running);
+    }
+
+    // Abort takeover aborts job2 and releases its checkout lock once child exits.
+    let aborted = State::call(
+        &host.state,
+        &parent2,
+        Tool::AnulusReply,
+        json!({
+            "job_id": job2,
+            "action": "abort",
+            "message": "Abort orphan job",
+        }),
+    );
+    assert_eq!(aborted["ok"], true, "{aborted}");
+    assert_eq!(aborted["status"], "aborted");
+    wait(|| host.session_protocol(&sess2).unwrap().state == SessionState::Exited);
+    assert!(
+        !host
+            .overview_status()
+            .unwrap()
+            .locks
+            .iter()
+            .any(|lock| lock.job_id == job2)
+    );
+
+    // Clean up job1.
+    host.kill_session(&sess1).unwrap();
+    wait(|| host.session_protocol(&sess1).unwrap().state == SessionState::Exited);
+
+    // 2. L2_HANDOFF waiting on a child L3 that enters GapBlocked is NOT falsely killed during tick.
+    let handoff_session = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait(|| host.session_protocol(&handoff_session).unwrap().state == SessionState::Ready);
+    {
+        let mut state = host.state.lock().unwrap();
+        let paths = state
+            .config
+            .resolve_task_paths("area", "HO-GAP", BriefVersion::FIRST)
+            .unwrap();
+        let stack = crate::routing::select_l3_candidate(&state.config, "general", None, None)
+            .unwrap();
+        state.jobs.insert(
+            "job_ho".into(),
+            Job {
+                id: "job_ho".into(),
+                session_id: handoff_session.clone(),
+                caller_session: parent2_id.clone(),
+                workspace: "area".into(),
+                target: "area".into(),
+                role: Role::L2Handoff,
+                task: "HO-GAP".into(),
+                version: BriefVersion::FIRST,
+                tier: Tier::Standard,
+                kind: DispatchKind::Initial,
+                access: AccessMode::Write,
+                cwd: fixture.root.path().join("area"),
+                lock_path: fixture.root.path().join("area"),
+                paths: paths.clone(),
+                chain: vec!["area".into()],
+                stack: stack.clone(),
+                profile: "general".into(),
+                proxy: ProxyOverride::FollowRules,
+                batch: None,
+                parent: None,
+                auto_verify: false,
+                verify_profile: None,
+                phase: Phase::Running,
+                started: Some(Instant::now()),
+                summary: None,
+                result: None,
+                gap_replies: 0,
+                gap_notified_turn: None,
+                startup_retries: 0,
+                handoff: None,
+                created_worktree: None,
+                worktree_branch: None,
+                read_only_snapshot: None,
+            },
+        );
+        state.jobs.insert(
+            "job_child_gap".into(),
+            Job {
+                id: "job_child_gap".into(),
+                session_id: "sess_child_gap".into(),
+                caller_session: handoff_session.clone(),
+                workspace: "area".into(),
+                target: "area/code".into(),
+                role: Role::L3,
+                task: "CHILD-GAP".into(),
+                version: BriefVersion::FIRST,
+                tier: Tier::Standard,
+                kind: DispatchKind::Initial,
+                access: AccessMode::Write,
+                cwd: fixture.root.path().join("code/one"),
+                lock_path: fixture.root.path().join("code/one"),
+                paths,
+                chain: vec!["area".into(), "area/code".into()],
+                stack,
+                profile: "general".into(),
+                proxy: ProxyOverride::FollowRules,
+                batch: None,
+                parent: None,
+                auto_verify: false,
+                verify_profile: None,
+                phase: Phase::GapBlocked,
+                started: Some(Instant::now()),
+                summary: None,
+                result: None,
+                gap_replies: 0,
+                gap_notified_turn: None,
+                startup_retries: 0,
+                handoff: None,
+                created_worktree: None,
+                worktree_branch: None,
+                read_only_snapshot: None,
+            },
+        );
+        state
+            .waiting_handoff_turns
+            .insert("job_ho".into(), structured::SessionFeedback::default());
+        state.tick();
+        state.tick();
+        assert_eq!(state.jobs["job_ho"].phase, Phase::Running);
+        assert_eq!(state.jobs["job_child_gap"].phase, Phase::GapBlocked);
+        assert!(state.waiting_handoff_turns.contains_key("job_ho"));
+    }
+}
+
+#[test]
+fn busy_session_close_full_inbox_and_host_drop_preserve_receipts_and_pending_outcomes() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let data_dir = fixture.root.path().join("history");
+
+    // 1. Closing a busy L2 session with a queued TurnOrigin::Receipt persists the receipt.
+    host.submit_turn(&fixture.parent, "hold".into()).unwrap();
+    wait(|| {
+        host.session_protocol(&fixture.parent)
+            .unwrap()
+            .active_turn
+            .is_some()
+    });
+    fs::write(
+        fixture.root.path().join("area/prompts/REC1-v1.md"),
+        "# Brief\n\nScope: checkout.\nA1: ok.\n",
+    )
+    .unwrap();
+    let parent1 = caller(&fixture);
+    let d1 = State::call(
+        &host.state,
+        &parent1,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "REC1",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.root.path().join("code/one"),
+            "auto_verify": false,
+        }),
+    );
+    let job1 = d1["job_id"].as_str().unwrap().to_owned();
+    let sess1 = d1["session_id"].as_str().unwrap().to_owned();
+    host.confirm_dispatch(&job1, true).unwrap();
+    let report1 = fixture.root.path().join("area/reports/REC1-v1.md");
+    fs::write(&report1, "# Report\n\nA1: ok.\n").unwrap();
+    let out1 = State::call(
+        &host.state,
+        &Identity {
+            session_id: sess1.clone(),
+            role: Role::L3,
+            workspace: "area/code".into(),
+        },
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job1,
+            "status": "delivered",
+            "reason_code": "ok",
+            "artifact_version": "rec1-v1",
+            "summary": "Delivered while caller busy",
+        }),
+    );
+    assert_eq!(out1["ok"], true, "{out1}");
+    wait(|| {
+        host.session_protocol(&fixture.parent)
+            .unwrap()
+            .pending_inbox_count
+            == 1
+    });
+    // Close the busy parent BEFORE it can consume the queued receipt.
+    host.kill_session(&fixture.parent).unwrap();
+    wait(|| host.session_protocol(&fixture.parent).unwrap().state == SessionState::Exited);
+    let receipts = host.overview_status().unwrap().undelivered_receipts;
+    assert!(
+        receipts.iter().any(|r| r.job_id == job1),
+        "queued receipt lost on busy session close: {receipts:?}"
+    );
+    assert!(data_dir.join("undelivered_receipts.json").is_file());
+
+    // 2. Full inbox on an active L2 session also persists TurnOrigin::Receipt without dropping it.
+    let parent2_id = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait(|| host.session_protocol(&parent2_id).unwrap().state == SessionState::Ready);
+    host.submit_turn(&parent2_id, "hold".into()).unwrap();
+    wait(|| {
+        host.session_protocol(&parent2_id)
+            .unwrap()
+            .active_turn
+            .is_some()
+    });
+    let mut queued = 0;
+    while host
+        .submit_turn(&parent2_id, format!("fill {queued}"))
+        .is_ok()
+    {
+        queued += 1;
+    }
+    assert!(queued >= 256);
+    fs::write(
+        fixture.root.path().join("area/prompts/REC2-v1.md"),
+        "# Brief\n\nScope: checkout.\nA1: ok.\n",
+    )
+    .unwrap();
+    let parent2 = Identity {
+        session_id: parent2_id.clone(),
+        role: Role::L2Interactive,
+        workspace: "area".into(),
+    };
+    let d2 = State::call(
+        &host.state,
+        &parent2,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "REC2",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.root.path().join("code/two"),
+            "auto_verify": false,
+        }),
+    );
+    let job2 = d2["job_id"].as_str().unwrap().to_owned();
+    let sess2 = d2["session_id"].as_str().unwrap().to_owned();
+    host.confirm_dispatch(&job2, true).unwrap();
+    let report2 = fixture.root.path().join("area/reports/REC2-v1.md");
+    fs::write(&report2, "# Report\n\nA1: ok.\n").unwrap();
+    let out2 = State::call(
+        &host.state,
+        &Identity {
+            session_id: sess2.clone(),
+            role: Role::L3,
+            workspace: "area/code".into(),
+        },
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job2,
+            "status": "delivered",
+            "reason_code": "ok",
+            "artifact_version": "rec2-v1",
+            "summary": "Delivered while caller inbox full",
+        }),
+    );
+    assert_eq!(out2["ok"], true, "{out2}");
+    wait(|| {
+        host.overview_status()
+            .unwrap()
+            .undelivered_receipts
+            .iter()
+            .any(|r| r.job_id == job2)
+    });
+
+    // 3. AnulusHost::drop commits residual pending_outcomes and flushes ReceiptStore.
+    fs::write(
+        fixture.root.path().join("area/prompts/REC3-v1.md"),
+        "# Brief\n\nScope: checkout.\nA1: ok.\n",
+    )
+    .unwrap();
+    let d3 = State::call(
+        &host.state,
+        &parent2,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "REC3",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": fixture.root.path().join("code/one"),
+            "auto_verify": false,
+        }),
+    );
+    let job3 = d3["job_id"].as_str().unwrap().to_owned();
+    let sess3 = d3["session_id"].as_str().unwrap().to_owned();
+    host.confirm_dispatch(&job3, true).unwrap();
+    wait(|| {
+        host.session_protocol(&sess3)
+            .unwrap()
+            .active_turn
+            .is_some()
+    });
+    let report3 = fixture.root.path().join("area/reports/REC3-v1.md");
+    fs::write(&report3, "# Report\n\nA1: ok.\n").unwrap();
+    // Submit outcome while sess3's turn is still active -> enters pending_outcomes.
+    let out3 = State::call(
+        &host.state,
+        &Identity {
+            session_id: sess3,
+            role: Role::L3,
+            workspace: "area/code".into(),
+        },
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job3,
+            "status": "delivered",
+            "reason_code": "ok",
+            "artifact_version": "rec3-v1",
+            "summary": "Committed on host drop",
+        }),
+    );
+    assert_eq!(out3["ok"], true, "{out3}");
+    assert!(host.state.lock().unwrap().pending_outcomes.contains_key(&job3));
+    let root_path = fixture.root.path().to_path_buf();
+    let _keep_dir = fixture.root;
+    drop(fixture.host);
+
+    // Ledger and undelivered_receipts.json must both contain the dropped pending_outcome!
+    let ledger = fs::read_to_string(root_path.join("area/runs/sample.jsonl")).unwrap();
+    assert!(
+        ledger.contains(&job3) && ledger.contains("Committed on host drop"),
+        "pending_outcome missing from ledger after drop: {ledger}"
+    );
+    let receipts_json =
+        fs::read_to_string(root_path.join("history/undelivered_receipts.json")).unwrap();
+    assert!(
+        receipts_json.contains(&job3),
+        "pending_outcome receipt missing after drop: {receipts_json}"
+    );
+}
+
+#[test]
+fn read_only_unexpected_exit_after_mutation_records_scope_conflict() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let repo = fixture.root.path().join("code/ro-repo");
+    init_fixture_git_repo(&repo);
+    fs::write(
+        fixture.root.path().join("area/prompts/ROEXIT-v1.md"),
+        "# Brief\n\nScope: repo.\nA1: verify.\n",
+    )
+    .unwrap();
+    let parent = caller(&fixture);
+    let dispatched = State::call(
+        &host.state,
+        &parent,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "ROEXIT",
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": repo,
+            "access_mode": "read_only",
+            "auto_verify": false,
+        }),
+    );
+    assert_eq!(dispatched["ok"], true, "{dispatched}");
+    let job_id = dispatched["job_id"].as_str().unwrap().to_owned();
+    let sess_id = dispatched["session_id"].as_str().unwrap().to_owned();
+    host.confirm_dispatch(&job_id, true).unwrap();
+    wait(|| host.session_protocol(&sess_id).unwrap().active_turn.is_some());
+
+    // Mutate tracked file inside the read-only Git repo, then terminate the session without an outcome.
+    fs::write(repo.join("README.md"), "mutated by read-only session\n").unwrap();
+    host.kill_session(&sess_id).unwrap();
+    wait(|| host.session_protocol(&sess_id).unwrap().state == SessionState::Exited);
+
+    let events = host.state.lock().unwrap().read_events(Some("area")).unwrap();
+    let failed = events
+        .iter()
+        .find(|row| {
+            row.event.job_id.as_deref() == Some(job_id.as_str())
+                && row.event.event == EventKind::Failed
+        })
+        .expect("failed event recorded on unexpected exit");
+    assert_eq!(failed.event.reason_code, Some(ReasonCode::ScopeConflict));
+    assert!(
+        failed
+            .event
+            .summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("read-only Git worktree changed")
+    );
+}

@@ -86,7 +86,8 @@ impl State {
             tier: Tier::Standard,
             kind: DispatchKind::Initial,
             access: AccessMode::Write,
-            cwd: target_ws.path,
+            cwd: target_ws.path.clone(),
+            lock_path: target_ws.path,
             paths,
             chain,
             stack,
@@ -101,6 +102,7 @@ impl State {
             summary: request.summary,
             result: None,
             gap_replies: 0,
+            gap_notified_turn: None,
             startup_retries: 0,
             handoff: Some(HandoffMeta {
                 origin,

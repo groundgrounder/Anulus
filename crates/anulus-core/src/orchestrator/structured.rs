@@ -117,6 +117,7 @@ struct QueuedTurn {
     text: String,
     extra_context: Option<String>,
     origin: TurnOrigin,
+    receipts: Vec<UndeliveredReceipt>,
 }
 
 pub(super) struct ProtocolLaunch {
@@ -545,6 +546,7 @@ pub(super) struct ProtocolSession {
     view: Arc<Mutex<SessionView>>,
     control: Sender<Control>,
     worker: JoinHandle<()>,
+    finished: Arc<AtomicBool>,
     started: bool,
 }
 
@@ -575,6 +577,7 @@ struct SessionView {
     approvals: BTreeSet<ApprovalId>,
     user_inputs: BTreeMap<UserInputId, PendingUserInput>,
     inbox: VecDeque<QueuedTurn>,
+    orphaned_receipts: Vec<UndeliveredReceipt>,
     next_queued_id: u64,
     permission_mode: PermissionMode,
     access_mode: AccessMode,
@@ -615,6 +618,7 @@ impl Default for SessionView {
             approvals: BTreeSet::new(),
             user_inputs: BTreeMap::new(),
             inbox: VecDeque::new(),
+            orphaned_receipts: Vec::new(),
             next_queued_id: 1,
             permission_mode: PermissionMode::Interactive,
             access_mode: AccessMode::Write,
@@ -949,15 +953,16 @@ impl SessionView {
     }
 
     fn clear_inbox(&mut self) {
-        if self
-            .inbox
-            .iter()
-            .any(|item| item.origin == TurnOrigin::User)
-        {
-            self.inbox.clear();
+        let mut had_user = false;
+        while let Some(item) = self.inbox.pop_front() {
+            if item.origin == TurnOrigin::User {
+                had_user = true;
+            } else if item.origin == TurnOrigin::Receipt && !item.receipts.is_empty() {
+                self.orphaned_receipts.extend(item.receipts);
+            }
+        }
+        if had_user {
             self.queue_updated();
-        } else {
-            self.inbox.clear();
         }
     }
 
@@ -1182,13 +1187,34 @@ impl HistorySession {
 }
 
 impl ProtocolSession {
+    #[cfg(test)]
     pub fn spawn(
+        runtime: Arc<AgentRuntime>,
+        launch: ProtocolLaunch,
+        history: Option<HistorySession>,
+        catalog: Option<CatalogRecorder>,
+        interactive: Option<InteractiveTurnRecorder>,
+        output_filter: Arc<RuntimeOutputFilter>,
+    ) -> Result<Self> {
+        Self::spawn_with_wake(
+            runtime,
+            launch,
+            history,
+            catalog,
+            interactive,
+            output_filter,
+            None,
+        )
+    }
+
+    pub fn spawn_with_wake(
         runtime: Arc<AgentRuntime>,
         mut launch: ProtocolLaunch,
         history: Option<HistorySession>,
         catalog: Option<CatalogRecorder>,
         interactive: Option<InteractiveTurnRecorder>,
         output_filter: Arc<RuntimeOutputFilter>,
+        wake_supervisor: Option<Arc<Mutex<Option<thread::Thread>>>>,
     ) -> Result<Self> {
         let permission_mode = launch.config.permission_mode;
         let access_mode = match launch.config.access_scope {
@@ -1206,6 +1232,7 @@ impl ProtocolSession {
                 text,
                 extra_context: None,
                 origin: TurnOrigin::Dispatch,
+                receipts: Vec::new(),
             })
             .collect();
         let view = Arc::new(Mutex::new(SessionView {
@@ -1219,12 +1246,23 @@ impl ProtocolSession {
             ..SessionView::default()
         }));
         let shared = view.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_signal = finished.clone();
         let kind = launch.kind;
         let (control, commands) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("anulus-protocol".into())
             .spawn(move || {
+                let notify_finished = || {
+                    finished_signal.store(true, Ordering::Release);
+                    if let Some(wake) = &wake_supervisor
+                        && let Some(thread) = wake.lock().unwrap().as_ref()
+                    {
+                        thread.unpark();
+                    }
+                };
                 if !matches!(commands.recv(), Ok(Control::Start)) {
+                    notify_finished();
                     return;
                 }
                 let paths = match launch.prepare() {
@@ -1235,6 +1273,7 @@ impl ProtocolSession {
                             history.as_ref(),
                             RuntimeError::new(ErrorCode::InvalidConfig, "session_environment"),
                         );
+                        notify_finished();
                         return;
                     }
                 };
@@ -1250,6 +1289,7 @@ impl ProtocolSession {
                     Err(error) => fail_start(&shared, history.as_ref(), error),
                 }
                 drop(paths);
+                notify_finished();
             })
             .map_err(HostError::operation)?;
         Ok(Self {
@@ -1257,6 +1297,7 @@ impl ProtocolSession {
             view,
             control,
             worker,
+            finished,
             started: false,
         })
     }
@@ -1268,8 +1309,17 @@ impl ProtocolSession {
         }
     }
 
+    #[cfg(test)]
     pub fn enqueue(&self, text: String, origin: TurnOrigin) -> Result<()> {
         self.enqueue_after(text, origin, None, || Ok(()))
+    }
+
+    pub fn enqueue_receipts(
+        &self,
+        text: String,
+        receipts: Vec<UndeliveredReceipt>,
+    ) -> Result<()> {
+        self.enqueue_with_receipts(text, TurnOrigin::Receipt, None, receipts, || Ok(()))
     }
 
     pub fn enqueue_after(
@@ -1277,6 +1327,17 @@ impl ProtocolSession {
         text: String,
         origin: TurnOrigin,
         extra_context: Option<String>,
+        before_enqueue: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.enqueue_with_receipts(text, origin, extra_context, Vec::new(), before_enqueue)
+    }
+
+    fn enqueue_with_receipts(
+        &self,
+        text: String,
+        origin: TurnOrigin,
+        extra_context: Option<String>,
+        receipts: Vec<UndeliveredReceipt>,
         before_enqueue: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut view = self.view.lock().unwrap();
@@ -1292,11 +1353,16 @@ impl ProtocolSession {
             text,
             extra_context,
             origin,
+            receipts,
         });
         if origin == TurnOrigin::User {
             view.queue_updated();
         }
         Ok(())
+    }
+
+    pub fn take_orphaned_receipts(&self) -> Vec<UndeliveredReceipt> {
+        std::mem::take(&mut self.view.lock().unwrap().orphaned_receipts)
     }
 
     pub fn cancel_queued_turn(&self, id: u64) -> Option<String> {
@@ -1417,6 +1483,21 @@ impl ProtocolSession {
         view.state == SessionState::Ready && !view.active && view.inbox.is_empty() && !view.closing
     }
 
+    pub fn has_pending_inbox(&self) -> bool {
+        !self.view.lock().unwrap().inbox.is_empty()
+    }
+
+    pub fn completed_turns(&self) -> u64 {
+        self.view.lock().unwrap().completed_turns
+    }
+
+    pub fn next_queued_turn_floor(&self) -> u64 {
+        let view = self.view.lock().unwrap();
+        view.completed_turns
+            .saturating_add(u64::from(view.active))
+            .saturating_add(view.inbox.len() as u64)
+    }
+
     pub fn unreported_turn(&self) -> Option<(TurnStatus, SessionFeedback)> {
         let mut view = self.view.lock().unwrap();
         if view.completed_turns <= view.last_handled_turn
@@ -1509,12 +1590,23 @@ impl ProtocolSession {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.worker.is_finished()
+        self.finished.load(Ordering::Acquire) || self.worker.is_finished()
     }
 
-    pub fn join(self) -> Vec<HostSessionEvent> {
+    pub fn join_with_final_state(
+        self,
+    ) -> (Vec<HostSessionEvent>, Observability, Vec<UndeliveredReceipt>) {
         let _ = self.worker.join();
-        self.view.lock().unwrap().history.iter().cloned().collect()
+        let mut view = self.view.lock().unwrap();
+        let history = view.history.iter().cloned().collect();
+        let observed = view.observed.clone();
+        let orphaned = std::mem::take(&mut view.orphaned_receipts);
+        (history, observed, orphaned)
+    }
+
+    #[cfg(test)]
+    pub fn join(self) -> Vec<HostSessionEvent> {
+        self.join_with_final_state().0
     }
 }
 
@@ -1655,199 +1747,273 @@ fn drain_handle_events(
                 return true;
             }
         };
-        if let AgentEvent::Exited(exit) = event {
-            session_exit(view, history, exit);
+        if handle_agent_event(
+            event,
+            handle,
+            view,
+            history,
+            catalog,
+            interactive,
+            active,
+            usage,
+        ) {
             return true;
         }
-        let event = match event {
-            AgentEvent::TextDelta { turn, item, text } => {
-                view.lock().unwrap().delta(false, turn, item, text);
-                continue;
-            }
-            AgentEvent::ThoughtDelta { turn, item, text } => {
-                view.lock().unwrap().delta(true, turn, item, text);
-                continue;
-            }
-            event => event,
-        };
-        let mut event = HostSessionEvent::Agent(event);
-        let history_event = view.lock().unwrap().redact(event.clone());
-        record_history(view, history, &history_event);
-        let view_mutex = view;
-        let mut view = view_mutex.lock().unwrap();
-        let mut catalog_update: Option<(SessionControls, Arc<RuntimeOutputFilter>)> = None;
-        let mut interactive_event = None;
-        let mut finished_turn: Option<TurnStatus> = None;
-        if let HostSessionEvent::Agent(event) = &mut event {
-            match event {
-                AgentEvent::Ready {
-                    identity,
-                    capabilities,
-                } => {
-                    view.ever_ready = true;
-                    view.capabilities = Some(capabilities.clone());
-                    view.observed.engine_session_id = Some(identity.engine_session_id.0.clone());
-                    view.observed.model = identity
-                        .model
-                        .session_confirmed
-                        .as_ref()
-                        .map(|model| model.0.clone());
-                    view.session_confirmed_model = view.observed.model.clone();
-                    view.controls = handle.controls();
-                    if catalog.is_some() && !view.controls.models.is_empty() {
-                        catalog_update = Some((view.controls.clone(), view.output_filter.clone()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_agent_event(
+    event: AgentEvent,
+    handle: &SessionHandle,
+    view: &Mutex<SessionView>,
+    history: Option<&HistorySession>,
+    catalog: Option<&CatalogRecorder>,
+    interactive: Option<&InteractiveTurnRecorder>,
+    active: &mut Option<ActiveTurn>,
+    usage: &mut UsageAccumulator,
+) -> bool {
+    if let AgentEvent::Exited(exit) = event {
+        session_exit(view, history, exit);
+        return true;
+    }
+    let event = match event {
+        AgentEvent::TextDelta { turn, item, text } => {
+            view.lock().unwrap().delta(false, turn, item, text);
+            return false;
+        }
+        AgentEvent::ThoughtDelta { turn, item, text } => {
+            view.lock().unwrap().delta(true, turn, item, text);
+            return false;
+        }
+        event => event,
+    };
+    let mut event = HostSessionEvent::Agent(event);
+    let history_event = view.lock().unwrap().redact(event.clone());
+    record_history(view, history, &history_event);
+    let view_mutex = view;
+    let mut view = view_mutex.lock().unwrap();
+    let mut catalog_update: Option<(SessionControls, Arc<RuntimeOutputFilter>)> = None;
+    let mut interactive_event = None;
+    let mut finished_turn: Option<TurnStatus> = None;
+    if let HostSessionEvent::Agent(event) = &mut event {
+        match event {
+            AgentEvent::Ready {
+                identity,
+                capabilities,
+            } => {
+                view.ever_ready = true;
+                view.capabilities = Some(capabilities.clone());
+                view.observed.engine_session_id = Some(identity.engine_session_id.0.clone());
+                view.observed.model = identity
+                    .model
+                    .session_confirmed
+                    .as_ref()
+                    .map(|model| model.0.clone());
+                view.session_confirmed_model = view.observed.model.clone();
+                view.controls = handle.controls();
+                if catalog.is_some() && !view.controls.models.is_empty() {
+                    catalog_update = Some((view.controls.clone(), view.output_filter.clone()));
+                }
+                let mut replay = handle.replayed_entries();
+                for entry in &mut replay {
+                    view.output_filter.scrub(&mut entry.id);
+                    for text in [
+                        &mut entry.text,
+                        &mut entry.tool_kind,
+                        &mut entry.title,
+                        &mut entry.status,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .chain(&mut entry.content)
+                    {
+                        view.output_filter.scrub(text);
                     }
-                    let mut replay = handle.replayed_entries();
-                    for entry in &mut replay {
-                        view.output_filter.scrub(&mut entry.id);
+                    if let Some(info) = &mut entry.subagent {
+                        view.output_filter.scrub(&mut info.action);
                         for text in [
-                            &mut entry.text,
-                            &mut entry.tool_kind,
-                            &mut entry.title,
-                            &mut entry.status,
+                            &mut info.role,
+                            &mut info.agent_type,
+                            &mut info.agent_id,
+                            &mut info.prompt,
+                            &mut info.agent_status,
                         ]
                         .into_iter()
                         .flatten()
-                        .chain(&mut entry.content)
                         {
                             view.output_filter.scrub(text);
                         }
-                        if let Some(info) = &mut entry.subagent {
-                            view.output_filter.scrub(&mut info.action);
-                            for text in [
-                                &mut info.role,
-                                &mut info.agent_type,
-                                &mut info.agent_id,
-                                &mut info.prompt,
-                                &mut info.agent_status,
-                            ]
-                            .into_iter()
-                            .flatten()
-                            {
-                                view.output_filter.scrub(text);
-                            }
-                        }
-                    }
-                    view.replay = replay;
-                }
-                AgentEvent::ControlsUpdated(controls) => {
-                    if handle
-                        .confirmed_identity()
-                        .is_some_and(|identity| identity.adapter == Adapter::Acp)
-                    {
-                        if view.session_confirmed_model != controls.current_model_id {
-                            view.observed.model.clone_from(&controls.current_model_id);
-                        }
-                        view.session_confirmed_model
-                            .clone_from(&controls.current_model_id);
-                    }
-                    view.controls.clone_from(controls);
-                    if catalog.is_some() && !controls.models.is_empty() {
-                        catalog_update = Some((controls.clone(), view.output_filter.clone()));
                     }
                 }
-                AgentEvent::ApprovalRequested(request) => {
-                    view.approvals.insert(request.id);
+                view.replay = replay;
+            }
+            AgentEvent::ControlsUpdated(controls) => {
+                if handle
+                    .confirmed_identity()
+                    .is_some_and(|identity| identity.adapter == Adapter::Acp)
+                {
+                    if view.session_confirmed_model != controls.current_model_id {
+                        view.observed.model.clone_from(&controls.current_model_id);
+                    }
+                    view.session_confirmed_model
+                        .clone_from(&controls.current_model_id);
                 }
-                AgentEvent::ApprovalResolved { id, .. } => {
-                    view.approvals.remove(id);
+                view.controls.clone_from(controls);
+                if catalog.is_some() && !controls.models.is_empty() {
+                    catalog_update = Some((controls.clone(), view.output_filter.clone()));
                 }
-                AgentEvent::UserInputRequested(request) => {
-                    let pending = view.present_user_input(request.clone());
-                    request.clone_from(&pending.request);
-                    view.user_inputs.insert(request.id, pending);
-                    if !view.closing {
-                        view.state = SessionState::AwaitingApproval;
+            }
+            AgentEvent::ApprovalRequested(request) => {
+                view.approvals.insert(request.id);
+            }
+            AgentEvent::ApprovalResolved { id, .. } => {
+                view.approvals.remove(id);
+            }
+            AgentEvent::UserInputRequested(request) => {
+                let pending = view.present_user_input(request.clone());
+                request.clone_from(&pending.request);
+                view.user_inputs.insert(request.id, pending);
+                if !view.closing {
+                    view.state = SessionState::AwaitingApproval;
+                }
+            }
+            AgentEvent::UserInputResolved { id, .. } => {
+                view.user_inputs.remove(id);
+                if view.state == SessionState::AwaitingApproval
+                    && view.user_inputs.is_empty()
+                    && view.approvals.is_empty()
+                {
+                    view.state = SessionState::Running;
+                }
+            }
+            AgentEvent::UsageUpdated {
+                turn,
+                usage: update,
+            } => {
+                usage.update(*turn, update.clone());
+                view.observed.usage = usage.total();
+                if let Some(active) = active.as_mut()
+                    && let Some(accounting) = active.accounting.as_mut()
+                {
+                    if turn.is_none() {
+                        // An idle update can already be queued when submit returns.
+                        accounting.baseline = view.observed.usage.clone().unwrap_or_default();
+                    } else if *turn == Some(active.id) {
+                        accounting.reported_cache_read |= update.cache_read.is_some();
                     }
                 }
-                AgentEvent::UserInputResolved { id, .. } => {
-                    view.user_inputs.remove(id);
-                    if view.state == SessionState::AwaitingApproval
-                        && view.user_inputs.is_empty()
-                        && view.approvals.is_empty()
-                    {
-                        view.state = SessionState::Running;
-                    }
+            }
+            AgentEvent::TurnStarted { .. } => {
+                view.last_turn_text.clear();
+                view.last_turn_error = None;
+            }
+            AgentEvent::TurnFinished {
+                turn,
+                status,
+                usage: update,
+                resolved_model,
+            } => {
+                view.flush_delta();
+                let finished = active.take();
+                if let Some(model) = resolved_model {
+                    view.observed.model = Some(model.0.clone());
                 }
-                AgentEvent::UsageUpdated {
-                    turn,
-                    usage: update,
-                } => {
-                    usage.update(*turn, update.clone());
+                if let Some(update) = update {
+                    usage.update(Some(*turn), update.clone());
                     view.observed.usage = usage.total();
-                    if let Some(active) = active.as_mut()
-                        && let Some(accounting) = active.accounting.as_mut()
-                    {
-                        if turn.is_none() {
-                            // An idle update can already be queued when submit returns.
-                            accounting.baseline = view.observed.usage.clone().unwrap_or_default();
-                        } else if *turn == Some(active.id) {
-                            accounting.reported_cache_read |= update.cache_read.is_some();
-                        }
+                }
+                if let Some(recorder) = interactive
+                    && let Some(finished) = finished.filter(|active| active.id == *turn)
+                    && let Some(mut accounting) = finished.accounting
+                    && let Some(after) = &view.observed.usage
+                {
+                    accounting.reported_cache_read |= update
+                        .as_ref()
+                        .is_some_and(|update| update.cache_read.is_some());
+                    if let Some(delta) = accounting.delta(after) {
+                        interactive_event =
+                            recorder.event(&view, delta, accounting.started.elapsed());
                     }
                 }
-                AgentEvent::TurnStarted { .. } => {
-                    view.last_turn_text.clear();
-                    view.last_turn_error = None;
-                }
-                AgentEvent::TurnFinished {
-                    turn,
-                    status,
-                    usage: update,
-                    resolved_model,
-                } => {
-                    view.flush_delta();
-                    let finished = active.take();
-                    if let Some(model) = resolved_model {
-                        view.observed.model = Some(model.0.clone());
-                    }
-                    if let Some(update) = update {
-                        usage.update(Some(*turn), update.clone());
-                        view.observed.usage = usage.total();
-                    }
-                    if let Some(recorder) = interactive
-                        && let Some(finished) = finished.filter(|active| active.id == *turn)
-                        && let Some(mut accounting) = finished.accounting
-                        && let Some(after) = &view.observed.usage
-                    {
-                        accounting.reported_cache_read |= update
-                            .as_ref()
-                            .is_some_and(|update| update.cache_read.is_some());
-                        if let Some(delta) = accounting.delta(after) {
-                            interactive_event =
-                                recorder.event(&view, delta, accounting.started.elapsed());
-                        }
-                    }
-                    finished_turn = Some(*status);
-                }
-                _ => {}
+                finished_turn = Some(*status);
             }
+            _ => {}
         }
-        if let (Some(recorder), Some((controls, filter))) = (catalog, catalog_update) {
-            drop(view);
-            let _ = recorder
-                .store
-                .record_if_changed(&recorder.engine, &controls, &filter);
-            view = view_mutex.lock().unwrap();
-        }
-        if let (Some(recorder), Some(event)) = (interactive, interactive_event) {
-            drop(view);
-            recorder.append(&event);
-            view = view_mutex.lock().unwrap();
-        }
-        if let Some(status) = finished_turn {
-            // Publish Ready only after the interactive turn is durably appended
-            // and its ledger cache entry is invalidated.
-            view.completed_turns = view.completed_turns.saturating_add(1);
-            view.last_turn_status = Some(status);
-            if !view.closing {
-                view.state = handle.state();
-            }
-            view.active = false;
-            view.active_turn = None;
-        }
-        view.publish(event);
     }
+    if let (Some(recorder), Some((controls, filter))) = (catalog, catalog_update) {
+        drop(view);
+        let _ = recorder
+            .store
+            .record_if_changed(&recorder.engine, &controls, &filter);
+        view = view_mutex.lock().unwrap();
+    }
+    if let (Some(recorder), Some(event)) = (interactive, interactive_event) {
+        drop(view);
+        recorder.append(&event);
+        view = view_mutex.lock().unwrap();
+    }
+    if let Some(status) = finished_turn {
+        // Publish Ready only after the interactive turn is durably appended
+        // and its ledger cache entry is invalidated.
+        view.completed_turns = view.completed_turns.saturating_add(1);
+        view.last_turn_status = Some(status);
+        if !view.closing {
+            view.state = handle.state();
+        }
+        view.active = false;
+        view.active_turn = None;
+    }
+    view.publish(event);
+    false
+}
+
+/// Request a non-blocking shutdown on `handle`, drain its bounded event channel until `Exited` or
+/// `Disconnected` so the worker thread cannot stall emitting terminal events, then join it.
+fn close_and_drain(
+    handle: &SessionHandle,
+    view: &Mutex<SessionView>,
+    history: Option<&HistorySession>,
+    catalog: Option<&CatalogRecorder>,
+    interactive: Option<&InteractiveTurnRecorder>,
+    active: &mut Option<ActiveTurn>,
+    usage: &mut UsageAccumulator,
+) {
+    handle.close_request()();
+    loop {
+        if drain_handle_events(handle, view, history, catalog, interactive, active, usage) {
+            break;
+        }
+        match handle.events().recv_timeout(WORKER_POLL) {
+            Ok(event) => {
+                if handle_agent_event(
+                    event,
+                    handle,
+                    view,
+                    history,
+                    catalog,
+                    interactive,
+                    active,
+                    usage,
+                ) {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                session_exit(
+                    view,
+                    history,
+                    ExitOutcome {
+                        requested: true,
+                        ..ExitOutcome::default()
+                    },
+                );
+                break;
+            }
+        }
+    }
+    let _ = handle.close();
 }
 
 fn run_session(
@@ -1861,7 +2027,6 @@ fn run_session(
     let mut active = None;
     let mut usage = UsageAccumulator::default();
     let mut command = None;
-    let mut closing = false;
     loop {
         if drain_handle_events(
             &handle,
@@ -1953,11 +2118,19 @@ fn run_session(
                     continue;
                 }
                 Control::Close { cancel } => {
-                    closing = true;
                     if cancel && let Some(turn) = &active {
                         let _ = handle.cancel(turn.id);
                     }
-                    handle.close()
+                    close_and_drain(
+                        &handle,
+                        view,
+                        history,
+                        catalog,
+                        interactive,
+                        &mut active,
+                        &mut usage,
+                    );
+                    return;
                 }
             };
             if let Err(error) = result {
@@ -1966,7 +2139,7 @@ fn run_session(
                     .publish(HostSessionEvent::Agent(AgentEvent::Error(error)));
             }
         }
-        let claimed = if !closing && active.is_none() && handle.state() == SessionState::Ready {
+        let claimed = if active.is_none() && handle.state() == SessionState::Ready {
             view.lock().unwrap().claim_submission()
         } else {
             None
@@ -2018,6 +2191,9 @@ fn run_session(
                             view.queue_updated();
                         }
                     } else {
+                        if item.origin == TurnOrigin::Receipt && !item.receipts.is_empty() {
+                            view.orphaned_receipts.extend(item.receipts);
+                        }
                         view.completed_turns = view.completed_turns.saturating_add(1);
                         view.last_turn_status = Some(TurnStatus::Failed);
                         view.last_turn_text.clear();
@@ -2031,14 +2207,14 @@ fn run_session(
             Ok(control) => command = Some(control),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = handle.close();
-                session_exit(
+                close_and_drain(
+                    &handle,
                     view,
                     history,
-                    ExitOutcome {
-                        requested: true,
-                        ..ExitOutcome::default()
-                    },
+                    catalog,
+                    interactive,
+                    &mut active,
+                    &mut usage,
                 );
                 return;
             }
@@ -2089,6 +2265,14 @@ pub(super) fn run_probe(
         shutdown_requested,
         timeout,
     );
+    handle.close_request()();
+    let events = handle.events();
+    loop {
+        match events.recv_timeout(PROBE_POLL) {
+            Ok(AgentEvent::Exited(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
     let _ = handle.close();
     drop(isolated_paths);
     let controls = result?;

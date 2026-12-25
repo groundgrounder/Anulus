@@ -382,9 +382,13 @@ pub(super) fn ensure_clean_git_tree(path_env: Option<&OsStr>, cwd: &Path) -> Res
     Ok(())
 }
 
-/// For any write dispatch: if `cwd` lies inside a Git working tree, reject dirty trees; if `cwd`
-/// is a non-Git container directory holding nested Git repositories, reject direct writes.
-pub(super) fn ensure_clean_if_git(path_env: Option<&OsStr>, cwd: &Path) -> Result<Option<String>> {
+/// For any write dispatch: if `cwd` lies inside a Git working tree, reject dirty trees and return
+/// `(Some(toplevel), current_branch)`; if `cwd` is a non-Git container directory holding nested Git
+/// repositories, reject direct writes.
+pub(super) fn ensure_clean_write_target(
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+) -> Result<(Option<PathBuf>, Option<String>)> {
     let Some(toplevel) = worktree_toplevel(path_env, cwd)? else {
         if has_nested_git_marker(cwd)? {
             return Err(dirty(format!(
@@ -392,10 +396,16 @@ pub(super) fn ensure_clean_if_git(path_env: Option<&OsStr>, cwd: &Path) -> Resul
                 cwd.display()
             )));
         }
-        return Ok(None);
+        return Ok((None, None));
     };
     ensure_clean_git_tree(path_env, &toplevel)?;
-    current_branch(path_env, &toplevel)
+    let branch = current_branch(path_env, &toplevel)?;
+    Ok((Some(toplevel), branch))
+}
+
+#[cfg(test)]
+pub(super) fn ensure_clean_if_git(path_env: Option<&OsStr>, cwd: &Path) -> Result<Option<String>> {
+    ensure_clean_write_target(path_env, cwd).map(|(_, branch)| branch)
 }
 
 pub(super) fn current_branch(path_env: Option<&OsStr>, cwd: &Path) -> Result<Option<String>> {
@@ -431,9 +441,9 @@ fn ensure_common_root_within_project(
     let common_canonical = common_root.canonicalize().unwrap_or(common_root);
     if !common_canonical.starts_with(project_canonical) {
         return Err(dirty(format!(
-            "registered level3 workspace {} does not own the Git repository backing {}",
+            "registered level3 workspace {} is not a standalone git repository root (backed by {})",
             project_canonical.display(),
-            toplevel.display()
+            common_canonical.display()
         )));
     }
     Ok(())

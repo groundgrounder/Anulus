@@ -387,7 +387,8 @@ impl State {
             tier: request.tier,
             kind,
             access,
-            cwd: execution,
+            cwd: execution.clone(),
+            lock_path: execution,
             paths,
             chain,
             stack,
@@ -403,6 +404,7 @@ impl State {
             summary: request.summary,
             result: None,
             gap_replies: 0,
+            gap_notified_turn: None,
             startup_retries: 0,
             handoff: None,
             worktree_branch: None,
@@ -499,9 +501,54 @@ impl State {
                     self.artifact_path(&job.workspace, artifact, artifact)?;
                 }
             }
+            if let Some(created) = &job.created_worktree {
+                let source_root = created
+                    .repo_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| created.repo_root.clone());
+                if self.locks.snapshot().iter().any(|lock| {
+                    lock.access_mode == AccessMode::Write
+                        && (lock.path.starts_with(&source_root)
+                            || source_root.starts_with(&lock.path))
+                }) {
+                    return Err(GuardrailError::new(
+                        ErrorCode::ErrWorkspaceLocked,
+                        format!(
+                            "{} has an active write lock during handoff worktree creation",
+                            source_root.display()
+                        ),
+                    )
+                    .into());
+                }
+            }
             job.access = self
                 .locks
-                .acquire(&job.cwd, &job.id, job.role, job.access)?;
+                .acquire(&job.lock_path, &job.id, job.role, job.access)?;
+            let path_env = self.options.path_env.as_deref();
+            if job.role != Role::L2Handoff && job.access == AccessMode::Write {
+                // Re-verify Git cleanliness and worktree root under the workspace lock to eliminate
+                // TOCTOU races between checkout preparation and lock acquisition.
+                let (toplevel, branch) = git::ensure_clean_write_target(path_env, &job.cwd)?;
+                let expected_lock = toplevel.unwrap_or_else(|| job.cwd.clone());
+                let expected_lock = expected_lock.canonicalize().unwrap_or(expected_lock);
+                let held_lock = job
+                    .lock_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| job.lock_path.clone());
+                if expected_lock != held_lock {
+                    return Err(GuardrailError::new(
+                        ErrorCode::ErrDirtyWorktree,
+                        format!(
+                            "git worktree root for {} changed during dispatch preparation",
+                            job.cwd.display()
+                        ),
+                    )
+                    .into());
+                }
+                if job.created_worktree.is_none() {
+                    job.worktree_branch = branch;
+                }
+            }
             let tier = match job.tier {
                 Tier::Strict => "strict",
                 Tier::Standard => "standard",
@@ -518,7 +565,6 @@ impl State {
             )
             .map_err(HostError::operation)?;
             if job.access == AccessMode::ReadOnly || job.role == Role::Verify {
-                let path_env = self.options.path_env.as_deref();
                 let report = result_path(job.role, &job.paths);
                 let evidence = &job.paths.evidence;
                 job.read_only_snapshot =
@@ -773,12 +819,8 @@ pub(super) fn dispatch(
     let deadline = Instant::now() + crate::bus::DISPATCH_TIMEOUT - Duration::from_secs(5);
     let mode = request.notify_mode;
     let (job, root, pending, path_env) = {
-        let mut state = state.lock().unwrap();
+        let state = state.lock().unwrap();
         let (job, root) = state.prepare_dispatch(identity, request.clone())?;
-        if job.access == AccessMode::ReadOnly {
-            let pending = state.config.confirm_before_dispatch;
-            return state.register_dispatch(job, mode, pending);
-        }
         (
             job,
             root,
@@ -823,7 +865,7 @@ pub(super) fn confirm_dispatch(state: &Mutex<State>, job_id: &str, allow: bool) 
             .filter(|_| state.registry.contains(&job.caller_session))
             .ok_or_else(|| HostError::invalid("the dispatching session has ended"))?
             .role;
-        if job.role == Role::L2Handoff || job.access == AccessMode::ReadOnly {
+        if job.role == Role::L2Handoff {
             return state.confirm(job, true);
         }
         let root = state
@@ -861,6 +903,7 @@ pub(super) fn confirm_dispatch(state: &Mutex<State>, job_id: &str, allow: bool) 
 struct PreparedCheckout {
     branch: Option<String>,
     created: Option<git::WorktreeCreation>,
+    lock_path: Option<PathBuf>,
 }
 
 impl PreparedCheckout {
@@ -870,6 +913,9 @@ impl PreparedCheckout {
             job.cwd.clone_from(&created.execution_cwd);
             job.worktree_branch = Some(created.branch.clone());
             job.created_worktree = Some(created.clone());
+        }
+        if let Some(lock_path) = &self.lock_path {
+            job.lock_path.clone_from(lock_path);
         }
     }
 
@@ -890,20 +936,38 @@ fn prepare_checkout(
     let mut prepared = PreparedCheckout {
         branch: None,
         created: None,
+        lock_path: None,
     };
+    if job.access == AccessMode::ReadOnly {
+        prepared.lock_path = git::worktree_toplevel(path_env, &job.cwd)?;
+        return Ok(prepared);
+    }
     if caller == Role::L2Handoff {
         match git::plan_handoff_write(path_env, &job.cwd, root)? {
-            git::WorktreePlan::ReuseLinked { branch } => prepared.branch = branch,
+            git::WorktreePlan::ReuseLinked { branch } => {
+                prepared.branch = branch;
+                prepared.lock_path = git::worktree_toplevel(path_env, &job.cwd)?;
+            }
             git::WorktreePlan::DirectNonGit => {}
             git::WorktreePlan::CreateIsolated { repo_root, subdir } if start => {
-                prepared.created = Some(git::create_isolated_worktree(
-                    path_env, &repo_root, &subdir, &job.task,
-                )?);
+                let created =
+                    git::create_isolated_worktree(path_env, &repo_root, &subdir, &job.task)?;
+                prepared.lock_path = Some(
+                    created
+                        .worktree_dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| created.worktree_dir.clone()),
+                );
+                prepared.created = Some(created);
             }
-            git::WorktreePlan::CreateIsolated { .. } => {}
+            git::WorktreePlan::CreateIsolated { repo_root, .. } => {
+                prepared.lock_path = Some(repo_root);
+            }
         }
     } else {
-        prepared.branch = git::ensure_clean_if_git(path_env, &job.cwd)?;
+        let (toplevel, branch) = git::ensure_clean_write_target(path_env, &job.cwd)?;
+        prepared.branch = branch;
+        prepared.lock_path = toplevel;
     }
     Ok(prepared)
 }

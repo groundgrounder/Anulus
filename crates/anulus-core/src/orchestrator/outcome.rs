@@ -181,34 +181,65 @@ impl State {
         self.append(&job.workspace, &event)?;
         let status = result.status;
         if status == OutcomeStatus::GapBlocked {
+            let handoff_notified_turn = self
+                .sessions
+                .get(&job.caller_session)
+                .filter(|caller| caller.role == Role::L2Handoff)
+                .and_then(|_| self.protocols.get(&job.caller_session))
+                .map(ProtocolSession::next_queued_turn_floor);
             if let Some(live) = self.jobs.get_mut(&job.id) {
                 live.phase = Phase::GapBlocked;
                 live.result = Some(result.clone());
+                live.gap_notified_turn = None;
             }
-            self.notify_outcome(job, &result);
+            if self.notify_outcome(job, &result)
+                && let Some(turn) = handoff_notified_turn
+                && let Some(live) = self.jobs.get_mut(&job.id)
+            {
+                live.gap_notified_turn = Some(turn);
+            }
         } else if status == OutcomeStatus::Delivered
             && job.auto_verify
             && !self.config.skip_auto_verify
+            && !self.is_shutting_down()
         {
             self.retire(job);
-            match self.auto_verify(job, &result) {
-                Ok(()) => {
-                    let live = self.jobs.get_mut(&job.id).expect("parent job exists");
-                    live.phase = Phase::Verifying;
-                    live.result = Some(result);
-                }
-                Err(error) => {
-                    self.diagnostics.insert(job.id.clone(), error.to_string());
-                    result.passed = false;
-                    result.summary =
-                        format!("{} | Verification launch failed: {error}", result.summary);
-                    self.finish(&job.id, result);
-                }
+            if let Some(live) = self.jobs.get_mut(&job.id) {
+                live.phase = Phase::Verifying;
+                live.result = Some(result.clone());
+            }
+            if self.protocols.contains_key(&job.session_id) {
+                self.pending_auto_verify.insert(job.id.clone(), result);
+            } else {
+                self.launch_auto_verify(&job.id, result);
             }
         } else {
             self.finish(&job.id, result);
         }
         Ok(status)
+    }
+
+    pub(super) fn launch_auto_verify(&mut self, job_id: &str, mut result: JobResult) {
+        let Some(job) = self.jobs.get(job_id).cloned() else {
+            return;
+        };
+        if self.is_shutting_down() || job.phase != Phase::Verifying {
+            return;
+        }
+        match self.auto_verify(&job, &result) {
+            Ok(()) => {
+                let live = self.jobs.get_mut(&job.id).expect("parent job exists");
+                live.phase = Phase::Verifying;
+                live.result = Some(result);
+            }
+            Err(error) => {
+                self.diagnostics.insert(job.id.clone(), error.to_string());
+                result.passed = false;
+                result.summary =
+                    format!("{} | Verification launch failed: {error}", result.summary);
+                self.finish(&job.id, result);
+            }
+        }
     }
 
     pub(super) fn submit_user_turn(&mut self, session_id: &str, text: String) -> Result<()> {
@@ -233,6 +264,7 @@ impl State {
             let job = self.jobs.get_mut(&id).expect("job exists");
             job.phase = Phase::Running;
             job.result = None;
+            job.gap_notified_turn = None;
         } else {
             let extra_context = self.opening_context(session_id)?;
             protocol.enqueue_after(text, TurnOrigin::User, extra_context, || Ok(()))?;
@@ -251,6 +283,28 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn handoff_has_waiting_child(&self, job: &Job) -> bool {
+        let (completed_turns, has_pending_inbox) = self
+            .protocols
+            .get(&job.session_id)
+            .map_or((0, false), |protocol| {
+                (protocol.completed_turns(), protocol.has_pending_inbox())
+            });
+        has_pending_inbox
+            || self.jobs.values().any(|child| {
+                child.caller_session == job.session_id
+                    && (self.pending_completions.contains_key(&child.id)
+                        || self.pending_auto_verify.contains_key(&child.id)
+                        || match child.phase {
+                            Phase::AwaitingApproval | Phase::Running | Phase::Verifying => true,
+                            Phase::GapBlocked => child
+                                .gap_notified_turn
+                                .is_none_or(|turn| completed_turns <= turn),
+                            Phase::Complete => false,
+                        })
+            })
+    }
+
     pub(super) fn handle_unreported_turn(
         &mut self,
         id: &str,
@@ -261,13 +315,7 @@ impl State {
         self.waiting_handoff_turns.remove(id);
         if job.role == Role::L2Handoff
             && status == TurnStatus::Completed
-            && self.jobs.values().any(|child| {
-                child.caller_session == job.session_id
-                    && matches!(
-                        child.phase,
-                        Phase::AwaitingApproval | Phase::Running | Phase::Verifying
-                    )
-            })
+            && self.handoff_has_waiting_child(job)
         {
             self.waiting_handoff_turns.insert(id.into(), feedback);
             return;
@@ -305,15 +353,17 @@ impl State {
     }
 
     pub(super) fn reply(&mut self, identity: &Identity, request: Reply) -> Result<Value> {
-        let workspace = self.governance(identity)?;
+        let workspace = self.governance(identity)?.to_owned();
         let job = self
             .jobs
             .get(&request.job_id)
             .filter(|job| {
                 job.workspace == workspace
-                    && job.caller_session == identity.session_id
                     && job.role == Role::L3
                     && job.phase == Phase::GapBlocked
+                    && (job.caller_session == identity.session_id
+                        || (identity.role == Role::L2Interactive
+                            && self.caller_closed(&job.caller_session)))
             })
             .cloned()
             .ok_or_else(|| denied("only the dispatching session can answer a blocked L3 job"))?;
@@ -349,8 +399,10 @@ impl State {
                     || self.append(&job.workspace, &event),
                 )?;
                 let live = self.jobs.get_mut(&job.id).expect("job exists");
+                live.caller_session = identity.session_id.clone();
                 live.phase = Phase::Running;
                 live.result = None;
+                live.gap_notified_turn = None;
                 live.gap_replies += 1;
                 Ok(
                     json!({"ok":true,"job_id":job.id,"session_id":job.session_id,"status":"running"}),
@@ -383,13 +435,20 @@ impl State {
             .and_then(|session| session.job_id.as_ref())
             .and_then(|job_id| self.jobs.get(job_id))
             .filter(|job| {
-                job.session_id == id && matches!(job.phase, Phase::Running | Phase::GapBlocked)
+                job.session_id == id
+                    && matches!(job.phase, Phase::Running | Phase::GapBlocked)
+                    && !self.pending_completions.contains_key(&job.id)
             })
             .cloned()
         else {
             return Ok(());
         };
-        if !self.is_shutting_down()
+        let snapshot_violation = self
+            .verify_job_snapshot(&job)
+            .err()
+            .map(|error| self.output_filter.text(error.to_string()));
+        if snapshot_violation.is_none()
+            && !self.is_shutting_down()
             && job.phase == Phase::Running
             && matches!(job.role, Role::L3 | Role::Verify | Role::L2Handoff)
             && !self.pending_outcomes.contains_key(&job.id)
@@ -416,13 +475,23 @@ impl State {
             }
         }
         let observed = self.observed(&job);
+        let reason = if snapshot_violation.is_some() {
+            ReasonCode::ScopeConflict
+        } else {
+            ReasonCode::EnvIssue
+        };
         let summary = "Protocol session exited without a valid terminal outcome";
-        let mut result = JobResult::internal(ReasonCode::EnvIssue, summary);
+        let mut result = JobResult::internal(reason, summary);
         result.observed = observed.clone();
         result.missing_outcome = true;
         result.details = json!({"exit_code":exit.exit_code,"signal":exit.signal});
         if let Some(signal) = exit.signal {
             result.summary.push_str(&format!(" (signal {signal})"));
+        }
+        if let Some(violation) = snapshot_violation {
+            result.summary.push_str(" | ");
+            result.summary.push_str(&violation);
+            result.details["scope_violation"] = json!(violation);
         }
         if let Some(protocol) = self.protocols.get(id) {
             self.add_feedback(&mut result, protocol.exit_feedback());
@@ -430,7 +499,7 @@ impl State {
         let mut event = self.job_event(&job, EventKind::Failed, Some(observed))?;
         event.exit_code = exit.exit_code;
         event.signal = exit.signal;
-        event.reason_code = Some(ReasonCode::EnvIssue);
+        event.reason_code = Some(reason);
         event.summary = Some(result.summary.clone());
         self.append(&job.workspace, &event)?;
         self.finish(&job.id, result);
@@ -486,6 +555,7 @@ impl State {
             kind: DispatchKind::Verify,
             access: AccessMode::ReadOnly,
             cwd: parent.cwd.clone(),
+            lock_path: parent.lock_path.clone(),
             paths: parent.paths.clone(),
             chain: parent.chain.clone(),
             stack,
@@ -500,6 +570,7 @@ impl State {
             summary: Some("Independent verification of the delivered artifact".into()),
             result: None,
             gap_replies: 0,
+            gap_notified_turn: None,
             startup_retries: 0,
             handoff: None,
             created_worktree: None,
@@ -513,9 +584,10 @@ impl State {
 
     fn retire(&mut self, job: &Job) {
         self.registry.revoke(&job.session_id);
-        self.locks.release(&job.id);
         if let Some(protocol) = self.protocols.get(&job.session_id) {
             protocol.close(false);
+        } else {
+            self.locks.release(&job.id);
         }
     }
 
@@ -523,13 +595,36 @@ impl State {
         self.finish_job(id, result, true);
     }
 
-    fn finish_job(&mut self, id: &str, mut result: JobResult, notify_caller: bool) {
+    fn finish_job(&mut self, id: &str, result: JobResult, notify_caller: bool) {
         let job = self.jobs[id].clone();
         self.waiting_handoff_turns.remove(id);
+        self.pending_auto_verify.remove(id);
         self.retire(&job);
         if job.role == Role::L2Handoff {
             self.abort_handoff_children(&job.session_id);
         }
+        let stored = self.jobs.get_mut(id).expect("job exists");
+        stored.phase = Phase::Complete;
+        stored.result = Some(result.clone());
+        let completion = PendingCompletion {
+            result,
+            notify_caller,
+        };
+        if self.protocols.contains_key(&job.session_id) {
+            self.pending_completions.insert(id.into(), completion);
+        } else {
+            self.finalize_job(id, completion);
+        }
+    }
+
+    pub(super) fn finalize_job(&mut self, id: &str, completion: PendingCompletion) {
+        let Some(job) = self.jobs.get(id).cloned() else {
+            return;
+        };
+        let PendingCompletion {
+            mut result,
+            notify_caller,
+        } = completion;
         let parent = job
             .parent
             .as_ref()
@@ -585,10 +680,11 @@ impl State {
                 (self.registry.contains(caller) || self.receipt_callers.contains_key(caller))
                     && batch.mode == NotifyMode::OnBatchComplete
                     && !batch.notified
-                    && batch
-                        .members
-                        .iter()
-                        .all(|member| self.jobs[member].phase == Phase::Complete)
+                    && batch.members.iter().all(|member| {
+                        self.jobs[member].phase == Phase::Complete
+                            && !self.pending_completions.contains_key(member)
+                            && !self.pending_auto_verify.contains_key(member)
+                    })
             })
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
@@ -618,10 +714,8 @@ impl State {
                 results.len() - passed,
                 json!(reports)
             );
-            if self.notify(&key.0, message.clone()) {
-                self.batches.get_mut(&key).unwrap().notified = true;
-            } else if self.caller_closed(&key.0) && self.receipt_callers.contains_key(&key.0) {
-                let receipts = self.batches[&key]
+            let build_receipts = || {
+                self.batches[&key]
                     .members
                     .iter()
                     .filter_map(|member| {
@@ -635,9 +729,26 @@ impl State {
                         let result = job.result.as_ref()?;
                         Some(self.make_receipt(job, result, message.clone()))
                     })
-                    .collect::<Result<Vec<_>>>();
+                    .collect::<Result<Vec<_>>>()
+            };
+            let is_receipt_caller = self.receipt_callers.contains_key(&key.0);
+            let receipts = if is_receipt_caller {
+                match build_receipts() {
+                    Ok(items) => items,
+                    Err(error) => {
+                        self.diagnostics
+                            .insert("undelivered_receipts".into(), error.to_string());
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            if self.notify_with_receipts(&key.0, message.clone(), receipts.clone()) {
                 self.batches.get_mut(&key).unwrap().notified = true;
-                self.retain_receipts(receipts);
+            } else if self.caller_closed(&key.0) && is_receipt_caller {
+                self.batches.get_mut(&key).unwrap().notified = true;
+                self.retain_receipts(Ok(receipts));
             }
         }
     }
@@ -664,6 +775,7 @@ impl State {
             .map(|child| child.id.clone())
             .collect();
         for child_id in child_ids {
+            self.pending_auto_verify.remove(&child_id);
             let child = self.jobs[&child_id].clone();
             if child.phase == Phase::Verifying {
                 self.jobs.get_mut(&child_id).unwrap().phase = Phase::Complete;
@@ -675,10 +787,15 @@ impl State {
 
     fn abort_child(&mut self, child: &Job, summary: &str) {
         self.registry.revoke(&child.session_id);
-        self.locks.release(&child.id);
         let observed = self.observed(child);
         self.pending_outcomes.remove(&child.id);
-        let _ = self.kill_live_session(&child.session_id);
+        self.pending_auto_verify.remove(&child.id);
+        self.pending_completions.remove(&child.id);
+        if self.protocols.contains_key(&child.session_id) {
+            let _ = self.kill_live_session(&child.session_id);
+        } else {
+            self.locks.release(&child.id);
+        }
         let mut aborted = JobResult::internal(ReasonCode::EnvIssue, summary);
         aborted.aborted = true;
         aborted.observed = observed.clone();
@@ -697,7 +814,7 @@ impl State {
         }
     }
 
-    fn notify_outcome(&mut self, job: &Job, result: &JobResult) {
+    fn notify_outcome(&mut self, job: &Job, result: &JobResult) -> bool {
         let role = self
             .sessions
             .get(&job.caller_session)
@@ -707,18 +824,31 @@ impl State {
                     .get(&job.caller_session)
                     .map(|caller| caller.role)
             });
-        if let Some(role) = role {
-            let envelope = outcome_envelope(job, result, &self.skill_path(role));
-            if !self.notify(&job.caller_session, envelope.clone())
-                && self.caller_closed(&job.caller_session)
-                && self.receipt_callers.contains_key(&job.caller_session)
-            {
-                let receipts = self
-                    .make_receipt(job, result, envelope)
-                    .map(|receipt| vec![receipt]);
-                self.retain_receipts(receipts);
+        let Some(role) = role else {
+            return false;
+        };
+        let envelope = outcome_envelope(job, result, &self.skill_path(role));
+        let is_receipt_caller = self.receipt_callers.contains_key(&job.caller_session);
+        let receipt = if is_receipt_caller {
+            match self.make_receipt(job, result, envelope.clone()) {
+                Ok(item) => Some(item),
+                Err(error) => {
+                    self.diagnostics
+                        .insert("undelivered_receipts".into(), error.to_string());
+                    None
+                }
             }
+        } else {
+            None
+        };
+        let attached = receipt.iter().cloned().collect();
+        if self.notify_with_receipts(&job.caller_session, envelope, attached) {
+            return true;
         }
+        if is_receipt_caller && let Some(item) = receipt {
+            self.retain_receipts(Ok(vec![item]));
+        }
+        false
     }
 
     fn caller_closed(&self, session_id: &str) -> bool {
@@ -731,15 +861,26 @@ impl State {
             })
     }
 
-    fn retain_receipts(&mut self, receipts: Result<Vec<UndeliveredReceipt>>) {
-        if let Err(error) = receipts.and_then(|items| self.receipts.add(items)) {
+    pub(super) fn retain_receipts(&mut self, receipts: Result<Vec<UndeliveredReceipt>>) {
+        if let Err(error) = receipts.and_then(|items| {
+            if items.is_empty() {
+                Ok(())
+            } else {
+                self.receipts.add(items)
+            }
+        }) {
             self.diagnostics
                 .insert("undelivered_receipts".into(), error.to_string());
         }
     }
 
-    fn notify(&mut self, session_id: &str, envelope: String) -> bool {
-        match self.enqueue_message(session_id, envelope, TurnOrigin::Receipt) {
+    fn notify_with_receipts(
+        &mut self,
+        session_id: &str,
+        envelope: String,
+        receipts: Vec<UndeliveredReceipt>,
+    ) -> bool {
+        match self.enqueue_receipt_message(session_id, envelope, receipts) {
             Ok(()) => true,
             Err(error) => {
                 if !self.caller_closed(session_id) {
@@ -751,16 +892,16 @@ impl State {
         }
     }
 
-    fn enqueue_message(
+    fn enqueue_receipt_message(
         &mut self,
         session_id: &str,
         envelope: String,
-        origin: TurnOrigin,
+        receipts: Vec<UndeliveredReceipt>,
     ) -> Result<()> {
         self.protocols
             .get(session_id)
             .ok_or_else(|| HostError::invalid("session is no longer active"))?
-            .enqueue(envelope, origin)
+            .enqueue_receipts(envelope, receipts)
     }
 
     pub(super) fn record(&mut self, identity: &Identity, request: Record) -> Result<Value> {
