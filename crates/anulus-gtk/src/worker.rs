@@ -91,10 +91,22 @@ pub struct LaunchEnv {
     pub xdg_data_dirs: Option<OsString>,
     pub xdg_config_home: Option<OsString>,
     pub path: Option<OsString>,
+    #[cfg(any(test, feature = "automation"))]
     pub isolated_test: bool,
 }
 
 impl LaunchEnv {
+    pub fn is_isolated_test(&self) -> bool {
+        #[cfg(any(test, feature = "automation"))]
+        {
+            self.isolated_test
+        }
+        #[cfg(not(any(test, feature = "automation")))]
+        {
+            false
+        }
+    }
+
     pub fn from_system(home: &Path) -> Outcome<Self> {
         let cwd = std::env::current_dir().map_err(problem)?;
         let current_exe = std::env::current_exe().map_err(problem)?;
@@ -112,8 +124,8 @@ impl LaunchEnv {
             xdg_data_dirs,
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
             path: std::env::var_os("PATH"),
-            isolated_test: std::env::var_os("ANULUS_GTK_ISOLATED_TEST").as_deref()
-                == Some(OsStr::new("1")),
+            #[cfg(any(test, feature = "automation"))]
+            isolated_test: crate::is_isolated_test_env(),
         })
     }
 }
@@ -226,8 +238,9 @@ impl Backend {
             engines: config.engines.keys().cloned().collect(),
         };
         let mut launch_env = LaunchEnv::from_system(home)?;
-        let login_env = crate::sys_env::cached_login_env(launch_env.isolated_test);
-        let merged_path = if launch_env.isolated_test {
+        let login_env = crate::sys_env::cached_login_env(launch_env.is_isolated_test());
+        #[cfg(any(test, feature = "automation"))]
+        let merged_path = if launch_env.is_isolated_test() {
             crate::sys_env::merge_path_env(launch_env.path.as_deref(), login_env.path.as_deref())
         } else {
             Some(anulus_core::build_agent_search_paths(
@@ -236,6 +249,12 @@ impl Backend {
                 Some(home),
             ))
         };
+        #[cfg(not(any(test, feature = "automation")))]
+        let merged_path = Some(anulus_core::build_agent_search_paths(
+            login_env.path.as_deref().map(OsStr::new),
+            launch_env.path.as_deref(),
+            Some(home),
+        ));
         if let Some(path) = merged_path.as_ref() {
             launch_env.path = Some(path.clone());
         }
@@ -1293,7 +1312,7 @@ pub fn resolve_data_dir(env: &LaunchEnv, is_test_build: bool) -> Outcome<Option<
     let xdg_data = nonblank_env(env.xdg_data_home.as_deref())
         .map(|value| expand_and_absolutize(&value, &env.home, &env.cwd).map(|p| p.join("anulus")))
         .transpose()?;
-    if env.isolated_test {
+    if env.is_isolated_test() {
         Ok(xdg_data)
     } else if is_test_build {
         Ok(None)

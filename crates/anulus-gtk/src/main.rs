@@ -29,6 +29,11 @@ use std::{cell::RefCell, env, ffi::OsString, path::PathBuf, process::ExitCode, r
 
 const DEFAULT_CONFIG_FILENAME: &str = "config.toml";
 
+#[cfg(any(test, feature = "automation"))]
+pub(crate) fn is_isolated_test_env() -> bool {
+    env::var("ANULUS_GTK_ISOLATED_TEST").as_deref() == Ok("1")
+}
+
 pub(crate) fn should_use_single_instance(has_explicit_config: bool, isolated_test: bool) -> bool {
     !has_explicit_config && !isolated_test
 }
@@ -109,7 +114,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     i18n::set_locale(lang.unwrap_or_else(i18n::detect_system_locale));
-    let isolated_test = env::var("ANULUS_GTK_ISOLATED_TEST").as_deref() == Ok("1");
+    #[cfg(any(test, feature = "automation"))]
+    let isolated_test = is_isolated_test_env();
+    #[cfg(not(any(test, feature = "automation")))]
+    let isolated_test = false;
     let flags = if should_use_single_instance(has_explicit_config, isolated_test) {
         gio::ApplicationFlags::empty()
     } else {

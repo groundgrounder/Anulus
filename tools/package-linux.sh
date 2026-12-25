@@ -97,7 +97,7 @@ wait "$pid" || status=$?
 trap - EXIT
 cat "$log"
 (( status == 0 || status == 143 ))
-if grep -Eq 'Gtk-WARNING|GLib-CRITICAL' "$log"; then
+if grep -Eq 'Gtk-WARNING|Gtk-CRITICAL|Adwaita-WARNING|Adwaita-CRITICAL|GLib-CRITICAL|GLib-GObject-CRITICAL|Gdk-CRITICAL|Pango-CRITICAL' "$log"; then
   exit 1
 fi
 printf 'GTK smoke passed (%s)\n' "${window:-alive after 3 seconds}"

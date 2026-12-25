@@ -1034,11 +1034,19 @@ class Desktop:
         self.log = tempfile.TemporaryFile()
         env = {key: value for key, value in os.environ.items() if not key.lower().endswith("_proxy")}
         env["HOME"] = str(root / "home")
-        env["TMPDIR"] = str(root / "runtime")
+        runtime_dir = root / "runtime"
+        runtime_dir.mkdir(exist_ok=True)
+        if len(str(runtime_dir)) <= 68:
+            env["TMPDIR"] = str(runtime_dir)
+        else:
+            # Keep Unix socket paths (`$TMPDIR/anulus-bus-.../bus.sock`) under Linux SUN_LEN (108).
+            candidate = Path(os.environ.get("TMPDIR", "/tmp"))
+            if candidate.name.startswith("nix-shell.") and os.access(candidate.parent, os.W_OK):
+                candidate = candidate.parent
+            env["TMPDIR"] = str(candidate)
         env["ANULUS_DATA_DIR"] = str(root / "data")
         env["XDG_DATA_HOME"] = str(root / "xdg-data")
         (root / "home").mkdir(exist_ok=True)
-        (root / "runtime").mkdir(exist_ok=True)
         (root / "data").mkdir(exist_ok=True)
         (root / "xdg-data").mkdir(exist_ok=True)
         env["ANULUS_CLI"] = str(self.cli)
@@ -1369,11 +1377,17 @@ class Desktop:
         if details:
             print(details, end="")
         self.log.close()
-        assert (
-            "Gtk-WARNING" not in details
-            and "Gtk-CRITICAL" not in details
-            and "GLib-CRITICAL" not in details
-        ), details
+        forbidden_logs = (
+            "Gtk-WARNING",
+            "Gtk-CRITICAL",
+            "Adwaita-WARNING",
+            "Adwaita-CRITICAL",
+            "GLib-CRITICAL",
+            "GLib-GObject-CRITICAL",
+            "Gdk-CRITICAL",
+            "Pango-CRITICAL",
+        )
+        assert not any(marker in details for marker in forbidden_logs), details
 
 
 def install_default_editor(root):

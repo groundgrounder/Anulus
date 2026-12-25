@@ -32,7 +32,8 @@ export CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; printf '%s' "${rust_flags[*]}")"
 unset RUSTFLAGS
 
 target_dir="${CARGO_TARGET_DIR:-$root/target}"
-cargo build --release --locked --target-dir "$target_dir" -p anulus-cli -p anulus-gtk
+cargo build --release --locked --target-dir "$target_dir" -p anulus-cli
+cargo build --release --locked --no-default-features --target-dir "$target_dir" -p anulus-gtk
 out="$root/build/linux/bin"
 mkdir -p "$out"
 staging="$(mktemp -d "$out/.anulus-build.XXXXXX")"

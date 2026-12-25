@@ -11,11 +11,141 @@ fn isolated(
     display: bool,
     marker: bool,
     backend: Option<&str>,
-) -> Result<bool, &'static str> {
-    if wayland || (display && (!marker || backend != Some("x11"))) {
+) -> Result<(), &'static str> {
+    if wayland || !display || !marker || backend != Some("x11") {
         return Err(ISOLATION);
     }
-    Ok(display)
+    Ok(())
+}
+
+pub(crate) fn assert_isolated_xvfb_env() {
+    if let Err(message) = isolated(
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var_os("DISPLAY").is_some(),
+        std::env::var("ANULUS_GTK_ISOLATED_TEST").as_deref() == Ok("1"),
+        std::env::var("GDK_BACKEND").ok().as_deref(),
+    ) {
+        panic!("{message}");
+    }
+}
+
+static GTK_LOG_WRITER_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static CAPTURED_GTK_LOGS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+static SUPPRESS_SYNTHETIC_GTK_LOG_OUTPUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn is_guarded_gtk_log_domain(domain: &str) -> bool {
+    matches!(
+        domain,
+        "Gtk" | "Adwaita" | "GLib" | "GLib-GObject" | "GLib-GIO" | "Gdk" | "GdkPixbuf" | "Pango"
+    )
+}
+
+fn install_gtk_log_writer() {
+    GTK_LOG_WRITER_INSTALLED.get_or_init(|| {
+        glib::log_set_writer_func(|level, fields| {
+            if matches!(
+                level,
+                glib::LogLevel::Warning | glib::LogLevel::Critical | glib::LogLevel::Error
+            ) {
+                let mut domain = "";
+                let mut message = "";
+                for field in fields {
+                    match field.key() {
+                        "GLIB_DOMAIN" => {
+                            if let Some(value) = field.value_str() {
+                                domain = value;
+                            }
+                        }
+                        "MESSAGE" => {
+                            if let Some(value) = field.value_str() {
+                                message = value;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if is_guarded_gtk_log_domain(domain)
+                    && let Ok(mut slot) = CAPTURED_GTK_LOGS.lock()
+                    && let Some(entries) = slot.as_mut()
+                {
+                    let tag = match level {
+                        glib::LogLevel::Error => "ERROR",
+                        glib::LogLevel::Critical => "CRITICAL",
+                        glib::LogLevel::Warning => "WARNING",
+                        _ => "LOG",
+                    };
+                    entries.push(format!("{domain}-{tag}: {message}"));
+                }
+            }
+            if SUPPRESS_SYNTHETIC_GTK_LOG_OUTPUT.load(std::sync::atomic::Ordering::Acquire) {
+                return glib::LogWriterOutput::Handled;
+            }
+            glib::log_writer_default(level, fields)
+        });
+    });
+}
+
+pub(crate) struct GtkLogGuard {
+    armed: bool,
+}
+
+impl GtkLogGuard {
+    pub(crate) fn new() -> Self {
+        install_gtk_log_writer();
+        let mut slot = CAPTURED_GTK_LOGS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *slot = Some(Vec::new());
+        Self { armed: true }
+    }
+
+    pub(crate) fn take_entries(&mut self) -> Vec<String> {
+        if !self.armed {
+            return Vec::new();
+        }
+        self.armed = false;
+        CAPTURED_GTK_LOGS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+            .unwrap_or_default()
+    }
+
+    fn capture_isolated(f: impl FnOnce()) -> Vec<String> {
+        install_gtk_log_writer();
+        let previous = {
+            let mut slot = CAPTURED_GTK_LOGS
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            slot.replace(Vec::new())
+        };
+        SUPPRESS_SYNTHETIC_GTK_LOG_OUTPUT.store(true, std::sync::atomic::Ordering::Release);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        SUPPRESS_SYNTHETIC_GTK_LOG_OUTPUT.store(false, std::sync::atomic::Ordering::Release);
+        let captured = {
+            let mut slot = CAPTURED_GTK_LOGS
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            std::mem::replace(&mut *slot, previous).unwrap_or_default()
+        };
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+        captured
+    }
+}
+
+impl Drop for GtkLogGuard {
+    fn drop(&mut self) {
+        let entries = self.take_entries();
+        if !std::thread::panicking() && !entries.is_empty() {
+            panic!(
+                "GTK test emitted unexpected warnings/criticals:\n{}",
+                entries.join("\n")
+            );
+        }
+    }
 }
 
 static DEFAULT_MAIN_CONTEXT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -27,19 +157,7 @@ fn lock_default_main_context() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
-    match isolated(
-        std::env::var_os("WAYLAND_DISPLAY").is_some(),
-        std::env::var_os("DISPLAY").is_some(),
-        std::env::var("ANULUS_GTK_ISOLATED_TEST").as_deref() == Ok("1"),
-        std::env::var("GDK_BACKEND").ok().as_deref(),
-    ) {
-        Ok(true) => {}
-        Ok(false) => {
-            eprintln!("{}", ISOLATION);
-            return;
-        }
-        Err(message) => panic!("{message}"),
-    }
+    assert_isolated_xvfb_env();
 
     type GtkJob = Box<dyn FnOnce() + Send>;
     static GTK_TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<GtkJob>>> =
@@ -50,15 +168,12 @@ fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
         std::thread::spawn(move || {
             {
                 let _init_guard = lock_default_main_context();
+                install_gtk_log_writer();
                 libadwaita::init().expect("initialize private X11 GTK session");
             }
             while let Ok(job) = rx.recv() {
                 let _ctx_guard = lock_default_main_context();
                 job();
-                let ctx = glib::MainContext::default();
-                while ctx.pending() {
-                    ctx.iteration(false);
-                }
             }
         });
         std::sync::Mutex::new(tx)
@@ -68,8 +183,23 @@ fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
     tx.lock()
         .unwrap()
         .send(Box::new(move || {
+            let mut log_guard = GtkLogGuard::new();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test_fn));
-            let _ = done_tx.send(outcome);
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            let warnings = log_guard.take_entries();
+            let result = match outcome {
+                Err(payload) => Err(payload),
+                Ok(()) if !warnings.is_empty() => Err(Box::new(format!(
+                    "GTK test emitted unexpected warnings/criticals:\n{}",
+                    warnings.join("\n")
+                ))
+                    as Box<dyn std::any::Any + Send>),
+                Ok(()) => Ok(()),
+            };
+            let _ = done_tx.send(result);
         }))
         .expect("send GTK test job");
     if let Err(payload) = done_rx.recv().expect("receive GTK test result") {
@@ -89,8 +219,31 @@ fn isolation_rejects_real_wayland_and_unmarked_x11_before_initializing() {
     assert!(isolated(true, true, true, Some("x11")).is_err());
     assert!(isolated(false, true, false, Some("x11")).is_err());
     assert!(isolated(false, true, true, Some("wayland")).is_err());
-    assert_eq!(isolated(false, false, false, None), Ok(false));
-    assert_eq!(isolated(false, true, true, Some("x11")), Ok(true));
+    assert!(isolated(false, false, false, None).is_err());
+    assert!(isolated(false, false, true, Some("x11")).is_err());
+    assert_eq!(isolated(false, true, true, Some("x11")), Ok(()));
+}
+
+#[test]
+fn xvfb_gtk_log_guard_captures_gtk_and_adwaita_warnings() {
+    run_on_test_gtk(|| {
+        let captured = GtkLogGuard::capture_isolated(|| {
+            glib::g_warning!("Gtk", "synthetic gtk warning probe");
+            glib::g_warning!("Adwaita", "synthetic adwaita warning probe");
+            glib::g_critical!("Gdk", "synthetic gdk critical probe");
+            glib::g_warning!("Pango", "synthetic pango warning probe");
+            glib::g_message!("Gtk", "benign message must be ignored");
+        });
+        assert_eq!(
+            captured,
+            vec![
+                "Gtk-WARNING: synthetic gtk warning probe".to_owned(),
+                "Adwaita-WARNING: synthetic adwaita warning probe".to_owned(),
+                "Gdk-CRITICAL: synthetic gdk critical probe".to_owned(),
+                "Pango-WARNING: synthetic pango warning probe".to_owned(),
+            ]
+        );
+    });
 }
 
 fn glossary() -> Value {
@@ -9875,6 +10028,7 @@ code = [{{ engine = "beta" }}]
         let saved = isolated_prefs.engine_controls("acp-mock").unwrap();
         assert_eq!(saved.model_id.as_deref(), Some("sample-pro"));
         assert_eq!(saved.thought_level_id.as_deref(), Some("high"));
+        isolated_prefs.flush();
         let mode = std::fs::metadata(root.join("isolated-ui-prefs.json"))
             .unwrap()
             .permissions()

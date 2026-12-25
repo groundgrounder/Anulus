@@ -137,7 +137,7 @@ pub fn resolve_ui_prefs_path(env: &LaunchEnv, is_test_build: bool) -> Option<Pat
     {
         return Some(base.join("anulus").join("ui-prefs.json"));
     }
-    if env.isolated_test || is_test_build {
+    if env.is_isolated_test() || is_test_build {
         return None;
     }
     Some(

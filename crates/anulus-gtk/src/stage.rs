@@ -521,15 +521,7 @@ mod tests {
 
     #[test]
     fn xvfb_stage_stack_is_non_homogeneous() {
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return;
-        }
-        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
-        assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
-        assert_eq!(
-            std::env::var("ANULUS_GTK_ISOLATED_TEST").as_deref(),
-            Ok("1")
-        );
+        crate::tests::assert_isolated_xvfb_env();
         const CHILD: &str = "ANULUS_STAGE_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let test_name = concat!(module_path!(), "::xvfb_stage_stack_is_non_homogeneous")
@@ -551,6 +543,7 @@ mod tests {
             return;
         }
 
+        let _log_guard = crate::tests::GtkLogGuard::new();
         libadwaita::init().unwrap();
         let stage = SessionStage::new();
         assert!(!stage.stack.is_hhomogeneous());

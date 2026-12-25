@@ -4,7 +4,7 @@ use gtk4::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -508,7 +508,11 @@ pub fn cached_login_env(isolated_test: bool) -> LoginEnvSnapshot {
         .clone()
 }
 
-pub fn merge_path_env(process_path: Option<&OsStr>, login_path: Option<&str>) -> Option<OsString> {
+#[cfg(any(test, feature = "automation"))]
+pub fn merge_path_env(
+    process_path: Option<&OsStr>,
+    login_path: Option<&str>,
+) -> Option<std::ffi::OsString> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_unique = |dir: PathBuf| {
         if dir.as_os_str().is_empty() {

@@ -2283,15 +2283,7 @@ mod anl_lnx_07_tests {
 
     #[test]
     fn opens_native_file_previews_on_x11() {
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return;
-        }
-        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
-        assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
-        assert_eq!(
-            std::env::var("ANULUS_GTK_ISOLATED_TEST").as_deref(),
-            Ok("1")
-        );
+        crate::tests::assert_isolated_xvfb_env();
         // This module cannot share the private GTK thread in tests.rs.
         const CHILD: &str = "ANULUS_FILE_PREVIEW_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -2317,6 +2309,7 @@ mod anl_lnx_07_tests {
             return;
         }
 
+        let _log_guard = crate::tests::GtkLogGuard::new();
         libadwaita::init().unwrap();
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();

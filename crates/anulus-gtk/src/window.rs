@@ -142,6 +142,8 @@ fn is_session_exited_for_resume(host: &AnulusHost, session_id: &str) -> bool {
     }
 }
 
+type SharedOnceCallback<T> = Rc<RefCell<Option<Box<dyn FnOnce(T)>>>>;
+
 pub(crate) fn close_for_resume_async(
     worker: &Worker,
     session_id: String,
@@ -151,8 +153,7 @@ pub(crate) fn close_for_resume_async(
     on_done: impl FnOnce(Outcome<()>) + 'static,
 ) {
     let deadline = Instant::now() + timeout;
-    let on_done: Rc<RefCell<Option<Box<dyn FnOnce(Outcome<()>)>>>> =
-        Rc::new(RefCell::new(Some(Box::new(on_done))));
+    let on_done: SharedOnceCallback<Outcome<()>> = Rc::new(RefCell::new(Some(Box::new(on_done))));
     let next_worker = worker.clone();
     let init_id = session_id.clone();
     worker.call::<Outcome<bool>>(
@@ -198,7 +199,7 @@ fn schedule_close_poll(
     deadline: Instant,
     should_continue: Rc<dyn Fn() -> bool>,
     register_timer: Rc<dyn Fn(Option<glib::SourceId>)>,
-    on_done: Rc<RefCell<Option<Box<dyn FnOnce(Outcome<()>)>>>>,
+    on_done: SharedOnceCallback<Outcome<()>>,
 ) {
     let register_for_cb = register_timer.clone();
     let source = glib::timeout_add_local_once(RESTART_POLL_INTERVAL, move || {
@@ -271,7 +272,7 @@ pub(crate) fn resume_after_exit_async(
     on_done: impl FnOnce(Outcome<String>) + 'static,
 ) {
     let deadline = Instant::now() + timeout;
-    let on_done: Rc<RefCell<Option<Box<dyn FnOnce(Outcome<String>)>>>> =
+    let on_done: SharedOnceCallback<Outcome<String>> =
         Rc::new(RefCell::new(Some(Box::new(on_done))));
     attempt_resume_once(
         worker.clone(),
@@ -294,7 +295,7 @@ fn attempt_resume_once(
     refresh_proxy: bool,
     should_continue: Rc<dyn Fn() -> bool>,
     register_timer: Rc<dyn Fn(Option<glib::SourceId>)>,
-    on_done: Rc<RefCell<Option<Box<dyn FnOnce(Outcome<String>)>>>>,
+    on_done: SharedOnceCallback<Outcome<String>>,
 ) {
     let next_worker = worker.clone();
     let req_builder = build_request.clone();
@@ -442,7 +443,9 @@ pub struct Window {
     refresh_source: RefCell<Option<glib::SourceId>>,
     closing: Cell<bool>,
     single_instance: bool,
+    #[cfg(any(test, feature = "automation"))]
     isolated_test: bool,
+    #[cfg(any(test, feature = "automation"))]
     allow_hide_in_test: Cell<bool>,
     tray_host_available: Cell<bool>,
     hidden_to_tray: Cell<bool>,
@@ -565,7 +568,9 @@ impl Window {
 
         let ui_prefs = Rc::new(UiPrefsStore::open_for_home(&options.home));
         let single_instance = !app.flags().contains(gio::ApplicationFlags::NON_UNIQUE);
-        let isolated_test = std::env::var("ANULUS_GTK_ISOLATED_TEST").as_deref() == Ok("1");
+        #[cfg(any(test, feature = "automation"))]
+        let isolated_test = crate::is_isolated_test_env();
+        #[cfg(any(test, feature = "automation"))]
         let allow_hide_in_test =
             std::env::var("ANULUS_GTK_TEST_ALLOW_HIDE_ON_CLOSE").as_deref() == Ok("1");
         let sleep_inhibitor: Box<dyn SleepInhibitor> =
@@ -615,7 +620,9 @@ impl Window {
             refresh_source: RefCell::new(None),
             closing: Cell::new(false),
             single_instance,
+            #[cfg(any(test, feature = "automation"))]
             isolated_test,
+            #[cfg(any(test, feature = "automation"))]
             allow_hide_in_test: Cell::new(allow_hide_in_test),
             tray_host_available: Cell::new(false),
             hidden_to_tray: Cell::new(false),
@@ -1556,7 +1563,10 @@ impl Window {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_| {
+                #[cfg(any(test, feature = "automation"))]
                 let effective_isolated = this.isolated_test && !this.allow_hide_in_test.get();
+                #[cfg(not(any(test, feature = "automation")))]
+                let effective_isolated = false;
                 if !this.closing.get()
                     && should_hide_on_close(effective_isolated, this.tray_host_available.get())
                 {

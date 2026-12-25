@@ -7,3 +7,4 @@ Icon=io.github.groundgrounder.Anulus
 Terminal=false
 Categories=Development;Utility;
 StartupWMClass=io.github.groundgrounder.Anulus
+SingleMainWindow=true
