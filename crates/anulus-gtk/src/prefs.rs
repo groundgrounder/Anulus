@@ -15,6 +15,10 @@ use std::{
 const PREFS_VERSION: u64 = 1;
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(150);
 pub const MAX_SESSION_PREFS: usize = 200;
+pub const MIN_SIDEBAR_WIDTH: f64 = 218.0;
+pub const MAX_SIDEBAR_WIDTH: f64 = 490.0;
+pub const DEFAULT_LEFT_SIDEBAR_WIDTH: f64 = 272.0;
+pub const DEFAULT_RIGHT_SIDEBAR_WIDTH: f64 = 344.0;
 
 #[cfg(test)]
 use std::sync::{
@@ -124,11 +128,29 @@ struct SessionControlRecord {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LayoutPrefs {
+    pub left_visible: Option<bool>,
+    pub right_visible: Option<bool>,
+    pub left_width: Option<u32>,
+    pub right_width: Option<u32>,
+}
+
+impl LayoutPrefs {
+    fn is_empty(&self) -> bool {
+        self.left_visible.is_none()
+            && self.right_visible.is_none()
+            && self.left_width.is_none()
+            && self.right_width.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct UiPrefsFile {
     last_manual_engine: Option<String>,
     engines: BTreeMap<String, EngineControlPref>,
     sessions: BTreeMap<String, SessionControlRecord>,
     next_session_seq: u64,
+    layout: LayoutPrefs,
 }
 
 pub fn resolve_ui_prefs_path(env: &LaunchEnv, is_test_build: bool) -> Option<PathBuf> {
@@ -361,6 +383,69 @@ impl UiPrefsStore {
         }
     }
 
+    pub fn layout_prefs(&self) -> LayoutPrefs {
+        self.state.borrow().layout.clone()
+    }
+
+    pub fn set_left_sidebar_visible(&self, visible: bool) {
+        self.update_layout(|layout| {
+            if layout.left_visible == Some(visible) {
+                return false;
+            }
+            layout.left_visible = Some(visible);
+            true
+        });
+    }
+
+    pub fn set_right_sidebar_visible(&self, visible: bool) {
+        self.update_layout(|layout| {
+            if layout.right_visible == Some(visible) {
+                return false;
+            }
+            layout.right_visible = Some(visible);
+            true
+        });
+    }
+
+    pub fn set_left_sidebar_width(&self, width: f64) {
+        let Some(clamped) = sanitize_sidebar_width(width) else {
+            return;
+        };
+        self.update_layout(|layout| {
+            if layout.left_width == Some(clamped) {
+                return false;
+            }
+            layout.left_width = Some(clamped);
+            true
+        });
+    }
+
+    pub fn set_right_sidebar_width(&self, width: f64) {
+        let Some(clamped) = sanitize_sidebar_width(width) else {
+            return;
+        };
+        self.update_layout(|layout| {
+            if layout.right_width == Some(clamped) {
+                return false;
+            }
+            layout.right_width = Some(clamped);
+            true
+        });
+    }
+
+    fn update_layout(&self, mutate: impl FnOnce(&mut LayoutPrefs) -> bool) {
+        let snapshot = {
+            let mut state = self.state.borrow_mut();
+            if !mutate(&mut state.layout) {
+                return;
+            }
+            self.path.is_some().then(|| state.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.schedule_persist(snapshot);
+        }
+    }
+
     fn schedule_persist(&self, snapshot: UiPrefsFile) {
         let Some(path) = self.path.clone() else {
             return;
@@ -392,6 +477,13 @@ impl Drop for UiPrefsStore {
     fn drop(&mut self) {
         self.flush();
     }
+}
+
+fn sanitize_sidebar_width(raw: f64) -> Option<u32> {
+    if !raw.is_finite() {
+        return None;
+    }
+    Some(raw.round().clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH) as u32)
 }
 
 fn nonblank_str(value: Option<&Value>) -> Option<String> {
@@ -458,11 +550,25 @@ fn decode_prefs(raw: &[u8]) -> Option<UiPrefsFile> {
         }
     }
     trim_sessions(&mut sessions);
+    let mut layout = LayoutPrefs::default();
+    if let Some(map) = value.get("layout").and_then(Value::as_object) {
+        layout.left_visible = map.get("left_visible").and_then(Value::as_bool);
+        layout.right_visible = map.get("right_visible").and_then(Value::as_bool);
+        layout.left_width = map
+            .get("left_width")
+            .and_then(Value::as_f64)
+            .and_then(sanitize_sidebar_width);
+        layout.right_width = map
+            .get("right_width")
+            .and_then(Value::as_f64)
+            .and_then(sanitize_sidebar_width);
+    }
     Some(UiPrefsFile {
         last_manual_engine,
         engines,
         sessions,
         next_session_seq,
+        layout,
     })
 }
 
@@ -525,6 +631,22 @@ fn encode_prefs(prefs: &UiPrefsFile) -> Value {
         if !sessions.is_empty() {
             root.insert("sessions".into(), Value::Object(sessions));
         }
+    }
+    if !prefs.layout.is_empty() {
+        let mut layout = Map::new();
+        if let Some(v) = prefs.layout.left_visible {
+            layout.insert("left_visible".into(), Value::Bool(v));
+        }
+        if let Some(v) = prefs.layout.right_visible {
+            layout.insert("right_visible".into(), Value::Bool(v));
+        }
+        if let Some(w) = prefs.layout.left_width {
+            layout.insert("left_width".into(), json!(w));
+        }
+        if let Some(w) = prefs.layout.right_width {
+            layout.insert("right_width".into(), json!(w));
+        }
+        root.insert("layout".into(), Value::Object(layout));
     }
     Value::Object(root)
 }

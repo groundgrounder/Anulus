@@ -1,5 +1,6 @@
 use crate::{
     i18n::{self, Key, text},
+    ui,
     window::{Window, clear, icon_button},
 };
 use anulus_core::{
@@ -16,8 +17,7 @@ pub fn render(window: &Rc<Window>, overview: &HostOverview) {
     clear(&window.tree);
 
     if !overview.undelivered_receipts.is_empty() || !overview.pending_dispatches.is_empty() {
-        let notices = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        notices.add_css_class("governance-notices");
+        let notices = ui::vbox(6, &["governance-notices"]);
         for receipt in &overview.undelivered_receipts {
             notices.append(&receipt_notice(window, receipt));
         }
@@ -32,8 +32,7 @@ pub fn render(window: &Rc<Window>, overview: &HostOverview) {
         (Role::L2Interactive, Key::L2Section),
         (Role::L3, Key::L3Section),
     ] {
-        let section = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        section.add_css_class("workspace-section");
+        let section = ui::vbox(2, &["workspace-section"]);
         let caption = label(text(key));
         caption.add_css_class("section-caption");
         section.append(&caption);
@@ -48,11 +47,42 @@ pub fn render(window: &Rc<Window>, overview: &HostOverview) {
     }
 }
 
-fn receipt_notice(window: &Rc<Window>, receipt: &UndeliveredReceipt) -> gtk4::Box {
-    let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    strip.add_css_class("notice");
-    strip.add_css_class("notice-receipt");
+fn notice_shell(
+    tone_class: &str,
+    icon_name: &str,
+    icon_class: &str,
+    headline: &str,
+    subtitle_text: &str,
+    title_tip: &str,
+    subtitle_tip: Option<&str>,
+) -> (gtk4::Box, gtk4::Box) {
+    let strip = ui::vbox(6, &["notice"]);
+    strip.add_css_class(tone_class);
 
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let icon = gtk4::Image::from_icon_name(icon_name);
+    icon.add_css_class(icon_class);
+    icon.set_valign(gtk4::Align::Center);
+    let title = label(headline);
+    title.add_css_class("notice-title");
+    title.set_tooltip_text(Some(title_tip));
+    header.append(&icon);
+    header.append(&title);
+    strip.append(&header);
+
+    let subtitle = label(subtitle_text);
+    subtitle.add_css_class("notice-subtitle");
+    if let Some(tip) = subtitle_tip {
+        subtitle.set_tooltip_text(Some(tip));
+    }
+    strip.append(&subtitle);
+
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    strip.append(&actions);
+    (strip, actions)
+}
+
+fn receipt_notice(window: &Rc<Window>, receipt: &UndeliveredReceipt) -> gtk4::Box {
     let headline = format!(
         "{} · {}",
         text(Key::ReceiptUndeliveredTitle),
@@ -68,24 +98,15 @@ fn receipt_notice(window: &Rc<Window>, receipt: &UndeliveredReceipt) -> gtk4::Bo
     } else {
         summary_tip
     };
-
-    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let icon = gtk4::Image::from_icon_name("dialog-information-symbolic");
-    icon.add_css_class("notice-accent-icon");
-    icon.set_valign(gtk4::Align::Center);
-    let title = label(&headline);
-    title.add_css_class("notice-title");
-    title.set_tooltip_text(Some(&tooltip));
-    header.append(&icon);
-    header.append(&title);
-    strip.append(&header);
-
-    let subtitle = label(&subtitle_text);
-    subtitle.add_css_class("notice-subtitle");
-    subtitle.set_tooltip_text(Some(&tooltip));
-    strip.append(&subtitle);
-
-    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let (strip, actions) = notice_shell(
+        "notice-receipt",
+        "dialog-information-symbolic",
+        "notice-accent-icon",
+        &headline,
+        &subtitle_text,
+        &tooltip,
+        Some(&tooltip),
+    );
     if receipt
         .report_path
         .as_ref()
@@ -97,9 +118,7 @@ fn receipt_notice(window: &Rc<Window>, receipt: &UndeliveredReceipt) -> gtk4::Bo
         view_btn.connect_clicked(glib::clone!(
             #[weak]
             window,
-            move |_| {
-                window.open_receipt_report(&receipt_clone);
-            }
+            move |_| window.open_receipt_report(&receipt_clone)
         ));
         actions.append(&view_btn);
     }
@@ -110,19 +129,13 @@ fn receipt_notice(window: &Rc<Window>, receipt: &UndeliveredReceipt) -> gtk4::Bo
     dismiss_btn.connect_clicked(glib::clone!(
         #[weak]
         window,
-        move |_| {
-            window.dismiss_receipt(receipt_id.clone());
-        }
+        move |_| window.dismiss_receipt(receipt_id.clone())
     ));
     actions.append(&dismiss_btn);
-    strip.append(&actions);
     strip
 }
 
 fn dispatch_notice(window: &Rc<Window>, pending: &anulus_core::PendingDispatch) -> gtk4::Box {
-    let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    strip.add_css_class("notice");
-    strip.add_css_class("notice-dispatch");
     let (headline, tip) = if pending.role == Role::L2Handoff {
         (
             format!("{} · {}", text(Key::HandoffLabel), pending.target),
@@ -135,22 +148,15 @@ fn dispatch_notice(window: &Rc<Window>, pending: &anulus_core::PendingDispatch) 
         )
     };
     let subtitle_text = format!("{} · {}", i18n::role(pending.role), pending.target);
-    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let warning = gtk4::Image::from_icon_name("dialog-warning-symbolic");
-    warning.add_css_class("warning-icon");
-    warning.set_valign(gtk4::Align::Center);
-    let title = label(&headline);
-    title.add_css_class("notice-title");
-    title.set_tooltip_text(Some(tip));
-    header.append(&warning);
-    header.append(&title);
-    strip.append(&header);
-
-    let subtitle = label(&subtitle_text);
-    subtitle.add_css_class("notice-subtitle");
-    strip.append(&subtitle);
-
-    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let (strip, actions) = notice_shell(
+        "notice-dispatch",
+        "dialog-warning-symbolic",
+        "warning-icon",
+        &headline,
+        &subtitle_text,
+        tip,
+        None,
+    );
     for (key, allow) in [(Key::AllowBtn, true), (Key::DenyBtn, false)] {
         let button = gtk4::Button::with_label(text(key));
         button.add_css_class("compact-btn");
@@ -161,14 +167,27 @@ fn dispatch_notice(window: &Rc<Window>, pending: &anulus_core::PendingDispatch) 
         button.connect_clicked(glib::clone!(
             #[weak]
             window,
-            move |_| {
-                window.confirm_dispatch(job.clone(), allow);
-            }
+            move |_| window.confirm_dispatch(job.clone(), allow)
         ));
         actions.append(&button);
     }
-    strip.append(&actions);
     strip
+}
+
+fn add_activate_key_controller(widget: &impl IsA<gtk4::Widget>, on_activate: impl Fn() + 'static) {
+    let key = gtk4::EventControllerKey::new();
+    key.connect_key_pressed(move |_, key, _, _| {
+        if matches!(
+            key,
+            gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space
+        ) {
+            on_activate();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    widget.add_controller(key);
 }
 
 fn workspace_rows(
@@ -186,8 +205,7 @@ fn workspace_rows(
     let has_sessions = !open.is_empty();
     let is_collapsed = window.collapsed_workspaces.borrow().contains(&workspace.id);
 
-    let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-    head.add_css_class("workspace-head");
+    let head = ui::hbox(2, &["workspace-head"]);
     {
         let disclosure = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         disclosure.set_width_request(16);
@@ -224,25 +242,14 @@ fn workspace_rows(
                 }
             ));
             disclosure.add_controller(click);
-            let key = gtk4::EventControllerKey::new();
-            key.connect_key_pressed(glib::clone!(
-                #[weak]
-                window,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, key, _, _| {
-                    if matches!(
-                        key,
-                        gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space
-                    ) {
-                        window.toggle_workspace_collapsed(&key_ws_id);
-                        glib::Propagation::Stop
-                    } else {
-                        glib::Propagation::Proceed
-                    }
-                }
-            ));
-            disclosure.add_controller(key);
+            add_activate_key_controller(
+                &disclosure,
+                glib::clone!(
+                    #[weak]
+                    window,
+                    move || window.toggle_workspace_collapsed(&key_ws_id)
+                ),
+            );
         }
         head.append(&disclosure);
     }
@@ -309,8 +316,7 @@ fn workspace_rows(
         return;
     }
 
-    let sessions = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    sessions.add_css_class("workspace-sessions");
+    let sessions = ui::vbox(2, &["workspace-sessions"]);
     let mut batched_ids = BTreeSet::new();
     let mut batch_widgets = Vec::new();
     if workspace.role == Role::L3 {
@@ -354,8 +360,7 @@ fn workspace_rows(
                 header.append(&lock);
             }
 
-            let detail = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-            detail.add_css_class("batch-children");
+            let detail = ui::vbox(2, &["batch-children"]);
             for member in members {
                 let active_children = active_child_sessions(overview, &member.session_id);
                 detail.append(&session_row(window, member, true, &active_children));
@@ -456,11 +461,7 @@ pub fn session_state(session: &SessionOverview) -> (Key, &'static str) {
 }
 
 pub fn label(value: &str) -> gtk4::Label {
-    let label = gtk4::Label::new(Some(value));
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
-    label.set_ellipsize(pango::EllipsizeMode::End);
-    label
+    ui::ellipsized_label(Some(value), &[], 0.0, true, pango::EllipsizeMode::End)
 }
 
 pub fn is_session_read_only(session: &SessionOverview) -> bool {
@@ -503,8 +504,7 @@ fn session_row(
     child: bool,
     active_children: &[&SessionOverview],
 ) -> gtk4::Box {
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    row.add_css_class("session-row");
+    let row = ui::hbox(0, &["session-row"]);
     row.set_focusable(true);
     row.set_accessible_role(gtk4::AccessibleRole::Button);
     row.set_cursor_from_name(Some("pointer"));
@@ -547,11 +547,9 @@ fn session_row(
         Some(format_active_children_summary(active_children))
     };
     if let Some(summary) = children_summary.as_deref() {
-        let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
-        badge.add_css_class("child-sessions-badge");
+        let badge = ui::hbox(3, &["child-sessions-badge"]);
         badge.set_valign(gtk4::Align::Center);
-        let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        dot.add_css_class("child-sessions-dot");
+        let dot = ui::hbox(0, &["child-sessions-dot"]);
         dot.set_valign(gtk4::Align::Center);
         if active_children
             .iter()
@@ -618,25 +616,14 @@ fn session_row(
         }
     ));
     row.add_controller(click);
-    let key = gtk4::EventControllerKey::new();
-    key.connect_key_pressed(glib::clone!(
-        #[weak]
-        window,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
-        move |_, key, _, _| {
-            if matches!(
-                key,
-                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space
-            ) {
-                window.select(&id);
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        }
-    ));
-    row.add_controller(key);
+    add_activate_key_controller(
+        &row,
+        glib::clone!(
+            #[weak]
+            window,
+            move || window.select(&id)
+        ),
+    );
     if session.protocol.exit.is_none() && session.protocol.state != SessionState::Exited {
         let click = gtk4::GestureClick::builder().button(3).build();
         click.set_propagation_phase(gtk4::PropagationPhase::Bubble);

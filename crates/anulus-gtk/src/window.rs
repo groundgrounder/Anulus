@@ -8,7 +8,7 @@ use crate::{
     sidebar,
     stage::SessionStage,
     tray::{GtkSleepInhibitor, SleepInhibitor, TrayCallbacks, TrayController},
-    views,
+    ui, views,
     worker::{
         Choices, InitConfigError, Outcome, StartupOutcome, Worker, sanitize_credentials_in_error,
     },
@@ -31,6 +31,8 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+
+type RestartPollHooks = (Rc<dyn Fn() -> bool>, Rc<dyn Fn(Option<glib::SourceId>)>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TreeFingerprint {
@@ -243,6 +245,12 @@ fn is_session_exited_for_resume(host: &AnulusHost, session_id: &str) -> bool {
 
 type SharedOnceCallback<T> = Rc<RefCell<Option<Box<dyn FnOnce(T)>>>>;
 
+fn invoke_once<T>(slot: &SharedOnceCallback<T>, value: T) {
+    if let Some(cb) = slot.borrow_mut().take() {
+        cb(value);
+    }
+}
+
 pub(crate) fn close_for_resume_async(
     worker: &Worker,
     session_id: String,
@@ -265,28 +273,16 @@ pub(crate) fn close_for_resume_async(
                 return;
             }
             match result {
-                Ok(true) => {
-                    let cb = on_done.borrow_mut().take();
-                    if let Some(cb) = cb {
-                        cb(Ok(()));
-                    }
-                }
-                Err(error) => {
-                    let cb = on_done.borrow_mut().take();
-                    if let Some(cb) = cb {
-                        cb(Err(error));
-                    }
-                }
-                Ok(false) => {
-                    schedule_close_poll(
-                        next_worker,
-                        session_id,
-                        deadline,
-                        should_continue,
-                        register_timer,
-                        on_done,
-                    );
-                }
+                Ok(true) => invoke_once(&on_done, Ok(())),
+                Err(error) => invoke_once(&on_done, Err(error)),
+                Ok(false) => schedule_close_poll(
+                    next_worker,
+                    session_id,
+                    deadline,
+                    should_continue,
+                    register_timer,
+                    on_done,
+                ),
             }
         },
     );
@@ -324,28 +320,16 @@ fn schedule_close_poll(
                     return;
                 }
                 match result {
-                    Ok(true) => {
-                        let cb = on_done.borrow_mut().take();
-                        if let Some(cb) = cb {
-                            cb(Ok(()));
-                        }
-                    }
-                    Err(error) => {
-                        let cb = on_done.borrow_mut().take();
-                        if let Some(cb) = cb {
-                            cb(Err(error));
-                        }
-                    }
-                    Ok(false) => {
-                        schedule_close_poll(
-                            next_worker,
-                            session_id,
-                            deadline,
-                            should_continue,
-                            register_for_cb,
-                            on_done,
-                        );
-                    }
+                    Ok(true) => invoke_once(&on_done, Ok(())),
+                    Err(error) => invoke_once(&on_done, Err(error)),
+                    Ok(false) => schedule_close_poll(
+                        next_worker,
+                        session_id,
+                        deadline,
+                        should_continue,
+                        register_for_cb,
+                        on_done,
+                    ),
                 }
             },
         );
@@ -421,24 +405,11 @@ fn attempt_resume_once(
                 return;
             }
             match attempt {
-                ResumeAttempt::Resumed(id) => {
-                    let cb = on_done.borrow_mut().take();
-                    if let Some(cb) = cb {
-                        cb(Ok(id));
-                    }
-                }
-                ResumeAttempt::Failed(error) => {
-                    let cb = on_done.borrow_mut().take();
-                    if let Some(cb) = cb {
-                        cb(Err(error));
-                    }
-                }
+                ResumeAttempt::Resumed(id) => invoke_once(&on_done, Ok(id)),
+                ResumeAttempt::Failed(error) => invoke_once(&on_done, Err(error)),
                 ResumeAttempt::StillRunning(error) => {
                     if Instant::now() >= deadline {
-                        let cb = on_done.borrow_mut().take();
-                        if let Some(cb) = cb {
-                            cb(Err(error));
-                        }
+                        invoke_once(&on_done, Err(error));
                         return;
                     }
                     let register_for_cb = register_timer.clone();
@@ -508,6 +479,16 @@ pub struct Window {
     pub ui_prefs: Rc<UiPrefsStore>,
     left: adw::OverlaySplitView,
     right: adw::OverlaySplitView,
+    start_controls: gtk4::WindowControls,
+    end_controls: gtk4::WindowControls,
+    left_start_controls_slot: gtk4::Box,
+    middle_start_controls_slot: gtk4::Box,
+    middle_end_controls_slot: gtk4::Box,
+    user_left_visible: Cell<bool>,
+    user_right_visible: Cell<bool>,
+    breakpoint_left_narrow: Cell<bool>,
+    breakpoint_right_narrow: Cell<bool>,
+    applying_layout: Cell<bool>,
     stage: SessionStage,
     editor: Rc<Editor>,
     middle_title: adw::WindowTitle,
@@ -524,8 +505,8 @@ pub struct Window {
     resumed_sessions: RefCell<BTreeSet<String>>,
     active_history_popover: RefCell<Option<gtk4::Popover>>,
     active_history_workspace: RefCell<Option<String>>,
-    active_session_context_popover: RefCell<Option<gtk4::Popover>>,
-    settings_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
+    active_session_context_popover: RefCell<Option<gtk4::PopoverMenu>>,
+    settings_dialog: RefCell<Option<glib::WeakRef<adw::PreferencesDialog>>>,
     settings_controller: RefCell<Option<std::rc::Weak<crate::settings::SettingsController>>>,
     settings_opening: Cell<bool>,
     stats_window: RefCell<Option<crate::stats::StatsWindowRef>>,
@@ -570,6 +551,7 @@ impl Window {
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
         }
+        crate::palette::sync_high_contrast_css(theme.is_high_contrast());
 
         let widget = adw::ApplicationWindow::builder()
             .application(app)
@@ -581,68 +563,87 @@ impl Window {
         let toast = adw::ToastOverlay::new();
         widget.set_content(Some(&toast));
 
+        let ui_prefs = Rc::new(UiPrefsStore::open_for_home(&options.home));
+        let layout_prefs = ui_prefs.layout_prefs();
+        let user_left_visible = layout_prefs.left_visible.unwrap_or(true);
+        let user_right_visible = layout_prefs.right_visible.unwrap_or(true);
+        let initial_left_width = layout_prefs
+            .left_width
+            .map(f64::from)
+            .unwrap_or(crate::prefs::DEFAULT_LEFT_SIDEBAR_WIDTH);
+        let initial_right_width = layout_prefs
+            .right_width
+            .map(f64::from)
+            .unwrap_or(crate::prefs::DEFAULT_RIGHT_SIDEBAR_WIDTH);
+
         let left = adw::OverlaySplitView::new();
         let right = adw::OverlaySplitView::new();
         right.set_sidebar_position(gtk4::PackType::End);
         left.set_content(Some(&right));
         toast.set_child(Some(&left));
 
-        // Left pane: integrated header with icon actions and workspace tree.
+        // Left pane: per-column WindowHandle header with icon actions and workspace tree.
         let left_pane = adw::ToolbarView::new();
         left_pane.add_css_class("workspaces-pane");
-        let left_header = adw::HeaderBar::new();
-        left_header.add_css_class("pane-header");
-        left_header.set_show_start_title_buttons(true);
-        left_header.set_show_end_title_buttons(false);
-        left_header.set_show_title(false);
+        let left_header = ui::PaneHeader::new(false, None);
         let settings = icon_button("preferences-system-symbolic", Key::SettingsTitle);
-        let stats = stats_icon_button(Key::StatsTitle);
+        let stats = icon_button("view-grid-symbolic", Key::StatsTitle);
         let diagnostics = icon_button("dialog-warning-symbolic", Key::DiagnosticsTitle);
         diagnostics.add_css_class("warning-icon");
         diagnostics.set_visible(false);
-        left_header.pack_start(&settings);
-        left_header.pack_start(&stats);
-        left_header.pack_start(&diagnostics);
+        left_header.append_start(&settings);
+        left_header.append_start(&stats);
+        left_header.append_start(&diagnostics);
         let left_collapse = toggle(&left, "sidebar-show-symbolic", Key::WorkspaceTitle);
-        left_header.pack_end(&left_collapse);
-        left_pane.add_top_bar(&left_header);
+        left_header.append_end(&left_collapse);
+        let left_start_controls_slot = left_header.start_controls_slot.clone();
+        left_pane.add_top_bar(&left_header.widget);
 
-        let tree = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        tree.add_css_class("workspace-tree");
+        let tree = ui::vbox(6, &["workspace-tree"]);
         left_pane.set_content(Some(&scroll(&tree)));
 
-        // Right pane: Editor with integrated HeaderBar and collapse button.
+        // Right pane: Editor with integrated WindowHandle header and collapse button.
         let right_collapse = toggle(&right, "sidebar-show-right-symbolic", Key::FilesTitle);
         let editor = Editor::new(&worker, &widget, &right_collapse);
         editor.set_home(options.home.clone());
 
-        split_pane(&left, &left_pane, gtk4::Align::End, 272.0, 1.0);
-        split_pane(&right, &editor.widget, gtk4::Align::Start, 344.0, -1.0);
+        {
+            let prefs = ui_prefs.clone();
+            split_pane(
+                &left,
+                &left_pane,
+                gtk4::Align::End,
+                initial_left_width,
+                user_left_visible,
+                1.0,
+                move |w| prefs.set_left_sidebar_width(w),
+            );
+        }
+        {
+            let prefs = ui_prefs.clone();
+            split_pane(
+                &right,
+                &editor.widget,
+                gtk4::Align::Start,
+                initial_right_width,
+                user_right_visible,
+                -1.0,
+                move |w| prefs.set_right_sidebar_width(w),
+            );
+        }
 
-        // Middle pane: integrated HeaderBar + SessionStage container.
+        // Middle pane: WindowHandle header + SessionStage container.
         let middle_pane = adw::ToolbarView::new();
         middle_pane.add_css_class("chat-pane");
-        let middle_header = adw::HeaderBar::new();
-        middle_header.add_css_class("pane-header");
-        left.bind_property("show-sidebar", &middle_header, "show-start-title-buttons")
-            .invert_boolean()
-            .sync_create()
-            .build();
-        right
-            .bind_property("show-sidebar", &middle_header, "show-end-title-buttons")
-            .invert_boolean()
-            .sync_create()
-            .build();
+        let middle_title = adw::WindowTitle::new(text(Key::AppTitle), "");
+        let middle_header = ui::PaneHeader::new(false, Some(middle_title.upcast_ref()));
 
         let middle_left_expand = toggle(&left, "sidebar-show-symbolic", Key::WorkspaceTitle);
         left.bind_property("show-sidebar", &middle_left_expand, "visible")
             .invert_boolean()
             .sync_create()
             .build();
-        middle_header.pack_start(&middle_left_expand);
-
-        let middle_title = adw::WindowTitle::new(text(Key::AppTitle), "");
-        middle_header.set_title_widget(Some(&middle_title));
+        middle_header.append_start(&middle_left_expand);
 
         let middle_right_expand = toggle(&right, "sidebar-show-right-symbolic", Key::FilesTitle);
         right
@@ -655,17 +656,21 @@ impl Window {
         parent.add_css_class("header-action");
         parent.set_visible(false);
 
-        // Pack right-to-left on end side so visual order is:
-        // [返回上级] [展开右栏(折叠时)] [窗口控制(折叠时)]
-        middle_header.pack_end(&middle_right_expand);
-        middle_header.pack_end(&parent);
-        middle_pane.add_top_bar(&middle_header);
+        // Visual order on end side: [返回上级] [展开右栏(折叠时)] [窗口控制(折叠时)]
+        middle_header.append_end(&parent);
+        middle_header.append_end(&middle_right_expand);
+        let middle_start_controls_slot = middle_header.start_controls_slot.clone();
+        let middle_end_controls_slot = middle_header.end_controls_slot.clone();
+        middle_pane.add_top_bar(&middle_header.widget);
+
+        // Single window-level pair of WindowControls dynamically relocated across visible panes.
+        let start_controls = gtk4::WindowControls::new(gtk4::PackType::Start);
+        let end_controls = gtk4::WindowControls::new(gtk4::PackType::End);
 
         let stage = SessionStage::new();
         middle_pane.set_content(Some(&stage.widget));
         right.set_content(Some(&middle_pane));
 
-        let ui_prefs = Rc::new(UiPrefsStore::open_for_home(&options.home));
         let single_instance = !app.flags().contains(gio::ApplicationFlags::NON_UNIQUE);
         #[cfg(any(test, feature = "automation"))]
         let isolated_test = crate::is_isolated_test_env();
@@ -685,6 +690,16 @@ impl Window {
             ui_prefs,
             left,
             right,
+            start_controls,
+            end_controls,
+            left_start_controls_slot,
+            middle_start_controls_slot,
+            middle_end_controls_slot,
+            user_left_visible: Cell::new(user_left_visible),
+            user_right_visible: Cell::new(user_right_visible),
+            breakpoint_left_narrow: Cell::new(false),
+            breakpoint_right_narrow: Cell::new(false),
+            applying_layout: Cell::new(false),
             stage,
             editor,
             middle_title,
@@ -702,7 +717,7 @@ impl Window {
             active_history_popover: RefCell::new(None),
             active_history_workspace: RefCell::new(None),
             active_session_context_popover: RefCell::new(None),
-            settings_window: RefCell::new(None),
+            settings_dialog: RefCell::new(None),
             settings_controller: RefCell::new(None),
             settings_opening: Cell::new(false),
             stats_window: RefCell::new(None),
@@ -764,22 +779,29 @@ impl Window {
             window,
             move |_| views::stats(&window)
         ));
+        window.sync_window_controls();
+        window.install_layout_and_breakpoints();
         window.attach(app);
         theme.connect_dark_notify(glib::clone!(
             #[weak]
             window,
             move |_| {
-                window.stage.apply_theme();
-                window.editor.apply_theme();
-                window.apply_stats_theme();
+                window.apply_theme_all();
             }
         ));
         theme.connect_accent_color_rgba_notify(glib::clone!(
             #[weak]
             window,
             move |_| {
-                window.stage.apply_theme();
-                window.editor.apply_theme();
+                window.apply_theme_all();
+            }
+        ));
+        theme.connect_high_contrast_notify(glib::clone!(
+            #[weak]
+            window,
+            move |mgr| {
+                crate::palette::sync_high_contrast_css(mgr.is_high_contrast());
+                window.apply_theme_all();
             }
         ));
         window.widget.connect_destroy(glib::clone!(
@@ -792,7 +814,7 @@ impl Window {
                     tray.teardown();
                 }
                 window.hold_guard.borrow_mut().take();
-                window.close_settings_window();
+                window.close_settings_dialog();
                 window.close_stats_window();
                 window.dismiss_session_context_popover();
                 let source = window.refresh_source.borrow_mut().take();
@@ -804,6 +826,169 @@ impl Window {
         ));
         window.start_host();
         window
+    }
+
+    fn mount_window_controls(
+        controls: &gtk4::WindowControls,
+        target: &gtk4::Box,
+        slots: &[&gtk4::Box],
+    ) {
+        let target_widget = target.upcast_ref::<gtk4::Widget>();
+        let already_in_target = controls
+            .parent()
+            .is_some_and(|parent| parent == *target_widget);
+        if !already_in_target {
+            if let Some(old_parent) = controls
+                .parent()
+                .and_then(|p| p.downcast::<gtk4::Box>().ok())
+            {
+                old_parent.remove(controls);
+            }
+            target.append(controls);
+        }
+        let non_empty = !controls.is_empty();
+        for slot in slots {
+            let is_target = slot.upcast_ref::<gtk4::Widget>() == target_widget;
+            slot.set_visible(is_target && non_empty);
+        }
+    }
+
+    pub(crate) fn sync_window_controls(&self) {
+        let left_docked = self.left.shows_sidebar() && !self.left.is_collapsed();
+        let start_target = if left_docked {
+            &self.left_start_controls_slot
+        } else {
+            &self.middle_start_controls_slot
+        };
+        Self::mount_window_controls(
+            &self.start_controls,
+            start_target,
+            &[
+                &self.left_start_controls_slot,
+                &self.middle_start_controls_slot,
+            ],
+        );
+
+        let right_docked = self.right.shows_sidebar() && !self.right.is_collapsed();
+        let right_end_slot = self.editor.header_end_controls_slot();
+        let end_target = if right_docked {
+            right_end_slot
+        } else {
+            &self.middle_end_controls_slot
+        };
+        Self::mount_window_controls(
+            &self.end_controls,
+            end_target,
+            &[right_end_slot, &self.middle_end_controls_slot],
+        );
+    }
+
+    pub(crate) fn apply_breakpoint_layout(&self, right_narrow: bool, left_narrow: bool) {
+        self.breakpoint_right_narrow.set(right_narrow);
+        self.breakpoint_left_narrow.set(left_narrow);
+        self.applying_layout.set(true);
+
+        if right_narrow {
+            self.right.set_collapsed(true);
+            self.right.set_show_sidebar(false);
+        } else {
+            self.right.set_collapsed(false);
+            self.right.set_show_sidebar(self.user_right_visible.get());
+        }
+
+        if left_narrow {
+            self.left.set_collapsed(true);
+            self.left.set_show_sidebar(false);
+        } else {
+            self.left.set_collapsed(false);
+            self.left.set_show_sidebar(self.user_left_visible.get());
+        }
+
+        self.applying_layout.set(false);
+        self.sync_window_controls();
+    }
+
+    fn install_layout_and_breakpoints(self: &Rc<Self>) {
+        self.left.connect_show_sidebar_notify(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |split| {
+                if !window.applying_layout.get() && !window.breakpoint_left_narrow.get() {
+                    let visible = split.shows_sidebar();
+                    window.user_left_visible.set(visible);
+                    window.ui_prefs.set_left_sidebar_visible(visible);
+                }
+                window.sync_window_controls();
+            }
+        ));
+        self.right.connect_show_sidebar_notify(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |split| {
+                if !window.applying_layout.get() && !window.breakpoint_right_narrow.get() {
+                    let visible = split.shows_sidebar();
+                    window.user_right_visible.set(visible);
+                    window.ui_prefs.set_right_sidebar_visible(visible);
+                }
+                window.sync_window_controls();
+            }
+        ));
+        self.left.connect_collapsed_notify(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.sync_window_controls()
+        ));
+        self.right.connect_collapsed_notify(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.sync_window_controls()
+        ));
+        self.start_controls.connect_empty_notify(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.sync_window_controls()
+        ));
+        self.end_controls.connect_empty_notify(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.sync_window_controls()
+        ));
+
+        // Breakpoint 1 (medium <= 960sp): auto-collapse right files pane.
+        let bp_medium = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            960.0,
+            adw::LengthUnit::Sp,
+        ));
+        bp_medium.connect_apply(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.apply_breakpoint_layout(true, false)
+        ));
+        bp_medium.connect_unapply(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.apply_breakpoint_layout(false, false)
+        ));
+        self.widget.add_breakpoint(bp_medium);
+
+        // Breakpoint 2 (narrow <= 720sp): auto-collapse both right and left panes into overlay drawers.
+        let bp_narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            720.0,
+            adw::LengthUnit::Sp,
+        ));
+        bp_narrow.connect_apply(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.apply_breakpoint_layout(true, true)
+        ));
+        bp_narrow.connect_unapply(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.apply_breakpoint_layout(false, false)
+        ));
+        self.widget.add_breakpoint(bp_narrow);
     }
 
     pub(crate) fn start_host(self: &Rc<Self>) {
@@ -1054,14 +1239,14 @@ impl Window {
         }
     }
 
-    pub fn existing_settings_window(&self) -> Option<adw::Window> {
+    pub fn existing_settings_dialog(&self) -> Option<adw::PreferencesDialog> {
         let existing = self
-            .settings_window
+            .settings_dialog
             .borrow()
             .as_ref()
             .and_then(glib::WeakRef::upgrade);
         if existing.is_none() {
-            *self.settings_window.borrow_mut() = None;
+            *self.settings_dialog.borrow_mut() = None;
         }
         existing
     }
@@ -1081,34 +1266,34 @@ impl Window {
 
     pub fn finish_settings_open(
         &self,
-        win: Option<glib::WeakRef<adw::Window>>,
+        dialog: Option<glib::WeakRef<adw::PreferencesDialog>>,
         ctrl: Option<std::rc::Weak<crate::settings::SettingsController>>,
     ) {
         self.settings_opening.set(false);
-        if let Some(weak) = win {
-            *self.settings_window.borrow_mut() = Some(weak);
+        if let Some(weak) = dialog {
+            *self.settings_dialog.borrow_mut() = Some(weak);
         }
         if let Some(weak_ctrl) = ctrl {
             *self.settings_controller.borrow_mut() = Some(weak_ctrl);
         }
     }
 
-    pub fn clear_settings_window(&self) {
+    pub fn clear_settings_dialog(&self) {
         self.settings_opening.set(false);
-        *self.settings_window.borrow_mut() = None;
+        *self.settings_dialog.borrow_mut() = None;
         *self.settings_controller.borrow_mut() = None;
     }
 
-    pub fn close_settings_window(&self) {
+    pub fn close_settings_dialog(&self) {
         self.settings_opening.set(false);
         *self.settings_controller.borrow_mut() = None;
-        let win = self
-            .settings_window
+        let dialog = self
+            .settings_dialog
             .borrow_mut()
             .take()
             .and_then(|weak| weak.upgrade());
-        if let Some(win) = win {
-            win.close();
+        if let Some(dialog) = dialog {
+            dialog.force_close();
         }
     }
 
@@ -1186,12 +1371,53 @@ impl Window {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_left_sidebar_collapsed(&self) -> bool {
+        self.left.is_collapsed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_right_sidebar_collapsed(&self) -> bool {
+        self.right.is_collapsed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_user_layout_intent(&self) -> (bool, bool) {
+        (self.user_left_visible.get(), self.user_right_visible.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_window_controls(&self) -> (&gtk4::WindowControls, &gtk4::WindowControls) {
+        (&self.start_controls, &self.end_controls)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_control_slots(&self) -> (&gtk4::Box, &gtk4::Box, &gtk4::Box, &gtk4::Box) {
+        (
+            &self.left_start_controls_slot,
+            &self.middle_start_controls_slot,
+            &self.middle_end_controls_slot,
+            self.editor.header_end_controls_slot(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_sidebar_widths(&self) -> (f64, f64) {
+        (
+            self.left.max_sidebar_width(),
+            self.right.max_sidebar_width(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_settings_window_visible(&self) -> bool {
-        self.settings_window
-            .borrow()
-            .as_ref()
-            .and_then(glib::WeakRef::upgrade)
-            .is_some_and(|w| w.is_visible())
+        self.existing_settings_dialog().is_some_and(|dlg| {
+            dlg.is_visible()
+                && (dlg.is_mapped()
+                    || self
+                        .widget
+                        .visible_dialog()
+                        .is_some_and(|v| v == *dlg.upcast_ref::<adw::Dialog>()))
+        })
     }
 
     #[cfg(test)]
@@ -1246,6 +1472,12 @@ impl Window {
         if let Some(win) = win {
             win.close();
         }
+    }
+
+    pub fn apply_theme_all(&self) {
+        self.stage.apply_theme();
+        self.editor.apply_theme();
+        self.apply_stats_theme();
     }
 
     pub fn apply_stats_theme(&self) {
@@ -1410,8 +1642,8 @@ impl Window {
     }
 
     #[cfg(test)]
-    pub fn test_settings_window(&self) -> Option<adw::Window> {
-        self.existing_settings_window()
+    pub fn test_settings_window(&self) -> Option<adw::PreferencesDialog> {
+        self.existing_settings_dialog()
     }
 
     #[cfg(test)]
@@ -1847,7 +2079,7 @@ impl Window {
         self.refresh_pending.set(false);
         self.dismiss_history_popover();
         self.dismiss_session_context_popover();
-        self.close_settings_window();
+        self.close_settings_dialog();
         self.close_stats_window();
         self.editor.dismiss_context_popover();
         self.cancel_all_restart_waits();
@@ -1912,45 +2144,24 @@ impl Window {
         y: f64,
     ) {
         self.dismiss_session_context_popover();
-        let popover = gtk4::Popover::new();
-        popover.add_css_class("file-context-popover");
-        popover.set_autohide(true);
-        popover.set_has_arrow(false);
-        popover.set_position(gtk4::PositionType::Bottom);
-        popover.set_parent(anchor);
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-
-        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        body.add_css_class("file-ctx-body");
-
-        let stop_btn = gtk4::Button::new();
-        stop_btn.add_css_class("flat");
-        stop_btn.add_css_class("file-ctx-item");
-        stop_btn.add_css_class("stop-action");
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row.set_valign(gtk4::Align::Center);
-        let icon = gtk4::Image::from_icon_name("media-playback-stop-symbolic");
-        icon.set_pixel_size(14);
-        let lbl = gtk4::Label::new(Some(text(Key::StopBtn)));
-        lbl.set_xalign(0.0);
-        lbl.set_hexpand(true);
-        row.append(&icon);
-        row.append(&lbl);
-        stop_btn.set_child(Some(&row));
-
-        let pop_weak = popover.downgrade();
-        stop_btn.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| {
-                if let Some(pop) = pop_weak.upgrade() {
-                    pop.popdown();
-                }
-                this.kill_session(session_id.clone());
-            }
-        ));
-        body.append(&stop_btn);
-        popover.set_child(Some(&body));
+        let popover = ui::context_popover_menu(
+            anchor,
+            x,
+            y,
+            "session-ctx",
+            vec![vec![ui::MenuAction::new(
+                "stop",
+                text(Key::StopBtn),
+                true,
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move || {
+                        this.kill_session(session_id.clone());
+                    }
+                ),
+            )]],
+        );
         popover.connect_closed(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -2066,8 +2277,7 @@ impl Window {
         popover.set_position(gtk4::PositionType::Bottom);
         popover.set_parent(anchor);
 
-        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        body.add_css_class("history-pop-body");
+        let body = ui::vbox(2, &["history-pop-body"]);
         body.set_width_request(280);
 
         let heading = gtk4::Label::new(Some(text(Key::HistoryBtn)));
@@ -2109,27 +2319,27 @@ impl Window {
                 } else {
                     entry.session_id.clone()
                 };
-                let title = gtk4::Label::new(Some(&title_text));
-                title.add_css_class("history-pop-title");
-                title.set_xalign(0.0);
-                title.set_hexpand(true);
-                title.set_single_line_mode(true);
-                title.set_ellipsize(pango::EllipsizeMode::End);
-                col.append(&title);
+                col.append(&ui::ellipsized_label(
+                    Some(&title_text),
+                    &["history-pop-title"],
+                    0.0,
+                    true,
+                    pango::EllipsizeMode::End,
+                ));
 
                 let time_str = sidebar::format_history_time(entry.updated_at_ms, now_ms);
                 let status_str = sidebar::history_status_text(entry.status);
-                let sub = gtk4::Label::new(Some(&format!("{time_str} · {status_str}")));
-                sub.add_css_class("history-pop-sub");
-                sub.set_xalign(0.0);
-                sub.set_single_line_mode(true);
-                sub.set_ellipsize(pango::EllipsizeMode::End);
-                col.append(&sub);
+                col.append(&ui::ellipsized_label(
+                    Some(&format!("{time_str} · {status_str}")),
+                    &["history-pop-sub"],
+                    0.0,
+                    false,
+                    pango::EllipsizeMode::End,
+                ));
 
                 row.append(&col);
 
-                let badge = gtk4::Label::new(Some(&entry.engine));
-                badge.add_css_class("history-pop-tag");
+                let badge = ui::label(Some(&entry.engine), &["history-pop-tag"], 0.5);
                 badge.set_valign(gtk4::Align::Center);
                 row.append(&badge);
 
@@ -2148,13 +2358,7 @@ impl Window {
                 ));
                 list.append(&item);
             }
-            let scroller = gtk4::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk4::PolicyType::Never)
-                .vscrollbar_policy(gtk4::PolicyType::Automatic)
-                .propagate_natural_height(true)
-                .max_content_height(340)
-                .child(&list)
-                .build();
+            let scroller = ui::popover_scroll(&list, None, 340);
             body.append(&scroller);
         }
 
@@ -2618,6 +2822,34 @@ impl Window {
         }
     }
 
+    fn restart_poll_hooks(self: &Rc<Self>, session_id: &str, restart_gen: u64) -> RestartPollHooks {
+        let weak = Rc::downgrade(self);
+        let sid = session_id.to_owned();
+        let should_continue: Rc<dyn Fn() -> bool> = Rc::new(move || {
+            weak.upgrade().is_some_and(|this| {
+                !this.closing.get()
+                    && this.restart_generations.borrow().get(&sid).copied() == Some(restart_gen)
+            })
+        });
+        let weak = Rc::downgrade(self);
+        let sid = session_id.to_owned();
+        let register_timer: Rc<dyn Fn(Option<glib::SourceId>)> = Rc::new(move |source| {
+            if let Some(this) = weak.upgrade() {
+                let old = if let Some(source) = source {
+                    this.restart_timers.borrow_mut().insert(sid.clone(), source)
+                } else {
+                    this.restart_timers.borrow_mut().remove(&sid)
+                };
+                if let Some(old) = old {
+                    old.remove();
+                }
+            } else if let Some(source) = source {
+                source.remove();
+            }
+        });
+        (should_continue, register_timer)
+    }
+
     fn restart_session(
         self: &Rc<Self>,
         session_id: String,
@@ -2785,41 +3017,8 @@ impl Window {
                                 }
 
                                 let close_id = session_id.clone();
-                                let should_continue: Rc<dyn Fn() -> bool> = {
-                                    let weak = Rc::downgrade(&this);
-                                    let sid = session_id.clone();
-                                    Rc::new(move || {
-                                        weak.upgrade().is_some_and(|this| {
-                                            !this.closing.get()
-                                                && this
-                                                    .restart_generations
-                                                    .borrow()
-                                                    .get(&sid)
-                                                    .copied()
-                                                    == Some(restart_gen)
-                                        })
-                                    })
-                                };
-                                let register_timer: Rc<dyn Fn(Option<glib::SourceId>)> = {
-                                    let weak = Rc::downgrade(&this);
-                                    let sid = session_id.clone();
-                                    Rc::new(move |source| {
-                                        if let Some(this) = weak.upgrade() {
-                                            let old = if let Some(source) = source {
-                                                this.restart_timers
-                                                    .borrow_mut()
-                                                    .insert(sid.clone(), source)
-                                            } else {
-                                                this.restart_timers.borrow_mut().remove(&sid)
-                                            };
-                                            if let Some(old) = old {
-                                                old.remove();
-                                            }
-                                        } else if let Some(source) = source {
-                                            source.remove();
-                                        }
-                                    })
-                                };
+                                let (should_continue, register_timer) =
+                                    this.restart_poll_hooks(&session_id, restart_gen);
                                 close_for_resume_async(
                                     &this.worker,
                                     close_id,
@@ -2997,35 +3196,8 @@ impl Window {
         );
 
         if recoverable {
-            let should_continue: Rc<dyn Fn() -> bool> = {
-                let weak = Rc::downgrade(self);
-                let sid = restart_id.clone();
-                Rc::new(move || {
-                    weak.upgrade().is_some_and(|this| {
-                        !this.closing.get()
-                            && this.restart_generations.borrow().get(&sid).copied()
-                                == Some(restart_gen)
-                    })
-                })
-            };
-            let register_timer: Rc<dyn Fn(Option<glib::SourceId>)> = {
-                let weak = Rc::downgrade(self);
-                let sid = restart_id.clone();
-                Rc::new(move |source| {
-                    if let Some(this) = weak.upgrade() {
-                        let old = if let Some(source) = source {
-                            this.restart_timers.borrow_mut().insert(sid.clone(), source)
-                        } else {
-                            this.restart_timers.borrow_mut().remove(&sid)
-                        };
-                        if let Some(old) = old {
-                            old.remove();
-                        }
-                    } else if let Some(source) = source {
-                        source.remove();
-                    }
-                })
-            };
+            let (should_continue, register_timer) =
+                self.restart_poll_hooks(&restart_id, restart_gen);
             resume_after_exit_async(
                 &self.worker,
                 restart_id,
@@ -3138,8 +3310,7 @@ impl Window {
         header.pack_end(&create);
         toolbar.add_top_bar(&header);
 
-        let page = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-        page.add_css_class("dialog-page");
+        let page = ui::vbox(14, &["dialog-page"]);
         let content = adw::PreferencesGroup::new();
         let session_name = adw::EntryRow::builder()
             .title(text(Key::SessionNameLabel))
@@ -3302,7 +3473,7 @@ impl Drop for Window {
             tray.teardown();
         }
         self.hold_guard.borrow_mut().take();
-        self.close_settings_window();
+        self.close_settings_dialog();
         self.close_stats_window();
     }
 }
@@ -3420,25 +3591,25 @@ fn split_pane(
     body: &impl IsA<gtk4::Widget>,
     edge: gtk4::Align,
     initial: f64,
+    initial_visible: bool,
     direction: f64,
+    on_width_committed: impl Fn(f64) + 'static,
 ) {
     split.set_sidebar_width_unit(adw::LengthUnit::Px);
     let overlay = gtk4::Overlay::new();
     overlay.set_child(Some(body));
-    let handle = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    handle.add_css_class("resize-handle");
+    let handle = ui::hbox(0, &["resize-handle"]);
     handle.set_width_request(6);
     handle.set_halign(edge);
     handle.set_valign(gtk4::Align::Fill);
     handle.set_cursor_from_name(Some("col-resize"));
-    let line = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    line.add_css_class("resize-line");
+    let line = ui::vbox(0, &["resize-line"]);
     line.set_vexpand(true);
     line.set_halign(edge);
     handle.append(&line);
     overlay.add_overlay(&handle);
     split.set_sidebar(Some(&overlay));
-    split.set_show_sidebar(true);
+    split.set_show_sidebar(initial_visible);
     let width = Rc::new(Cell::new(initial));
     let start = Rc::new(Cell::new(initial));
     set_width(split, initial);
@@ -3456,21 +3627,35 @@ fn split_pane(
         }
     ));
     drag.connect_drag_update(glib::clone!(
+        #[strong]
+        width,
+        #[strong]
+        start,
         #[weak]
         split,
         move |_, dx, _| {
             let available = split.width() as f64;
-            let upper = (available - 320.0).clamp(218.0, 490.0);
-            let next = (start.get() + direction * dx).clamp(218.0, upper);
+            let upper = (available - 320.0).clamp(
+                crate::prefs::MIN_SIDEBAR_WIDTH,
+                crate::prefs::MAX_SIDEBAR_WIDTH,
+            );
+            let next = (start.get() + direction * dx).clamp(crate::prefs::MIN_SIDEBAR_WIDTH, upper);
             width.set(next);
             set_width(&split, next);
         }
     ));
     drag.connect_drag_end(glib::clone!(
+        #[strong]
+        width,
         #[weak]
         handle,
+        #[weak]
+        split,
         move |_, _, _| {
             handle.remove_css_class("dragging");
+            if !split.is_collapsed() {
+                on_width_committed(width.get());
+            }
         }
     ));
     handle.add_controller(drag);
@@ -3557,72 +3742,7 @@ pub fn alert_text(
 }
 
 pub fn icon_button(icon: &str, name: Key) -> gtk4::Button {
-    let button = gtk4::Button::from_icon_name(icon);
-    button.add_css_class("flat");
-    button.set_tooltip_text(Some(text(name)));
-    button.update_property(&[gtk4::accessible::Property::Label(text(name))]);
-    button
-}
-
-pub fn stats_icon_button(name: Key) -> gtk4::Button {
-    let button = gtk4::Button::new();
-    button.add_css_class("flat");
-    button.set_tooltip_text(Some(text(name)));
-    button.update_property(&[gtk4::accessible::Property::Label(text(name))]);
-    let chart = gtk4::DrawingArea::new();
-    chart.set_content_width(16);
-    chart.set_content_height(16);
-    chart.set_halign(gtk4::Align::Center);
-    chart.set_valign(gtk4::Align::Center);
-    chart.add_css_class("stats-bar-chart-icon");
-    chart.set_draw_func(|area, cr, width, height| {
-        let color = area.color();
-        cr.set_source_rgba(
-            color.red().into(),
-            color.green().into(),
-            color.blue().into(),
-            color.alpha().into(),
-        );
-        let bar_w = 3.2;
-        let gap = 1.6;
-        let total_w = 3.0 * bar_w + 2.0 * gap;
-        let x0 = (f64::from(width) - total_w) * 0.5;
-        let max_h = 12.0;
-        let baseline = (f64::from(height) + max_h) * 0.5;
-        let radius = 1.1;
-        for (idx, bar_h) in [6.0, 12.0, 9.0].into_iter().enumerate() {
-            let x = x0 + idx as f64 * (bar_w + gap);
-            let y = baseline - bar_h;
-            rounded_rect(cr, x, y, bar_w, bar_h, radius);
-            let _ = cr.fill();
-        }
-    });
-    button.set_child(Some(&chart));
-    button
-}
-
-fn rounded_rect(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let r = r.min(w * 0.5).min(h * 0.5);
-    let right = x + w;
-    let bottom = y + h;
-    cr.new_sub_path();
-    cr.arc(right - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
-    cr.arc(right - r, bottom - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-    cr.arc(
-        x + r,
-        bottom - r,
-        r,
-        std::f64::consts::FRAC_PI_2,
-        std::f64::consts::PI,
-    );
-    cr.arc(
-        x + r,
-        y + r,
-        r,
-        std::f64::consts::PI,
-        3.0 * std::f64::consts::FRAC_PI_2,
-    );
-    cr.close_path();
+    ui::icon_button(icon, name, &[])
 }
 
 pub fn scroll(child: &impl IsA<gtk4::Widget>) -> gtk4::ScrolledWindow {
@@ -3641,10 +3761,5 @@ pub fn clear(container: &gtk4::Box) {
 }
 
 pub fn message(key: Key) -> gtk4::Label {
-    let label = gtk4::Label::new(Some(text(key)));
-    label.set_wrap(true);
-    label.set_wrap_mode(pango::WrapMode::WordChar);
-    label.set_width_chars(1);
-    label.add_css_class("empty-message");
-    label
+    ui::wrapping_label_styled(Some(text(key)), &["empty-message"])
 }

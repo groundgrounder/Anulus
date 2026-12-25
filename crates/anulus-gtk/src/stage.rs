@@ -2,10 +2,11 @@ use crate::{
     chat::{ChatSessionCallbacks, ChatSessionInit, ChatSessionView},
     i18n::{self, Key, text},
     settings::model::abbreviate_home_path,
+    ui,
     worker::Worker,
 };
 use anulus_core::SessionOverview;
-use gtk4::{pango, prelude::*};
+use gtk4::prelude::*;
 use libadwaita as adw;
 use std::{
     cell::{Cell, RefCell},
@@ -56,14 +57,7 @@ impl FirstLaunchControls {
 }
 
 fn narrow_label(value: &str, css_class: &str) -> gtk4::Label {
-    let label = gtk4::Label::new(Some(value));
-    label.set_wrap(true);
-    label.set_wrap_mode(pango::WrapMode::WordChar);
-    label.set_width_chars(1);
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
-    label.add_css_class(css_class);
-    label
+    ui::wrapping_label_styled(Some(value), &[css_class])
 }
 
 pub struct SessionStage {
@@ -145,8 +139,7 @@ impl SessionStage {
         self.empty.set_tooltip_text(None);
 
         let clamp = adw::Clamp::builder().maximum_size(440).build();
-        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        body.add_css_class("setup-form");
+        let body = ui::vbox(12, &["setup-form"]);
 
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let entry = gtk4::Entry::builder()
@@ -269,8 +262,7 @@ impl SessionStage {
         self.empty.set_tooltip_text(Some(&safe_detail));
 
         let clamp = adw::Clamp::builder().maximum_size(440).build();
-        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        body.add_css_class("setup-form");
+        let body = ui::vbox(12, &["setup-form"]);
 
         let abbreviated = abbreviate_home_path(config_path, home);
         let config_label = narrow_label(

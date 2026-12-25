@@ -11,6 +11,7 @@ use super::{
 use crate::{
     i18n::{Key, text},
     prefs::UiPrefsStore,
+    ui,
     window::clear,
     worker::{
         Outcome, Worker, redact_runtime_text, sanitize_credentials_in_error,
@@ -217,12 +218,11 @@ pub struct ChatSessionView {
     error_label: gtk4::Label,
     retry_banner_btn: gtk4::Button,
     error_banner_retryable: Cell<bool>,
-    waiting_strip: gtk4::Box,
+    waiting_strip: adw::Banner,
     scroll: gtk4::ScrolledWindow,
     messages_box: gtk4::Box,
     truncated_strip: gtk4::Box,
-    welcome_box: gtk4::Box,
-    welcome_label: gtk4::Label,
+    welcome_box: adw::StatusPage,
     plan_bar: Rc<PlanChecklistBar>,
     queued_panel: gtk4::Box,
     queued_list: gtk4::Box,
@@ -332,106 +332,77 @@ impl ChatSessionView {
     ) -> Rc<Self> {
         let dark = adw::StyleManager::default().is_dark();
 
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        widget.add_css_class("chat-session-view");
+        let widget = ui::vbox(0, &["chat-session-view"]);
         widget.set_hexpand(true);
         widget.set_vexpand(true);
 
         // Dismissible inline error banner with humanized copy, compact detail summary, and conditional Retry button.
-        let error_banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        error_banner.add_css_class("chat-error-banner");
-        let error_icon = gtk4::Image::from_icon_name("dialog-error-symbolic");
-        error_icon.add_css_class("error");
-        error_icon.set_valign(gtk4::Align::Center);
-        let error_label = gtk4::Label::new(None);
-        error_label.add_css_class("chat-error-text");
-        error_label.set_xalign(0.0);
-        error_label.set_hexpand(true);
-        error_label.set_wrap(true);
-        error_label.set_wrap_mode(pango::WrapMode::WordChar);
+        let inline_error = ui::InlineBanner::horizontal(
+            "chat-error-banner",
+            "dialog-error-symbolic",
+            "error",
+            None,
+            "chat-error-text",
+            true,
+        );
         let retry_banner_btn = gtk4::Button::with_label(text(Key::ChatRetryConnectBtn));
         retry_banner_btn.add_css_class("chat-retry-btn");
         retry_banner_btn.set_valign(gtk4::Align::Center);
         retry_banner_btn.set_visible(false);
-        let dismiss_btn = gtk4::Button::from_icon_name("window-close-symbolic");
-        dismiss_btn.add_css_class("flat");
-        dismiss_btn.add_css_class("chat-dismiss-btn");
-        dismiss_btn.set_valign(gtk4::Align::Center);
-        dismiss_btn.set_tooltip_text(Some(text(Key::ChatDismissBtn)));
-        dismiss_btn
-            .update_property(&[gtk4::accessible::Property::Label(text(Key::ChatDismissBtn))]);
-        error_banner.append(&error_icon);
-        error_banner.append(&error_label);
-        error_banner.append(&retry_banner_btn);
-        error_banner.append(&dismiss_btn);
-        error_banner.set_visible(false);
+        inline_error.append_action(&retry_banner_btn);
+        inline_error.finalize_dismiss();
+        let error_banner = inline_error.widget;
+        let error_label = inline_error.label;
+        let dismiss_btn = inline_error.dismiss_btn.expect("dismissible banner");
         widget.append(&error_banner);
 
-        // Inline waiting_reply notice strip (e.g. L3 gap_blocked).
-        let waiting_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        waiting_strip.add_css_class("chat-waiting-strip");
-        let waiting_icon = gtk4::Image::from_icon_name("dialog-warning-symbolic");
-        waiting_icon.add_css_class("warning-icon");
-        waiting_icon.set_valign(gtk4::Align::Center);
-        let waiting_label = gtk4::Label::new(Some(text(Key::ChatWaitingReplyMessage)));
-        waiting_label.add_css_class("chat-waiting-text");
-        waiting_label.set_xalign(0.0);
-        waiting_label.set_hexpand(true);
-        waiting_label.set_wrap(true);
-        waiting_label.set_wrap_mode(pango::WrapMode::WordChar);
-        waiting_strip.append(&waiting_icon);
-        waiting_strip.append(&waiting_label);
-        waiting_strip.set_visible(false);
+        // Native adw::Banner waiting_reply notice strip (e.g. L3 gap_blocked).
+        let waiting_strip = ui::adw_banner(
+            text(Key::ChatWaitingReplyMessage),
+            None,
+            Some("chat-waiting-banner"),
+        );
         widget.append(&waiting_strip);
 
         // Scrollable message stream inside centered Clamp.
-        let messages_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-        messages_box.add_css_class("chat-messages");
+        let messages_box = ui::vbox(14, &["chat-messages"]);
         messages_box.set_hexpand(true);
         messages_box.set_vexpand(true);
 
-        let truncated_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        truncated_strip.add_css_class("chat-truncated-strip");
+        let truncated_strip = ui::hbox(6, &["chat-truncated-strip"]);
         truncated_strip.set_hexpand(true);
         let truncated_icon = gtk4::Image::from_icon_name("document-open-recent-symbolic");
         truncated_icon.set_pixel_size(14);
         truncated_icon.add_css_class("chat-truncated-icon");
         truncated_icon.set_valign(gtk4::Align::Center);
-        let truncated_label = gtk4::Label::new(Some(text(Key::ChatTranscriptTruncatedNotice)));
-        truncated_label.add_css_class("chat-truncated-text");
-        truncated_label.set_xalign(0.0);
-        truncated_label.set_hexpand(true);
-        truncated_label.set_wrap(true);
-        truncated_label.set_wrap_mode(pango::WrapMode::WordChar);
+        let truncated_label = ui::wrapping_label_styled(
+            Some(text(Key::ChatTranscriptTruncatedNotice)),
+            &["chat-truncated-text"],
+        );
         truncated_strip.append(&truncated_icon);
         truncated_strip.append(&truncated_label);
         truncated_strip.set_visible(false);
         messages_box.append(&truncated_strip);
 
-        let welcome_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        let welcome_box = ui::empty_state(
+            "system-run-symbolic",
+            text(Key::ChatSessionStartingLabel),
+            None,
+        );
         welcome_box.add_css_class("chat-welcome");
-        welcome_box.set_vexpand(true);
-        welcome_box.set_valign(gtk4::Align::Center);
-        welcome_box.set_halign(gtk4::Align::Center);
-        let welcome_icon = gtk4::Image::from_icon_name("system-run-symbolic");
-        welcome_icon.set_pixel_size(28);
-        welcome_icon.set_opacity(0.36);
-        let welcome_label = gtk4::Label::new(Some(text(Key::ChatSessionStartingLabel)));
-        welcome_label.add_css_class("dim-label");
-        welcome_label.set_wrap(true);
-        welcome_label.set_justify(gtk4::Justification::Center);
-        welcome_box.append(&welcome_icon);
-        welcome_box.append(&welcome_label);
         messages_box.append(&welcome_box);
 
-        let messages_clamp = adw::Clamp::builder()
-            .maximum_size(820)
-            .tightening_threshold(600)
-            .hexpand(true)
-            .vexpand(true)
-            .child(&messages_box)
-            .build();
+        fn chat_clamp(child: &impl IsA<gtk4::Widget>, vexpand: bool) -> adw::Clamp {
+            adw::Clamp::builder()
+                .maximum_size(820)
+                .tightening_threshold(600)
+                .hexpand(true)
+                .vexpand(vexpand)
+                .child(child)
+                .build()
+        }
 
+        let messages_clamp = chat_clamp(&messages_box, true);
         let scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -444,169 +415,92 @@ impl ChatSessionView {
 
         // Collapsible real-time plan checklist bar directly above queued turns / composer.
         let plan_bar = PlanChecklistBar::new();
-        let plan_clamp = adw::Clamp::builder()
-            .maximum_size(820)
-            .tightening_threshold(600)
-            .hexpand(true)
-            .child(&plan_bar.widget)
-            .build();
-        widget.append(&plan_clamp);
+        widget.append(&chat_clamp(&plan_bar.widget, false));
 
         // Clamped queued user turns strip directly above the composer card.
-        let queued_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        queued_panel.add_css_class("chat-queued-panel");
+        let queued_panel = ui::vbox(4, &["chat-queued-panel"]);
         queued_panel.set_hexpand(true);
         queued_panel.set_visible(false);
 
-        let queued_list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        queued_list.add_css_class("chat-queued-list");
+        let queued_list = ui::vbox(2, &["chat-queued-list"]);
         queued_list.set_hexpand(true);
         queued_list.set_visible(false);
         queued_panel.append(&queued_list);
 
-        let system_queued_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        system_queued_bar.add_css_class("chat-queued-bar");
+        let system_queued_bar = ui::hbox(6, &["chat-queued-bar"]);
         system_queued_bar.set_halign(gtk4::Align::Center);
-        let system_queued_label = gtk4::Label::new(None);
-        system_queued_label.add_css_class("chat-queued-label");
-        system_queued_label.add_css_class("numeric");
+        let system_queued_label = ui::label(None, &["chat-queued-label", "numeric"], 0.5);
         system_queued_bar.append(&system_queued_label);
         system_queued_bar.set_visible(false);
         queued_panel.append(&system_queued_bar);
-
-        let queued_clamp = adw::Clamp::builder()
-            .maximum_size(820)
-            .tightening_threshold(600)
-            .hexpand(true)
-            .child(&queued_panel)
-            .build();
-        widget.append(&queued_clamp);
+        widget.append(&chat_clamp(&queued_panel, false));
 
         // Exited session bar with optional cold-resume or retry-connection button.
-        let exited_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        exited_bar.add_css_class("chat-exited-bar");
-        let exited_label = gtk4::Label::new(Some(text(Key::ChatSessionExitedLabel)));
-        exited_label.add_css_class("chat-exited-text");
-        exited_label.set_xalign(0.0);
-        exited_label.set_hexpand(true);
-        exited_label.set_ellipsize(pango::EllipsizeMode::End);
-
-        let retry_exited_btn = gtk4::Button::new();
-        retry_exited_btn.add_css_class("compact-btn");
-        retry_exited_btn.add_css_class("suggested-action");
-        let retry_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        retry_box.append(&gtk4::Image::from_icon_name("view-refresh-symbolic"));
-        retry_box.append(&gtk4::Label::new(Some(text(Key::ChatRetryConnectBtn))));
-        retry_exited_btn.set_child(Some(&retry_box));
-        retry_exited_btn.set_visible(false);
-
-        let resume_btn = gtk4::Button::new();
-        resume_btn.add_css_class("compact-btn");
-        resume_btn.add_css_class("suggested-action");
-        let resume_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        resume_box.append(&gtk4::Image::from_icon_name("view-refresh-symbolic"));
-        resume_box.append(&gtk4::Label::new(Some(text(Key::ChatResumeBtn))));
-        resume_btn.set_child(Some(&resume_box));
-        resume_btn.set_visible(false);
+        let exited_bar = ui::hbox(10, &["chat-exited-bar"]);
+        let exited_label = ui::ellipsized_label(
+            Some(text(Key::ChatSessionExitedLabel)),
+            &["chat-exited-text"],
+            0.0,
+            true,
+            pango::EllipsizeMode::End,
+        );
+        let exited_action_btn = |label_key: Key| {
+            let btn = gtk4::Button::new();
+            btn.add_css_class("compact-btn");
+            btn.add_css_class("suggested-action");
+            let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            inner.append(&gtk4::Image::from_icon_name("view-refresh-symbolic"));
+            inner.append(&gtk4::Label::new(Some(text(label_key))));
+            btn.set_child(Some(&inner));
+            btn.set_visible(false);
+            btn
+        };
+        let retry_exited_btn = exited_action_btn(Key::ChatRetryConnectBtn);
+        let resume_btn = exited_action_btn(Key::ChatResumeBtn);
 
         exited_bar.append(&exited_label);
         exited_bar.append(&retry_exited_btn);
         exited_bar.append(&resume_btn);
         exited_bar.set_visible(false);
-
-        let exited_clamp = adw::Clamp::builder()
-            .maximum_size(820)
-            .tightening_threshold(600)
-            .hexpand(true)
-            .child(&exited_bar)
-            .build();
-        widget.append(&exited_clamp);
+        widget.append(&chat_clamp(&exited_bar, false));
 
         // Wire callbacks using late-bound weak self holder to prevent reference cycles.
         let self_holder: Rc<RefCell<Option<std::rc::Weak<Self>>>> = Rc::new(RefCell::new(None));
-
-        let on_submit: Rc<dyn Fn(SubmittedDraft)> = {
-            let holder = self_holder.clone();
-            Rc::new(move |draft| {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.submit_turn(draft);
-                }
-            })
-        };
-        let on_cancel: Rc<dyn Fn()> = {
-            let holder = self_holder.clone();
-            Rc::new(move || {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.cancel_turn();
-                }
-            })
-        };
+        macro_rules! view_cb {
+            (|$v:ident $(, $arg:ident)*| $body:expr) => {{
+                let holder = self_holder.clone();
+                Rc::new(move |$($arg),*| {
+                    if let Some($v) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                        $body;
+                    }
+                })
+            }};
+        }
+        let on_submit: Rc<dyn Fn(SubmittedDraft)> = view_cb!(|v, draft| v.submit_turn(draft));
+        let on_cancel: Rc<dyn Fn()> = view_cb!(|v| v.cancel_turn());
         let on_escape: Rc<dyn Fn(gdk::Key, gdk::ModifierType) -> glib::Propagation> = {
             let holder = self_holder.clone();
             Rc::new(move |key, mods| {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.handle_escape_key(key, mods)
-                } else {
-                    glib::Propagation::Proceed
-                }
+                holder
+                    .borrow()
+                    .as_ref()
+                    .and_then(std::rc::Weak::upgrade)
+                    .map_or(glib::Propagation::Proceed, |v| {
+                        v.handle_escape_key(key, mods)
+                    })
             })
         };
-        let on_select_model: Rc<dyn Fn(String)> = {
-            let holder = self_holder.clone();
-            Rc::new(move |model_id| {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.select_model(model_id);
-                }
-            })
-        };
-        let on_select_thought: Rc<dyn Fn(String)> = {
-            let holder = self_holder.clone();
-            Rc::new(move |level_id| {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.select_thought_level(level_id);
-                }
-            })
-        };
-        let on_select_permission: Rc<dyn Fn(ProtocolPermissionMode)> = {
-            let holder = self_holder.clone();
-            Rc::new(move |mode| {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.select_permission_mode(mode);
-                }
-            })
-        };
-        let on_decide: ApprovalDecisionCallback = {
-            let holder = self_holder.clone();
-            Rc::new(move |approval_id, decision| {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.decide_approval(approval_id, decision);
-                }
-            })
-        };
-        let on_user_input_submit: UserInputSubmitCallback = {
-            let holder = self_holder.clone();
-            Rc::new(move |req_id, answers, summary| {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.submit_user_input(req_id, answers, summary);
-                }
-            })
-        };
-        let on_user_input_decline: UserInputDeclineCallback = {
-            let holder = self_holder.clone();
-            Rc::new(move |req_id| {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.decline_user_input(req_id);
-                }
-            })
-        };
-        let on_card_rendered: Rc<dyn Fn()> = {
-            let holder = self_holder.clone();
-            Rc::new(move || {
-                if let Some(view) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    view.scroll_to_bottom_if_sticky();
-                }
-            })
-        };
+        let on_select_model: Rc<dyn Fn(String)> = view_cb!(|v, id| v.select_model(id));
+        let on_select_thought: Rc<dyn Fn(String)> = view_cb!(|v, id| v.select_thought_level(id));
+        let on_select_permission: Rc<dyn Fn(ProtocolPermissionMode)> =
+            view_cb!(|v, mode| v.select_permission_mode(mode));
+        let on_decide: ApprovalDecisionCallback =
+            view_cb!(|v, id, decision| v.decide_approval(id, decision));
+        let on_user_input_submit: UserInputSubmitCallback =
+            view_cb!(|v, req_id, answers, summary| v.submit_user_input(req_id, answers, summary));
+        let on_user_input_decline: UserInputDeclineCallback =
+            view_cb!(|v, req_id| v.decline_user_input(req_id));
+        let on_card_rendered: Rc<dyn Fn()> = view_cb!(|v| v.scroll_to_bottom_if_sticky());
 
         let composer = ChatComposer::new(ComposerCallbacks {
             on_submit,
@@ -646,7 +540,6 @@ impl ChatSessionView {
             messages_box,
             truncated_strip,
             welcome_box,
-            welcome_label,
             plan_bar,
             queued_panel,
             queued_list,
@@ -1792,7 +1685,7 @@ impl ChatSessionView {
                 self.composer.set_enabled(true);
                 self.composer.set_ready(true);
                 self.sync_composer_busy();
-                self.welcome_label.set_text(text(Key::ChatWelcomeHint));
+                self.welcome_box.set_title(text(Key::ChatWelcomeHint));
                 self.refresh_exited_bar();
                 self.refresh_queued_visibility();
                 self.refresh_controls_from_host(true);
@@ -2185,8 +2078,7 @@ impl ChatSessionView {
         clear(&self.queued_list);
         let items = self.queued_user_turns.borrow().clone();
         for item in items {
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            row.add_css_class("chat-queued-row");
+            let row = ui::hbox(8, &["chat-queued-row"]);
             row.set_hexpand(true);
 
             let pill = gtk4::Label::new(Some(text(Key::ChatQueuedBadgeLabel)));
@@ -2331,8 +2223,8 @@ impl ChatSessionView {
         };
         self.exited_label.set_text(&detail);
         if self.timeline.borrow().is_empty() {
-            self.welcome_label
-                .set_text(text(Key::ChatSessionExitedLabel));
+            self.welcome_box
+                .set_title(text(Key::ChatSessionExitedLabel));
         }
         self.refresh_exited_bar();
         if self.transcript_dirty.get() {
@@ -2403,7 +2295,7 @@ impl ChatSessionView {
             return;
         }
 
-        self.waiting_strip.set_visible(session.waiting_reply);
+        self.waiting_strip.set_revealed(session.waiting_reply);
 
         if let Some(cap) = &session.protocol.capabilities
             && self.capabilities.borrow().is_none()
@@ -2481,13 +2373,13 @@ impl ChatSessionView {
             SessionState::Starting | SessionState::Handshaking | SessionState::Opening
         );
         if self.exited.get() || session.protocol.exit.is_some() {
-            self.welcome_label
-                .set_text(text(Key::ChatSessionExitedLabel));
+            self.welcome_box
+                .set_title(text(Key::ChatSessionExitedLabel));
         } else if starting {
-            self.welcome_label
-                .set_text(text(Key::ChatSessionStartingLabel));
+            self.welcome_box
+                .set_title(text(Key::ChatSessionStartingLabel));
         } else {
-            self.welcome_label.set_text(text(Key::ChatWelcomeHint));
+            self.welcome_box.set_title(text(Key::ChatWelcomeHint));
         }
 
         if !self.exited.get() {

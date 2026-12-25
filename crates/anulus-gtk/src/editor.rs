@@ -4,6 +4,7 @@ use crate::{
     markdown::{self, MarkdownCallbacks, MarkdownSurface, RenderOptions, RenderStyle},
     settings::model::abbreviate_home_path,
     syntax::Token,
+    ui,
     worker::{Outcome, Worker, problem},
 };
 use gtk4::{gdk, gio, glib, pango, prelude::*};
@@ -168,9 +169,10 @@ pub struct Editor {
     root_bar: gtk4::Box,
     root_path_label: gtk4::Label,
     listing: gtk4::Box,
-    active_context_popover: RefCell<Option<gtk4::Popover>>,
+    active_context_popover: RefCell<Option<gtk4::PopoverMenu>>,
     callbacks: RefCell<EditorCallbacks>,
     home: RefCell<PathBuf>,
+    header_end_controls_slot: gtk4::Box,
     header_title: adw::WindowTitle,
     list_button: gtk4::Button,
     mode_toggle: gtk4::Button,
@@ -212,14 +214,8 @@ impl Editor {
         let widget = adw::ToolbarView::new();
         widget.add_css_class("files-pane");
 
-        let header = adw::HeaderBar::new();
-        header.add_css_class("pane-header");
-        header.add_css_class("compact-header");
-        header.set_show_start_title_buttons(false);
-        header.set_show_end_title_buttons(true);
-
         let header_title = adw::WindowTitle::new("", "");
-        header.set_title_widget(Some(&header_title));
+        let header = ui::PaneHeader::new(true, Some(header_title.upcast_ref()));
 
         let list_button = super::window::icon_button("go-previous-symbolic", Key::BackBtn);
         let mode_toggle = super::window::icon_button("document-edit-symbolic", Key::EditSourceBtn);
@@ -232,52 +228,46 @@ impl Editor {
         end_actions.append(&save);
         end_actions.append(&reveal);
         end_actions.append(&external);
-        header.pack_start(right_toggle);
-        header.pack_start(&list_button);
-        header.pack_end(&end_actions);
-        widget.add_top_bar(&header);
+        header.append_start(right_toggle);
+        header.append_start(&list_button);
+        header.append_end(&end_actions);
+        let header_end_controls_slot = header.end_controls_slot.clone();
+        widget.add_top_bar(&header.widget);
 
         let stack = gtk4::Stack::new();
         stack.set_vexpand(true);
         let tree_page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         tree_page.set_vexpand(true);
-        let root_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        root_bar.add_css_class("file-root-bar");
+        let root_bar = ui::hbox(6, &["file-root-bar"]);
         root_bar.set_visible(false);
-        let root_path_label = gtk4::Label::new(None);
-        root_path_label.add_css_class("file-root-label");
-        root_path_label.add_css_class("dim-label");
-        root_path_label.set_xalign(0.0);
-        root_path_label.set_hexpand(true);
-        root_path_label.set_single_line_mode(true);
-        root_path_label.set_ellipsize(pango::EllipsizeMode::Middle);
+        let root_path_label = ui::ellipsized_label(
+            None,
+            &["file-root-label", "dim-label"],
+            0.0,
+            true,
+            pango::EllipsizeMode::Middle,
+        );
         root_bar.append(&root_path_label);
         tree_page.append(&root_bar);
 
-        let listing = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        listing.add_css_class("file-list");
+        let listing = ui::vbox(2, &["file-list"]);
         let browser = super::window::scroll(&listing);
         tree_page.append(&browser);
         stack.add_named(&tree_page, Some("tree"));
 
-        let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        page.add_css_class("source-page");
+        let page = ui::vbox(0, &["source-page"]);
 
-        let banner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        banner.add_css_class("conflict-card");
-        let banner_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let warning = gtk4::Image::from_icon_name("dialog-warning-symbolic");
-        warning.add_css_class("warning-icon");
-        warning.set_valign(gtk4::Align::Start);
-        let explanation = gtk4::Label::new(Some(text(Key::ConflictMessage)));
-        explanation.set_wrap(true);
-        explanation.set_wrap_mode(pango::WrapMode::WordChar);
-        explanation.set_width_chars(1);
-        explanation.set_xalign(0.0);
-        explanation.set_hexpand(true);
-        banner_head.append(&warning);
-        banner_head.append(&explanation);
-        banner.append(&banner_head);
+        let banner = ui::vbox(8, &["conflict-card"]);
+        let banner_head = ui::InlineBanner::horizontal(
+            "conflict-card-head",
+            "dialog-warning-symbolic",
+            "warning-icon",
+            Some(text(Key::ConflictMessage)),
+            "conflict-card-text",
+            false,
+        );
+        banner_head.widget.set_visible(true);
+        banner.append(&banner_head.widget);
 
         let decisions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let reload = gtk4::Button::with_label(text(Key::ReloadBtn));
@@ -297,8 +287,7 @@ impl Editor {
         mode_stack.set_hhomogeneous(false);
         mode_stack.set_vhomogeneous(false);
 
-        let preview_host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        preview_host.add_css_class("markdown-preview-host");
+        let preview_host = ui::vbox(0, &["markdown-preview-host"]);
         preview_host.set_hexpand(true);
         preview_host.set_vexpand(true);
         let preview_scroll = super::window::scroll(&preview_host);
@@ -333,11 +322,9 @@ impl Editor {
         let source = super::window::scroll(&view);
         mode_stack.add_named(&source, Some("source"));
         let source_scroll = source;
-        let image_page = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        image_page.add_css_class("file-image-page");
+        let image_page = ui::vbox(12, &["file-image-page"]);
         mode_stack.add_named(&image_page, Some("image"));
-        let nontext_page = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        nontext_page.add_css_class("file-info-page");
+        let nontext_page = ui::vbox(12, &["file-info-page"]);
         nontext_page.set_valign(gtk4::Align::Center);
         mode_stack.add_named(&super::window::scroll(&nontext_page), Some("nontext"));
         page.append(&mode_stack);
@@ -365,6 +352,7 @@ impl Editor {
             active_context_popover: RefCell::new(None),
             callbacks: RefCell::new(EditorCallbacks::default()),
             home: RefCell::new(default_home),
+            header_end_controls_slot,
             header_title,
             list_button,
             mode_toggle,
@@ -401,6 +389,10 @@ impl Editor {
         editor.apply_theme();
         editor.bind(&reload, &keep);
         editor
+    }
+
+    pub fn header_end_controls_slot(&self) -> &gtk4::Box {
+        &self.header_end_controls_slot
     }
 
     fn bind(self: &Rc<Self>, reload: &gtk4::Button, keep: &gtk4::Button) {
@@ -756,8 +748,7 @@ impl Editor {
     }
 
     fn show_image(&self, path: &Path, bytes: u64, texture: &gdk::Texture) {
-        let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        frame.add_css_class("file-image-frame");
+        let frame = ui::vbox(8, &["file-image-frame"]);
         frame.set_hexpand(true);
         frame.set_vexpand(true);
         let picture = gtk4::Picture::for_paintable(texture);
@@ -766,26 +757,22 @@ impl Editor {
         picture.set_hexpand(true);
         picture.set_vexpand(true);
         frame.append(&picture);
-        let details = gtk4::Label::new(Some(&format!(
-            "{} · {} × {} · {}",
-            file_format(path),
-            texture.width(),
-            texture.height(),
-            format_size(bytes)
-        )));
-        details.add_css_class("dim-label");
-        details.set_wrap(true);
-        details.set_wrap_mode(pango::WrapMode::WordChar);
-        details.set_width_chars(1);
-        details.set_justify(gtk4::Justification::Center);
-        details.set_xalign(0.5);
+        let details = ui::centered_wrapping_label(
+            Some(&format!(
+                "{} · {} × {} · {}",
+                file_format(path),
+                texture.width(),
+                texture.height(),
+                format_size(bytes)
+            )),
+            &["dim-label"],
+        );
         frame.append(&details);
         self.image_page.append(&frame);
     }
 
     fn show_nontext(self: &Rc<Self>, file: &Path, bytes: u64, reason: NonTextReason) {
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        card.add_css_class("file-info-card");
+        let card = ui::vbox(12, &["file-info-card"]);
         card.set_halign(gtk4::Align::Fill);
         card.set_valign(gtk4::Align::Center);
         card.set_hexpand(true);
@@ -800,51 +787,24 @@ impl Editor {
         let icon = gtk4::Image::from_icon_name(file_icon_name(file, false));
         icon.set_pixel_size(40);
         card.append(&icon);
-        let title = gtk4::Label::new(Some(
-            &file.file_name().unwrap_or_default().to_string_lossy(),
+        card.append(&ui::centered_wrapping_label(
+            Some(&file.file_name().unwrap_or_default().to_string_lossy()),
+            &["title-3"],
         ));
-        title.add_css_class("title-3");
-        title.set_wrap(true);
-        title.set_wrap_mode(pango::WrapMode::WordChar);
-        title.set_width_chars(1);
-        title.set_justify(gtk4::Justification::Center);
-        title.set_xalign(0.5);
-        card.append(&title);
-        let kind = gtk4::Label::new(Some(&format!(
-            "{} · {}",
-            file_format(file),
-            format_size(bytes)
-        )));
-        kind.add_css_class("dim-label");
-        kind.set_wrap(true);
-        kind.set_wrap_mode(pango::WrapMode::WordChar);
-        kind.set_width_chars(1);
-        kind.set_justify(gtk4::Justification::Center);
-        kind.set_xalign(0.5);
-        card.append(&kind);
-        let path = gtk4::Label::new(Some(&relative_path_for(
-            self.root.borrow().as_deref(),
-            file,
-        )));
-        path.add_css_class("dim-label");
-        path.set_wrap(true);
-        path.set_wrap_mode(pango::WrapMode::WordChar);
-        path.set_width_chars(1);
-        path.set_justify(gtk4::Justification::Center);
-        path.set_xalign(0.5);
-        card.append(&path);
+        card.append(&ui::centered_wrapping_label(
+            Some(&format!("{} · {}", file_format(file), format_size(bytes))),
+            &["dim-label"],
+        ));
+        card.append(&ui::centered_wrapping_label(
+            Some(&relative_path_for(self.root.borrow().as_deref(), file)),
+            &["dim-label"],
+        ));
         let message = match reason {
             NonTextReason::Binary => Key::FileBinaryMessage,
             NonTextReason::Large => Key::FileLargeMessage,
             NonTextReason::BrokenImage => Key::FileImageErrorMessage,
         };
-        let description = gtk4::Label::new(Some(text(message)));
-        description.set_wrap(true);
-        description.set_wrap_mode(pango::WrapMode::WordChar);
-        description.set_width_chars(1);
-        description.set_justify(gtk4::Justification::Center);
-        description.set_xalign(0.5);
-        card.append(&description);
+        card.append(&ui::centered_wrapping_label(Some(text(message)), &[]));
         let actions = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         actions.set_halign(gtk4::Align::Center);
         let open = gtk4::Button::with_label(text(Key::ExternalBtn));
@@ -1095,8 +1055,7 @@ impl Editor {
 
             let branch = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             branch.append(&row);
-            let children = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-            children.add_css_class("folder-children");
+            let children = ui::vbox(2, &["folder-children"]);
             children.set_visible(false);
             branch.append(&children);
             let node_gen = Rc::new(Cell::new(0u64));
@@ -1174,88 +1133,72 @@ impl Editor {
         let callbacks = self.callbacks.borrow().clone();
         let can_insert = (callbacks.can_insert_path)();
 
-        let popover = gtk4::Popover::new();
-        popover.add_css_class("file-context-popover");
-        popover.set_autohide(true);
-        popover.set_has_arrow(false);
-        popover.set_position(gtk4::PositionType::Bottom);
-        popover.set_parent(anchor);
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-
-        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        body.add_css_class("file-ctx-body");
-
-        // 1. Insert path into active composer
-        let insert_btn = context_menu_button("insert-text-symbolic", Key::FileMenuInsertPath);
-        insert_btn.set_sensitive(can_insert);
         let insert_path = path.clone();
         let on_insert = callbacks.on_insert_path.clone();
-        let pop_weak = popover.downgrade();
-        insert_btn.connect_clicked(move |_| {
-            if let Some(pop) = pop_weak.upgrade() {
-                pop.popdown();
-            }
-            let _ = on_insert(insert_path.clone());
-        });
-        body.append(&insert_btn);
-
-        // 2. Copy relative path
-        let copy_btn = context_menu_button("edit-copy-symbolic", Key::FileMenuCopyRelativePath);
         let copy_path = path.clone();
-        let pop_weak = popover.downgrade();
-        copy_btn.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| {
-                if let Some(pop) = pop_weak.upgrade() {
-                    pop.popdown();
-                }
-                this.copy_relative_path(&copy_path);
-            }
-        ));
-        body.append(&copy_btn);
-
-        let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-        sep.add_css_class("chat-pop-sep");
-        body.append(&sep);
-
-        // 3. Open externally
-        let ext_btn = context_menu_button("document-open-symbolic", Key::ExternalBtn);
         let ext_path = path.clone();
-        let pop_weak = popover.downgrade();
-        ext_btn.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| {
-                if let Some(pop) = pop_weak.upgrade() {
-                    pop.popdown();
-                }
-                if is_dir {
-                    this.launch_system_file(ext_path.clone());
-                } else {
-                    this.external_open_entry(ext_path.clone());
-                }
-            }
-        ));
-        body.append(&ext_btn);
-
-        // 4. Reveal in file manager
-        let reveal_btn = context_menu_button("folder-open-symbolic", Key::FileMenuRevealInFiles);
         let reveal_path = path;
-        let pop_weak = popover.downgrade();
-        reveal_btn.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| {
-                if let Some(pop) = pop_weak.upgrade() {
-                    pop.popdown();
-                }
-                this.reveal_in_file_manager(reveal_path.clone(), is_dir);
-            }
-        ));
-        body.append(&reveal_btn);
 
-        popover.set_child(Some(&body));
+        let popover = ui::context_popover_menu(
+            anchor,
+            x,
+            y,
+            "file-ctx",
+            vec![
+                vec![
+                    ui::MenuAction::new(
+                        "insert-path",
+                        text(Key::FileMenuInsertPath),
+                        can_insert,
+                        move || {
+                            let _ = on_insert(insert_path.clone());
+                        },
+                    ),
+                    ui::MenuAction::new(
+                        "copy-relative-path",
+                        text(Key::FileMenuCopyRelativePath),
+                        true,
+                        glib::clone!(
+                            #[weak(rename_to = this)]
+                            self,
+                            move || {
+                                this.copy_relative_path(&copy_path);
+                            }
+                        ),
+                    ),
+                ],
+                vec![
+                    ui::MenuAction::new(
+                        "open-externally",
+                        text(Key::ExternalBtn),
+                        true,
+                        glib::clone!(
+                            #[weak(rename_to = this)]
+                            self,
+                            move || {
+                                if is_dir {
+                                    this.launch_system_file(ext_path.clone());
+                                } else {
+                                    this.external_open_entry(ext_path.clone());
+                                }
+                            }
+                        ),
+                    ),
+                    ui::MenuAction::new(
+                        "reveal-in-files",
+                        text(Key::FileMenuRevealInFiles),
+                        true,
+                        glib::clone!(
+                            #[weak(rename_to = this)]
+                            self,
+                            move || {
+                                this.reveal_in_file_manager(reveal_path.clone(), is_dir);
+                            }
+                        ),
+                    ),
+                ],
+            ],
+        );
         popover.connect_closed(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -1880,24 +1823,25 @@ impl Editor {
     }
 
     pub fn apply_theme(&self) {
-        let dark = adw::StyleManager::default().is_dark();
-        for (name, light, dark_color) in [
-            ("keyword", "#6a3ea1", "#c9a5f4"),
-            ("string", "#1f6d4c", "#86d4a8"),
-            ("comment", "#68707a", "#8e98a4"),
-            ("number", "#9a4b14", "#ebb07c"),
-            ("heading", "#1c5ca8", "#8eb8f5"),
+        let mode = crate::palette::ThemeMode::current();
+        let syntax = mode.syntax();
+        for (name, color) in [
+            ("keyword", syntax.keyword),
+            ("string", syntax.string),
+            ("comment", syntax.comment),
+            ("number", syntax.number),
+            ("heading", syntax.heading),
         ] {
             if let Some(tag) = self.buffer.tag_table().lookup(name) {
-                tag.set_foreground(Some(if dark { dark_color } else { light }));
+                tag.set_foreground(Some(color));
             }
         }
         if let Some(tag) = self.buffer.tag_table().lookup("line-flash") {
-            tag.set_background(Some(if dark { "#2d425c" } else { "#ddeaff" }));
+            tag.set_background(Some(syntax.line_flash_bg));
         }
         let surface = self.surface.borrow().clone();
         if let Some(surface) = surface {
-            surface.apply_theme(dark);
+            surface.apply_theme_mode(mode);
         }
     }
 
@@ -2199,7 +2143,7 @@ impl Editor {
     }
 
     #[cfg(test)]
-    pub fn test_context_popover(&self) -> Option<gtk4::Popover> {
+    pub fn test_context_popover(&self) -> Option<gtk4::PopoverMenu> {
         self.active_context_popover.borrow().clone()
     }
 
@@ -2304,23 +2248,6 @@ impl Drop for Editor {
     fn drop(&mut self) {
         self.cancel_timers();
     }
-}
-
-fn context_menu_button(icon_name: &str, label_key: Key) -> gtk4::Button {
-    let btn = gtk4::Button::new();
-    btn.add_css_class("flat");
-    btn.add_css_class("file-ctx-item");
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    row.set_valign(gtk4::Align::Center);
-    let icon = gtk4::Image::from_icon_name(icon_name);
-    icon.set_pixel_size(14);
-    let lbl = gtk4::Label::new(Some(text(label_key)));
-    lbl.set_xalign(0.0);
-    lbl.set_hexpand(true);
-    row.append(&icon);
-    row.append(&lbl);
-    btn.set_child(Some(&row));
-    btn
 }
 
 pub fn relative_path_for(root: Option<&Path>, path: &Path) -> String {
@@ -2462,16 +2389,14 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn centered_message(key: Key) -> gtk4::Label {
-    let label = super::window::message(key);
-    label.set_halign(gtk4::Align::Fill);
-    label.set_valign(gtk4::Align::Center);
-    label.set_vexpand(true);
-    label.set_justify(gtk4::Justification::Center);
-    label.set_xalign(0.5);
-    label.add_css_class("dim-label");
-    label.add_css_class("file-empty-message");
-    label
+fn centered_message(key: Key) -> adw::StatusPage {
+    let icon = match key {
+        Key::Loading => "document-open-recent-symbolic",
+        _ => "folder-symbolic",
+    };
+    let page = ui::empty_state(icon, text(key), None);
+    page.add_css_class("file-empty-message");
+    page
 }
 
 pub fn normalize_path(path: &Path) -> PathBuf {

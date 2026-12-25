@@ -10,6 +10,7 @@ use crate::{
         self, MarkdownCallbacks, MarkdownSurface, RenderOptions, RenderStyle,
         theme::link_foreground,
     },
+    ui,
     views::format_grouped,
     window::clear,
 };
@@ -21,7 +22,7 @@ use anulus_core::{
         TurnStatus, TurnUsage, UserInputDisposition, UserInputId, UserInputRequest,
     },
 };
-use gtk4::{gdk, gio, glib, pango, prelude::*};
+use gtk4::{gio, glib, pango, prelude::*};
 use libadwaita as adw;
 use std::{
     cell::{Cell, RefCell},
@@ -591,8 +592,7 @@ impl UserBubble {
         dark: bool,
         on_open: OpenLocationCallback,
     ) -> Self {
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        row.add_css_class("chat-user-row");
+        let row = ui::hbox(0, &["chat-user-row"]);
         row.set_hexpand(true);
         row.set_vexpand(false);
 
@@ -601,20 +601,15 @@ impl UserBubble {
         spacer.set_width_request(48);
         row.append(&spacer);
 
-        let bubble = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        bubble.add_css_class("chat-user-bubble");
+        let bubble = ui::vbox(0, &["chat-user-bubble"]);
         bubble.set_halign(gtk4::Align::End);
         bubble.set_vexpand(false);
 
-        let label = gtk4::Label::new(None);
-        label.add_css_class("chat-user-text");
+        let label = ui::wrapping_label_styled(None, &["chat-user-text"]);
         label.set_use_markup(true);
         let cached_paths = Rc::new(RefCell::new(Vec::new()));
         let link_gen = Rc::new(Cell::new(0u64));
         apply_linkified_text(&label, content, &cwd, dark, &link_gen, &cached_paths);
-        label.set_wrap(true);
-        label.set_wrap_mode(pango::WrapMode::WordChar);
-        label.set_xalign(0.0);
         crate::selection::enable_exclusive_selection(&label);
         label.set_vexpand(false);
         connect_path_links(&label, cwd, home, on_open);
@@ -657,14 +652,12 @@ impl GovernanceCard {
         let (title_key, icon_name, tone_class) = classify_governance(origin, content);
         let summary_line = summarize_governance_header(content);
 
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        card.add_css_class("chat-gov-card");
+        let card = ui::vbox(6, &["chat-gov-card"]);
         card.add_css_class(tone_class);
         card.set_hexpand(true);
         card.set_vexpand(false);
 
-        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        head.add_css_class("chat-gov-head");
+        let head = ui::hbox(8, &["chat-gov-head"]);
         head.set_hexpand(true);
 
         let icon = gtk4::Image::from_icon_name(icon_name);
@@ -672,18 +665,18 @@ impl GovernanceCard {
         icon.set_valign(gtk4::Align::Center);
         head.append(&icon);
 
-        let title = gtk4::Label::new(Some(text(title_key)));
-        title.add_css_class("chat-gov-title");
-        title.set_xalign(0.0);
+        let title = ui::label(Some(text(title_key)), &["chat-gov-title"], 0.0);
         title.set_valign(gtk4::Align::Center);
         head.append(&title);
 
         if !summary_line.is_empty() {
-            let meta = gtk4::Label::new(Some(&summary_line));
-            meta.add_css_class("chat-gov-meta");
-            meta.set_xalign(0.0);
-            meta.set_hexpand(true);
-            meta.set_ellipsize(pango::EllipsizeMode::End);
+            let meta = ui::ellipsized_label(
+                Some(&summary_line),
+                &["chat-gov-meta"],
+                0.0,
+                true,
+                pango::EllipsizeMode::End,
+            );
             meta.set_valign(gtk4::Align::Center);
             head.append(&meta);
         } else {
@@ -704,21 +697,13 @@ impl GovernanceCard {
         head.append(&toggle);
         card.append(&head);
 
-        let revealer = gtk4::Revealer::builder()
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .transition_duration(140)
-            .reveal_child(false)
-            .build();
+        let revealer = ui::slide_revealer(false, 140);
 
-        let body_label = gtk4::Label::new(None);
-        body_label.add_css_class("chat-gov-body");
+        let body_label = ui::wrapping_label_styled(None, &["chat-gov-body"]);
         body_label.set_use_markup(true);
         let cached_paths = Rc::new(RefCell::new(Vec::new()));
         let link_gen = Rc::new(Cell::new(0u64));
         apply_linkified_text(&body_label, content, &cwd, dark, &link_gen, &cached_paths);
-        body_label.set_wrap(true);
-        body_label.set_wrap_mode(pango::WrapMode::WordChar);
-        body_label.set_xalign(0.0);
         crate::selection::enable_exclusive_selection(&body_label);
         body_label.set_vexpand(false);
         connect_path_links(&body_label, cwd, home, on_open);
@@ -860,42 +845,29 @@ pub struct PlanChecklistBar {
 
 impl PlanChecklistBar {
     pub fn new() -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        widget.add_css_class("chat-plan-bar");
+        let widget = ui::vbox(4, &["chat-plan-bar"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
         widget.set_visible(false);
 
-        let toggle = gtk4::Button::new();
-        toggle.add_css_class("flat");
-        toggle.add_css_class("chat-plan-toggle");
-        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        head.set_hexpand(true);
-
-        let chevron = gtk4::Image::from_icon_name("pan-end-symbolic");
-        chevron.add_css_class("chat-step-chevron");
-        chevron.set_valign(gtk4::Align::Center);
+        let (toggle, head, chevron) = ui::disclosure_toggle("chat-plan-toggle");
 
         let icon = gtk4::Image::from_icon_name("view-list-symbolic");
         icon.set_pixel_size(14);
         icon.add_css_class("chat-plan-icon");
         icon.set_valign(gtk4::Align::Center);
 
-        let title = gtk4::Label::new(Some(text(Key::ChatPlanTitle)));
-        title.add_css_class("chat-plan-title");
+        let title = ui::label(Some(text(Key::ChatPlanTitle)), &["chat-plan-title"], 0.5);
         title.set_valign(gtk4::Align::Center);
-
-        let count_label = gtk4::Label::new(None);
-        count_label.add_css_class("chat-plan-count");
-        count_label.add_css_class("numeric");
+        let count_label = ui::label(None, &["chat-plan-count", "numeric"], 0.5);
         count_label.set_valign(gtk4::Align::Center);
-
-        let current_label = gtk4::Label::new(None);
-        current_label.add_css_class("chat-plan-current");
-        current_label.set_xalign(0.0);
-        current_label.set_hexpand(true);
-        current_label.set_single_line_mode(true);
-        current_label.set_ellipsize(pango::EllipsizeMode::End);
+        let current_label = ui::ellipsized_label(
+            None,
+            &["chat-plan-current"],
+            0.0,
+            true,
+            pango::EllipsizeMode::End,
+        );
         current_label.set_valign(gtk4::Align::Center);
         current_label.set_visible(false);
 
@@ -904,57 +876,26 @@ impl PlanChecklistBar {
         head.append(&title);
         head.append(&count_label);
         head.append(&current_label);
-        toggle.set_child(Some(&head));
         widget.append(&toggle);
 
-        let revealer = gtk4::Revealer::builder()
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .transition_duration(140)
-            .reveal_child(false)
-            .build();
+        let revealer = ui::slide_revealer(false, 140);
 
-        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        body.add_css_class("chat-plan-body");
+        let body = ui::vbox(4, &["chat-plan-body"]);
 
-        let explanation_label = gtk4::Label::new(None);
-        explanation_label.add_css_class("chat-plan-explanation");
-        explanation_label.set_xalign(0.0);
-        explanation_label.set_wrap(true);
-        explanation_label.set_wrap_mode(pango::WrapMode::WordChar);
+        let explanation_label = ui::wrapping_label_styled(None, &["chat-plan-explanation"]);
         explanation_label.set_visible(false);
         body.append(&explanation_label);
 
-        let steps_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-        steps_box.add_css_class("chat-plan-steps");
-        let steps_scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .max_content_height(150)
-            .propagate_natural_height(true)
-            .hexpand(true)
-            .child(&steps_box)
-            .build();
+        let steps_box = ui::vbox(3, &["chat-plan-steps"]);
+        let steps_scroll = ui::popover_scroll(&steps_box, None, 150);
+        steps_scroll.set_hexpand(true);
         steps_scroll.add_css_class("chat-plan-scroll");
         body.append(&steps_scroll);
 
         revealer.set_child(Some(&body));
         widget.append(&revealer);
 
-        toggle.connect_clicked(glib::clone!(
-            #[weak]
-            revealer,
-            #[weak]
-            chevron,
-            move |_| {
-                let next = !revealer.reveals_child();
-                revealer.set_reveal_child(next);
-                chevron.set_icon_name(Some(if next {
-                    "pan-down-symbolic"
-                } else {
-                    "pan-end-symbolic"
-                }));
-            }
-        ));
+        ui::bind_disclosure_revealer(&toggle, &chevron, &revealer);
 
         Rc::new(Self {
             widget,
@@ -1011,8 +952,7 @@ impl PlanChecklistBar {
         #[cfg(test)]
         let mut texts = Vec::with_capacity(entries.len());
         for entry in entries {
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            row.add_css_class("chat-plan-step");
+            let row = ui::hbox(6, &["chat-plan-step"]);
             let (icon_name, status_key, tone_class) = plan_status_presentation(entry.status);
             let status_icon = gtk4::Image::from_icon_name(icon_name);
             status_icon.set_pixel_size(13);
@@ -1024,15 +964,10 @@ impl PlanChecklistBar {
             status_icon.update_property(&[gtk4::accessible::Property::Label(text(status_key))]);
             row.append(&status_icon);
 
-            let content = gtk4::Label::new(Some(&entry.content));
-            content.add_css_class("chat-plan-step-text");
+            let content = ui::wrapping_label_styled(Some(&entry.content), &["chat-plan-step-text"]);
             if entry.status == PlanEntryStatus::Completed {
                 content.add_css_class("completed");
             }
-            content.set_xalign(0.0);
-            content.set_hexpand(true);
-            content.set_wrap(true);
-            content.set_wrap_mode(pango::WrapMode::WordChar);
             row.append(&content);
 
             self.steps_box.append(&row);
@@ -1140,56 +1075,25 @@ pub struct ThoughtRow {
 
 impl ThoughtRow {
     pub fn new() -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        widget.add_css_class("chat-thought-row");
+        let widget = ui::vbox(4, &["chat-thought-row"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
 
-        let toggle = gtk4::Button::new();
-        toggle.add_css_class("flat");
-        toggle.add_css_class("chat-step-toggle");
-        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let chevron = gtk4::Image::from_icon_name("pan-end-symbolic");
-        chevron.add_css_class("chat-step-chevron");
-        let title = gtk4::Label::new(Some(text(Key::ChatThoughtLabel)));
-        title.add_css_class("chat-step-title");
-        title.set_xalign(0.0);
+        let (toggle, head, chevron) = ui::disclosure_toggle("chat-step-toggle");
+        let title = ui::label(Some(text(Key::ChatThoughtLabel)), &["chat-step-title"], 0.0);
         title.set_hexpand(true);
         head.append(&chevron);
         head.append(&title);
-        toggle.set_child(Some(&head));
         widget.append(&toggle);
 
-        let revealer = gtk4::Revealer::builder()
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .transition_duration(120)
-            .reveal_child(false)
-            .build();
-        let body_label = gtk4::Label::new(None);
-        body_label.add_css_class("chat-thought-body");
-        body_label.set_wrap(true);
-        body_label.set_wrap_mode(pango::WrapMode::WordChar);
-        body_label.set_xalign(0.0);
+        let revealer = ui::slide_revealer(false, 120);
+        let body_label = ui::wrapping_label_styled(None, &["chat-thought-body"]);
         crate::selection::enable_exclusive_selection(&body_label);
         body_label.set_vexpand(false);
         revealer.set_child(Some(&body_label));
         widget.append(&revealer);
 
-        toggle.connect_clicked(glib::clone!(
-            #[weak]
-            revealer,
-            #[weak]
-            chevron,
-            move |_| {
-                let next = !revealer.reveals_child();
-                revealer.set_reveal_child(next);
-                chevron.set_icon_name(Some(if next {
-                    "pan-down-symbolic"
-                } else {
-                    "pan-end-symbolic"
-                }));
-            }
-        ));
+        ui::bind_disclosure_revealer(&toggle, &chevron, &revealer);
 
         let row = Rc::new(Self {
             widget,
@@ -1283,28 +1187,21 @@ impl ToolRow {
         dark: bool,
         on_open: OpenLocationCallback,
     ) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        widget.add_css_class("chat-tool-row");
+        let widget = ui::vbox(4, &["chat-tool-row"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
 
-        let toggle = gtk4::Button::new();
-        toggle.add_css_class("flat");
-        toggle.add_css_class("chat-step-toggle");
-        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let chevron = gtk4::Image::from_icon_name("pan-end-symbolic");
-        chevron.add_css_class("chat-step-chevron");
-        let status_dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        status_dot.add_css_class("chat-tool-dot");
+        let (toggle, head, chevron) = ui::disclosure_toggle("chat-step-toggle");
+        let status_dot = ui::hbox(0, &["chat-tool-dot"]);
         status_dot.set_valign(gtk4::Align::Center);
-        let title_label = gtk4::Label::new(Some(text(Key::ChatToolLabel)));
-        title_label.add_css_class("chat-tool-title");
-        title_label.set_xalign(0.0);
-        title_label.set_hexpand(true);
-        title_label.set_ellipsize(pango::EllipsizeMode::End);
-
-        let status_label = gtk4::Label::new(None);
-        status_label.add_css_class("chat-tool-status");
+        let title_label = ui::ellipsized_label(
+            Some(text(Key::ChatToolLabel)),
+            &["chat-tool-title"],
+            0.0,
+            true,
+            pango::EllipsizeMode::End,
+        );
+        let status_label = ui::label(None, &["chat-tool-status"], 0.5);
         status_label.set_valign(gtk4::Align::Center);
         status_label.set_single_line_mode(true);
         status_label.set_visible(false);
@@ -1313,34 +1210,19 @@ impl ToolRow {
         head.append(&status_dot);
         head.append(&title_label);
         head.append(&status_label);
-        toggle.set_child(Some(&head));
         widget.append(&toggle);
 
-        let revealer = gtk4::Revealer::builder()
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .transition_duration(120)
-            .reveal_child(false)
-            .build();
+        let revealer = ui::slide_revealer(false, 120);
 
-        let output_label = gtk4::Label::new(None);
-        output_label.add_css_class("chat-tool-output");
+        let output_label = ui::wrapping_label_styled(None, &["chat-tool-output"]);
         output_label.set_use_markup(true);
-        output_label.set_wrap(true);
-        output_label.set_wrap_mode(pango::WrapMode::WordChar);
-        output_label.set_xalign(0.0);
         output_label.set_yalign(0.0);
         crate::selection::enable_exclusive_selection(&output_label);
         output_label.set_vexpand(false);
         connect_path_links(&output_label, cwd.clone(), home, on_open);
 
-        let output_scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .max_content_height(200)
-            .propagate_natural_height(true)
-            .hexpand(true)
-            .child(&output_label)
-            .build();
+        let output_scroll = ui::popover_scroll(&output_label, None, 200);
+        output_scroll.set_hexpand(true);
         output_scroll.add_css_class("chat-tool-scroll");
         output_scroll.set_visible(false);
         let expand_output_btn = gtk4::Button::with_label(text(Key::ChatDetailsLabel));
@@ -1354,21 +1236,7 @@ impl ToolRow {
         revealer.set_child(Some(&output_wrap));
         widget.append(&revealer);
 
-        toggle.connect_clicked(glib::clone!(
-            #[weak]
-            revealer,
-            #[weak]
-            chevron,
-            move |_| {
-                let next = !revealer.reveals_child();
-                revealer.set_reveal_child(next);
-                chevron.set_icon_name(Some(if next {
-                    "pan-down-symbolic"
-                } else {
-                    "pan-end-symbolic"
-                }));
-            }
-        ));
+        ui::bind_disclosure_revealer(&toggle, &chevron, &revealer);
 
         let row = Rc::new(Self {
             widget,
@@ -1564,16 +1432,11 @@ impl SubagentCard {
         dark: bool,
         on_open: OpenLocationCallback,
     ) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        widget.add_css_class("chat-subagent-card");
+        let widget = ui::vbox(6, &["chat-subagent-card"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
 
-        let toggle = gtk4::Button::new();
-        toggle.add_css_class("flat");
-        toggle.add_css_class("chat-subagent-toggle");
-        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        head.set_hexpand(true);
+        let (toggle, head, chevron) = ui::disclosure_toggle("chat-subagent-toggle");
 
         let icon = gtk4::Image::from_icon_name("system-users-symbolic");
         icon.set_pixel_size(14);
@@ -1581,16 +1444,17 @@ impl SubagentCard {
         icon.set_valign(gtk4::Align::Center);
         head.append(&icon);
 
-        let title_label = gtk4::Label::new(Some(text(Key::ChatSubagentLabel)));
-        title_label.add_css_class("chat-subagent-title");
-        title_label.set_xalign(0.0);
-        title_label.set_single_line_mode(true);
-        title_label.set_ellipsize(pango::EllipsizeMode::End);
+        let title_label = ui::ellipsized_label(
+            Some(text(Key::ChatSubagentLabel)),
+            &["chat-subagent-title"],
+            0.0,
+            false,
+            pango::EllipsizeMode::End,
+        );
         title_label.set_valign(gtk4::Align::Center);
         head.append(&title_label);
 
-        let tags_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        tags_box.add_css_class("chat-subagent-tags");
+        let tags_box = ui::hbox(4, &["chat-subagent-tags"]);
         tags_box.set_valign(gtk4::Align::Center);
         head.append(&tags_box);
 
@@ -1598,104 +1462,47 @@ impl SubagentCard {
         spacer.set_hexpand(true);
         head.append(&spacer);
 
-        let status_label = gtk4::Label::new(None);
-        status_label.add_css_class("chat-tool-status");
+        let status_label = ui::label(None, &["chat-tool-status"], 0.5);
         status_label.set_single_line_mode(true);
         status_label.set_valign(gtk4::Align::Center);
         status_label.set_visible(false);
         head.append(&status_label);
 
-        let chevron = gtk4::Image::from_icon_name("pan-end-symbolic");
-        chevron.add_css_class("chat-step-chevron");
-        chevron.set_valign(gtk4::Align::Center);
         head.append(&chevron);
-
-        toggle.set_child(Some(&head));
         widget.append(&toggle);
 
-        let revealer = gtk4::Revealer::builder()
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .transition_duration(130)
-            .reveal_child(false)
-            .build();
+        let revealer = ui::slide_revealer(false, 130);
+        let body = ui::vbox(8, &["chat-subagent-body"]);
 
-        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        body.add_css_class("chat-subagent-body");
-
-        let prompt_section = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-        let prompt_heading = gtk4::Label::new(Some(text(Key::ChatSubagentTaskLabel)));
-        prompt_heading.add_css_class("chat-subagent-section");
-        prompt_heading.set_xalign(0.0);
-        prompt_section.append(&prompt_heading);
-
-        let prompt_label = gtk4::Label::new(None);
-        prompt_label.add_css_class("chat-subagent-text");
-        prompt_label.set_use_markup(true);
-        prompt_label.set_wrap(true);
-        prompt_label.set_wrap_mode(pango::WrapMode::WordChar);
-        prompt_label.set_xalign(0.0);
-        prompt_label.set_yalign(0.0);
-        crate::selection::enable_exclusive_selection(&prompt_label);
-        connect_path_links(&prompt_label, cwd.clone(), home.clone(), on_open.clone());
-        let prompt_scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .max_content_height(120)
-            .propagate_natural_height(true)
-            .hexpand(true)
-            .child(&prompt_label)
-            .build();
-        prompt_scroll.add_css_class("chat-tool-scroll");
-        prompt_section.append(&prompt_scroll);
-        prompt_section.set_visible(false);
-        body.append(&prompt_section);
-
-        let output_section = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-        let output_heading = gtk4::Label::new(Some(text(Key::ChatSubagentOutputLabel)));
-        output_heading.add_css_class("chat-subagent-section");
-        output_heading.set_xalign(0.0);
-        output_section.append(&output_heading);
-
-        let output_label = gtk4::Label::new(None);
-        output_label.add_css_class("chat-tool-output");
-        output_label.set_use_markup(true);
-        output_label.set_wrap(true);
-        output_label.set_wrap_mode(pango::WrapMode::WordChar);
-        output_label.set_xalign(0.0);
-        output_label.set_yalign(0.0);
-        crate::selection::enable_exclusive_selection(&output_label);
-        connect_path_links(&output_label, cwd.clone(), home, on_open);
-        let output_scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .max_content_height(140)
-            .propagate_natural_height(true)
-            .hexpand(true)
-            .child(&output_label)
-            .build();
-        output_scroll.add_css_class("chat-tool-scroll");
-        output_section.append(&output_scroll);
-        output_section.set_visible(false);
-        body.append(&output_section);
+        let build_section = |heading_key: Key, label_class: &str, max_height: i32| {
+            let section = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+            section.append(&ui::label(
+                Some(text(heading_key)),
+                &["chat-subagent-section"],
+                0.0,
+            ));
+            let lbl = ui::wrapping_label_styled(None, &[label_class]);
+            lbl.set_use_markup(true);
+            lbl.set_yalign(0.0);
+            crate::selection::enable_exclusive_selection(&lbl);
+            connect_path_links(&lbl, cwd.clone(), home.clone(), on_open.clone());
+            let scroll = ui::popover_scroll(&lbl, None, max_height);
+            scroll.set_hexpand(true);
+            scroll.add_css_class("chat-tool-scroll");
+            section.append(&scroll);
+            section.set_visible(false);
+            body.append(&section);
+            (section, lbl)
+        };
+        let (prompt_section, prompt_label) =
+            build_section(Key::ChatSubagentTaskLabel, "chat-subagent-text", 120);
+        let (output_section, output_label) =
+            build_section(Key::ChatSubagentOutputLabel, "chat-tool-output", 140);
 
         revealer.set_child(Some(&body));
         widget.append(&revealer);
 
-        toggle.connect_clicked(glib::clone!(
-            #[weak]
-            revealer,
-            #[weak]
-            chevron,
-            move |_| {
-                let next = !revealer.reveals_child();
-                revealer.set_reveal_child(next);
-                chevron.set_icon_name(Some(if next {
-                    "pan-down-symbolic"
-                } else {
-                    "pan-end-symbolic"
-                }));
-            }
-        ));
+        ui::bind_disclosure_revealer(&toggle, &chevron, &revealer);
 
         let card = Rc::new(Self {
             widget,
@@ -1965,37 +1772,26 @@ pub struct TraceGroup {
 
 impl TraceGroup {
     pub fn new() -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        widget.add_css_class("chat-trace-group");
-        widget.add_css_class("single-step");
+        let widget = ui::vbox(4, &["chat-trace-group", "single-step"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
 
-        let toggle = gtk4::Button::new();
-        toggle.add_css_class("flat");
-        toggle.add_css_class("chat-trace-toggle");
+        let (toggle, head, chevron) = ui::disclosure_toggle("chat-trace-toggle");
         toggle.set_visible(false);
-        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let chevron = gtk4::Image::from_icon_name("pan-down-symbolic");
-        chevron.add_css_class("chat-step-chevron");
-        let summary_label = gtk4::Label::new(Some(text(Key::ChatTraceRunningLabel)));
-        summary_label.add_css_class("chat-trace-summary");
-        summary_label.set_xalign(0.0);
-        summary_label.set_hexpand(true);
-        summary_label.set_single_line_mode(true);
-        summary_label.set_ellipsize(pango::EllipsizeMode::End);
+        chevron.set_icon_name(Some("pan-down-symbolic"));
+        let summary_label = ui::ellipsized_label(
+            Some(text(Key::ChatTraceRunningLabel)),
+            &["chat-trace-summary"],
+            0.0,
+            true,
+            pango::EllipsizeMode::End,
+        );
         head.append(&chevron);
         head.append(&summary_label);
-        toggle.set_child(Some(&head));
         widget.append(&toggle);
 
-        let revealer = gtk4::Revealer::builder()
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .transition_duration(150)
-            .reveal_child(true)
-            .build();
-        let steps_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        steps_box.add_css_class("chat-trace-steps");
+        let revealer = ui::slide_revealer(true, 150);
+        let steps_box = ui::vbox(4, &["chat-trace-steps"]);
         revealer.set_child(Some(&steps_box));
         widget.append(&revealer);
 
@@ -2317,8 +2113,7 @@ pub struct ApprovalRow {
 
 impl ApprovalRow {
     pub fn new(request: &ApprovalRequest, on_decide: ApprovalDecisionCallback) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        widget.add_css_class("chat-approval-row");
+        let widget = ui::hbox(8, &["chat-approval-row"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
 
@@ -2330,17 +2125,11 @@ impl ApprovalRow {
             .unwrap_or_else(|| text(Key::ChatApprovalDefaultTitle))
             .to_owned();
 
-        let command_label = gtk4::Label::new(Some(&command_text));
-        command_label.add_css_class("chat-approval-cmd");
-        command_label.set_xalign(0.0);
-        command_label.set_hexpand(true);
-        command_label.set_wrap(true);
-        command_label.set_wrap_mode(pango::WrapMode::WordChar);
+        let command_label = ui::wrapping_label_styled(Some(&command_text), &["chat-approval-cmd"]);
         command_label.set_valign(gtk4::Align::Center);
         widget.append(&command_label);
 
-        let actions_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        actions_box.add_css_class("chat-approval-actions");
+        let actions_box = ui::hbox(4, &["chat-approval-actions"]);
         actions_box.set_valign(gtk4::Align::Center);
 
         let offers_allow_once = request.options.is_empty()
@@ -2355,14 +2144,11 @@ impl ApprovalRow {
 
         let mut buttons = Vec::new();
         let allow_once_btn = if offers_allow_once {
-            let btn = gtk4::Button::from_icon_name("object-select-symbolic");
-            btn.add_css_class("flat");
-            btn.add_css_class("chat-approval-icon-btn");
-            btn.add_css_class("chat-approval-allow");
-            btn.set_tooltip_text(Some(text(Key::ChatApprovalAllowOnceBtn)));
-            btn.update_property(&[gtk4::accessible::Property::Label(text(
+            let btn = ui::icon_button(
+                "object-select-symbolic",
                 Key::ChatApprovalAllowOnceBtn,
-            ))]);
+                &["chat-approval-icon-btn", "chat-approval-allow"],
+            );
             actions_box.append(&btn);
             buttons.push(btn.clone());
             Some(btn)
@@ -2370,12 +2156,11 @@ impl ApprovalRow {
             None
         };
 
-        let deny_btn = gtk4::Button::from_icon_name("window-close-symbolic");
-        deny_btn.add_css_class("flat");
-        deny_btn.add_css_class("chat-approval-icon-btn");
-        deny_btn.add_css_class("chat-approval-deny");
-        deny_btn.set_tooltip_text(Some(text(Key::DenyBtn)));
-        deny_btn.update_property(&[gtk4::accessible::Property::Label(text(Key::DenyBtn))]);
+        let deny_btn = ui::icon_button(
+            "window-close-symbolic",
+            Key::DenyBtn,
+            &["chat-approval-icon-btn", "chat-approval-deny"],
+        );
         actions_box.append(&deny_btn);
         buttons.push(deny_btn.clone());
 
@@ -2440,8 +2225,7 @@ impl ApprovalRow {
     }
 
     pub fn new_resolved(command_text: &str, disposition: ApprovalDisposition) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        widget.add_css_class("chat-approval-row");
+        let widget = ui::hbox(8, &["chat-approval-row"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
 
@@ -2568,20 +2352,13 @@ impl TextSegmentBlock {
         on_open: OpenLocationCallback,
         on_rendered: Option<Rc<dyn Fn()>>,
     ) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        widget.add_css_class("chat-assistant-body");
-        widget.add_css_class("chat-text-segment");
+        let widget = ui::vbox(8, &["chat-assistant-body", "chat-text-segment"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
         widget.set_valign(gtk4::Align::Start);
 
-        let stream_label = gtk4::Label::new(None);
-        stream_label.add_css_class("chat-stream-label");
-        stream_label.set_wrap(true);
-        stream_label.set_wrap_mode(pango::WrapMode::WordChar);
-        stream_label.set_xalign(0.0);
+        let stream_label = ui::wrapping_label_styled(None, &["chat-stream-label"]);
         stream_label.set_yalign(0.0);
-        stream_label.set_hexpand(true);
         stream_label.set_vexpand(false);
         stream_label.set_valign(gtk4::Align::Start);
         crate::selection::enable_exclusive_selection(&stream_label);
@@ -2984,21 +2761,18 @@ impl AssistantTurnCard {
         on_open: OpenLocationCallback,
         on_decide: ApprovalDecisionCallback,
     ) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        widget.add_css_class("chat-assistant-turn");
+        let widget = ui::vbox(6, &["chat-assistant-turn"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
         widget.set_valign(gtk4::Align::Start);
 
-        let blocks_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        blocks_box.add_css_class("chat-turn-blocks");
+        let blocks_box = ui::vbox(8, &["chat-turn-blocks"]);
         blocks_box.set_hexpand(true);
         blocks_box.set_vexpand(false);
         blocks_box.set_valign(gtk4::Align::Start);
         widget.append(&blocks_box);
 
-        let footer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        footer_row.add_css_class("chat-reply-footer");
+        let footer_row = ui::hbox(8, &["chat-reply-footer"]);
         footer_row.set_hexpand(true);
         footer_row.set_vexpand(false);
         footer_row.set_visible(false);
@@ -3011,16 +2785,6 @@ impl AssistantTurnCard {
         meta_label.set_ellipsize(pango::EllipsizeMode::End);
         meta_label.set_valign(gtk4::Align::Center);
         footer_row.append(&meta_label);
-
-        let copy_btn = gtk4::Button::from_icon_name("edit-copy-symbolic");
-        copy_btn.add_css_class("flat");
-        copy_btn.add_css_class("chat-copy-btn");
-        copy_btn.set_valign(gtk4::Align::Center);
-        copy_btn.set_tooltip_text(Some(text(Key::ChatCopyReplyBtn)));
-        copy_btn.update_property(&[gtk4::accessible::Property::Label(text(
-            Key::ChatCopyReplyBtn,
-        ))]);
-        footer_row.append(&copy_btn);
         widget.append(&footer_row);
 
         let card = Rc::new(Self {
@@ -3044,28 +2808,18 @@ impl AssistantTurnCard {
             on_rendered: RefCell::new(None),
         });
 
-        copy_btn.connect_clicked(glib::clone!(
-            #[weak]
-            card,
-            move |button| {
-                let text_to_copy = card.combined_text();
-                if text_to_copy.is_empty() {
-                    return;
-                }
-                if let Some(display) = gdk::Display::default() {
-                    display.clipboard().set_text(&text_to_copy);
-                }
-                button.set_icon_name("object-select-symbolic");
-                button.set_tooltip_text(Some(text(Key::CopiedMessage)));
-                let weak = button.downgrade();
-                glib::timeout_add_local_once(Duration::from_millis(1500), move || {
-                    if let Some(btn) = weak.upgrade() {
-                        btn.set_icon_name("edit-copy-symbolic");
-                        btn.set_tooltip_text(Some(text(Key::ChatCopyReplyBtn)));
-                    }
-                });
-            }
-        ));
+        let copy_btn = ui::copy_button(
+            "chat-copy-btn",
+            Key::ChatCopyReplyBtn,
+            glib::clone!(
+                #[weak]
+                card,
+                #[upgrade_or]
+                None,
+                move || Some(card.combined_text())
+            ),
+        );
+        card.footer_row.append(&copy_btn);
 
         card
     }

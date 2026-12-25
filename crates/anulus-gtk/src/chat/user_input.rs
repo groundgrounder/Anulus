@@ -1,4 +1,7 @@
-use crate::i18n::{Key, text};
+use crate::{
+    i18n::{Key, text},
+    ui,
+};
 use anulus_core::agent::{
     UserInputAnswer, UserInputDisposition, UserInputField, UserInputFieldKind, UserInputId,
     UserInputRequest,
@@ -622,9 +625,9 @@ struct FieldWidgets {
     interactive_widgets: Vec<gtk4::Widget>,
     text_control: Option<TextControl>,
     other_control: Option<TextControl>,
-    single_option_buttons: Vec<(gtk4::Button, gtk4::Box)>,
-    other_button: Option<(gtk4::Button, gtk4::Box)>,
-    multi_option_buttons: Vec<(gtk4::Button, gtk4::Box)>,
+    single_option_buttons: Vec<gtk4::CheckButton>,
+    other_button: Option<gtk4::CheckButton>,
+    multi_option_buttons: Vec<gtk4::CheckButton>,
     bool_buttons: Option<(gtk4::ToggleButton, gtk4::ToggleButton)>,
 }
 
@@ -666,14 +669,12 @@ impl UserInputCard {
             .unwrap_or_else(|| text(Key::ChatUserInputDefaultTitle))
             .to_owned();
 
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        widget.add_css_class("chat-user-input-card");
+        let widget = ui::vbox(0, &["chat-user-input-card"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
 
         // Resolved calm single-line summary row.
-        let resolved_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        resolved_box.add_css_class("chat-user-input-resolved");
+        let resolved_box = ui::hbox(8, &["chat-user-input-resolved"]);
         resolved_box.set_hexpand(true);
         resolved_box.set_visible(false);
 
@@ -712,24 +713,18 @@ impl UserInputCard {
         resolved_box.append(&resolved_status);
 
         // Pending interactive form container.
-        let pending_box = gtk4::Box::new(gtk4::Orientation::Vertical, 7);
-        pending_box.add_css_class("chat-user-input-body");
+        let pending_box = ui::vbox(7, &["chat-user-input-body"]);
         pending_box.set_hexpand(true);
 
-        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        header.add_css_class("chat-user-input-title-row");
+        let header = ui::hbox(8, &["chat-user-input-title-row"]);
         let icon = gtk4::Image::from_icon_name("dialog-question-symbolic");
         icon.set_pixel_size(15);
         icon.add_css_class("chat-user-input-icon");
         icon.set_valign(gtk4::Align::Center);
         header.append(&icon);
 
-        let title_label = gtk4::Label::new(Some(&display_title));
-        title_label.add_css_class("chat-user-input-title");
-        title_label.set_xalign(0.0);
-        title_label.set_hexpand(true);
-        title_label.set_wrap(true);
-        title_label.set_wrap_mode(pango::WrapMode::WordChar);
+        let title_label =
+            ui::wrapping_label_styled(Some(&display_title), &["chat-user-input-title"]);
         header.append(&title_label);
         pending_box.append(&header);
 
@@ -737,21 +732,15 @@ impl UserInputCard {
         top_sep.add_css_class("chat-user-input-sep");
         pending_box.append(&top_sep);
 
-        let fields_box = gtk4::Box::new(gtk4::Orientation::Vertical, 7);
-        fields_box.add_css_class("chat-user-input-fields");
+        let fields_box = ui::vbox(7, &["chat-user-input-fields"]);
         pending_box.append(&fields_box);
 
-        let form_error_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        form_error_box.add_css_class("chat-user-input-form-error");
+        let form_error_box = ui::hbox(6, &["chat-user-input-form-error"]);
         let form_error_icon = gtk4::Image::from_icon_name("dialog-warning-symbolic");
         form_error_icon.set_pixel_size(13);
         form_error_icon.set_valign(gtk4::Align::Start);
         form_error_icon.set_margin_top(1);
-        let form_error_label = gtk4::Label::new(None);
-        form_error_label.set_xalign(0.0);
-        form_error_label.set_hexpand(true);
-        form_error_label.set_wrap(true);
-        form_error_label.set_wrap_mode(pango::WrapMode::WordChar);
+        let form_error_label = ui::wrapping_label(None);
         form_error_box.append(&form_error_icon);
         form_error_box.append(&form_error_label);
         form_error_box.set_visible(false);
@@ -761,8 +750,7 @@ impl UserInputCard {
         bottom_sep.add_css_class("chat-user-input-sep");
         pending_box.append(&bottom_sep);
 
-        let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        actions.add_css_class("chat-user-input-actions");
+        let actions = ui::hbox(8, &["chat-user-input-actions"]);
 
         let skip_btn = gtk4::Button::with_label(text(Key::ChatUserInputSkipBtn));
         skip_btn.add_css_class("compact-btn");
@@ -843,8 +831,7 @@ impl UserInputCard {
         container: &gtk4::Box,
         field: &UserInputField,
     ) -> FieldWidgets {
-        let section = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        section.add_css_class("chat-user-input-field");
+        let section = ui::vbox(4, &["chat-user-input-field"]);
         section.set_hexpand(true);
 
         let meta_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -887,19 +874,11 @@ impl UserInputCard {
             section.append(&meta_row);
         }
 
-        let label = gtk4::Label::new(Some(&field.label));
-        label.add_css_class("chat-user-input-label");
-        label.set_xalign(0.0);
-        label.set_wrap(true);
-        label.set_wrap_mode(pango::WrapMode::WordChar);
+        let label = ui::wrapping_label_styled(Some(&field.label), &["chat-user-input-label"]);
         section.append(&label);
 
         if let Some(desc) = nonblank(field.description.as_deref()) {
-            let desc_label = gtk4::Label::new(Some(desc));
-            desc_label.add_css_class("chat-user-input-desc");
-            desc_label.set_xalign(0.0);
-            desc_label.set_wrap(true);
-            desc_label.set_wrap_mode(pango::WrapMode::WordChar);
+            let desc_label = ui::wrapping_label_styled(Some(desc), &["chat-user-input-desc"]);
             section.append(&desc_label);
         }
 
@@ -913,20 +892,23 @@ impl UserInputCard {
 
         match field.kind {
             UserInputFieldKind::SingleSelect => {
-                let list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-                list.add_css_class("chat-user-input-options");
+                let list = ui::vbox(2, &["chat-user-input-options"]);
+                let mut radio_head: Option<gtk4::CheckButton> = None;
                 for (opt_idx, option) in field.options.iter().enumerate() {
-                    let (btn, indicator) = build_option_row(
+                    let check = build_option_check(
                         &option.label,
                         nonblank(option.description.as_deref()),
-                        false,
+                        radio_head.as_ref(),
                     );
+                    if radio_head.is_none() {
+                        radio_head = Some(check.clone());
+                    }
                     let fid = field.id.clone();
-                    btn.connect_clicked(glib::clone!(
+                    check.connect_toggled(glib::clone!(
                         #[weak(rename_to = this)]
                         self,
-                        move |_| {
-                            if this.is_locked() {
+                        move |btn| {
+                            if this.syncing_controls.get() || this.is_locked() || !btn.is_active() {
                                 return;
                             }
                             if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid) {
@@ -937,20 +919,23 @@ impl UserInputCard {
                             this.sync_controls_from_draft();
                         }
                     ));
-                    list.append(&btn);
-                    interactive_widgets.push(btn.clone().upcast());
-                    single_option_buttons.push((btn, indicator));
+                    list.append(&check);
+                    interactive_widgets.push(check.clone().upcast());
+                    single_option_buttons.push(check);
                 }
 
                 if field.allow_other {
-                    let (btn, indicator) =
-                        build_option_row(text(Key::ChatUserInputOtherLabel), None, false);
+                    let check = build_option_check(
+                        text(Key::ChatUserInputOtherLabel),
+                        None,
+                        radio_head.as_ref(),
+                    );
                     let fid_btn = field.id.clone();
-                    btn.connect_clicked(glib::clone!(
+                    check.connect_toggled(glib::clone!(
                         #[weak(rename_to = this)]
                         self,
-                        move |_| {
-                            if this.is_locked() {
+                        move |btn| {
+                            if this.syncing_controls.get() || this.is_locked() || !btn.is_active() {
                                 return;
                             }
                             if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid_btn) {
@@ -962,8 +947,8 @@ impl UserInputCard {
                             this.focus_other_entry(&fid_btn);
                         }
                     ));
-                    list.append(&btn);
-                    interactive_widgets.push(btn.clone().upcast());
+                    list.append(&check);
+                    interactive_widgets.push(check.clone().upcast());
 
                     let initial_other = self
                         .draft
@@ -990,47 +975,46 @@ impl UserInputCard {
                     });
                     list.append(&entry_widget);
                     interactive_widgets.push(entry_widget);
-                    other_button = Some((btn, indicator));
+                    other_button = Some(check);
                     other_control = Some(entry);
                 }
                 section.append(&list);
             }
             UserInputFieldKind::MultiSelect => {
-                let list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-                list.add_css_class("chat-user-input-options");
+                let list = ui::vbox(2, &["chat-user-input-options"]);
                 for (opt_idx, option) in field.options.iter().enumerate() {
-                    let (btn, indicator) = build_option_row(
+                    let check = build_option_check(
                         &option.label,
                         nonblank(option.description.as_deref()),
-                        true,
+                        None,
                     );
                     let fid = field.id.clone();
-                    btn.connect_clicked(glib::clone!(
+                    check.connect_toggled(glib::clone!(
                         #[weak(rename_to = this)]
                         self,
-                        move |_| {
-                            if this.is_locked() {
+                        move |btn| {
+                            if this.syncing_controls.get() || this.is_locked() {
                                 return;
                             }
-                            if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid)
-                                && !d.selected_multi_indices.remove(&opt_idx)
-                            {
-                                d.selected_multi_indices.insert(opt_idx);
+                            if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid) {
+                                if btn.is_active() {
+                                    d.selected_multi_indices.insert(opt_idx);
+                                } else {
+                                    d.selected_multi_indices.remove(&opt_idx);
+                                }
                             }
                             this.clear_field_error(&fid);
                             this.sync_controls_from_draft();
                         }
                     ));
-                    list.append(&btn);
-                    interactive_widgets.push(btn.clone().upcast());
-                    multi_option_buttons.push((btn, indicator));
+                    list.append(&check);
+                    interactive_widgets.push(check.clone().upcast());
+                    multi_option_buttons.push(check);
                 }
                 section.append(&list);
             }
             UserInputFieldKind::Boolean => {
-                let group = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-                group.add_css_class("linked");
-                group.add_css_class("chat-user-input-bool-group");
+                let group = ui::hbox(0, &["linked", "chat-user-input-bool-group"]);
                 group.set_halign(gtk4::Align::Start);
 
                 let yes_btn = gtk4::ToggleButton::with_label(text(Key::ChatUserInputYesBtn));
@@ -1042,80 +1026,47 @@ impl UserInputCard {
                 no_btn.add_css_class("chat-user-input-bool-btn");
 
                 let required = field.required;
-                let fid_yes = field.id.clone();
-                yes_btn.connect_toggled(glib::clone!(
-                    #[weak(rename_to = this)]
-                    self,
-                    move |btn| {
-                        if this.syncing_controls.get() || this.is_locked() || !btn.is_sensitive() {
-                            return;
-                        }
-                        if btn.is_active() {
-                            if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid_yes) {
-                                d.bool_value = Some(true);
+                for (btn, target_val) in [(&yes_btn, true), (&no_btn, false)] {
+                    let fid = field.id.clone();
+                    btn.connect_toggled(glib::clone!(
+                        #[weak(rename_to = this)]
+                        self,
+                        move |btn| {
+                            if this.syncing_controls.get()
+                                || this.is_locked()
+                                || !btn.is_sensitive()
+                            {
+                                return;
                             }
-                            this.clear_field_error(&fid_yes);
-                        } else {
-                            let was_true = this
-                                .draft
-                                .borrow()
-                                .fields
-                                .get(&fid_yes)
-                                .and_then(|d| d.bool_value)
-                                == Some(true);
-                            if was_true {
-                                if required {
-                                    // Keep selection active when field is required and user clicks the active button.
-                                    this.syncing_controls.set(true);
-                                    btn.set_active(true);
-                                    this.syncing_controls.set(false);
-                                    return;
+                            if btn.is_active() {
+                                if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid) {
+                                    d.bool_value = Some(target_val);
                                 }
-                                if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid_yes) {
-                                    d.bool_value = None;
-                                }
-                            }
-                        }
-                        this.sync_controls_from_draft();
-                    }
-                ));
-
-                let fid_no = field.id.clone();
-                no_btn.connect_toggled(glib::clone!(
-                    #[weak(rename_to = this)]
-                    self,
-                    move |btn| {
-                        if this.syncing_controls.get() || this.is_locked() || !btn.is_sensitive() {
-                            return;
-                        }
-                        if btn.is_active() {
-                            if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid_no) {
-                                d.bool_value = Some(false);
-                            }
-                            this.clear_field_error(&fid_no);
-                        } else {
-                            let was_false = this
-                                .draft
-                                .borrow()
-                                .fields
-                                .get(&fid_no)
-                                .and_then(|d| d.bool_value)
-                                == Some(false);
-                            if was_false {
-                                if required {
-                                    this.syncing_controls.set(true);
-                                    btn.set_active(true);
-                                    this.syncing_controls.set(false);
-                                    return;
-                                }
-                                if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid_no) {
-                                    d.bool_value = None;
+                                this.clear_field_error(&fid);
+                            } else {
+                                let was_selected = this
+                                    .draft
+                                    .borrow()
+                                    .fields
+                                    .get(&fid)
+                                    .and_then(|d| d.bool_value)
+                                    == Some(target_val);
+                                if was_selected {
+                                    if required {
+                                        this.syncing_controls.set(true);
+                                        btn.set_active(true);
+                                        this.syncing_controls.set(false);
+                                        return;
+                                    }
+                                    if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid) {
+                                        d.bool_value = None;
+                                    }
                                 }
                             }
+                            this.sync_controls_from_draft();
                         }
-                        this.sync_controls_from_draft();
-                    }
-                ));
+                    ));
+                }
 
                 group.append(&yes_btn);
                 group.append(&no_btn);
@@ -1170,17 +1121,12 @@ impl UserInputCard {
             }
         }
 
-        let error_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
-        error_box.add_css_class("chat-user-input-error");
+        let error_box = ui::hbox(5, &["chat-user-input-error"]);
         let error_icon = gtk4::Image::from_icon_name("dialog-error-symbolic");
         error_icon.set_pixel_size(12);
         error_icon.set_valign(gtk4::Align::Start);
         error_icon.set_margin_top(2);
-        let error_label = gtk4::Label::new(None);
-        error_label.set_xalign(0.0);
-        error_label.set_hexpand(true);
-        error_label.set_wrap(true);
-        error_label.set_wrap_mode(pango::WrapMode::WordChar);
+        let error_label = ui::wrapping_label(None);
         error_box.append(&error_icon);
         error_box.append(&error_label);
         error_box.set_visible(false);
@@ -1209,7 +1155,7 @@ impl UserInputCard {
 
     fn sync_controls_from_draft(&self) {
         let draft_snapshot = self.draft.borrow().clone();
-        let mut single_updates: Vec<(gtk4::Button, gtk4::Box, bool)> = Vec::new();
+        let mut check_updates: Vec<(gtk4::CheckButton, bool)> = Vec::new();
         let mut visibility_updates: Vec<(gtk4::Widget, bool)> = Vec::new();
         let mut constraint_updates: Vec<(gtk4::Label, String)> = Vec::new();
         let mut bool_updates: Vec<(gtk4::ToggleButton, bool)> = Vec::new();
@@ -1222,21 +1168,21 @@ impl UserInputCard {
                 };
                 match fw.field.kind {
                     UserInputFieldKind::SingleSelect => {
-                        for (idx, (btn, indicator)) in fw.single_option_buttons.iter().enumerate() {
+                        for (idx, btn) in fw.single_option_buttons.iter().enumerate() {
                             let active = !fd.using_other && fd.selected_single_index == Some(idx);
-                            single_updates.push((btn.clone(), indicator.clone(), active));
+                            check_updates.push((btn.clone(), active));
                         }
-                        if let Some((btn, indicator)) = &fw.other_button {
-                            single_updates.push((btn.clone(), indicator.clone(), fd.using_other));
+                        if let Some(btn) = &fw.other_button {
+                            check_updates.push((btn.clone(), fd.using_other));
                         }
                         if let Some(other) = &fw.other_control {
                             visibility_updates.push((other.widget(), fd.using_other));
                         }
                     }
                     UserInputFieldKind::MultiSelect => {
-                        for (idx, (btn, indicator)) in fw.multi_option_buttons.iter().enumerate() {
+                        for (idx, btn) in fw.multi_option_buttons.iter().enumerate() {
                             let active = fd.selected_multi_indices.contains(&idx);
-                            single_updates.push((btn.clone(), indicator.clone(), active));
+                            check_updates.push((btn.clone(), active));
                         }
                         if let Some(constraint) = &fw.constraint_label {
                             constraint_updates.push((
@@ -1264,8 +1210,10 @@ impl UserInputCard {
         }
 
         let prev_syncing = self.syncing_controls.replace(true);
-        for (btn, indicator, active) in single_updates {
-            set_option_selected(&btn, &indicator, active);
+        for (btn, active) in check_updates {
+            if btn.is_active() != active {
+                btn.set_active(active);
+            }
         }
         for (widget, visible) in visibility_updates {
             widget.set_visible(visible);
@@ -1605,11 +1553,11 @@ impl UserInputCard {
             .borrow()
             .iter()
             .find(|fw| fw.field.id == field_id)
-            .and_then(|fw| fw.single_option_buttons.get(index).map(|(b, _)| b.clone()));
+            .and_then(|fw| fw.single_option_buttons.get(index).cloned());
         let Some(btn) = btn else {
             return false;
         };
-        btn.emit_clicked();
+        btn.set_active(true);
         true
     }
 
@@ -1620,11 +1568,11 @@ impl UserInputCard {
             .borrow()
             .iter()
             .find(|fw| fw.field.id == field_id)
-            .and_then(|fw| fw.other_button.as_ref().map(|(b, _)| b.clone()));
+            .and_then(|fw| fw.other_button.clone());
         let Some(btn) = btn else {
             return false;
         };
-        btn.emit_clicked();
+        btn.set_active(true);
         true
     }
 
@@ -1635,12 +1583,29 @@ impl UserInputCard {
             .borrow()
             .iter()
             .find(|fw| fw.field.id == field_id)
-            .and_then(|fw| fw.multi_option_buttons.get(index).map(|(b, _)| b.clone()));
+            .and_then(|fw| fw.multi_option_buttons.get(index).cloned());
         let Some(btn) = btn else {
             return false;
         };
-        btn.emit_clicked();
+        btn.set_active(!btn.is_active());
         true
+    }
+
+    #[cfg(test)]
+    pub fn option_check_buttons(&self, field_id: &str) -> Vec<gtk4::CheckButton> {
+        self.fields
+            .borrow()
+            .iter()
+            .find(|fw| fw.field.id == field_id)
+            .map(|fw| {
+                let mut out = fw.single_option_buttons.clone();
+                if let Some(other) = &fw.other_button {
+                    out.push(other.clone());
+                }
+                out.extend(fw.multi_option_buttons.iter().cloned());
+                out
+            })
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -1700,70 +1665,31 @@ impl UserInputCard {
     }
 }
 
-fn build_option_row(
+fn build_option_check(
     label: &str,
     description: Option<&str>,
-    multi: bool,
-) -> (gtk4::Button, gtk4::Box) {
-    let btn = gtk4::Button::new();
-    btn.add_css_class("flat");
-    btn.add_css_class("chat-user-input-option");
-    btn.set_hexpand(true);
-
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    row.set_hexpand(true);
-
-    let indicator = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    indicator.add_css_class("chat-user-input-indicator");
-    indicator.add_css_class(if multi { "multi" } else { "single" });
-    indicator.set_size_request(14, 14);
-    indicator.set_hexpand(false);
-    indicator.set_vexpand(false);
-    indicator.set_halign(gtk4::Align::Center);
-    indicator.set_valign(gtk4::Align::Start);
-    indicator.set_margin_top(2);
-
-    let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    dot.add_css_class("chat-user-input-indicator-mark");
-    dot.set_hexpand(true);
-    dot.set_vexpand(true);
-    dot.set_halign(gtk4::Align::Center);
-    dot.set_valign(gtk4::Align::Center);
-    indicator.append(&dot);
-    row.append(&indicator);
+    group: Option<&gtk4::CheckButton>,
+) -> gtk4::CheckButton {
+    let check = gtk4::CheckButton::new();
+    check.add_css_class("chat-user-input-option");
+    check.set_hexpand(true);
+    if let Some(head) = group {
+        check.set_group(Some(head));
+    }
 
     let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
     text_col.set_hexpand(true);
 
-    let title = gtk4::Label::new(Some(label));
-    title.add_css_class("chat-user-input-option-label");
-    title.set_xalign(0.0);
-    title.set_wrap(true);
-    title.set_wrap_mode(pango::WrapMode::WordChar);
+    let title = ui::wrapping_label_styled(Some(label), &["chat-user-input-option-label"]);
     text_col.append(&title);
 
     if let Some(desc) = description {
-        let desc_label = gtk4::Label::new(Some(desc));
-        desc_label.add_css_class("chat-user-input-option-desc");
-        desc_label.set_xalign(0.0);
-        desc_label.set_wrap(true);
-        desc_label.set_wrap_mode(pango::WrapMode::WordChar);
+        let desc_label = ui::wrapping_label_styled(Some(desc), &["chat-user-input-option-desc"]);
         text_col.append(&desc_label);
     }
 
-    row.append(&text_col);
-    btn.set_child(Some(&row));
-    (btn, indicator)
-}
-
-fn set_option_selected(btn: &gtk4::Button, indicator: &gtk4::Box, selected: bool) {
-    if selected {
-        btn.add_css_class("selected");
-        indicator.add_css_class("selected");
-    } else {
-        btn.remove_css_class("selected");
-        indicator.remove_css_class("selected");
-    }
+    check.set_child(Some(&text_col));
+    check
 }
 
 fn build_text_control(

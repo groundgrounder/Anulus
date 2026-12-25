@@ -1,6 +1,6 @@
 use crate::{
     i18n::{Key, text},
-    location,
+    location, ui,
 };
 use anulus_core::{
     ProtocolPermissionMode,
@@ -120,8 +120,7 @@ pub struct ChatComposer {
 
 impl ChatComposer {
     pub fn new(callbacks: ComposerCallbacks) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        widget.add_css_class("chat-composer");
+        let widget = ui::vbox(0, &["chat-composer"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
 
@@ -132,8 +131,7 @@ impl ChatComposer {
             .build();
 
         // Upgraded Linux libadwaita rounded composer card: compact transparent TextView + frameless control row.
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        card.add_css_class("chat-composer-card");
+        let card = ui::vbox(4, &["chat-composer-card"]);
         card.set_hexpand(true);
         card.set_vexpand(false);
 
@@ -163,15 +161,18 @@ impl ChatComposer {
             .build();
         input_scroll.add_css_class("chat-input-scroll");
 
-        let placeholder_label = gtk4::Label::new(Some(text(Key::ChatInputPlaceholder)));
-        placeholder_label.add_css_class("chat-input-placeholder");
+        let placeholder_label = ui::ellipsized_label(
+            Some(text(Key::ChatInputPlaceholder)),
+            &["chat-input-placeholder"],
+            0.0,
+            false,
+            pango::EllipsizeMode::End,
+        );
         placeholder_label.set_can_target(false);
         placeholder_label.set_focusable(false);
         placeholder_label.set_halign(gtk4::Align::Start);
         placeholder_label.set_valign(gtk4::Align::Start);
         placeholder_label.set_margin_top(3);
-        placeholder_label.set_xalign(0.0);
-        placeholder_label.set_ellipsize(pango::EllipsizeMode::End);
 
         let input_overlay = gtk4::Overlay::new();
         input_overlay.set_hexpand(true);
@@ -181,12 +182,10 @@ impl ChatComposer {
         input_overlay.set_measure_overlay(&placeholder_label, false);
 
         // Bottom control row: Leading (Model + Thought or Narrow Combined) | Trailing (Permission + Send/Stop)
-        let controls_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        controls_row.add_css_class("chat-composer-controls");
+        let controls_row = ui::hbox(6, &["chat-composer-controls"]);
         controls_row.set_hexpand(true);
 
-        let leading_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-        leading_box.add_css_class("chat-composer-leading");
+        let leading_box = ui::hbox(2, &["chat-composer-leading"]);
         leading_box.set_hexpand(true);
         leading_box.set_halign(gtk4::Align::Start);
         leading_box.set_valign(gtk4::Align::Center);
@@ -215,8 +214,7 @@ impl ChatComposer {
         leading_box.append(&thought_btn);
         leading_box.append(&combined_btn);
 
-        let trailing_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        trailing_box.add_css_class("chat-composer-trailing");
+        let trailing_box = ui::hbox(4, &["chat-composer-trailing"]);
         trailing_box.set_hexpand(false);
         trailing_box.set_halign(gtk4::Align::End);
         trailing_box.set_valign(gtk4::Align::Center);
@@ -243,12 +241,12 @@ impl ChatComposer {
         perm_box.append(&perm_chevron);
         perm_btn.set_child(Some(&perm_box));
 
-        let send_stop_btn = gtk4::Button::from_icon_name("go-up-symbolic");
-        send_stop_btn.add_css_class("chat-send-btn");
-        send_stop_btn.add_css_class("circular");
-        send_stop_btn.set_valign(gtk4::Align::Center);
-        send_stop_btn.set_tooltip_text(Some(text(Key::ChatSendBtn)));
-        send_stop_btn.update_property(&[gtk4::accessible::Property::Label(text(Key::ChatSendBtn))]);
+        let send_stop_btn = ui::icon_button(
+            "go-up-symbolic",
+            Key::ChatSendBtn,
+            &["chat-send-btn", "circular"],
+        );
+        send_stop_btn.remove_css_class("flat");
 
         trailing_box.append(&perm_btn);
         trailing_box.append(&send_stop_btn);
@@ -925,9 +923,59 @@ impl ChatComposer {
         let display_counts = count_model_display_names(&controls.models, filter_ref);
         let show_model_search = controls.models.len() >= MODEL_SEARCH_THRESHOLD;
 
+        let append_thought_items = |target: &gtk4::Box, popover: &gtk4::Popover| {
+            target.append(&popover_section_title(Key::ChatThoughtSectionTitle));
+            for opt in &controls.thought_levels {
+                let label = option_display(&opt.name, &opt.id, filter_ref);
+                let selected =
+                    controls.current_thought_level_id.as_deref() == Some(opt.id.as_str());
+                let item = build_popover_check_item(&label, None, selected);
+                let id = opt.id.clone();
+                let pop = popover.downgrade();
+                let cb = self.callbacks.on_select_thought.clone();
+                item.connect_clicked(move |_| {
+                    if let Some(p) = pop.upgrade() {
+                        p.popdown();
+                    }
+                    if !selected {
+                        cb(id.clone());
+                    }
+                });
+                target.append(&item);
+            }
+        };
+
+        let attach_searchable = |popover: &gtk4::Popover,
+                                 content_box: gtk4::Box,
+                                 entries: Vec<ModelFilterEntry>,
+                                 empty_label: gtk4::Label,
+                                 max_height: i32| {
+            let scroll = wrap_popover_scroll(&content_box, 224, max_height);
+            let search = build_model_search_entry(popover, show_model_search);
+            let outer = ui::vbox(4, &["chat-pop-container"]);
+            outer.append(&search);
+            outer.append(&scroll);
+            let state = Rc::new(ModelPopoverState {
+                search_entry: search.clone(),
+                scroll,
+                content_box,
+                empty_label,
+                entries,
+                has_search: show_model_search,
+                show_generation: Cell::new(0),
+            });
+            let state_weak = Rc::downgrade(&state);
+            search.connect_changed(move |entry| {
+                if let Some(state) = state_weak.upgrade() {
+                    state.apply_filter(&entry.text());
+                }
+            });
+            popover.set_child(Some(&outer));
+            state
+        };
+
         // 1. Model popover
-        let model_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        model_box.add_css_class("chat-pop-body");
+        let model_box = ui::vbox(2, &["chat-pop-body"]);
         model_box.append(&popover_section_title(Key::ModelLabel));
         let (model_entries, model_empty_label) = append_model_items(
             &model_box,
@@ -937,57 +985,22 @@ impl ChatComposer {
             &self.model_popover,
             &self.callbacks.on_select_model,
         );
-        let model_scroll = wrap_popover_scroll(&model_box, 224, 280);
-        let model_search = build_model_search_entry(&self.model_popover, show_model_search);
-        let model_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        model_outer.add_css_class("chat-pop-container");
-        model_outer.append(&model_search);
-        model_outer.append(&model_scroll);
-        let model_state = Rc::new(ModelPopoverState {
-            search_entry: model_search.clone(),
-            scroll: model_scroll,
-            content_box: model_box,
-            empty_label: model_empty_label,
-            entries: model_entries,
-            has_search: show_model_search,
-            show_generation: Cell::new(0),
-        });
-        let state_weak = Rc::downgrade(&model_state);
-        model_search.connect_changed(move |entry| {
-            if let Some(state) = state_weak.upgrade() {
-                state.apply_filter(&entry.text());
-            }
-        });
-        *self.model_popover_state.borrow_mut() = Some(model_state);
-        self.model_popover.set_child(Some(&model_outer));
+        *self.model_popover_state.borrow_mut() = Some(attach_searchable(
+            &self.model_popover,
+            model_box,
+            model_entries,
+            model_empty_label,
+            280,
+        ));
 
         // 2. Thought level popover
-        let thought_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        thought_box.add_css_class("chat-pop-body");
-        thought_box.append(&popover_section_title(Key::ChatThoughtSectionTitle));
-        for opt in &controls.thought_levels {
-            let label = option_display(&opt.name, &opt.id, filter_ref);
-            let selected = controls.current_thought_level_id.as_deref() == Some(opt.id.as_str());
-            let item = build_popover_check_item(&label, None, selected);
-            let id = opt.id.clone();
-            let pop = self.thought_popover.downgrade();
-            let cb = self.callbacks.on_select_thought.clone();
-            item.connect_clicked(move |_| {
-                if let Some(p) = pop.upgrade() {
-                    p.popdown();
-                }
-                if !selected {
-                    cb(id.clone());
-                }
-            });
-            thought_box.append(&item);
-        }
+        let thought_box = ui::vbox(2, &["chat-pop-body"]);
+        append_thought_items(&thought_box, &self.thought_popover);
         self.thought_popover
             .set_child(Some(&wrap_popover_scroll(&thought_box, 148, 240)));
 
         // 3. Combined narrow popover (Model + Thought sections)
-        let combined_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        combined_box.add_css_class("chat-pop-body");
+        let combined_box = ui::vbox(2, &["chat-pop-body"]);
         let (combined_entries, combined_empty_label) = if !controls.models.is_empty() {
             combined_box.append(&popover_section_title(Key::ModelLabel));
             append_model_items(
@@ -999,8 +1012,7 @@ impl ChatComposer {
                 &self.callbacks.on_select_model,
             )
         } else {
-            let empty_label = build_model_empty_label();
-            (Vec::new(), empty_label)
+            (Vec::new(), build_model_empty_label())
         };
         if !controls.thought_levels.is_empty() {
             if !controls.models.is_empty() {
@@ -1008,54 +1020,20 @@ impl ChatComposer {
                 sep.add_css_class("chat-pop-sep");
                 combined_box.append(&sep);
             }
-            combined_box.append(&popover_section_title(Key::ChatThoughtSectionTitle));
-            for opt in &controls.thought_levels {
-                let label = option_display(&opt.name, &opt.id, filter_ref);
-                let selected =
-                    controls.current_thought_level_id.as_deref() == Some(opt.id.as_str());
-                let item = build_popover_check_item(&label, None, selected);
-                let id = opt.id.clone();
-                let pop = self.combined_popover.downgrade();
-                let cb = self.callbacks.on_select_thought.clone();
-                item.connect_clicked(move |_| {
-                    if let Some(p) = pop.upgrade() {
-                        p.popdown();
-                    }
-                    if !selected {
-                        cb(id.clone());
-                    }
-                });
-                combined_box.append(&item);
-            }
+            append_thought_items(&combined_box, &self.combined_popover);
         }
         let combined_max_height = if show_model_search {
             320 - MODEL_SEARCH_RESERVED_HEIGHT
         } else {
             320
         };
-        let combined_scroll = wrap_popover_scroll(&combined_box, 224, combined_max_height);
-        let combined_search = build_model_search_entry(&self.combined_popover, show_model_search);
-        let combined_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        combined_outer.add_css_class("chat-pop-container");
-        combined_outer.append(&combined_search);
-        combined_outer.append(&combined_scroll);
-        let combined_state = Rc::new(ModelPopoverState {
-            search_entry: combined_search.clone(),
-            scroll: combined_scroll,
-            content_box: combined_box,
-            empty_label: combined_empty_label,
-            entries: combined_entries,
-            has_search: show_model_search,
-            show_generation: Cell::new(0),
-        });
-        let state_weak = Rc::downgrade(&combined_state);
-        combined_search.connect_changed(move |entry| {
-            if let Some(state) = state_weak.upgrade() {
-                state.apply_filter(&entry.text());
-            }
-        });
-        *self.combined_popover_state.borrow_mut() = Some(combined_state);
-        self.combined_popover.set_child(Some(&combined_outer));
+        *self.combined_popover_state.borrow_mut() = Some(attach_searchable(
+            &self.combined_popover,
+            combined_box,
+            combined_entries,
+            combined_empty_label,
+            combined_max_height,
+        ));
     }
 
     fn rebuild_perm_popover(self: &Rc<Self>) {
@@ -1063,8 +1041,7 @@ impl ChatComposer {
         let locked = self.permission_locked.get();
         let can_ask = self.can_switch_permission_live.get() && !locked;
 
-        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        body.add_css_class("chat-pop-body");
+        let body = ui::vbox(2, &["chat-pop-body"]);
         body.set_width_request(180);
         body.append(&popover_section_title(Key::ChatPermissionLabel));
 
@@ -1100,11 +1077,10 @@ impl ChatComposer {
         body.append(&auto_item);
 
         if !can_ask && !locked {
-            let hint = gtk4::Label::new(Some(text(Key::ChatPermissionCannotAskHint)));
-            hint.add_css_class("chat-pop-hint");
-            hint.set_xalign(0.0);
-            hint.set_wrap(true);
-            hint.set_wrap_mode(pango::WrapMode::WordChar);
+            let hint = ui::wrapping_label_styled(
+                Some(text(Key::ChatPermissionCannotAskHint)),
+                &["chat-pop-hint"],
+            );
             hint.set_max_width_chars(22);
             body.append(&hint);
         }
@@ -1593,17 +1569,17 @@ fn build_frameless_trigger(
 
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
     row.set_valign(gtk4::Align::Center);
-    let label = gtk4::Label::new(Some(initial));
-    label.add_css_class("chat-mt-label");
-    label.set_single_line_mode(true);
-    label.set_ellipsize(pango::EllipsizeMode::End);
+    let label = ui::ellipsized_label(
+        Some(initial),
+        &["chat-mt-label"],
+        0.0,
+        false,
+        pango::EllipsizeMode::End,
+    );
     label.set_max_width_chars(24);
-    label.set_xalign(0.0);
-
     let chevron = gtk4::Image::from_icon_name("pan-down-symbolic");
     chevron.set_pixel_size(12);
     chevron.add_css_class("chat-mt-chevron");
-
     row.append(&label);
     row.append(&chevron);
     btn.set_child(Some(&row));
@@ -1611,10 +1587,7 @@ fn build_frameless_trigger(
 }
 
 fn popover_section_title(key: Key) -> gtk4::Label {
-    let label = gtk4::Label::new(Some(text(key)));
-    label.add_css_class("chat-pop-section");
-    label.set_xalign(0.0);
-    label
+    ui::label(Some(text(key)), &["chat-pop-section"], 0.0)
 }
 
 fn build_popover_check_item(title: &str, tag: Option<&str>, selected: bool) -> gtk4::Button {
@@ -1624,18 +1597,17 @@ fn build_popover_check_item(title: &str, tag: Option<&str>, selected: bool) -> g
     btn.set_hexpand(true);
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     row.set_hexpand(true);
-    let label = gtk4::Label::new(Some(title));
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
-    label.set_single_line_mode(true);
-    label.set_ellipsize(pango::EllipsizeMode::End);
+    let label = ui::ellipsized_label(Some(title), &[], 0.0, true, pango::EllipsizeMode::End);
     label.set_max_width_chars(POPOVER_ITEM_MAX_CHARS);
     row.append(&label);
     if let Some(tag_text) = tag {
-        let tag_label = gtk4::Label::new(Some(tag_text));
-        tag_label.add_css_class("chat-pop-tag");
-        tag_label.set_single_line_mode(true);
-        tag_label.set_ellipsize(pango::EllipsizeMode::End);
+        let tag_label = ui::ellipsized_label(
+            Some(tag_text),
+            &["chat-pop-tag"],
+            0.5,
+            false,
+            pango::EllipsizeMode::End,
+        );
         tag_label.set_max_width_chars(POPOVER_TAG_MAX_CHARS);
         tag_label.set_valign(gtk4::Align::Center);
         row.append(&tag_label);
@@ -1651,16 +1623,9 @@ fn build_popover_check_item(title: &str, tag: Option<&str>, selected: bool) -> g
 }
 
 fn wrap_popover_scroll(child: &gtk4::Box, min_width: i32, max_height: i32) -> gtk4::ScrolledWindow {
-    child.set_width_request(min_width);
-    gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .propagate_natural_height(true)
-        .propagate_natural_width(true)
-        .max_content_height(max_height)
-        .max_content_width(POPOVER_MAX_CONTENT_WIDTH)
-        .child(child)
-        .build()
+    let scroller = ui::popover_scroll(child, Some(min_width), max_height);
+    scroller.set_max_content_width(POPOVER_MAX_CONTENT_WIDTH);
+    scroller
 }
 
 pub const MAX_PASTED_PNG_BYTES: usize = 16 * 1024 * 1024;
