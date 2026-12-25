@@ -12,6 +12,74 @@ public struct LocalizedSessionError: Equatable, Sendable {
     }
 }
 
+/// Precompiled secret redaction engine shared by protocol error details and runtime diagnostics.
+public enum SecretRedactor {
+    private struct Rule: @unchecked Sendable {
+        let regex: NSRegularExpression
+        let template: String
+
+        init(_ pattern: String, _ template: String) {
+            self.regex = try! NSRegularExpression(pattern: pattern)
+            self.template = template
+        }
+    }
+
+    private nonisolated static let rules: [Rule] = [
+        // 1. Anulus internal env vars (quoted or unquoted).
+        Rule(#"ANULUS_[A-Z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;]+)"#, "[REDACTED]"),
+        // 2. HTTP Authorization & Proxy-Authorization headers (Basic / Bearer).
+        Rule(
+            #"(?i)\b((?:proxy-)?authorization\s*:\s*)(basic|bearer)\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;]+)"#,
+            "$1$2 [REDACTED]"
+        ),
+        // 3. Standalone Bearer tokens (skip already redacted tokens).
+        Rule(
+            #"(?i)\b(bearer)\s+(?!\[REDACTED\])(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;]+)"#,
+            "$1 [REDACTED]"
+        ),
+        // 4. Credentials embedded in URL userinfo (`scheme://user:pass@host`).
+        Rule(#"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"#, "$1[REDACTED]@"),
+        // 5. Sensitive URL query parameters (`?token=...&api_key=...`).
+        Rule(
+            #"(?i)([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|auth[_-]?token|id[_-]?token|token|secret|password|passwd)=)(?!\[REDACTED\])[^&\s#"'<>]+"#,
+            "$1[REDACTED]"
+        ),
+        // 6. Key-value pairs & HTTP secret headers supporting double-quoted, single-quoted, and unquoted values.
+        Rule(
+            #"(?i)(?<![A-Za-z0-9_])(["']?)(?<![A-Za-z0-9_-])(x[_-]?api[_-]?key|x[_-]?auth[_-]?token|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|auth[_-]?token|id[_-]?token|token|password|passwd|secret)(?![A-Za-z0-9_-])\1(\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?!\[REDACTED\])[^\s,;\"'&}\]]+)"#,
+            "$1$2$1$3[REDACTED]"
+        ),
+        // 7. Bare prefixed provider secrets (`sk-...`, `AIza...`).
+        Rule(
+            #"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})(?![A-Za-z0-9_-])"#,
+            "[REDACTED]"
+        ),
+    ]
+
+    private nonisolated static let sensitiveKeyRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:^|[._-])(?:x[_-]?api[_-]?key|x[_-]?auth[_-]?token|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|auth[_-]?token|id[_-]?token|token|password|passwd|secret|authorization)(?:$|[._-])"#
+    )
+
+    public nonisolated static func isSensitiveKey(_ key: String) -> Bool {
+        let range = NSRange(location: 0, length: (key as NSString).length)
+        return sensitiveKeyRegex.firstMatch(in: key, range: range) != nil
+    }
+
+    public nonisolated static func redact(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        var redacted = raw
+        for rule in rules {
+            let range = NSRange(location: 0, length: (redacted as NSString).length)
+            redacted = rule.regex.stringByReplacingMatches(
+                in: redacted,
+                range: range,
+                withTemplate: rule.template
+            )
+        }
+        return redacted
+    }
+}
+
 public enum ErrorLocalizer {
     public static func localizeProtocolError(
         code: String, stage: String? = nil, detail: String? = nil
@@ -105,19 +173,7 @@ public enum ErrorLocalizer {
             .joined(separator: " ")
         guard !collapsed.isEmpty else { return nil }
 
-        var redacted = collapsed
-        let patterns: [(String, String)] = [
-            (#"ANULUS_[A-Z0-9_]*=[^\s,;]+"#, "[REDACTED]"),
-            (#"(?i)(?:authorization\s*:\s*bearer|bearer)\s+[A-Za-z0-9._~+/=-]+"#, "Bearer [REDACTED]"),
-            (#"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"#, "$1[REDACTED]@"),
-            (#"(?i)\b(api[_-]?key|access[_-]?token|session[_-]?token|password|secret)\s*([:=])\s*[^\s,;\"']+"#, "$1$2[REDACTED]"),
-        ]
-        for (pattern, template) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(location: 0, length: (redacted as NSString).length)
-                redacted = regex.stringByReplacingMatches(in: redacted, range: range, withTemplate: template)
-            }
-        }
+        let redacted = SecretRedactor.redact(collapsed)
         let maxLen = 280
         if redacted.count > maxLen {
             return String(redacted.prefix(maxLen - 1)) + "…"

@@ -3,12 +3,20 @@ import SwiftUI
 
 /// Pure formatter for runtime diagnostic summary export/clipboard copy.
 public enum DiagnosticsFormatter {
+    public nonisolated static func sanitizedValue(forKey key: String, value: String) -> String {
+        if SecretRedactor.isSensitiveKey(key),
+           !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "[REDACTED]"
+        }
+        return SecretRedactor.redact(value)
+    }
+
     public static func summary(from diagnostics: [String: String]) -> String {
         guard !diagnostics.isEmpty else {
             return L10n.string("diagnostics.empty")
         }
         return diagnostics.keys.sorted().map { key in
-            "\(key): \(diagnostics[key] ?? "")"
+            "\(key): \(sanitizedValue(forKey: key, value: diagnostics[key] ?? ""))"
         }.joined(separator: "\n")
     }
 }
@@ -122,7 +130,10 @@ public struct DiagnosticsView: View {
                                         .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                         .frame(minWidth: 110, alignment: .leading)
-                                    Text(diagnostics[key] ?? "")
+                                    Text(DiagnosticsFormatter.sanitizedValue(
+                                        forKey: key,
+                                        value: diagnostics[key] ?? ""
+                                    ))
                                         .font(.system(size: 11.5, design: .monospaced))
                                         .foregroundStyle(.primary)
                                         .textSelection(.enabled)
