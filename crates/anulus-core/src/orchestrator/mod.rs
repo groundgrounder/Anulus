@@ -507,6 +507,10 @@ impl AnulusHost {
             .map(HistoryStore::open)
             .transpose()?
             .map(Arc::new);
+        let initial_diagnostics = history
+            .as_ref()
+            .map(|store| store.take_startup_diagnostics())
+            .unwrap_or_default();
         let catalog = Arc::new(EngineCatalogStore::open(data_dir.as_deref()));
         let receipts = ReceiptStore::open(data_dir.as_deref())?;
         let registry = Arc::new(Registry::default());
@@ -547,7 +551,7 @@ impl AnulusHost {
             batches: BTreeMap::new(),
             receipt_callers: BTreeMap::new(),
             receipts,
-            diagnostics: BTreeMap::new(),
+            diagnostics: initial_diagnostics,
             ledger_cache: Arc::default(),
             plan_cache: Arc::default(),
             checkout_rollbacks: Vec::new(),

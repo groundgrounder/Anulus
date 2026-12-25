@@ -133,7 +133,7 @@ fn blank_target_is_rejected() {
 }
 
 #[test]
-fn yaml_null_lists_and_symlink_ledger_are_readable() {
+fn yaml_null_lists_are_readable_and_symlink_ledgers_are_ignored() {
     let root = tempfile::tempdir().unwrap();
     let plan = Plan::parse("open_questions:\ntasks: null\ndecision_log:\nissues: null\n").unwrap();
     assert!(
@@ -145,7 +145,13 @@ fn yaml_null_lists_and_symlink_ledger_are_readable() {
     let actual = root.path().join("shard");
     append_event(
         &actual,
-        &common::event("event", "2026-01-01T00:00:00Z", EventKind::LightDone),
+        &common::event("symlinked-event", "2026-01-01T00:00:00Z", EventKind::LightDone),
+    )
+    .unwrap();
+    let regular = root.path().join("host.jsonl");
+    append_event(
+        &regular,
+        &common::event("regular-event", "2026-01-01T00:00:01Z", EventKind::LightDone),
     )
     .unwrap();
     symlink(&actual, root.path().join("alias.jsonl")).unwrap();
@@ -160,7 +166,7 @@ fn yaml_null_lists_and_symlink_ledger_are_readable() {
     }])
     .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].event.event_id, "event");
+    assert_eq!(rows[0].event.event_id, "regular-event");
 }
 
 #[test]

@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -1005,7 +1006,21 @@ impl Config {
         let destination = path
             .parent()
             .ok_or_else(|| ConfigError::Invalid("configuration target needs a parent".into()))?;
-        let original = fs::read_to_string(&path).map_err(path_error("read configuration"))?;
+        let (mut locked_file, metadata) = loop {
+            let file = fs::File::open(&path).map_err(path_error("open configuration"))?;
+            file.lock().map_err(path_error("lock configuration"))?;
+            let metadata = file
+                .metadata()
+                .map_err(path_error("configuration metadata"))?;
+            let current = fs::metadata(&path).map_err(path_error("configuration metadata"))?;
+            if (current.dev(), current.ino()) == (metadata.dev(), metadata.ino()) {
+                break (file, metadata);
+            }
+        };
+        let mut original = String::new();
+        locked_file
+            .read_to_string(&mut original)
+            .map_err(path_error("read configuration"))?;
         let mut document: toml::Table = toml::from_str(&original)?;
         let disk = Self::parse(&original, base, home)?;
         update(&mut document, &disk)?;
@@ -1017,6 +1032,10 @@ impl Config {
         staged
             .write_all(source.as_bytes())
             .map_err(path_error("write configuration"))?;
+        staged
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(path_error("configuration permissions"))?;
         staged
             .as_file()
             .sync_all()
@@ -1034,6 +1053,10 @@ impl Config {
         staged
             .persist(&path)
             .map_err(|error| path_error("replace configuration")(error.error))?;
+        fs::File::open(destination)
+            .and_then(|dir| dir.sync_all())
+            .map_err(path_error("sync configuration directory"))?;
+        drop(locked_file);
         Ok(saved)
     }
 
@@ -1715,5 +1738,23 @@ profile = "local"
 
         let error = Config::initialize_minimal(Path::new(""), &home, "root", "ws").unwrap_err();
         assert!(matches!(error, ConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn save_runtime_settings_preserves_original_file_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, sample_config_toml()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let loaded = Config::load(&path, &home).unwrap();
+        let mut settings = loaded.runtime_settings();
+        settings.confirm_before_dispatch = false;
+        Config::save_runtime_settings(&path, &home, &settings).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 }

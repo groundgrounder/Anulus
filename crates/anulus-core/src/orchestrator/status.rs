@@ -43,7 +43,7 @@ impl LedgerCache {
                     .is_some_and(|extension| extension == "jsonl")
                 {
                     let kind = entry.file_type().map_err(HostError::operation)?;
-                    if kind.is_file() || (kind.is_symlink() && path.is_file()) {
+                    if kind.is_file() {
                         discovered.push((source.workspace.to_owned(), path));
                     }
                 }

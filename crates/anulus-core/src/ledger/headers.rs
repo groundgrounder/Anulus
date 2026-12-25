@@ -1,11 +1,16 @@
-use crate::{guardrails::BriefVersion, paths::identifier};
+use crate::{
+    guardrails::BriefVersion,
+    paths::{OPEN_NOFOLLOW_NONBLOCK, identifier},
+};
 use chrono::NaiveDate;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
+
+const MAX_LIGHT_HEADER_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub enum HeaderKind<'a> {
@@ -68,21 +73,39 @@ pub fn ensure_light_header(path: &Path, header: LightHeader<'_>) -> io::Result<b
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     loop {
-        let mut file = File::open(path)?;
+        let pre = fs::symlink_metadata(path)?;
+        if !pre.is_file() {
+            return Err(invalid("light header requires a regular file"));
+        }
+        if pre.len() > MAX_LIGHT_HEADER_BYTES {
+            return Err(invalid("light header document exceeds 4 MiB limit"));
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+            .open(path)?;
         file.lock()?;
         let metadata = file.metadata()?;
         let current = fs::symlink_metadata(path)?;
-        if !current.is_file() {
+        if !metadata.is_file() || !current.is_file() {
             return Err(invalid("light header requires a regular file"));
         }
         if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
             // Another caller installed a newer version while this one waited.
             continue;
         }
+        if metadata.len() > MAX_LIGHT_HEADER_BYTES {
+            return Err(invalid("light header document exceeds 4 MiB limit"));
+        }
         let mut body = Vec::new();
-        file.read_to_end(&mut body)?;
+        (&file)
+            .take(MAX_LIGHT_HEADER_BYTES + 1)
+            .read_to_end(&mut body)?;
+        if body.len() as u64 > MAX_LIGHT_HEADER_BYTES {
+            return Err(invalid("light header document exceeds 4 MiB limit"));
+        }
         let text = std::str::from_utf8(&body).map_err(|_| invalid("document is not UTF-8"))?;
-        if text.lines().next().is_some_and(has_header) {
+        if text.lines().next().is_some_and(|first| has_header(first, header.kind)) {
             return Ok(false);
         }
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
@@ -108,12 +131,16 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn has_header(line: &str) -> bool {
+fn has_header(line: &str, kind: HeaderKind<'_>) -> bool {
     let Some(line) = line.trim_start_matches('\u{feff}').strip_prefix("> ") else {
         return false;
     };
     let fields: Vec<_> = line.split(" · ").collect();
-    matches!(fields.as_slice(), [_, _, _, _] | [_, _, _, _, _])
+    let expected_fields = match kind {
+        HeaderKind::Brief { .. } => 4,
+        HeaderKind::Report { .. } => 5,
+    };
+    fields.len() == expected_fields
         && identifier(fields[0])
         && fields[1].parse::<BriefVersion>().is_ok()
         && !fields[2].trim().is_empty()
@@ -124,16 +151,30 @@ fn has_header(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::has_header;
+    use super::{HeaderKind, has_header};
 
     #[test]
     fn recognizes_real_headers_without_treating_arbitrary_quotes_as_metadata() {
-        assert!(has_header("\u{feff}> TASK-1 · v2 · 严格 · 2026-05-12"));
-        assert!(has_header("> TASK-1 · v2 · artifact · 2026-05-12 · 待验收"));
-        assert!(!has_header("> TASK-1 · v0 · 严格 · 2026-05-12"));
+        let brief = HeaderKind::Brief { tier: "严格" };
+        let report = HeaderKind::Report {
+            artifact_version: "artifact",
+            status: "待验收",
+        };
+        assert!(has_header("\u{feff}> TASK-1 · v2 · 严格 · 2026-05-12", brief));
         assert!(!has_header(
-            "> TASK-1 · v2 · artifact · 2026-02-30 · 待验收"
+            "> TASK-1 · v2 · artifact · 2026-05-12 · 待验收",
+            brief
         ));
-        assert!(!has_header("> A quotation · with · several · separators"));
+        assert!(has_header(
+            "> TASK-1 · v2 · artifact · 2026-05-12 · 待验收",
+            report
+        ));
+        assert!(!has_header("> TASK-1 · v2 · 严格 · 2026-05-12", report));
+        assert!(!has_header("> TASK-1 · v0 · 严格 · 2026-05-12", brief));
+        assert!(!has_header(
+            "> TASK-1 · v2 · artifact · 2026-02-30 · 待验收",
+            report
+        ));
+        assert!(!has_header("> A quotation · with · several · separators", brief));
     }
 }

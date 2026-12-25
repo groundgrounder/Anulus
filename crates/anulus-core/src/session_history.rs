@@ -129,6 +129,7 @@ pub struct SessionHistoryEntry {
 pub(crate) struct HistoryStore {
     root: PathBuf,
     records: Mutex<BTreeMap<String, Record>>,
+    startup_diagnostics: Mutex<BTreeMap<String, String>>,
     next_version: AtomicU64,
 }
 
@@ -148,6 +149,7 @@ impl HistoryStore {
         let root = root.join("sessions");
         create_directory(&root)?;
         let mut records = BTreeMap::new();
+        let mut startup_diagnostics = BTreeMap::new();
         for file in fs::read_dir(&root).map_err(operation)? {
             let file = file.map_err(operation)?;
             let Ok(id) = file.file_name().into_string() else {
@@ -170,7 +172,13 @@ impl HistoryStore {
             entry.has_transcript = regular_file(&directory.join("transcript.json"));
             if entry.status == HistorySessionStatus::Running {
                 entry.status = HistorySessionStatus::Interrupted;
-                write_meta(&directory, &entry)?;
+                if let Err(error) = write_meta(&directory, &entry) {
+                    startup_diagnostics.insert(
+                        format!("history:{id}"),
+                        format!("skipped history session {id}: {error}"),
+                    );
+                    continue;
+                }
             }
             records.insert(
                 id,
@@ -184,8 +192,13 @@ impl HistoryStore {
         Ok(Self {
             root,
             records: Mutex::new(records),
+            startup_diagnostics: Mutex::new(startup_diagnostics),
             next_version: AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn take_startup_diagnostics(&self) -> BTreeMap<String, String> {
+        std::mem::take(&mut *self.startup_diagnostics.lock().unwrap())
     }
 
     pub(crate) fn start(&self, mut entry: SessionHistoryEntry, resume: bool) -> Result<()> {
@@ -768,5 +781,37 @@ mod tests {
         assert_eq!(list(Some("first")), ["codex", "with-transcript"]);
         assert_eq!(list(Some("second")), ["another-workspace"]);
         assert!(list(Some("other")).is_empty());
+    }
+
+    #[test]
+    fn open_skips_unwritable_running_session_with_diagnostic_without_blocking_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(root.path().into()).unwrap();
+        for id in ["healthy", "readonly"] {
+            store
+                .start(entry(id, "first", ProtocolKind::Acp), false)
+                .unwrap();
+            store.ready(id, format!("ext-{id}"), None).unwrap();
+        }
+        drop(store);
+
+        let ro_dir = root.path().join("sessions/readonly");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let reopened = HistoryStore::open(root.path().into());
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let reopened = reopened.expect("single unwritable session must not fail HistoryStore::open");
+        let ids: Vec<_> = reopened
+            .list(None)
+            .into_iter()
+            .map(|item| (item.session_id, item.status))
+            .collect();
+        assert_eq!(ids, vec![("healthy".into(), HistorySessionStatus::Interrupted)]);
+        let diags = reopened.take_startup_diagnostics();
+        assert!(
+            diags.contains_key("history:readonly"),
+            "expected startup diagnostic for unwritable session: {diags:?}"
+        );
     }
 }

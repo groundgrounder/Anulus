@@ -728,3 +728,162 @@ fn discover_plans_scans_two_levels_and_skips_symlinks_and_non_project_dirs() {
         ]
     );
 }
+
+#[test]
+fn plan_parse_handles_multibyte_escape_without_panicking() {
+    // Valid YAML whose flow-like substring inside a single-quoted scalar reaches
+    // `extract_flow_id_values` -> `parse_yaml_scalar` -> `decode_double_quoted("\"\中\"")`,
+    // plus a bare-colon scalar carrying `"\中"` that triggers `repair_bare_colon_scalars`.
+    let source = concat!(
+        "tasks:\n",
+        "  - id: T-UTF8\n",
+        "    title: Multibyte escape safety\n",
+        "    notes: 'example { id: \"\\中\" } and \"\\文\"'\n",
+        "  - id: T-REPAIR\n",
+        "    title: bare: \"\\中\" # inline \"\\字\"\n",
+    );
+    let plan = Plan::parse(source).unwrap();
+    assert_eq!(plan.tasks.len(), 2);
+    assert_eq!(plan.tasks[0].id, "T-UTF8");
+    assert_eq!(plan.tasks[0].line, Some(2));
+    assert_eq!(plan.tasks[1].id, "T-REPAIR");
+    assert_eq!(plan.tasks[1].line, Some(5));
+
+    // Malformed YAML with double-quoted `"\中"` keys/values must also never panic.
+    let malformed = "tasks:\n  - id: \"\\中\"\n    \"\\中\": value: extra\n";
+    let _ = Plan::parse(malformed);
+}
+
+#[test]
+fn ensure_light_header_rejects_fifo_oversized_and_five_field_brief_headers() {
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 5, 12).unwrap();
+    let brief_header = LightHeader {
+        task_id: "TASK-1",
+        brief_version: BriefVersion::FIRST,
+        date,
+        kind: HeaderKind::Brief { tier: "strict" },
+    };
+
+    // 1. FIFO must be rejected immediately without blocking.
+    let fifo = temp.path().join("blocked.md");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success(), "mkfifo failed");
+    let err = ensure_light_header(&fifo, brief_header).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 2. Oversized (>4 MiB) regular file must be rejected.
+    let huge = temp.path().join("huge.md");
+    fs::write(&huge, vec![b'a'; 4 * 1024 * 1024 + 1]).unwrap();
+    let err = ensure_light_header(&huge, brief_header).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 3. A 5-field report-like line is NOT recognized as a Brief header.
+    let brief = temp.path().join("brief.md");
+    let five_field = "> TASK-1 · v1 · art · 2026-05-12 · delivered\n\n# Body\n";
+    fs::write(&brief, five_field).unwrap();
+    assert!(ensure_light_header(&brief, brief_header).unwrap());
+    let updated = fs::read_to_string(&brief).unwrap();
+    assert!(updated.starts_with("> TASK-1 · v1 · strict · 2026-05-12\n\n"));
+    assert!(updated.ends_with(five_field));
+}
+
+#[test]
+fn append_cli_event_falls_back_to_engine_default_family() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let area = root.join("area");
+    fs::create_dir_all(&area).unwrap();
+    let config = anulus_core::Config::parse(
+        r#"
+[level1]
+id = "root"
+path = "."
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.custom]
+program = "echo"
+protocol = "acp"
+default_family = "vendor-x"
+
+[profiles]
+general = [{ engine = "custom" }]
+"#,
+        &root,
+        &root,
+    )
+    .unwrap();
+    let mut row = event("cli-1", TIME, EventKind::Delivered);
+    row.engine = Some("custom".into());
+    row.model = Some("opaque-model-id".into());
+    row.model_family = None;
+    anulus_core::ledger::append_cli_event(&config, "area", &mut row).unwrap();
+    assert_eq!(row.model_family.as_deref(), Some("vendor-x"));
+}
+
+#[test]
+fn versionless_aborted_does_not_regress_finalized_or_pending_verification_task() {
+    let task = Plan::parse("tasks: [{id: TASK-1, title: Test}]")
+        .unwrap()
+        .tasks
+        .remove(0);
+    let mut aborted = event("abort-declined", "2026-05-12T09:00:00Z", EventKind::Aborted);
+    aborted.brief_version = None;
+    aborted.reason_code = Some(ReasonCode::HumanGate);
+
+    let mut delivered = event("deliv-1", TIME, EventKind::Delivered);
+    delivered.brief_version = Some(BriefVersion::FIRST);
+    let rows = [
+        ScopedEvent {
+            workspace: "app".into(),
+            event: delivered,
+        },
+        ScopedEvent {
+            workspace: "app".into(),
+            event: aborted.clone(),
+        },
+    ];
+    let state = derive_task_state("app", &task, &rows, &[]);
+    assert_eq!(state.status, TaskStatus::PendingVerification);
+    assert_eq!(state.pending_verify_version, Some(BriefVersion::FIRST));
+
+    let mut passed = event("pass-1", TIME, EventKind::VerifyPassed);
+    passed.brief_version = Some(BriefVersion::FIRST);
+    let passed_rows = [
+        ScopedEvent {
+            workspace: "app".into(),
+            event: passed,
+        },
+        ScopedEvent {
+            workspace: "app".into(),
+            event: aborted.clone(),
+        },
+    ];
+    assert_eq!(
+        derive_task_state("app", &task, &passed_rows, &[]).status,
+        TaskStatus::Completed
+    );
+
+    let legacy_done = anulus_core::ledger::PlanTask {
+        id: "TASK-1".into(),
+        status: Some("已完成".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        derive_task_state(
+            "app",
+            &legacy_done,
+            &[ScopedEvent {
+                workspace: "app".into(),
+                event: aborted,
+            }],
+            &[]
+        )
+        .status,
+        TaskStatus::Completed
+    );
+}

@@ -75,9 +75,10 @@ pub fn derive_task_state(
             .iter()
             .filter(|job| job.workspace == workspace && job.task_id == task.id)
     };
-    let has_native_events = task_events
-        .iter()
-        .any(|event| !is_imported_host(&event.host));
+    let has_native_events = task_events.iter().any(|event| {
+        !is_imported_host(&event.host)
+            && !(event.event == EventKind::Aborted && event.brief_version.is_none())
+    });
     let legacy_completed =
         !has_native_events && live().next().is_none() && task.status.as_deref() == Some("已完成");
     let current = task_events
@@ -89,6 +90,9 @@ pub fn derive_task_state(
     let mut latest = None;
     let mut latest_by_job = BTreeMap::new();
     for event in task_events {
+        if event.event == EventKind::Aborted && event.brief_version.is_none() {
+            continue;
+        }
         if event.brief_version.is_none() || event.brief_version == current {
             latest = Some(event);
             if let Some(job_id) = event.job_id.as_deref() {

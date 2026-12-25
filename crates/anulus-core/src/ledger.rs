@@ -228,11 +228,16 @@ pub fn append_cli_event(
         &Path::new("runs").join(format!("{}.cli.jsonl", event.host)),
     )
     .map_err(io_at(&project.path))?;
-    if event.model_family.is_none() && event.model.is_some() {
+    let default_family = event
+        .engine
+        .as_deref()
+        .and_then(|name| config.engines.get(name))
+        .and_then(|engine| engine.default_family.as_deref());
+    if event.model_family.is_none() && (event.model.is_some() || default_family.is_some()) {
         event.model_family = Some(classify_model_family(
             event.model.as_deref(),
             None,
-            None,
+            default_family,
             &config.family_rules,
         ));
     }
@@ -1091,8 +1096,11 @@ fn strip_yaml_inline_comment(input: &str) -> &str {
             }
             Some(b'"') => {
                 if b == b'\\' {
-                    i += 2;
-                    continue;
+                    if let Some(ch) = input[i + 1..].chars().next() {
+                        i += 1 + ch.len_utf8();
+                        continue;
+                    }
+                    break;
                 }
                 if b == b'"' {
                     quote = None;
@@ -1185,8 +1193,11 @@ fn extract_flow_id_values(input: &str, line_no: u32, index: &mut BTreeMap<String
                     quote = None;
                 }
                 Some(b'"') if b == b'\\' => {
-                    i += 2;
-                    continue;
+                    if let Some(ch) = inner[i + 1..].chars().next() {
+                        i += 1 + ch.len_utf8();
+                        continue;
+                    }
+                    break;
                 }
                 Some(b'"') if b == b'"' => quote = None,
                 None if b == b'\'' || b == b'"' => quote = Some(b),
@@ -1220,8 +1231,11 @@ fn extract_flow_id_values(input: &str, line_no: u32, index: &mut BTreeMap<String
                     seg_quote = None;
                 }
                 Some(b'"') if !at_end && b == b'\\' => {
-                    j += 2;
-                    continue;
+                    if let Some(ch) = body[j + 1..].chars().next() {
+                        j += 1 + ch.len_utf8();
+                        continue;
+                    }
+                    break;
                 }
                 Some(b'"') if !at_end && b == b'"' => seg_quote = None,
                 None if !at_end && (b == b'\'' || b == b'"') => seg_quote = Some(b),
@@ -1294,16 +1308,16 @@ fn decode_double_quoted(input: &str) -> Option<(String, usize)> {
     let mut i = 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            let escaped = *bytes.get(i + 1)?;
+            let escaped = input[i + 1..].chars().next()?;
             match escaped {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                other => out.push(other as char),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
             }
-            i += 2;
+            i += 1 + escaped.len_utf8();
             continue;
         }
         if bytes[i] == b'"' {
@@ -1367,7 +1381,7 @@ pub fn append_event(path: &Path, event: &Event) -> Result<(), LedgerError> {
             )));
         }
     }
-    if let Err(error) = file.write_all(&line).and_then(|()| file.flush()) {
+    if let Err(error) = file.write_all(&line).and_then(|()| file.sync_data()) {
         // Restore the previous end after a short/failed write when the file
         // system still permits truncation. The lock excludes other appenders.
         if let Err(rollback) = file.set_len(length) {
@@ -1399,7 +1413,7 @@ pub fn read_workspace_ledgers(
                 .is_some_and(|extension| extension == "jsonl")
             {
                 let kind = entry.file_type().map_err(io_at(&path))?;
-                if kind.is_file() || (kind.is_symlink() && path.is_file()) {
+                if kind.is_file() {
                     discovered.push((source.workspace, path));
                 }
             }
@@ -1444,4 +1458,19 @@ pub fn read_ledgers(sources: &[LedgerFile<'_>]) -> Result<Vec<ScopedEvent>, Ledg
 
 pub(crate) fn event_order(a: &Event, b: &Event) -> std::cmp::Ordering {
     a.ts.cmp(&b.ts).then_with(|| a.event_id.cmp(&b.event_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_double_quoted_handles_multibyte_escape_without_panicking() {
+        assert_eq!(decode_double_quoted("\"\\中\""), Some(("中".into(), 6)));
+        assert_eq!(
+            decode_double_quoted("\"前\\中后\""),
+            Some(("前中后".into(), 12))
+        );
+        assert_eq!(strip_yaml_inline_comment("\"\\中\" # note"), "\"\\中\" ");
+    }
 }
