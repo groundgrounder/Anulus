@@ -1,9 +1,9 @@
 import AppKit
-import SwiftUI
 
 /// Clears lingering AppKit focus rings from non-text window chrome controls (titlebar/toolbar items,
 /// buttons, segmented controls, pop-up buttons, and steppers) after window activation, session switches,
-/// or pointer clicks, while preserving real keyboard focus navigation (`Tab` / `⇧Tab` / `⌃` keys).
+/// or pointer clicks, while preserving real keyboard focus navigation (`Tab` / `⇧Tab` / arrows /
+/// `Space` / `Return` / `⌃` keys) and interactive list/outline views (`NSOutlineView` / `NSTableView`).
 @MainActor
 public final class ChromeFocusGuard {
     public enum Mode: Equatable, Sendable {
@@ -16,7 +16,8 @@ public final class ChromeFocusGuard {
     public let mode: Mode
     private var observation: NSKeyValueObservation?
     private nonisolated(unsafe) var keyObserver: NSObjectProtocol?
-    private var pending = false
+    private weak var pendingResponder: NSResponder?
+    private var pendingGeneration: UInt64 = 0
     private let currentEventProvider: () -> NSEvent?
 
     public init(
@@ -66,25 +67,42 @@ public final class ChromeFocusGuard {
               !userNavigated() else {
             return
         }
+        pendingResponder = nil
+        pendingGeneration &+= 1
         window.makeFirstResponder(nil)
     }
 
     public func firstResponderChanged(from old: NSResponder?) {
-        guard let window,
-              isGuardedChromeControl(window.firstResponder, of: window),
-              !userNavigated(),
-              !pending else {
+        guard let window else { return }
+        let currentResponder = window.firstResponder
+        guard isGuardedChromeControl(currentResponder, of: window) else {
+            pendingResponder = nil
+            pendingGeneration &+= 1
+            return
+        }
+        // Snapshot keyboard navigation synchronously while NSApp.currentEvent still reflects
+        // the triggering keyDown event rather than a subsequent .mouseMoved on the next tick.
+        if userNavigated() {
+            pendingResponder = nil
+            pendingGeneration &+= 1
+            return
+        }
+        if pendingResponder === currentResponder {
             return
         }
         let previous = (old as? NSView).flatMap { view in
             view.window === window && !isGuardedChromeControl(view, of: window) ? view : nil
         }
-        pending = true
-        DispatchQueue.main.async { [weak self] in
+        pendingResponder = currentResponder
+        pendingGeneration &+= 1
+        let generation = pendingGeneration
+        DispatchQueue.main.async { [weak self, weak currentResponder] in
             guard let self, let window = self.window else { return }
-            self.pending = false
-            guard self.isGuardedChromeControl(window.firstResponder, of: window),
-                  !self.userNavigated() else {
+            guard self.pendingGeneration == generation else { return }
+            self.pendingResponder = nil
+            guard let currentResponder,
+                  window.firstResponder === currentResponder,
+                  self.isGuardedChromeControl(currentResponder, of: window) else {
                 return
             }
             let target: NSView?
@@ -104,8 +122,25 @@ public final class ChromeFocusGuard {
         guard let event = currentEventProvider() else { return false }
         switch event.type {
         case .keyDown:
-            // Preserve genuine keyboard focus navigation (Tab / Shift+Tab and Control combos).
-            return event.keyCode == 48 || event.modifierFlags.contains(.control)
+            return Self.isKeyboardNavigationKey(event)
+        default:
+            return false
+        }
+    }
+
+    private nonisolated static func isKeyboardNavigationKey(_ event: NSEvent) -> Bool {
+        if event.modifierFlags.contains(.control) {
+            return true
+        }
+        switch event.keyCode {
+        case 36, 76: // Return / Enter
+            return true
+        case 48: // Tab / Shift+Tab
+            return true
+        case 49: // Space
+            return true
+        case 123, 124, 125, 126: // Left / Right / Down / Up arrows
+            return true
         default:
             return false
         }
@@ -143,17 +178,17 @@ public final class ChromeFocusGuard {
 
     public func isGuardedNonTextControl(_ responder: NSResponder?) -> Bool {
         guard let view = responder as? NSView, !Self.isTextInputView(view) else { return false }
-        if view is NSButton || view is NSSegmentedControl || view is NSPopUpButton || view is NSStepper {
-            return true
+        if view is NSTableView || view is NSOutlineView || view is NSBrowser {
+            return false
         }
-        if let control = view as? NSControl, !(control is NSTextField) {
+        if view is NSButton || view is NSSegmentedControl || view is NSPopUpButton || view is NSStepper {
             return true
         }
         let className = NSStringFromClass(type(of: view))
         if className.contains("Button")
             || className.contains("Segmented")
             || className.contains("PopUp")
-            || className.contains("HostingView") {
+            || className.contains("Stepper") {
             return true
         }
         return false
@@ -180,92 +215,5 @@ public final class ChromeFocusGuard {
             || className.contains("ToolbarButton")
             || className.contains("ToolbarPlatter")
             || className.contains("TitlebarAccessory")
-    }
-}
-
-/// Mounts a `ChromeFocusGuard` onto its enclosing `NSWindow` off Core Animation commit.
-public struct ChromeFocusGuardAnchor: NSViewRepresentable {
-    public let mode: ChromeFocusGuard.Mode
-    public var sweepTrigger: AnyHashable?
-
-    public init(mode: ChromeFocusGuard.Mode, sweepTrigger: AnyHashable? = nil) {
-        self.mode = mode
-        self.sweepTrigger = sweepTrigger
-    }
-
-    public func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    public func makeNSView(context: Context) -> AnchorView {
-        let view = AnchorView()
-        view.onWindowChanged = { [weak coordinator = context.coordinator] window in
-            coordinator?.attach(to: window, mode: mode)
-        }
-        return view
-    }
-
-    public func updateNSView(_ view: AnchorView, context: Context) {
-        view.onWindowChanged = { [weak coordinator = context.coordinator] window in
-            coordinator?.attach(to: window, mode: mode)
-        }
-        if let window = view.window {
-            context.coordinator.attach(to: window, mode: mode)
-        }
-        if context.coordinator.lastSweepTrigger != sweepTrigger {
-            context.coordinator.lastSweepTrigger = sweepTrigger
-            context.coordinator.sweep()
-        }
-    }
-
-    public static func dismantleNSView(_ nsView: AnchorView, coordinator: Coordinator) {
-        nsView.onWindowChanged = nil
-        coordinator.detach()
-    }
-
-    public final class AnchorView: NSView {
-        var onWindowChanged: ((NSWindow?) -> Void)?
-
-        public override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        public override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            let currentWindow = window
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.onWindowChanged?(self.window ?? currentWindow)
-            }
-        }
-    }
-
-    @MainActor
-    public final class Coordinator {
-        private weak var guardedWindow: NSWindow?
-        private var guardInstance: ChromeFocusGuard?
-        var lastSweepTrigger: AnyHashable?
-
-        func attach(to window: NSWindow?, mode: ChromeFocusGuard.Mode) {
-            guard let window else {
-                detach()
-                return
-            }
-            if guardedWindow === window, guardInstance?.mode == mode {
-                return
-            }
-            guardedWindow = window
-            DispatchQueue.main.async { [weak self, weak window] in
-                guard let self, let window, self.guardedWindow === window else { return }
-                self.guardInstance = ChromeFocusGuard(window: window, mode: mode)
-            }
-        }
-
-        func sweep() {
-            guardInstance?.sweepIfNeeded()
-        }
-
-        func detach() {
-            guardedWindow = nil
-            guardInstance = nil
-        }
     }
 }
