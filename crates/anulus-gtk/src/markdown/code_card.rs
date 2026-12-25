@@ -128,6 +128,9 @@ fn code_to_pango_markup(
     if code.is_empty() {
         return String::new();
     }
+    if spans.is_empty() {
+        return glib::markup_escape_text(code).to_string();
+    }
     let char_to_byte: Vec<usize> = code
         .char_indices()
         .map(|(byte_idx, _)| byte_idx)

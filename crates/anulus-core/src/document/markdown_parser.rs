@@ -1,5 +1,32 @@
-use super::CalloutKind;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+/// Hard upper bound on Markdown bytes accepted by `parse_document` to guard against OOM/CPU abuse.
+pub const MAX_MARKDOWN_INPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound on frontmatter header bytes before giving up on a closing delimiter.
+const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+const MAX_YAML_LIST_DEPTH: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl CalloutKind {
+    pub fn parse_tag(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_uppercase().as_str() {
+            "NOTE" => Some(Self::Note),
+            "TIP" => Some(Self::Tip),
+            "IMPORTANT" => Some(Self::Important),
+            "WARNING" => Some(Self::Warning),
+            "CAUTION" => Some(Self::Caution),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedDocument {
@@ -63,6 +90,12 @@ pub struct RichTextBlock {
     pub paragraphs: Vec<ParagraphMeta>,
 }
 
+impl RichTextBlock {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalloutBlock {
     pub kind: CalloutKind,
@@ -106,18 +139,24 @@ pub struct DiagramBlockData {
 }
 
 pub fn parse_document(source: &str, mmd: bool) -> ParsedDocument {
+    let bounded = if source.len() > MAX_MARKDOWN_INPUT_BYTES {
+        &source[..source.floor_char_boundary(MAX_MARKDOWN_INPUT_BYTES)]
+    } else {
+        source
+    };
+
     if mmd {
         return ParsedDocument {
             frontmatter: Vec::new(),
             blocks: vec![ParsedBlock::Diagram(DiagramBlockData {
                 ordinal: 1,
-                source: source.to_owned(),
+                source: bounded.to_owned(),
                 standalone: true,
             })],
         };
     }
 
-    let (frontmatter, body) = parse_frontmatter(source);
+    let (frontmatter, body) = parse_frontmatter(bounded);
     let tail_fence_unclosed = has_unclosed_tail_fence(body);
 
     // Strictly omit ENABLE_MATH so `$...$` and `$$...$$` remain literal text.
@@ -160,15 +199,11 @@ pub fn parse_frontmatter(source: &str) -> (Vec<(String, String)>, &str) {
             closing_end = Some(offset + segment.len());
             break;
         }
-        raw_lines.push(segment.trim_end_matches(['\r', '\n']));
         offset += segment.len();
-    }
-    if closing_end.is_none() {
-        let rest = &after_open[offset..];
-        let trimmed = rest.trim();
-        if trimmed == "---" || trimmed == "..." {
-            closing_end = Some(after_open.len());
+        if offset > MAX_FRONTMATTER_BYTES {
+            return (Vec::new(), source);
         }
+        raw_lines.push(segment.trim_end_matches(['\r', '\n']));
     }
 
     let Some(body_start) = closing_end else {
@@ -220,8 +255,6 @@ pub fn parse_frontmatter(source: &str) -> (Vec<(String, String)>, &str) {
 
     (entries, &after_open[body_start..])
 }
-
-const MAX_YAML_LIST_DEPTH: usize = 8;
 
 fn unquote_yaml(value: &str) -> String {
     unquote_yaml_bounded(value, 0)
@@ -847,14 +880,10 @@ fn try_parse_callout(events: &[Event<'_>], start: usize) -> Option<(CalloutBlock
                 }
             }
         }
+        let indent = list_stack.len().min(u8::MAX as usize) as u8;
         match event {
             Event::Start(Tag::Paragraph) => {
-                body_builder.ensure_paragraph(
-                    list_stack.len() as u8,
-                    None,
-                    false,
-                    !list_stack.is_empty(),
-                );
+                body_builder.ensure_paragraph(indent, None, false, !list_stack.is_empty());
                 if item_needs_prefix {
                     item_needs_prefix = false;
                     emit_list_prefix(&mut body_builder, &mut list_stack, None);
@@ -881,7 +910,7 @@ fn try_parse_callout(events: &[Event<'_>], start: usize) -> Option<(CalloutBlock
                 item_needs_prefix = false;
             }
             Event::TaskListMarker(checked) => {
-                body_builder.ensure_paragraph(list_stack.len() as u8, None, false, true);
+                body_builder.ensure_paragraph(indent, None, false, true);
                 if item_needs_prefix {
                     item_needs_prefix = false;
                     emit_list_prefix(&mut body_builder, &mut list_stack, Some(*checked));
@@ -892,12 +921,7 @@ fn try_parse_callout(events: &[Event<'_>], start: usize) -> Option<(CalloutBlock
                     other,
                     Event::Text(_) | Event::Code(_) | Event::FootnoteReference(_)
                 ) {
-                    body_builder.ensure_paragraph(
-                        list_stack.len() as u8,
-                        None,
-                        false,
-                        !list_stack.is_empty(),
-                    );
+                    body_builder.ensure_paragraph(indent, None, false, !list_stack.is_empty());
                     if item_needs_prefix {
                         item_needs_prefix = false;
                         emit_list_prefix(&mut body_builder, &mut list_stack, None);

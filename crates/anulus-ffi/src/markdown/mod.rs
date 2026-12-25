@@ -1,8 +1,7 @@
-mod parser;
-
 use crate::{
     DiagramFailureInfo, ResolvedLinkTargetInfo, SceneData, SyntaxTokenInfo, location, syntax,
 };
+use anulus_core::document::{location as core_location, markdown_parser as parser};
 use anulus_diagram::{DiagramEngine, Theme};
 use std::{
     path::{Path, PathBuf},
@@ -18,15 +17,14 @@ pub enum CalloutKind {
     Caution,
 }
 
-impl CalloutKind {
-    fn parse_tag(tag: &str) -> Option<Self> {
-        match tag.trim().to_ascii_uppercase().as_str() {
-            "NOTE" => Some(Self::Note),
-            "TIP" => Some(Self::Tip),
-            "IMPORTANT" => Some(Self::Important),
-            "WARNING" => Some(Self::Warning),
-            "CAUTION" => Some(Self::Caution),
-            _ => None,
+impl From<parser::CalloutKind> for CalloutKind {
+    fn from(kind: parser::CalloutKind) -> Self {
+        match kind {
+            parser::CalloutKind::Note => Self::Note,
+            parser::CalloutKind::Tip => Self::Tip,
+            parser::CalloutKind::Important => Self::Important,
+            parser::CalloutKind::Warning => Self::Warning,
+            parser::CalloutKind::Caution => Self::Caution,
         }
     }
 }
@@ -186,7 +184,7 @@ impl MarkdownEngineHandle {
                     MarkdownBlockInfo::RichText { block: rich(block) }
                 }
                 parser::ParsedBlock::Callout(callout) => MarkdownBlockInfo::Callout {
-                    kind: callout.kind,
+                    kind: callout.kind.into(),
                     custom_title: callout.custom_title,
                     body: rich(callout.body),
                 },
@@ -270,20 +268,12 @@ fn rich_text(
     base: Option<&Path>,
     home: &Path,
 ) -> RichTextBlockInfo {
-    for path in location::find_paths(&block.text, base) {
-        if !block
-            .links
-            .iter()
-            .any(|link| path.start_char < link.end && path.end_char > link.start)
-        {
-            block.links.push(parser::LinkSpan {
-                start: path.start_char,
-                end: path.end_char,
-                destination: path.raw,
-            });
-        }
-    }
-    block.links.sort_by_key(|link| link.start);
+    let detected = core_location::find_paths(&block.text, base);
+    core_location::merge_detected_paths(
+        &mut block.links,
+        detected,
+        core_location::encode_plain_path_for_markdown,
+    );
     RichTextBlockInfo {
         spans: block
             .spans

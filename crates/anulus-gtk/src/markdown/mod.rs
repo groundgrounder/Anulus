@@ -433,19 +433,11 @@ impl RichTextView {
                     destination: link.destination.clone(),
                 })
                 .collect();
-            for detected in location::find_paths(&para_text, base_dir.as_deref()) {
-                let overlaps = para_links.iter().any(|existing| {
-                    detected.start_char < existing.end && detected.end_char > existing.start
-                });
-                if !overlaps {
-                    para_links.push(LinkSpan {
-                        start: detected.start_char,
-                        end: detected.end_char,
-                        destination: location::encode_plain_path_for_markdown(&detected.raw),
-                    });
-                }
-            }
-            para_links.sort_by_key(|link| link.start);
+            location::merge_detected_paths(
+                &mut para_links,
+                location::find_paths(&para_text, base_dir.as_deref()),
+                location::encode_plain_path_for_markdown,
+            );
 
             let is_first = idx == 0;
             let is_last = idx + 1 == total;
@@ -769,26 +761,20 @@ fn paragraph_to_pango_markup(
 }
 
 pub fn resolve_link_target(destination: &str, base_dir: Option<&Path>) -> Option<LinkTarget> {
-    let trimmed = destination.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
-    {
-        return Some(LinkTarget::ExternalUri(trimmed.to_owned()));
-    }
-
     let base = base_dir.unwrap_or_else(|| Path::new("."));
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| base.to_path_buf());
-    let location = location::markdown_location(trimmed, base, &home)?;
-    Some(LinkTarget::LocalPath {
-        path: location.path,
-        line: location.line,
-        col: location.col,
-    })
+    location::resolve_markdown_link_target(destination, base_dir, &home).map(
+        |target| match target {
+            location::ResolvedLinkTarget::ExternalUri(uri) => LinkTarget::ExternalUri(uri),
+            location::ResolvedLinkTarget::LocalPath(loc) => LinkTarget::LocalPath {
+                path: loc.path,
+                line: loc.line,
+                col: loc.col,
+            },
+        },
+    )
 }
 
 pub fn dispatch_link(destination: &str, base_dir: Option<&Path>, callbacks: &MarkdownCallbacks) {

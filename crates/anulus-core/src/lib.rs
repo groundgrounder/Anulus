@@ -4,6 +4,7 @@
 
 pub mod bus;
 pub mod config;
+pub mod document;
 pub mod engine_catalog;
 pub mod engines;
 pub mod guardrails;

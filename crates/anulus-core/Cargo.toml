@@ -8,6 +8,7 @@ license.workspace = true
 anulus-agent = { path = "../anulus-agent" }
 chrono.workspace = true
 csv.workspace = true
+pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true

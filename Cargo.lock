@@ -46,6 +46,7 @@ dependencies = [
  "chrono",
  "csv",
  "getrandom",
+ "pulldown-cmark",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -74,8 +75,6 @@ version = "0.3.0"
 dependencies = [
  "anulus-core",
  "anulus-diagram",
- "pulldown-cmark",
- "serde",
  "serde_json",
  "shell-words",
  "tempfile",

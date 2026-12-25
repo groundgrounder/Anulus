@@ -176,6 +176,55 @@ fn local_markdown_anchors_resolve_to_the_underlying_file() {
             col: None,
         })
     );
+    assert_eq!(
+        resolve_link_target(
+            "notes%23draft.md#L12".into(),
+            Some("/sample".into()),
+            "/sample".into()
+        ),
+        Some(ResolvedLinkTargetInfo::LocalPath {
+            path: "/sample/notes#draft.md".into(),
+            line: Some(12),
+            col: None,
+        })
+    );
+    for rejected in ["~/../../etc/passwd", "%2e%2e/secret.md", "javascript:1"] {
+        assert!(
+            resolve_link_target(rejected.into(), Some("/sample".into()), "/sample".into())
+                .is_none(),
+            "FFI resolve_link_target must reject {rejected}"
+        );
+    }
+
+    let engine = MarkdownEngineHandle::new().unwrap();
+    let doc = engine.prepare_markdown(
+        "Check notes#draft.md and file.rs#l42 today.".into(),
+        false,
+        false,
+        700.0,
+        false,
+        Some("/sample".into()),
+    );
+    let MarkdownBlockInfo::RichText { block } = &doc.blocks[0] else {
+        panic!("expected rich text block");
+    };
+    assert_eq!(block.links.len(), 2);
+    assert_eq!(
+        block.links[0].target,
+        Some(ResolvedLinkTargetInfo::LocalPath {
+            path: "/sample/notes#draft.md".into(),
+            line: None,
+            col: None,
+        })
+    );
+    assert_eq!(
+        block.links[1].target,
+        Some(ResolvedLinkTargetInfo::LocalPath {
+            path: "/sample/file.rs".into(),
+            line: Some(42),
+            col: None,
+        })
+    );
 }
 
 #[test]
