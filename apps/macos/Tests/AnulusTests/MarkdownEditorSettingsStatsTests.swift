@@ -2753,9 +2753,14 @@ struct MarkdownEditorSettingsStatsTests {
         let roleShareTail = statsViewSource[roleShareStart.lowerBound...]
         let nextFunction = try #require(roleShareTail.dropFirst().range(of: "private func "))
         let roleShareBody = String(roleShareTail[..<nextFunction.lowerBound])
-        #expect(roleShareBody.contains("SectorMark("))
+        #expect(roleShareBody.contains("StatsDonutCard("))
         #expect(!roleShareBody.contains("ProgressView"))
         #expect(!roleShareBody.contains("stats.column.token_share"))
+        let primitivesSource = try String(contentsOf: sourcesDir.appending(path: "ChromePrimitives.swift"), encoding: .utf8)
+        let donutStart = try #require(primitivesSource.range(of: "struct StatsDonutCard"))
+        let donutBody = String(primitivesSource[donutStart.lowerBound...])
+        #expect(donutBody.contains("SectorMark("))
+        #expect(!donutBody.contains("ProgressView"))
 
         // Mount Overview with zero handoff runs at narrow 840x560 width to verify Role Share renders cleanly.
         let zeroHandoffRuns = ShowcaseTestSupport.makeShowcaseStatsReport().report.runs.filter {
