@@ -4,7 +4,7 @@ use anulus_core::{
     ProtocolPermissionMode, RuntimeSettings, WorkspaceConfigEntry, WorkspacesConfig,
     config::{ConfigError, EngineConfig, proxy::ProxyConfig},
 };
-use std::{collections::HashMap, io, path::Path};
+use std::{collections::HashMap, fmt, io, path::Path};
 
 macro_rules! mapped_enum {
     ($name:ident, $source:ident, $($variant:ident),+ $(,)?) => {
@@ -41,7 +41,7 @@ mapped_enum!(
     AutoApprove
 );
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Eq, PartialEq, uniffi::Record)]
 pub struct RuntimeSettingsInfo {
     pub confirm_before_dispatch: bool,
     pub skip_auto_verify: bool,
@@ -50,13 +50,37 @@ pub struct RuntimeSettingsInfo {
     pub external_editor: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+impl fmt::Debug for RuntimeSettingsInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeSettingsInfo")
+            .field("confirm_before_dispatch", &self.confirm_before_dispatch)
+            .field("skip_auto_verify", &self.skip_auto_verify)
+            .field("strict_direct", &self.strict_direct)
+            .field("proxy_toml", &"[redacted]")
+            .field("external_editor", &self.external_editor)
+            .finish()
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, uniffi::Record)]
 pub struct RuntimeSettingsUpdateInput {
     pub confirm_before_dispatch: bool,
     pub skip_auto_verify: bool,
     pub strict_direct: bool,
     pub proxy_toml: String,
     pub external_editor: Option<Vec<String>>,
+}
+
+impl fmt::Debug for RuntimeSettingsUpdateInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeSettingsUpdateInput")
+            .field("confirm_before_dispatch", &self.confirm_before_dispatch)
+            .field("skip_auto_verify", &self.skip_auto_verify)
+            .field("strict_direct", &self.strict_direct)
+            .field("proxy_toml", &"[redacted]")
+            .field("external_editor", &self.external_editor)
+            .finish()
+    }
 }
 
 impl TryFrom<RuntimeSettings> for RuntimeSettingsInfo {

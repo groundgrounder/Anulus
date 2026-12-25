@@ -38,7 +38,6 @@ mod location;
 mod markdown;
 mod models;
 mod scene;
-mod scrub;
 mod settings;
 mod stats;
 mod syntax;

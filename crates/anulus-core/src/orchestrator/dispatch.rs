@@ -992,7 +992,7 @@ pub(super) fn verify_profile(config: &Config, tier: Tier) -> &'static str {
 
 impl State {
     fn dispatch_receipt(&self, job: &Job) -> Value {
-        let observed = self.receipt_observability(job);
+        let observed = self.observed(job);
         json!({
             "ok":true,"job_id":job.id,"batch_id":job.batch,"status":job.phase.as_str(),
             "engine":job.stack.engine,"model":observed.model,"requested_model":job.stack.model,"session_id":job.session_id,"engine_session_id":observed.engine_session_id,"usage":observed.usage,

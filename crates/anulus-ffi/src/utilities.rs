@@ -17,22 +17,7 @@ pub fn default_host_id() -> String {
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .or_else(|| std::env::var("HOSTNAME").ok())
         .unwrap_or_default();
-    let identifier: String = hostname
-        .trim()
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || "._-".contains(ch) {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if matches!(identifier.as_str(), "" | "." | "..") {
-        "localhost".into()
-    } else {
-        identifier
-    }
+    anulus_core::ledger::sanitize_host(&hostname)
 }
 
 #[uniffi::export]

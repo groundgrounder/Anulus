@@ -202,34 +202,191 @@ impl RuntimeOutputFilter {
         *text = self.text(std::mem::take(text));
     }
 
-    fn scrub_value(&self, value: &mut Value) {
+    fn scrub_opt(&self, value: &mut Option<String>) {
+        if let Some(text) = value.as_mut() {
+            self.scrub(text);
+        }
+    }
+
+    fn scrub_value(&self, value: &mut Value) -> bool {
         match value {
-            Value::String(text) => self.scrub(text),
-            Value::Array(items) => {
-                for item in items {
-                    self.scrub_value(item);
+            Value::String(text) => {
+                let scrubbed = self.text(text.clone());
+                if scrubbed != *text {
+                    *text = scrubbed;
+                    true
+                } else {
+                    false
                 }
+            }
+            Value::Array(items) => {
+                let mut changed = false;
+                for item in items {
+                    changed |= self.scrub_value(item);
+                }
+                changed
             }
             Value::Object(fields) => {
+                let mut changed = false;
                 for (key, mut value) in std::mem::take(fields) {
-                    self.scrub_value(&mut value);
-                    fields.insert(self.text(key), value);
+                    changed |= self.scrub_value(&mut value);
+                    let scrubbed_key = self.text(key.clone());
+                    if scrubbed_key != key {
+                        changed = true;
+                    }
+                    fields.insert(scrubbed_key, value);
                 }
+                changed
             }
-            _ => {}
+            _ => false,
         }
     }
 
     pub(crate) fn scrub_json(&self, text: &str) -> Result<String> {
+        if self.secrets.read().unwrap().is_empty() {
+            serde_json::from_str::<serde::de::IgnoredAny>(text)
+                .map_err(|error| HostError::invalid(format!("invalid transcript JSON: {error}")))?;
+            return Ok(text.into());
+        }
         let mut value: Value = serde_json::from_str(text)
             .map_err(|error| HostError::invalid(format!("invalid transcript JSON: {error}")))?;
-        let original = value.clone();
-        self.scrub_value(&mut value);
-        Ok(if value == original {
-            text.into()
-        } else {
+        Ok(if self.scrub_value(&mut value) {
             value.to_string()
+        } else {
+            text.into()
         })
+    }
+
+    pub fn scrub_json_lossy(&self, text: String) -> String {
+        if self.secrets.read().unwrap().is_empty() {
+            return text;
+        }
+        if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
+            if self.scrub_value(&mut value) {
+                value.to_string()
+            } else {
+                text
+            }
+        } else {
+            self.text(text)
+        }
+    }
+
+    pub fn scrub_controls(&self, controls: &mut anulus_agent::SessionControls) {
+        for field in [
+            &mut controls.current_model_id,
+            &mut controls.current_thought_level_id,
+            &mut controls.model_config_id,
+            &mut controls.thought_level_config_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.scrub(field);
+        }
+        for model in &mut controls.models {
+            self.scrub(&mut model.id);
+            self.scrub(&mut model.name);
+            self.scrub_opt(&mut model.description);
+            self.scrub_opt(&mut model.default_thought_level_id);
+            for level in &mut model.thought_levels {
+                self.scrub(&mut level.id);
+                self.scrub(&mut level.name);
+                self.scrub_opt(&mut level.description);
+            }
+        }
+        for level in &mut controls.thought_levels {
+            self.scrub(&mut level.id);
+            self.scrub(&mut level.name);
+            self.scrub_opt(&mut level.description);
+        }
+    }
+
+    pub fn scrub_overview(&self, overview: &mut HostOverview) {
+        for session in &mut overview.sessions {
+            for field in [
+                &mut session.label,
+                &mut session.title,
+                &mut session.brief_version,
+                &mut session.model,
+                &mut session.requested_model,
+                &mut session.protocol.engine_session_id,
+            ] {
+                self.scrub_opt(field);
+            }
+            for turn in &mut session.protocol.queued_user_turns {
+                self.scrub(&mut turn.text);
+            }
+            self.scrub_controls(&mut session.protocol.controls);
+        }
+        for task in &mut overview.tasks {
+            self.scrub(&mut task.title);
+            self.scrub_opt(&mut task.project);
+            self.scrub_opt(&mut task.plan_path);
+        }
+        overview.diagnostics = std::mem::take(&mut overview.diagnostics)
+            .into_iter()
+            .map(|(key, value)| (self.text(key), self.text(value)))
+            .collect();
+        for receipt in &mut overview.undelivered_receipts {
+            self.scrub_receipt(receipt);
+            self.scrub(&mut receipt.receipt_id);
+            self.scrub(&mut receipt.workspace);
+            self.scrub(&mut receipt.caller_session_id);
+            self.scrub(&mut receipt.job_id);
+            self.scrub(&mut receipt.status);
+            receipt.brief_version = receipt
+                .brief_version
+                .and_then(|version| self.text(version.to_string()).parse().ok());
+        }
+    }
+
+    pub fn scrub_stats_report(&self, report: &mut crate::StatsReport) {
+        for family in &mut report.by_model_family {
+            self.scrub(&mut family.name);
+            for model in &mut family.models {
+                self.scrub_opt(&mut model.name);
+            }
+        }
+        for model in &mut report.by_model {
+            self.scrub_opt(&mut model.name);
+        }
+        for group in report
+            .by_engine
+            .iter_mut()
+            .chain(&mut report.by_profile)
+            .chain(&mut report.by_workspace)
+        {
+            self.scrub_opt(&mut group.name);
+        }
+        for record in &mut report.l3_attributed_quality {
+            self.scrub(&mut record.model_family);
+            self.scrub_opt(&mut record.model);
+        }
+        for run in &mut report.runs {
+            // A redacted version no longer satisfies the ledger's canonical version type.
+            run.brief_version = run
+                .brief_version
+                .and_then(|version| self.text(version.into()).parse().ok());
+            for field in [
+                &mut run.workspace,
+                &mut run.host,
+                &mut run.task_id,
+                &mut run.event_id,
+            ] {
+                self.scrub(field);
+            }
+            for field in [
+                &mut run.job_id,
+                &mut run.engine,
+                &mut run.model,
+                &mut run.model_family,
+                &mut run.profile,
+                &mut run.summary,
+            ] {
+                self.scrub_opt(field);
+            }
+        }
     }
 
     fn scrub_history(&self, entry: &mut SessionHistoryEntry) {
@@ -1826,10 +1983,6 @@ impl State {
                     .get(id)
                     .map(|(overview, _)| overview.protocol.clone())
             })
-    }
-
-    fn receipt_observability(&self, job: &Job) -> Observability {
-        self.observed(job)
     }
 
     fn governance(&self, identity: &Identity) -> Result<&str> {

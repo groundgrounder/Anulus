@@ -261,17 +261,7 @@ impl Backend {
         let cli_path = resolve_cli_path(&launch_env)?;
         let skills_path = resolve_skills_path(&launch_env)?;
         let data_dir = resolve_data_dir(&launch_env, cfg!(test))?;
-        let hostname = glib::host_name();
-        let host_id: String = hostname
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || "._-".contains(ch) {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let host_id = anulus_core::ledger::sanitize_host(&glib::host_name());
         let initial_proxies: BTreeMap<OsString, OsString> =
             crate::sys_env::resolve_live_inherited_proxy_env(
                 home,
@@ -490,25 +480,8 @@ pub fn problem(error: impl std::fmt::Display) -> String {
     sanitize_credentials_in_error(error.to_string())
 }
 
-fn scrub_opt(value: &mut Option<String>, filter: &RuntimeOutputFilter) {
-    if let Some(text) = value.as_mut() {
-        *text = filter.text(std::mem::take(text));
-    }
-}
-
 pub fn scrub_controls(controls: &mut SessionControls, filter: &RuntimeOutputFilter) {
-    for model in &mut controls.models {
-        model.name = filter.text(std::mem::take(&mut model.name));
-        scrub_opt(&mut model.description, filter);
-        for thought in &mut model.thought_levels {
-            thought.name = filter.text(std::mem::take(&mut thought.name));
-            scrub_opt(&mut thought.description, filter);
-        }
-    }
-    for thought in &mut controls.thought_levels {
-        thought.name = filter.text(std::mem::take(&mut thought.name));
-        scrub_opt(&mut thought.description, filter);
-    }
+    filter.scrub_controls(controls);
 }
 
 pub fn scrub_engine_catalog_entry(entry: &mut EngineCatalogEntry, filter: &RuntimeOutputFilter) {
@@ -538,99 +511,11 @@ pub fn scrub_engine_catalog(entries: &mut [EngineCatalogEntry], filter: &Runtime
 }
 
 pub fn scrub_overview(overview: &mut HostOverview, filter: &RuntimeOutputFilter) {
-    for session in &mut overview.sessions {
-        scrub_opt(&mut session.label, filter);
-        scrub_opt(&mut session.title, filter);
-        scrub_opt(&mut session.brief_version, filter);
-        scrub_opt(&mut session.model, filter);
-        scrub_opt(&mut session.requested_model, filter);
-        scrub_opt(&mut session.protocol.engine_session_id, filter);
-        for turn in &mut session.protocol.queued_user_turns {
-            turn.text = filter.text(std::mem::take(&mut turn.text));
-        }
-        scrub_controls(&mut session.protocol.controls, filter);
-    }
-    for task in &mut overview.tasks {
-        task.title = filter.text(std::mem::take(&mut task.title));
-        scrub_opt(&mut task.project, filter);
-        scrub_opt(&mut task.plan_path, filter);
-    }
-    let diagnostics = std::mem::take(&mut overview.diagnostics);
-    overview.diagnostics = diagnostics
-        .into_iter()
-        .map(|(key, value)| (filter.text(key), filter.text(value)))
-        .collect::<BTreeMap<_, _>>();
-    for receipt in &mut overview.undelivered_receipts {
-        receipt.receipt_id = filter.text(std::mem::take(&mut receipt.receipt_id));
-        receipt.workspace = filter.text(std::mem::take(&mut receipt.workspace));
-        receipt.caller_session_id = filter.text(std::mem::take(&mut receipt.caller_session_id));
-        receipt.job_id = filter.text(std::mem::take(&mut receipt.job_id));
-        scrub_opt(&mut receipt.batch_id, filter);
-        receipt.task_id = filter.text(std::mem::take(&mut receipt.task_id));
-        receipt.brief_version = receipt
-            .brief_version
-            .and_then(|version| filter.text(version.to_string()).parse().ok());
-        receipt.status = filter.text(std::mem::take(&mut receipt.status));
-        receipt.engine = filter.text(std::mem::take(&mut receipt.engine));
-        scrub_opt(&mut receipt.model, filter);
-        if let Some(path) = receipt.report_path.take() {
-            receipt.report_path = Some(PathBuf::from(
-                filter.text(path.to_string_lossy().into_owned()),
-            ));
-        }
-        scrub_opt(&mut receipt.artifact_version, filter);
-        let cwd = std::mem::take(&mut receipt.execution_cwd);
-        receipt.execution_cwd = PathBuf::from(filter.text(cwd.to_string_lossy().into_owned()));
-        receipt.summary = filter.text(std::mem::take(&mut receipt.summary));
-        receipt.envelope = filter.text(std::mem::take(&mut receipt.envelope));
-    }
+    filter.scrub_overview(overview);
 }
 
 pub fn scrub_stats_report(report: &mut StatsReport, filter: &RuntimeOutputFilter) {
-    for family in &mut report.by_model_family {
-        family.name = filter.text(std::mem::take(&mut family.name));
-        for model in &mut family.models {
-            scrub_opt(&mut model.name, filter);
-        }
-    }
-    for model in &mut report.by_model {
-        scrub_opt(&mut model.name, filter);
-    }
-    for group in report
-        .by_engine
-        .iter_mut()
-        .chain(&mut report.by_profile)
-        .chain(&mut report.by_workspace)
-    {
-        scrub_opt(&mut group.name, filter);
-    }
-    for record in &mut report.l3_attributed_quality {
-        record.model_family = filter.text(std::mem::take(&mut record.model_family));
-        scrub_opt(&mut record.model, filter);
-    }
-    for run in &mut report.runs {
-        run.brief_version = run
-            .brief_version
-            .and_then(|version| filter.text(version.into()).parse().ok());
-        for field in [
-            &mut run.workspace,
-            &mut run.host,
-            &mut run.task_id,
-            &mut run.event_id,
-        ] {
-            *field = filter.text(std::mem::take(field));
-        }
-        for field in [
-            &mut run.job_id,
-            &mut run.engine,
-            &mut run.model,
-            &mut run.model_family,
-            &mut run.profile,
-            &mut run.summary,
-        ] {
-            scrub_opt(field, filter);
-        }
-    }
+    filter.scrub_stats_report(report);
 }
 
 pub fn redact_runtime_text(value: &str, filter: Option<&RuntimeOutputFilter>) -> String {

@@ -239,6 +239,7 @@ fn ffi_answers_acp_and_codex_questions_in_auto_approve_without_echoing_secrets()
             engine: engine.into(),
             model: None,
             model_family: None,
+            thought_level: None,
         });
         request.permission_mode = Some(PermissionModeInfo::AutoApprove);
         let session = host.open_session(request).unwrap();

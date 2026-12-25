@@ -824,7 +824,7 @@ impl SessionView {
                 }
             }
             HostSessionEvent::Agent(AgentEvent::ControlsUpdated(controls)) => {
-                Self::redact_controls(&self.output_filter, controls);
+                self.output_filter.scrub_controls(controls);
             }
             HostSessionEvent::Agent(AgentEvent::TurnFinished {
                 resolved_model: Some(model),
@@ -888,45 +888,6 @@ impl SessionView {
             _ => {}
         }
         event
-    }
-
-    fn redact_controls(filter: &RuntimeOutputFilter, controls: &mut SessionControls) {
-        let scrub = |text: &mut String| *text = filter.text(std::mem::take(text));
-        for field in [
-            &mut controls.current_model_id,
-            &mut controls.current_thought_level_id,
-            &mut controls.model_config_id,
-            &mut controls.thought_level_config_id,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            scrub(field);
-        }
-        for model in &mut controls.models {
-            scrub(&mut model.id);
-            scrub(&mut model.name);
-            if let Some(description) = &mut model.description {
-                scrub(description);
-            }
-            if let Some(default_level) = &mut model.default_thought_level_id {
-                scrub(default_level);
-            }
-            for level in &mut model.thought_levels {
-                scrub(&mut level.id);
-                scrub(&mut level.name);
-                if let Some(description) = &mut level.description {
-                    scrub(description);
-                }
-            }
-        }
-        for level in &mut controls.thought_levels {
-            scrub(&mut level.id);
-            scrub(&mut level.name);
-            if let Some(description) = &mut level.description {
-                scrub(description);
-            }
-        }
     }
 
     fn publish(&mut self, event: HostSessionEvent) {
@@ -1632,7 +1593,7 @@ impl ProtocolSession {
     pub fn overview(&self) -> ProtocolSessionOverview {
         let view = self.view.lock().unwrap();
         let mut controls = view.controls.clone();
-        SessionView::redact_controls(&view.output_filter, &mut controls);
+        view.output_filter.scrub_controls(&mut controls);
         let engine_session_id = view
             .observed
             .engine_session_id

@@ -21,11 +21,15 @@ use std::{
 type Result<T> = std::result::Result<T, HostError>;
 
 const MAX_TRANSCRIPT: usize = 8 * 1024 * 1024;
+const MAX_TRANSCRIPT_INPUT: usize = 32 * 1024 * 1024;
 const FORMAT: u32 = 1;
 const RETAINED_TEXT_BYTES: usize = 4096;
 
 /// Bound an Anulus v1 transcript without changing JSON already within the limit.
 pub fn trim_transcript_json(json: &str, max_bytes: usize) -> Result<(String, bool)> {
+    if json.len() > MAX_TRANSCRIPT_INPUT {
+        return Err(HostError::invalid("transcript exceeds 32 MiB input limit"));
+    }
     if json.len() <= max_bytes {
         serde_json::from_str::<serde::de::IgnoredAny>(json)
             .map_err(|_| HostError::invalid("invalid transcript JSON"))?;
@@ -96,7 +100,9 @@ pub fn trim_transcript_json(json: &str, max_bytes: usize) -> Result<(String, boo
     }
     entries.drain(..removed);
     root["entries"] = Value::Array(entries);
-    Ok((root.to_string(), true))
+    let output = root.to_string();
+    debug_assert_eq!(output.len(), length);
+    Ok((output, true))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -366,6 +372,9 @@ impl HistoryStore {
         json: &str,
         filter: &RuntimeOutputFilter,
     ) -> Result<bool> {
+        if json.len() > MAX_TRANSCRIPT_INPUT {
+            return Err(HostError::invalid("transcript exceeds 32 MiB input limit"));
+        }
         let version = self.next_version.fetch_add(1, Ordering::Relaxed) + 1;
         let filtered = filter.scrub_json(json)?;
         let (transcript, truncated) = trim_transcript_json(&filtered, MAX_TRANSCRIPT)?;
@@ -688,6 +697,60 @@ mod tests {
             fs::metadata(file).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn trim_transcript_json_matches_exact_serialized_bytes_and_rejects_oversized_input() {
+        use serde_json::{Value, json};
+
+        let pretty = serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "entries": [
+                {"kind": "user", "text": "alpha"},
+                {"kind": "user", "text": "beta"}
+            ]
+        }))
+        .unwrap();
+        let expected_two = json!({
+            "version": 1,
+            "entries": [
+                {"kind": "user", "text": "alpha"},
+                {"kind": "user", "text": "beta"}
+            ],
+            "truncated": true
+        })
+        .to_string();
+        assert!(pretty.len() > expected_two.len());
+
+        // Exact byte fit keeps both entries without over-evicting by 2 bytes.
+        let (kept_both, truncated) = trim_transcript_json(&pretty, expected_two.len()).unwrap();
+        assert!(truncated);
+        assert_eq!(kept_both.len(), expected_two.len());
+        let parsed: Value = serde_json::from_str(&kept_both).unwrap();
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 2);
+
+        // One byte smaller evicts only the oldest entry and keeps the newest entry intact.
+        let (kept_one, truncated) = trim_transcript_json(&pretty, expected_two.len() - 1).unwrap();
+        assert!(truncated);
+        assert!(kept_one.len() < expected_two.len());
+        let parsed: Value = serde_json::from_str(&kept_one).unwrap();
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["entries"][0]["text"], "beta");
+
+        // Oversized (> 32 MiB) malformed JSON is rejected immediately before parsing.
+        let oversized = "{".repeat(MAX_TRANSCRIPT_INPUT + 1);
+        let err = trim_transcript_json(&oversized, MAX_TRANSCRIPT).unwrap_err();
+        assert!(err.to_string().contains("32 MiB"), "{err}");
+
+        let root = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(root.path().into()).unwrap();
+        store
+            .start(entry("huge", "first", ProtocolKind::Acp), false)
+            .unwrap();
+        let err = store
+            .save_transcript_bounded("huge", &oversized, &RuntimeOutputFilter::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("32 MiB"), "{err}");
     }
 
     #[test]

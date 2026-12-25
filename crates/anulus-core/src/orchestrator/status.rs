@@ -19,6 +19,7 @@ struct CachedLedgerFile {
 #[derive(Default)]
 pub(super) struct LedgerCache {
     files: BTreeMap<PathBuf, CachedLedgerFile>,
+    #[cfg(test)]
     pub(super) reads: usize,
 }
 
@@ -77,7 +78,10 @@ impl LedgerCache {
                     path: &path,
                 }])
                 .map_err(HostError::operation)?;
-                self.reads += 1;
+                #[cfg(test)]
+                {
+                    self.reads += 1;
+                }
                 self.files.insert(
                     path.clone(),
                     CachedLedgerFile {
@@ -120,7 +124,9 @@ pub(super) struct PlanCache {
     discoveries: BTreeMap<PathBuf, CachedDiscovery>,
     plans: BTreeMap<PathBuf, CachedPlan>,
     racy_window: Duration,
+    #[cfg(test)]
     pub(super) discovery_scans: usize,
+    #[cfg(test)]
     pub(super) plan_reads: usize,
 }
 
@@ -130,7 +136,9 @@ impl Default for PlanCache {
             discoveries: BTreeMap::new(),
             plans: BTreeMap::new(),
             racy_window: Duration::from_secs(1),
+            #[cfg(test)]
             discovery_scans: 0,
+            #[cfg(test)]
             plan_reads: 0,
         }
     }
@@ -171,7 +179,10 @@ impl PlanCache {
             return Ok(entry.plans.clone());
         }
         let (plans, watched_dirs) = discover_plans_with_watched_dirs(root)?;
-        self.discovery_scans += 1;
+        #[cfg(test)]
+        {
+            self.discovery_scans += 1;
+        }
         if let Some(previous) = self.discoveries.get(root) {
             let active: BTreeSet<&Path> = plans.iter().map(|entry| entry.path.as_path()).collect();
             for old in &previous.plans {
@@ -211,7 +222,10 @@ impl PlanCache {
         {
             return Ok(cached.plan.clone());
         }
-        self.plan_reads += 1;
+        #[cfg(test)]
+        {
+            self.plan_reads += 1;
+        }
         match Plan::load(path) {
             Ok(plan) => {
                 if let Some((modified, len)) = meta {

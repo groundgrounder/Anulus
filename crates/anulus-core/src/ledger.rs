@@ -252,17 +252,12 @@ fn deserialize_timestamp<'de, D: Deserializer<'de>>(
     Timestamp::parse_from_rfc3339(&value).map_err(serde::de::Error::custom)
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Plan {
-    #[serde(default)]
     pub meta: BTreeMap<String, serde_json::Value>,
-    #[serde(default, deserialize_with = "deserialize_list")]
     pub tasks: Vec<PlanTask>,
-    #[serde(default, deserialize_with = "deserialize_list")]
     pub open_questions: Vec<serde_json::Value>,
-    #[serde(default, deserialize_with = "deserialize_list")]
     pub issues: Vec<serde_json::Value>,
-    #[serde(default, deserialize_with = "deserialize_list")]
     pub decision_log: Vec<serde_json::Value>,
 }
 
@@ -277,16 +272,14 @@ pub enum Tier {
     Strict,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct PlanTask {
     pub id: String,
     pub title: String,
     pub phase: Option<String>,
-    #[serde(default)]
     pub tier: Tier,
     pub disposition: Option<String>,
     pub due: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_dependencies")]
     pub depends_on: Vec<String>,
     pub notes: Option<String>,
     /// Legacy fields retained for offline reading.
@@ -300,7 +293,6 @@ pub struct PlanTask {
     pub acceptance_record: Option<PathBuf>,
     pub executor: Option<String>,
     /// 1-based line number of this task entry in the source `plan.yaml`.
-    #[serde(default)]
     pub line: Option<u32>,
 }
 
@@ -427,30 +419,6 @@ impl PlanTask {
     pub fn disposition(&self) -> &str {
         self.disposition.as_deref().unwrap_or("继续")
     }
-}
-
-fn deserialize_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-fn deserialize_dependencies<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Dependencies {
-        One(String),
-        Many(Vec<String>),
-    }
-    Ok(match Option::<Dependencies>::deserialize(deserializer)? {
-        Some(Dependencies::One(task)) => vec![task],
-        Some(Dependencies::Many(tasks)) => tasks,
-        None => Vec::new(),
-    })
 }
 
 #[derive(Debug, thiserror::Error)]

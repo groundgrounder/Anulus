@@ -161,7 +161,7 @@ impl State {
 impl State {
     pub(super) fn handoff_receipt(&self, job: &Job) -> Value {
         let meta = job.handoff.as_ref();
-        let observed = self.receipt_observability(job);
+        let observed = self.observed(job);
         json!({
             "ok": true,
             "job_id": job.id,

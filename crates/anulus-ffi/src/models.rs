@@ -130,38 +130,58 @@ pub struct UserInputRequestInfo {
     pub fields: Vec<UserInputFieldInfo>,
 }
 
-impl From<UserInputRequest> for UserInputRequestInfo {
-    fn from(request: UserInputRequest) -> Self {
+impl UserInputRequestInfo {
+    pub(crate) fn from_core(request: UserInputRequest, filter: &RuntimeOutputFilter) -> Self {
         Self {
             id: request.id.0,
             turn_id: request.turn.0,
             item_id: request.item.map(|item| item.0),
-            title: request.title,
+            title: request.title.map(|item| filter.text(item)),
             fields: request
                 .fields
                 .into_iter()
-                .map(|field| UserInputFieldInfo {
-                    id: field.id,
-                    header: field.header,
-                    label: field.label,
-                    description: field.description,
-                    kind: field.kind.into(),
-                    required: field.required,
-                    allow_other: field.allow_other,
-                    is_secret: field.is_secret,
-                    options: field
-                        .options
-                        .into_iter()
-                        .map(|option| UserInputOptionInfo {
-                            value: option.value,
-                            label: option.label,
-                            description: option.description,
-                        })
-                        .collect(),
-                    default_values: field.default_values,
-                    default_bool: field.default_bool,
-                    min_items: field.min_items.map(|value| value as u64),
-                    max_items: field.max_items.map(|value| value as u64),
+                .map(|field| {
+                    let default_values = if field.is_secret {
+                        Vec::new()
+                    } else {
+                        let scrubbed: Vec<String> = field
+                            .default_values
+                            .iter()
+                            .map(|value| filter.text(value.clone()))
+                            .collect();
+                        if scrubbed == field.default_values {
+                            scrubbed
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    UserInputFieldInfo {
+                        id: filter.text(field.id),
+                        header: field.header.map(|item| filter.text(item)),
+                        label: filter.text(field.label),
+                        description: field.description.map(|item| filter.text(item)),
+                        kind: field.kind.into(),
+                        required: field.required,
+                        allow_other: field.allow_other,
+                        is_secret: field.is_secret,
+                        options: field
+                            .options
+                            .into_iter()
+                            .map(|option| UserInputOptionInfo {
+                                value: filter.text(option.value),
+                                label: filter.text(option.label),
+                                description: option.description.map(|item| filter.text(item)),
+                            })
+                            .collect(),
+                        default_values,
+                        default_bool: if field.is_secret {
+                            None
+                        } else {
+                            field.default_bool
+                        },
+                        min_items: field.min_items.map(|value| value as u64),
+                        max_items: field.max_items.map(|value| value as u64),
+                    }
                 })
                 .collect(),
         }
@@ -621,10 +641,10 @@ impl SessionControlsInfo {
                 .into_iter()
                 .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
                 .collect(),
-            current_model_id: value.current_model_id,
-            current_thought_level_id: value.current_thought_level_id,
-            model_config_id: value.model_config_id,
-            thought_level_config_id: value.thought_level_config_id,
+            current_model_id: value.current_model_id.map(|item| filter.text(item)),
+            current_thought_level_id: value.current_thought_level_id.map(|item| filter.text(item)),
+            model_config_id: value.model_config_id.map(|item| filter.text(item)),
+            thought_level_config_id: value.thought_level_config_id.map(|item| filter.text(item)),
         }
     }
 }
@@ -641,7 +661,7 @@ pub struct ModelOptionInfo {
 impl ModelOptionInfo {
     pub(crate) fn from_core(value: ModelOption, filter: &RuntimeOutputFilter) -> Self {
         Self {
-            id: value.id,
+            id: filter.text(value.id),
             name: filter.text(value.name),
             description: value.description.map(|item| filter.text(item)),
             thought_levels: value
@@ -649,7 +669,7 @@ impl ModelOptionInfo {
                 .into_iter()
                 .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
                 .collect(),
-            default_thought_level_id: value.default_thought_level_id,
+            default_thought_level_id: value.default_thought_level_id.map(|item| filter.text(item)),
         }
     }
 }
@@ -664,7 +684,7 @@ pub struct ThoughtLevelOptionInfo {
 impl ThoughtLevelOptionInfo {
     pub(crate) fn from_core(value: ThoughtLevelOption, filter: &RuntimeOutputFilter) -> Self {
         Self {
-            id: value.id,
+            id: filter.text(value.id),
             name: filter.text(value.name),
             description: value.description.map(|item| filter.text(item)),
         }
@@ -681,27 +701,18 @@ pub struct EngineCatalogEntryInfo {
 
 impl EngineCatalogEntryInfo {
     pub(crate) fn from_core(value: EngineCatalogEntry, filter: &RuntimeOutputFilter) -> Self {
-        let scrub_level = |item: ThoughtLevelOption| ThoughtLevelOptionInfo {
-            id: filter.text(item.id),
-            name: filter.text(item.name),
-            description: item.description.map(|text| filter.text(text)),
-        };
         Self {
             engine: filter.text(value.engine),
             models: value
                 .models
                 .into_iter()
-                .map(|item| ModelOptionInfo {
-                    id: filter.text(item.id),
-                    name: filter.text(item.name),
-                    description: item.description.map(|text| filter.text(text)),
-                    thought_levels: item.thought_levels.into_iter().map(scrub_level).collect(),
-                    default_thought_level_id: item
-                        .default_thought_level_id
-                        .map(|text| filter.text(text)),
-                })
+                .map(|item| ModelOptionInfo::from_core(item, filter))
                 .collect(),
-            thought_levels: value.thought_levels.into_iter().map(scrub_level).collect(),
+            thought_levels: value
+                .thought_levels
+                .into_iter()
+                .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
+                .collect(),
             updated_at_ms: value.updated_at_ms,
         }
     }
@@ -853,5 +864,179 @@ impl TurnUsageInfo {
             }),
             scope: value.scope.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ProxyOverrideInput, RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionRequestInput,
+        StackCandidateInput,
+    };
+    use anulus_core::{
+        agent::{
+            ItemId, ModelOption, SessionControls, ThoughtLevelOption, TurnId, UserInputField,
+            UserInputFieldKind, UserInputId, UserInputOption, UserInputRequest,
+        },
+        orchestrator::SessionRequest,
+    };
+
+    #[test]
+    fn session_controls_and_user_input_scrub_all_ids_and_secret_fields() {
+        let secret = "top-secret-credential-987654";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("ws")).unwrap();
+        std::fs::create_dir(root.join("skills")).unwrap();
+        let config = anulus_core::Config::parse(
+            &format!(
+                "[level1]\nid = 'root'\npath = 'ws'\n[engines.e]\nprogram = '/bin/sh'\nprotocol = 'acp'\n[engines.e.protocol_env]\nDEMO_API_KEY = '{secret}'\n"
+            ),
+            &root,
+            &root,
+        )
+        .unwrap();
+        let host = anulus_core::AnulusHost::new(
+            config,
+            anulus_core::orchestrator::HostOptions::new(
+                "test-host",
+                "/bin/false".into(),
+                root.join("skills"),
+            ),
+        )
+        .unwrap();
+        let filter = host.runtime_output_filter();
+        let controls = SessionControls {
+            models: vec![ModelOption {
+                id: format!("model-{secret}"),
+                name: format!("Name {secret}"),
+                description: Some(format!("Desc {secret}")),
+                thought_levels: vec![ThoughtLevelOption {
+                    id: format!("nested-level-{secret}"),
+                    name: format!("Nested {secret}"),
+                    description: Some(format!("Nested desc {secret}")),
+                }],
+                default_thought_level_id: Some(format!("default-level-{secret}")),
+            }],
+            thought_levels: vec![ThoughtLevelOption {
+                id: format!("top-level-{secret}"),
+                name: format!("Top {secret}"),
+                description: Some(format!("Top desc {secret}")),
+            }],
+            current_model_id: Some(format!("cur-model-{secret}")),
+            current_thought_level_id: Some(format!("cur-level-{secret}")),
+            model_config_id: Some(format!("model-cfg-{secret}")),
+            thought_level_config_id: Some(format!("level-cfg-{secret}")),
+        };
+        let scrubbed = SessionControlsInfo::from_core(controls, &filter);
+        let debug = format!("{scrubbed:?}");
+        assert!(
+            !debug.contains(secret),
+            "leaked secret in controls: {debug}"
+        );
+        assert_eq!(
+            scrubbed.current_model_id.as_deref(),
+            Some("cur-model-[redacted]")
+        );
+        assert_eq!(
+            scrubbed.current_thought_level_id.as_deref(),
+            Some("cur-level-[redacted]")
+        );
+        assert_eq!(
+            scrubbed.model_config_id.as_deref(),
+            Some("model-cfg-[redacted]")
+        );
+        assert_eq!(
+            scrubbed.thought_level_config_id.as_deref(),
+            Some("level-cfg-[redacted]")
+        );
+        assert_eq!(scrubbed.models[0].id, "model-[redacted]");
+        assert_eq!(
+            scrubbed.models[0].default_thought_level_id.as_deref(),
+            Some("default-level-[redacted]")
+        );
+        assert_eq!(
+            scrubbed.models[0].thought_levels[0].id,
+            "nested-level-[redacted]"
+        );
+        assert_eq!(scrubbed.thought_levels[0].id, "top-level-[redacted]");
+
+        let input = UserInputRequest {
+            id: UserInputId(1),
+            turn: TurnId(2),
+            item: Some(ItemId(3)),
+            title: Some(format!("Enter {secret}")),
+            fields: vec![UserInputField {
+                id: format!("field-{secret}"),
+                header: Some(format!("Header {secret}")),
+                label: format!("Label {secret}"),
+                description: Some(format!("Desc {secret}")),
+                kind: UserInputFieldKind::Text,
+                required: true,
+                allow_other: false,
+                is_secret: true,
+                options: vec![UserInputOption {
+                    value: format!("val-{secret}"),
+                    label: format!("Opt {secret}"),
+                    description: Some(format!("OptDesc {secret}")),
+                }],
+                default_values: vec![secret.into()],
+                default_bool: Some(true),
+                min_items: None,
+                max_items: None,
+            }],
+        };
+        let scrubbed_input = UserInputRequestInfo::from_core(input, &filter);
+        let input_debug = format!("{scrubbed_input:?}");
+        assert!(
+            !input_debug.contains(secret),
+            "leaked secret in user input: {input_debug}"
+        );
+        assert!(scrubbed_input.fields[0].default_values.is_empty());
+        assert_eq!(scrubbed_input.fields[0].default_bool, None);
+    }
+
+    #[test]
+    fn runtime_settings_debug_redacts_proxy_toml_and_stack_candidate_keeps_thought_level() {
+        let proxy_secret = "http://user:proxy-pass-999@127.0.0.1:8080";
+        let info = RuntimeSettingsInfo {
+            confirm_before_dispatch: true,
+            skip_auto_verify: false,
+            strict_direct: false,
+            proxy_toml: format!("[profiles.p.env]\nHTTP_PROXY = '{proxy_secret}'"),
+            external_editor: None,
+        };
+        let update = RuntimeSettingsUpdateInput {
+            confirm_before_dispatch: true,
+            skip_auto_verify: false,
+            strict_direct: false,
+            proxy_toml: info.proxy_toml.clone(),
+            external_editor: None,
+        };
+        for rendered in [format!("{info:?}"), format!("{update:?}")] {
+            assert!(!rendered.contains(proxy_secret), "{rendered}");
+            assert!(rendered.contains("[redacted]"), "{rendered}");
+        }
+
+        let req = SessionRequest::from(SessionRequestInput {
+            role: RoleInfo::L2Interactive,
+            workspace: "ws".into(),
+            profile: "general".into(),
+            stack_override: vec![StackCandidateInput {
+                engine: "eng".into(),
+                model: Some("m1".into()),
+                model_family: Some("fam".into()),
+                thought_level: Some("xhigh".into()),
+            }],
+            model_override: None,
+            proxy_override: ProxyOverrideInput::FollowRules,
+            label: None,
+            permission_mode: None,
+        });
+        assert_eq!(
+            req.stack_override[0].thought_level.as_deref(),
+            Some("xhigh")
+        );
     }
 }

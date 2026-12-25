@@ -2,7 +2,6 @@ use crate::{AnulusFfiError, LedgerUsageInfo, RoleInfo, settings::mapped_enum};
 use anulus_core::{
     EventKind, ReasonCode, StatsFilter,
     ledger::Timestamp,
-    orchestrator::RuntimeOutputFilter,
     stats::{
         AttributedQuality, CostTotals, FamilyStats, GroupStats, Metrics, ModelStats, Run,
         StatsReport, TokenTotals,
@@ -322,57 +321,4 @@ pub enum StatsFormat {
     Json,
     Csv,
     Markdown,
-}
-
-pub(crate) fn scrub(report: &mut StatsReport, filter: &RuntimeOutputFilter) {
-    fn optional(value: &mut Option<String>, filter: &RuntimeOutputFilter) {
-        if let Some(text) = value.as_mut() {
-            *text = filter.text(std::mem::take(text));
-        }
-    }
-    for family in &mut report.by_model_family {
-        family.name = filter.text(std::mem::take(&mut family.name));
-        for model in &mut family.models {
-            optional(&mut model.name, filter);
-        }
-    }
-    for model in &mut report.by_model {
-        optional(&mut model.name, filter);
-    }
-    for group in report
-        .by_engine
-        .iter_mut()
-        .chain(&mut report.by_profile)
-        .chain(&mut report.by_workspace)
-    {
-        optional(&mut group.name, filter);
-    }
-    for record in &mut report.l3_attributed_quality {
-        record.model_family = filter.text(std::mem::take(&mut record.model_family));
-        optional(&mut record.model, filter);
-    }
-    for run in &mut report.runs {
-        // A redacted version no longer satisfies the ledger's canonical version type.
-        run.brief_version = run
-            .brief_version
-            .and_then(|version| filter.text(version.into()).parse().ok());
-        for field in [
-            &mut run.workspace,
-            &mut run.host,
-            &mut run.task_id,
-            &mut run.event_id,
-        ] {
-            *field = filter.text(std::mem::take(field));
-        }
-        for field in [
-            &mut run.job_id,
-            &mut run.engine,
-            &mut run.model,
-            &mut run.model_family,
-            &mut run.profile,
-            &mut run.summary,
-        ] {
-            optional(field, filter);
-        }
-    }
 }

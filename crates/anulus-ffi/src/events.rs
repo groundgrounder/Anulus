@@ -1,7 +1,7 @@
 use crate::{
     ApprovalDispositionInfo, ApprovalOptionKindInfo, CapabilitiesInfo, QueuedUserTurnInfo,
     SessionControlsInfo, SubagentInfo, TurnOriginInfo, TurnStatusInfo, TurnUsageInfo,
-    UserInputDispositionInfo, UserInputRequestInfo, scrub::scrub_json,
+    UserInputDispositionInfo, UserInputRequestInfo,
 };
 use anulus_core::{
     HostSessionEvent,
@@ -215,7 +215,7 @@ impl HostSessionEventInfo {
                         structured_content: update
                             .structured_content
                             .into_iter()
-                            .map(|data| scrub_json(data.0, filter))
+                            .map(|data| filter.scrub_json_lossy(data.0))
                             .collect(),
                         subagent: update
                             .subagent
@@ -274,7 +274,7 @@ impl HostSessionEventInfo {
                     disposition: disposition.into(),
                 },
                 AgentEvent::UserInputRequested(request) => Self::UserInputRequested {
-                    request: request.into(),
+                    request: UserInputRequestInfo::from_core(request, filter),
                 },
                 AgentEvent::UserInputResolved { id, disposition } => Self::UserInputResolved {
                     id: id.0,

@@ -4,8 +4,7 @@ use crate::{
     ProtocolKindInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo, RoleInfo,
     RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo, SessionEventStream,
     SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo, UserInputAnswerInput,
-    UserInputRequestInfo, WorkspacesConfigInfo, models::brief_version, scrub::scrub_json,
-    settings::load_config, stats,
+    UserInputRequestInfo, WorkspacesConfigInfo, models::brief_version, settings::load_config,
 };
 use anulus_core::{
     AnulusHost, StackCandidate, StatsReport,
@@ -39,6 +38,8 @@ pub struct StackCandidateInput {
     pub engine: String,
     pub model: Option<String>,
     pub model_family: Option<String>,
+    #[uniffi(default = None)]
+    pub thought_level: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -73,7 +74,7 @@ impl From<SessionRequestInput> for SessionRequest {
                     engine: candidate.engine,
                     model: candidate.model,
                     model_family: candidate.model_family,
-                    thought_level: None,
+                    thought_level: candidate.thought_level,
                 })
                 .collect(),
             model_override: value.model_override,
@@ -139,7 +140,7 @@ impl OpenHost {
             .host
             .stats_report(&filter.as_filter()?)
             .map_err(|error| self.error(error))?;
-        stats::scrub(&mut report, &self.filter);
+        self.filter.scrub_stats_report(&mut report);
         Ok(report)
     }
 }
@@ -303,7 +304,7 @@ impl AnulusHostHandle {
         self.with_open(|open| {
             open.host
                 .confirm_dispatch(&job_id, allow)
-                .map(|result| scrub_json(result.to_string(), &open.filter))
+                .map(|result| open.filter.scrub_json_lossy(result.to_string()))
                 .map_err(|error| open.error(error))
         })
     }
@@ -327,7 +328,7 @@ impl AnulusHostHandle {
                     artifact_version.as_deref(),
                     &open.filter.text(summary),
                 )
-                .map(|value| scrub_json(value.to_string(), &open.filter))
+                .map(|value| open.filter.scrub_json_lossy(value.to_string()))
                 .map_err(|error| open.error(error))
         })
     }
@@ -402,12 +403,16 @@ impl AnulusHostHandle {
         &self,
         session_id: String,
     ) -> Result<Vec<UserInputRequestInfo>, AnulusFfiError> {
-        self.with_host(|host| {
-            Ok(host
-                .pending_user_inputs(&session_id)?
-                .into_iter()
-                .map(Into::into)
-                .collect())
+        self.with_open(|open| {
+            open.host
+                .pending_user_inputs(&session_id)
+                .map(|requests| {
+                    requests
+                        .into_iter()
+                        .map(|request| UserInputRequestInfo::from_core(request, &open.filter))
+                        .collect()
+                })
+                .map_err(|error| open.error(error))
         })
     }
 
@@ -532,11 +537,7 @@ impl AnulusHostHandle {
         session_id: String,
         json: String,
     ) -> Result<(), AnulusFfiError> {
-        self.with_open(|open| {
-            open.host
-                .save_session_transcript(&session_id, &scrub_json(json, &open.filter))
-                .map_err(|error| open.error(error))
-        })
+        self.with_host(|host| host.save_session_transcript(&session_id, &json))
     }
 
     pub fn save_session_transcript_bounded(
@@ -544,23 +545,14 @@ impl AnulusHostHandle {
         session_id: String,
         json: String,
     ) -> Result<bool, AnulusFfiError> {
-        self.with_open(|open| {
-            open.host
-                .save_session_transcript_bounded(&session_id, &json)
-                .map_err(|error| open.error(error))
-        })
+        self.with_host(|host| host.save_session_transcript_bounded(&session_id, &json))
     }
 
     pub fn load_session_transcript(
         &self,
         session_id: String,
     ) -> Result<Option<String>, AnulusFfiError> {
-        self.with_open(|open| {
-            open.host
-                .load_session_transcript(&session_id)
-                .map(|json| json.map(|json| scrub_json(json, &open.filter)))
-                .map_err(|error| open.error(error))
-        })
+        self.with_host(|host| host.load_session_transcript(&session_id))
     }
 
     pub fn update_session_title(
@@ -626,11 +618,7 @@ impl AnulusHostHandle {
                     timeout,
                     cancellation.map(|token| token.flag.clone()),
                 )
-                .map_err(|error| match error {
-                    HostError::Invalid(message) => AnulusFfiError::invalid(message),
-                    HostError::Operation(message) => AnulusFfiError::operation(message),
-                    other => open.error(other),
-                })?;
+                .map_err(|error| open.error(error))?;
             Ok(ProtocolProbeInfo {
                 protocol: match outcome.adapter {
                     Adapter::Acp => ProtocolKindInfo::Acp,
@@ -687,7 +675,6 @@ impl AnulusHostHandle {
             open.host
                 .update_settings_and_engines(settings, entries, Some(&open.config_path))
                 .map_err(settings_error)?;
-            open.host.runtime_output_filter();
             Ok(open.choices())
         })
     }
