@@ -747,6 +747,7 @@ public struct AssistantTurnRowView: View {
                         onSubmit: { onSubmitUserInput(row.requestId) },
                         onSkip: { onSkipUserInput(row.requestId) }
                     )
+                    .id(PendingUserInputScrollTarget.scrollAnchorId(for: row.requestId))
                 case let .text(segment):
                     if !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         AssistantRichContentSlot(
@@ -834,7 +835,88 @@ public struct AssistantRichContentSlot: View {
     }
 }
 
+private final class HighlightedCodeCache: @unchecked Sendable {
+    static let shared = HighlightedCodeCache()
+    private static let capacity = 128
+    private static let maxCachedUTF8Bytes = 128 * 1024
+
+    struct Key: Hashable {
+        let codeHash: UInt64
+        let codeUTF8Count: Int
+        let tokenCount: Int
+        let tokenDigest: UInt64
+        let dark: Bool
+        let increasedContrast: Bool
+    }
+
+    private struct Entry {
+        let code: String
+        let tokens: [SyntaxTokenInfo]
+        let attributed: AttributedString
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+    private var lruOrder: [Key] = []
+
+    func lookup(_ key: Key, code: String, tokens: [SyntaxTokenInfo]) -> AttributedString? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let hit = entries[key], hit.code == code, hit.tokens == tokens else { return nil }
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        return hit.attributed
+    }
+
+    func store(_ key: Key, code: String, tokens: [SyntaxTokenInfo], attributed: AttributedString) {
+        guard code.utf8.count <= Self.maxCachedUTF8Bytes else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        entries[key] = Entry(code: code, tokens: tokens, attributed: attributed)
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        while lruOrder.count > Self.capacity {
+            let evicted = lruOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+    }
+
+    nonisolated static func tokenDigest(_ tokens: [SyntaxTokenInfo]) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for token in tokens {
+            hash ^= token.start
+            hash = hash &* 0x100000001b3
+            hash ^= token.end
+            hash = hash &* 0x100000001b3
+        }
+        return hash
+    }
+}
+
 public enum SyntaxHighlighterBridge {
+    public nonisolated static func cachedAttributedCode(
+        _ source: String,
+        tokens: [SyntaxTokenInfo],
+        dark: Bool,
+        increasedContrast: Bool = false
+    ) -> AttributedString {
+        guard !source.isEmpty else { return AttributedString() }
+        let key = HighlightedCodeCache.Key(
+            codeHash: MarkdownCacheKey.fnv1a64(source),
+            codeUTF8Count: source.utf8.count,
+            tokenCount: tokens.count,
+            tokenDigest: HighlightedCodeCache.tokenDigest(tokens),
+            dark: dark,
+            increasedContrast: increasedContrast
+        )
+        if let hit = HighlightedCodeCache.shared.lookup(key, code: source, tokens: tokens) {
+            return hit
+        }
+        let built = attributedCode(source, tokens: tokens, dark: dark, increasedContrast: increasedContrast)
+        HighlightedCodeCache.shared.store(key, code: source, tokens: tokens, attributed: built)
+        return built
+    }
+
     public nonisolated static func attributedCode(
         _ source: String,
         language: String?,
@@ -881,9 +963,57 @@ public enum SyntaxHighlighterBridge {
     }
 }
 
+private final class LinkifiedTextCache: @unchecked Sendable {
+    static let shared = LinkifiedTextCache()
+    private static let capacity = 128
+    private static let maxCachedUTF8Bytes = 32 * 1024
+
+    struct Key: Hashable {
+        let textHash: UInt64
+        let utf8Count: Int
+        let dark: Bool
+    }
+
+    private struct Entry {
+        let text: String
+        let attributed: AttributedString
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+    private var lruOrder: [Key] = []
+
+    func lookup(_ key: Key, text: String) -> AttributedString? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let hit = entries[key], hit.text == text else { return nil }
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        return hit.attributed
+    }
+
+    func store(_ key: Key, text: String, attributed: AttributedString) {
+        guard text.utf8.count <= Self.maxCachedUTF8Bytes else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        entries[key] = Entry(text: text, attributed: attributed)
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        while lruOrder.count > Self.capacity {
+            let evicted = lruOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+    }
+}
+
 /// Renders prose with clean accent-underlined clickable file path links (zero heavy blue boxes)
 /// and inline code spans, routing clicks to the right-pane inspector via `anulus-link://`.
 public struct LinkifiedTextView: View {
+    private nonisolated static let linkRegex: NSRegularExpression = {
+        let pattern = #"\[([^\]]+)\]\(([^)\s]+)\)|`([^`\n]+)`|((?:~\/|\.{1,2}\/|\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|#L\d+)?|\b[A-Za-z0-9_.-]+\.(?:rs|swift|md|toml|yaml|yml|json|py|ts|tsx|js|sh|zsh|html|css|nix)(?::\d+(?::\d+)?|#L\d+)?)"#
+        return try! NSRegularExpression(pattern: pattern)
+    }()
+
     let text: String
     let font: Font
     var foreground: Color = .primary
@@ -913,13 +1043,19 @@ public struct LinkifiedTextView: View {
 
     /// Detects inline code, markdown links `[label](dest)`, and workspace file path tokens (`foo/bar.rs:12`).
     public nonisolated static func buildAttributed(text: String, dark: Bool) -> AttributedString {
-        var result = AttributedString()
-        let pattern = #"\[([^\]]+)\]\(([^)\s]+)\)|`([^`\n]+)`|((?:~\/|\.{1,2}\/|\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|#L\d+)?|\b[A-Za-z0-9_.-]+\.(?:rs|swift|md|toml|yaml|yml|json|py|ts|tsx|js|sh|zsh|html|css|nix)(?::\d+(?::\d+)?|#L\d+)?)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            return AttributedString(text)
+        guard !text.isEmpty else { return AttributedString() }
+        let cacheKey = LinkifiedTextCache.Key(
+            textHash: MarkdownCacheKey.fnv1a64(text),
+            utf8Count: text.utf8.count,
+            dark: dark
+        )
+        if let hit = LinkifiedTextCache.shared.lookup(cacheKey, text: text) {
+            return hit
         }
+
+        var result = AttributedString()
         let nsText = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        let matches = linkRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
         var cursor = 0
         for match in matches {
             let fullRange = match.range
@@ -946,6 +1082,7 @@ public struct LinkifiedTextView: View {
         if cursor < nsText.length {
             result.append(AttributedString(nsText.substring(from: cursor)))
         }
+        LinkifiedTextCache.shared.store(cacheKey, text: text, attributed: result)
         return result
     }
 

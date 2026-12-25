@@ -59,35 +59,103 @@ public final class PreparedMermaidScene: @unchecked Sendable {
     }
 }
 
+private final class MermaidFontCache: @unchecked Sendable {
+    static let shared = MermaidFontCache()
+    private static let capacity = 256
+
+    struct Key: Hashable {
+        let family: String
+        let weight: UInt16
+        let sizeTenths: Int
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: CTFont] = [:]
+
+    func font(for key: Key, build: () -> CTFont) -> CTFont {
+        lock.lock()
+        if let cached = entries[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let created = build()
+        lock.lock()
+        if entries.count >= Self.capacity {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = created
+        lock.unlock()
+        return created
+    }
+}
+
+private final class PreparedMermaidSceneCache: @unchecked Sendable {
+    static let shared = PreparedMermaidSceneCache()
+    private static let capacity = 24
+
+    private let lock = NSLock()
+    private var entries: [(scene: SceneData, prepared: PreparedMermaidScene)] = []
+
+    func lookup(_ scene: SceneData) -> PreparedMermaidScene? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let idx = entries.firstIndex(where: { $0.scene == scene }) else {
+            return nil
+        }
+        let hit = entries.remove(at: idx)
+        entries.append(hit)
+        return hit.prepared
+    }
+
+    func store(_ prepared: PreparedMermaidScene) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll { $0.scene == prepared.scene }
+        entries.append((scene: prepared.scene, prepared: prepared))
+        while entries.count > Self.capacity {
+            entries.removeFirst()
+        }
+    }
+}
+
 /// Pure Core Graphics + Core Text renderer covering all 6 `ScenePrimitive` and 22 `SceneShape` variants.
 public enum MermaidSceneRenderer {
     public nonisolated static func makeFont(for span: SceneText) -> CTFont {
         let size = max(1.0, span.fontSize.isFinite ? span.fontSize : 13.0)
-        let baseFont: CTFont
         let family = span.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
-        if family.isEmpty || family == "System Font" || family == ".AppleSystemUIFont" || family == "sans-serif" {
-            baseFont = CTFontCreateUIFontForLanguage(.system, size, nil)
-                ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
-        } else if family == "PingFang SC" {
-            let suffix = span.fontWeight >= 550 ? "Semibold" : (span.fontWeight >= 450 ? "Medium" : "Regular")
-            baseFont = CTFontCreateWithName("PingFangSC-\(suffix)" as CFString, size, nil)
-        } else {
-            baseFont = CTFontCreateWithName(family as CFString, size, nil)
-        }
+        let key = MermaidFontCache.Key(
+            family: family,
+            weight: span.fontWeight,
+            sizeTenths: Int((size * 10.0).rounded())
+        )
+        return MermaidFontCache.shared.font(for: key) {
+            let baseFont: CTFont
+            if family.isEmpty || family == "System Font" || family == ".AppleSystemUIFont" || family == "sans-serif" {
+                baseFont = CTFontCreateUIFontForLanguage(.system, size, nil)
+                    ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
+            } else if family == "PingFang SC" {
+                let suffix = span.fontWeight >= 550 ? "Semibold" : (span.fontWeight >= 450 ? "Medium" : "Regular")
+                baseFont = CTFontCreateWithName("PingFangSC-\(suffix)" as CFString, size, nil)
+            } else {
+                baseFont = CTFontCreateWithName(family as CFString, size, nil)
+            }
 
-        // Apply OpenType wght/opsz variation and PingFang SC fallback to match Rust fontdb/rustybuzz layout metrics.
-        let variations: [NSNumber: NSNumber] = [
-            0x77676874: NSNumber(value: span.fontWeight),
-            0x6f70737a: NSNumber(value: size),
-        ]
-        let descriptor = CTFontDescriptorCreateWithAttributes([
-            kCTFontVariationAttribute: variations,
-            kCTFontOpticalSizeAttribute: 0,
-            kCTFontCascadeListAttribute: [
-                CTFontDescriptorCreateWithNameAndSize("PingFang SC" as CFString, size),
-            ],
-        ] as CFDictionary)
-        return CTFontCreateCopyWithAttributes(baseFont, size, nil, descriptor)
+            // Apply OpenType wght/opsz variation and PingFang SC fallback to match Rust fontdb/rustybuzz layout metrics.
+            let variations: [NSNumber: NSNumber] = [
+                0x77676874: NSNumber(value: span.fontWeight),
+                0x6f70737a: NSNumber(value: size),
+            ]
+            let descriptor = CTFontDescriptorCreateWithAttributes([
+                kCTFontVariationAttribute: variations,
+                kCTFontOpticalSizeAttribute: 0,
+                kCTFontCascadeListAttribute: [
+                    CTFontDescriptorCreateWithNameAndSize("PingFang SC" as CFString, size),
+                ],
+            ] as CFDictionary)
+            return CTFontCreateCopyWithAttributes(baseFont, size, nil, descriptor)
+        }
     }
 
     public nonisolated static func makeTextLine(for span: SceneText) -> CTLine {
@@ -823,6 +891,7 @@ public struct MermaidDiagramCardView: View {
     @State private var relayout = MermaidRelayoutState()
     @State private var preparedCache: PreparedMermaidScene?
     @State private var lastPreparedScene: SceneData?
+    @State private var failureSyntaxCache: (source: String, tokens: [SyntaxTokenInfo])?
 
     public init(
         source: String,
@@ -846,36 +915,62 @@ public struct MermaidDiagramCardView: View {
         relayout.overriddenRendering ?? initialRendering
     }
 
+    private var activeSceneData: SceneData? {
+        if case let .scene(data) = activeRendering {
+            return data
+        }
+        return nil
+    }
+
+    private var failureHighlightSource: String? {
+        if case .failure = activeRendering {
+            return source
+        }
+        return nil
+    }
+
+    private func cachedPreparedScene(for data: SceneData) -> PreparedMermaidScene? {
+        if let preparedCache, lastPreparedScene == data {
+            return preparedCache
+        }
+        return PreparedMermaidSceneCache.shared.lookup(data)
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerBar
 
             switch activeRendering {
             case let .scene(data):
-                let prepared = resolvedPreparedScene(for: data)
+                let targetWidth = max(120, ceil(data.width))
+                let targetHeight = max(48, ceil(data.height))
                 HorizontalPassthroughScrollView(
                     showsIndicators: data.width > max(200, availableWidth - 20),
                     expandsWidth: false
                 ) {
-                    MermaidInteractiveCanvasView(
-                        prepared: prepared,
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        onToggleCollapse: { nodeId in
-                            toggleNodeCollapse(nodeId)
-                        },
-                        onOpenLink: onOpenLink
-                    )
-                    .frame(
-                        width: max(120, ceil(data.width)),
-                        height: max(48, ceil(data.height))
-                    )
+                    Group {
+                        if let prepared = cachedPreparedScene(for: data) {
+                            MermaidInteractiveCanvasView(
+                                prepared: prepared,
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                onToggleCollapse: { nodeId in
+                                    toggleNodeCollapse(nodeId)
+                                },
+                                onOpenLink: onOpenLink
+                            )
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .frame(width: targetWidth, height: targetHeight)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 10)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             case let .failure(error):
+                let tokens = failureSyntaxCache?.source == source ? (failureSyntaxCache?.tokens ?? []) : []
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 7) {
                         Image(systemName: "exclamationmark.triangle")
@@ -893,7 +988,7 @@ public struct MermaidDiagramCardView: View {
                     MarkdownCodeBlockView(
                         language: "mermaid",
                         code: source,
-                        syntaxTokens: highlightSyntax(language: "mermaid", source: source),
+                        syntaxTokens: tokens,
                         dark: dark,
                         increasedContrast: increasedContrast,
                         onCopied: onCopiedCode
@@ -914,6 +1009,30 @@ public struct MermaidDiagramCardView: View {
                     lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
                 )
         )
+        .task(id: activeSceneData) {
+            guard let data = activeSceneData else { return }
+            if let cached = cachedPreparedScene(for: data) {
+                lastPreparedScene = data
+                preparedCache = cached
+                return
+            }
+            let built = await Task.detached(priority: .userInitiated) {
+                PreparedMermaidScene(scene: data)
+            }.value
+            guard !Task.isCancelled else { return }
+            PreparedMermaidSceneCache.shared.store(built)
+            lastPreparedScene = data
+            preparedCache = built
+        }
+        .task(id: failureHighlightSource) {
+            guard let failedSource = failureHighlightSource else { return }
+            if failureSyntaxCache?.source == failedSource { return }
+            let tokens = await Task.detached(priority: .utility) {
+                highlightSyntax(language: "mermaid", source: failedSource)
+            }.value
+            guard !Task.isCancelled else { return }
+            failureSyntaxCache = (source: failedSource, tokens: tokens)
+        }
         .onChange(of: source) { _, _ in
             relayout.reset()
         }
@@ -969,18 +1088,6 @@ public struct MermaidDiagramCardView: View {
                 .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
                 .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
         }
-    }
-
-    private func resolvedPreparedScene(for data: SceneData) -> PreparedMermaidScene {
-        if let cached = preparedCache, lastPreparedScene == data {
-            return cached
-        }
-        let prepared = PreparedMermaidScene(scene: data)
-        DispatchQueue.main.async {
-            lastPreparedScene = data
-            preparedCache = prepared
-        }
-        return prepared
     }
 
     private func toggleNodeCollapse(_ nodeId: String) {

@@ -23,6 +23,7 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
     var expandsWidth: Bool = false {
         didSet {
             guard expandsWidth != oldValue else { return }
+            contentVersion &+= 1
             updateDocumentGeometry()
         }
     }
@@ -36,6 +37,9 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
     private var hostedView: NSView?
     private var lastNaturalSize: CGSize = .zero
     private var lastSyncedBoundsWidth: CGFloat = -1
+    private var contentVersion: UInt64 = 0
+    private var lastMeasuredContentVersion: UInt64 = .max
+    internal private(set) var naturalSizeMeasureCount: Int = 0
     private var isUpdatingGeometry = false
 
     private var activePhaseRoute: ScrollRoute = .undecided
@@ -82,6 +86,8 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
         view.translatesAutoresizingMaskIntoConstraints = true
         view.autoresizingMask = []
         flippedContainer.addSubview(view)
+        contentVersion &+= 1
+        lastMeasuredContentVersion = .max
         lastNaturalSize = .zero
         lastSyncedBoundsWidth = -1
         updateDocumentGeometry()
@@ -104,7 +110,11 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
     }
 
     public override var intrinsicContentSize: NSSize {
-        let natural = measureNaturalSize()
+        let currentWidth = contentView.bounds.width
+        let canReuse = contentVersion == lastMeasuredContentVersion
+            && lastNaturalSize != .zero
+            && abs(currentWidth - lastSyncedBoundsWidth) <= Self.sizeEpsilon
+        let natural = canReuse ? lastNaturalSize : measureNaturalSize()
         let width = expandsWidth ? NSView.noIntrinsicMetric : natural.width
         return NSSize(width: width, height: natural.height + legacyScrollerHeight(forContentWidth: natural.width))
     }
@@ -114,6 +124,9 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
         guard !isUpdatingGeometry else { return }
         let currentWidth = contentView.bounds.width
         let widthChanged = abs(currentWidth - lastSyncedBoundsWidth) > Self.sizeEpsilon
+        let contentChanged = contentVersion != lastMeasuredContentVersion
+        let needsInitialMeasure = lastNaturalSize == .zero && hostedView != nil
+        guard widthChanged || contentChanged || needsInitialMeasure else { return }
         let natural = measureNaturalSize()
         let heightChanged = abs(natural.height - lastNaturalSize.height) > Self.sizeEpsilon
         let naturalWidthChanged = abs(natural.width - lastNaturalSize.width) > Self.sizeEpsilon
@@ -125,6 +138,8 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
 
     func measureNaturalSize(containerWidth: CGFloat? = nil) -> CGSize {
         guard let hostedView else { return .zero }
+        naturalSizeMeasureCount += 1
+        lastMeasuredContentVersion = contentVersion
         let effectiveContainerWidth: CGFloat? = {
             if let containerWidth, containerWidth.isFinite, containerWidth > 0 {
                 return containerWidth
@@ -172,6 +187,7 @@ public final class HorizontalPassthroughNSScrollView: NSScrollView {
 
     func notifyContentSizeMightHaveChanged() {
         guard !isUpdatingGeometry else { return }
+        contentVersion &+= 1
         let natural = measureNaturalSize()
         let changed = abs(natural.width - lastNaturalSize.width) > Self.sizeEpsilon
             || abs(natural.height - lastNaturalSize.height) > Self.sizeEpsilon

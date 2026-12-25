@@ -171,7 +171,35 @@ public struct MarkdownVisualPalette: Sendable {
         Color(nsColor: nsColor(for: token))
     }
 
-    public nonisolated static func calloutAccent(for kind: CalloutKind, dark: Bool) -> Color {
+    public nonisolated static func calloutAccent(
+        for kind: CalloutKind,
+        dark: Bool,
+        increasedContrast: Bool = false
+    ) -> Color {
+        if increasedContrast {
+            switch kind {
+            case .note:
+                return dark
+                    ? Color(red: 0.620, green: 0.810, blue: 1.000)
+                    : Color(red: 0.050, green: 0.270, blue: 0.620)
+            case .tip:
+                return dark
+                    ? Color(red: 0.440, green: 0.880, blue: 0.620)
+                    : Color(red: 0.060, green: 0.380, blue: 0.190)
+            case .important:
+                return dark
+                    ? Color(red: 0.840, green: 0.700, blue: 1.000)
+                    : Color(red: 0.340, green: 0.130, blue: 0.580)
+            case .warning:
+                return dark
+                    ? Color(red: 0.980, green: 0.770, blue: 0.380)
+                    : Color(red: 0.560, green: 0.310, blue: 0.020)
+            case .caution:
+                return dark
+                    ? Color(red: 1.000, green: 0.560, blue: 0.530)
+                    : Color(red: 0.620, green: 0.100, blue: 0.080)
+            }
+        }
         switch kind {
         case .note:
             return dark
@@ -242,35 +270,96 @@ public enum RichTextAttributedBuilder {
             )]
             : block.paragraphs
 
-        var out: [RichParagraphSlice] = []
-        out.reserveCapacity(metas.count)
-        for meta in metas {
+        let spansAreSorted = isNonDecreasing(block.spans, key: \.start)
+        let linksAreSorted = isNonDecreasing(block.links, key: \.start)
+        let metasAreSorted = isNonDecreasing(metas, key: \.start)
+
+        // Preserve original relative order when sorting is needed for out-of-order inputs.
+        let orderedSpans: [(order: Int, span: InlineSpanInfo)] = {
+            if spansAreSorted {
+                return block.spans.enumerated().map { ($0.offset, $0.element) }
+            }
+            return block.spans.enumerated().map { ($0.offset, $0.element) }.sorted {
+                if $0.span.start != $1.span.start { return $0.span.start < $1.span.start }
+                return $0.order < $1.order
+            }
+        }()
+        let orderedLinks: [(order: Int, link: LinkSpanInfo)] = {
+            if linksAreSorted {
+                return block.links.enumerated().map { ($0.offset, $0.element) }
+            }
+            return block.links.enumerated().map { ($0.offset, $0.element) }.sorted {
+                if $0.link.start != $1.link.start { return $0.link.start < $1.link.start }
+                return $0.order < $1.order
+            }
+        }()
+        let orderedMetas: [(order: Int, meta: ParagraphInfo)] = {
+            if metasAreSorted {
+                return metas.enumerated().map { ($0.offset, $0.element) }
+            }
+            return metas.enumerated().map { ($0.offset, $0.element) }.sorted {
+                if $0.meta.start != $1.meta.start { return $0.meta.start < $1.meta.start }
+                return $0.order < $1.order
+            }
+        }()
+
+        var spanCursor = 0
+        var activeSpans: [(order: Int, span: InlineSpanInfo)] = []
+        var linkCursor = 0
+        var activeLinks: [(order: Int, link: LinkSpanInfo)] = []
+
+        var slots: [RichParagraphSlice?] = Array(repeating: nil, count: metas.count)
+
+        for (metaOrder, meta) in orderedMetas {
             let pStart = min(Int(meta.start), totalScalars)
             let pEnd = min(Int(meta.end), totalScalars)
             guard pStart < pEnd else { continue }
+
+            activeSpans.removeAll { Int($0.span.end) <= pStart }
+            while spanCursor < orderedSpans.count && Int(orderedSpans[spanCursor].span.start) < pEnd {
+                let candidate = orderedSpans[spanCursor]
+                spanCursor += 1
+                if Int(candidate.span.end) > pStart {
+                    activeSpans.append(candidate)
+                }
+            }
+
+            activeLinks.removeAll { Int($0.link.end) <= pStart }
+            while linkCursor < orderedLinks.count && Int(orderedLinks[linkCursor].link.start) < pEnd {
+                let candidate = orderedLinks[linkCursor]
+                linkCursor += 1
+                if Int(candidate.link.end) > pStart {
+                    activeLinks.append(candidate)
+                }
+            }
+
             let paraText = mapper.substring(of: block.text, scalarStart: pStart, scalarEnd: pEnd)
-            let localSpans: [InlineSpanInfo] = block.spans.compactMap { span in
-                let s = Int(span.start)
-                let e = Int(span.end)
-                guard e > pStart, s < pEnd else { return nil }
+            let localSpansSource = spansAreSorted
+                ? activeSpans
+                : activeSpans.sorted { $0.order < $1.order }
+            let localSpans: [InlineSpanInfo] = localSpansSource.map { entry in
+                let s = Int(entry.span.start)
+                let e = Int(entry.span.end)
                 return InlineSpanInfo(
                     start: UInt64(max(0, s - pStart)),
                     end: UInt64(min(pEnd, e) - pStart),
-                    kind: span.kind
+                    kind: entry.span.kind
                 )
             }
-            let localLinks: [LinkSpanInfo] = block.links.compactMap { link in
-                let s = Int(link.start)
-                let e = Int(link.end)
-                guard e > pStart, s < pEnd else { return nil }
+            let localLinksSource = linksAreSorted
+                ? activeLinks
+                : activeLinks.sorted { $0.order < $1.order }
+            let localLinks: [LinkSpanInfo] = localLinksSource.map { entry in
+                let s = Int(entry.link.start)
+                let e = Int(entry.link.end)
                 return LinkSpanInfo(
                     start: UInt64(max(0, s - pStart)),
                     end: UInt64(min(pEnd, e) - pStart),
-                    destination: link.destination,
-                    target: link.target
+                    destination: entry.link.destination,
+                    target: entry.link.target
                 )
             }
-            out.append(RichParagraphSlice(
+            slots[metaOrder] = RichParagraphSlice(
                 text: paraText,
                 spans: localSpans,
                 links: localLinks,
@@ -278,9 +367,101 @@ public enum RichTextAttributedBuilder {
                 headingLevel: meta.headingLevel,
                 isQuote: meta.isQuote,
                 isListItem: meta.isListItem
-            ))
+            )
         }
-        return out
+        return slots.compactMap { $0 }
+    }
+
+    private nonisolated static func isNonDecreasing<T>(_ items: [T], key: (T) -> UInt64) -> Bool {
+        guard items.count > 1 else { return true }
+        var prev = key(items[0])
+        for idx in 1..<items.count {
+            let cur = key(items[idx])
+            if cur < prev { return false }
+            prev = cur
+        }
+        return true
+    }
+
+    /// Lightweight SwiftUI `AttributedString` builder used by virtualized large tables (`rows.count > 50`)
+    /// to avoid mounting thousands of AppKit `NSTextView` instances while preserving styling and links.
+    public nonisolated static func swiftUIAttributedString(
+        for block: RichTextBlockInfo,
+        compact: Bool,
+        dark: Bool,
+        increasedContrast: Bool,
+        forceBold: Bool = false
+    ) -> (attributedString: AttributedString, links: [LinkSpanInfo]) {
+        guard !block.text.isEmpty else { return (AttributedString(), []) }
+        let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: increasedContrast)
+        let baseFontSize: CGFloat = compact ? 13.5 : 14.0
+        var attributed = AttributedString(block.text)
+        attributed.font = .system(size: baseFontSize, weight: forceBold ? .semibold : .regular)
+        attributed.foregroundColor = Color(nsColor: palette.bodyText)
+
+        let scalars = block.text.unicodeScalars
+        var scalarIndices: [String.UnicodeScalarView.Index] = []
+        scalarIndices.reserveCapacity(scalars.count + 1)
+        var cursor = scalars.startIndex
+        while cursor < scalars.endIndex {
+            scalarIndices.append(cursor)
+            cursor = scalars.index(after: cursor)
+        }
+        scalarIndices.append(scalars.endIndex)
+        let scalarCount = scalarIndices.count - 1
+
+        func attrRange(start: UInt64, end: UInt64) -> Range<AttributedString.Index>? {
+            let s = min(max(0, Int(start)), scalarCount)
+            let e = min(max(s, Int(end)), scalarCount)
+            guard s < e,
+                  let aStart = AttributedString.Index(scalarIndices[s], within: attributed),
+                  let aEnd = AttributedString.Index(scalarIndices[e], within: attributed) else {
+                return nil
+            }
+            return aStart..<aEnd
+        }
+
+        for span in block.spans {
+            guard let range = attrRange(start: span.start, end: span.end) else { continue }
+            switch span.kind {
+            case let .heading(level):
+                let size = headingSize(level: level, compact: compact)
+                attributed[range].font = .system(size: size, weight: level <= 2 ? .bold : .semibold)
+                attributed[range].foregroundColor = Color(nsColor: palette.headingText)
+            case .bold:
+                attributed[range].inlinePresentationIntent = .stronglyEmphasized
+            case .italic:
+                attributed[range].inlinePresentationIntent = .emphasized
+            case .strikethrough:
+                attributed[range].strikethroughStyle = .single
+                attributed[range].foregroundColor = Color(nsColor: palette.mutedText)
+            case .inlineCode:
+                attributed[range].font = .system(size: max(11.5, baseFontSize - 1.5), design: .monospaced)
+                attributed[range].foregroundColor = Color(nsColor: palette.inlineCodeText)
+                attributed[range].backgroundColor = Color(nsColor: palette.inlineCodeBackground)
+            case .link:
+                attributed[range].foregroundColor = Color(nsColor: palette.linkText)
+                attributed[range].underlineStyle = .single
+            case .quote:
+                attributed[range].foregroundColor = Color(nsColor: palette.quoteText)
+            case .muted:
+                attributed[range].foregroundColor = Color(nsColor: palette.mutedText)
+            case .taskChecked:
+                attributed[range].foregroundColor = Color(nsColor: palette.taskCheckedText)
+            case .taskUnchecked:
+                attributed[range].foregroundColor = Color(nsColor: palette.taskUncheckedText)
+            }
+        }
+
+        for (index, link) in block.links.enumerated() {
+            guard let range = attrRange(start: link.start, end: link.end),
+                  let url = URL(string: "\(linkScheme)://idx/\(index)") else { continue }
+            attributed[range].link = url
+            attributed[range].foregroundColor = Color(nsColor: palette.linkText)
+            attributed[range].underlineStyle = .single
+        }
+
+        return (attributed, block.links)
     }
 
     public nonisolated static func attributedString(
@@ -749,6 +930,7 @@ public struct RichTextParagraphView: NSViewRepresentable {
                 forceBold: parent.forceBold
             )
             textView.textStorage?.setAttributedString(attributed)
+            textView.invalidateHeightCache()
             textView.invalidateIntrinsicContentSize()
         }
 
@@ -1037,6 +1219,16 @@ public final class RichParagraphTextView: NSTextView {
 
     private var isClearingSelection = false
     private var isMeasuringHeight = false
+    private var contentGeneration: UInt64 = 0
+    private var cachedHeightMeasurement: (clampedWidth: CGFloat, generation: UInt64, height: CGFloat)?
+    internal private(set) var heightLayoutComputationCount: Int = 0
+    private nonisolated(unsafe) var storageEditingObserver: NSObjectProtocol?
+
+    deinit {
+        if let storageEditingObserver {
+            NotificationCenter.default.removeObserver(storageEditingObserver)
+        }
+    }
 
     static func makeReadOnly(
         textContainer: NSTextContainer,
@@ -1058,7 +1250,26 @@ public final class RichParagraphTextView: NSTextView {
         textView.isAutomaticDataDetectionEnabled = false
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.required, for: .vertical)
+        textView.installStorageObserver()
         return textView
+    }
+
+    private func installStorageObserver() {
+        guard storageEditingObserver == nil, let storage = textStorage else { return }
+        storageEditingObserver = NotificationCenter.default.addObserver(
+            forName: NSTextStorage.didProcessEditingNotification,
+            object: storage,
+            queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.invalidateHeightCache()
+            }
+        }
+    }
+
+    func invalidateHeightCache() {
+        contentGeneration &+= 1
+        cachedHeightMeasurement = nil
     }
 
     fileprivate func clearSelectionWithoutNotification() {
@@ -1162,24 +1373,34 @@ public final class RichParagraphTextView: NSTextView {
         let insetW = textContainerInset.width * 2
         let insetH = textContainerInset.height * 2
         let clamped = max(24, width - insetW)
-        let originalSize = container.containerSize
         let targetSize = NSSize(width: clamped, height: CGFloat.greatestFiniteMagnitude)
-        let needsResize = abs(originalSize.width - targetSize.width) > 0.25 || originalSize.height < 1_000_000
-        isMeasuringHeight = true
-        defer {
-            isMeasuringHeight = false
-            if needsResize {
-                container.containerSize = originalSize
+        let containerMatches = abs(container.containerSize.width - clamped) <= 0.25
+            && container.containerSize.height >= 1_000_000
+
+        if let cached = cachedHeightMeasurement,
+           cached.generation == contentGeneration,
+           abs(cached.clampedWidth - clamped) <= 0.25 {
+            if !containerMatches {
+                isMeasuringHeight = true
+                defer { isMeasuringHeight = false }
+                container.containerSize = targetSize
                 layoutManager.textContainerChangedGeometry(container)
             }
+            return cached.height
         }
-        if needsResize {
+
+        isMeasuringHeight = true
+        defer { isMeasuringHeight = false }
+        if !containerMatches {
             container.containerSize = targetSize
             layoutManager.textContainerChangedGeometry(container)
         }
         layoutManager.ensureLayout(for: container)
+        heightLayoutComputationCount += 1
         let used = layoutManager.usedRect(for: container)
-        return max(16, ceil(used.height + insetH))
+        let measured = max(16, ceil(used.height + insetH))
+        cachedHeightMeasurement = (clampedWidth: clamped, generation: contentGeneration, height: measured)
+        return measured
     }
 
     public override func setFrameSize(_ newSize: NSSize) {
@@ -1376,6 +1597,7 @@ private struct RichTextBlockRepresentable: NSViewRepresentable {
             )
             flattenedLinks = built.links
             textView.textStorage?.setAttributedString(built.attributedString)
+            textView.invalidateHeightCache()
             textView.invalidateIntrinsicContentSize()
         }
 

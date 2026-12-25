@@ -25,10 +25,18 @@ public struct MarkdownCacheKey: Hashable, Sendable {
         self.sourceUTF8Count = source.utf8.count
         self.mmd = mmd
         self.dark = dark
-        let clampedWidth = max(220.0, contentWidth.isFinite ? contentWidth : 480.0)
-        self.widthBucket = Int((clampedWidth / 12.0).rounded())
+        if mmd || Self.mayContainMermaid(source) {
+            let clampedWidth = max(220.0, contentWidth.isFinite ? contentWidth : 480.0)
+            self.widthBucket = Int((clampedWidth / 12.0).rounded())
+        } else {
+            self.widthBucket = 0
+        }
         self.compact = compact
         self.baseDir = baseDir ?? ""
+    }
+
+    public nonisolated static func mayContainMermaid(_ source: String) -> Bool {
+        source.range(of: "mermaid", options: .caseInsensitive) != nil
     }
 
     public nonisolated static func fnv1a64(_ text: String) -> UInt64 {
@@ -88,14 +96,17 @@ public final class MarkdownRenderPipeline: @unchecked Sendable {
 
     private let engineLock = NSLock()
     private var cachedEngine: (any MarkdownEngineHandleProtocol)?
-    private var engineInitAttempted = false
+    private let engineFactory: @Sendable () throws -> any MarkdownEngineHandleProtocol
     private let hotCache = MarkdownHotCache()
 
-    public init(engine: (any MarkdownEngineHandleProtocol)? = nil) {
-        if let engine {
-            self.cachedEngine = engine
-            self.engineInitAttempted = true
+    public init(
+        engine: (any MarkdownEngineHandleProtocol)? = nil,
+        engineFactory: @escaping @Sendable () throws -> any MarkdownEngineHandleProtocol = {
+            try MarkdownEngineHandle()
         }
+    ) {
+        self.cachedEngine = engine
+        self.engineFactory = engineFactory
     }
 
     public func cachedSync(
@@ -125,24 +136,19 @@ public final class MarkdownRenderPipeline: @unchecked Sendable {
         hotCache.clear()
     }
 
+    /// Serializes first-time engine creation across concurrent callers without permanently
+    /// locking out future retries when initialization fails transiently.
     private func resolveEngine() -> (any MarkdownEngineHandleProtocol)? {
         engineLock.lock()
-        if engineInitAttempted {
-            let existing = cachedEngine
-            engineLock.unlock()
+        defer { engineLock.unlock() }
+        if let existing = cachedEngine {
             return existing
         }
-        engineLock.unlock()
-
-        let created = try? MarkdownEngineHandle()
-        engineLock.lock()
-        if !engineInitAttempted {
-            cachedEngine = created
-            engineInitAttempted = true
+        guard let created = try? engineFactory() else {
+            return nil
         }
-        let result = cachedEngine
-        engineLock.unlock()
-        return result
+        cachedEngine = created
+        return created
     }
 
     public func prepare(
@@ -230,8 +236,36 @@ public struct MarkdownSurfaceView: View {
     let onCopiedCode: () -> Void
     var onOpenExternalURL: ((URL) -> Void)?
 
+    private struct SealedSnapshot {
+        let source: String
+        let mmd: Bool
+        let dark: Bool
+        let widthBucket: Int
+        let compact: Bool
+        let baseDir: String
+        let key: MarkdownCacheKey
+        let prepared: PreparedMarkdownInfo
+
+        func matches(
+            source: String,
+            mmd: Bool,
+            dark: Bool,
+            widthBucket: Int,
+            compact: Bool,
+            baseDir: String
+        ) -> Bool {
+            self.mmd == mmd
+                && self.dark == dark
+                && self.widthBucket == widthBucket
+                && self.compact == compact
+                && self.baseDir == baseDir
+                && self.source == source
+        }
+    }
+
     @State private var measuredWidth: CGFloat = 0
     @State private var prepared: PreparedMarkdownInfo?
+    @State private var sealedSnapshot: SealedSnapshot?
 
     public init(
         source: String,
@@ -259,6 +293,10 @@ public struct MarkdownSurfaceView: View {
         self.onOpenExternalURL = onOpenExternalURL
     }
 
+    private var widthDependent: Bool {
+        mmd || MarkdownCacheKey.mayContainMermaid(source)
+    }
+
     private var effectiveWidth: Double {
         if measuredWidth >= 180 {
             return Double(measuredWidth)
@@ -266,8 +304,33 @@ public struct MarkdownSurfaceView: View {
         return compact ? 640.0 : 340.0
     }
 
+    private var effectiveWidthBucket: Int {
+        guard widthDependent else { return 0 }
+        let clampedWidth = max(220.0, effectiveWidth.isFinite ? effectiveWidth : 480.0)
+        return Int((clampedWidth / 12.0).rounded())
+    }
+
+    private var matchedSealedSnapshot: SealedSnapshot? {
+        guard !isStreaming,
+              let sealedSnapshot,
+              sealedSnapshot.matches(
+                  source: source,
+                  mmd: mmd,
+                  dark: dark,
+                  widthBucket: effectiveWidthBucket,
+                  compact: compact,
+                  baseDir: baseDir ?? ""
+              ) else {
+            return nil
+        }
+        return sealedSnapshot
+    }
+
     private var requestKey: MarkdownCacheKey {
-        MarkdownCacheKey(
+        if let matched = matchedSealedSnapshot {
+            return matched.key
+        }
+        return MarkdownCacheKey(
             source: source,
             mmd: mmd,
             dark: dark,
@@ -284,14 +347,19 @@ public struct MarkdownSurfaceView: View {
     }
 
     public var body: some View {
-        let active = isStreaming ? nil : pipeline.cachedSync(
-            source: source,
-            mmd: mmd,
-            dark: dark,
-            contentWidth: effectiveWidth,
-            compact: compact,
-            baseDir: baseDir
-        ) ?? prepared
+        let matched = matchedSealedSnapshot
+        let active: PreparedMarkdownInfo? = {
+            if isStreaming { return nil }
+            if let matched { return matched.prepared }
+            return pipeline.cachedSync(
+                source: source,
+                mmd: mmd,
+                dark: dark,
+                contentWidth: effectiveWidth,
+                compact: compact,
+                baseDir: baseDir
+            ) ?? prepared
+        }()
 
         VStack(alignment: .leading, spacing: compact ? 10 : 14) {
             if let active {
@@ -319,13 +387,13 @@ public struct MarkdownSurfaceView: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { newWidth in
-            guard newWidth.isFinite, newWidth >= 180 else { return }
+            guard widthDependent, newWidth.isFinite, newWidth >= 180 else { return }
             if abs(newWidth - measuredWidth) >= 8 {
                 measuredWidth = newWidth
             }
         }
         .task(id: preparationKey) {
-            guard preparationKey != nil else { return }
+            guard let key = preparationKey else { return }
             if let cached = pipeline.cachedSync(
                 source: source,
                 mmd: mmd,
@@ -335,6 +403,16 @@ public struct MarkdownSurfaceView: View {
                 baseDir: baseDir
             ) {
                 prepared = cached
+                sealedSnapshot = SealedSnapshot(
+                    source: source,
+                    mmd: mmd,
+                    dark: dark,
+                    widthBucket: key.widthBucket,
+                    compact: compact,
+                    baseDir: baseDir ?? "",
+                    key: key,
+                    prepared: cached
+                )
                 return
             }
             let result = await pipeline.prepare(
@@ -347,6 +425,16 @@ public struct MarkdownSurfaceView: View {
             )
             guard !Task.isCancelled else { return }
             prepared = result
+            sealedSnapshot = SealedSnapshot(
+                source: source,
+                mmd: mmd,
+                dark: dark,
+                widthBucket: key.widthBucket,
+                compact: compact,
+                baseDir: baseDir ?? "",
+                key: key,
+                prepared: result
+            )
         }
     }
 
@@ -465,7 +553,11 @@ public struct MarkdownCalloutView: View {
     var onOpenExternalURL: ((URL) -> Void)?
 
     public var body: some View {
-        let accent = MarkdownVisualPalette.calloutAccent(for: kind, dark: dark)
+        let accent = MarkdownVisualPalette.calloutAccent(
+            for: kind,
+            dark: dark,
+            increasedContrast: increasedContrast
+        )
         let titleText = (customTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? customTitle!
             : MarkdownVisualPalette.calloutDefaultTitle(for: kind)
@@ -651,7 +743,7 @@ public struct MarkdownCodeBlockView: View {
 
             HorizontalPassthroughScrollView(showsIndicators: true, expandsWidth: true) {
                 Text(
-                    SyntaxHighlighterBridge.attributedCode(
+                    SyntaxHighlighterBridge.cachedAttributedCode(
                         code,
                         tokens: syntaxTokens,
                         dark: dark,
@@ -680,8 +772,106 @@ public struct MarkdownCodeBlockView: View {
     }
 }
 
-/// Horizontally scrollable GFM table supporting alignment, rich inline cells, and hairline dividers.
+private final class TableColumnWidthCache: @unchecked Sendable {
+    static let shared = TableColumnWidthCache()
+    private static let capacity = 64
+
+    struct Key: Hashable {
+        let contentHash: UInt64
+        let headerCount: Int
+        let sampledRowCount: Int
+        let alignmentCount: Int
+        let dark: Bool
+        let increasedContrast: Bool
+    }
+
+    private struct Entry {
+        let headers: [RichTextBlockInfo]
+        let sampledRows: [[RichTextBlockInfo]]
+        let alignments: [TableAlignmentInfo]
+        let widths: [CGFloat]
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+    private var lruOrder: [Key] = []
+
+    func lookup(
+        _ key: Key,
+        headers: [RichTextBlockInfo],
+        sampledRows: [[RichTextBlockInfo]],
+        alignments: [TableAlignmentInfo]
+    ) -> [CGFloat]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let hit = entries[key],
+              hit.alignments == alignments,
+              hit.headers == headers,
+              hit.sampledRows == sampledRows else {
+            return nil
+        }
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        return hit.widths
+    }
+
+    func store(
+        _ key: Key,
+        headers: [RichTextBlockInfo],
+        sampledRows: [[RichTextBlockInfo]],
+        alignments: [TableAlignmentInfo],
+        widths: [CGFloat]
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[key] = Entry(headers: headers, sampledRows: sampledRows, alignments: alignments, widths: widths)
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        while lruOrder.count > Self.capacity {
+            let evicted = lruOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+    }
+
+    nonisolated static func hashTable(
+        headers: [RichTextBlockInfo],
+        sampledRows: [[RichTextBlockInfo]],
+        alignments: [TableAlignmentInfo]
+    ) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        func mix(_ value: UInt64) {
+            hash ^= value
+            hash = hash &* 0x100000001b3
+        }
+        func mixBlock(_ block: RichTextBlockInfo) {
+            mix(MarkdownCacheKey.fnv1a64(block.text))
+            mix(UInt64(block.spans.count))
+            mix(UInt64(block.links.count))
+        }
+        for alignment in alignments {
+            switch alignment {
+            case .left: mix(1)
+            case .center: mix(2)
+            case .right: mix(3)
+            }
+        }
+        mix(UInt64(headers.count))
+        for cell in headers { mixBlock(cell) }
+        mix(UInt64(sampledRows.count))
+        for row in sampledRows {
+            mix(UInt64(row.count))
+            for cell in row { mixBlock(cell) }
+        }
+        return hash
+    }
+}
+
+/// Horizontally scrollable GFM table supporting alignment, rich inline cells, hairline dividers,
+/// cached column-width calculation, and virtualized lightweight rows for large tables (`> 50` rows).
 public struct MarkdownTableView: View {
+    public nonisolated static let virtualizedRowThreshold = 50
+    public nonisolated static let columnWidthSampleRowLimit = 80
+
     let alignments: [TableAlignmentInfo]
     let headers: [RichTextBlockInfo]
     let rows: [[RichTextBlockInfo]]
@@ -697,8 +887,8 @@ public struct MarkdownTableView: View {
         max(headers.count, rows.map(\.count).max() ?? 0)
     }
 
-    /// Deterministic per-column content widths: max single-line natural width across the column,
-    /// clamped to `[84, 320]`. All-empty columns resolve to `columnMinWidth`.
+    /// Deterministic per-column content widths: max single-line natural width across the header
+    /// and up to the first 80 rows, clamped to `[84, 320]` and cached by content + theme key.
     static func columnWidths(
         headers: [RichTextBlockInfo],
         rows: [[RichTextBlockInfo]],
@@ -706,8 +896,33 @@ public struct MarkdownTableView: View {
         dark: Bool,
         increasedContrast: Bool
     ) -> [CGFloat] {
-        let cols = max(headers.count, rows.map(\.count).max() ?? 0)
+        let sampledRows = rows.count > columnWidthSampleRowLimit
+            ? Array(rows.prefix(columnWidthSampleRowLimit))
+            : rows
+        let cols = max(headers.count, sampledRows.map(\.count).max() ?? 0)
         guard cols > 0 else { return [] }
+
+        let cacheKey = TableColumnWidthCache.Key(
+            contentHash: TableColumnWidthCache.hashTable(
+                headers: headers,
+                sampledRows: sampledRows,
+                alignments: alignments
+            ),
+            headerCount: headers.count,
+            sampledRowCount: sampledRows.count,
+            alignmentCount: alignments.count,
+            dark: dark,
+            increasedContrast: increasedContrast
+        )
+        if let cached = TableColumnWidthCache.shared.lookup(
+            cacheKey,
+            headers: headers,
+            sampledRows: sampledRows,
+            alignments: alignments
+        ) {
+            return cached
+        }
+
         var widths = Array(repeating: CGFloat(0), count: cols)
 
         func accumulate(_ cell: RichTextBlockInfo, column: Int, isHeader: Bool) {
@@ -734,12 +949,20 @@ public struct MarkdownTableView: View {
         for column in 0..<cols where column < headers.count {
             accumulate(headers[column], column: column, isHeader: true)
         }
-        for row in rows {
+        for row in sampledRows {
             for column in 0..<min(cols, row.count) {
                 accumulate(row[column], column: column, isHeader: false)
             }
         }
-        return widths.map { min(max($0, columnMinWidth), columnMaxWidth) }
+        let resolved = widths.map { min(max($0, columnMinWidth), columnMaxWidth) }
+        TableColumnWidthCache.shared.store(
+            cacheKey,
+            headers: headers,
+            sampledRows: sampledRows,
+            alignments: alignments,
+            widths: resolved
+        )
+        return resolved
     }
 
     public var body: some View {
@@ -757,46 +980,21 @@ public struct MarkdownTableView: View {
 
         if cols > 0 {
             HorizontalPassthroughScrollView(showsIndicators: true, expandsWidth: false) {
-                Grid(horizontalSpacing: 0, verticalSpacing: 0) {
-                    if !headers.isEmpty {
-                        GridRow {
-                            ForEach(0..<cols, id: \.self) { col in
-                                let cell = col < headers.count
-                                    ? headers[col]
-                                    : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
-                                tableCellView(
-                                    cell,
-                                    column: col,
-                                    width: colWidths[col],
-                                    isHeader: true
-                                )
-                            }
-                        }
-                        .background(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
-                    }
-
-                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                        GridRow {
-                            ForEach(0..<cols, id: \.self) { col in
-                                let cell = col < row.count
-                                    ? row[col]
-                                    : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
-                                tableCellView(
-                                    cell,
-                                    column: col,
-                                    width: colWidths[col],
-                                    isHeader: false
-                                )
-                            }
-                        }
-                        .background(
-                            rowIdx % 2 == 1
-                                ? ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast).opacity(0.45)
-                                : .clear
+                Group {
+                    if rows.count > Self.virtualizedRowThreshold {
+                        virtualizedTableContent(
+                            cols: cols,
+                            colWidths: colWidths,
+                            hairline: hairline,
+                            divider: divider
                         )
-                        .overlay(alignment: .top) {
-                            Rectangle().fill(divider).frame(height: hairline)
-                        }
+                    } else {
+                        compactGridTableContent(
+                            cols: cols,
+                            colWidths: colWidths,
+                            hairline: hairline,
+                            divider: divider
+                        )
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
@@ -813,6 +1011,182 @@ public struct MarkdownTableView: View {
                 )
             }
         }
+    }
+
+    private func compactGridTableContent(
+        cols: Int,
+        colWidths: [CGFloat],
+        hairline: CGFloat,
+        divider: Color
+    ) -> some View {
+        Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+            if !headers.isEmpty {
+                GridRow {
+                    ForEach(0..<cols, id: \.self) { col in
+                        let cell = col < headers.count
+                            ? headers[col]
+                            : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
+                        tableCellView(
+                            cell,
+                            column: col,
+                            width: colWidths[col],
+                            isHeader: true
+                        )
+                    }
+                }
+                .background(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
+            }
+
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                GridRow {
+                    ForEach(0..<cols, id: \.self) { col in
+                        let cell = col < row.count
+                            ? row[col]
+                            : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
+                        tableCellView(
+                            cell,
+                            column: col,
+                            width: colWidths[col],
+                            isHeader: false
+                        )
+                    }
+                }
+                .background(
+                    rowIdx % 2 == 1
+                        ? ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast).opacity(0.45)
+                        : .clear
+                )
+                .overlay(alignment: .top) {
+                    Rectangle().fill(divider).frame(height: hairline)
+                }
+            }
+        }
+    }
+
+    private func virtualizedTableContent(
+        cols: Int,
+        colWidths: [CGFloat],
+        hairline: CGFloat,
+        divider: Color
+    ) -> some View {
+        let totalWidth = colWidths.reduce(CGFloat(0)) { $0 + $1 + Self.cellHorizontalPadding * 2 }
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            if !headers.isEmpty {
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<cols, id: \.self) { col in
+                        let cell = col < headers.count
+                            ? headers[col]
+                            : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
+                        lightweightTableCellView(
+                            cell,
+                            column: col,
+                            width: colWidths[col],
+                            isHeader: true
+                        )
+                    }
+                }
+                .frame(width: totalWidth, alignment: .leading)
+                .background(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
+            }
+
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<cols, id: \.self) { col in
+                        let cell = col < row.count
+                            ? row[col]
+                            : RichTextBlockInfo(text: "", spans: [], links: [], paragraphs: [])
+                        lightweightTableCellView(
+                            cell,
+                            column: col,
+                            width: colWidths[col],
+                            isHeader: false
+                        )
+                    }
+                }
+                .frame(width: totalWidth, alignment: .leading)
+                .background(
+                    rowIdx % 2 == 1
+                        ? ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast).opacity(0.45)
+                        : .clear
+                )
+                .overlay(alignment: .top) {
+                    Rectangle().fill(divider).frame(height: hairline)
+                }
+            }
+        }
+        .frame(width: totalWidth, alignment: .leading)
+    }
+
+    private func lightweightTableCellView(
+        _ cell: RichTextBlockInfo,
+        column: Int,
+        width: CGFloat,
+        isHeader: Bool
+    ) -> some View {
+        let align = column < alignments.count ? alignments[column] : .left
+        let frameAlignment: Alignment = {
+            switch align {
+            case .left: return .leading
+            case .center: return .center
+            case .right: return .trailing
+            }
+        }()
+        let textAlignment: TextAlignment = {
+            switch align {
+            case .left: return .leading
+            case .center: return .center
+            case .right: return .trailing
+            }
+        }()
+
+        return Group {
+            if cell.text.isEmpty {
+                Color.clear
+                    .frame(width: width, height: 18, alignment: frameAlignment)
+            } else {
+                let built = RichTextAttributedBuilder.swiftUIAttributedString(
+                    for: cell,
+                    compact: true,
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    forceBold: isHeader
+                )
+                Text(built.attributedString)
+                    .multilineTextAlignment(textAlignment)
+                    .lineSpacing(3.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(width: width, alignment: frameAlignment)
+                    .environment(\.openURL, OpenURLAction { url in
+                        if url.scheme == RichTextAttributedBuilder.linkScheme,
+                           let index = Int(url.lastPathComponent),
+                           index >= 0, index < built.links.count {
+                            switch RichTextAttributedBuilder.resolveClickAction(for: built.links[index]) {
+                            case let .externalURL(external):
+                                if let onOpenExternalURL {
+                                    onOpenExternalURL(external)
+                                } else {
+                                    NSWorkspace.shared.open(external)
+                                }
+                            case let .localDestination(destination):
+                                onOpenLink(destination)
+                            }
+                            return .handled
+                        }
+                        if let external = RichTextAttributedBuilder.validatedExternalURL(url.absoluteString) {
+                            if let onOpenExternalURL {
+                                onOpenExternalURL(external)
+                            } else {
+                                NSWorkspace.shared.open(external)
+                            }
+                            return .handled
+                        }
+                        return .systemAction
+                    })
+            }
+        }
+        .padding(.horizontal, Self.cellHorizontalPadding)
+        .padding(.vertical, isHeader ? 7 : 6)
     }
 
     private func tableVerticalBoundaries(
