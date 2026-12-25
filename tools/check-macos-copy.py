@@ -38,14 +38,40 @@ ASCII_TERM_RE = re.compile(r"^[A-Za-z0-9_.+-]+(?: [A-Za-z0-9_.+-]+)*$")
 CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 FILE_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}(?::\d+)?\b")
+ALPHA_OR_CJK_RE = re.compile(r"[A-Za-z\u3400-\u9fff]")
 
-L10N_CALL_RE = re.compile(r'L10n\.(?:string|format)\(\s*"([^"]+)"')
-UI_CONTROL_LITERAL_START_RE = re.compile(
-    r'(?:\b(?:Text|Button|Label|Section|Menu|CommandMenu|TextField|Picker|LabeledContent|Toggle|DisclosureGroup)\(\s*(?:verbatim:\s*)?'
-    r'|\.(?:help|accessibilityLabel)\(\s*'
-    r'|\.addButton\(\s*withTitle:\s*'
-    r'|\.(?:messageText|informativeText)\s*=\s*)"'
+EN_FORBIDDEN_INTERNAL_TERMS = ("diff", "hunk", "argv", "buffer", "IDE", "worktree")
+EN_FORBIDDEN_INTERNAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_/-])(?:diff|hunk|argv|buffer|IDE|worktree)(?![A-Za-z0-9_/-])",
+    re.IGNORECASE,
 )
+
+L10N_CALL_START_RE = re.compile(r"\bL10n\.(?:string|format)\(\s*")
+UI_SINK_PREFIX_PATTERN = (
+    r"(?:\b(?:Text|Button|Label|Section|Menu|CommandMenu|TextField|Picker|LabeledContent|Toggle|DisclosureGroup)\(\s*(?:verbatim:\s*)?"
+    r"|\bNSMenuItem\(\s*title:\s*"
+    r"|\bNSMenu\(\s*title:\s*"
+    r"|\bNSButton\(\s*title:\s*"
+    r"|\bNSTextField\(\s*labelWithString:\s*"
+    r"|\.(?:help|accessibilityLabel|setAccessibilityLabel)\(\s*"
+    r"|\.addButton\(\s*withTitle:\s*"
+    r"|\.(?:messageText|informativeText|label|paletteLabel|toolTip|title|prompt)\s*=\s*)"
+)
+UI_CONTROL_LITERAL_START_RE = re.compile(UI_SINK_PREFIX_PATTERN + r'(?="""|")')
+UI_CONTROL_IDENT_START_RE = re.compile(
+    UI_SINK_PREFIX_PATTERN + r"([A-Za-z_][A-Za-z0-9_]*)(?=\s*[,)\n;]|$)"
+)
+LOCAL_VAR_DECL_RE = re.compile(
+    r"(?m)^[ \t]*(?:let|var)[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*:[ \t]*[^=\n{]+)?[ \t]*=[ \t]*(.+)$"
+)
+LOCAL_VAR_ASSIGN_RE = re.compile(
+    r"(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([^=\n].*)$"
+)
+FUNC_START_RE = re.compile(
+    r"\b(?:func|init|deinit)\b|\b(?:var|let)\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*[^=\n]+\{"
+)
+TRIPLE_LITERAL_RE = re.compile(r'"""(.*?)"""', re.DOTALL)
+
 DISALLOWED_EN_UNIT_RE = re.compile(r"\b(?:KiB|MiB|GiB|TiB)\b")
 DISALLOWED_ZH_UNITS = ("KiB", "MiB", "GiB", "TiB", "磅", "ＫＢ", "ＭＢ")
 
@@ -64,34 +90,37 @@ def matches_single_point_suffix(key: str, suffixes: list[str]) -> bool:
 
 
 def extract_swift_string_literal(src: str, quote_pos: int) -> tuple[str, str, int] | None:
-    """Parse a Swift single-line string literal starting at `quote_pos`.
+    """Parse a Swift single-line or triple-quoted multiline string literal starting at `quote_pos`.
 
     Returns `(raw_contents, static_text_without_interpolations, end_index_after_quote)`,
-    or `None` if the literal is multiline or unterminated on the line.
+    or `None` if unterminated.
     """
     n = len(src)
     if quote_pos >= n or src[quote_pos] != '"':
         return None
-    if src.startswith('"""', quote_pos):
-        return None
 
-    i = quote_pos + 1
+    is_multiline = src.startswith('"""', quote_pos)
+    delim = '"""' if is_multiline else '"'
+    i = quote_pos + len(delim)
     static_parts: list[str] = []
+
     while i < n:
+        if is_multiline and src.startswith('"""', i):
+            return src[quote_pos + 3 : i], "".join(static_parts), i + 3
         ch = src[i]
-        if ch == "\n":
-            return None
-        if ch == '"':
-            return src[quote_pos + 1 : i], "".join(static_parts), i + 1
+        if not is_multiline:
+            if ch == "\n":
+                return None
+            if ch == '"':
+                return src[quote_pos + 1 : i], "".join(static_parts), i + 1
         if ch == "\\" and i + 1 < n:
             nxt = src[i + 1]
             if nxt == "(":
-                # Skip balanced Swift string interpolation `\( ... )`.
                 i += 2
                 depth = 1
                 while i < n and depth > 0:
                     c = src[i]
-                    if c == "\n":
+                    if not is_multiline and c == "\n":
                         return None
                     if c == '"':
                         nested = extract_swift_string_literal(src, i)
@@ -106,7 +135,6 @@ def extract_swift_string_literal(src: str, quote_pos: int) -> tuple[str, str, in
                     i += 1
                 static_parts.append(" ")
                 continue
-            # Regular escape sequence (`\n`, `\t`, `\"`, `\\`, `\u{...}`).
             if nxt in ("n", "r", "t", "0"):
                 static_parts.append(" ")
                 i += 2
@@ -123,6 +151,139 @@ def extract_swift_string_literal(src: str, quote_pos: int) -> tuple[str, str, in
         static_parts.append(ch)
         i += 1
     return None
+
+
+def find_balanced_close_paren(src: str, open_paren_pos: int) -> int | None:
+    n = len(src)
+    depth = 0
+    i = open_paren_pos
+    while i < n:
+        ch = src[i]
+        if ch == '"':
+            parsed = extract_swift_string_literal(src, i)
+            if parsed is None:
+                return None
+            i = parsed[2]
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def split_top_level_ternary(expr: str) -> tuple[str, str] | None:
+    """If `expr` is a top-level ternary `cond ? thenExpr : elseExpr`, return `(thenExpr, elseExpr)`."""
+    n = len(expr)
+    paren = 0
+    bracket = 0
+    brace = 0
+    question_pos: int | None = None
+    ternary_depth = 0
+    i = 0
+    while i < n:
+        ch = expr[i]
+        if ch == '"':
+            parsed = extract_swift_string_literal(expr, i)
+            if parsed is None:
+                return None
+            i = parsed[2]
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif paren == 0 and bracket == 0 and brace == 0:
+            if ch == "?":
+                # Ignore optional chaining (`foo?.bar`) and nil-coalescing (`a ?? b`).
+                prev_ch = expr[i - 1] if i > 0 else " "
+                next_ch = expr[i + 1] if i + 1 < n else " "
+                if next_ch == "?" or prev_ch == "?":
+                    i += 1
+                    continue
+                if prev_ch.isspace() and next_ch.isspace():
+                    if question_pos is None:
+                        question_pos = i
+                    else:
+                        ternary_depth += 1
+            elif ch == ":" and question_pos is not None:
+                if ternary_depth == 0:
+                    return expr[question_pos + 1 : i].strip(), expr[i + 1 :].strip()
+                ternary_depth -= 1
+        i += 1
+    return None
+
+
+def extract_key_literals_from_expr(expr: str) -> set[str]:
+    text = expr.strip()
+    while text.startswith("(") and text.endswith(")"):
+        close = find_balanced_close_paren(text, 0)
+        if close == len(text) - 1:
+            text = text[1:-1].strip()
+        else:
+            break
+
+    ternary = split_top_level_ternary(text)
+    if ternary is not None:
+        return extract_key_literals_from_expr(ternary[0]) | extract_key_literals_from_expr(ternary[1])
+
+    parsed = extract_swift_string_literal(text, 0)
+    if parsed is not None and parsed[2] == len(text) and not text.startswith('"""'):
+        return {parsed[0]}
+    return set()
+
+
+def extract_l10n_keys(stripped: str) -> set[str]:
+    keys: set[str] = set()
+    for match in L10N_CALL_START_RE.finditer(stripped):
+        open_paren = stripped.find("(", match.start())
+        if open_paren == -1:
+            continue
+        # Scan the first argument up to the top-level comma or closing paren.
+        n = len(stripped)
+        paren = 0
+        bracket = 0
+        brace = 0
+        i = open_paren + 1
+        while i < n:
+            ch = stripped[i]
+            if ch == '"':
+                parsed = extract_swift_string_literal(stripped, i)
+                if parsed is None:
+                    break
+                i = parsed[2]
+                continue
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                if paren == 0 and bracket == 0 and brace == 0:
+                    break
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{":
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif ch == "," and paren == 0 and bracket == 0 and brace == 0:
+                break
+            i += 1
+        first_arg = stripped[open_paren + 1 : i].strip()
+        keys.update(extract_key_literals_from_expr(first_arg))
+    return keys
 
 
 def extract_placeholders(text: str) -> list[tuple[int, str]]:
@@ -166,9 +327,12 @@ def check_entry_rules(
         key.startswith(prefix) or key.startswith(prefix.lower())
         for prefix in glossary.get("diagnostic_scope_prefixes", [])
     )
+    key_allowlists = glossary.get("key_allowlists", {})
+    single_point_allowlist = glossary.get("single_point_allowlist", {})
 
-    # 1. Glossary & forbidden terms
+    # 1. Glossary, forbidden terms (zh + en internal terms), and platform exceptions
     prose_zh = strip_code_and_placeholders(zh)
+    prose_en = strip_code_and_placeholders(en)
     for term in glossary.get("forbidden", []):
         if term_matches(term, prose_zh):
             violations.append(("glossary_and_forbidden", f"forbidden term '{term}' in '{zh}'"))
@@ -184,22 +348,46 @@ def check_entry_rules(
                 violations.append(
                     ("glossary_and_forbidden", f"diagnostic term '{diag_term}' outside diagnostic scope")
                 )
+        if key not in key_allowlists:
+            en_forbidden = EN_FORBIDDEN_INTERNAL_RE.search(prose_en)
+            if en_forbidden:
+                violations.append(
+                    (
+                        "glossary_and_forbidden",
+                        f"forbidden internal term '{en_forbidden.group(0)}' in en '{en}'",
+                    )
+                )
 
-    # 2. Single-point labels
+    for exc_term in glossary.get("platform_exceptions", {}).get("linux", []):
+        if exc_term == "确认":
+            if prose_zh.strip() == "确认":
+                violations.append(
+                    ("glossary_and_forbidden", f"linux platform exception standalone button term '{exc_term}' in '{zh}'")
+                )
+        elif exc_term in prose_zh:
+            violations.append(
+                ("glossary_and_forbidden", f"linux platform exception term '{exc_term}' in '{zh}'")
+            )
+
+    # 2. Single-point labels (zh + en compound slash)
     suffixes = glossary.get("single_point_key_suffixes", [])
     named_label = matches_single_point_suffix(key, suffixes) or key.startswith(
         ("menu.", "sidebar.tier.", "action.", "status.", "role.")
     )
     short_label = len(zh) <= 16 and not any(ch in zh for ch in ("。", "？", "！", "，", "；", "\n"))
-    if named_label or short_label:
-        for pat in glossary.get("single_point_label_patterns", []):
-            if pat in prose_zh:
-                violations.append(
-                    ("single_point_labels", f"compound pattern '{pat}' in label '{zh}'")
-                )
+    if key not in single_point_allowlist:
+        if named_label or short_label:
+            for pat in glossary.get("single_point_label_patterns", []):
+                if pat in prose_zh:
+                    violations.append(
+                        ("single_point_labels", f"compound pattern '{pat}' in label '{zh}'")
+                    )
+        if named_label and " / " in prose_en:
+            violations.append(
+                ("single_point_labels", f"compound pattern ' / ' in en label '{en}'")
+            )
 
-    # 3. Punctuation, spacing, units, placeholders (zh-Hans and en)
-    prose_en = strip_code_and_placeholders(en)
+    # 3. Punctuation, spacing, units, placeholders, and zh/en period symmetry
     if "“" in zh or "”" in zh:
         violations.append(("punctuation_units_placeholders", f"curly Chinese quotes in '{zh}'"))
     if ELLIPSIS_BAD_RE.search(prose_zh):
@@ -215,11 +403,26 @@ def check_entry_rules(
             ("punctuation_units_placeholders", f"disallowed unit '{en_unit_match.group(0)}' in en '{en}'")
         )
 
+    en_trimmed = en.rstrip()
+    zh_trimmed = zh.rstrip()
+    en_ends_period = en_trimmed.endswith(".") and not en_trimmed.endswith("...")
+    zh_ends_period = zh_trimmed.endswith("。")
+    en_is_sentence = en_ends_period and bool(re.search(r"\s", prose_en.strip()))
+    zh_is_sentence = zh_ends_period and len(prose_zh.strip()) >= 4
+
     short_phrase = len(zh) <= 16 and not any(ch in zh.rstrip("。") for ch in ("。", "？", "！"))
-    if (named_label or short_phrase) and zh.endswith("。"):
+    if (named_label or (short_phrase and not en_is_sentence)) and zh.endswith("。"):
         violations.append(("punctuation_units_placeholders", f"trailing period on short label/empty state '{zh}'"))
 
-    # Check CJK-ASCII spacing on non-code prose (skipping placeholders like %lld where space is expected around it)
+    if en_is_sentence and not zh_ends_period:
+        violations.append(
+            ("punctuation_units_placeholders", f"trailing period mismatch en='{en}' vs zh-Hans='{zh}'")
+        )
+    elif zh_is_sentence and not en_ends_period:
+        violations.append(
+            ("punctuation_units_placeholders", f"trailing period mismatch en='{en}' vs zh-Hans='{zh}'")
+        )
+
     spacing_target = CODE_FENCE_RE.sub("", zh)
     spacing_target = INLINE_CODE_RE.sub("", spacing_target)
     spacing_target = PLACEHOLDER_RE.sub("0", spacing_target)
@@ -305,9 +508,6 @@ def strip_swift_comments(text: str) -> str:
 def strip_swift_debug_blocks(text: str) -> str:
     """Strip `#if DEBUG ... #endif` branches while keeping `#else` / `#if !DEBUG`
     production branches and preserving exact line numbers."""
-    # Stack entries track [kind, active_for_release]:
-    # - kind: "debug" (#if DEBUG), "not_debug" (#if !DEBUG), or "other"
-    # - active_for_release: whether lines in the current branch compile in Release
     stack: list[list[Any]] = []
     out_lines: list[str] = []
     in_multiline_string = False
@@ -363,17 +563,126 @@ def strip_swift_debug_blocks(text: str) -> str:
                 out_lines.append(nl)
                 continue
 
-        # Update multiline string state when line is active (or conservatively toggle on """ count)
-        triple_quotes = raw_line.count('"""')
-        if triple_quotes % 2 == 1:
+        if raw_line.count('"""') % 2 == 1:
             in_multiline_string = not in_multiline_string
 
-        if release_active():
-            out_lines.append(raw_line)
-        else:
-            out_lines.append(nl)
+        out_lines.append(raw_line if release_active() else nl)
 
     return "".join(out_lines)
+
+
+def _find_matching_brace(src: str, open_pos: int) -> int | None:
+    n = len(src)
+    depth = 0
+    i = open_pos
+    while i < n:
+        ch = src[i]
+        if ch == '"':
+            parsed = extract_swift_string_literal(src, i)
+            if parsed is None:
+                return None
+            i = parsed[2]
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _extract_tainted_string_literal(rhs: str) -> str | None:
+    """Return a hardcoded literal containing letters/CJK if `rhs` directly produces one."""
+    text = rhs.strip()
+    if re.search(r"\bL10n\.(?:string|format)\(", text):
+        return None
+    if text.startswith(('"""', '"')):
+        parsed = extract_swift_string_literal(text, 0)
+        if parsed and ALPHA_OR_CJK_RE.search(parsed[1]):
+            return parsed[0]
+        return None
+    ternary = split_top_level_ternary(text)
+    if ternary is not None:
+        return _extract_tainted_string_literal(ternary[0]) or _extract_tainted_string_literal(ternary[1])
+    return None
+
+
+def _scan_indirect_ui_literals(rel: str, stripped: str) -> list[str]:
+    """Detect local variables assigned hardcoded literals and passed directly to UI sinks."""
+    violations: list[str] = []
+    # Analyze function / computed-property bodies independently (falling back to whole text for snippets).
+    scopes: list[tuple[int, str]] = []
+    for m in FUNC_START_RE.finditer(stripped):
+        open_brace = stripped.find("{", m.start())
+        if open_brace == -1:
+            continue
+        close_brace = _find_matching_brace(stripped, open_brace)
+        if close_brace is None:
+            continue
+        scopes.append((open_brace + 1, stripped[open_brace + 1 : close_brace]))
+    if not scopes:
+        scopes.append((0, stripped))
+
+    for base_offset, body in scopes:
+        tainted: dict[str, str] = {}
+
+        # Collect single-line declarations/assignments and immediately-invoked string closures.
+        events: list[tuple[int, str, str, str]] = []
+        for m in LOCAL_VAR_DECL_RE.finditer(body):
+            events.append((m.start(), "decl", m.group(1), m.group(2)))
+        for m in LOCAL_VAR_ASSIGN_RE.finditer(body):
+            if m.group(1) not in ("let", "var", "return", "guard", "if", "case"):
+                events.append((m.start(), "assign", m.group(1), m.group(2)))
+        events.sort(key=lambda item: item[0])
+
+        closure_decl_re = re.compile(
+            r"\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=\n{]+)?\s*=\s*\{"
+        )
+        closure_literals: dict[str, tuple[int, str]] = {}
+        for cm in closure_decl_re.finditer(body):
+            open_brace = cm.end() - 1
+            close_brace = _find_matching_brace(body, open_brace)
+            if close_brace is None:
+                continue
+            inner = body[open_brace + 1 : close_brace]
+            for rm in re.finditer(r'(?m)^[ \t]*return[ \t]+(.+)$', inner):
+                lit = _extract_tainted_string_literal(rm.group(1))
+                if lit is not None:
+                    closure_literals[cm.group(1)] = (cm.start(), lit)
+                    break
+
+        sink_positions = [
+            (sm.start(), sm.group(1))
+            for sm in UI_CONTROL_IDENT_START_RE.finditer(body)
+        ]
+
+        assign_cursor = 0
+        # Merge closure literal assignments into timeline.
+        for var_name, (pos, lit) in closure_literals.items():
+            events.append((pos, "closure", var_name, lit))
+        events.sort(key=lambda item: item[0])
+
+        for sink_pos, ident in sink_positions:
+            while assign_cursor < len(events) and events[assign_cursor][0] < sink_pos:
+                _, kind, var_name, payload = events[assign_cursor]
+                assign_cursor += 1
+                if kind == "closure":
+                    tainted[var_name] = payload
+                else:
+                    lit = _extract_tainted_string_literal(payload)
+                    if lit is not None:
+                        tainted[var_name] = lit
+                    elif kind == "decl" or not payload.strip().startswith("{"):
+                        tainted.pop(var_name, None)
+            if ident in tainted:
+                abs_pos = base_offset + sink_pos
+                line_no = stripped.count("\n", 0, abs_pos) + 1
+                violations.append(
+                    f"{rel}:{line_no}: indirect hardcoded UI literal via '{ident}' = '{tainted[ident]}'"
+                )
+    return violations
 
 
 def scan_swift_source_text(rel: str, text: str) -> tuple[set[str], list[str]]:
@@ -381,11 +690,18 @@ def scan_swift_source_text(rel: str, text: str) -> tuple[set[str], list[str]]:
     hardcoded_violations: list[str] = []
 
     stripped = strip_swift_debug_blocks(strip_swift_comments(text))
-    for match in L10N_CALL_RE.finditer(stripped):
-        used_keys.add(match.group(1))
+    used_keys.update(extract_l10n_keys(stripped))
+
+    # Reject any Chinese characters inside single-line or multiline non-comment Swift literals.
+    for triple_match in TRIPLE_LITERAL_RE.finditer(stripped):
+        body = triple_match.group(1)
+        if CJK_RANGE_RE.search(body):
+            line_no = stripped.count("\n", 0, triple_match.start()) + 1
+            hardcoded_violations.append(
+                f"{rel}:{line_no}: hardcoded multiline Chinese string literal"
+            )
 
     for line_no, line in enumerate(stripped.splitlines(), 1):
-        # Reject any Chinese characters inside non-comment Swift source literals.
         for str_match in re.finditer(r'"((?:[^"\\]|\\.)*)"', line):
             literal = str_match.group(1)
             if CJK_RANGE_RE.search(literal):
@@ -393,20 +709,20 @@ def scan_swift_source_text(rel: str, text: str) -> tuple[set[str], list[str]]:
                     f"{rel}:{line_no}: hardcoded Chinese string literal '{literal}'"
                 )
 
-    # Reject hardcoded UI literals in visible controls, including multiline calls and interpolations.
+    # Reject hardcoded UI literals in visible SwiftUI/AppKit controls, including multiline literals.
     for ui_match in UI_CONTROL_LITERAL_START_RE.finditer(stripped):
-        quote_pos = ui_match.end() - 1
+        quote_pos = ui_match.end()
         parsed = extract_swift_string_literal(stripped, quote_pos)
         if parsed is None:
             continue
         raw_literal, static_text, _ = parsed
-        # Ignore punctuation-only symbols / interpolation-only formatting such as "·" or "\(a) · \(b)".
-        if re.search(r"[A-Za-z\u3400-\u9fff]", static_text):
+        if ALPHA_OR_CJK_RE.search(static_text):
             line_no = stripped.count("\n", 0, quote_pos) + 1
             hardcoded_violations.append(
-                f"{rel}:{line_no}: hardcoded UI literal '{raw_literal}'"
+                f"{rel}:{line_no}: hardcoded UI literal '{raw_literal.strip()}'"
             )
 
+    hardcoded_violations.extend(_scan_indirect_ui_literals(rel, stripped))
     return used_keys, hardcoded_violations
 
 
@@ -433,8 +749,17 @@ def run_negative_regression_tests(glossary: dict[str, Any]) -> tuple[list[str], 
         ("glossary_and_forbidden", "sample.btn", "Save", "一键保存"),
         ("glossary_and_forbidden", "sample.label", "Workspace", "工作空间"),
         ("glossary_and_forbidden", "sample.info", "Info", "GTK4"),
+        ("glossary_and_forbidden", "sample.trash", "Move to Trash", "移到回收站"),
+        ("glossary_and_forbidden", "sample.confirm", "Confirm", "确认"),
+        ("glossary_and_forbidden", "error.sample", "The target worktree is dirty.", "目标目录有改动。"),
+        ("glossary_and_forbidden", "error.sample", "Invalid buffer state.", "状态无效。"),
+        ("glossary_and_forbidden", "error.sample", "No diff available.", "暂无结果。"),
+        ("glossary_and_forbidden", "error.sample", "Open in IDE.", "在编辑器打开。"),
+        ("glossary_and_forbidden", "error.sample", "Invalid argv passed.", "参数无效。"),
+        ("glossary_and_forbidden", "error.sample", "Failed to apply hunk.", "应用失败。"),
         ("single_point_labels", "sample.title", "Settings", "设置与统计"),
         ("single_point_labels", "sample.label", "A / B", "模型 / 思考"),
+        ("single_point_labels", "sample.title", "Model / Thought", "模型"),
         ("single_point_labels", "settings.panel.title", "Workspace Configuration", "配置当前工作区的全局运行规则与独立策略"),
         ("single_point_labels", "form.submit.button", "Apply Changes", "保存全部自定义参数和本机扫描结果"),
         ("single_point_labels", "nav.section.label", "Overview", "查看工作区全部会话及任务汇总信息"),
@@ -446,6 +771,8 @@ def run_negative_regression_tests(glossary: dict[str, Any]) -> tuple[list[str], 
         ("punctuation_units_placeholders", "sample.empty", "Empty", "此文件夹为空。"),
         ("punctuation_units_placeholders", "sample.msg", "Model GPT", "模型  GPT"),
         ("punctuation_units_placeholders", "sample.fmt", "Line %lld", "第 %@ 行"),
+        ("punctuation_units_placeholders", "sample.period", "Saved successfully.", "保存成功"),
+        ("punctuation_units_placeholders", "sample.period", "Saved successfully", "保存成功。"),
         ("layout_and_shortcuts", "sample.msg", "Open", "请从右上角选择文件。"),
         ("layout_and_shortcuts", "menu.save", "Save (Cmd+S)", "保存（Cmd+S）"),
     ]
@@ -455,10 +782,13 @@ def run_negative_regression_tests(glossary: dict[str, Any]) -> tuple[list[str], 
         if not any(cat == expected_cat for cat, _ in hits):
             failures.append(f"negative case failed to trigger {expected_cat}: {key}='{en}'/'{zh}'")
 
-    # Positive entry cases: diagnostic escape-hatch & clean en ellipsis/units
     positive_entry_cases = [
         ("DiagVersion", "GTK4", "GTK4"),
+        ("DiagDetail", "Check buffer and worktree", "检查状态"),
         ("sample.progress", "Loading… (2 MB max)", "正在加载…（上限 2 MB）"),
+        ("sample.pending", "Awaiting confirmation", "等待确认"),
+        ("sample.abbr", "Est.", "估算"),
+        ("sample.sent", "Configuration saved.", "配置已保存。"),
     ]
     for key, en, zh in positive_entry_cases:
         total_cases += 1
@@ -466,7 +796,6 @@ def run_negative_regression_tests(glossary: dict[str, Any]) -> tuple[list[str], 
         if hits:
             failures.append(f"positive entry case unexpectedly failed ({key}): {hits}")
 
-    # Negative Swift source scanning cases (including interpolated UI literals)
     negative_swift_cases = [
         ('Text("Count: \\(count)")', "interpolated English prefix in Text"),
         ('Button("Delete \\(item.name)") { }', "interpolated English prefix in Button"),
@@ -476,6 +805,19 @@ def run_negative_regression_tests(glossary: dict[str, Any]) -> tuple[list[str], 
         ('view.help("Show \\(count) items")', "interpolated English in .help"),
         ('alert.informativeText = "Failed: \\(reason)"', "interpolated English in informativeText"),
         ('Text(\n    "Pending: \\(count)"\n)', "multiline interpolated English in Text"),
+        ('NSMenuItem(title: "Reload", action: nil, keyEquivalent: "")', "NSMenuItem hardcoded title"),
+        ('NSMenu(title: "Workspace")', "NSMenu hardcoded title"),
+        ('NSButton(title: "Retry", target: nil, action: nil)', "NSButton hardcoded title"),
+        ('NSTextField(labelWithString: "Status")', "NSTextField hardcoded label"),
+        ('item.label = "Inspector"', "NSToolbarItem .label assignment"),
+        ('item.paletteLabel = "Toggle Sidebar"', "NSToolbarItem .paletteLabel assignment"),
+        ('item.toolTip = "Open files"', "NSToolbarItem .toolTip assignment"),
+        ('panel.title = "Choose Folder"', "NSOpenPanel .title assignment"),
+        ('panel.prompt = "Select"', "NSOpenPanel .prompt assignment"),
+        ('button.setAccessibilityLabel("Close panel")', "AppKit setAccessibilityLabel literal"),
+        ('Text("""\nLine one\nLine two\n""")', "triple-quoted multiline UI literal"),
+        ('func demo() {\n  let title = "mermaid · \\(kind)"\n  Text(title)\n}', "indirect variable hardcoded UI literal"),
+        ('func demo() {\n  let label: String = {\n    return "mermaid"\n  }()\n  Label(label, systemImage: "doc")\n}', "indirect closure variable hardcoded UI literal"),
     ]
     for snippet, desc in negative_swift_cases:
         total_cases += 1
@@ -483,12 +825,12 @@ def run_negative_regression_tests(glossary: dict[str, Any]) -> tuple[list[str], 
         if not violations:
             failures.append(f"negative Swift case failed to trigger ({desc}): {snippet}")
 
-    # Positive Swift source scanning cases (localized or punctuation-only interpolations)
     positive_swift_cases = [
         ('Text("\\(L10n.string("stats.title")) · \\(count)")', "localized interpolation with separator"),
         ('Text("\\(row.completed)/\\(row.total)")', "numeric ratio interpolation"),
         ('Button("\\(L10n.format("stats.export", format))") { }', "localized format call"),
         ('Text("·")', "punctuation-only symbol"),
+        ('func demo() {\n  let title = L10n.string("stats.title")\n  Text(title)\n}', "localized variable passed to Text"),
     ]
     for snippet, desc in positive_swift_cases:
         total_cases += 1
@@ -496,8 +838,19 @@ def run_negative_regression_tests(glossary: dict[str, Any]) -> tuple[list[str], 
         if violations:
             failures.append(f"positive Swift case unexpectedly failed ({desc}): {violations}")
 
-    # #if DEBUG stripping cases: debug-only L10n references must NOT count as production usage,
-    # #else / #if !DEBUG production branches MUST count, and line numbers must stay aligned.
+    # Ternary L10n key extraction must capture both branches without leaking condition literals.
+    ternary_snippet = (
+        'let a = L10n.string(cond ? "alpha.yes" : "alpha.no")\n'
+        'let b = L10n.format(kind == "raw" ? "beta.raw" : "beta.formatted", count)\n'
+    )
+    total_cases += 1
+    ternary_keys, ternary_violations = scan_swift_source_text("TernarySelfTest.swift", ternary_snippet)
+    expected_ternary = {"alpha.yes", "alpha.no", "beta.raw", "beta.formatted"}
+    if ternary_keys != expected_ternary or ternary_violations:
+        failures.append(
+            f"ternary L10n extraction mismatch: keys={sorted(ternary_keys)}, violations={ternary_violations}"
+        )
+
     debug_block_snippet = (
         '#if DEBUG\n'
         'let a = L10n.string("debug.only.key")\n'
