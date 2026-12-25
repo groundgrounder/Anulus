@@ -6,7 +6,7 @@ type RootSelectionEntry = (glib::WeakRef<glib::Object>, glib::WeakRef<gtk4::Labe
 
 thread_local! {
     static ACTIVE_BY_ROOT: RefCell<Vec<RootSelectionEntry>> = const { RefCell::new(Vec::new()) };
-    static WATCHED_LABELS: RefCell<Vec<glib::WeakRef<gtk4::Label>>> = const { RefCell::new(Vec::new()) };
+    static TRACKED_ROOTS: RefCell<Vec<glib::WeakRef<gtk4::Root>>> = const { RefCell::new(Vec::new()) };
     static CONNECTED_CLIPBOARDS: RefCell<Vec<glib::WeakRef<glib::Object>>> = const { RefCell::new(Vec::new()) };
     static UPDATING: Cell<bool> = const { Cell::new(false) };
 }
@@ -58,14 +58,29 @@ pub(crate) fn register_active_for_root(
     })
 }
 
+fn clear_active_if_matches(label: &gtk4::Label) {
+    ACTIVE_BY_ROOT.with(|cell| {
+        let mut entries = cell.borrow_mut();
+        entries.retain(|(root_ref, label_ref)| {
+            let Some(_root) = root_ref.upgrade() else {
+                return false;
+            };
+            let Some(active) = label_ref.upgrade() else {
+                return false;
+            };
+            &active != label
+        });
+    });
+}
+
 fn on_selection_changed(label: &gtk4::Label) {
     let Some(_guard) = ReentryGuard::enter() else {
         return;
     };
-    let Some((start, end)) = label.selection_bounds() else {
-        return;
-    };
-    if start == end {
+    let has_selection = label
+        .selection_bounds()
+        .is_some_and(|(start, end)| start != end);
+    if !has_selection {
         return;
     }
     let Some(root) = label.root() else {
@@ -77,22 +92,36 @@ fn on_selection_changed(label: &gtk4::Label) {
     }
 }
 
-fn sync_watched_selections() {
-    let active_labels: Vec<gtk4::Label> = WATCHED_LABELS.with(|cell| {
-        let mut labels = cell.borrow_mut();
-        labels.retain(|weak| weak.upgrade().is_some());
-        labels
-            .iter()
-            .filter_map(glib::WeakRef::upgrade)
-            .filter(|label| {
-                label
-                    .selection_bounds()
-                    .is_some_and(|(start, end)| start != end)
-            })
-            .collect()
+fn track_root(root: &gtk4::Root) {
+    let root_obj: &glib::Object = root.upcast_ref();
+    TRACKED_ROOTS.with(|cell| {
+        let mut roots = cell.borrow_mut();
+        roots.retain(|weak| weak.upgrade().is_some());
+        if !roots.iter().any(|weak| {
+            weak.upgrade()
+                .is_some_and(|r| r.upcast_ref::<glib::Object>() == root_obj)
+        }) {
+            roots.push(root.downgrade());
+        }
     });
-    for label in active_labels {
-        on_selection_changed(&label);
+}
+
+fn sync_focused_selections() {
+    let roots: Vec<gtk4::Root> = TRACKED_ROOTS.with(|cell| {
+        let mut roots = cell.borrow_mut();
+        roots.retain(|weak| weak.upgrade().is_some());
+        roots.iter().filter_map(glib::WeakRef::upgrade).collect()
+    });
+    for root in roots {
+        let Some(focused) = gtk4::prelude::RootExt::focus(&root) else {
+            continue;
+        };
+        let Some(label) = focused.downcast_ref::<gtk4::Label>() else {
+            continue;
+        };
+        if label.is_selectable() {
+            on_selection_changed(label);
+        }
     }
 }
 
@@ -114,24 +143,32 @@ fn ensure_clipboard_listener(label: &gtk4::Label) {
     });
     if !already_connected {
         clipboard.connect_changed(|_| {
-            sync_watched_selections();
+            sync_focused_selections();
         });
     }
 }
 
-/// Enables read-only text selection on a `GtkLabel` with single-window mutual exclusion.
-/// Selecting text in another label under the same `GtkRoot` clears the previous selection,
-/// while selections in other windows remain untouched by this coordinator.
+/// Enables read-only text selection on a `GtkLabel` with O(1) single-window mutual exclusion.
+/// Only the single currently active label per `GtkRoot` is tracked (zero global label registry
+/// and zero linear scan over mounted labels on selection or clipboard changes).
 pub(crate) fn enable_exclusive_selection(label: &gtk4::Label) {
     label.set_selectable(true);
-    WATCHED_LABELS.with(|cell| {
-        let mut labels = cell.borrow_mut();
-        labels.retain(|weak| weak.upgrade().is_some());
-        labels.push(label.downgrade());
-    });
     ensure_clipboard_listener(label);
-    label.connect_destroy(|_| {
-        sync_watched_selections();
+    if let Some(root) = label.root() {
+        track_root(&root);
+    }
+    label.connect_notify_local(Some("root"), |lbl, _| {
+        if let Some(root) = lbl.root() {
+            track_root(&root);
+        }
+    });
+    label.connect_notify_local(Some("has-focus"), |lbl, _| {
+        if lbl.has_focus() {
+            on_selection_changed(lbl);
+        }
+    });
+    label.connect_destroy(|lbl| {
+        clear_active_if_matches(lbl);
     });
 }
 
