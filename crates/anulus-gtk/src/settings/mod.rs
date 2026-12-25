@@ -25,10 +25,11 @@ use model::{
     RoutingSection, SettingsSaveError, SettingsSubmission, SettingsTab, WorkspaceDraft,
     WorkspacesDraft, abbreviate_home_path, cached_models_for_engine,
     cached_thought_levels_for_engine, classify_catalog_probe_error,
-    classify_connection_probe_error, classify_host_save_error, filter_unconfigured_discovered,
-    has_id_conflict, permission_option_label, permission_options, probe_command_in_path,
-    protocol_label, read_config_fingerprint, suggested_workspace_id_for_dir, unique_engine_id,
-    unique_profile_id, unique_workspace_id, validate_draft_for_connection_probe,
+    classify_connection_probe_error, classify_host_save_error,
+    filter_unconfigured_discovered_cached, has_id_conflict, permission_option_label,
+    permission_options, probe_command_in_path, protocol_label, read_config_fingerprint,
+    resolve_programs_in_path, suggested_workspace_id_for_dir, unique_engine_id, unique_profile_id,
+    unique_workspace_id, validate_draft_for_connection_probe,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -278,6 +279,7 @@ pub(crate) struct SettingsController {
     selected_profile_key: Cell<Option<u64>>,
     next_key: Cell<u64>,
     discovered: RefCell<Vec<DiscoveredProtocolAgent>>,
+    resolved_programs: RefCell<BTreeMap<String, PathBuf>>,
     configured_rows: RefCell<BTreeMap<u64, ConfiguredRowWidgets>>,
     syncing_form: Cell<bool>,
     probe_generation: Cell<u64>,
@@ -978,6 +980,7 @@ fn present_window(
         selected_profile_key: Cell::new(initial_selected_profile),
         next_key: Cell::new(seq),
         discovered: RefCell::new(Vec::new()),
+        resolved_programs: RefCell::new(BTreeMap::new()),
         configured_rows: RefCell::new(BTreeMap::new()),
         syncing_form: Cell::new(false),
         probe_generation: Cell::new(0),
@@ -1813,6 +1816,7 @@ impl SettingsController {
         self.probing_drafts.borrow_mut().clear();
         self.catalog_errors.borrow_mut().clear();
         self.catalog_probe_generations.borrow_mut().clear();
+        self.resolved_programs.borrow_mut().clear();
         self.discover_generation
             .set(self.discover_generation.get().wrapping_add(1));
         self.invalidate_all_connection_probes(true);
@@ -2385,19 +2389,39 @@ impl SettingsController {
         }
         let generation = self.discover_generation.get().wrapping_add(1);
         self.discover_generation.set(generation);
-        self.worker.call::<Vec<DiscoveredProtocolAgent>>(
-            |state| anulus_core::discover_protocol_agents(state.resolved_path_env()),
-            glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |agents| {
-                    if this.closed.get() || this.discover_generation.get() != generation {
-                        return;
+        let programs: Vec<String> = self
+            .drafts
+            .borrow()
+            .iter()
+            .map(|draft| draft.program.trim().to_owned())
+            .filter(|program| !program.is_empty())
+            .collect();
+        self.worker
+            .call::<(Vec<DiscoveredProtocolAgent>, BTreeMap<String, PathBuf>)>(
+                move |state| {
+                    let path_env = state.resolved_path_env();
+                    let agents = anulus_core::discover_protocol_agents(path_env);
+                    let mut resolved =
+                        resolve_programs_in_path(programs.iter().map(String::as_str), path_env);
+                    for agent in &agents {
+                        resolved
+                            .entry(agent.command.clone())
+                            .or_insert_with(|| agent.resolved_path.clone());
                     }
-                    this.set_discovered_agents(agents);
-                }
-            ),
-        );
+                    (agents, resolved)
+                },
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |(agents, resolved)| {
+                        if this.closed.get() || this.discover_generation.get() != generation {
+                            return;
+                        }
+                        this.resolved_programs.borrow_mut().extend(resolved);
+                        this.set_discovered_agents(agents);
+                    }
+                ),
+            );
     }
 
     pub(crate) fn set_discovered_agents(self: &Rc<Self>, agents: Vec<DiscoveredProtocolAgent>) {
@@ -2507,7 +2531,8 @@ impl SettingsController {
         let filtered = {
             let discovered = self.discovered.borrow();
             let drafts = self.drafts.borrow();
-            filter_unconfigured_discovered(&discovered, &drafts, None)
+            let resolved_programs = self.resolved_programs.borrow();
+            filter_unconfigured_discovered_cached(&discovered, &drafts, &resolved_programs)
         };
         self.discovered_group.set_visible(!filtered.is_empty());
         for agent in filtered {
@@ -3256,7 +3281,8 @@ impl SettingsController {
         let generation = self.probe_generation.get().wrapping_add(1);
         self.probe_generation.set(generation);
 
-        if command.trim().is_empty() {
+        let trimmed = command.trim().to_owned();
+        if trimmed.is_empty() {
             self.apply_probe_result(CommandProbe::Empty);
             return;
         }
@@ -3265,12 +3291,33 @@ impl SettingsController {
         self.probe_icon.set_icon_name(Some("view-refresh-symbolic"));
         self.probe_label.set_text(text(Key::SettingsProbeChecking));
 
+        let probed_cmd = trimmed.clone();
         self.worker.call::<CommandProbe>(
-            move |state| probe_command_in_path(&command, state.resolved_path_env()),
+            move |state| probe_command_in_path(&probed_cmd, state.resolved_path_env()),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |probe| {
+                    if this.closed.get() {
+                        return;
+                    }
+                    let changed_cache = match &probe {
+                        CommandProbe::Found(resolved) => {
+                            this.resolved_programs
+                                .borrow_mut()
+                                .insert(trimmed.clone(), resolved.clone())
+                                .as_ref()
+                                != Some(resolved)
+                        }
+                        CommandProbe::Empty | CommandProbe::NotFound => this
+                            .resolved_programs
+                            .borrow_mut()
+                            .remove(&trimmed)
+                            .is_some(),
+                    };
+                    if changed_cache {
+                        this.refresh_discovered_list();
+                    }
                     if this.probe_generation.get() == generation {
                         this.apply_probe_result(probe);
                     }

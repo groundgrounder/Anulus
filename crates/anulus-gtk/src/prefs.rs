@@ -7,10 +7,109 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{OnceLock, mpsc},
+    thread,
+    time::{Duration, Instant},
 };
 
 const PREFS_VERSION: u64 = 1;
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(150);
 pub const MAX_SESSION_PREFS: usize = 200;
+
+#[cfg(test)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+enum PersistCommand {
+    Schedule {
+        path: PathBuf,
+        prefs: UiPrefsFile,
+        deadline: Instant,
+        #[cfg(test)]
+        writes: Arc<AtomicUsize>,
+    },
+    Flush {
+        path: PathBuf,
+        ack: mpsc::Sender<()>,
+    },
+}
+
+struct PendingPersist {
+    prefs: UiPrefsFile,
+    deadline: Instant,
+    #[cfg(test)]
+    writes: Arc<AtomicUsize>,
+}
+
+fn persist_worker() -> &'static mpsc::Sender<PersistCommand> {
+    static TX: OnceLock<mpsc::Sender<PersistCommand>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PersistCommand>();
+        thread::Builder::new()
+            .name("anulus-ui-prefs".into())
+            .spawn(move || {
+                let mut pending: BTreeMap<PathBuf, PendingPersist> = BTreeMap::new();
+                loop {
+                    let next_deadline = pending.values().map(|entry| entry.deadline).min();
+                    let received = match next_deadline {
+                        Some(deadline) => {
+                            let wait = deadline.saturating_duration_since(Instant::now());
+                            rx.recv_timeout(wait)
+                        }
+                        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    };
+                    match received {
+                        Ok(PersistCommand::Schedule {
+                            path,
+                            prefs,
+                            deadline,
+                            #[cfg(test)]
+                            writes,
+                        }) => {
+                            pending.insert(
+                                path,
+                                PendingPersist {
+                                    prefs,
+                                    deadline,
+                                    #[cfg(test)]
+                                    writes,
+                                },
+                            );
+                        }
+                        Ok(PersistCommand::Flush { path, ack }) => {
+                            if let Some(entry) = pending.remove(&path)
+                                && write_prefs_atomic(&path, &entry.prefs).is_ok()
+                            {
+                                #[cfg(test)]
+                                entry.writes.fetch_add(1, Ordering::AcqRel);
+                            }
+                            let _ = ack.send(());
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    let now = Instant::now();
+                    let ready: Vec<PathBuf> = pending
+                        .iter()
+                        .filter(|(_, entry)| entry.deadline <= now)
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    for path in ready {
+                        if let Some(entry) = pending.remove(&path)
+                            && write_prefs_atomic(&path, &entry.prefs).is_ok()
+                        {
+                            #[cfg(test)]
+                            entry.writes.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+            })
+            .expect("start ui-prefs background writer");
+        tx
+    })
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EngineControlPref {
@@ -53,6 +152,8 @@ pub fn resolve_ui_prefs_path(env: &LaunchEnv, is_test_build: bool) -> Option<Pat
 pub struct UiPrefsStore {
     path: Option<PathBuf>,
     state: RefCell<UiPrefsFile>,
+    #[cfg(test)]
+    writes: Arc<AtomicUsize>,
 }
 
 impl UiPrefsStore {
@@ -71,7 +172,14 @@ impl UiPrefsStore {
         Self {
             path,
             state: RefCell::new(initial),
+            #[cfg(test)]
+            writes: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    pub fn test_write_count(&self) -> usize {
+        self.writes.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -93,12 +201,17 @@ impl UiPrefsStore {
         if trimmed.is_empty() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        if state.last_manual_engine.as_deref() == Some(trimmed) {
-            return;
+        let snapshot = {
+            let mut state = self.state.borrow_mut();
+            if state.last_manual_engine.as_deref() == Some(trimmed) {
+                return;
+            }
+            state.last_manual_engine = Some(trimmed.to_owned());
+            self.path.is_some().then(|| state.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.schedule_persist(snapshot);
         }
-        state.last_manual_engine = Some(trimmed.to_owned());
-        self.persist_locked(&state);
     }
 
     pub fn engine_controls(&self, engine: &str) -> Option<EngineControlPref> {
@@ -146,25 +259,30 @@ impl UiPrefsStore {
             model_id,
             thought_level_id,
         };
-        let mut state = self.state.borrow_mut();
-        if state
-            .sessions
-            .get(session_id)
-            .is_some_and(|existing| existing.pref == next_pref)
-        {
-            return;
+        let snapshot = {
+            let mut state = self.state.borrow_mut();
+            if state
+                .sessions
+                .get(session_id)
+                .is_some_and(|existing| existing.pref == next_pref)
+            {
+                return;
+            }
+            state.next_session_seq = state.next_session_seq.saturating_add(1);
+            let seq = state.next_session_seq;
+            state.sessions.insert(
+                session_id.to_owned(),
+                SessionControlRecord {
+                    pref: next_pref,
+                    seq,
+                },
+            );
+            trim_sessions(&mut state.sessions);
+            self.path.is_some().then(|| state.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.schedule_persist(snapshot);
         }
-        state.next_session_seq = state.next_session_seq.saturating_add(1);
-        let seq = state.next_session_seq;
-        state.sessions.insert(
-            session_id.to_owned(),
-            SessionControlRecord {
-                pref: next_pref,
-                seq,
-            },
-        );
-        trim_sessions(&mut state.sessions);
-        self.persist_locked(&state);
     }
 
     #[cfg(test)]
@@ -184,27 +302,30 @@ impl UiPrefsStore {
         if engine.is_empty() || model_id.is_empty() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        let entry = state.engines.entry(engine.to_owned()).or_default();
-        let mut changed = false;
-        if entry.model_id.as_deref() != Some(model_id) {
-            entry.model_id = Some(model_id.to_owned());
-            changed = true;
-        }
-        if let Some(thought) = thought_level_id
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            if entry.thought_level_id.as_deref() != Some(thought) {
-                entry.thought_level_id = Some(thought.to_owned());
+        let snapshot = {
+            let mut state = self.state.borrow_mut();
+            let entry = state.engines.entry(engine.to_owned()).or_default();
+            let mut changed = false;
+            if entry.model_id.as_deref() != Some(model_id) {
+                entry.model_id = Some(model_id.to_owned());
                 changed = true;
             }
-        } else if clear_thought_if_unsupported && entry.thought_level_id.is_some() {
-            entry.thought_level_id = None;
-            changed = true;
-        }
-        if changed {
-            self.persist_locked(&state);
+            if let Some(thought) = thought_level_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if entry.thought_level_id.as_deref() != Some(thought) {
+                    entry.thought_level_id = Some(thought.to_owned());
+                    changed = true;
+                }
+            } else if clear_thought_if_unsupported && entry.thought_level_id.is_some() {
+                entry.thought_level_id = None;
+                changed = true;
+            }
+            (changed && self.path.is_some()).then(|| state.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.schedule_persist(snapshot);
         }
     }
 
@@ -219,29 +340,57 @@ impl UiPrefsStore {
         if engine.is_empty() || thought_level_id.is_empty() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        let entry = state.engines.entry(engine.to_owned()).or_default();
-        let mut changed = false;
-        if let Some(model) = model_id.map(str::trim).filter(|value| !value.is_empty())
-            && entry.model_id.as_deref() != Some(model)
-        {
-            entry.model_id = Some(model.to_owned());
-            changed = true;
-        }
-        if entry.thought_level_id.as_deref() != Some(thought_level_id) {
-            entry.thought_level_id = Some(thought_level_id.to_owned());
-            changed = true;
-        }
-        if changed {
-            self.persist_locked(&state);
+        let snapshot = {
+            let mut state = self.state.borrow_mut();
+            let entry = state.engines.entry(engine.to_owned()).or_default();
+            let mut changed = false;
+            if let Some(model) = model_id.map(str::trim).filter(|value| !value.is_empty())
+                && entry.model_id.as_deref() != Some(model)
+            {
+                entry.model_id = Some(model.to_owned());
+                changed = true;
+            }
+            if entry.thought_level_id.as_deref() != Some(thought_level_id) {
+                entry.thought_level_id = Some(thought_level_id.to_owned());
+                changed = true;
+            }
+            (changed && self.path.is_some()).then(|| state.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.schedule_persist(snapshot);
         }
     }
 
-    fn persist_locked(&self, state: &UiPrefsFile) {
-        let Some(path) = self.path.as_deref() else {
+    fn schedule_persist(&self, snapshot: UiPrefsFile) {
+        let Some(path) = self.path.clone() else {
             return;
         };
-        let _ = write_prefs_atomic(path, state);
+        let _ = persist_worker().send(PersistCommand::Schedule {
+            path,
+            prefs: snapshot,
+            deadline: Instant::now() + PERSIST_DEBOUNCE,
+            #[cfg(test)]
+            writes: self.writes.clone(),
+        });
+    }
+
+    pub fn flush(&self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if persist_worker()
+            .send(PersistCommand::Flush { path, ack: ack_tx })
+            .is_ok()
+        {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+impl Drop for UiPrefsStore {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 

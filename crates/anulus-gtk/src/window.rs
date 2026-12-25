@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use anulus_core::{
-    AnulusHost, EventKind, HistorySessionStatus, HostOverview, ProtocolPermissionMode, Role,
+    AnulusHost, HistorySessionStatus, HostOverview, ProtocolPermissionMode, Role,
     SessionHistoryEntry, UndeliveredReceipt, WorkspaceOverview,
     agent::{PermissionMode, SessionState},
     config::ProxyOverride,
@@ -121,53 +121,248 @@ fn nonblank_owned(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(crate) fn close_for_resume_with_timeout(
-    host: &AnulusHost,
-    session_id: &str,
-    timeout: Duration,
-) -> Result<(), HostError> {
+fn initiate_close_for_resume(host: &AnulusHost, session_id: &str) -> Result<bool, HostError> {
     let Some(protocol) = host.session_protocol(session_id) else {
-        return Ok(());
+        return Ok(true);
     };
     if protocol.state == SessionState::Exited || protocol.exit.is_some() {
-        return Ok(());
+        return Ok(true);
     }
     match host.kill_session(session_id) {
-        Ok(()) => {}
-        Err(HostError::Invalid(ref msg)) if msg == "unknown live session" => return Ok(()),
-        Err(error) => return Err(error),
+        Ok(()) => Ok(false),
+        Err(HostError::Invalid(ref msg)) if msg == "unknown live session" => Ok(true),
+        Err(error) => Err(error),
     }
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        match host.session_protocol(session_id) {
-            None => return Ok(()),
-            Some(current) if current.state == SessionState::Exited || current.exit.is_some() => {
-                return Ok(());
-            }
-            Some(_) => std::thread::sleep(RESTART_POLL_INTERVAL),
-        }
-    }
-    Err(HostError::Operation("Timeout".to_owned()))
 }
 
-pub(crate) fn resume_after_exit_with_timeout(
-    host: &AnulusHost,
-    session_id: &str,
-    build_request: impl Fn() -> SessionRequest,
-    timeout: Duration,
-) -> Result<String, HostError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match host.resume_history_session(session_id, build_request()) {
-            Ok(id) => return Ok(id),
-            Err(HostError::Invalid(ref msg))
-                if msg == "history session is already running" && Instant::now() < deadline =>
-            {
-                std::thread::sleep(RESTART_POLL_INTERVAL);
-            }
-            Err(error) => return Err(error),
-        }
+fn is_session_exited_for_resume(host: &AnulusHost, session_id: &str) -> bool {
+    match host.session_protocol(session_id) {
+        None => true,
+        Some(current) => current.state == SessionState::Exited || current.exit.is_some(),
     }
+}
+
+pub(crate) fn close_for_resume_async(
+    worker: &Worker,
+    session_id: String,
+    timeout: Duration,
+    should_continue: Rc<dyn Fn() -> bool>,
+    register_timer: Rc<dyn Fn(Option<glib::SourceId>)>,
+    on_done: impl FnOnce(Outcome<()>) + 'static,
+) {
+    let deadline = Instant::now() + timeout;
+    let on_done: Rc<RefCell<Option<Box<dyn FnOnce(Outcome<()>)>>>> =
+        Rc::new(RefCell::new(Some(Box::new(on_done))));
+    let next_worker = worker.clone();
+    let init_id = session_id.clone();
+    worker.call::<Outcome<bool>>(
+        move |state| {
+            let host = state.host()?;
+            initiate_close_for_resume(host, &init_id).map_err(|error| state.error(error))
+        },
+        move |result| {
+            if !should_continue() {
+                return;
+            }
+            match result {
+                Ok(true) => {
+                    let cb = on_done.borrow_mut().take();
+                    if let Some(cb) = cb {
+                        cb(Ok(()));
+                    }
+                }
+                Err(error) => {
+                    let cb = on_done.borrow_mut().take();
+                    if let Some(cb) = cb {
+                        cb(Err(error));
+                    }
+                }
+                Ok(false) => {
+                    schedule_close_poll(
+                        next_worker,
+                        session_id,
+                        deadline,
+                        should_continue,
+                        register_timer,
+                        on_done,
+                    );
+                }
+            }
+        },
+    );
+}
+
+fn schedule_close_poll(
+    worker: Worker,
+    session_id: String,
+    deadline: Instant,
+    should_continue: Rc<dyn Fn() -> bool>,
+    register_timer: Rc<dyn Fn(Option<glib::SourceId>)>,
+    on_done: Rc<RefCell<Option<Box<dyn FnOnce(Outcome<()>)>>>>,
+) {
+    let register_for_cb = register_timer.clone();
+    let source = glib::timeout_add_local_once(RESTART_POLL_INTERVAL, move || {
+        register_for_cb(None);
+        if !should_continue() {
+            return;
+        }
+        let poll_id = session_id.clone();
+        let next_worker = worker.clone();
+        worker.call::<Outcome<bool>>(
+            move |state| {
+                let host = state.host()?;
+                if is_session_exited_for_resume(host, &poll_id) {
+                    Ok(true)
+                } else if Instant::now() >= deadline {
+                    Err(state.error(HostError::Operation("Timeout".to_owned())))
+                } else {
+                    Ok(false)
+                }
+            },
+            move |result| {
+                if !should_continue() {
+                    return;
+                }
+                match result {
+                    Ok(true) => {
+                        let cb = on_done.borrow_mut().take();
+                        if let Some(cb) = cb {
+                            cb(Ok(()));
+                        }
+                    }
+                    Err(error) => {
+                        let cb = on_done.borrow_mut().take();
+                        if let Some(cb) = cb {
+                            cb(Err(error));
+                        }
+                    }
+                    Ok(false) => {
+                        schedule_close_poll(
+                            next_worker,
+                            session_id,
+                            deadline,
+                            should_continue,
+                            register_for_cb,
+                            on_done,
+                        );
+                    }
+                }
+            },
+        );
+    });
+    register_timer(Some(source));
+}
+
+enum ResumeAttempt {
+    Resumed(String),
+    StillRunning(String),
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resume_after_exit_async(
+    worker: &Worker,
+    session_id: String,
+    build_request: std::sync::Arc<dyn Fn() -> SessionRequest + Send + Sync>,
+    timeout: Duration,
+    refresh_proxy: bool,
+    should_continue: Rc<dyn Fn() -> bool>,
+    register_timer: Rc<dyn Fn(Option<glib::SourceId>)>,
+    on_done: impl FnOnce(Outcome<String>) + 'static,
+) {
+    let deadline = Instant::now() + timeout;
+    let on_done: Rc<RefCell<Option<Box<dyn FnOnce(Outcome<String>)>>>> =
+        Rc::new(RefCell::new(Some(Box::new(on_done))));
+    attempt_resume_once(
+        worker.clone(),
+        session_id,
+        build_request,
+        deadline,
+        refresh_proxy,
+        should_continue,
+        register_timer,
+        on_done,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attempt_resume_once(
+    worker: Worker,
+    session_id: String,
+    build_request: std::sync::Arc<dyn Fn() -> SessionRequest + Send + Sync>,
+    deadline: Instant,
+    refresh_proxy: bool,
+    should_continue: Rc<dyn Fn() -> bool>,
+    register_timer: Rc<dyn Fn(Option<glib::SourceId>)>,
+    on_done: Rc<RefCell<Option<Box<dyn FnOnce(Outcome<String>)>>>>,
+) {
+    let next_worker = worker.clone();
+    let req_builder = build_request.clone();
+    let sid = session_id.clone();
+    worker.call::<ResumeAttempt>(
+        move |state| {
+            if refresh_proxy && let Err(error) = state.refresh_inherited_proxy_env() {
+                return ResumeAttempt::Failed(error);
+            }
+            let host = match state.host() {
+                Ok(host) => host,
+                Err(error) => return ResumeAttempt::Failed(error),
+            };
+            match host.resume_history_session(&sid, req_builder()) {
+                Ok(id) => ResumeAttempt::Resumed(id),
+                Err(HostError::Invalid(ref msg)) if msg == "history session is already running" => {
+                    ResumeAttempt::StillRunning(state.error(HostError::Invalid(msg.clone())))
+                }
+                Err(error) => ResumeAttempt::Failed(state.error(error)),
+            }
+        },
+        move |attempt| {
+            if !should_continue() {
+                return;
+            }
+            match attempt {
+                ResumeAttempt::Resumed(id) => {
+                    let cb = on_done.borrow_mut().take();
+                    if let Some(cb) = cb {
+                        cb(Ok(id));
+                    }
+                }
+                ResumeAttempt::Failed(error) => {
+                    let cb = on_done.borrow_mut().take();
+                    if let Some(cb) = cb {
+                        cb(Err(error));
+                    }
+                }
+                ResumeAttempt::StillRunning(error) => {
+                    if Instant::now() >= deadline {
+                        let cb = on_done.borrow_mut().take();
+                        if let Some(cb) = cb {
+                            cb(Err(error));
+                        }
+                        return;
+                    }
+                    let register_for_cb = register_timer.clone();
+                    let source = glib::timeout_add_local_once(RESTART_POLL_INTERVAL, move || {
+                        register_for_cb(None);
+                        if !should_continue() {
+                            return;
+                        }
+                        attempt_resume_once(
+                            next_worker,
+                            session_id,
+                            build_request,
+                            deadline,
+                            false,
+                            should_continue,
+                            register_for_cb,
+                            on_done,
+                        );
+                    });
+                    register_timer(Some(source));
+                }
+            }
+        },
+    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -223,6 +418,9 @@ pub struct Window {
     choices: RefCell<Option<Choices>>,
     launch_meta: RefCell<BTreeMap<String, SessionLaunchMeta>>,
     restarting_sessions: RefCell<BTreeSet<String>>,
+    restart_gen_seq: Cell<u64>,
+    restart_generations: RefCell<BTreeMap<String, u64>>,
+    restart_timers: RefCell<BTreeMap<String, glib::SourceId>>,
     resumed_sessions: RefCell<BTreeSet<String>>,
     active_history_popover: RefCell<Option<gtk4::Popover>>,
     active_history_workspace: RefCell<Option<String>>,
@@ -393,6 +591,9 @@ impl Window {
             choices: RefCell::new(None),
             launch_meta: RefCell::new(BTreeMap::new()),
             restarting_sessions: RefCell::new(BTreeSet::new()),
+            restart_gen_seq: Cell::new(0),
+            restart_generations: RefCell::new(BTreeMap::new()),
+            restart_timers: RefCell::new(BTreeMap::new()),
             resumed_sessions: RefCell::new(BTreeSet::new()),
             active_history_popover: RefCell::new(None),
             active_history_workspace: RefCell::new(None),
@@ -492,6 +693,7 @@ impl Window {
                 if let Some(source) = source {
                     source.remove();
                 }
+                window.cancel_all_restart_waits();
             }
         ));
         window.start_host();
@@ -1539,6 +1741,8 @@ impl Window {
         self.close_settings_window();
         self.close_stats_window();
         self.editor.dismiss_context_popover();
+        self.cancel_all_restart_waits();
+        self.ui_prefs.flush();
         self.stage.teardown_after_flush();
         self.worker.call(
             |state| state.clear_host(),
@@ -2305,6 +2509,36 @@ impl Window {
         );
     }
 
+    fn begin_restart_generation(&self, session_id: &str) -> u64 {
+        let next = self.restart_gen_seq.get().wrapping_add(1);
+        self.restart_gen_seq.set(next);
+        self.restart_generations
+            .borrow_mut()
+            .insert(session_id.to_owned(), next);
+        let old_timer = self.restart_timers.borrow_mut().remove(session_id);
+        if let Some(timer) = old_timer {
+            timer.remove();
+        }
+        next
+    }
+
+    fn finish_restart_session(&self, session_id: &str) {
+        self.restarting_sessions.borrow_mut().remove(session_id);
+        self.restart_generations.borrow_mut().remove(session_id);
+        let old_timer = self.restart_timers.borrow_mut().remove(session_id);
+        if let Some(timer) = old_timer {
+            timer.remove();
+        }
+    }
+
+    fn cancel_all_restart_waits(&self) {
+        self.restart_generations.borrow_mut().clear();
+        let timers = std::mem::take(&mut *self.restart_timers.borrow_mut());
+        for (_, timer) in timers {
+            timer.remove();
+        }
+    }
+
     fn restart_session(
         self: &Rc<Self>,
         session_id: String,
@@ -2321,6 +2555,7 @@ impl Window {
         {
             return;
         }
+        let restart_gen = self.begin_restart_generation(&session_id);
         let inherited_session_pref = self.ui_prefs.session_controls(&session_id);
         let inherited_engine_pref = self.ui_prefs.engine_controls(&base_spec.engine);
         let workspace_for_lookup = base_spec.workspace.clone();
@@ -2471,30 +2706,64 @@ impl Window {
                                 }
 
                                 let close_id = session_id.clone();
-                                this.worker.call::<Outcome<()>>(
-                                    move |state| {
-                                        let host = state.host()?;
-                                        close_for_resume_with_timeout(
-                                            host,
-                                            &close_id,
-                                            RESTART_TIMEOUT,
-                                        )
-                                        .map_err(|error| state.error(error))
-                                    },
+                                let should_continue: Rc<dyn Fn() -> bool> = {
+                                    let weak = Rc::downgrade(&this);
+                                    let sid = session_id.clone();
+                                    Rc::new(move || {
+                                        weak.upgrade().is_some_and(|this| {
+                                            !this.closing.get()
+                                                && this
+                                                    .restart_generations
+                                                    .borrow()
+                                                    .get(&sid)
+                                                    .copied()
+                                                    == Some(restart_gen)
+                                        })
+                                    })
+                                };
+                                let register_timer: Rc<dyn Fn(Option<glib::SourceId>)> = {
+                                    let weak = Rc::downgrade(&this);
+                                    let sid = session_id.clone();
+                                    Rc::new(move |source| {
+                                        if let Some(this) = weak.upgrade() {
+                                            let old = if let Some(source) = source {
+                                                this.restart_timers
+                                                    .borrow_mut()
+                                                    .insert(sid.clone(), source)
+                                            } else {
+                                                this.restart_timers.borrow_mut().remove(&sid)
+                                            };
+                                            if let Some(old) = old {
+                                                old.remove();
+                                            }
+                                        } else if let Some(source) = source {
+                                            source.remove();
+                                        }
+                                    })
+                                };
+                                close_for_resume_async(
+                                    &this.worker,
+                                    close_id,
+                                    RESTART_TIMEOUT,
+                                    should_continue,
+                                    register_timer,
                                     glib::clone!(
                                         #[weak]
                                         this,
                                         move |close_result| {
-                                            if this.closing.get() {
-                                                this.restarting_sessions
-                                                    .borrow_mut()
-                                                    .remove(&session_id);
+                                            if this.closing.get()
+                                                || this
+                                                    .restart_generations
+                                                    .borrow()
+                                                    .get(&session_id)
+                                                    .copied()
+                                                    != Some(restart_gen)
+                                            {
+                                                this.finish_restart_session(&session_id);
                                                 return;
                                             }
                                             if let Err(error) = close_result {
-                                                this.restarting_sessions
-                                                    .borrow_mut()
-                                                    .remove(&session_id);
+                                                this.finish_restart_session(&session_id);
                                                 alert(&this.widget, Key::StartError, Some(&error));
                                                 this.refresh();
                                                 return;
@@ -2510,16 +2779,23 @@ impl Window {
                                                     #[weak]
                                                     this,
                                                     move |final_flush_result| {
-                                                        if this.closing.get() {
-                                                            this.restarting_sessions
-                                                                .borrow_mut()
-                                                                .remove(&session_id);
+                                                        if this.closing.get()
+                                                            || this
+                                                                .restart_generations
+                                                                .borrow()
+                                                                .get(&session_id)
+                                                                .copied()
+                                                                != Some(restart_gen)
+                                                        {
+                                                            this.finish_restart_session(
+                                                                &session_id,
+                                                            );
                                                             return;
                                                         }
                                                         if let Err(error) = final_flush_result {
-                                                            this.restarting_sessions
-                                                                .borrow_mut()
-                                                                .remove(&session_id);
+                                                            this.finish_restart_session(
+                                                                &session_id,
+                                                            );
                                                             alert(
                                                                 &this.widget,
                                                                 Key::ChatTranscriptSaveError,
@@ -2532,6 +2808,7 @@ impl Window {
                                                         this.stage.remove_session_view(&session_id);
                                                         this.launch_restarted_session(
                                                             session_id,
+                                                            restart_gen,
                                                             recoverable,
                                                             next_spec,
                                                             next_meta,
@@ -2557,6 +2834,7 @@ impl Window {
     fn launch_restarted_session(
         self: &Rc<Self>,
         session_id: String,
+        restart_gen: u64,
         recoverable: bool,
         next_spec: RestartRequestSpec,
         next_meta: SessionLaunchMeta,
@@ -2566,93 +2844,130 @@ impl Window {
     ) {
         let worker_spec = next_spec.clone();
         let restart_id = session_id.clone();
-        self.worker.call::<Outcome<String>>(
-            move |state| {
-                state.refresh_inherited_proxy_env()?;
-                let host = state.host()?;
-                if recoverable {
-                    resume_after_exit_with_timeout(
-                        host,
-                        &restart_id,
-                        || worker_spec.build_request(),
-                        RESTART_TIMEOUT,
-                    )
-                    .map_err(|error| state.error(error))
-                } else {
+        let on_launch_result = glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |result: Outcome<String>| {
+                let stale = this.closing.get()
+                    || this.restart_generations.borrow().get(&session_id).copied()
+                        != Some(restart_gen);
+                this.finish_restart_session(&session_id);
+                if stale {
+                    return;
+                }
+                match result {
+                    Ok(next_id) => {
+                        if let Some(pref) = inherited_session_pref.as_ref() {
+                            if next_id != session_id
+                                || this.ui_prefs.session_controls(&next_id).is_none()
+                            {
+                                this.ui_prefs.save_session_controls(
+                                    &next_id,
+                                    pref.model_id.as_deref(),
+                                    pref.thought_level_id.as_deref(),
+                                );
+                            }
+                        } else if let Some(thought) = live_thought.as_deref().or_else(|| {
+                            inherited_engine_pref
+                                .as_ref()
+                                .and_then(|pref| pref.thought_level_id.as_deref())
+                        }) {
+                            if this.ui_prefs.session_controls(&next_id).is_none() {
+                                let carry_model = next_spec.model.as_deref().or_else(|| {
+                                    (!recoverable)
+                                        .then(|| {
+                                            inherited_engine_pref
+                                                .as_ref()
+                                                .and_then(|pref| pref.model_id.as_deref())
+                                        })
+                                        .flatten()
+                                });
+                                this.ui_prefs.save_session_controls(
+                                    &next_id,
+                                    carry_model,
+                                    Some(thought),
+                                );
+                            }
+                        } else if next_id != session_id
+                            && let Some(model) = next_spec.model.as_deref()
+                            && this.ui_prefs.session_controls(&next_id).is_none()
+                        {
+                            this.ui_prefs
+                                .save_session_controls(&next_id, Some(model), None);
+                        }
+
+                        if next_id != session_id {
+                            this.launch_meta.borrow_mut().remove(&session_id);
+                            this.resumed_sessions.borrow_mut().remove(&session_id);
+                        }
+                        this.launch_meta
+                            .borrow_mut()
+                            .insert(next_id.clone(), next_meta);
+                        if recoverable {
+                            this.resumed_sessions.borrow_mut().insert(next_id.clone());
+                        }
+                        *this.selecting.borrow_mut() = Some(next_id);
+                        this.refresh();
+                    }
+                    Err(error) => {
+                        alert(&this.widget, Key::StartError, Some(&error));
+                        this.refresh();
+                    }
+                }
+            }
+        );
+
+        if recoverable {
+            let should_continue: Rc<dyn Fn() -> bool> = {
+                let weak = Rc::downgrade(self);
+                let sid = restart_id.clone();
+                Rc::new(move || {
+                    weak.upgrade().is_some_and(|this| {
+                        !this.closing.get()
+                            && this.restart_generations.borrow().get(&sid).copied()
+                                == Some(restart_gen)
+                    })
+                })
+            };
+            let register_timer: Rc<dyn Fn(Option<glib::SourceId>)> = {
+                let weak = Rc::downgrade(self);
+                let sid = restart_id.clone();
+                Rc::new(move |source| {
+                    if let Some(this) = weak.upgrade() {
+                        let old = if let Some(source) = source {
+                            this.restart_timers.borrow_mut().insert(sid.clone(), source)
+                        } else {
+                            this.restart_timers.borrow_mut().remove(&sid)
+                        };
+                        if let Some(old) = old {
+                            old.remove();
+                        }
+                    } else if let Some(source) = source {
+                        source.remove();
+                    }
+                })
+            };
+            resume_after_exit_async(
+                &self.worker,
+                restart_id,
+                std::sync::Arc::new(move || worker_spec.build_request()),
+                RESTART_TIMEOUT,
+                true,
+                should_continue,
+                register_timer,
+                on_launch_result,
+            );
+        } else {
+            self.worker.call::<Outcome<String>>(
+                move |state| {
+                    state.refresh_inherited_proxy_env()?;
+                    let host = state.host()?;
                     host.open_session(worker_spec.build_request())
                         .map_err(|error| state.error(error))
-                }
-            },
-            glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |result| {
-                    this.restarting_sessions.borrow_mut().remove(&session_id);
-                    if this.closing.get() {
-                        return;
-                    }
-                    match result {
-                        Ok(next_id) => {
-                            if let Some(pref) = inherited_session_pref.as_ref() {
-                                if next_id != session_id
-                                    || this.ui_prefs.session_controls(&next_id).is_none()
-                                {
-                                    this.ui_prefs.save_session_controls(
-                                        &next_id,
-                                        pref.model_id.as_deref(),
-                                        pref.thought_level_id.as_deref(),
-                                    );
-                                }
-                            } else if let Some(thought) = live_thought.as_deref().or_else(|| {
-                                inherited_engine_pref
-                                    .as_ref()
-                                    .and_then(|pref| pref.thought_level_id.as_deref())
-                            }) {
-                                if this.ui_prefs.session_controls(&next_id).is_none() {
-                                    let carry_model = next_spec.model.as_deref().or_else(|| {
-                                        (!recoverable)
-                                            .then(|| {
-                                                inherited_engine_pref
-                                                    .as_ref()
-                                                    .and_then(|pref| pref.model_id.as_deref())
-                                            })
-                                            .flatten()
-                                    });
-                                    this.ui_prefs.save_session_controls(
-                                        &next_id,
-                                        carry_model,
-                                        Some(thought),
-                                    );
-                                }
-                            } else if next_id != session_id
-                                && let Some(model) = next_spec.model.as_deref()
-                                && this.ui_prefs.session_controls(&next_id).is_none()
-                            {
-                                this.ui_prefs
-                                    .save_session_controls(&next_id, Some(model), None);
-                            }
-
-                            if next_id != session_id {
-                                this.launch_meta.borrow_mut().remove(&session_id);
-                                this.resumed_sessions.borrow_mut().remove(&session_id);
-                            }
-                            this.launch_meta
-                                .borrow_mut()
-                                .insert(next_id.clone(), next_meta);
-                            if recoverable {
-                                this.resumed_sessions.borrow_mut().insert(next_id.clone());
-                            }
-                            *this.selecting.borrow_mut() = Some(next_id);
-                            this.refresh();
-                        }
-                        Err(error) => {
-                            alert(&this.widget, Key::StartError, Some(&error));
-                            this.refresh();
-                        }
-                    }
-                }
-            ),
-        );
+                },
+                on_launch_result,
+            );
+        }
     }
 
     pub fn browse_workspace(self: &Rc<Self>, workspace: &WorkspaceOverview) {
@@ -2706,58 +3021,6 @@ impl Window {
                 }
             ),
         );
-    }
-
-    #[allow(dead_code)]
-    pub fn sign_off(self: &Rc<Self>, workspace: String, task: String) {
-        let dialog = adw::AlertDialog::new(Some(text(Key::SignBtn)), Some(&task));
-        dialog.add_response("cancel", text(Key::CancelBtn));
-        dialog.add_response("override", text(Key::OverrideBtn));
-        dialog.add_response("sign", text(Key::ConfirmBtn));
-        dialog.set_close_response("cancel");
-        dialog.set_response_appearance("sign", adw::ResponseAppearance::Suggested);
-        dialog.connect_response(
-            None,
-            glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |_, response| {
-                    let kind = match response {
-                        "sign" => EventKind::HumanSignedOff,
-                        "override" => EventKind::ManualOverride,
-                        _ => return,
-                    };
-                    let workspace = workspace.clone();
-                    let task = task.clone();
-                    this.worker.call::<Outcome<serde_json::Value>>(
-                        move |state| {
-                            state
-                                .host()?
-                                .record_human_event(
-                                    &workspace,
-                                    &task,
-                                    kind,
-                                    None,
-                                    None,
-                                    text(Key::SignSummary),
-                                )
-                                .map_err(|error| state.error(error))
-                        },
-                        glib::clone!(
-                            #[weak]
-                            this,
-                            move |result| match result {
-                                Ok(_) => this.refresh(),
-                                Err(error) => {
-                                    alert(&this.widget, Key::GenericError, Some(&error));
-                                }
-                            }
-                        ),
-                    );
-                }
-            ),
-        );
-        dialog.present(Some(&self.widget));
     }
 
     pub fn new_session(self: &Rc<Self>, workspace: WorkspaceOverview) {
@@ -2953,6 +3216,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        self.cancel_all_restart_waits();
         self.release_sleep_inhibit();
         let tray = self.tray.borrow_mut().take();
         if let Some(tray) = tray {
@@ -2981,11 +3245,6 @@ pub fn header_title(current: &anulus_core::SessionOverview) -> (String, String) 
         subtitle.push_str(&format!(" · {model}"));
     }
     (title, subtitle)
-}
-
-#[allow(dead_code)]
-pub fn can_sign_off(session: &anulus_core::SessionOverview) -> bool {
-    session.task_id.is_some() && session.role != Role::L2Handoff
 }
 
 fn default_profile(profiles: &[String]) -> String {

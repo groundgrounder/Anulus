@@ -715,7 +715,6 @@ fn paths_syntax_and_external_editing() {
             format!("area · {} · custom-cli · model-v1", text(Key::L2Section))
         )
     );
-    assert!(!window::can_sign_off(&session_base));
 
     let mut unlabeled = session_base.clone();
     unlabeled.label = Some("   ".into());
@@ -745,7 +744,6 @@ fn paths_syntax_and_external_editing() {
     l3_task.role = anulus_core::Role::L3;
     l3_task.task_id = Some("TASK-1".into());
     l3_task.brief_version = Some("v2".into());
-    assert!(window::can_sign_off(&l3_task));
     assert_eq!(
         sidebar::session_display_name(&l3_task, true),
         "TASK-1 · custom-cli (v2)"
@@ -754,7 +752,6 @@ fn paths_syntax_and_external_editing() {
     let mut verify_task = unlabeled.clone();
     verify_task.role = anulus_core::Role::Verify;
     verify_task.task_id = Some("TASK-1".into());
-    assert!(window::can_sign_off(&verify_task));
     assert_eq!(
         window::header_title(&verify_task),
         (
@@ -802,7 +799,6 @@ fn paths_syntax_and_external_editing() {
             )
         )
     );
-    assert!(!window::can_sign_off(&handoff));
 
     assert_eq!(views::format_grouped(0u64), "0");
     assert_eq!(views::format_grouped(7u64), "7");
@@ -9633,6 +9629,7 @@ fn xvfb_new_session_deprofiled_and_per_engine_control_preferences() {
     assert_eq!(store.path(), Some(prefs_path.as_path()));
     store.set_last_manual_engine("beta");
     store.save_engine_model("acp-mock", "sample-pro", Some("high"), false);
+    store.flush();
     let file_mode = std::fs::metadata(&prefs_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(
         file_mode, 0o600,
@@ -10963,6 +10960,7 @@ general = [{{ engine = "acp-history-mock" }}]
         let prefs_path = root.join("isolated-ui-prefs.json");
         let isolated_prefs = Rc::new(prefs::UiPrefsStore::open_path(Some(prefs_path.clone())));
         isolated_prefs.save_engine_model("acp-history-mock", "sample-pro", Some("high"), false);
+        isolated_prefs.flush();
 
         // Phase 1: Launch manual session with explicit model `sample-v2`, persist history, then stop host.
         let cfg1 = anulus_core::Config::load(&config_path, &home).unwrap();
@@ -13842,6 +13840,7 @@ fn prefs_sessions_backward_compat_and_bounded_eviction() {
         let thought = if idx % 2 == 0 { "high" } else { "low" };
         store.save_session_controls(&sid, Some(&model), Some(thought));
     }
+    store.flush();
     assert_eq!(store.session_controls_len(), prefs::MAX_SESSION_PREFS);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -14165,17 +14164,23 @@ general = [{{ engine = "acp-inplace" }}]
         assert_eq!(all_sessions_after_resume.len(), 1);
         assert_eq!(all_sessions_after_resume[0].session_id, sid);
 
-        // B2. Directly exercise resume_after_exit_with_timeout retrying "history session is already running".
+        // B2. Directly exercise resume_after_exit_async retrying "history session is already running"
+        // without blocking concurrent RPCs on the shared Worker thread.
         let kill_host = host.clone();
         let kill_sid = sid.clone();
         let delayed_kill = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(120));
+            std::thread::sleep(std::time::Duration::from_millis(160));
             let _ = kill_host.kill_session(&kill_sid);
         });
-        let resumed_after_retry_id = window::resume_after_exit_with_timeout(
-            &host,
-            &sid,
-            || {
+        let resume_result: Rc<RefCell<Option<worker::Outcome<String>>>> =
+            Rc::new(RefCell::new(None));
+        let resume_slot = resume_result.clone();
+        let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let timer_reg = timer_slot.clone();
+        window::resume_after_exit_async(
+            &window.worker,
+            sid.clone(),
+            std::sync::Arc::new(|| {
                 let mut r = SessionRequest::new(Role::L2Interactive, "studio", "general");
                 r.model_override = Some("sample-pro".into());
                 r.stack_override.push(StackCandidate {
@@ -14185,12 +14190,51 @@ general = [{{ engine = "acp-inplace" }}]
                     thought_level: Some("high".into()),
                 });
                 r
-            },
+            }),
             std::time::Duration::from_secs(6),
-        )
-        .expect(
-            "resume_after_exit_with_timeout must retry past 'history session is already running'",
+            false,
+            Rc::new(|| true),
+            Rc::new(move |source| {
+                let old = if let Some(s) = source {
+                    timer_reg.borrow_mut().replace(s)
+                } else {
+                    timer_reg.borrow_mut().take()
+                };
+                if let Some(old) = old {
+                    old.remove();
+                }
+            }),
+            move |outcome| {
+                *resume_slot.borrow_mut() = Some(outcome);
+            },
         );
+        // Verify a concurrent regular Worker RPC completes immediately while resume_after_exit_async is retrying.
+        let concurrent_done = Rc::new(Cell::new(false));
+        let concurrent_flag = concurrent_done.clone();
+        let rpc_started = std::time::Instant::now();
+        window.worker.call(
+            |state| state.host.is_some(),
+            move |has_host| {
+                assert!(has_host);
+                concurrent_flag.set(true);
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            concurrent_done.get()
+        });
+        assert!(
+            rpc_started.elapsed() < std::time::Duration::from_millis(120),
+            "concurrent Worker RPC must not be head-of-line blocked by resume retry"
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            resume_result.borrow().is_some()
+        });
+        let resumed_after_retry_id =
+            resume_result.borrow_mut().take().unwrap().expect(
+                "resume_after_exit_async must retry past 'history session is already running'",
+            );
         delayed_kill.join().unwrap();
         assert_eq!(resumed_after_retry_id, sid);
         wait_until(|| {
@@ -18092,8 +18136,8 @@ general = [{ engine = "primary" }]
         assert!(
             !all_buttons
                 .iter()
-                .any(|b| b.label().as_deref() == Some(text(Key::SignBtn))),
-            "middle header must not render SignBtn"
+                .any(|b| matches!(b.label().as_deref(), Some("人工签收" | "Sign Off"))),
+            "middle header must not render removed SignBtn"
         );
 
         // Sidebar session context menu offers Terminate (StopBtn).
@@ -27642,5 +27686,323 @@ fn xvfb_async_teardown_and_generation_guards_block_stale_callbacks() {
             let _ = branch;
             win.destroy();
         }
+    });
+}
+
+#[test]
+fn ui_prefs_store_debounces_and_persists_off_main_thread() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let prefs_path = dir.path().join("ui-prefs.json");
+    let store = prefs::UiPrefsStore::open_path(Some(prefs_path.clone()));
+
+    let started = std::time::Instant::now();
+    store.set_last_manual_engine("alpha");
+    store.save_engine_model("alpha", "model-x", Some("high"), false);
+    store.save_session_controls("sess_async", Some("model-x"), Some("high"));
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "UiPrefsStore mutations must return immediately without synchronous fsync (took {elapsed:?})"
+    );
+    assert!(
+        !prefs_path.exists(),
+        "debounced background write must not block/write synchronously on the calling thread"
+    );
+
+    // Wait for the 150 ms background debounce write to complete without calling flush() or drop().
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while store.test_write_count() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "debounced background UiPrefsStore write did not land within 2s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        store.test_write_count(),
+        1,
+        "three rapid UiPrefsStore updates must coalesce into a single background atomic write"
+    );
+
+    let mode = std::fs::metadata(&prefs_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let reloaded = prefs::UiPrefsStore::open_path(Some(prefs_path));
+    assert_eq!(reloaded.last_manual_engine().as_deref(), Some("alpha"));
+    assert_eq!(
+        reloaded
+            .engine_controls("alpha")
+            .and_then(|pref| pref.model_id)
+            .as_deref(),
+        Some("model-x")
+    );
+    assert_eq!(
+        reloaded
+            .session_controls("sess_async")
+            .and_then(|pref| pref.thought_level_id)
+            .as_deref(),
+        Some("high")
+    );
+}
+
+#[test]
+fn xvfb_settings_typing_does_not_scan_path_on_main_thread_and_uses_cached_resolution() {
+    use anulus_core::{
+        DiscoveredProtocolAgent, RuntimeSettings,
+        config::{EngineConfig, ProtocolKind},
+        engines::EngineAdapter,
+    };
+    use settings::SettingsTestHandle;
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let agy_bin = bin_dir.join("agy");
+        std::fs::write(&agy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&agy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let agy_canon = agy_bin.canonicalize().unwrap();
+        let alias_path = bin_dir.join("custom-agy-alias");
+        symlink(&agy_canon, &alias_path).unwrap();
+
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(720)
+            .build();
+        let worker = worker::Worker::new();
+        let mut engines = BTreeMap::new();
+        engines.insert(
+            "custom-tool".into(),
+            EngineConfig {
+                program: "/bin/sh".into(),
+                adapter: None,
+                home_mode: None,
+                read_only_args: Vec::new(),
+                enforce_landlock: None,
+                model_arg: None,
+                default_family: None,
+                protocol: Some(ProtocolKind::Acp),
+                protocol_args: Vec::new(),
+                protocol_read_only_args: Vec::new(),
+                protocol_model_arg: None,
+                protocol_env: BTreeMap::new(),
+                protocol_env_unset: Vec::new(),
+                protocol_permission_mode: None,
+                codex_sandbox: None,
+                codex_approval_policy: None,
+            },
+        );
+        let default_ws = anulus_core::WorkspacesConfig {
+            level1: anulus_core::WorkspaceConfigEntry {
+                id: "daily".into(),
+                path: "root".into(),
+            },
+            level2: Vec::new(),
+            level3: Vec::new(),
+        };
+        let handle = SettingsTestHandle::open_full_with_host(
+            &win,
+            worker,
+            PathBuf::new(),
+            PathBuf::new(),
+            RuntimeSettings::default(),
+            default_ws,
+            engines,
+            anulus_core::routing::Profiles::new(),
+            |_| {},
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        let ctrl = handle.controller().expect("controller alive");
+        ctrl.set_discovered_agents(vec![DiscoveredProtocolAgent {
+            id: "agy".into(),
+            display_name: "Antigravity".into(),
+            command: "agy".into(),
+            resolved_path: agy_canon.clone(),
+            protocol: ProtocolKind::Acp,
+            adapter: EngineAdapter::Agy,
+            default_args: vec!["acp".into()],
+        }]);
+        assert_eq!(ctrl.discovered_row_count(), 1);
+
+        // Typing into ID and Command entries must perform ZERO main-thread PATH scans.
+        settings::model::test_reset_current_thread_probe_calls();
+        ctrl.set_id_text("custom-tool-renamed");
+        ctrl.set_command_text(&alias_path.display().to_string());
+        assert_eq!(
+            settings::model::test_current_thread_probe_calls(),
+            0,
+            "typing in settings ID/command entries must not probe $PATH on the GTK main thread"
+        );
+
+        // Background command probe resolves the symlink off the main thread and updates the cached filter.
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(15));
+            ctrl.discovered_row_count() == 0
+        });
+        assert_eq!(settings::model::test_current_thread_probe_calls(), 0);
+
+        if let Some(settings_win) = handle.window() {
+            settings_win.close();
+        }
+        win.destroy();
+    });
+}
+
+#[test]
+fn xvfb_close_for_resume_async_does_not_block_concurrent_worker_rpc() {
+    use anulus_core::{
+        Config, Role,
+        agent::SessionState,
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use std::{cell::Cell, os::unix::fs::PermissionsExt, sync::Arc};
+
+    run_on_test_gtk(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mock_sh = dir.path().join("mock-slow-close.sh");
+        std::fs::write(
+            &mock_sh,
+            r#"#!/bin/sh
+trap 'sleep 0.25; exit 0' TERM
+while IFS= read -r line; do
+  rest=${line#*\"id\":}
+  id=${rest%%,*}
+  id=${id%%\}*}
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *\"method\":\"session/new\"*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sh-slow-close-1"}}\n' "$id"
+      ;;
+    *\"method\":\"session/close\"*)
+      sleep 0.25
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[level1]\nid = \"root\"\npath = \"{}\"\n\n[engines.mock]\nprotocol = \"acp\"\nprogram = \"{}\"\n\n[profiles]\ngeneral = [{{ engine = \"mock\" }}]\n",
+                ws.display(),
+                mock_sh.display()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path, &home).unwrap();
+        let host = Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "close-async-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                ),
+            )
+            .unwrap(),
+        );
+        let mut req = SessionRequest::new(Role::L1, "root", "general");
+        req.stack_override.push(StackCandidate {
+            engine: "mock".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid = host.open_session(req).unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            host.session_protocol(&sid)
+                .is_some_and(|proto| proto.state == SessionState::Ready)
+        });
+
+        let worker = worker::Worker::new();
+        let attached = Rc::new(Cell::new(false));
+        let attached_flag = attached.clone();
+        let host_clone = host.clone();
+        worker.call(
+            move |state| {
+                state.host = Some(host_clone);
+            },
+            move |()| attached_flag.set(true),
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            attached.get()
+        });
+
+        let close_done: Rc<RefCell<Option<worker::Outcome<()>>>> = Rc::new(RefCell::new(None));
+        let close_slot = close_done.clone();
+        let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let timer_reg = timer_slot.clone();
+        window::close_for_resume_async(
+            &worker,
+            sid.clone(),
+            std::time::Duration::from_secs(6),
+            Rc::new(|| true),
+            Rc::new(move |source| {
+                let old = if let Some(s) = source {
+                    timer_reg.borrow_mut().replace(s)
+                } else {
+                    timer_reg.borrow_mut().take()
+                };
+                if let Some(old) = old {
+                    old.remove();
+                }
+            }),
+            move |result| {
+                *close_slot.borrow_mut() = Some(result);
+            },
+        );
+
+        let rpc_done = Rc::new(Cell::new(false));
+        let rpc_flag = rpc_done.clone();
+        let rpc_start = std::time::Instant::now();
+        worker.call(
+            |state| state.host.as_ref().map(|h| h.overview_status().is_ok()),
+            move |ok| {
+                assert_eq!(ok, Some(true));
+                rpc_flag.set(true);
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            rpc_done.get()
+        });
+        assert!(
+            rpc_start.elapsed() < std::time::Duration::from_millis(150),
+            "regular Worker RPC must stay responsive during async session close wait"
+        );
+
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            close_done.borrow().is_some()
+        });
+        assert!(close_done.borrow_mut().take().unwrap().is_ok());
     });
 }

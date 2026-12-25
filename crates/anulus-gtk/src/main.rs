@@ -27,6 +27,8 @@ use gtk4::{gio, prelude::*};
 use i18n::{Key, Locale, text};
 use std::{cell::RefCell, env, ffi::OsString, path::PathBuf, process::ExitCode, rc::Rc};
 
+const DEFAULT_CONFIG_FILENAME: &str = "config.toml";
+
 pub(crate) fn should_use_single_instance(has_explicit_config: bool, isolated_test: bool) -> bool {
     !has_explicit_config && !isolated_test
 }
@@ -77,7 +79,7 @@ impl Options {
             xdg_config
                 .unwrap_or_else(|| home.join(".config"))
                 .join("anulus")
-                .join(text(Key::DefaultConfigLabel))
+                .join(DEFAULT_CONFIG_FILENAME)
         });
         Some((
             Self {

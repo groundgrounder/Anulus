@@ -1145,6 +1145,21 @@ pub fn parse_env_unset(input: &str) -> Result<Vec<String>, (Key, String)> {
     Ok(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    static THREAD_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn test_current_thread_probe_calls() -> usize {
+    THREAD_PROBE_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub fn test_reset_current_thread_probe_calls() {
+    THREAD_PROBE_CALLS.with(|count| count.set(0));
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandProbe {
     Empty,
@@ -1160,6 +1175,8 @@ fn is_executable_file(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn probe_command_in_path(command: &str, path_env: Option<&OsStr>) -> CommandProbe {
+    #[cfg(test)]
+    THREAD_PROBE_CALLS.with(|count| count.set(count.get() + 1));
     let trimmed = command.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return CommandProbe::Empty;
@@ -1188,10 +1205,27 @@ pub fn probe_command_in_path(command: &str, path_env: Option<&OsStr>) -> Command
     CommandProbe::NotFound
 }
 
-pub fn filter_unconfigured_discovered(
+pub fn resolve_programs_in_path<'a>(
+    programs: impl IntoIterator<Item = &'a str>,
+    path_env: Option<&OsStr>,
+) -> BTreeMap<String, PathBuf> {
+    let mut resolved = BTreeMap::new();
+    for raw in programs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || resolved.contains_key(trimmed) {
+            continue;
+        }
+        if let CommandProbe::Found(path) = probe_command_in_path(trimmed, path_env) {
+            resolved.insert(trimmed.to_owned(), path);
+        }
+    }
+    resolved
+}
+
+pub fn filter_unconfigured_discovered_cached(
     discovered: &[DiscoveredProtocolAgent],
     drafts: &[EngineDraft],
-    path_env: Option<&OsStr>,
+    resolved_programs: &BTreeMap<String, PathBuf>,
 ) -> Vec<DiscoveredProtocolAgent> {
     let configured_ids: BTreeSet<&str> = drafts.iter().map(|draft| draft.id.trim()).collect();
     let configured_programs: Vec<&str> = drafts
@@ -1203,12 +1237,9 @@ pub fn filter_unconfigured_discovered(
         .iter()
         .filter_map(|program| Path::new(program).file_name().and_then(OsStr::to_str))
         .collect();
-    let resolved_programs: BTreeSet<PathBuf> = configured_programs
+    let resolved_paths: BTreeSet<&Path> = configured_programs
         .iter()
-        .filter_map(|program| match probe_command_in_path(program, path_env) {
-            CommandProbe::Found(resolved) => Some(resolved),
-            _ => None,
-        })
+        .filter_map(|program| resolved_programs.get(*program).map(PathBuf::as_path))
         .collect();
 
     discovered
@@ -1216,11 +1247,25 @@ pub fn filter_unconfigured_discovered(
         .filter(|agent| {
             !configured_ids.contains(agent.id.as_str())
                 && !configured_programs.contains(&agent.command.as_str())
+                && !configured_programs
+                    .iter()
+                    .any(|program| Path::new(program) == agent.resolved_path.as_path())
                 && !program_basenames.contains(agent.command.as_str())
-                && !resolved_programs.contains(&agent.resolved_path)
+                && !resolved_paths.contains(agent.resolved_path.as_path())
         })
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+pub fn filter_unconfigured_discovered(
+    discovered: &[DiscoveredProtocolAgent],
+    drafts: &[EngineDraft],
+    path_env: Option<&OsStr>,
+) -> Vec<DiscoveredProtocolAgent> {
+    let resolved =
+        resolve_programs_in_path(drafts.iter().map(|draft| draft.program.as_str()), path_env);
+    filter_unconfigured_discovered_cached(discovered, drafts, &resolved)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
