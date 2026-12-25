@@ -241,10 +241,7 @@ enum ComposerPasteboard {
     }
 
     private static func formatPath(_ path: String) -> String {
-        guard path.contains(where: \.isWhitespace) || path.contains("\"") || path.contains("\\") else { return path }
-        let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "\"\(escaped)\""
+        FileInspectorStore.formatPathForComposer(path)
     }
 
     private static func saveImage(_ data: Data, temporaryDirectory: URL) throws -> URL {

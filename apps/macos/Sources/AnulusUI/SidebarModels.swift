@@ -403,14 +403,7 @@ public enum SidebarProjection {
     }
 
     public static func formatFileSize(_ bytes: Int64) -> String {
-        if bytes < 1024 {
-            return "\(bytes) B"
-        }
-        if bytes < 1024 * 1024 {
-            return "\(max(1, bytes / 1024)) KB"
-        }
-        let mb = Double(bytes) / (1024.0 * 1024.0)
-        return String(format: "%.1f MB", mb)
+        FileInspectorStore.formatByteSize(bytes)
     }
 }
 

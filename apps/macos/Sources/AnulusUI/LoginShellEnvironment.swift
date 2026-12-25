@@ -52,10 +52,6 @@ public enum LoginShellEnvironment {
 
     private static let cache = Cache(asyncProbe: { await probeAsync() })
 
-    public static func resolvedPath() async -> String? {
-        await resolvedSnapshot().path
-    }
-
     static func resolvedSnapshot(refresh: Bool = false) async -> Snapshot {
         await cache.snapshot(refresh: refresh)
     }

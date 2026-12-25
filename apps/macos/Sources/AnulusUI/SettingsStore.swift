@@ -470,24 +470,7 @@ public enum SettingsValidation {
     }
 
     public nonisolated static func abbreviateHomePath(_ path: String, homeDir: String = NSHomeDirectory()) -> String {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        let normalizedHome = URL(fileURLWithPath: homeDir, isDirectory: true).standardizedFileURL.path
-        let resolvedHome = URL(fileURLWithPath: homeDir, isDirectory: true)
-            .resolvingSymlinksInPath()
-            .standardizedFileURL.path
-        let candidates = resolvedHome == normalizedHome ? [normalizedHome] : [normalizedHome, resolvedHome]
-        for home in candidates where !home.isEmpty && home != "/" {
-            let cleanHome = home.hasSuffix("/") ? String(home.dropLast()) : home
-            if trimmed == cleanHome {
-                return "~"
-            }
-            let prefix = cleanHome + "/"
-            if trimmed.hasPrefix(prefix) {
-                return "~/" + trimmed.dropFirst(prefix.count)
-            }
-        }
-        return trimmed
+        LaunchOptions.abbreviateHome(path, homeDir: homeDir)
     }
 
     public nonisolated static func uniqueWorkspaceId(base: String, existing: Set<String>) -> String {

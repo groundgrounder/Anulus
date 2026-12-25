@@ -999,11 +999,6 @@ public final class AppStore {
         selectSession(parentId)
     }
 
-    public func killActiveSession() {
-        guard let sessionId = activeSessionId else { return }
-        killSession(sessionId)
-    }
-
     public func killSession(_ sessionId: String) {
         guard !isShutDown, let host else { return }
         trackHostTask { [weak self] in

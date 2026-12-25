@@ -27,7 +27,7 @@ final class ObservationBridge {
                 withObservationTracking {
                     self.read()
                 } onChange: { [weak self] in
-                    MainActor.assumeIsolated {
+                    DispatchQueue.main.async { [weak self] in
                         self?.observing = false
                         self?.request()
                     }

@@ -282,10 +282,20 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    public nonisolated static func resolveApplicationVersion(bundle: Bundle = .main) -> String {
+        if let raw = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "0.3.0"
+    }
+
     public func showAboutPanel() {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: L10n.string("app.title"),
-            .applicationVersion: "0.3.0",
+            .applicationVersion: Self.resolveApplicationVersion(),
         ])
     }
 

@@ -59,7 +59,6 @@ public enum ExternalFileChangeResult: Equatable, Sendable {
 
 public enum PendingInspectorAction: Equatable, Sendable {
     case navigateBack
-    case openEntry(FileDirectoryEntry)
     case openFile(url: URL, line: Int?, preferredMode: InspectorViewMode?)
     case browseWorkspace(path: String, displayName: String, switchToFiles: Bool)
 }
@@ -323,14 +322,6 @@ public final class FileInspectorStore {
         navigateBack()
     }
 
-    public func requestOpenEntry(_ entry: FileDirectoryEntry) async {
-        if hasUnsavedEdits {
-            pendingUnsavedAction = .openEntry(entry)
-            return
-        }
-        await openEntry(entry)
-    }
-
     public func requestOpenFile(at url: URL, line: Int?, preferredMode: InspectorViewMode?) async {
         let stdURL = url.standardizedFileURL
         let svgMode = Self.svgMode(for: stdURL, line: line, preferredMode: preferredMode)
@@ -391,8 +382,6 @@ public final class FileInspectorStore {
         switch action {
         case .navigateBack:
             navigateBack()
-        case let .openEntry(entry):
-            await openEntry(entry)
         case let .openFile(url, line, preferredMode):
             await openFile(at: url, line: line, preferredMode: preferredMode)
         case let .browseWorkspace(path, displayName, switchToFiles):
@@ -483,18 +472,6 @@ public final class FileInspectorStore {
         let parent = stdCurrent.deletingLastPathComponent()
         currentDirectoryURL = parent.path.hasPrefix(stdRoot.path) ? parent : stdRoot
         reloadDirectoryEntries()
-    }
-
-    public func openEntry(_ entry: FileDirectoryEntry) async {
-        if entry.isDirectory {
-            currentDirectoryURL = entry.url
-            mode = .files
-            clearDocumentState()
-            errorMessage = nil
-            reloadDirectoryEntries()
-        } else {
-            await openFile(at: entry.url, line: nil, preferredMode: nil)
-        }
     }
 
     public func togglePreviewAndSource() async {
