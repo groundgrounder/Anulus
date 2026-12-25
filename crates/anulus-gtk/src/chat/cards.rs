@@ -25,7 +25,7 @@ use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita as adw;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -34,7 +34,168 @@ use std::{
 pub type OpenLocationCallback = Rc<dyn Fn(Location)>;
 pub type ApprovalDecisionCallback = Rc<dyn Fn(ApprovalId, ApprovalDecision)>;
 
-const STREAM_MARKDOWN_THROTTLE_MS: u64 = 180;
+const STREAM_MARKDOWN_THROTTLE_MS: u64 = 40;
+const THOUGHT_STREAM_THROTTLE_MS: u64 = 40;
+const TOOL_OUTPUT_PREVIEW_BYTES: usize = 16 * 1024;
+const TOOL_OUTPUT_PREVIEW_LINES: usize = 200;
+const TOOL_OUTPUT_LINKIFY_MAX_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_MARKDOWN_PREPS: usize = 2;
+
+type MarkdownPrepTask = Box<dyn FnOnce(MarkdownPrepPermit)>;
+
+struct MarkdownPrepPermit;
+
+impl Drop for MarkdownPrepPermit {
+    fn drop(&mut self) {
+        let should_drain = MARKDOWN_PREPS.with(|cell| {
+            let mut sched = cell.borrow_mut();
+            sched.in_flight = sched.in_flight.saturating_sub(1);
+            !sched.queue.is_empty() && sched.in_flight < MAX_CONCURRENT_MARKDOWN_PREPS
+        });
+        if should_drain {
+            drain_markdown_preps();
+        }
+    }
+}
+
+#[derive(Default)]
+struct MarkdownPrepScheduler {
+    in_flight: usize,
+    queue: VecDeque<MarkdownPrepTask>,
+}
+
+thread_local! {
+    static MARKDOWN_PREPS: RefCell<MarkdownPrepScheduler> =
+        RefCell::new(MarkdownPrepScheduler::default());
+}
+
+fn enqueue_markdown_prep(low_priority: bool, task: MarkdownPrepTask) {
+    MARKDOWN_PREPS.with(|cell| {
+        let mut sched = cell.borrow_mut();
+        if low_priority {
+            sched.queue.push_back(task);
+        } else {
+            sched.queue.push_front(task);
+        }
+    });
+    drain_markdown_preps();
+}
+
+fn drain_markdown_preps() {
+    loop {
+        let next = MARKDOWN_PREPS.with(|cell| {
+            let mut sched = cell.borrow_mut();
+            if sched.in_flight >= MAX_CONCURRENT_MARKDOWN_PREPS {
+                return None;
+            }
+            let task = sched.queue.pop_front()?;
+            sched.in_flight += 1;
+            Some(task)
+        });
+        let Some(task) = next else {
+            break;
+        };
+        task(MarkdownPrepPermit);
+    }
+}
+
+/// Linkify plain text with zero main-thread filesystem `stat`: confident paths link immediately,
+/// and ambiguous candidates are verified off-thread with generation guarding.
+fn apply_linkified_text(
+    label: &gtk4::Label,
+    text: &str,
+    cwd: &Path,
+    dark: bool,
+    gen_slot: &Rc<Cell<u64>>,
+    cached_paths: &Rc<RefCell<Vec<location::DetectedPath>>>,
+) {
+    let generation = gen_slot.get().wrapping_add(1);
+    gen_slot.set(generation);
+    if text.len() > TOOL_OUTPUT_LINKIFY_MAX_BYTES {
+        cached_paths.borrow_mut().clear();
+        label.set_markup(&glib::markup_escape_text(text));
+        return;
+    }
+    let candidates = location::find_path_candidates(text);
+    let has_ambiguous = candidates.iter().any(|c| c.probe_path.is_some());
+    let confident = location::confident_paths_from_candidates(&candidates);
+    let markup = location::linkify_detected_paths(text, &confident, &link_foreground(dark));
+    *cached_paths.borrow_mut() = confident.clone();
+    label.set_markup(&markup);
+
+    if !has_ambiguous {
+        return;
+    }
+    let weak_label = label.downgrade();
+    let gen_ref = gen_slot.clone();
+    let paths_ref = cached_paths.clone();
+    let owned_text = text.to_owned();
+    let cwd = cwd.to_path_buf();
+    glib::MainContext::default().spawn_local(async move {
+        let verified = gio::spawn_blocking(move || {
+            location::verify_path_candidates(
+                candidates,
+                Some(&cwd),
+                location::DEFAULT_MAX_STAT_PROBES,
+            )
+        })
+        .await
+        .unwrap_or_default();
+        if gen_ref.get() != generation {
+            return;
+        }
+        let Some(label) = weak_label.upgrade() else {
+            return;
+        };
+        if verified != confident {
+            let fg = link_foreground(adw::StyleManager::default().is_dark());
+            let updated = location::linkify_detected_paths(&owned_text, &verified, &fg);
+            *paths_ref.borrow_mut() = verified;
+            label.set_markup(&updated);
+        }
+    });
+}
+
+fn retheme_linkified_label(
+    label: &gtk4::Label,
+    text: &str,
+    dark: bool,
+    cached_paths: &[location::DetectedPath],
+) {
+    if text.len() > TOOL_OUTPUT_LINKIFY_MAX_BYTES || cached_paths.is_empty() {
+        return;
+    }
+    let markup = location::linkify_detected_paths(text, cached_paths, &link_foreground(dark));
+    label.set_markup(&markup);
+}
+
+/// Truncate oversized tool output to a bounded UTF-8-safe preview (`<= 16 KiB` and `<= 200` lines).
+pub fn truncate_tool_output_preview(raw: &str) -> (String, bool) {
+    if raw.len() <= TOOL_OUTPUT_PREVIEW_BYTES {
+        let line_count = raw.lines().count();
+        if line_count <= TOOL_OUTPUT_PREVIEW_LINES {
+            return (raw.to_owned(), false);
+        }
+    }
+    let mut byte_end = 0usize;
+    for (lines, segment) in raw.split_inclusive('\n').enumerate() {
+        if lines >= TOOL_OUTPUT_PREVIEW_LINES {
+            break;
+        }
+        if byte_end + segment.len() > TOOL_OUTPUT_PREVIEW_BYTES {
+            let remaining = TOOL_OUTPUT_PREVIEW_BYTES.saturating_sub(byte_end);
+            let mut safe = remaining;
+            while safe > 0 && !raw.is_char_boundary(byte_end + safe) {
+                safe -= 1;
+            }
+            byte_end += safe;
+            break;
+        }
+        byte_end += segment.len();
+    }
+    let preview = raw[..byte_end].trim_end_matches('\n').to_owned();
+    (preview, byte_end < raw.len())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolStatusTone {
@@ -261,11 +422,165 @@ pub(crate) fn streaming_markdown_source(raw: &str) -> String {
     out
 }
 
+fn is_list_marker_line(rest: &str) -> bool {
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        return true;
+    }
+    let bytes = rest.as_bytes();
+    let mut digits = 0usize;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    digits > 0
+        && digits <= 9
+        && bytes.get(digits).is_some_and(|b| matches!(b, b'.' | b')'))
+        && bytes
+            .get(digits + 1)
+            .is_none_or(|b| matches!(b, b' ' | b'\t'))
+}
+
+fn is_top_level_block_starter(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('#')
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('|')
+        || is_list_marker_line(trimmed)
+}
+
+/// Split streaming Markdown into `(frozen_closed_prefix, active_trailing_tail)`.
+/// Only complete top-level blocks closed before a subsequent block are frozen so their GTK
+/// widgets remain mounted and never lose selection on subsequent streaming deltas.
+pub(crate) fn split_stable_markdown_prefix(raw: &str) -> (&str, &str) {
+    if raw.is_empty() {
+        return ("", "");
+    }
+    let mut offset = 0usize;
+    let mut in_frontmatter = false;
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut in_quote_or_list = false;
+    let mut last_blank_end: Option<usize> = None;
+    let mut just_closed_fence_end: Option<usize> = None;
+    let mut stable_end = 0usize;
+
+    for (idx, segment) in raw.split_inclusive('\n').enumerate() {
+        let complete = segment.ends_with('\n');
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let line_end = offset + segment.len();
+        offset = line_end;
+
+        if idx == 0 && (line == "---" || line == "+++") {
+            in_frontmatter = true;
+            continue;
+        }
+        if in_frontmatter {
+            if complete && (line == "---" || line == "..." || line == "+++") {
+                in_frontmatter = false;
+                stable_end = line_end;
+            }
+            continue;
+        }
+
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        let rest = &line[indent..];
+        let first = rest.chars().next();
+
+        if let Some((fence_char, fence_len)) = in_fence {
+            if complete && indent <= 3 && first == Some(fence_char) {
+                let run = rest.chars().take_while(|c| *c == fence_char).count();
+                if run >= fence_len && rest[run..].trim().is_empty() {
+                    in_fence = None;
+                    in_quote_or_list = false;
+                    just_closed_fence_end = Some(line_end);
+                }
+            }
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            if complete {
+                last_blank_end = Some(line_end);
+                just_closed_fence_end = None;
+            }
+            continue;
+        }
+
+        let is_continuation =
+            line.starts_with([' ', '\t']) || rest.starts_with('>') || is_list_marker_line(rest);
+
+        if let Some(blank_end) = last_blank_end.take() {
+            if !in_quote_or_list || !is_continuation {
+                stable_end = blank_end;
+                in_quote_or_list = false;
+            }
+        } else if let Some(closed_end) = just_closed_fence_end.take()
+            && is_top_level_block_starter(line)
+        {
+            stable_end = closed_end;
+            in_quote_or_list = false;
+        }
+
+        if indent <= 3 && matches!(first, Some('`' | '~')) {
+            let fence_char = first.unwrap();
+            let run = rest.chars().take_while(|c| *c == fence_char).count();
+            if run >= 3 && (fence_char != '`' || !rest[run..].contains('`')) {
+                in_fence = Some((fence_char, run));
+                in_quote_or_list = false;
+                continue;
+            }
+        }
+
+        if rest.starts_with('>') || is_list_marker_line(rest) {
+            in_quote_or_list = true;
+        } else if !is_continuation {
+            in_quote_or_list = false;
+        }
+    }
+
+    (&raw[..stable_end], &raw[stable_end..])
+}
+
+fn has_reference_link_def(raw: &str) -> bool {
+    let mut in_fence: Option<(char, usize)> = None;
+    for line in raw.lines() {
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        let rest = &line[indent..];
+        let first = rest.chars().next();
+        if let Some((fence_char, fence_len)) = in_fence {
+            if indent <= 3 && first == Some(fence_char) {
+                let run = rest.chars().take_while(|c| *c == fence_char).count();
+                if run >= fence_len && rest[run..].trim().is_empty() {
+                    in_fence = None;
+                }
+            }
+            continue;
+        }
+        if indent <= 3 && matches!(first, Some('`' | '~')) {
+            let fence_char = first.unwrap();
+            let run = rest.chars().take_while(|c| *c == fence_char).count();
+            if run >= 3 && (fence_char != '`' || !rest[run..].contains('`')) {
+                in_fence = Some((fence_char, run));
+                continue;
+            }
+        }
+        if indent <= 3
+            && rest.starts_with('[')
+            && let Some(pos) = rest.find("]:")
+            && pos > 1
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct UserBubble {
     pub widget: gtk4::Box,
     label: gtk4::Label,
     raw: String,
-    cwd: PathBuf,
+    cached_paths: Rc<RefCell<Vec<location::DetectedPath>>>,
+    _link_gen: Rc<Cell<u64>>,
 }
 
 impl UserBubble {
@@ -294,17 +609,15 @@ impl UserBubble {
         let label = gtk4::Label::new(None);
         label.add_css_class("chat-user-text");
         label.set_use_markup(true);
-        label.set_markup(&location::linkify_plain_text(
-            content,
-            Some(&cwd),
-            &link_foreground(dark),
-        ));
+        let cached_paths = Rc::new(RefCell::new(Vec::new()));
+        let link_gen = Rc::new(Cell::new(0u64));
+        apply_linkified_text(&label, content, &cwd, dark, &link_gen, &cached_paths);
         label.set_wrap(true);
         label.set_wrap_mode(pango::WrapMode::WordChar);
         label.set_xalign(0.0);
         crate::selection::enable_exclusive_selection(&label);
         label.set_vexpand(false);
-        connect_path_links(&label, cwd.clone(), home, on_open);
+        connect_path_links(&label, cwd, home, on_open);
 
         bubble.append(&label);
         row.append(&bubble);
@@ -313,16 +626,14 @@ impl UserBubble {
             widget: row,
             label,
             raw: content.to_owned(),
-            cwd,
+            cached_paths,
+            _link_gen: link_gen,
         }
     }
 
     pub fn apply_theme(&self, dark: bool) {
-        self.label.set_markup(&location::linkify_plain_text(
-            &self.raw,
-            Some(&self.cwd),
-            &link_foreground(dark),
-        ));
+        let cached = self.cached_paths.borrow();
+        retheme_linkified_label(&self.label, &self.raw, dark, &cached);
     }
 }
 
@@ -330,7 +641,8 @@ pub struct GovernanceCard {
     pub widget: gtk4::Box,
     body_label: gtk4::Label,
     raw: String,
-    cwd: PathBuf,
+    cached_paths: Rc<RefCell<Vec<location::DetectedPath>>>,
+    _link_gen: Rc<Cell<u64>>,
 }
 
 impl GovernanceCard {
@@ -401,17 +713,15 @@ impl GovernanceCard {
         let body_label = gtk4::Label::new(None);
         body_label.add_css_class("chat-gov-body");
         body_label.set_use_markup(true);
-        body_label.set_markup(&location::linkify_plain_text(
-            content,
-            Some(&cwd),
-            &link_foreground(dark),
-        ));
+        let cached_paths = Rc::new(RefCell::new(Vec::new()));
+        let link_gen = Rc::new(Cell::new(0u64));
+        apply_linkified_text(&body_label, content, &cwd, dark, &link_gen, &cached_paths);
         body_label.set_wrap(true);
         body_label.set_wrap_mode(pango::WrapMode::WordChar);
         body_label.set_xalign(0.0);
         crate::selection::enable_exclusive_selection(&body_label);
         body_label.set_vexpand(false);
-        connect_path_links(&body_label, cwd.clone(), home, on_open);
+        connect_path_links(&body_label, cwd, home, on_open);
 
         revealer.set_child(Some(&body_label));
         card.append(&revealer);
@@ -443,16 +753,14 @@ impl GovernanceCard {
             widget: card,
             body_label,
             raw: content.to_owned(),
-            cwd,
+            cached_paths,
+            _link_gen: link_gen,
         }
     }
 
     pub fn apply_theme(&self, dark: bool) {
-        self.body_label.set_markup(&location::linkify_plain_text(
-            &self.raw,
-            Some(&self.cwd),
-            &link_foreground(dark),
-        ));
+        let cached = self.cached_paths.borrow();
+        retheme_linkified_label(&self.body_label, &self.raw, dark, &cached);
     }
 }
 
@@ -826,6 +1134,8 @@ pub struct ThoughtRow {
     pub widget: gtk4::Box,
     body_label: gtk4::Label,
     raw: RefCell<String>,
+    dirty: Cell<bool>,
+    flush_timer: RefCell<Option<glib::SourceId>>,
 }
 
 impl ThoughtRow {
@@ -881,20 +1191,62 @@ impl ThoughtRow {
             }
         ));
 
-        Rc::new(Self {
+        let row = Rc::new(Self {
             widget,
             body_label,
             raw: RefCell::new(String::new()),
-        })
+            dirty: Cell::new(false),
+            flush_timer: RefCell::new(None),
+        });
+        row.widget.connect_destroy(glib::clone!(
+            #[weak]
+            row,
+            move |_| row.teardown()
+        ));
+        row
     }
 
-    pub fn append_delta(&self, delta: &str) {
-        let text = {
+    pub fn append_delta(self: &Rc<Self>, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        {
             let mut raw = self.raw.borrow_mut();
             raw.push_str(delta);
-            raw.clone()
-        };
+        }
+        self.dirty.set(true);
+        if self.flush_timer.borrow().is_some() {
+            return;
+        }
+        let source = glib::timeout_add_local_once(
+            Duration::from_millis(THOUGHT_STREAM_THROTTLE_MS),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    this.flush_timer.borrow_mut().take();
+                    this.flush_now();
+                }
+            ),
+        );
+        *self.flush_timer.borrow_mut() = Some(source);
+    }
+
+    pub fn flush_now(&self) {
+        if let Some(timer) = self.flush_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        if !self.dirty.replace(false) {
+            return;
+        }
+        let text = self.raw.borrow().clone();
         self.body_label.set_text(&text);
+    }
+
+    pub fn teardown(&self) {
+        if let Some(timer) = self.flush_timer.borrow_mut().take() {
+            timer.remove();
+        }
     }
 
     pub fn raw_text(&self) -> String {
@@ -909,10 +1261,16 @@ pub struct ToolRow {
     status_label: gtk4::Label,
     output_label: gtk4::Label,
     output_scroll: gtk4::ScrolledWindow,
+    expand_output_btn: gtk4::Button,
     title: RefCell<Option<String>>,
     kind: RefCell<Option<String>>,
     status: RefCell<Option<String>>,
     raw_output: RefCell<String>,
+    preview_output: RefCell<String>,
+    output_truncated: Cell<bool>,
+    output_expanded: Cell<bool>,
+    cached_paths: Rc<RefCell<Vec<location::DetectedPath>>>,
+    link_gen: Rc<Cell<u64>>,
     cwd: PathBuf,
     dark: Cell<bool>,
 }
@@ -985,7 +1343,15 @@ impl ToolRow {
             .build();
         output_scroll.add_css_class("chat-tool-scroll");
         output_scroll.set_visible(false);
-        revealer.set_child(Some(&output_scroll));
+        let expand_output_btn = gtk4::Button::with_label(text(Key::ChatDetailsLabel));
+        expand_output_btn.add_css_class("flat");
+        expand_output_btn.add_css_class("chat-gov-toggle");
+        expand_output_btn.set_halign(gtk4::Align::Start);
+        expand_output_btn.set_visible(false);
+        let output_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        output_wrap.append(&output_scroll);
+        output_wrap.append(&expand_output_btn);
+        revealer.set_child(Some(&output_wrap));
         widget.append(&revealer);
 
         toggle.connect_clicked(glib::clone!(
@@ -1011,13 +1377,33 @@ impl ToolRow {
             status_label,
             output_label,
             output_scroll,
+            expand_output_btn: expand_output_btn.clone(),
             title: RefCell::new(None),
             kind: RefCell::new(None),
             status: RefCell::new(None),
             raw_output: RefCell::new(String::new()),
+            preview_output: RefCell::new(String::new()),
+            output_truncated: Cell::new(false),
+            output_expanded: Cell::new(false),
+            cached_paths: Rc::new(RefCell::new(Vec::new())),
+            link_gen: Rc::new(Cell::new(0u64)),
             cwd,
             dark: Cell::new(dark),
         });
+        expand_output_btn.connect_clicked(glib::clone!(
+            #[weak]
+            row,
+            move |_| {
+                let next = !row.output_expanded.get();
+                row.output_expanded.set(next);
+                row.expand_output_btn.set_label(text(if next {
+                    Key::ChatHideDetailsLabel
+                } else {
+                    Key::ChatDetailsLabel
+                }));
+                row.refresh_output_markup();
+            }
+        ));
         row.apply_update(update);
         row
     }
@@ -1058,7 +1444,17 @@ impl ToolRow {
 
         let formatted = format_tool_output(&update.content, &update.structured_content);
         if !formatted.is_empty() {
+            let (preview, truncated) = truncate_tool_output_preview(&formatted);
             *self.raw_output.borrow_mut() = formatted;
+            *self.preview_output.borrow_mut() = preview;
+            self.output_truncated.set(truncated);
+            self.expand_output_btn.set_visible(truncated);
+            self.expand_output_btn
+                .set_label(text(if self.output_expanded.get() {
+                    Key::ChatHideDetailsLabel
+                } else {
+                    Key::ChatDetailsLabel
+                }));
             self.refresh_output_markup();
             self.output_scroll.set_visible(true);
         }
@@ -1083,17 +1479,51 @@ impl ToolRow {
 
     pub fn apply_theme(&self, dark: bool) {
         self.dark.set(dark);
-        if !self.raw_output.borrow().is_empty() {
-            self.refresh_output_markup();
+        let displayed = self.displayed_output_text();
+        if !displayed.is_empty() {
+            let cached = self.cached_paths.borrow();
+            retheme_linkified_label(&self.output_label, &displayed, dark, &cached);
+        }
+    }
+
+    fn displayed_output_text(&self) -> String {
+        if self.output_truncated.get() && !self.output_expanded.get() {
+            self.preview_output.borrow().clone()
+        } else {
+            self.raw_output.borrow().clone()
         }
     }
 
     fn refresh_output_markup(&self) {
-        let markup = {
-            let raw = self.raw_output.borrow();
-            location::linkify_plain_text(&raw, Some(&self.cwd), &link_foreground(self.dark.get()))
-        };
-        self.output_label.set_markup(&markup);
+        let displayed = self.displayed_output_text();
+        apply_linkified_text(
+            &self.output_label,
+            &displayed,
+            &self.cwd,
+            self.dark.get(),
+            &self.link_gen,
+            &self.cached_paths,
+        );
+    }
+
+    #[cfg(test)]
+    pub fn is_output_truncated(&self) -> bool {
+        self.output_truncated.get()
+    }
+
+    #[cfg(test)]
+    pub fn is_output_expanded(&self) -> bool {
+        self.output_expanded.get()
+    }
+
+    #[cfg(test)]
+    pub fn expand_output_button(&self) -> &gtk4::Button {
+        &self.expand_output_btn
+    }
+
+    #[cfg(test)]
+    pub fn displayed_output_len(&self) -> usize {
+        self.output_label.text().len()
     }
 }
 
@@ -1116,6 +1546,10 @@ pub struct SubagentCard {
     tool_status: RefCell<Option<String>>,
     raw_output: RefCell<String>,
     subagent: RefCell<SubagentInfo>,
+    prompt_paths: Rc<RefCell<Vec<location::DetectedPath>>>,
+    prompt_link_gen: Rc<Cell<u64>>,
+    output_paths: Rc<RefCell<Vec<location::DetectedPath>>>,
+    output_link_gen: Rc<Cell<u64>>,
     cwd: PathBuf,
     dark: Cell<bool>,
 }
@@ -1282,6 +1716,10 @@ impl SubagentCard {
             tool_status: RefCell::new(tool.status),
             raw_output: RefCell::new(tool.output.unwrap_or_default()),
             subagent: RefCell::new(subagent),
+            prompt_paths: Rc::new(RefCell::new(Vec::new())),
+            prompt_link_gen: Rc::new(Cell::new(0u64)),
+            output_paths: Rc::new(RefCell::new(Vec::new())),
+            output_link_gen: Rc::new(Cell::new(0u64)),
             cwd,
             dark: Cell::new(dark),
         });
@@ -1343,7 +1781,16 @@ impl SubagentCard {
 
     pub fn apply_theme(&self, dark: bool) {
         self.dark.set(dark);
-        self.refresh_linkified_details();
+        let prompt = self.subagent.borrow().prompt.clone();
+        if let Some(prompt) = nonblank(prompt.as_deref()) {
+            let cached = self.prompt_paths.borrow();
+            retheme_linkified_label(&self.prompt_label, prompt, dark, &cached);
+        }
+        let output = self.raw_output.borrow().clone();
+        if !output.trim().is_empty() {
+            let cached = self.output_paths.borrow();
+            retheme_linkified_label(&self.output_label, &output, dark, &cached);
+        }
     }
 
     pub fn snapshot(&self) -> TranscriptTool {
@@ -1417,26 +1864,35 @@ impl SubagentCard {
     }
 
     fn refresh_linkified_details(&self) {
-        let fg = link_foreground(self.dark.get());
-        let prompt_markup = {
+        let dark = self.dark.get();
+        let prompt_text = {
             let prompt = self.subagent.borrow().prompt.clone();
-            nonblank(prompt.as_deref())
-                .map(|prompt| location::linkify_plain_text(prompt, Some(&self.cwd), &fg))
+            nonblank(prompt.as_deref()).map(str::to_owned)
         };
-        if let Some(markup) = prompt_markup {
-            self.prompt_label.set_markup(&markup);
+        if let Some(prompt) = prompt_text {
+            apply_linkified_text(
+                &self.prompt_label,
+                &prompt,
+                &self.cwd,
+                dark,
+                &self.prompt_link_gen,
+                &self.prompt_paths,
+            );
             self.prompt_section.set_visible(true);
         } else {
             self.prompt_section.set_visible(false);
         }
 
-        let output_markup = {
-            let output = self.raw_output.borrow();
-            (!output.trim().is_empty())
-                .then(|| location::linkify_plain_text(&output, Some(&self.cwd), &fg))
-        };
-        if let Some(markup) = output_markup {
-            self.output_label.set_markup(&markup);
+        let output_text = self.raw_output.borrow().clone();
+        if !output_text.trim().is_empty() {
+            apply_linkified_text(
+                &self.output_label,
+                &output_text,
+                &self.cwd,
+                dark,
+                &self.output_link_gen,
+                &self.output_paths,
+            );
             self.output_section.set_visible(true);
         } else {
             self.output_section.set_visible(false);
@@ -1707,6 +2163,18 @@ impl TraceGroup {
     }
 
     pub fn seal(&self) {
+        let thoughts: Vec<Rc<ThoughtRow>> = self
+            .steps
+            .borrow()
+            .iter()
+            .filter_map(|step| match step {
+                TraceStep::Thought { row, .. } => Some(row.clone()),
+                TraceStep::Tool { .. } => None,
+            })
+            .collect();
+        for row in thoughts {
+            row.flush_now();
+        }
         if !self.is_active.replace(false) {
             self.refresh_chrome();
             return;
@@ -1717,6 +2185,21 @@ impl TraceGroup {
             self.chevron.set_icon_name(Some("pan-end-symbolic"));
         }
         self.refresh_chrome();
+    }
+
+    pub fn teardown(&self) {
+        let thoughts: Vec<Rc<ThoughtRow>> = self
+            .steps
+            .borrow()
+            .iter()
+            .filter_map(|step| match step {
+                TraceStep::Thought { row, .. } => Some(row.clone()),
+                TraceStep::Tool { .. } => None,
+            })
+            .collect();
+        for row in thoughts {
+            row.teardown();
+        }
     }
 
     pub fn apply_theme(&self, dark: bool) {
@@ -2059,6 +2542,10 @@ pub struct TextSegmentBlock {
     pub widget: gtk4::Box,
     item_id: Option<ItemId>,
     stream_label: gtk4::Label,
+    frozen_box: gtk4::Box,
+    active_box: gtk4::Box,
+    frozen_surfaces: RefCell<Vec<Rc<MarkdownSurface>>>,
+    frozen_prefix_len: Cell<usize>,
     surface: RefCell<Option<Rc<MarkdownSurface>>>,
     raw_text: RefCell<String>,
     cwd: PathBuf,
@@ -2081,7 +2568,7 @@ impl TextSegmentBlock {
         on_open: OpenLocationCallback,
         on_rendered: Option<Rc<dyn Fn()>>,
     ) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         widget.add_css_class("chat-assistant-body");
         widget.add_css_class("chat-text-segment");
         widget.set_hexpand(true);
@@ -2101,10 +2588,28 @@ impl TextSegmentBlock {
         stream_label.set_visible(false);
         widget.append(&stream_label);
 
+        let frozen_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        frozen_box.set_hexpand(true);
+        frozen_box.set_vexpand(false);
+        frozen_box.set_valign(gtk4::Align::Start);
+        frozen_box.set_visible(false);
+        widget.append(&frozen_box);
+
+        let active_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        active_box.set_hexpand(true);
+        active_box.set_vexpand(false);
+        active_box.set_valign(gtk4::Align::Start);
+        active_box.set_visible(false);
+        widget.append(&active_box);
+
         Rc::new(Self {
             widget,
             item_id,
             stream_label,
+            frozen_box,
+            active_box,
+            frozen_surfaces: RefCell::new(Vec::new()),
+            frozen_prefix_len: Cell::new(0),
             surface: RefCell::new(None),
             raw_text: RefCell::new(String::new()),
             cwd,
@@ -2123,14 +2628,12 @@ impl TextSegmentBlock {
         if delta.is_empty() {
             return;
         }
-        let show_plain = self.surface.borrow().is_none();
-        let plain_text = {
-            let mut raw = self.raw_text.borrow_mut();
-            raw.push_str(delta);
-            show_plain.then(|| raw.clone())
-        };
-        if let Some(text) = plain_text {
-            self.stream_label.set_text(&text);
+        let show_plain =
+            self.surface.borrow().is_none() && self.frozen_surfaces.borrow().is_empty();
+        {
+            self.raw_text.borrow_mut().push_str(delta);
+        }
+        if show_plain && !self.stream_label.is_visible() {
             self.stream_label.set_visible(true);
         }
         self.text_version
@@ -2157,122 +2660,233 @@ impl TextSegmentBlock {
                     if this.raw_text.borrow().trim().is_empty() {
                         return;
                     }
-                    this.render_markdown_async(false);
+                    this.render_markdown_async(false, false);
                 }
             ),
         );
         *self.stream_timer.borrow_mut() = Some(source);
     }
 
-    fn finalize(self: &Rc<Self>) {
+    fn finalize_with_priority(self: &Rc<Self>, low_priority: bool) {
         self.finalized.set(true);
         if let Some(timer) = self.stream_timer.borrow_mut().take() {
             timer.remove();
         }
         if !self.raw_text.borrow().trim().is_empty() {
-            self.render_markdown_async(true);
+            self.render_markdown_async(true, low_priority);
         }
     }
 
-    fn render_markdown_async(self: &Rc<Self>, is_final: bool) {
+    fn render_markdown_async(self: &Rc<Self>, is_final: bool, low_priority: bool) {
         let generation = self.render_gen.get().wrapping_add(1);
         self.render_gen.set(generation);
         let snapshot_version = self.text_version.get();
-        let source = {
+        let prev_frozen = self.frozen_prefix_len.get();
+        let (rebuild_all, new_frozen, delta_frozen_src, tail_src) = {
             let raw = self.raw_text.borrow();
-            if is_final {
-                raw.clone()
+            if is_final && prev_frozen == 0 {
+                (false, 0, None, raw.clone())
+            } else if is_final && has_reference_link_def(&raw) {
+                (true, 0, None, raw.clone())
             } else {
-                streaming_markdown_source(&raw)
+                let (prefix, _) = split_stable_markdown_prefix(&raw);
+                let target_frozen = if is_final {
+                    prev_frozen
+                } else {
+                    prefix.len().max(prev_frozen)
+                };
+                let delta_frozen = (target_frozen > prev_frozen)
+                    .then(|| raw[prev_frozen..target_frozen].to_owned())
+                    .filter(|s| !s.trim().is_empty());
+                let tail_raw = &raw[target_frozen..];
+                let tail = if tail_raw.trim().is_empty() {
+                    String::new()
+                } else if is_final {
+                    tail_raw.to_owned()
+                } else {
+                    streaming_markdown_source(tail_raw)
+                };
+                (false, target_frozen, delta_frozen, tail)
             }
         };
         let dark = self.dark.get();
         let content_width = self.content_width.get().max(240.0);
         let base_dir = Some(self.cwd.clone());
-        let options = RenderOptions {
-            style: RenderStyle::Compact,
-            dark,
-            content_width,
-            base_dir,
-        };
+        let weak_self = Rc::downgrade(self);
 
-        glib::MainContext::default().spawn_local(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            async move {
-                let (prepared, engine) = gio::spawn_blocking(move || {
-                    let engine = markdown::shared_diagram_engine();
-                    let prepared =
-                        markdown::prepare_markdown(&source, false, options, engine.as_ref());
-                    (prepared, engine)
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    let fallback = markdown::prepare_markdown(
-                        "",
-                        false,
-                        RenderOptions {
-                            style: RenderStyle::Compact,
-                            dark,
-                            content_width,
-                            base_dir: None,
-                        },
-                        None,
-                    );
-                    (fallback, None)
-                });
+        enqueue_markdown_prep(
+            low_priority,
+            Box::new(move |permit| {
+                let Some(this) = weak_self.upgrade() else {
+                    drop(permit);
+                    return;
+                };
                 if this.render_gen.get() != generation {
+                    drop(permit);
                     return;
                 }
-                let on_open = this.on_open.clone();
-                let callbacks = MarkdownCallbacks {
-                    on_open_path: Some(Rc::new(move |path, line, col| {
-                        on_open(Location { path, line, col });
-                    })),
-                    on_open_uri: None,
+                let weak_inner = weak_self;
+                let options_frozen = RenderOptions {
+                    style: RenderStyle::Compact,
+                    dark,
+                    content_width,
+                    base_dir: base_dir.clone(),
                 };
-                let surface = Rc::new(markdown::mount_prepared(prepared, engine, callbacks));
-                let live_dark = adw::StyleManager::default().is_dark();
-                if live_dark != dark {
-                    surface.apply_theme(live_dark);
-                }
-                let live_width = this.content_width.get();
-                if (live_width - content_width).abs() > 2.0 {
-                    surface.relayout_to_width(live_width);
-                }
-                clear(&this.widget);
-                this.widget.append(&surface.widget);
-                *this.surface.borrow_mut() = Some(surface);
-                let cb = this.on_rendered.borrow().clone();
-                if let Some(cb) = cb {
-                    cb();
-                }
-                if !is_final
-                    && !this.finalized.get()
-                    && this.text_version.get() != snapshot_version
-                    && this.stream_timer.borrow().is_none()
-                {
-                    this.schedule_stream_render();
-                }
-            }
-        ));
+                let options_tail = RenderOptions {
+                    style: RenderStyle::Compact,
+                    dark,
+                    content_width,
+                    base_dir,
+                };
+                glib::MainContext::default().spawn_local(async move {
+                    let (frozen_prep, tail_prep, engine) = gio::spawn_blocking(move || {
+                        let engine = markdown::shared_diagram_engine();
+                        let frozen_prep = delta_frozen_src.map(|src| {
+                            markdown::prepare_markdown(&src, false, options_frozen, engine.as_ref())
+                        });
+                        let tail_prep = (!tail_src.is_empty()).then(|| {
+                            markdown::prepare_markdown(
+                                &tail_src,
+                                false,
+                                options_tail,
+                                engine.as_ref(),
+                            )
+                        });
+                        (frozen_prep, tail_prep, engine)
+                    })
+                    .await
+                    .unwrap_or_else(|_| (None, None, None));
+                    drop(permit);
+                    let Some(this) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    if this.render_gen.get() != generation {
+                        return;
+                    }
+                    let on_open = this.on_open.clone();
+                    let callbacks = MarkdownCallbacks {
+                        on_open_path: Some(Rc::new(move |path, line, col| {
+                            on_open(Location { path, line, col });
+                        })),
+                        on_open_uri: None,
+                    };
+                    let live_dark = adw::StyleManager::default().is_dark();
+                    let live_width = this.content_width.get();
+
+                    if rebuild_all {
+                        clear(&this.frozen_box);
+                        this.frozen_surfaces.borrow_mut().clear();
+                        this.frozen_box.set_visible(false);
+                        this.frozen_prefix_len.set(0);
+                    }
+
+                    let mut mounted_any = false;
+                    if let Some(prep) = frozen_prep {
+                        let surface = Rc::new(markdown::mount_prepared(
+                            prep,
+                            engine.clone(),
+                            callbacks.clone(),
+                        ));
+                        if live_dark != dark {
+                            surface.apply_theme(live_dark);
+                        }
+                        if (live_width - content_width).abs() > 2.0 {
+                            surface.relayout_to_width(live_width);
+                        }
+                        this.frozen_box.append(&surface.widget);
+                        this.frozen_box.set_visible(true);
+                        this.frozen_surfaces.borrow_mut().push(surface);
+                        mounted_any = true;
+                    }
+                    if new_frozen > this.frozen_prefix_len.get() {
+                        this.frozen_prefix_len.set(new_frozen);
+                    }
+
+                    clear(&this.active_box);
+                    if let Some(prep) = tail_prep {
+                        let surface = Rc::new(markdown::mount_prepared(prep, engine, callbacks));
+                        if live_dark != dark {
+                            surface.apply_theme(live_dark);
+                        }
+                        if (live_width - content_width).abs() > 2.0 {
+                            surface.relayout_to_width(live_width);
+                        }
+                        this.active_box.append(&surface.widget);
+                        this.active_box.set_visible(true);
+                        *this.surface.borrow_mut() = Some(surface);
+                        mounted_any = true;
+                    } else {
+                        this.active_box.set_visible(false);
+                        this.surface.borrow_mut().take();
+                    }
+
+                    if (mounted_any
+                        || !this.frozen_surfaces.borrow().is_empty()
+                        || this.surface.borrow().is_some())
+                        && this.stream_label.parent().is_some()
+                    {
+                        this.widget.remove(&this.stream_label);
+                    }
+
+                    let cb = this.on_rendered.borrow().clone();
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                    if !is_final
+                        && !this.finalized.get()
+                        && this.text_version.get() != snapshot_version
+                        && this.stream_timer.borrow().is_none()
+                    {
+                        this.schedule_stream_render();
+                    }
+                });
+            }),
+        );
     }
 
     fn apply_theme(&self, dark: bool) {
         self.dark.set(dark);
+        let frozen = self.frozen_surfaces.borrow().clone();
+        for surface in frozen {
+            surface.apply_theme(dark);
+        }
         let surface = self.surface.borrow().clone();
         if let Some(surface) = surface {
             surface.apply_theme(dark);
         }
     }
 
+    pub(crate) fn update_content_width(&self, width: f64) {
+        self.content_width.set(width.max(240.0));
+    }
+
     fn relayout_to_width(&self, width: f64) {
         let clamped = width.max(240.0);
         self.content_width.set(clamped);
+        let frozen = self.frozen_surfaces.borrow().clone();
+        for surface in frozen {
+            if surface.has_diagrams() {
+                surface.relayout_to_width(clamped);
+            }
+        }
         let surface = self.surface.borrow().clone();
-        if let Some(surface) = surface {
+        if let Some(surface) = surface
+            && surface.has_diagrams()
+        {
             surface.relayout_to_width(clamped);
         }
+    }
+
+    fn has_diagrams(&self) -> bool {
+        self.frozen_surfaces
+            .borrow()
+            .iter()
+            .any(|s| s.has_diagrams())
+            || self
+                .surface
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.has_diagrams())
     }
 
     fn set_on_rendered(&self, callback: Option<Rc<dyn Fn()>>) {
@@ -2288,13 +2902,22 @@ impl TextSegmentBlock {
         if let Some(timer) = self.stream_timer.borrow_mut().take() {
             timer.remove();
         }
+        self.frozen_surfaces.borrow_mut().clear();
         self.surface.borrow_mut().take();
         self.on_rendered.borrow_mut().take();
     }
 
     #[cfg(test)]
     pub fn surface(&self) -> Option<Rc<MarkdownSurface>> {
-        self.surface.borrow().clone()
+        self.surface
+            .borrow()
+            .clone()
+            .or_else(|| self.frozen_surfaces.borrow().last().cloned())
+    }
+
+    #[cfg(test)]
+    pub fn frozen_surfaces(&self) -> Vec<Rc<MarkdownSurface>> {
+        self.frozen_surfaces.borrow().clone()
     }
 
     #[cfg(test)]
@@ -2832,7 +3455,12 @@ impl AssistantTurnCard {
                 }
             }
         }
-        self.finalize(entry.status, entry.model.as_deref(), entry.usage.as_ref());
+        self.finalize_with_priority(
+            entry.status,
+            entry.model.as_deref(),
+            entry.usage.as_ref(),
+            true,
+        );
     }
 
     pub fn combined_text(&self) -> String {
@@ -2896,6 +3524,16 @@ impl AssistantTurnCard {
         resolved_model: Option<&str>,
         usage: Option<&TurnUsage>,
     ) {
+        self.finalize_with_priority(status, resolved_model, usage, false);
+    }
+
+    fn finalize_with_priority(
+        self: &Rc<Self>,
+        status: TurnStatus,
+        resolved_model: Option<&str>,
+        usage: Option<&TurnUsage>,
+        low_priority: bool,
+    ) {
         self.finalized.set(true);
         self.final_status.set(status);
         *self.final_model.borrow_mut() = resolved_model
@@ -2923,7 +3561,7 @@ impl AssistantTurnCard {
             group.seal();
         }
         for seg in &segments {
-            seg.finalize();
+            seg.finalize_with_priority(low_priority);
         }
 
         let meta = format_turn_metadata(status, resolved_model, usage);
@@ -2966,6 +3604,30 @@ impl AssistantTurnCard {
         }
     }
 
+    pub fn update_content_width(&self, width: f64) {
+        let clamped = width.max(240.0);
+        self.content_width.set(clamped);
+        let segments: Vec<Rc<TextSegmentBlock>> = self
+            .blocks
+            .borrow()
+            .iter()
+            .filter_map(|block| match block {
+                TurnBlockEntry::TextSegment(seg) => Some(seg.clone()),
+                _ => None,
+            })
+            .collect();
+        for seg in segments {
+            seg.update_content_width(clamped);
+        }
+    }
+
+    pub fn has_diagrams(&self) -> bool {
+        self.blocks
+            .borrow()
+            .iter()
+            .any(|block| matches!(block, TurnBlockEntry::TextSegment(seg) if seg.has_diagrams()))
+    }
+
     pub fn relayout_to_width(&self, width: f64) {
         let clamped = width.max(240.0);
         self.content_width.set(clamped);
@@ -2989,9 +3651,8 @@ impl AssistantTurnCard {
             match block {
                 TurnBlockEntry::TextSegment(seg) => seg.teardown(),
                 TurnBlockEntry::UserInput(card) => card.clear_draft_and_secrets(),
-                TurnBlockEntry::TraceGroup(_)
-                | TurnBlockEntry::Subagent(_)
-                | TurnBlockEntry::Approval(_) => {}
+                TurnBlockEntry::TraceGroup(group) => group.teardown(),
+                TurnBlockEntry::Subagent(_) | TurnBlockEntry::Approval(_) => {}
             }
         }
         self.on_user_input_submit.borrow_mut().take();

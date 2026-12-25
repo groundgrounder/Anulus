@@ -575,6 +575,7 @@ impl ChatComposer {
         true
     }
 
+    #[cfg(test)]
     pub fn insert_pasted_texture(
         &self,
         texture: &gdk::Texture,
@@ -621,10 +622,33 @@ impl ChatComposer {
             || formats.contain_mime_type("image/bmp");
         if !has_plain_text && has_image {
             let weak = Rc::downgrade(self);
+            let temp_root = std::env::temp_dir();
             clipboard.read_texture_async(gio::Cancellable::NONE, move |result| {
-                if let (Some(this), Ok(Some(texture))) = (weak.upgrade(), result) {
-                    let _ = this.insert_pasted_texture(&texture, &std::env::temp_dir());
-                }
+                let (Some(_this), Ok(Some(texture))) = (weak.upgrade(), result) else {
+                    return;
+                };
+                let weak_insert = weak.clone();
+                let temp_root = temp_root.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let saved = gio::spawn_blocking(move || {
+                        let png = texture.save_to_png_bytes();
+                        save_pasted_png_bytes(png.as_ref(), &temp_root)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("paste worker failed".to_owned()));
+                    let Ok(path) = saved else {
+                        return;
+                    };
+                    let inserted = weak_insert.upgrade().is_some_and(|this| {
+                        this.enabled.get() && this.insert_paths(std::slice::from_ref(&path))
+                    });
+                    if !inserted {
+                        let _ = gio::spawn_blocking(move || {
+                            let _ = fs::remove_file(path);
+                        })
+                        .await;
+                    }
+                });
             });
             return true;
         }
@@ -1639,9 +1663,14 @@ fn wrap_popover_scroll(child: &gtk4::Box, min_width: i32, max_height: i32) -> gt
         .build()
 }
 
+pub const MAX_PASTED_PNG_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn save_pasted_png_bytes(bytes: &[u8], temp_root: &Path) -> Result<PathBuf, String> {
     if bytes.is_empty() {
         return Err("empty image payload".to_owned());
+    }
+    if bytes.len() > MAX_PASTED_PNG_BYTES {
+        return Err("pasted image exceeds 16 MiB limit".to_owned());
     }
     let dir = temp_root.join("anulus-pasted-images");
     match fs::symlink_metadata(&dir) {
