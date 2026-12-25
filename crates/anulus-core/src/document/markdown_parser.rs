@@ -124,7 +124,7 @@ pub struct TableCell {
     pub links: Vec<LinkSpan>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableData {
     pub alignments: Vec<TableAlignment>,
     pub headers: Vec<TableCell>,
@@ -210,49 +210,41 @@ pub fn parse_frontmatter(source: &str) -> (Vec<(String, String)>, &str) {
         return (Vec::new(), source);
     };
 
-    let mut entries: Vec<(String, String)> = Vec::new();
-    let mut pending_list_key: Option<String> = None;
-    let mut pending_list_items: Vec<String> = Vec::new();
-
-    let flush_list =
-        |key: &mut Option<String>, items: &mut Vec<String>, entries: &mut Vec<(String, String)>| {
-            if let Some(k) = key.take() {
-                entries.push((k, items.join(", ")));
-                items.clear();
-            }
-        };
+    let mut entries = Vec::new();
+    let mut pending: Option<(String, Vec<String>)> = None;
+    let flush = |pending: &mut Option<(String, Vec<String>)>, out: &mut Vec<(String, String)>| {
+        if let Some((k, items)) = pending.take() {
+            out.push((k, items.join(", ")));
+        }
+    };
 
     for line in raw_lines {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(item) = trimmed.strip_prefix("- ")
-            && pending_list_key.is_some()
-        {
-            pending_list_items.push(unquote_yaml(item));
+        if let (Some(item), Some((_, items))) = (trimmed.strip_prefix("- "), pending.as_mut()) {
+            items.push(unquote_yaml(item));
             continue;
         }
-        flush_list(&mut pending_list_key, &mut pending_list_items, &mut entries);
+        flush(&mut pending, &mut entries);
         if let Some((key, value)) = line.split_once(':') {
-            let key = key.trim();
+            let (key, value) = (key.trim(), value.trim());
             if key.is_empty() {
                 continue;
             }
-            let value = value.trim();
             if value.is_empty() {
-                pending_list_key = Some(key.to_owned());
+                pending = Some((key.to_owned(), Vec::new()));
             } else {
                 entries.push((key.to_owned(), unquote_yaml(value)));
             }
         }
     }
-    flush_list(&mut pending_list_key, &mut pending_list_items, &mut entries);
+    flush(&mut pending, &mut entries);
 
     if entries.is_empty() {
         return (Vec::new(), source);
     }
-
     (entries, &after_open[body_start..])
 }
 
@@ -261,49 +253,43 @@ fn unquote_yaml(value: &str) -> String {
 }
 
 fn unquote_yaml_bounded(value: &str, depth: usize) -> String {
-    let trimmed = value.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    let t = value.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
     {
-        trimmed[1..trimmed.len() - 1].to_owned()
-    } else if depth < MAX_YAML_LIST_DEPTH && trimmed.starts_with('[') && trimmed.ends_with(']') {
-        trimmed[1..trimmed.len() - 1]
+        t[1..t.len() - 1].to_owned()
+    } else if depth < MAX_YAML_LIST_DEPTH && t.starts_with('[') && t.ends_with(']') {
+        t[1..t.len() - 1]
             .split(',')
-            .map(|part| unquote_yaml_bounded(part, depth + 1))
-            .filter(|part| !part.is_empty())
+            .map(|p| unquote_yaml_bounded(p, depth + 1))
+            .filter(|p| !p.is_empty())
             .collect::<Vec<_>>()
             .join(", ")
     } else {
-        trimmed.to_owned()
+        t.to_owned()
     }
 }
 
 pub fn has_unclosed_tail_fence(source: &str) -> bool {
     let mut open: Option<(char, usize)> = None;
     for line in source.lines() {
-        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
         if indent > 3 {
             continue;
         }
         let rest = &line[indent..];
         let first = rest.chars().next();
-        if let Some((fence_char, fence_len)) = open {
-            if first == Some(fence_char) {
-                let run = rest.chars().take_while(|c| *c == fence_char).count();
-                if run >= fence_len && rest[run..].trim().is_empty() {
+        if let Some((fc, fl)) = open {
+            if first == Some(fc) {
+                let run = rest.chars().take_while(|&c| c == fc).count();
+                if run >= fl && rest[run..].trim().is_empty() {
                     open = None;
                 }
             }
-        } else if matches!(first, Some('`' | '~')) {
-            let fence_char = first.unwrap();
-            let run = rest.chars().take_while(|c| *c == fence_char).count();
-            if run >= 3 {
-                let info = &rest[run..];
-                if fence_char == '`' && info.contains('`') {
-                    continue;
-                }
-                open = Some((fence_char, run));
+        } else if let Some(fc @ ('`' | '~')) = first {
+            let run = rest.chars().take_while(|&c| c == fc).count();
+            if run >= 3 && (fc != '`' || !rest[run..].contains('`')) {
+                open = Some((fc, run));
             }
         }
     }
@@ -325,29 +311,18 @@ struct RichBuilder {
 impl RichBuilder {
     fn take_block(&mut self) -> Option<RichTextBlock> {
         self.end_paragraph();
-        if self.text.trim().is_empty() {
-            self.clear();
-            return None;
-        }
-        let block = RichTextBlock {
+        let block = (!self.text.trim().is_empty()).then(|| RichTextBlock {
             text: std::mem::take(&mut self.text),
             spans: std::mem::take(&mut self.spans),
             links: std::mem::take(&mut self.links),
             paragraphs: std::mem::take(&mut self.paragraphs),
-        };
-        self.clear();
-        Some(block)
+        });
+        *self = Self::default();
+        block
     }
 
     fn clear(&mut self) {
-        self.text.clear();
-        self.char_len = 0;
-        self.spans.clear();
-        self.links.clear();
-        self.paragraphs.clear();
-        self.style_stack.clear();
-        self.link_stack.clear();
-        self.para_start = None;
+        *self = Self::default();
     }
 
     fn ensure_paragraph(
@@ -373,54 +348,56 @@ impl RichBuilder {
     }
 
     fn end_paragraph(&mut self) {
-        if let Some((start, indent_level, heading_level, is_quote, is_list_item)) =
+        let Some((start, indent_level, heading_level, is_quote, is_list_item)) =
             self.para_start.take()
-            && self.char_len > start
-        {
-            self.paragraphs.push(ParagraphMeta {
+        else {
+            return;
+        };
+        if self.char_len <= start {
+            return;
+        }
+        let end = self.char_len;
+        self.paragraphs.push(ParagraphMeta {
+            start,
+            end,
+            indent_level,
+            heading_level,
+            is_quote,
+            is_list_item,
+        });
+        if is_quote {
+            self.spans.push(InlineSpan {
                 start,
-                end: self.char_len,
-                indent_level,
-                heading_level,
-                is_quote,
-                is_list_item,
+                end,
+                kind: InlineStyleKind::Quote,
             });
-            if is_quote {
-                self.spans.push(InlineSpan {
-                    start,
-                    end: self.char_len,
-                    kind: InlineStyleKind::Quote,
-                });
-            }
-            if let Some(level) = heading_level {
-                self.spans.push(InlineSpan {
-                    start,
-                    end: self.char_len,
-                    kind: InlineStyleKind::Heading(level),
-                });
-            }
+        }
+        if let Some(level) = heading_level {
+            self.spans.push(InlineSpan {
+                start,
+                end,
+                kind: InlineStyleKind::Heading(level),
+            });
         }
     }
 
     fn push_raw(&mut self, value: &str) {
-        if value.is_empty() {
-            return;
+        if !value.is_empty() {
+            self.text.push_str(value);
+            self.char_len += value.chars().count();
         }
-        self.text.push_str(value);
-        self.char_len += value.chars().count();
     }
 
     fn push_styled(&mut self, value: &str, kind: InlineStyleKind) {
-        if value.is_empty() {
-            return;
+        if !value.is_empty() {
+            let start = self.char_len;
+            self.push_raw(value);
+            self.spans.push(InlineSpan {
+                start,
+                end: self.char_len,
+                kind,
+            });
         }
-        let start = self.char_len;
-        self.push_raw(value);
-        self.spans.push(InlineSpan {
-            start,
-            end: self.char_len,
-            kind,
-        });
     }
 
     fn start_style(&mut self, kind: InlineStyleKind) {
@@ -468,10 +445,9 @@ enum ListKind {
     Ordered(u64),
 }
 
+#[derive(Default)]
 struct TableBuilder {
-    alignments: Vec<TableAlignment>,
-    headers: Vec<TableCell>,
-    rows: Vec<Vec<TableCell>>,
+    data: TableData,
     current_row: Vec<TableCell>,
     in_head: bool,
     cell: RichBuilder,
@@ -479,21 +455,19 @@ struct TableBuilder {
 
 impl TableBuilder {
     fn new(alignments: &[Alignment]) -> Self {
-        let alignments = alignments
-            .iter()
-            .map(|align| match align {
-                Alignment::Center => TableAlignment::Center,
-                Alignment::Right => TableAlignment::Right,
-                Alignment::Left | Alignment::None => TableAlignment::Left,
-            })
-            .collect();
         Self {
-            alignments,
-            headers: Vec::new(),
-            rows: Vec::new(),
-            current_row: Vec::new(),
-            in_head: false,
-            cell: RichBuilder::default(),
+            data: TableData {
+                alignments: alignments
+                    .iter()
+                    .map(|a| match a {
+                        Alignment::Center => TableAlignment::Center,
+                        Alignment::Right => TableAlignment::Right,
+                        Alignment::Left | Alignment::None => TableAlignment::Left,
+                    })
+                    .collect(),
+                ..TableData::default()
+            },
+            ..Self::default()
         }
     }
 
@@ -504,35 +478,136 @@ impl TableBuilder {
             links: std::mem::take(&mut self.cell.links),
         };
         self.cell.clear();
-        if self.in_head {
-            self.headers.push(cell);
+        (if self.in_head {
+            &mut self.data.headers
         } else {
-            self.current_row.push(cell);
-        }
+            &mut self.current_row
+        })
+        .push(cell);
     }
 
     fn finish_row(&mut self) {
         if !self.in_head && !self.current_row.is_empty() {
-            self.rows.push(std::mem::take(&mut self.current_row));
-        }
-    }
-
-    fn into_data(self) -> TableData {
-        TableData {
-            alignments: self.alignments,
-            headers: self.headers,
-            rows: self.rows,
+            self.data.rows.push(std::mem::take(&mut self.current_row));
         }
     }
 }
 
-struct BlockWalker {
-    blocks: Vec<ParsedBlock>,
+#[derive(Default)]
+struct ListRichState {
     rich: RichBuilder,
     list_stack: Vec<ListKind>,
+    item_needs_prefix: bool,
+    cycle_bullets: bool,
+}
+
+impl ListRichState {
+    fn new(cycle_bullets: bool) -> Self {
+        Self {
+            cycle_bullets,
+            ..Self::default()
+        }
+    }
+
+    fn indent_level(&self, quote_depth: usize) -> u8 {
+        (self.list_stack.len() + quote_depth).min(u8::MAX as usize) as u8
+    }
+
+    fn emit_pending_prefix(&mut self, task: Option<bool>) {
+        if !self.item_needs_prefix {
+            return;
+        }
+        self.item_needs_prefix = false;
+        if let Some(checked) = task {
+            let (glyph, kind) = if checked {
+                ("☑ ", InlineStyleKind::TaskChecked)
+            } else {
+                ("☐ ", InlineStyleKind::TaskUnchecked)
+            };
+            self.rich.push_styled(glyph, kind);
+            return;
+        }
+        let depth = self.list_stack.len();
+        if let Some(kind) = self.list_stack.last_mut() {
+            match kind {
+                ListKind::Unordered => {
+                    let bullet = if self.cycle_bullets {
+                        match depth % 3 {
+                            1 => "• ",
+                            2 => "◦ ",
+                            _ => "▪ ",
+                        }
+                    } else {
+                        "• "
+                    };
+                    self.rich.push_styled(bullet, InlineStyleKind::Muted);
+                }
+                ListKind::Ordered(next) => {
+                    let prefix = format!("{next}. ");
+                    *next += 1;
+                    self.rich.push_styled(&prefix, InlineStyleKind::Muted);
+                }
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: &Event<'_>, quote_depth: usize, heading_level: Option<u8>) {
+        let indent = self.indent_level(quote_depth);
+        let is_list = !self.list_stack.is_empty();
+        match event {
+            Event::Start(Tag::Paragraph) => {
+                self.rich
+                    .ensure_paragraph(indent, heading_level, quote_depth > 0, is_list);
+                self.emit_pending_prefix(None);
+            }
+            Event::End(TagEnd::Paragraph) => self.rich.end_paragraph(),
+            Event::Start(Tag::List(start)) => {
+                self.rich.end_paragraph();
+                self.list_stack
+                    .push(start.map_or(ListKind::Unordered, ListKind::Ordered));
+            }
+            Event::End(TagEnd::List(_)) => {
+                self.rich.end_paragraph();
+                self.list_stack.pop();
+            }
+            Event::Start(Tag::Item) => {
+                self.rich.end_paragraph();
+                self.item_needs_prefix = true;
+            }
+            Event::End(TagEnd::Item) => {
+                self.rich.end_paragraph();
+                self.item_needs_prefix = false;
+            }
+            Event::TaskListMarker(checked) => {
+                self.rich
+                    .ensure_paragraph(indent, None, quote_depth > 0, true);
+                self.emit_pending_prefix(Some(*checked));
+            }
+            other => {
+                if matches!(
+                    other,
+                    Event::Text(_)
+                        | Event::Code(_)
+                        | Event::Html(_)
+                        | Event::InlineHtml(_)
+                        | Event::FootnoteReference(_)
+                ) {
+                    self.rich
+                        .ensure_paragraph(indent, heading_level, quote_depth > 0, is_list);
+                    self.emit_pending_prefix(None);
+                }
+                push_inline_event(&mut self.rich, other);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct BlockWalker {
+    blocks: Vec<ParsedBlock>,
+    flow: ListRichState,
     quote_depth: usize,
     heading_level: Option<u8>,
-    list_item_needs_prefix: bool,
     table: Option<TableBuilder>,
     code_lang: Option<String>,
     code_buf: Option<String>,
@@ -545,24 +620,15 @@ struct BlockWalker {
 impl BlockWalker {
     fn new(total_code_blocks: usize, tail_fence_unclosed: bool) -> Self {
         Self {
-            blocks: Vec::new(),
-            rich: RichBuilder::default(),
-            list_stack: Vec::new(),
-            quote_depth: 0,
-            heading_level: None,
-            list_item_needs_prefix: false,
-            table: None,
-            code_lang: None,
-            code_buf: None,
-            code_seen: 0,
+            flow: ListRichState::new(true),
             total_code_blocks,
             tail_fence_unclosed,
-            diagram_ordinal: 0,
+            ..Self::default()
         }
     }
 
     fn flush_rich(&mut self) {
-        if let Some(block) = self.rich.take_block() {
+        if let Some(block) = self.flow.rich.take_block() {
             self.blocks.push(ParsedBlock::RichText(block));
         }
     }
@@ -632,7 +698,7 @@ impl BlockWalker {
                 Event::End(TagEnd::TableCell) => table.finish_cell(),
                 Event::End(TagEnd::Table) => {
                     if let Some(table) = self.table.take() {
-                        self.blocks.push(ParsedBlock::Table(table.into_data()));
+                        self.blocks.push(ParsedBlock::Table(table.data));
                     }
                 }
                 other => push_inline_event(&mut table.cell, other),
@@ -642,70 +708,30 @@ impl BlockWalker {
 
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
-                self.rich.end_paragraph();
+                self.flow.rich.end_paragraph();
                 let lvl = heading_level_num(*level);
                 self.heading_level = Some(lvl);
-                self.rich.ensure_paragraph(
-                    self.indent_level(),
-                    Some(lvl),
-                    self.quote_depth > 0,
-                    false,
-                );
+                let indent = self.flow.indent_level(self.quote_depth);
+                self.flow
+                    .rich
+                    .ensure_paragraph(indent, Some(lvl), self.quote_depth > 0, false);
             }
             Event::End(TagEnd::Heading(_)) => {
-                self.rich.end_paragraph();
+                self.flow.rich.end_paragraph();
                 self.heading_level = None;
             }
-            Event::Start(Tag::Paragraph) => {
-                let is_list = !self.list_stack.is_empty();
-                self.rich.ensure_paragraph(
-                    self.indent_level(),
-                    self.heading_level,
-                    self.quote_depth > 0,
-                    is_list,
-                );
-                self.emit_pending_list_prefix(None);
-            }
-            Event::End(TagEnd::Paragraph) => {
-                self.rich.end_paragraph();
-            }
             Event::Start(Tag::BlockQuote(_)) => {
-                self.rich.end_paragraph();
+                self.flow.rich.end_paragraph();
                 self.quote_depth += 1;
             }
             Event::End(TagEnd::BlockQuote(_)) => {
-                self.rich.end_paragraph();
+                self.flow.rich.end_paragraph();
                 self.quote_depth = self.quote_depth.saturating_sub(1);
-            }
-            Event::Start(Tag::List(start)) => {
-                self.rich.end_paragraph();
-                let kind = match start {
-                    Some(n) => ListKind::Ordered(*n),
-                    None => ListKind::Unordered,
-                };
-                self.list_stack.push(kind);
-            }
-            Event::End(TagEnd::List(_)) => {
-                self.rich.end_paragraph();
-                self.list_stack.pop();
-            }
-            Event::Start(Tag::Item) => {
-                self.rich.end_paragraph();
-                self.list_item_needs_prefix = true;
-            }
-            Event::End(TagEnd::Item) => {
-                self.rich.end_paragraph();
-                self.list_item_needs_prefix = false;
-            }
-            Event::TaskListMarker(checked) => {
-                self.rich
-                    .ensure_paragraph(self.indent_level(), None, self.quote_depth > 0, true);
-                self.emit_pending_list_prefix(Some(*checked));
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 self.flush_rich();
                 self.code_seen += 1;
-                let lang = match kind {
+                self.code_lang = match kind {
                     CodeBlockKind::Fenced(info) => info
                         .split(|ch: char| ch.is_whitespace() || ch == ',')
                         .next()
@@ -714,7 +740,6 @@ impl BlockWalker {
                         .map(str::to_owned),
                     CodeBlockKind::Indented => None,
                 };
-                self.code_lang = lang;
                 self.code_buf = Some(String::new());
             }
             Event::Start(Tag::Table(alignments)) => {
@@ -726,70 +751,16 @@ impl BlockWalker {
                 self.blocks.push(ParsedBlock::Rule);
             }
             Event::Start(Tag::FootnoteDefinition(label)) => {
-                self.rich.end_paragraph();
-                self.rich.ensure_paragraph(1, None, false, false);
-                self.rich
+                self.flow.rich.end_paragraph();
+                self.flow.rich.ensure_paragraph(1, None, false, false);
+                self.flow
+                    .rich
                     .push_styled(&format!("[{label}] "), InlineStyleKind::Muted);
             }
-            Event::End(TagEnd::FootnoteDefinition) => {
-                self.rich.end_paragraph();
-            }
-            other => {
-                let is_list = !self.list_stack.is_empty();
-                if matches!(
-                    other,
-                    Event::Text(_)
-                        | Event::Code(_)
-                        | Event::Html(_)
-                        | Event::InlineHtml(_)
-                        | Event::FootnoteReference(_)
-                ) {
-                    self.rich.ensure_paragraph(
-                        self.indent_level(),
-                        self.heading_level,
-                        self.quote_depth > 0,
-                        is_list,
-                    );
-                    self.emit_pending_list_prefix(None);
-                }
-                push_inline_event(&mut self.rich, other);
-            }
-        }
-    }
-
-    fn indent_level(&self) -> u8 {
-        (self.list_stack.len() + self.quote_depth).min(u8::MAX as usize) as u8
-    }
-
-    fn emit_pending_list_prefix(&mut self, task: Option<bool>) {
-        if !self.list_item_needs_prefix {
-            return;
-        }
-        self.list_item_needs_prefix = false;
-        if let Some(checked) = task {
-            if checked {
-                self.rich.push_styled("☑ ", InlineStyleKind::TaskChecked);
-            } else {
-                self.rich.push_styled("☐ ", InlineStyleKind::TaskUnchecked);
-            }
-            return;
-        }
-        if let Some(kind) = self.list_stack.last_mut() {
-            match kind {
-                ListKind::Unordered => {
-                    let bullet = match self.list_stack.len() % 3 {
-                        1 => "• ",
-                        2 => "◦ ",
-                        _ => "▪ ",
-                    };
-                    self.rich.push_styled(bullet, InlineStyleKind::Muted);
-                }
-                ListKind::Ordered(next) => {
-                    let prefix = format!("{next}. ");
-                    *next += 1;
-                    self.rich.push_styled(&prefix, InlineStyleKind::Muted);
-                }
-            }
+            Event::End(TagEnd::FootnoteDefinition) => self.flow.rich.end_paragraph(),
+            other => self
+                .flow
+                .handle_event(other, self.quote_depth, self.heading_level),
         }
     }
 
@@ -832,136 +803,50 @@ fn try_parse_callout(events: &[Event<'_>], start: usize) -> Option<(CalloutBlock
     // Collect contiguous Event::Text chunks on the opening line (pulldown-cmark splits punctuation).
     let mut header_text = String::new();
     let mut after_header_idx = first_text_idx;
-    while after_header_idx < inner.len() {
-        match &inner[after_header_idx] {
-            Event::Text(chunk) => {
-                header_text.push_str(chunk);
-                after_header_idx += 1;
-            }
-            _ => break,
-        }
+    while let Some(Event::Text(chunk)) = inner.get(after_header_idx) {
+        header_text.push_str(chunk);
+        after_header_idx += 1;
     }
 
     // Match `[!TYPE]` optionally followed by a custom title on the first line.
-    let trimmed = header_text.trim_start();
-    let after_open = trimmed.strip_prefix("[!")?;
+    let after_open = header_text.trim_start().strip_prefix("[!")?;
     let close_pos = after_open.find(']')?;
     let kind = CalloutKind::parse_tag(&after_open[..close_pos])?;
     let remainder = &after_open[close_pos + 1..];
 
-    let (custom_title, first_body_slice, consumed_first_line) =
-        if let Some((title_line, rest)) = remainder.split_once('\n') {
-            let custom = title_line.trim();
-            ((!custom.is_empty()).then(|| custom.to_owned()), rest, true)
-        } else {
-            let custom = remainder.trim();
-            ((!custom.is_empty()).then(|| custom.to_owned()), "", false)
-        };
+    let (title_raw, first_body_slice, consumed_first_line) = remainder
+        .split_once('\n')
+        .map_or((remainder, "", false), |(title, rest)| (title, rest, true));
+    let custom_title = Some(title_raw.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
-    // Build remaining events inside the callout body.
-    let mut body_builder = RichBuilder::default();
+    let mut flow = ListRichState::new(false);
     if !first_body_slice.trim().is_empty() {
-        body_builder.ensure_paragraph(0, None, false, false);
-        body_builder.push_raw(first_body_slice);
+        flow.rich.ensure_paragraph(0, None, false, false);
+        flow.rich.push_raw(first_body_slice);
     }
-    let mut skip_break_after_marker = !consumed_first_line;
-    let mut list_stack: Vec<ListKind> = Vec::new();
-    let mut item_needs_prefix = false;
-
+    let mut skip_break = !consumed_first_line;
     for event in &inner[after_header_idx..] {
-        if skip_break_after_marker {
-            match event {
-                Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Paragraph) => {
-                    skip_break_after_marker = false;
-                    continue;
-                }
-                _ => {
-                    skip_break_after_marker = false;
-                }
-            }
+        if std::mem::take(&mut skip_break)
+            && matches!(
+                event,
+                Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Paragraph)
+            )
+        {
+            continue;
         }
-        let indent = list_stack.len().min(u8::MAX as usize) as u8;
-        match event {
-            Event::Start(Tag::Paragraph) => {
-                body_builder.ensure_paragraph(indent, None, false, !list_stack.is_empty());
-                if item_needs_prefix {
-                    item_needs_prefix = false;
-                    emit_list_prefix(&mut body_builder, &mut list_stack, None);
-                }
-            }
-            Event::End(TagEnd::Paragraph) => body_builder.end_paragraph(),
-            Event::Start(Tag::List(start)) => {
-                body_builder.end_paragraph();
-                list_stack.push(match start {
-                    Some(n) => ListKind::Ordered(*n),
-                    None => ListKind::Unordered,
-                });
-            }
-            Event::End(TagEnd::List(_)) => {
-                body_builder.end_paragraph();
-                list_stack.pop();
-            }
-            Event::Start(Tag::Item) => {
-                body_builder.end_paragraph();
-                item_needs_prefix = true;
-            }
-            Event::End(TagEnd::Item) => {
-                body_builder.end_paragraph();
-                item_needs_prefix = false;
-            }
-            Event::TaskListMarker(checked) => {
-                body_builder.ensure_paragraph(indent, None, false, true);
-                if item_needs_prefix {
-                    item_needs_prefix = false;
-                    emit_list_prefix(&mut body_builder, &mut list_stack, Some(*checked));
-                }
-            }
-            other => {
-                if matches!(
-                    other,
-                    Event::Text(_) | Event::Code(_) | Event::FootnoteReference(_)
-                ) {
-                    body_builder.ensure_paragraph(indent, None, false, !list_stack.is_empty());
-                    if item_needs_prefix {
-                        item_needs_prefix = false;
-                        emit_list_prefix(&mut body_builder, &mut list_stack, None);
-                    }
-                }
-                push_inline_event(&mut body_builder, other);
-            }
-        }
+        flow.handle_event(event, 0, None);
     }
 
-    let body = body_builder.take_block().unwrap_or_default();
     Some((
         CalloutBlock {
             kind,
             custom_title,
-            body,
+            body: flow.rich.take_block().unwrap_or_default(),
         },
         end + 1,
     ))
-}
-
-fn emit_list_prefix(builder: &mut RichBuilder, list_stack: &mut [ListKind], task: Option<bool>) {
-    if let Some(checked) = task {
-        if checked {
-            builder.push_styled("☑ ", InlineStyleKind::TaskChecked);
-        } else {
-            builder.push_styled("☐ ", InlineStyleKind::TaskUnchecked);
-        }
-        return;
-    }
-    if let Some(kind) = list_stack.last_mut() {
-        match kind {
-            ListKind::Unordered => builder.push_styled("• ", InlineStyleKind::Muted),
-            ListKind::Ordered(next) => {
-                let prefix = format!("{next}. ");
-                *next += 1;
-                builder.push_styled(&prefix, InlineStyleKind::Muted);
-            }
-        }
-    }
 }
 
 fn push_inline_event(builder: &mut RichBuilder, event: &Event<'_>) {

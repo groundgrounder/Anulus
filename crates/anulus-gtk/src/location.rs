@@ -23,50 +23,38 @@ pub fn linkify_plain_text(text: &str, base_dir: Option<&Path>, link_fg: &str) ->
         return glib::markup_escape_text(text).to_string();
     }
     let mut out = String::with_capacity(text.len() + paths.len() * 40);
-    let mut byte_cursor = 0usize;
-    let mut char_cursor = 0usize;
-    let mut iter = text.char_indices();
-
-    let advance_to = |target_char: usize,
-                      char_cursor: &mut usize,
-                      byte_cursor: &mut usize,
-                      iter: &mut std::str::CharIndices<'_>|
-     -> Option<usize> {
-        while *char_cursor < target_char {
-            let (idx, ch) = iter.next()?;
-            *byte_cursor = idx + ch.len_utf8();
-            *char_cursor += 1;
-        }
-        Some(*byte_cursor)
-    };
-
+    let (mut byte_cur, mut char_cur, mut iter) = (0usize, 0usize, text.char_indices());
     for item in paths {
-        if item.start_char < char_cursor || item.end_char < item.start_char {
+        if item.start_char < char_cur || item.end_char < item.start_char {
             continue;
         }
-        let prev_byte = byte_cursor;
-        let Some(start_byte) = advance_to(
-            item.start_char,
-            &mut char_cursor,
-            &mut byte_cursor,
-            &mut iter,
-        ) else {
-            break;
-        };
-        if start_byte > prev_byte {
-            out.push_str(&glib::markup_escape_text(&text[prev_byte..start_byte]));
+        let prev = byte_cur;
+        while char_cur < item.start_char {
+            let Some((idx, ch)) = iter.next() else { break };
+            byte_cur = idx + ch.len_utf8();
+            char_cur += 1;
         }
-        if advance_to(item.end_char, &mut char_cursor, &mut byte_cursor, &mut iter).is_none() {
+        if char_cur < item.start_char {
             break;
         }
-        let href = glib::markup_escape_text(&item.raw);
-        let label = glib::markup_escape_text(&item.raw);
+        if byte_cur > prev {
+            out.push_str(&glib::markup_escape_text(&text[prev..byte_cur]));
+        }
+        while char_cur < item.end_char {
+            let Some((idx, ch)) = iter.next() else { break };
+            byte_cur = idx + ch.len_utf8();
+            char_cur += 1;
+        }
+        if char_cur < item.end_char {
+            break;
+        }
+        let escaped = glib::markup_escape_text(&item.raw);
         out.push_str(&format!(
-            "<a href=\"{href}\"><span foreground=\"{link_fg}\">{label}</span></a>"
+            "<a href=\"{escaped}\"><span foreground=\"{link_fg}\">{escaped}</span></a>"
         ));
     }
-    if byte_cursor < text.len() {
-        out.push_str(&glib::markup_escape_text(&text[byte_cursor..]));
+    if byte_cur < text.len() {
+        out.push_str(&glib::markup_escape_text(&text[byte_cur..]));
     }
     out
 }
