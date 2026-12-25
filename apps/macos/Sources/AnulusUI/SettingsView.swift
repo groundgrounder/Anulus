@@ -116,40 +116,25 @@ struct SettingsSidebarView: View {
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
     private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
-    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
 
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 3) {
-                ForEach(SettingsTab.allCases) { tab in
-                    SettingsNavTabRow(
-                        title: tab.title,
-                        icon: tab.icon,
-                        selected: model.activeTab == tab,
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        reduceTransparency: reduceTransparency,
-                        accessibilityIdentifier: "settings-navigation-\(tab.rawValue)"
-                    ) {
-                        model.activeTab = tab
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
-        }
-        .scrollIndicators(.automatic)
-        .scrollEdgeEffectStyle(.soft, for: .vertical)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            if prefersOpaqueSurface {
-                ChromePalette.sidebarSurface(
+        GlassSidebarShell(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        ) {
+            ForEach(SettingsTab.allCases) { tab in
+                GlassSidebarNavRow(
+                    title: tab.title,
+                    icon: tab.icon,
+                    selected: model.activeTab == tab,
                     dark: dark,
                     increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency
-                )
-                .ignoresSafeArea()
+                    reduceTransparency: reduceTransparency,
+                    accessibilityIdentifier: "settings-navigation-\(tab.rawValue)"
+                ) {
+                    model.activeTab = tab
+                }
             }
         }
     }
@@ -232,15 +217,17 @@ public struct SettingsView: View {
     }
 
     private var externalConfigChangedBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(ChromePalette.amber(dark: dark))
-            Text(L10n.string("settings.external_change.message"))
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        InlineStatusBanner(
+            tone: .warning,
+            style: .bar,
+            message: L10n.string("settings.external_change.message"),
+            horizontalPadding: 18,
+            verticalPadding: 10,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency,
+            accessibilityIdentifier: "settings-external-config-banner"
+        ) {
             if let onReloadConfig {
                 Button(L10n.string("menu.reload_config")) {
                     onReloadConfig()
@@ -250,15 +237,6 @@ public struct SettingsView: View {
                 .accessibilityIdentifier("settings-external-config-reload")
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .background(ChromePalette.amber(dark: dark).opacity(dark ? 0.16 : 0.10))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(ChromePalette.amber(dark: dark).opacity(dark ? 0.34 : 0.24))
-                .frame(height: hairline)
-        }
-        .accessibilityIdentifier("settings-external-config-banner")
     }
 
     @ViewBuilder
@@ -519,12 +497,7 @@ public struct SettingsView: View {
                 Divider()
                 content()
             }
-            .background(cardFill, in: RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
-                    .strokeBorder(cardBorder, lineWidth: hairline)
-            )
-            .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
+            .cardSurface(fill: cardFill, border: cardBorder, lineWidth: hairline)
         }
     }
 
@@ -620,12 +593,7 @@ public struct SettingsView: View {
             }
             .frame(width: 174)
             .frame(maxHeight: .infinity)
-            .background(cardFill, in: RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
-                    .strokeBorder(cardBorder, lineWidth: hairline)
-            )
-            .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
+            .cardSurface(fill: cardFill, border: cardBorder, lineWidth: hairline)
             .padding(.vertical, 16)
 
             ScrollView {
@@ -743,7 +711,7 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(cardFill, in: RoundedRectangle(cornerRadius: 9))
+                    .background(cardFill, in: RoundedRectangle(cornerRadius: ChromeMetrics.subtleCardRadius, style: .continuous))
             } else {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {
@@ -760,12 +728,7 @@ public struct SettingsView: View {
                         routeCandidateRow(candidate, in: current)
                     }
                 }
-                .background(cardFill, in: RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
-                        .strokeBorder(cardBorder, lineWidth: hairline)
-                )
-                .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
+                .cardSurface(fill: cardFill, border: cardBorder, lineWidth: hairline)
             }
             Text(current.section.selectionHint)
                 .font(.system(size: 11))
@@ -947,8 +910,7 @@ public struct SettingsView: View {
     }
 
     private var masterSidebar: some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             ScrollViewReader { scroll in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -1008,9 +970,7 @@ public struct SettingsView: View {
 
             masterBottomBar
         }
-        .background(shape.fill(cardFill))
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(cardBorder, lineWidth: hairline))
+        .cardSurface(fill: cardFill, border: cardBorder, lineWidth: hairline)
     }
 
     private func masterSectionHeader(_ title: String) -> some View {
@@ -1324,14 +1284,7 @@ public struct SettingsView: View {
                 }
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(cardFill)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: hairline)
-        )
+        .cardSurface(fill: cardFill, border: cardBorder, lineWidth: hairline)
     }
 
     @ViewBuilder
@@ -1374,7 +1327,6 @@ public struct SettingsView: View {
 
     private func toolConnectionCard(_ draft: EngineDraftItem) -> some View {
         let state = model.connectionProbeState(for: draft.id)
-        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -1459,27 +1411,15 @@ public struct SettingsView: View {
                 .accessibilityIdentifier("settings-tool-connection-succeeded")
             case let .failed(message):
                 cardRowDivider
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(ChromePalette.amber(dark: dark))
-                    Text(message)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(ChromePalette.amber(dark: dark).opacity(dark ? 0.12 : 0.07))
-                .accessibilityIdentifier("settings-tool-connection-failed")
+                InlineStatusBanner(
+                    tone: .warning, style: .bar, message: message,
+                    horizontalPadding: 14, verticalPadding: 8,
+                    dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency,
+                    accessibilityIdentifier: "settings-tool-connection-failed"
+                )
             }
         }
-        .background(shape.fill(cardFill))
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(cardBorder, lineWidth: hairline))
-        .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
+        .cardSurface(fill: cardFill, border: cardBorder, lineWidth: hairline)
     }
 
     static func connectionServerDisplayText(for info: ProtocolProbeInfo) -> String {
@@ -1519,7 +1459,6 @@ public struct SettingsView: View {
         let expanded = model.isCatalogExpanded(forEngineId: engineKey)
         let isProbing = model.isProbingCatalog(forEngineId: engineKey)
         let probeError = model.catalogError(forEngineId: engineKey)
-        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -1588,32 +1527,13 @@ public struct SettingsView: View {
 
             if let probeError {
                 cardRowDivider
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(ChromePalette.amber(dark: dark))
-                    Text(probeError)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        model.dismissCatalogError(forEngineId: engineKey)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .frame(width: 18, height: 18)
-                    }
-                    .buttonStyle(.plain)
-                    .help(L10n.string("action.dismiss"))
-                    .accessibilityLabel(L10n.string("action.dismiss"))
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(ChromePalette.amber(dark: dark).opacity(dark ? 0.12 : 0.07))
-                .accessibilityIdentifier("settings-tool-catalog-error")
+                InlineStatusBanner(
+                    tone: .warning, style: .bar, message: probeError,
+                    horizontalPadding: 14, verticalPadding: 8, dismissButtonSize: 18,
+                    dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency,
+                    accessibilityIdentifier: "settings-tool-catalog-error",
+                    onDismiss: { model.dismissCatalogError(forEngineId: engineKey) }
+                )
             }
 
             if expanded {
@@ -1640,10 +1560,7 @@ public struct SettingsView: View {
                 }
             }
         }
-        .background(shape.fill(cardFill))
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(cardBorder, lineWidth: hairline))
-        .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
+        .cardSurface(fill: cardFill, border: cardBorder, lineWidth: hairline)
     }
 
     private func catalogSummaryText(for entry: EngineCatalogEntryInfo?) -> String {
@@ -1892,21 +1809,13 @@ public struct SettingsView: View {
                 .padding(14)
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(cardFill)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: hairline)
-        )
+        .cardSurface(fill: cardFill, border: cardBorder, lineWidth: hairline)
     }
 
     // MARK: - Helpers
 
     private func sectionCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
-        return VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(title)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.secondary)
@@ -1914,10 +1823,7 @@ public struct SettingsView: View {
 
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(shape.fill(cardFill))
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(cardBorder, lineWidth: hairline))
-                .shadow(color: Color.black.opacity(dark ? 0 : 0.03), radius: 1.5, x: 0, y: 0.5)
+                .cardSurface(fill: cardFill, border: cardBorder, lineWidth: hairline)
         }
     }
 
@@ -2007,52 +1913,10 @@ public enum PermissionPickerChoice: String, Hashable, Sendable {
     }
 }
 
-private struct SettingsNavTabRow: View {
-    let title: String
-    let icon: String
-    let selected: Bool
-    let dark: Bool
-    let increasedContrast: Bool
-    let reduceTransparency: Bool
-    let accessibilityIdentifier: String
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-        let fill: Color = {
-            if selected {
-                return Color.accentColor.opacity(increasedContrast ? 0.24 : (dark ? 0.20 : 0.13))
-            }
-            if hovered {
-                return ChromePalette.rowHover(
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency
-                )
-            }
-            return .clear
-        }()
-
-        Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? Color.accentColor : Color.primary)
-                .frame(maxWidth: .infinity, minHeight: ChromeMetrics.sidebarRowHeight, alignment: .leading)
-                .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
-                .background(shape.fill(fill))
-                .overlay {
-                    if selected && (increasedContrast || reduceTransparency) {
-                        shape.strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.0)
-                    }
-                }
-                .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .onHover { hovered = $0 }
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier(accessibilityIdentifier)
+private extension View {
+    func cardSurface(fill: Color, border: Color, lineWidth: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous)
+        return background(shape.fill(fill)).clipShape(shape).overlay(shape.strokeBorder(border, lineWidth: lineWidth))
     }
 }
 

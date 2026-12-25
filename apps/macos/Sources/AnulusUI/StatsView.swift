@@ -228,40 +228,25 @@ struct StatsSidebarView: View {
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { systemContrast == .increased || contrastOverride }
     private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
-    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
 
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 3) {
-                ForEach(StatsSection.allCases) { section in
-                    StatsNavRow(
-                        title: section.title,
-                        icon: section.icon,
-                        selected: model.selectedSection == section,
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        reduceTransparency: reduceTransparency,
-                        accessibilityIdentifier: "stats-nav-\(section.rawValue)"
-                    ) {
-                        model.selectedSection = section
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
-        }
-        .scrollIndicators(.automatic)
-        .scrollEdgeEffectStyle(.soft, for: .vertical)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            if prefersOpaqueSurface {
-                ChromePalette.sidebarSurface(
+        GlassSidebarShell(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        ) {
+            ForEach(StatsSection.allCases) { section in
+                GlassSidebarNavRow(
+                    title: section.title,
+                    icon: section.icon,
+                    selected: model.selectedSection == section,
                     dark: dark,
                     increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency
-                )
-                .ignoresSafeArea()
+                    reduceTransparency: reduceTransparency,
+                    accessibilityIdentifier: "stats-nav-\(section.rawValue)"
+                ) {
+                    model.selectedSection = section
+                }
             }
         }
     }
@@ -310,12 +295,11 @@ public struct StatsView: View {
     }
 
     private var subtleFill: Color {
-        if reduceTransparency {
-            return ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast, reduceTransparency: true)
-        }
-        return dark
-            ? Color.white.opacity(increasedContrast ? 0.08 : 0.04)
-            : Color.black.opacity(increasedContrast ? 0.045 : 0.022)
+        ChromePalette.subtleFill(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     public var body: some View {
@@ -337,39 +321,19 @@ public struct StatsView: View {
     }
 
     private func exportErrorBanner(_ exportErr: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(ChromePalette.danger(dark: dark))
-            Text(exportErr)
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button {
-                model.dismissExportError()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 20, height: 20)
-            }
-            .buttonStyle(.plain)
-            .help(L10n.string("action.dismiss"))
-            .accessibilityLabel(L10n.string("action.dismiss"))
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 8)
-        .background(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency
-                ))
-                .frame(height: hairline)
-        }
-        .accessibilityIdentifier("stats-export-error-banner")
+        InlineStatusBanner(
+            tone: .error,
+            style: .bar,
+            message: exportErr,
+            horizontalPadding: 18,
+            verticalPadding: 8,
+            dismissButtonSize: 20,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency,
+            accessibilityIdentifier: "stats-export-error-banner",
+            onDismiss: { model.dismissExportError() }
+        )
     }
 
     @ViewBuilder
@@ -617,138 +581,53 @@ public struct StatsView: View {
         _ slices: [StatsTokenCompositionSlice],
         metrics: ResponsiveDonutMetrics
     ) -> some View {
-        let nonZero = slices.filter { $0.tokens > 0 }
-        let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
-        let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
-        let compact = metrics.compact
-        let donutSize = metrics.donutSize
-        return chartCard(title: L10n.string("stats.section.token_composition")) {
-            if nonZero.isEmpty {
-                emptyChartPlaceholder
-            } else {
-                HStack(alignment: .center, spacing: compact ? 10 : 14) {
-                    Chart(nonZero) { slice in
-                        SectorMark(
-                            angle: .value(
-                                L10n.string("stats.column.tokens"),
-                                max(slice.share, minVisualShare)
-                            ),
-                            innerRadius: .ratio(0.62),
-                            angularInset: angularInset
-                        )
-                        .cornerRadius(2)
-                        .foregroundStyle(slice.kind.color(dark: dark))
-                    }
-                    .chartLegend(.hidden)
-                    .frame(width: donutSize, height: donutSize)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(slices) { slice in
-                            HStack(spacing: 0) {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(slice.kind.color(dark: dark))
-                                        .frame(width: 7, height: 7)
-                                    Text(slice.kind.title)
-                                        .font(.system(size: compact ? 11 : 11.5))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                        .layoutPriority(1)
-                                }
-                                Spacer(minLength: 4)
-                                HStack(spacing: compact ? 4 : 6) {
-                                    Text(StatsFormatter.compactTokens(slice.tokens))
-                                        .font(.system(size: compact ? 11 : 11.5, weight: .medium))
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                    Text(StatsFormatter.formatPercent(slice.share))
-                                        .font(.system(size: compact ? 10.5 : 11))
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .frame(width: compact ? 36 : 40, alignment: .trailing)
-                                }
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .frame(minHeight: 158)
-            }
-        }
+        StatsDonutCard(
+            title: L10n.string("stats.section.token_composition"),
+            valueLabel: L10n.string("stats.column.tokens"),
+            slices: slices.map { slice in
+                StatsDonutSlice(
+                    id: slice.id.rawValue,
+                    label: slice.kind.title,
+                    value: slice.tokens,
+                    valueText: StatsFormatter.compactTokens(slice.tokens),
+                    share: slice.share,
+                    shareText: StatsFormatter.formatPercent(slice.share),
+                    color: slice.kind.color(dark: dark)
+                )
+            },
+            compact: metrics.compact,
+            donutSize: metrics.donutSize,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     private func roleShareCard(
         _ slices: [StatsRoleSlice],
         metrics: ResponsiveDonutMetrics
     ) -> some View {
-        let nonZero = slices.filter { $0.tokens > 0 }
-        let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
-        let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
-        let compact = metrics.compact
-        let donutSize = metrics.donutSize
-        return chartCard(title: L10n.string("stats.section.role_share")) {
-            if nonZero.isEmpty {
-                emptyChartPlaceholder
-            } else {
-                HStack(alignment: .center, spacing: compact ? 10 : 14) {
-                    Chart(nonZero) { slice in
-                        SectorMark(
-                            angle: .value(
-                                L10n.string("stats.column.tokens"),
-                                max(slice.tokenShare, minVisualShare)
-                            ),
-                            innerRadius: .ratio(0.62),
-                            angularInset: angularInset
-                        )
-                        .cornerRadius(2)
-                        .foregroundStyle(slice.role.color(dark: dark))
-                    }
-                    .chartLegend(.hidden)
-                    .frame(width: donutSize, height: donutSize)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(slices) { slice in
-                            HStack(spacing: 0) {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(slice.role.color(dark: dark))
-                                        .frame(width: 7, height: 7)
-                                    Text(slice.role.title)
-                                        .font(.system(size: compact ? 11 : 11.5))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                        .layoutPriority(1)
-                                }
-                                Spacer(minLength: 4)
-                                HStack(spacing: compact ? 4 : 6) {
-                                    Text(StatsFormatter.compactTokens(slice.tokens))
-                                        .font(.system(size: compact ? 11 : 11.5, weight: .medium))
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                    Text(StatsFormatter.formatPercent(slice.tokenShare))
-                                        .font(.system(size: compact ? 10.5 : 11))
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .frame(width: compact ? 36 : 40, alignment: .trailing)
-                                }
-                            }
-                            .accessibilityElement(children: .combine)
-                            .accessibilityLabel(slice.role.title)
-                            .accessibilityValue(StatsFormatter.formatPercent(slice.tokenShare))
-                            .accessibilityIdentifier("stats-role-row-\(slice.role.rawValue)")
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .frame(minHeight: 158)
-            }
-        }
+        StatsDonutCard(
+            title: L10n.string("stats.section.role_share"),
+            valueLabel: L10n.string("stats.column.tokens"),
+            slices: slices.map { slice in
+                StatsDonutSlice(
+                    id: slice.id.rawValue,
+                    label: slice.role.title,
+                    value: slice.tokens,
+                    valueText: StatsFormatter.compactTokens(slice.tokens),
+                    share: slice.tokenShare,
+                    shareText: StatsFormatter.formatPercent(slice.tokenShare),
+                    color: slice.role.color(dark: dark),
+                    accessibilityIdentifier: "stats-role-row-\(slice.role.rawValue)"
+                )
+            },
+            compact: metrics.compact,
+            donutSize: metrics.donutSize,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     private func outcomeDistributionCard(_ slices: [StatsOutcomeSlice]) -> some View {
@@ -904,84 +783,31 @@ public struct StatsView: View {
         metrics: ResponsiveDonutMetrics
     ) -> some View {
         let nonZero = slices.filter { $0.tokens > 0 }
-        let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
-        let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
-        let compact = metrics.compact
-        let donutSize = metrics.donutSize
-
-        return chartCard(title: L10n.string("stats.column.token_share")) {
-            if nonZero.isEmpty {
-                emptyChartPlaceholder
-            } else {
-                HStack(alignment: .center, spacing: compact ? 10 : 14) {
-                    Chart {
-                        ForEach(Array(nonZero.enumerated()), id: \.element.id) { index, slice in
-                            SectorMark(
-                                angle: .value(
-                                    L10n.string("stats.column.tokens"),
-                                    max(slice.share, minVisualShare)
-                                ),
-                                innerRadius: .ratio(0.62),
-                                angularInset: angularInset
-                            )
-                            .cornerRadius(2)
-                            .foregroundStyle(
-                                breakdownSliceColor(
-                                    id: slice.id,
-                                    isOther: slice.isOther,
-                                    fallbackIndex: index,
-                                    colorIndexById: colorIndexById
-                                )
-                            )
-                        }
-                    }
-                    .chartLegend(.hidden)
-                    .frame(width: donutSize, height: donutSize)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(Array(nonZero.enumerated()), id: \.element.id) { index, slice in
-                            HStack(spacing: 0) {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(
-                                            breakdownSliceColor(
-                                                id: slice.id,
-                                                isOther: slice.isOther,
-                                                fallbackIndex: index,
-                                                colorIndexById: colorIndexById
-                                            )
-                                        )
-                                        .frame(width: 7, height: 7)
-                                    Text(slice.label)
-                                        .font(.system(size: compact ? 11 : 11.5))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .layoutPriority(1)
-                                }
-                                Spacer(minLength: 4)
-                                HStack(spacing: compact ? 4 : 6) {
-                                    Text(StatsFormatter.compactTokens(slice.tokens))
-                                        .font(.system(size: compact ? 11 : 11.5, weight: .medium))
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                    Text(StatsFormatter.formatPercent(slice.share))
-                                        .font(.system(size: compact ? 10.5 : 11))
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .frame(width: compact ? 36 : 40, alignment: .trailing)
-                                }
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .frame(minHeight: 158)
-            }
-        }
+        return StatsDonutCard(
+            title: L10n.string("stats.column.token_share"),
+            valueLabel: L10n.string("stats.column.tokens"),
+            slices: nonZero.enumerated().map { index, slice in
+                StatsDonutSlice(
+                    id: slice.id,
+                    label: slice.label,
+                    value: slice.tokens,
+                    valueText: StatsFormatter.compactTokens(slice.tokens),
+                    share: slice.share,
+                    shareText: StatsFormatter.formatPercent(slice.share),
+                    color: breakdownSliceColor(
+                        id: slice.id,
+                        isOther: slice.isOther,
+                        fallbackIndex: index,
+                        colorIndexById: colorIndexById
+                    )
+                )
+            },
+            compact: metrics.compact,
+            donutSize: metrics.donutSize,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     private func breakdownRunShareCard(
@@ -990,84 +816,31 @@ public struct StatsView: View {
         metrics: ResponsiveDonutMetrics
     ) -> some View {
         let nonZero = slices.filter { $0.runs > 0 }
-        let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
-        let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
-        let compact = metrics.compact
-        let donutSize = metrics.donutSize
-
-        return chartCard(title: L10n.string("stats.section.run_share")) {
-            if nonZero.isEmpty {
-                emptyChartPlaceholder
-            } else {
-                HStack(alignment: .center, spacing: compact ? 10 : 14) {
-                    Chart {
-                        ForEach(Array(nonZero.enumerated()), id: \.element.id) { index, slice in
-                            SectorMark(
-                                angle: .value(
-                                    L10n.string("stats.column.runs"),
-                                    max(slice.share, minVisualShare)
-                                ),
-                                innerRadius: .ratio(0.62),
-                                angularInset: angularInset
-                            )
-                            .cornerRadius(2)
-                            .foregroundStyle(
-                                breakdownSliceColor(
-                                    id: slice.id,
-                                    isOther: slice.isOther,
-                                    fallbackIndex: index,
-                                    colorIndexById: colorIndexById
-                                )
-                            )
-                        }
-                    }
-                    .chartLegend(.hidden)
-                    .frame(width: donutSize, height: donutSize)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(Array(nonZero.enumerated()), id: \.element.id) { index, slice in
-                            HStack(spacing: 0) {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(
-                                            breakdownSliceColor(
-                                                id: slice.id,
-                                                isOther: slice.isOther,
-                                                fallbackIndex: index,
-                                                colorIndexById: colorIndexById
-                                            )
-                                        )
-                                        .frame(width: 7, height: 7)
-                                    Text(slice.label)
-                                        .font(.system(size: compact ? 11 : 11.5))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .layoutPriority(1)
-                                }
-                                Spacer(minLength: 4)
-                                HStack(spacing: compact ? 4 : 6) {
-                                    Text(StatsFormatter.groupedInteger(slice.runs))
-                                        .font(.system(size: compact ? 11 : 11.5, weight: .medium))
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                    Text(StatsFormatter.formatPercent(slice.share))
-                                        .font(.system(size: compact ? 10.5 : 11))
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .frame(width: compact ? 36 : 40, alignment: .trailing)
-                                }
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .frame(minHeight: 158)
-            }
-        }
+        return StatsDonutCard(
+            title: L10n.string("stats.section.run_share"),
+            valueLabel: L10n.string("stats.column.runs"),
+            slices: nonZero.enumerated().map { index, slice in
+                StatsDonutSlice(
+                    id: slice.id,
+                    label: slice.label,
+                    value: Double(slice.runs),
+                    valueText: StatsFormatter.groupedInteger(slice.runs),
+                    share: slice.share,
+                    shareText: StatsFormatter.formatPercent(slice.share),
+                    color: breakdownSliceColor(
+                        id: slice.id,
+                        isOther: slice.isOther,
+                        fallbackIndex: index,
+                        colorIndexById: colorIndexById
+                    )
+                )
+            },
+            compact: metrics.compact,
+            donutSize: metrics.donutSize,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     private func breakdownSection(_ report: StatsReportInfo, usage: StatsUsageSnapshot) -> some View {
@@ -1804,37 +1577,15 @@ public struct StatsView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .accessibilityIdentifier("stats-runs-status-filter")
 
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                    TextField(L10n.string("stats.runs.search_placeholder"), text: $model.runsSearchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .accessibilityIdentifier("stats-runs-search-field")
-                    if !model.runsSearchText.isEmpty {
-                        Button {
-                            model.runsSearchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.string("action.clear"))
-                        .accessibilityLabel(L10n.string("action.clear"))
-                    }
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
-                        .fill(ChromePalette.inputSlot(
-                            dark: dark,
-                            increasedContrast: increasedContrast,
-                            reduceTransparency: reduceTransparency
-                        ))
-                        .strokeBorder(cardBorder, lineWidth: hairline)
+                CompactSearchField(
+                    placeholder: L10n.string("stats.runs.search_placeholder"),
+                    text: $model.runsSearchText,
+                    height: nil,
+                    cornerRadius: ChromeMetrics.controlRadius,
+                    accessibilityIdentifier: "stats-runs-search-field",
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
                 )
 
                 badge(L10n.format("stats.runs.count", StatsFormatter.groupedInteger(UInt64(filtered.count))))
@@ -2285,55 +2036,6 @@ public struct StatsView: View {
         VStack(spacing: 0, content: content)
             .clipShape(RoundedRectangle(cornerRadius: ChromeMetrics.settingsCardRadius, style: .continuous))
             .background(cardBackground)
-    }
-}
-
-private struct StatsNavRow: View {
-    let title: String
-    let icon: String
-    let selected: Bool
-    let dark: Bool
-    let increasedContrast: Bool
-    let reduceTransparency: Bool
-    let accessibilityIdentifier: String
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-        let fill: Color = {
-            if selected {
-                return Color.accentColor.opacity(increasedContrast ? 0.24 : (dark ? 0.20 : 0.13))
-            }
-            if hovered {
-                return ChromePalette.rowHover(
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    reduceTransparency: reduceTransparency
-                )
-            }
-            return .clear
-        }()
-
-        Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? Color.accentColor : Color.primary)
-                .frame(maxWidth: .infinity, minHeight: ChromeMetrics.sidebarRowHeight, alignment: .leading)
-                .padding(.horizontal, ChromeMetrics.sidebarRowHorizontalPadding)
-                .background(shape.fill(fill))
-                .overlay {
-                    if selected && (increasedContrast || reduceTransparency) {
-                        shape.strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.0)
-                    }
-                }
-                .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .onHover { hovered = $0 }
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier(accessibilityIdentifier)
     }
 }
 

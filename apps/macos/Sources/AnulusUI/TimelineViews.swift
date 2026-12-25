@@ -972,6 +972,8 @@ private final class LinkifiedTextCache: @unchecked Sendable {
         let textHash: UInt64
         let utf8Count: Int
         let dark: Bool
+        let increasedContrast: Bool
+        let reduceTransparency: Bool
     }
 
     private struct Entry {
@@ -1018,10 +1020,17 @@ public struct LinkifiedTextView: View {
     let font: Font
     var foreground: Color = .primary
     let dark: Bool
+    var increasedContrast: Bool = false
+    var reduceTransparency: Bool = false
     let onOpenLink: (String) -> Void
 
     public var body: some View {
-        Text(Self.buildAttributed(text: text, dark: dark))
+        Text(Self.buildAttributed(
+            text: text,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        ))
             .font(font)
             .foregroundStyle(foreground)
             .lineSpacing(3.5)
@@ -1042,12 +1051,19 @@ public struct LinkifiedTextView: View {
     }
 
     /// Detects inline code, markdown links `[label](dest)`, and workspace file path tokens (`foo/bar.rs:12`).
-    public nonisolated static func buildAttributed(text: String, dark: Bool) -> AttributedString {
+    public nonisolated static func buildAttributed(
+        text: String,
+        dark: Bool,
+        increasedContrast: Bool = false,
+        reduceTransparency: Bool = false
+    ) -> AttributedString {
         guard !text.isEmpty else { return AttributedString() }
         let cacheKey = LinkifiedTextCache.Key(
             textHash: MarkdownCacheKey.fnv1a64(text),
             utf8Count: text.utf8.count,
-            dark: dark
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
         )
         if let hit = LinkifiedTextCache.shared.lookup(cacheKey, text: text) {
             return hit
@@ -1071,7 +1087,11 @@ public struct LinkifiedTextView: View {
                 let code = nsText.substring(with: match.range(at: 3))
                 var span = AttributedString(code)
                 span.font = .system(size: 12, design: .monospaced)
-                span.backgroundColor = dark ? Color.white.opacity(0.06) : Color.black.opacity(0.045)
+                span.backgroundColor = ChromePalette.inlineCodeFill(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                )
                 result.append(span)
             } else if match.range(at: 4).location != NSNotFound {
                 let token = nsText.substring(with: match.range(at: 4))

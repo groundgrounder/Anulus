@@ -148,7 +148,7 @@ public struct RightPaneView: View {
     }
 
     private func imagePreview(_ image: NSImage, metadata: FileImageMetadata, name: String) -> some View {
-        let canvas = RoundedRectangle(cornerRadius: 10)
+        let canvas = RoundedRectangle(cornerRadius: ChromeMetrics.cardRadius, style: .continuous)
         return VStack(spacing: 10) {
             Image(nsImage: image)
                 .resizable()
@@ -179,7 +179,7 @@ public struct RightPaneView: View {
     }
 
     private func nonTextCard(_ doc: FileDocumentSnapshot, info: FileNonTextInfo) -> some View {
-        let card = RoundedRectangle(cornerRadius: 12)
+        let card = RoundedRectangle(cornerRadius: ChromeMetrics.panelRadius, style: .continuous)
         return ScrollView {
             VStack(spacing: 12) {
                 Image(systemName: nonTextSymbol(for: doc.url, reason: info.reason))
@@ -447,34 +447,19 @@ public struct RightPaneView: View {
     }
 
     private func inspectorInlineErrorBar(_ message: String) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(ChromePalette.danger(dark: dark))
-            Text(message)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button {
-                inspector.dismissSaveError()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help(L10n.string("action.dismiss"))
-            .accessibilityLabel(L10n.string("action.dismiss"))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
-        }
-        .accessibilityIdentifier("inspector-inline-error-banner")
+        InlineStatusBanner(
+            tone: .error,
+            style: .bar,
+            message: message,
+            horizontalPadding: 12,
+            verticalPadding: 7,
+            dismissButtonSize: 18,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency,
+            accessibilityIdentifier: "inspector-inline-error-banner",
+            onDismiss: { inspector.dismissSaveError() }
+        )
     }
 
     private var externalConflictBanner: some View {

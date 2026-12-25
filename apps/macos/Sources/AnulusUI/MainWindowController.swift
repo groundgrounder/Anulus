@@ -66,19 +66,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         self.focusGuard = ChromeFocusGuard(window: window, mode: .mainWindow)
         super.init(window: window)
 
-        window.isReleasedWhenClosed = false
-        window.isRestorable = false
-        window.titleVisibility = .visible
-        window.titlebarAppearsTransparent = false
-        window.titlebarSeparatorStyle = .none
-        window.toolbarStyle = .unified
-        syncWindowTitle(on: window)
-        window.styleMask.insert(.fullSizeContentView)
-        window.isMovableByWindowBackground = false
-        window.initialFirstResponder = nil
+        WindowChromeSupport.configureStandardWindow(window, identifier: "anulus-main-window")
         window.collectionBehavior.insert(.fullScreenPrimary)
-        window.identifier = NSUserInterfaceItemIdentifier("anulus-main-window")
-        window.setAccessibilityIdentifier("anulus-main-window")
+        syncWindowTitle(on: window)
 
         applyAppearance(to: window)
         InspectionWindowPolicy.prepareWindow(window)
@@ -122,17 +112,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     public func updateMinimumFrameSize() {
         guard let window else { return }
-        let target = NSSize(
-            width: ChromeMetrics.minWindowWidth,
-            height: ChromeMetrics.minWindowHeight
+        WindowChromeSupport.updateMinimumFrameSize(
+            NSSize(width: ChromeMetrics.minWindowWidth, height: ChromeMetrics.minWindowHeight),
+            on: window
         )
-        guard window.minSize != target else { return }
-        window.minSize = target
-        // Unified toolbars can add bar height into minSize on read-back; compensate by the delta.
-        let extraHeight = window.minSize.height - target.height
-        if extraHeight > 0 {
-            window.minSize = NSSize(width: target.width, height: target.height - extraHeight)
-        }
     }
 
     public func teardown() {
@@ -353,22 +336,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func applyAppearance(to targetWindow: NSWindow) {
         #if DEBUG
-        if store.inspectIncreasedContrastOverride {
-            targetWindow.appearance = NSAppearance(
-                named: store.colorSchemePreference == .dark
-                    ? .accessibilityHighContrastDarkAqua
-                    : .accessibilityHighContrastAqua
-            )
-            return
-        }
+        let increasedContrastOverride = store.inspectIncreasedContrastOverride
+        #else
+        let increasedContrastOverride = false
         #endif
-        switch store.colorSchemePreference {
-        case .system:
-            targetWindow.appearance = nil
-        case .light:
-            targetWindow.appearance = NSAppearance(named: .aqua)
-        case .dark:
-            targetWindow.appearance = NSAppearance(named: .darkAqua)
-        }
+        WindowChromeSupport.applyAppearance(
+            store.colorSchemePreference,
+            to: targetWindow,
+            increasedContrastOverride: increasedContrastOverride
+        )
     }
 }

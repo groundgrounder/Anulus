@@ -1047,19 +1047,23 @@ public struct MermaidDiagramCardView: View {
     private var headerBar: some View {
         let kindLabel: String = {
             if case let .scene(data) = activeRendering, !data.metrics.diagramKind.isEmpty {
-                return "mermaid · \(data.metrics.diagramKind)"
+                return L10n.format("diagram.header_kind", data.metrics.diagramKind)
             }
-            return "mermaid"
+            return L10n.string("diagram.header")
         }()
 
-        return HStack(spacing: 8) {
-            Text(kindLabel)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
+        return CodeCardHeaderBar(
+            title: kindLabel,
+            copyTooltip: L10n.string("diagram.copy_source"),
+            copyAccessibilityIdentifier: "mermaid-copy-button",
+            dark: dark,
+            increasedContrast: increasedContrast,
+            onCopy: {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(source, forType: .string)
+                onCopiedCode()
+            }
+        ) {
             if !relayout.collapsedNodes.isEmpty {
                 Button(L10n.string("diagram.reset_collapsed")) {
                     relayout.reset()
@@ -1068,25 +1072,6 @@ public struct MermaidDiagramCardView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Color.accentColor)
             }
-
-            CodeCardCopyButton(
-                tooltip: L10n.string("diagram.copy_source"),
-                accessibilityIdentifier: "mermaid-copy-button",
-                dark: dark,
-                increasedContrast: increasedContrast
-            ) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(source, forType: .string)
-                onCopiedCode()
-            }
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 6)
-        .frame(height: 29)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
         }
     }
 

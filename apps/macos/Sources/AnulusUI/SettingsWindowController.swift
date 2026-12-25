@@ -102,17 +102,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        settingsWindow.styleMask.insert([.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
-        settingsWindow.isReleasedWhenClosed = false
-        settingsWindow.isRestorable = false
-        settingsWindow.titleVisibility = .visible
-        settingsWindow.titlebarAppearsTransparent = false
-        settingsWindow.titlebarSeparatorStyle = .none
-        settingsWindow.toolbarStyle = .unified
-        settingsWindow.isMovableByWindowBackground = false
-        settingsWindow.initialFirstResponder = nil
-        settingsWindow.identifier = NSUserInterfaceItemIdentifier("anulus-settings-window")
-        settingsWindow.setAccessibilityIdentifier("anulus-settings-window")
+        WindowChromeSupport.configureStandardWindow(settingsWindow, identifier: "anulus-settings-window")
         syncWindowTitle(on: settingsWindow)
 
         applyAppearance(to: settingsWindow, preference: colorScheme)
@@ -220,14 +210,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     public func updateMinimumFrameSize() {
         guard let window else { return }
-        let target = Self.minimumSize
-        guard window.minSize != target else { return }
-        window.minSize = target
-        // Unified toolbars can add bar height into minSize on read-back; compensate by the delta.
-        let extraHeight = window.minSize.height - target.height
-        if extraHeight > 0 {
-            window.minSize = NSSize(width: target.width, height: target.height - extraHeight)
-        }
+        WindowChromeSupport.updateMinimumFrameSize(Self.minimumSize, on: window)
     }
 
     public func close(matching expectedStore: SettingsStore? = nil) {
@@ -283,21 +266,10 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func applyAppearance(to window: NSWindow, preference: AppColorSchemePreference) {
-        if windowState.increasedContrastOverride {
-            window.appearance = NSAppearance(
-                named: preference == .dark
-                    ? .accessibilityHighContrastDarkAqua
-                    : .accessibilityHighContrastAqua
-            )
-            return
-        }
-        switch preference {
-        case .system:
-            window.appearance = nil
-        case .light:
-            window.appearance = NSAppearance(named: .aqua)
-        case .dark:
-            window.appearance = NSAppearance(named: .darkAqua)
-        }
+        WindowChromeSupport.applyAppearance(
+            preference,
+            to: window,
+            increasedContrastOverride: windowState.increasedContrastOverride
+        )
     }
 }

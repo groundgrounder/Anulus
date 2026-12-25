@@ -171,7 +171,7 @@ public struct DiagnosticsView: View {
                             }
                         }
                         .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: ChromeMetrics.cardRadius, style: .continuous)
                                 .fill(ChromePalette.codeSurface(
                                     dark: dark,
                                     increasedContrast: increasedContrast,
@@ -179,7 +179,7 @@ public struct DiagnosticsView: View {
                                 ))
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: ChromeMetrics.cardRadius, style: .continuous)
                                 .strokeBorder(
                                     ChromePalette.codeBorder(
                                         dark: dark,

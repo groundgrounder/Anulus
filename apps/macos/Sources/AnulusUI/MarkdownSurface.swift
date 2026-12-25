@@ -714,32 +714,20 @@ public struct MarkdownCodeBlockView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text((language?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-                     ? language!
-                     : L10n.string("code.plain_text"))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                Spacer()
-                CodeCardCopyButton(
-                    tooltip: L10n.string("chat.copy_code"),
-                    accessibilityIdentifier: "code-block-copy-button",
-                    dark: dark,
-                    increasedContrast: increasedContrast
-                ) {
+            CodeCardHeaderBar(
+                title: (language?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? language!
+                    : L10n.string("code.plain_text"),
+                copyTooltip: L10n.string("chat.copy_code"),
+                copyAccessibilityIdentifier: "code-block-copy-button",
+                dark: dark,
+                increasedContrast: increasedContrast,
+                onCopy: {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(code, forType: .string)
                     onCopied()
                 }
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 6)
-            .frame(height: 29)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                    .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
-            }
+            )
 
             HorizontalPassthroughScrollView(showsIndicators: true, expandsWidth: true) {
                 Text(

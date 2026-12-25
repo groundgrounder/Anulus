@@ -3,7 +3,6 @@ import SwiftUI
 
 /// Native macOS 26/27 visual design metrics shared across the three-pane workspace.
 public enum ChromeMetrics {
-    public nonisolated static let topBarHeight: CGFloat = 52
     public nonisolated static let minWindowWidth: CGFloat = 960
     public nonisolated static let minWindowHeight: CGFloat = 620
     public nonisolated static let defaultLeftWidth: CGFloat = 270
@@ -22,8 +21,11 @@ public enum ChromeMetrics {
     public nonisolated static let rowRadius: CGFloat = 8
     public nonisolated static let compactRadius: CGFloat = 7
     public nonisolated static let controlRadius: CGFloat = 6
-    public nonisolated static let popoverRadius: CGFloat = 13
+    public nonisolated static let badgeRadius: CGFloat = 5
+    public nonisolated static let subtleCardRadius: CGFloat = 9
+    public nonisolated static let cardRadius: CGFloat = 10
     public nonisolated static let codeBlockRadius: CGFloat = 10
+    public nonisolated static let panelRadius: CGFloat = 12
     public nonisolated static let codeLineSpacing: CGFloat = 4.5
     public nonisolated static let inlineCodeCornerRadius: CGFloat = 4.5
     public nonisolated static let settingsCardRadius: CGFloat = 11
@@ -381,6 +383,32 @@ public enum ChromePalette {
         }
         return Color(red: 0.059, green: 0.090, blue: 0.165)
             .opacity(increasedContrast ? 0.07 : 0.032)
+    }
+
+    public nonisolated static func subtleFill(
+        dark: Bool,
+        increasedContrast: Bool = false,
+        reduceTransparency: Bool = false
+    ) -> Color {
+        if reduceTransparency {
+            return codeSurface(dark: dark, increasedContrast: increasedContrast, reduceTransparency: true)
+        }
+        return dark
+            ? Color.white.opacity(increasedContrast ? 0.08 : 0.04)
+            : Color.black.opacity(increasedContrast ? 0.045 : 0.022)
+    }
+
+    public nonisolated static func inlineCodeFill(
+        dark: Bool,
+        increasedContrast: Bool = false,
+        reduceTransparency: Bool = false
+    ) -> Color {
+        if reduceTransparency {
+            return badgeFill(dark: dark, increasedContrast: increasedContrast, reduceTransparency: true)
+        }
+        return dark
+            ? Color.white.opacity(increasedContrast ? 0.11 : 0.06)
+            : Color.black.opacity(increasedContrast ? 0.08 : 0.045)
     }
 
     public nonisolated static func codeBorder(

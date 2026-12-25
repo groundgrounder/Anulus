@@ -561,9 +561,11 @@ public struct UserInputCardView: View {
                 Button(L10n.string("user_input.skip")) {
                     onSkip()
                 }
-                .buttonStyle(UserInputActionButtonStyle(
+                .buttonStyle(CompactActionButtonStyle(
                     prominent: false,
                     disabled: item.isSubmitting,
+                    horizontalPadding: 11,
+                    height: 24,
                     dark: dark,
                     increasedContrast: increasedContrast
                 ))
@@ -586,9 +588,11 @@ public struct UserInputCardView: View {
                         }
                     }
                 }
-                .buttonStyle(UserInputActionButtonStyle(
+                .buttonStyle(CompactActionButtonStyle(
                     prominent: true,
                     disabled: item.isSubmitting,
+                    horizontalPadding: 11,
+                    height: 24,
                     dark: dark,
                     increasedContrast: increasedContrast
                 ))
@@ -989,37 +993,5 @@ private struct UserInputOptionRowView: View {
             return ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast)
         }
         return .clear
-    }
-}
-
-private struct UserInputActionButtonStyle: ButtonStyle {
-    let prominent: Bool
-    let disabled: Bool
-    let dark: Bool
-    let increasedContrast: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(prominent ? Color.white : Color.primary)
-            .padding(.horizontal, 11)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
-                    .fill(prominent
-                        ? Color.accentColor.opacity(configuration.isPressed ? 0.85 : 1.0)
-                        : ChromePalette.glassFallbackFill(dark: dark, increasedContrast: increasedContrast))
-            )
-            .overlay {
-                if !prominent {
-                    RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
-                        .strokeBorder(
-                            ChromePalette.glassFallbackBorder(dark: dark, increasedContrast: increasedContrast),
-                            lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
-                        )
-                }
-            }
-            .opacity(disabled ? 0.55 : 1.0)
-            .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous))
     }
 }

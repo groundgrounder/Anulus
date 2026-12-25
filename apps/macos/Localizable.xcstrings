@@ -388,7 +388,7 @@
     "chat.transcript_save_error": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Couldn’t save the conversation history." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存会话记录" } }
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存会话记录。" } }
       }
     },
     "chat.turn.cancelled": {
@@ -493,6 +493,18 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂不支持此图表类型。请查看源码。" } }
       }
     },
+    "diagram.header": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Mermaid" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Mermaid" } }
+      }
+    },
+    "diagram.header_kind": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Mermaid · %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Mermaid · %@" } }
+      }
+    },
     "diagram.reset_collapsed": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Expand All" } },
@@ -543,7 +555,7 @@
     },
     "error.dirty_worktree": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "The target Git worktree has uncommitted changes. Commit or clean it before retrying." } },
+        "en": { "stringUnit": { "state": "translated", "value": "The target directory has uncommitted changes. Commit or clean it before retrying." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "目标目录存在未提交改动，请清理或提交后重试。" } }
       }
     },
@@ -1244,7 +1256,7 @@
     "settings.error.no_host": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Settings can be saved after the configuration loads." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配置加载成功后才能保存设置" } }
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配置加载成功后才能保存设置。" } }
       }
     },
     "settings.error.profile_ref": {
@@ -1393,7 +1405,7 @@
     },
     "settings.probe.not_found": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Executable not found on PATH" } },
+        "en": { "stringUnit": { "state": "translated", "value": "Executable not found. Check the command name or path." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "未找到可执行命令，请检查名称或路径。" } }
       }
     },

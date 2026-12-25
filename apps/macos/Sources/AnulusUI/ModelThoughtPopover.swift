@@ -53,48 +53,17 @@ public struct ModelThoughtPopoverView: View {
 
         VStack(alignment: .leading, spacing: 6) {
             if showSearch {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.tertiary)
-                    TextField(L10n.string("chat.model.search_placeholder"), text: $searchQuery)
-                        .textFieldStyle(.plain)
-                        .focusEffectDisabled()
-                        .font(.system(size: 12))
-                        .focused($searchFocused)
-                        .accessibilityIdentifier("model-picker-search")
-                    if !searchQuery.isEmpty {
-                        Button {
-                            searchQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.string("action.clear"))
-                    }
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                        .fill(ChromePalette.inputSlot(
-                            dark: dark,
-                            increasedContrast: increasedContrast,
-                            reduceTransparency: reduceTransparency
-                        ))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                        .strokeBorder(
-                            ChromePalette.hairline(
-                                dark: dark,
-                                increasedContrast: increasedContrast,
-                                reduceTransparency: reduceTransparency
-                            ),
-                            lineWidth: hairline
-                        )
+                CompactSearchField(
+                    placeholder: L10n.string("chat.model.search_placeholder"),
+                    text: $searchQuery,
+                    height: 28,
+                    cornerRadius: ChromeMetrics.compactRadius,
+                    disableFocusRing: true,
+                    focus: $searchFocused,
+                    accessibilityIdentifier: "model-picker-search",
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
                 )
             }
 
@@ -227,7 +196,7 @@ private struct PopoverCheckRow: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            RoundedRectangle(cornerRadius: ChromeMetrics.badgeRadius, style: .continuous)
                                 .fill(ChromePalette.badgeFill(
                                     dark: dark,
                                     increasedContrast: increasedContrast,

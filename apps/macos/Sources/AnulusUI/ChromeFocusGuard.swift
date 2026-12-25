@@ -10,6 +10,7 @@ public final class ChromeFocusGuard {
         case mainWindow
         case sheet
         case settings
+        case stats
     }
 
     private weak var window: NSWindow?
@@ -109,7 +110,7 @@ public final class ChromeFocusGuard {
             switch self.mode {
             case .mainWindow:
                 target = previous
-            case .sheet, .settings:
+            case .sheet, .settings, .stats:
                 target = nil
             }
             if !(target.map { window.makeFirstResponder($0) } ?? false) {

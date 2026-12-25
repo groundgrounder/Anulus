@@ -51,12 +51,12 @@ public struct SidebarView: View {
                                     Button(L10n.string("receipt.view_report")) {
                                         Task { await store.openReceiptReport(receipt) }
                                     }
-                                    .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+                                    .buttonStyle(CompactActionButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                                 }
                                 Button(L10n.string("receipt.dismiss")) {
                                     store.dismissReceipt(receipt.receiptId)
                                 }
-                                .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+                                .buttonStyle(CompactActionButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
                             }
                         }
                         ForEach(pendingDispatches, id: \.jobId) { pending in
@@ -152,19 +152,19 @@ private struct SidebarDiagnosticsStrip: View {
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: ChromeMetrics.cardRadius, style: .continuous)
                     .fill(hovered
                           ? ChromePalette.rowSelected(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
                           : ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: ChromeMetrics.cardRadius, style: .continuous)
                     .strokeBorder(
                         ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency),
                         lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
                     )
             )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.cardRadius, style: .continuous))
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 2)
@@ -189,78 +189,19 @@ private struct PendingDispatchStrip: View {
             : "\(pending.taskId) · \(L10n.string("dispatch.awaiting_approval"))"
         let subtitle: String = "\(SidebarProjection.localizedRole(pending.role)) · \(pending.target)"
 
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(ChromePalette.amber(dark: dark))
-                    .frame(width: 6.5, height: 6.5)
-                Text(headline)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-
-            Text(subtitle)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.leading, 12.5)
-
-            HStack(spacing: 6) {
-                Button(L10n.string("action.allow"), action: onAllow)
-                    .buttonStyle(CompactStripButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-                Button(L10n.string("action.deny"), action: onDeny)
-                    .buttonStyle(CompactStripButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-            }
-            .padding(.leading, 12.5)
+        SidebarNotice(
+            title: headline,
+            subtitle: subtitle,
+            tooltip: headline,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        ) {
+            Button(L10n.string("action.allow"), action: onAllow)
+                .buttonStyle(CompactActionButtonStyle(prominent: true, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
+            Button(L10n.string("action.deny"), action: onDeny)
+                .buttonStyle(CompactActionButtonStyle(prominent: false, dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency),
-                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
-                )
-        )
-        .padding(.horizontal, 2)
-    }
-}
-
-private struct CompactStripButtonStyle: ButtonStyle {
-    let prominent: Bool
-    let dark: Bool
-    let increasedContrast: Bool
-    let reduceTransparency: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(prominent ? Color.white : Color.primary)
-            .padding(.horizontal, 9)
-            .frame(height: 23)
-            .background(
-                RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
-                    .fill(prominent
-                        ? Color.accentColor.opacity(configuration.isPressed ? 0.85 : 1.0)
-                        : ChromePalette.glassFallbackFill(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
-            )
-            .overlay {
-                if !prominent {
-                    RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
-                        .strokeBorder(
-                            ChromePalette.glassFallbackBorder(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency),
-                            lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
-                        )
-                }
-            }
     }
 }
 
@@ -301,11 +242,11 @@ private struct SidebarNotice<Actions: View>: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: ChromeMetrics.cardRadius, style: .continuous)
                 .fill(ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: ChromeMetrics.cardRadius, style: .continuous)
                 .strokeBorder(
                     ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast, reduceTransparency: reduceTransparency),
                     lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
@@ -853,7 +794,7 @@ private struct HistoryPopoverRow: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
                     .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        RoundedRectangle(cornerRadius: ChromeMetrics.badgeRadius, style: .continuous)
                             .fill(ChromePalette.badgeFill(
                                 dark: dark,
                                 increasedContrast: increasedContrast,

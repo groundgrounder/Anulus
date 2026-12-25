@@ -115,55 +115,16 @@ public struct CenterPaneView: View {
     }
 
     private func globalErrorBannerView(_ error: LocalizedSessionError) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(ChromePalette.danger(dark: dark))
-
-            Text(error.message)
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button {
-                store.dismissGlobalErrorBanner()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(.plain)
-            .help(L10n.string("action.dismiss"))
-            .accessibilityLabel(L10n.string("action.dismiss"))
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .fill(reduceTransparency
-                    ? ChromePalette.glassFallbackFill(
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        reduceTransparency: true
-                    )
-                    : ChromePalette.canvasBackground(dark: dark))
-                .overlay(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                        .fill(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
-                )
+        InlineStatusBanner(
+            tone: .error,
+            style: .card,
+            message: error.message,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency,
+            accessibilityIdentifier: "global-error-banner",
+            onDismiss: { store.dismissGlobalErrorBanner() }
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .strokeBorder(
-                    ChromePalette.danger(dark: dark).opacity(dark ? 0.30 : 0.20),
-                    lineWidth: ChromeMetrics.hairlineWidth(
-                        increasedContrast: increasedContrast,
-                        reduceTransparency: reduceTransparency
-                    )
-                )
-        )
-        .accessibilityIdentifier("global-error-banner")
     }
 
     private var firstLaunchSetupState: some View {
@@ -630,16 +591,15 @@ private struct SessionTimelineStreamView: View {
     }
 
     private func errorBannerView(_ error: LocalizedSessionError) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(ChromePalette.danger(dark: dark))
-
-            Text(error.message)
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
+        InlineStatusBanner(
+            tone: .error,
+            style: .card,
+            message: error.message,
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency,
+            onDismiss: { session.dismissErrorBanner() }
+        ) {
             if session.showsRetryInErrorBanner {
                 Button(L10n.string("action.retry_connect")) {
                     session.triggerRetry()
@@ -647,85 +607,19 @@ private struct SessionTimelineStreamView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
-
-            Button {
-                session.dismissErrorBanner()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(.plain)
-            .help(L10n.string("action.dismiss"))
-            .accessibilityLabel(L10n.string("action.dismiss"))
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .fill(reduceTransparency
-                    ? ChromePalette.glassFallbackFill(
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        reduceTransparency: true
-                    )
-                    : .clear)
-                .overlay(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                        .fill(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .strokeBorder(
-                    ChromePalette.danger(dark: dark).opacity(dark ? 0.30 : 0.20),
-                    lineWidth: ChromeMetrics.hairlineWidth(
-                        increasedContrast: increasedContrast,
-                        reduceTransparency: reduceTransparency
-                    )
-                )
-        )
     }
 
     private var waitingReplyStrip: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "clock.badge.exclamationmark")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(ChromePalette.amber(dark: dark))
-            Text(L10n.string("chat.waiting_reply"))
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .fill(reduceTransparency
-                    ? ChromePalette.glassFallbackFill(
-                        dark: dark,
-                        increasedContrast: increasedContrast,
-                        reduceTransparency: true
-                    )
-                    : .clear)
-                .overlay(
-                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                        .fill(ChromePalette.amber(dark: dark).opacity(dark ? 0.14 : 0.09))
-                )
+        InlineStatusBanner(
+            tone: .warning,
+            style: .card,
+            message: L10n.string("chat.waiting_reply"),
+            symbolName: "clock.badge.exclamationmark",
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
         )
-        .overlay {
-            if effectiveContrast {
-                RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                    .strokeBorder(
-                        ChromePalette.amber(dark: dark).opacity(dark ? 0.36 : 0.26),
-                        lineWidth: ChromeMetrics.hairlineWidth(
-                            increasedContrast: increasedContrast,
-                            reduceTransparency: reduceTransparency
-                        )
-                    )
-            }
-        }
     }
 
     private var welcomePlaceholder: some View {
