@@ -1270,7 +1270,7 @@ fn git_probe_runs_without_holding_the_global_state_lock() {
     fs::write(
         &shim,
         format!(
-            "#!/bin/sh\n: > {entered:?}\nwhile [ ! -f {proceed:?} ]; do sleep 0.01; done\nexit 1\n"
+            "#!/bin/sh\n: > {entered:?}\nwhile [ ! -f {proceed:?} ]; do sleep 0.01; done\necho \"fatal: not a git repository (or any of the parent directories): .git\" >&2\nexit 128\n"
         ),
     )
     .unwrap();

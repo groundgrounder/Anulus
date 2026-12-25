@@ -3,13 +3,16 @@
 use super::{HostError, Result};
 use crate::{ErrorCode, GuardrailError, bus::random_hex};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::OsStr,
     fs,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
+
+const MAX_NESTED_GIT_SCAN_DEPTH: usize = 8;
+const MAX_NESTED_GIT_SCAN_DIRS: usize = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct WorktreeCreation {
@@ -82,10 +85,47 @@ fn git_stderr(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stderr).trim().to_owned()
 }
 
-/// Returns `Ok(Some(toplevel))` if `cwd` is inside a Git working tree, or `Ok(None)` otherwise.
+pub(super) fn path_has_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Normal(name) if name == OsStr::new(".git")))
+}
+
+/// Returns `Ok(Some(toplevel))` if `cwd` is inside a Git working tree, or `Ok(None)` if it is
+/// genuinely outside any Git repository. Rejects `.git`/bare metadata directories and fails closed
+/// on unexpected Git errors.
 pub(super) fn worktree_toplevel(path_env: Option<&OsStr>, cwd: &Path) -> Result<Option<PathBuf>> {
-    let inside = run_git(path_env, cwd, &["rev-parse", "--is-inside-work-tree"])?;
-    if !inside.status.success() || git_stdout(&inside) != "true" {
+    if path_has_git_component(cwd) {
+        return Err(dirty(format!(
+            "execution directory {} must not be inside a .git directory",
+            cwd.display()
+        )));
+    }
+    let probe = run_git(
+        path_env,
+        cwd,
+        &["rev-parse", "--is-inside-git-dir", "--is-inside-work-tree"],
+    )?;
+    if !probe.status.success() {
+        let stderr = git_stderr(&probe);
+        if stderr.contains("not a git repository") {
+            return Ok(None);
+        }
+        return Err(dirty(format!(
+            "cannot inspect Git worktree at {}: {stderr}",
+            cwd.display()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&probe.stdout);
+    let mut lines = stdout.lines().map(str::trim);
+    let inside_git_dir = lines.next();
+    let inside_work_tree = lines.next();
+    if inside_git_dir == Some("true") {
+        return Err(dirty(format!(
+            "execution directory {} must not be inside a Git metadata directory",
+            cwd.display()
+        )));
+    }
+    if inside_work_tree != Some("true") {
         return Ok(None);
     }
     git_toplevel(path_env, cwd).map(Some)
@@ -94,7 +134,7 @@ pub(super) fn worktree_toplevel(path_env: Option<&OsStr>, cwd: &Path) -> Result<
 fn git_toplevel(path_env: Option<&OsStr>, cwd: &Path) -> Result<PathBuf> {
     let top = run_git(path_env, cwd, &["rev-parse", "--show-toplevel"])?;
     if !top.status.success() {
-        return Err(HostError::operation(format!(
+        return Err(dirty(format!(
             "git rev-parse --show-toplevel failed: {}",
             git_stderr(&top)
         )));
@@ -110,17 +150,9 @@ pub(super) fn capture_read_only_snapshot(
     report: &Path,
     evidence: &Path,
 ) -> Result<Option<GitReadOnlySnapshot>> {
-    let inside = run_git(path_env, cwd, &["rev-parse", "--is-inside-work-tree"])?;
-    if !inside.status.success() && !git_stderr(&inside).contains("not a git repository") {
-        return Err(dirty(format!(
-            "cannot inspect Git worktree: {}",
-            git_stderr(&inside)
-        )));
-    }
-    if !inside.status.success() || git_stdout(&inside) != "true" {
+    let Some(repo_root) = worktree_toplevel(path_env, cwd)? else {
         return Ok(None);
-    }
-    let repo_root = git_toplevel(path_env, cwd)?;
+    };
     let output = run_git(
         path_env,
         &repo_root,
@@ -320,7 +352,8 @@ pub(super) fn common_worktree_root(path_env: Option<&OsStr>, cwd: &Path) -> Opti
     if !output.status.success() {
         return None;
     }
-    let directory = PathBuf::from(git_stdout(&output));
+    let raw = path_from_bytes(output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout));
+    let directory = raw.canonicalize().unwrap_or(raw);
     (directory.file_name()? == ".git")
         .then(|| directory.parent().map(Path::to_path_buf))
         .flatten()
@@ -349,13 +382,20 @@ pub(super) fn ensure_clean_git_tree(path_env: Option<&OsStr>, cwd: &Path) -> Res
     Ok(())
 }
 
-/// For any write dispatch: if `cwd` lies inside a Git working tree, reject dirty trees.
+/// For any write dispatch: if `cwd` lies inside a Git working tree, reject dirty trees; if `cwd`
+/// is a non-Git container directory holding nested Git repositories, reject direct writes.
 pub(super) fn ensure_clean_if_git(path_env: Option<&OsStr>, cwd: &Path) -> Result<Option<String>> {
-    if worktree_toplevel(path_env, cwd)?.is_none() {
+    let Some(toplevel) = worktree_toplevel(path_env, cwd)? else {
+        if has_nested_git_marker(cwd)? {
+            return Err(dirty(format!(
+                "non-Git directory {} contains nested Git repositories; target a specific repository instead",
+                cwd.display()
+            )));
+        }
         return Ok(None);
-    }
-    ensure_clean_git_tree(path_env, cwd)?;
-    current_branch(path_env, cwd)
+    };
+    ensure_clean_git_tree(path_env, &toplevel)?;
+    current_branch(path_env, &toplevel)
 }
 
 pub(super) fn current_branch(path_env: Option<&OsStr>, cwd: &Path) -> Result<Option<String>> {
@@ -377,34 +417,83 @@ pub(super) fn has_valid_head(path_env: Option<&OsStr>, cwd: &Path) -> Result<boo
     Ok(output.status.success())
 }
 
+fn ensure_common_root_within_project(
+    path_env: Option<&OsStr>,
+    toplevel: &Path,
+    project_canonical: &Path,
+) -> Result<()> {
+    let Some(common_root) = common_worktree_root(path_env, toplevel) else {
+        return Err(dirty(format!(
+            "cannot resolve common Git repository root for {}",
+            toplevel.display()
+        )));
+    };
+    let common_canonical = common_root.canonicalize().unwrap_or(common_root);
+    if !common_canonical.starts_with(project_canonical) {
+        return Err(dirty(format!(
+            "registered level3 workspace {} does not own the Git repository backing {}",
+            project_canonical.display(),
+            toplevel.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Validate and plan worktree isolation for an `L2_HANDOFF` write dispatch.
 pub(super) fn plan_handoff_write(
     path_env: Option<&OsStr>,
     cwd: &Path,
     project_root: &Path,
 ) -> Result<WorktreePlan> {
+    if path_has_git_component(cwd) {
+        return Err(dirty(format!(
+            "execution directory {} must not be inside a .git directory",
+            cwd.display()
+        )));
+    }
     let cwd_canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    if path_has_git_component(&cwd_canonical) {
+        return Err(dirty(format!(
+            "execution directory {} must not be inside a .git directory",
+            cwd_canonical.display()
+        )));
+    }
     let project_canonical = project_root
         .canonicalize()
         .unwrap_or_else(|_| project_root.to_path_buf());
-    if linked_worktree(&cwd_canonical, &project_canonical) {
-        if worktree_toplevel(path_env, &cwd_canonical)?.is_none() {
+    if let Some(checkout) = resolve_linked_worktree(&cwd_canonical, &project_canonical) {
+        let Some(toplevel) = worktree_toplevel(path_env, &cwd_canonical)? else {
             return Err(dirty(format!(
                 "linked worktree at {} is not a valid git working tree",
                 cwd_canonical.display()
             )));
+        };
+        if toplevel != checkout.checkout_root {
+            return Err(dirty(format!(
+                "linked worktree at {} resolved to unexpected repository root {}",
+                cwd_canonical.display(),
+                toplevel.display()
+            )));
         }
-        ensure_clean_git_tree(path_env, &cwd_canonical)?;
-        let branch = current_branch(path_env, &cwd_canonical)?;
+        ensure_common_root_within_project(path_env, &toplevel, &project_canonical)?;
+        ensure_clean_git_tree(path_env, &toplevel)?;
+        if !has_valid_head(path_env, &toplevel)? {
+            return Err(dirty(format!(
+                "linked worktree at {} has no valid HEAD commit",
+                toplevel.display()
+            )));
+        }
+        let branch = current_branch(path_env, &toplevel)?;
         return Ok(WorktreePlan::ReuseLinked { branch });
     }
 
     let Some(toplevel) = worktree_toplevel(path_env, &cwd_canonical)? else {
         if !cwd_canonical.starts_with(&project_canonical)
             || has_git_marker_between(&cwd_canonical, &project_canonical)
+            || has_nested_git_marker(&cwd_canonical)?
         {
             return Err(dirty(format!(
-                "L2_HANDOFF write dispatch target {} is outside the level3 workspace or has an invalid .git marker",
+                "L2_HANDOFF write dispatch target {} is outside the level3 workspace, has an invalid .git marker, or contains nested Git repositories",
                 cwd_canonical.display()
             )));
         }
@@ -416,17 +505,7 @@ pub(super) fn plan_handoff_write(
             project_canonical.display()
         )));
     }
-    if fs::symlink_metadata(project_canonical.join(".git")).is_err()
-        && let Some(common_root) = common_worktree_root(path_env, &toplevel)
-    {
-        let common_canonical = common_root.canonicalize().unwrap_or(common_root);
-        if !common_canonical.starts_with(&project_canonical) {
-            return Err(dirty(format!(
-                "registered level3 workspace {} is not a standalone git repository root",
-                project_canonical.display()
-            )));
-        }
-    }
+    ensure_common_root_within_project(path_env, &toplevel, &project_canonical)?;
     ensure_clean_git_tree(path_env, &toplevel)?;
     if !has_valid_head(path_env, &toplevel)? {
         return Err(dirty(format!(
@@ -462,6 +541,47 @@ fn has_git_marker_between(cwd: &Path, project_root: &Path) -> bool {
             None => return false,
         }
     }
+}
+
+/// Bounded BFS scan that never follows symlinks to detect nested `.git` markers beneath a
+/// container-style non-Git directory.
+fn has_nested_git_marker(root: &Path) -> Result<bool> {
+    let mut queue = VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+    let mut visited_dirs = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        let entries = fs::read_dir(&dir).map_err(|error| {
+            dirty(format!(
+                "cannot inspect directory {} for nested Git repositories: {error}",
+                dir.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                dirty(format!(
+                    "cannot read directory entry under {}: {error}",
+                    dir.display()
+                ))
+            })?;
+            if entry.file_name() == OsStr::new(".git") {
+                return Ok(true);
+            }
+            let file_type = entry.file_type().map_err(|error| {
+                dirty(format!(
+                    "cannot inspect entry type under {}: {error}",
+                    dir.display()
+                ))
+            })?;
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            if depth < MAX_NESTED_GIT_SCAN_DEPTH && visited_dirs < MAX_NESTED_GIT_SCAN_DIRS {
+                visited_dirs += 1;
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Create a sibling linked worktree (`<repo>-handoff-<slug>`) and branch (`handoff/<slug>`).
@@ -574,112 +694,99 @@ pub(super) fn rollback_isolated_worktree(path_env: Option<&OsStr>, created: &Wor
     }
 }
 
-pub(super) fn linked_worktree(cwd: &Path, project: &Path) -> bool {
-    let project_canonical = project
-        .canonicalize()
-        .unwrap_or_else(|_| project.to_path_buf());
-    let marker = project_canonical.join(".git");
-    if fs::symlink_metadata(&marker).is_ok() {
-        let common = if marker.is_dir() {
-            marker
-        } else {
-            let Ok(pointer) = fs::read_to_string(&marker) else {
-                return false;
-            };
-            let Some(gitdir) = pointer.trim().strip_prefix("gitdir: ") else {
-                return false;
-            };
-            let admin = project_canonical.join(gitdir);
-            let Ok(common) = fs::read_to_string(admin.join("commondir")) else {
-                return false;
-            };
-            admin.join(common.trim())
-        };
-        let Ok(git) = common.join("worktrees").canonicalize() else {
-            return false;
-        };
-        return cwd
-            .ancestors()
-            .any(|root| is_linked_checkout_of(root, &git));
-    }
-
-    // Container-type level3 directory: accept a linked worktree belonging to a
-    // standalone repository rooted strictly beneath `project`.
-    let cwd_canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let Some(root) = cwd_canonical
-        .ancestors()
-        .find(|ancestor| fs::symlink_metadata(ancestor.join(".git")).is_ok())
-    else {
-        return false;
-    };
-    let root_marker = root.join(".git");
-    let Ok(meta) = fs::symlink_metadata(&root_marker) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    let Ok(pointer) = fs::read_to_string(&root_marker) else {
-        return false;
-    };
-    let Some(gitdir) = pointer.trim().strip_prefix("gitdir: ") else {
-        return false;
-    };
-    let Ok(admin) = root.join(gitdir).canonicalize() else {
-        return false;
-    };
-    let Ok(common_rel) = fs::read_to_string(admin.join("commondir")) else {
-        return false;
-    };
-    let Ok(common_dir) = admin.join(common_rel.trim()).canonicalize() else {
-        return false;
-    };
-    if common_dir.file_name() != Some(OsStr::new(".git")) {
-        return false;
-    }
-    let Some(common_root) = common_dir.parent() else {
-        return false;
-    };
-    let common_root_canonical = common_root
-        .canonicalize()
-        .unwrap_or_else(|_| common_root.to_path_buf());
-    if !common_root_canonical.starts_with(&project_canonical)
-        || common_root_canonical == project_canonical
-    {
-        return false;
-    }
-    let root_canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    if root_canonical == common_root_canonical {
-        return false;
-    }
-    let Ok(worktrees) = common_dir.join("worktrees").canonicalize() else {
-        return false;
-    };
-    is_linked_checkout_of(root, &worktrees)
+struct LinkedCheckout {
+    checkout_root: PathBuf,
+    common_dir: PathBuf,
+    common_root: PathBuf,
 }
 
-fn is_linked_checkout_of(root: &Path, worktrees_dir: &Path) -> bool {
-    let marker = root.join(".git");
-    let Ok(pointer) = fs::read_to_string(&marker) else {
-        return false;
-    };
-    let Some(path) = pointer.trim().strip_prefix("gitdir: ") else {
-        return false;
-    };
-    let Ok(admin) = root.join(path).canonicalize() else {
-        return false;
-    };
-    if admin.parent() != Some(worktrees_dir) {
-        return false;
+fn resolve_gitfile_common_dir(root: &Path, marker: &Path) -> Option<(PathBuf, PathBuf)> {
+    let meta = fs::symlink_metadata(marker).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
     }
-    fs::read_to_string(admin.join("gitdir")).is_ok_and(|backlink| {
+    let pointer = fs::read_to_string(marker).ok()?;
+    let gitdir = pointer.trim().strip_prefix("gitdir: ")?;
+    let admin = root.join(gitdir).canonicalize().ok()?;
+    let common_rel = fs::read_to_string(admin.join("commondir")).ok()?;
+    let common_dir = admin.join(common_rel.trim()).canonicalize().ok()?;
+    if common_dir.file_name() != Some(OsStr::new(".git")) {
+        return None;
+    }
+    let common_meta = fs::symlink_metadata(&common_dir).ok()?;
+    if common_meta.file_type().is_symlink() || !common_meta.is_dir() {
+        return None;
+    }
+    Some((admin, common_dir))
+}
+
+fn resolve_linked_checkout(cwd_canonical: &Path) -> Option<LinkedCheckout> {
+    let root = cwd_canonical
+        .ancestors()
+        .find(|ancestor| fs::symlink_metadata(ancestor.join(".git")).is_ok())?;
+    let marker = root.join(".git");
+    let (admin, common_dir) = resolve_gitfile_common_dir(root, &marker)?;
+    let worktrees_dir = common_dir.join("worktrees").canonicalize().ok()?;
+    if admin.parent() != Some(worktrees_dir.as_path()) {
+        return None;
+    }
+    let backlink_ok = fs::read_to_string(admin.join("gitdir")).is_ok_and(|backlink| {
         let backlink = Path::new(backlink.trim());
         backlink == marker
             || admin
                 .join(backlink)
                 .canonicalize()
                 .is_ok_and(|path| marker.canonicalize().is_ok_and(|expected| path == expected))
+    });
+    if !backlink_ok {
+        return None;
+    }
+    let common_root = common_dir.parent()?.canonicalize().ok()?;
+    let checkout_root = root.canonicalize().ok()?;
+    if checkout_root == common_root {
+        return None;
+    }
+    Some(LinkedCheckout {
+        checkout_root,
+        common_dir,
+        common_root,
     })
+}
+
+fn resolve_linked_worktree(cwd: &Path, project: &Path) -> Option<LinkedCheckout> {
+    if path_has_git_component(cwd) {
+        return None;
+    }
+    let cwd_canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    if path_has_git_component(&cwd_canonical) {
+        return None;
+    }
+    let project_canonical = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let checkout = resolve_linked_checkout(&cwd_canonical)?;
+    let project_marker = project_canonical.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&project_marker) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let project_common_dir = if meta.is_dir() {
+            project_marker.canonicalize().ok()?
+        } else if meta.is_file() {
+            resolve_gitfile_common_dir(&project_canonical, &project_marker)?.1
+        } else {
+            return None;
+        };
+        (checkout.common_dir == project_common_dir).then_some(checkout)
+    } else {
+        (checkout.common_root.starts_with(&project_canonical)
+            && checkout.common_root != project_canonical)
+            .then_some(checkout)
+    }
+}
+
+pub(super) fn linked_worktree(cwd: &Path, project: &Path) -> bool {
+    resolve_linked_worktree(cwd, project).is_some()
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -790,5 +897,188 @@ mod tests {
         assert!(linked_worktree(&second, &main));
         fs::write(worktrees.join("two/gitdir"), "../../../../first/.git\n").unwrap();
         assert!(!linked_worktree(&second, &first));
+    }
+
+    fn init_committed_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let git = |args: &[&str]| checked_stdout(run_git(None, dir, args).unwrap()).unwrap();
+        git(&["init"]);
+        fs::write(dir.join("README.md"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Initial",
+        ]);
+    }
+
+    fn assert_dirty_err<T>(result: Result<T>) {
+        let Err(error) = result else {
+            panic!("expected ErrDirtyWorktree, got Ok");
+        };
+        assert!(
+            matches!(error, HostError::Guardrail(ref g) if g.error_code == ErrorCode::ErrDirtyWorktree),
+            "expected ErrDirtyWorktree, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn container_root_with_nested_git_repo_rejects_direct_write_and_allows_specific_repo() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let container = root.join("repos");
+        let app = container.join("app");
+        let pure = container.join("docs");
+        init_committed_repo(&app);
+        fs::create_dir_all(&pure).unwrap();
+        fs::write(pure.join("notes.txt"), "plain\n").unwrap();
+
+        // Direct write to container root containing nested Git repo must be rejected.
+        assert_dirty_err(plan_handoff_write(None, &container, &container));
+        assert_dirty_err(ensure_clean_if_git(None, &container));
+
+        // Direct write to pure non-Git subdir without nested repos still works.
+        assert_eq!(
+            plan_handoff_write(None, &pure, &container).unwrap(),
+            WorktreePlan::DirectNonGit
+        );
+        assert_eq!(ensure_clean_if_git(None, &pure).unwrap(), None);
+
+        // Targeting the nested Git repo itself plans an isolated worktree.
+        assert_eq!(
+            plan_handoff_write(None, &app, &container).unwrap(),
+            WorktreePlan::CreateIsolated {
+                repo_root: app,
+                subdir: PathBuf::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn nested_external_linked_worktree_and_external_project_root_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let ws_repo = root.join("ws-repo");
+        let ws_wt = root.join("ws-repo-wt");
+        let outside = root.join("outside-secret");
+        init_committed_repo(&ws_repo);
+        init_committed_repo(&outside);
+
+        // Create a valid linked worktree of ws_repo.
+        checked_stdout(
+            run_git(
+                None,
+                &ws_repo,
+                &["worktree", "add", "-b", "wt-1", ws_wt.to_str().unwrap(), "HEAD"],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // Embed an external linked worktree of `outside` inside both `ws_wt` and `ws_repo`.
+        let ext_in_wt = ws_wt.join("ext-wt");
+        let ext_in_repo = ws_repo.join("ext-wt");
+        checked_stdout(
+            run_git(
+                None,
+                &outside,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "ext-1",
+                    ext_in_wt.to_str().unwrap(),
+                    "HEAD",
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        checked_stdout(
+            run_git(
+                None,
+                &outside,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "ext-2",
+                    ext_in_repo.to_str().unwrap(),
+                    "HEAD",
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Innermost `.git` wins: external embedded linked worktrees are rejected.
+        assert!(!linked_worktree(&ext_in_wt, &ws_repo));
+        assert!(!linked_worktree(&ext_in_repo, &ws_repo));
+        assert_dirty_err(plan_handoff_write(None, &ext_in_wt, &ws_repo));
+        assert_dirty_err(plan_handoff_write(None, &ext_in_repo, &ws_repo));
+
+        // A registered level3 workspace that is itself a linked worktree backed by an outside repo
+        // cannot be reused or isolated by L2_HANDOFF.
+        assert_dirty_err(plan_handoff_write(None, &ws_wt, &ws_wt));
+    }
+
+    #[test]
+    fn reuse_linked_rejects_unborn_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let wt = root.join("repo-unborn");
+        init_committed_repo(&repo);
+        checked_stdout(
+            run_git(
+                None,
+                &repo,
+                &["worktree", "add", "-b", "orphan-wt", wt.to_str().unwrap(), "HEAD"],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // Switch the linked worktree to an unborn branch and clean the index/tree.
+        checked_stdout(run_git(None, &wt, &["checkout", "--orphan", "unborn"]).unwrap()).unwrap();
+        checked_stdout(run_git(None, &wt, &["rm", "-rf", "."]).unwrap()).unwrap();
+        assert!(linked_worktree(&wt, &repo));
+        assert!(!has_valid_head(None, &wt).unwrap());
+        assert_dirty_err(plan_handoff_write(None, &wt, &repo));
+    }
+
+    #[test]
+    fn git_dir_bare_repo_and_git_errors_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        init_committed_repo(&repo);
+        let dot_git = repo.join(".git");
+        let report = root.join("report.md");
+        let evidence = root.join("evidence");
+
+        // `<repo>/.git` must be rejected everywhere.
+        assert_dirty_err(worktree_toplevel(None, &dot_git));
+        assert_dirty_err(capture_read_only_snapshot(None, &dot_git, &report, &evidence));
+        assert_dirty_err(ensure_clean_if_git(None, &dot_git));
+        assert_dirty_err(plan_handoff_write(None, &dot_git, &repo));
+
+        // Bare repo (`--is-inside-git-dir == true`) must also be rejected.
+        let bare = root.join("bare.git");
+        fs::create_dir_all(&bare).unwrap();
+        checked_stdout(run_git(None, &bare, &["init", "--bare"]).unwrap()).unwrap();
+        assert_dirty_err(worktree_toplevel(None, &bare));
+        assert_dirty_err(capture_read_only_snapshot(None, &bare, &report, &evidence));
+        assert_dirty_err(plan_handoff_write(None, &bare, &root));
+
+        // Non-"not a git repository" Git errors (e.g. corrupt `.git` gitfile) fail closed.
+        let corrupt = root.join("corrupt");
+        fs::create_dir_all(&corrupt).unwrap();
+        fs::write(corrupt.join(".git"), "not a valid gitdir pointer\n").unwrap();
+        assert_dirty_err(worktree_toplevel(None, &corrupt));
+        assert_dirty_err(ensure_clean_if_git(None, &corrupt));
+        assert_dirty_err(capture_read_only_snapshot(None, &corrupt, &report, &evidence));
     }
 }

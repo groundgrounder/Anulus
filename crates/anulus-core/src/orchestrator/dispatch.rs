@@ -67,6 +67,18 @@ impl State {
             .join(&request.execution_cwd)
             .canonicalize()
             .map_err(HostError::operation)?;
+        if git::path_has_git_component(&request.execution_cwd)
+            || git::path_has_git_component(&execution)
+        {
+            return Err(GuardrailError::new(
+                ErrorCode::ErrDirtyWorktree,
+                format!(
+                    "execution directory {} must not be inside a .git directory",
+                    execution.display()
+                ),
+            )
+            .into());
+        }
         let target_entry =
             self.target_workspace(&workspace, request.target_workspace.as_deref(), &execution)?;
         let target = target_entry.workspace.id.clone();
