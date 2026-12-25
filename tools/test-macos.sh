@@ -2,6 +2,23 @@
 set -euo pipefail
 cd "${0:A:h:h}"
 
+cleanup_paths=()
+cleanup() {
+  local p
+  for p in "${cleanup_paths[@]}"; do
+    [[ -n "$p" ]] && rm -rf -- "$p"
+  done
+}
+trap cleanup EXIT
+
+# macOS sockaddr_un.sun_path is limited to 104 bytes; keep TMPDIR short when
+# invoked from nested sandbox environments whose TMPDIR already nears SUN_LEN.
+if [[ -n "${TMPDIR:-}" && ${#TMPDIR} -gt 50 ]]; then
+  short_tmp="$(mktemp -d /tmp/anl-t.XXXXXX)"
+  cleanup_paths+=("$short_tmp")
+  export TMPDIR="$short_tmp"
+fi
+
 rust_bin="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
 if [[ $(uname -m) == arm64 && -x "$rust_bin/cargo" ]]; then
   export PATH="$rust_bin:$PATH"
@@ -49,7 +66,7 @@ run_swift_test_pty \
 python3 -B tools/check-macos-copy.py
 
 l10n_tmp="$(mktemp -d "${TMPDIR:-/tmp}/anulus-l10n.XXXXXX")"
-trap 'rm -rf "$l10n_tmp"' EXIT
+cleanup_paths+=("$l10n_tmp")
 xcrun xcstringstool compile apps/macos/Localizable.xcstrings \
   --output-directory "$l10n_tmp" \
   --language en \
@@ -60,3 +77,5 @@ swift build --package-path apps/macos -Xswiftc -warnings-as-errors "${ffi_linker
 
 run_swift_test_pty \
   swift test --package-path apps/macos --no-parallel -Xswiftc -warnings-as-errors "${ffi_linker_flags[@]}"
+
+./tools/smoke-macos-app.sh
