@@ -71,6 +71,23 @@ impl SettingsTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileMetaStamp {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+pub fn read_file_meta_stamp(path: &Path) -> Option<FileMetaStamp> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    Some(FileMetaStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigFingerprint {
     bytes: Option<Vec<u8>>,

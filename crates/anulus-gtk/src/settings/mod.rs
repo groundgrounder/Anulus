@@ -205,6 +205,7 @@ pub(crate) struct SettingsController {
     home: PathBuf,
     config_path: PathBuf,
     loaded_fingerprint: RefCell<Option<ConfigFingerprint>>,
+    last_config_stamp: RefCell<Option<Option<crate::settings::model::FileMetaStamp>>>,
     // Shell & navigation controls
     nav_list: gtk4::ListBox,
     nav_rows: Vec<(SettingsTab, gtk4::ListBoxRow)>,
@@ -907,12 +908,15 @@ fn present_window(
     );
     let initial_selected_profile = initial_profiles.first().map(|p| p.key);
 
+    let initial_stamp = (!snapshot.config_path.as_os_str().is_empty())
+        .then(|| crate::settings::model::read_file_meta_stamp(&snapshot.config_path));
     let controller = Rc::new(SettingsController {
         window: settings_win.downgrade(),
         worker,
         home,
         config_path: snapshot.config_path,
         loaded_fingerprint: RefCell::new(snapshot.fingerprint),
+        last_config_stamp: RefCell::new(initial_stamp),
         nav_list,
         nav_rows,
         stack,
@@ -1085,11 +1089,36 @@ fn present_window(
     ));
     settings_win.add_controller(keys);
 
-    // Periodic external config.toml change detection while open
+    // Event-driven config.toml change detection via gio::FileMonitor + lightweight metadata precheck
     let mut poll_source = None;
+    let mut config_monitor: Option<(gio::FileMonitor, glib::SignalHandlerId)> = None;
     if !controller.config_path.as_os_str().is_empty() {
+        let gfile = gio::File::for_path(&controller.config_path);
+        if let Ok(monitor) = gfile.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        {
+            let sig = monitor.connect_changed(glib::clone!(
+                #[weak]
+                controller,
+                move |_, _, _, event| {
+                    if matches!(
+                        event,
+                        gio::FileMonitorEvent::Changed
+                            | gio::FileMonitorEvent::ChangesDoneHint
+                            | gio::FileMonitorEvent::Created
+                            | gio::FileMonitorEvent::Deleted
+                            | gio::FileMonitorEvent::MovedIn
+                            | gio::FileMonitorEvent::MovedOut
+                            | gio::FileMonitorEvent::Renamed
+                    ) {
+                        controller.check_external_change();
+                    }
+                }
+            ));
+            config_monitor = Some((monitor, sig));
+        }
+        // Lightweight metadata-only (mtime, len) fallback for mounts without inotify.
         poll_source = Some(glib::timeout_add_local(
-            Duration::from_millis(800),
+            Duration::from_millis(1500),
             glib::clone!(
                 #[weak]
                 controller,
@@ -1119,11 +1148,16 @@ fn present_window(
     let teardown: Rc<dyn Fn()> = Rc::new({
         let owner = RefCell::new(Some(controller));
         let poll_slot = RefCell::new(poll_source);
+        let monitor_slot = RefCell::new(config_monitor);
         let closed_cb = RefCell::new(on_closed);
         move || {
             let source = poll_slot.borrow_mut().take();
             if let Some(source) = source {
                 source.remove();
+            }
+            if let Some((monitor, sig)) = monitor_slot.borrow_mut().take() {
+                monitor.disconnect(sig);
+                monitor.cancel();
             }
             let ctrl = owner.borrow_mut().take();
             if let Some(ctrl) = ctrl {
@@ -1684,14 +1718,32 @@ impl SettingsController {
         if self.checking_external.replace(true) {
             return;
         }
+        let last_stamp = *self.last_config_stamp.borrow();
         let path = self.config_path.clone();
-        self.worker.call::<ConfigFingerprint>(
-            move |_| read_config_fingerprint(&path),
+        self.worker.call::<Option<(
+            Option<crate::settings::model::FileMetaStamp>,
+            ConfigFingerprint,
+        )>>(
+            move |_| {
+                let stamp = crate::settings::model::read_file_meta_stamp(&path);
+                if let Some(prev) = last_stamp
+                    && stamp.is_some()
+                    && stamp == prev
+                {
+                    return None;
+                }
+                let actual = read_config_fingerprint(&path);
+                Some((stamp, actual))
+            },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |actual| {
+                move |checked| {
                     this.checking_external.set(false);
+                    let Some((stamp, actual)) = checked else {
+                        return;
+                    };
+                    *this.last_config_stamp.borrow_mut() = Some(stamp);
                     if this.loaded_fingerprint.borrow().as_ref() == Some(&expected) {
                         this.external_banner.set_visible(actual != expected);
                     }
@@ -1772,6 +1824,8 @@ impl SettingsController {
             return;
         };
         *self.loaded_fingerprint.borrow_mut() = snapshot.fingerprint;
+        *self.last_config_stamp.borrow_mut() = (!self.config_path.as_os_str().is_empty())
+            .then(|| crate::settings::model::read_file_meta_stamp(&self.config_path));
         self.external_banner.set_visible(false);
 
         self.syncing_form.set(true);

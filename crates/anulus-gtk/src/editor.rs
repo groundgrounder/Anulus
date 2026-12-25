@@ -3,7 +3,7 @@ use crate::{
     location::Location,
     markdown::{self, MarkdownCallbacks, MarkdownSurface, RenderOptions, RenderStyle},
     settings::model::abbreviate_home_path,
-    syntax::{self, Token},
+    syntax::Token,
     worker::{Outcome, Worker, problem},
 };
 use gtk4::{gdk, gio, glib, pango, prelude::*};
@@ -14,11 +14,77 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
-const LIMIT: u64 = 2 * 1024 * 1024;
+const EDIT_LIMIT: u64 = 2 * 1024 * 1024;
+const PREVIEW_LIMIT: u64 = 5 * 1024 * 1024;
 const IMAGE_LIMIT: u64 = 25 * 1024 * 1024;
+const HIGHLIGHT_BUFFER_LINES: usize = 80;
+const HIGHLIGHT_SCROLL_DEBOUNCE_MS: u64 = 40;
+const HIGHLIGHT_EDIT_SLICE_CHAR_THRESHOLD: i32 = 256 * 1024;
+const FILE_POLL_FALLBACK_MS: u64 = 2500;
+const PANGO_MAX_LINE_BYTES: usize = 64 * 1024;
+const PANGO_SOFT_CHUNK_BYTES: usize = 4 * 1024;
+
+fn has_overlong_line(text: &str) -> bool {
+    text.split('\n')
+        .any(|line| line.len() > anulus_core::document::syntax::MAX_SYNTAX_LINE_BYTES)
+}
+
+fn has_pango_hazard_line(text: &str) -> bool {
+    text.split('\n')
+        .any(|line| line.len() > PANGO_MAX_LINE_BYTES)
+}
+
+/// Break pathological single lines (> 64 KiB) into UTF-8-safe display chunks for read-only
+/// `GtkTextView` rendering so Pango/GtkTextLayout never stalls on multi-megabyte single lines.
+fn format_read_only_display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / PANGO_SOFT_CHUNK_BYTES);
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.len() <= PANGO_MAX_LINE_BYTES {
+            out.push_str(line);
+            continue;
+        }
+        let mut pos = 0usize;
+        while pos < line.len() {
+            if pos > 0 {
+                out.push('\n');
+            }
+            let mut end = (pos + PANGO_SOFT_CHUNK_BYTES).min(line.len());
+            while end > pos && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == pos {
+                end = line[pos..]
+                    .chars()
+                    .next()
+                    .map_or(line.len(), |ch| pos + ch.len_utf8());
+            }
+            out.push_str(&line[pos..end]);
+            pos = end;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
 
 #[derive(Clone)]
 pub struct EditorCallbacks {
@@ -53,6 +119,8 @@ pub enum ViewMode {
 struct Document {
     path: PathBuf,
     content: DocumentContent,
+    read_only: bool,
+    stamp: Option<FileStamp>,
 }
 
 impl Document {
@@ -111,20 +179,28 @@ pub struct Editor {
     save: gtk4::Button,
     buffer: gtk4::TextBuffer,
     view: gtk4::TextView,
+    source_scroll: gtk4::ScrolledWindow,
     banner: gtk4::Box,
     conflict: RefCell<Option<String>>,
     document: RefCell<Option<Document>>,
     root: RefCell<Option<PathBuf>>,
+    cached_text: RefCell<Option<Arc<String>>>,
+    cached_text_rev: Cell<u64>,
+    file_monitor: RefCell<Option<(gio::FileMonitor, glib::SignalHandlerId)>>,
+    watched_stamp: Cell<Option<FileStamp>>,
     view_mode: Cell<ViewMode>,
     revision: Cell<u64>,
     edit_version: Cell<u64>,
     preview_gen: Cell<u64>,
+    highlight_gen: Cell<u64>,
     tree_revision: Cell<u64>,
     root_load_gen: Rc<Cell<u64>>,
     watching: Cell<bool>,
     applying: Cell<bool>,
     poll_source: RefCell<Option<glib::SourceId>>,
     highlight_source: RefCell<Option<glib::SourceId>>,
+    #[cfg(test)]
+    last_highlight_window: Cell<Option<(usize, usize)>>,
 }
 
 impl Editor {
@@ -256,6 +332,7 @@ impl Editor {
         }
         let source = super::window::scroll(&view);
         mode_stack.add_named(&source, Some("source"));
+        let source_scroll = source;
         let image_page = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         image_page.add_css_class("file-image-page");
         mode_stack.add_named(&image_page, Some("image"));
@@ -296,20 +373,28 @@ impl Editor {
             save,
             buffer,
             view,
+            source_scroll,
             banner,
             conflict: RefCell::new(None),
             document: RefCell::new(None),
             root: RefCell::new(None),
+            cached_text: RefCell::new(None),
+            cached_text_rev: Cell::new(0),
+            file_monitor: RefCell::new(None),
+            watched_stamp: Cell::new(None),
             view_mode: Cell::new(ViewMode::Source),
             revision: Cell::new(0),
             edit_version: Cell::new(0),
             preview_gen: Cell::new(0),
+            highlight_gen: Cell::new(0),
             tree_revision: Cell::new(0),
             root_load_gen: Rc::new(Cell::new(0)),
             watching: Cell::new(false),
             applying: Cell::new(false),
             poll_source: RefCell::new(None),
             highlight_source: RefCell::new(None),
+            #[cfg(test)]
+            last_highlight_window: Cell::new(None),
         });
         editor.controls(false, false, false);
         editor.listing.append(&centered_message(Key::SelectFile));
@@ -422,6 +507,32 @@ impl Editor {
                 }
             }
         ));
+        self.source_scroll
+            .vadjustment()
+            .connect_value_changed(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| {
+                    if this.view_mode.get() == ViewMode::Source
+                        && this.stack.visible_child_name().as_deref() == Some("source")
+                    {
+                        this.schedule_highlight(HIGHLIGHT_SCROLL_DEBOUNCE_MS, None);
+                    }
+                }
+            ));
+        self.source_scroll
+            .vadjustment()
+            .connect_page_size_notify(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| {
+                    if this.view_mode.get() == ViewMode::Source
+                        && this.stack.visible_child_name().as_deref() == Some("source")
+                    {
+                        this.schedule_highlight(HIGHLIGHT_SCROLL_DEBOUNCE_MS, None);
+                    }
+                }
+            ));
         self.buffer.connect_changed(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -431,24 +542,11 @@ impl Editor {
                 }
                 this.edit_version
                     .set(this.edit_version.get().wrapping_add(1));
+                this.cached_text.borrow_mut().take();
                 this.save.set_sensitive(true);
                 this.save.set_tooltip_text(Some(text(Key::SaveBtn)));
                 this.update_header();
-                if let Some(old) = this.highlight_source.borrow_mut().take() {
-                    old.remove();
-                }
-                let source = glib::timeout_add_local_once(
-                    Duration::from_millis(130),
-                    glib::clone!(
-                        #[weak]
-                        this,
-                        move || {
-                            this.highlight_source.borrow_mut().take();
-                            this.highlight();
-                        }
-                    ),
-                );
-                *this.highlight_source.borrow_mut() = Some(source);
+                this.schedule_highlight(130, None);
             }
         ));
         let keys = gtk4::EventControllerKey::new();
@@ -471,8 +569,9 @@ impl Editor {
             }
         ));
         self.widget.add_controller(keys);
+        // Lightweight metadata-only (mtime, len) fallback for mounts without inotify.
         let source = glib::timeout_add_local(
-            Duration::from_millis(650),
+            Duration::from_millis(FILE_POLL_FALLBACK_MS),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -494,7 +593,43 @@ impl Editor {
         ));
     }
 
+    fn clear_file_monitor(&self) {
+        if let Some((monitor, sig)) = self.file_monitor.borrow_mut().take() {
+            monitor.disconnect(sig);
+            monitor.cancel();
+        }
+    }
+
+    fn install_file_monitor(self: &Rc<Self>, path: &Path, stamp: Option<FileStamp>) {
+        self.clear_file_monitor();
+        self.watched_stamp.set(stamp);
+        let gfile = gio::File::for_path(path);
+        if let Ok(monitor) = gfile.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        {
+            let sig = monitor.connect_changed(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_, _, _, event| {
+                    if matches!(
+                        event,
+                        gio::FileMonitorEvent::Changed
+                            | gio::FileMonitorEvent::ChangesDoneHint
+                            | gio::FileMonitorEvent::Created
+                            | gio::FileMonitorEvent::Deleted
+                            | gio::FileMonitorEvent::MovedIn
+                            | gio::FileMonitorEvent::MovedOut
+                            | gio::FileMonitorEvent::Renamed
+                    ) {
+                        this.poll_file();
+                    }
+                }
+            ));
+            *self.file_monitor.borrow_mut() = Some((monitor, sig));
+        }
+    }
+
     fn cancel_timers(&self) {
+        self.clear_file_monitor();
         let poll = self.poll_source.borrow_mut().take();
         if let Some(source) = poll {
             source.remove();
@@ -834,14 +969,25 @@ impl Editor {
 
     fn show_tree(&self) {
         self.dismiss_context_popover();
+        self.clear_file_monitor();
         self.bump();
         self.bump_preview();
+        self.highlight_gen
+            .set(self.highlight_gen.get().wrapping_add(1));
+        if let Some(source) = self.highlight_source.borrow_mut().take() {
+            source.remove();
+        }
+        self.cached_text.borrow_mut().take();
+        self.watched_stamp.set(None);
         self.release_source_focus();
         self.document.borrow_mut().take();
+        self.view.set_editable(true);
+        self.view.set_wrap_mode(gtk4::WrapMode::WordChar);
         self.controls(false, false, false);
         self.clear_file_pages();
         self.view_mode.set(ViewMode::Source);
         self.applying.set(true);
+        self.buffer.set_text("");
         self.buffer.set_modified(false);
         self.applying.set(false);
         self.banner.set_visible(false);
@@ -1321,52 +1467,67 @@ impl Editor {
     fn render(self: &Rc<Self>, mut document: Document, requested_mode: ViewMode) {
         self.dismiss_context_popover();
         if !document.is_text() {
-            let page = match document.content {
+            self.clear_file_monitor();
+            self.cached_text.borrow_mut().take();
+            self.watched_stamp.set(None);
+            self.highlight_gen
+                .set(self.highlight_gen.get().wrapping_add(1));
+            match document.content {
                 DocumentContent::Image { bytes } => {
-                    match gdk::Texture::from_file(&gio::File::for_path(&document.path)) {
-                        Ok(texture) => {
-                            self.clear_file_pages();
-                            self.show_image(&document.path, bytes, &texture);
-                            "image"
+                    let expected_rev = self.revision.get();
+                    let path = document.path.clone();
+                    let path_for_decode = path.clone();
+                    glib::MainContext::default().spawn_local(glib::clone!(
+                        #[weak(rename_to = this)]
+                        self,
+                        async move {
+                            let decoded = gio::spawn_blocking(move || {
+                                gdk::Texture::from_file(&gio::File::for_path(&path_for_decode))
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(glib::Error::new(
+                                    gdk::TextureError::CorruptImage,
+                                    "image decode worker failed",
+                                ))
+                            });
+                            if this.revision.get() != expected_rev {
+                                return;
+                            }
+                            let page = match decoded {
+                                Ok(texture) => {
+                                    this.clear_file_pages();
+                                    this.show_image(&path, bytes, &texture);
+                                    "image"
+                                }
+                                Err(error)
+                                    if error.domain() == gio::IOErrorEnum::domain()
+                                        || error.domain() == glib::FileError::domain() =>
+                                {
+                                    this.error(Key::FileError, &error.to_string());
+                                    return;
+                                }
+                                Err(_) => {
+                                    let reason = NonTextReason::BrokenImage;
+                                    document.content = DocumentContent::NonText { bytes, reason };
+                                    this.clear_file_pages();
+                                    this.show_nontext(&path, bytes, reason);
+                                    "nontext"
+                                }
+                            };
+                            this.finish_nontext_render(document, page);
                         }
-                        Err(error)
-                            if error.domain() == gio::IOErrorEnum::domain()
-                                || error.domain() == glib::FileError::domain() =>
-                        {
-                            self.error(Key::FileError, &error.to_string());
-                            return;
-                        }
-                        Err(_) => {
-                            let reason = NonTextReason::BrokenImage;
-                            document.content = DocumentContent::NonText { bytes, reason };
-                            self.clear_file_pages();
-                            self.show_nontext(&document.path, bytes, reason);
-                            "nontext"
-                        }
-                    }
+                    ));
+                    return;
                 }
                 DocumentContent::NonText { bytes, reason } => {
                     self.clear_file_pages();
                     self.show_nontext(&document.path, bytes, reason);
-                    "nontext"
+                    self.finish_nontext_render(document, "nontext");
+                    return;
                 }
                 DocumentContent::Text(_) => unreachable!(),
-            };
-            self.bump_preview();
-            self.applying.set(true);
-            self.buffer.set_text("");
-            self.buffer.set_modified(false);
-            self.applying.set(false);
-            self.conflict.borrow_mut().take();
-            self.banner.set_visible(false);
-            self.view_mode.set(ViewMode::Source);
-            *self.document.borrow_mut() = Some(document);
-            self.controls(true, false, false);
-            self.release_source_focus();
-            self.update_header();
-            self.mode_stack.set_visible_child_name(page);
-            self.stack.set_visible_child_name("source");
-            return;
+            }
         }
         let DocumentContent::Text(original) = &document.content else {
             unreachable!();
@@ -1384,21 +1545,41 @@ impl Editor {
             .borrow()
             .as_ref()
             .is_some_and(|existing| existing.path == document.path);
+        let read_only = document.read_only;
+        let path_for_monitor = document.path.clone();
+        let stamp_for_monitor = document.stamp;
+        let overlong_line = has_overlong_line(original);
+        let pango_chunked = has_pango_hazard_line(original);
+        let effective_read_only = read_only || pango_chunked;
+        let display_text = if pango_chunked {
+            format_read_only_display_text(original)
+        } else {
+            original.clone()
+        };
+        let cached = Arc::new(display_text.clone());
         self.applying.set(true);
-        self.buffer.set_text(original);
+        self.view.set_wrap_mode(if overlong_line {
+            gtk4::WrapMode::None
+        } else {
+            gtk4::WrapMode::WordChar
+        });
+        self.buffer.set_text(&display_text);
         self.buffer.set_modified(false);
+        self.view.set_editable(!effective_read_only);
         self.applying.set(false);
+        *self.cached_text.borrow_mut() = Some(cached);
+        self.cached_text_rev.set(self.edit_version.get());
         self.conflict.borrow_mut().take();
         self.banner.set_visible(false);
         *self.document.borrow_mut() = Some(document);
+        self.install_file_monitor(&path_for_monitor, stamp_for_monitor);
         if !same_document {
             self.preview_scroll.vadjustment().set_value(0.0);
         }
         self.stack.set_visible_child_name("source");
-        self.controls(true, true, previewable);
+        self.controls(true, !effective_read_only, previewable);
         self.save.set_tooltip_text(Some(text(Key::SaveBtn)));
         self.update_header();
-        self.highlight();
         self.view_mode.set(mode);
         self.update_mode_toggle();
         match mode {
@@ -1411,8 +1592,29 @@ impl Editor {
                 self.bump_preview();
                 self.release_preview_focus();
                 self.mode_stack.set_visible_child_name("source");
+                if !pango_chunked {
+                    self.highlight_window(None);
+                }
             }
         }
+    }
+
+    fn finish_nontext_render(&self, document: Document, page: &str) {
+        self.bump_preview();
+        self.applying.set(true);
+        self.buffer.set_text("");
+        self.buffer.set_modified(false);
+        self.view.set_editable(false);
+        self.applying.set(false);
+        self.conflict.borrow_mut().take();
+        self.banner.set_visible(false);
+        self.view_mode.set(ViewMode::Source);
+        *self.document.borrow_mut() = Some(document);
+        self.controls(true, false, false);
+        self.release_source_focus();
+        self.update_header();
+        self.mode_stack.set_visible_child_name(page);
+        self.stack.set_visible_child_name("source");
     }
 
     fn refresh_preview(self: &Rc<Self>) {
@@ -1508,29 +1710,173 @@ impl Editor {
             .into()
     }
 
-    fn highlight(&self) {
-        let doc_path = self.document.borrow().as_ref().map(|doc| doc.path.clone());
-        if let Some(path) = doc_path {
-            let start = self.buffer.start_iter();
-            let end = self.buffer.end_iter();
-            for name in ["keyword", "string", "comment", "number", "heading"] {
-                self.buffer.remove_tag_by_name(name, &start, &end);
-            }
-            for (token, start, end) in syntax::spans(&path, &self.value()) {
-                let name = match token {
-                    Token::Keyword => "keyword",
-                    Token::String => "string",
-                    Token::Comment => "comment",
-                    Token::Number => "number",
-                    Token::Heading => "heading",
-                };
-                self.buffer.apply_tag_by_name(
-                    name,
-                    &self.buffer.iter_at_offset(start as i32),
-                    &self.buffer.iter_at_offset(end as i32),
-                );
-            }
+    fn schedule_highlight(self: &Rc<Self>, delay_ms: u64, anchor_line: Option<usize>) {
+        if let Some(old) = self.highlight_source.borrow_mut().take() {
+            old.remove();
         }
+        let source = glib::timeout_add_local_once(
+            Duration::from_millis(delay_ms),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    this.highlight_source.borrow_mut().take();
+                    this.highlight_window(anchor_line);
+                }
+            ),
+        );
+        *self.highlight_source.borrow_mut() = Some(source);
+    }
+
+    fn visible_line_window(&self, anchor_line: Option<usize>) -> (usize, usize) {
+        let total_lines = self.buffer.line_count().max(1) as usize;
+        let (vis_start, vis_end) = if let Some(anchor) = anchor_line {
+            let clamped = anchor.min(total_lines.saturating_sub(1));
+            (clamped, (clamped + 1).min(total_lines))
+        } else {
+            let rect = self.view.visible_rect();
+            if rect.height() > 0 {
+                let (top_iter, _) = self.view.line_at_y(rect.y());
+                let (bot_iter, _) = self.view.line_at_y(rect.y() + rect.height());
+                (
+                    top_iter.line().max(0) as usize,
+                    (bot_iter.line().max(0) as usize + 1).min(total_lines),
+                )
+            } else {
+                let cursor_line = self
+                    .buffer
+                    .iter_at_offset(self.buffer.cursor_position())
+                    .line()
+                    .max(0) as usize;
+                (cursor_line, (cursor_line + 1).min(total_lines))
+            }
+        };
+        let start = vis_start.saturating_sub(HIGHLIGHT_BUFFER_LINES);
+        let end = (vis_end + HIGHLIGHT_BUFFER_LINES).min(total_lines);
+        (start, end.max(start + 1).min(total_lines))
+    }
+
+    fn highlight_window(self: &Rc<Self>, anchor_line: Option<usize>) {
+        if self.stack.visible_child_name().as_deref() != Some("source")
+            || self.view_mode.get() != ViewMode::Source
+        {
+            return;
+        }
+        let doc_info = self.document.borrow().as_ref().map(|doc| {
+            let chunked = matches!(
+                &doc.content,
+                DocumentContent::Text(text) if has_pango_hazard_line(text)
+            );
+            (doc.path.clone(), chunked)
+        });
+        let Some((path, chunked)) = doc_info else {
+            return;
+        };
+        if chunked {
+            return;
+        }
+        let language = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_owned);
+        let (win_start_line, win_end_line) = self.visible_line_window(anchor_line);
+        let Some(win_start_iter) = self.buffer.iter_at_line(win_start_line as i32) else {
+            return;
+        };
+        let win_end_iter = self
+            .buffer
+            .iter_at_line(win_end_line as i32)
+            .unwrap_or_else(|| self.buffer.end_iter());
+        let win_start_char = win_start_iter.offset().max(0) as usize;
+        let win_end_char = win_end_iter.offset().max(win_start_iter.offset()) as usize;
+
+        let cached_matches = self.cached_text_rev.get() == self.edit_version.get();
+        let cached_snapshot = if cached_matches {
+            self.cached_text.borrow().clone()
+        } else {
+            None
+        };
+        let char_count = self.buffer.char_count();
+        let (source_arc, base_char_offset, scan_start_line, scan_end_line) =
+            if let Some(arc) = cached_snapshot {
+                (arc, 0usize, win_start_line, win_end_line)
+            } else if char_count > HIGHLIGHT_EDIT_SLICE_CHAR_THRESHOLD {
+                // Avoid copying a multi-hundred-KiB/multi-MB buffer on the GTK main thread while typing.
+                let slice: String = self
+                    .buffer
+                    .text(&win_start_iter, &win_end_iter, true)
+                    .into();
+                (
+                    Arc::new(slice),
+                    win_start_char,
+                    0usize,
+                    win_end_line.saturating_sub(win_start_line),
+                )
+            } else {
+                let full = Arc::new(self.value());
+                *self.cached_text.borrow_mut() = Some(full.clone());
+                self.cached_text_rev.set(self.edit_version.get());
+                (full, 0usize, win_start_line, win_end_line)
+            };
+
+        let highlight_gen = self.highlight_gen.get().wrapping_add(1);
+        self.highlight_gen.set(highlight_gen);
+        let edit_ver = self.edit_version.get();
+        glib::MainContext::default().spawn_local(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            async move {
+                let spans = gio::spawn_blocking(move || {
+                    anulus_core::document::syntax::spans_for_line_window(
+                        language.as_deref(),
+                        &source_arc,
+                        scan_start_line,
+                        scan_end_line,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                if this.highlight_gen.get() != highlight_gen || this.edit_version.get() != edit_ver
+                {
+                    return;
+                }
+                let Some(start_iter) = this.buffer.iter_at_line(win_start_line as i32) else {
+                    return;
+                };
+                let end_iter = this
+                    .buffer
+                    .iter_at_line(win_end_line as i32)
+                    .unwrap_or_else(|| this.buffer.end_iter());
+                for name in ["keyword", "string", "comment", "number", "heading"] {
+                    this.buffer.remove_tag_by_name(name, &start_iter, &end_iter);
+                }
+                let max_offset = this.buffer.char_count().max(0) as usize;
+                for (token, raw_start, raw_end) in spans {
+                    let s = (base_char_offset + raw_start).max(win_start_char);
+                    let e = (base_char_offset + raw_end)
+                        .min(win_end_char)
+                        .min(max_offset);
+                    if s >= e {
+                        continue;
+                    }
+                    let name = match token {
+                        Token::Keyword => "keyword",
+                        Token::String => "string",
+                        Token::Comment => "comment",
+                        Token::Number => "number",
+                        Token::Heading => "heading",
+                    };
+                    this.buffer.apply_tag_by_name(
+                        name,
+                        &this.buffer.iter_at_offset(s as i32),
+                        &this.buffer.iter_at_offset(e as i32),
+                    );
+                }
+                #[cfg(test)]
+                this.last_highlight_window
+                    .set(Some((win_start_line, win_end_line)));
+            }
+        ));
     }
 
     pub fn apply_theme(&self) {
@@ -1555,7 +1901,7 @@ impl Editor {
         }
     }
 
-    fn locate(&self, line: Option<usize>, col: Option<usize>) {
+    fn locate(self: &Rc<Self>, line: Option<usize>, col: Option<usize>) {
         if self
             .document
             .borrow()
@@ -1594,6 +1940,7 @@ impl Editor {
         if let Some(mark) = self.buffer.mark("insert") {
             self.view.scroll_to_mark(&mark, 0.1, true, 0.0, 0.35);
         }
+        self.highlight_window(Some(row as usize));
         let buffer = self.buffer.downgrade();
         glib::timeout_add_local_once(Duration::from_secs(2), move || {
             if let Some(buffer) = buffer.upgrade() {
@@ -1613,25 +1960,37 @@ impl Editor {
             return;
         }
         let revision = self.revision.get();
-        self.worker.call(
-            move |_| {
-                read_text(&document.path)
-                    .ok()
-                    .filter(|current| *current != original)
-            },
-            glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |current| {
-                    this.watching.set(false);
-                    if this.revision.get() == revision
-                        && let Some(current) = current
+        let expected_stamp = self.watched_stamp.get();
+        let path = document.path;
+        glib::MainContext::default().spawn_local(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            async move {
+                let checked = gio::spawn_blocking(move || {
+                    let stamp = read_file_stamp(&path);
+                    if let Some(prev) = expected_stamp
+                        && stamp.is_some()
+                        && stamp == Some(prev)
                     {
+                        return None;
+                    }
+                    let changed = read_text(&path).ok().filter(|current| *current != original);
+                    Some((stamp, changed))
+                })
+                .await
+                .unwrap_or(None);
+                this.watching.set(false);
+                if this.revision.get() != revision {
+                    return;
+                }
+                if let Some((stamp, changed)) = checked {
+                    this.watched_stamp.set(stamp);
+                    if let Some(current) = changed {
                         this.file_changed(current);
                     }
                 }
-            ),
-        );
+            }
+        ));
     }
 
     fn file_changed(self: &Rc<Self>, current: String) {
@@ -1665,12 +2024,14 @@ impl Editor {
         let Some(Document {
             path,
             content: DocumentContent::Text(original),
+            read_only,
+            ..
         }) = self.document.borrow().clone()
         else {
             done(true);
             return;
         };
-        if !self.buffer.is_modified() {
+        if read_only || !self.buffer.is_modified() {
             done(true);
             return;
         }
@@ -1698,13 +2059,21 @@ impl Editor {
                     }
                     let ok = match result {
                         Ok(None) => {
+                            let new_stamp = this
+                                .document
+                                .borrow()
+                                .as_ref()
+                                .and_then(|doc| read_file_stamp(&doc.path));
                             if let Some(Document {
                                 content: DocumentContent::Text(original),
+                                stamp,
                                 ..
                             }) = this.document.borrow_mut().as_mut()
                             {
                                 original.clone_from(&saved);
+                                *stamp = new_stamp;
                             }
+                            this.watched_stamp.set(new_stamp);
                             this.conflict.borrow_mut().take();
                             this.banner.set_visible(false);
                             let still_dirty = this.value() != saved;
@@ -1892,6 +2261,37 @@ impl Editor {
     #[cfg(test)]
     pub fn test_document_path(&self) -> Option<PathBuf> {
         self.document.borrow().as_ref().map(|doc| doc.path.clone())
+    }
+
+    #[cfg(test)]
+    pub fn test_is_read_only(&self) -> bool {
+        self.document
+            .borrow()
+            .as_ref()
+            .is_some_and(|doc| doc.read_only)
+            && !self.view.is_editable()
+    }
+
+    #[cfg(test)]
+    pub fn test_highlight_window(&self) -> Option<(usize, usize)> {
+        self.last_highlight_window.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_file_stamp(&self) -> Option<(u64, Option<std::time::SystemTime>)> {
+        self.watched_stamp
+            .get()
+            .map(|stamp| (stamp.len, stamp.modified))
+    }
+
+    #[cfg(test)]
+    pub fn test_mode_stack_name(&self) -> Option<String> {
+        self.mode_stack.visible_child_name().map(Into::into)
+    }
+
+    #[cfg(test)]
+    pub fn test_poll_file(self: &Rc<Self>) {
+        self.poll_file();
     }
 
     #[cfg(test)]
@@ -2132,14 +2532,21 @@ fn read_open_target(path: &Path, svg_preview: bool) -> io::Result<OpenTarget> {
 
 fn read_document(path: &Path, svg_preview: bool) -> io::Result<Document> {
     let path = path.canonicalize()?;
-    if !fs::metadata(&path)?.is_file() {
+    let meta = fs::metadata(&path)?;
+    if !meta.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
     // Open even oversized files to check permissions before offering a preview card.
     let file = fs::File::open(&path)?;
-    let bytes = file.metadata()?.len();
+    let fmeta = file.metadata()?;
+    let bytes = fmeta.len();
+    let stamp = Some(FileStamp {
+        len: bytes,
+        modified: fmeta.modified().ok(),
+    });
     let image = is_image_path(&path) && (!is_svg_path(&path) || svg_preview);
-    let limit = if image { IMAGE_LIMIT } else { LIMIT };
+    let limit = if image { IMAGE_LIMIT } else { PREVIEW_LIMIT };
+    let mut read_only = false;
     let content = if bytes > limit {
         DocumentContent::NonText {
             bytes,
@@ -2149,23 +2556,37 @@ fn read_document(path: &Path, svg_preview: bool) -> io::Result<Document> {
         DocumentContent::Image { bytes }
     } else {
         let mut data = Vec::new();
-        (&file).take(LIMIT + 1).read_to_end(&mut data)?;
-        if data.len() as u64 > LIMIT {
+        (&file).take(PREVIEW_LIMIT + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > PREVIEW_LIMIT {
             DocumentContent::NonText {
-                bytes: file.metadata()?.len().max(data.len() as u64),
+                bytes: bytes.max(data.len() as u64),
                 reason: NonTextReason::Large,
             }
         } else {
+            read_only = data.len() as u64 > EDIT_LIMIT;
             match String::from_utf8(data) {
-                Ok(value) if !value.contains('\0') => DocumentContent::Text(value),
-                _ => DocumentContent::NonText {
-                    bytes,
-                    reason: NonTextReason::Binary,
-                },
+                Ok(value) if !value.contains('\0') => {
+                    if has_pango_hazard_line(&value) {
+                        read_only = true;
+                    }
+                    DocumentContent::Text(value)
+                }
+                _ => {
+                    read_only = false;
+                    DocumentContent::NonText {
+                        bytes,
+                        reason: NonTextReason::Binary,
+                    }
+                }
             }
         }
     };
-    Ok(Document { path, content })
+    Ok(Document {
+        path,
+        content,
+        read_only,
+        stamp,
+    })
 }
 
 fn is_svg_path(path: &Path) -> bool {
@@ -2175,7 +2596,7 @@ fn is_svg_path(path: &Path) -> bool {
 
 fn read_text(path: &Path) -> io::Result<String> {
     let metadata = fs::metadata(path)?;
-    if !metadata.is_file() || metadata.len() > LIMIT {
+    if !metadata.is_file() || metadata.len() > PREVIEW_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             text(Key::LargeFile),
@@ -2183,9 +2604,9 @@ fn read_text(path: &Path) -> io::Result<String> {
     }
     let mut text = String::new();
     fs::File::open(path)?
-        .take(LIMIT + 1)
+        .take(PREVIEW_LIMIT + 1)
         .read_to_string(&mut text)?;
-    if text.len() as u64 > LIMIT || text.contains('\0') {
+    if text.len() as u64 > PREVIEW_LIMIT || text.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             crate::i18n::text(Key::LargeFile),
@@ -2332,7 +2753,7 @@ mod anl_lnx_07_tests {
         let nul = root.join("nul.txt");
         fs::write(&nul, b"text\0with a NUL").unwrap();
         let large = root.join("large.txt");
-        fs::write(&large, vec![b'x'; LIMIT as usize + 1]).unwrap();
+        fs::write(&large, vec![b'x'; PREVIEW_LIMIT as usize + 1]).unwrap();
         let large_image = root.join("large.png");
         fs::File::create(&large_image)
             .unwrap()
@@ -2443,7 +2864,7 @@ mod anl_lnx_07_tests {
         assert!(editor.save.is_visible());
         open(&svg, None, "image");
         let mut padded_svg = svg_source.to_owned();
-        padded_svg.extend(std::iter::repeat_n(' ', LIMIT as usize));
+        padded_svg.extend(std::iter::repeat_n(' ', PREVIEW_LIMIT as usize));
         let large_svg = root.join("large.svg");
         fs::write(&large_svg, padded_svg).unwrap();
         open(&large_svg, Some(1), "nontext");
