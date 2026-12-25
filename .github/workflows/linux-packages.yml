@@ -81,7 +81,9 @@ jobs:
     needs: validate-inputs
     if: inputs.package != 'rpm'
     runs-on: ubuntu-24.04
-    container: debian:trixie
+    container:
+      image: debian:trixie
+      options: --init
     timeout-minutes: 45
     steps:
       - name: Install build and smoke test dependencies
@@ -112,17 +114,10 @@ jobs:
           dpkg-deb -c "${packages[0]}"
           apt-get install -y --no-install-recommends "./${packages[0]}"
           bash tools/package-linux.sh --smoke-installed
-      - name: Test the standalone CLI archive
+      - name: Test the Linux and standalone CLI archives
         run: |
-          archives=(build/linux/dist/anulus-cli-*-x86_64-linux.tar.gz)
-          test "${#archives[@]}" -eq 1
           scratch=$(mktemp -d)
           trap 'rm -rf -- "$scratch"' EXIT
-          tar -xzf "${archives[0]}" -C "$scratch"
-          prefix="$scratch/$(basename "${archives[0]}" .tar.gz)"
-          test -s "$prefix/LICENSE"
-          test -s "$prefix/share/anulus/skills/level2-core/SKILL.md"
-          test -s "$prefix/share/anulus/protocol.md"
           mkdir -p "$scratch/home" "$scratch/workspace"
           export HOME="$scratch/home"
           cat > "$scratch/config.toml" <<'TOML'
@@ -130,10 +125,37 @@ jobs:
           id = "smoke"
           path = "workspace"
           TOML
-          "$prefix/bin/anulus" --help
-          "$prefix/bin/anulus" check-config "$scratch/config.toml"
-          "$prefix/bin/anulus" stats "$scratch/config.toml" --format json > "$scratch/stats.json"
-          python3 -B -m json.tool "$scratch/stats.json" >/dev/null
+
+          check_archive() {
+            local archive="$1" kind="$2"
+            local prefix="$scratch/$(basename "$archive" .tar.gz)"
+            tar -xzf "$archive" -C "$scratch"
+            test -x "$prefix/bin/anulus"
+            test -s "$prefix/share/anulus/manifest.yaml"
+            test -s "$prefix/share/anulus/roles/level1.md"
+            test -s "$prefix/share/anulus/protocol.md"
+            test -s "$prefix/share/anulus/skills/level2-core/SKILL.md"
+            if [[ "$kind" == gui ]]; then
+              test -x "$prefix/bin/anulus-gtk"
+              test -s "$prefix/share/licenses/anulus-linux/LICENSE"
+              test -s "$prefix/share/applications/io.github.groundgrounder.Anulus.desktop"
+              test -s "$prefix/share/icons/hicolor/scalable/apps/io.github.groundgrounder.Anulus.svg"
+            else
+              test -s "$prefix/LICENSE"
+            fi
+            "$prefix/bin/anulus" --help
+            "$prefix/bin/anulus" check-config "$scratch/config.toml"
+            "$prefix/bin/anulus" stats "$scratch/config.toml" --format json > "$scratch/stats.json"
+            python3 -B -m json.tool "$scratch/stats.json" >/dev/null
+          }
+
+          gui_archives=(build/linux/dist/anulus-linux-*-x86_64-linux.tar.gz)
+          test "${#gui_archives[@]}" -eq 1
+          check_archive "${gui_archives[0]}" gui
+
+          cli_archives=(build/linux/dist/anulus-cli-*-x86_64-linux.tar.gz)
+          test "${#cli_archives[@]}" -eq 1
+          check_archive "${cli_archives[0]}" cli
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-linux-deb-and-tarball
@@ -146,7 +168,9 @@ jobs:
     needs: validate-inputs
     if: inputs.package != 'deb-and-tarball'
     runs-on: ubuntu-24.04
-    container: fedora:43
+    container:
+      image: fedora:43
+      options: --init
     timeout-minutes: 45
     steps:
       - name: Install build and smoke test dependencies
@@ -186,7 +210,9 @@ jobs:
   linux-rpm-fedora45:
     needs: linux-rpm
     runs-on: ubuntu-24.04
-    container: registry.fedoraproject.org/fedora:45
+    container:
+      image: registry.fedoraproject.org/fedora:45
+      options: --init
     timeout-minutes: 30
     steps:
       - name: Install smoke test dependencies

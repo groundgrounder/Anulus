@@ -149,6 +149,7 @@ def check_packagers(publish):
     for script, shell in shells.items():
         run(shell, "-n", f"tools/{script}")
         run(f"tools/{script}", "--help")
+    run("bash", "-n", "tools/test-linux.sh")
 
     linux, dmg, cli = "package-linux.sh", "package-dmg.sh", "package-cli.sh"
     for script in (linux, dmg, cli):
@@ -225,7 +226,11 @@ def main():
     require(
         [linux[job]["container"] for job in
          ("linux-deb-and-tarball", "linux-rpm", "linux-rpm-fedora45")]
-        == ["debian:trixie", "fedora:43", "registry.fedoraproject.org/fedora:45"],
+        == [
+            {"image": "debian:trixie", "options": "--init"},
+            {"image": "fedora:43", "options": "--init"},
+            {"image": "registry.fedoraproject.org/fedora:45", "options": "--init"},
+        ],
         "unexpected Linux packaging environments",
     )
     require(
@@ -233,7 +238,7 @@ def main():
         "unexpected Linux CI container",
     )
     check_packagers(release["publish-release"])
-    print(f"PASS: 3 workflows, {external} pinned external actions, 5 shell scripts and 6 release filenames")
+    print(f"PASS: 3 workflows, {external} pinned external actions, 6 shell scripts and 6 release filenames")
 
 
 if __name__ == "__main__":

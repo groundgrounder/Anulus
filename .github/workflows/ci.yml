@@ -202,7 +202,7 @@ jobs:
           if [[ "$EVENT" == workflow_dispatch ]] ||
              ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
             echo nix=true >> "$GITHUB_OUTPUT"
-          elif git diff --quiet "$BASE" HEAD -- flake.nix flake.lock Cargo.toml Cargo.lock .github/workflows/ci.yml; then
+          elif git diff --quiet "$BASE" HEAD -- flake.nix flake.lock Cargo.toml Cargo.lock crates tools/test-linux.sh workflow data .github/workflows/ci.yml; then
             echo nix=false >> "$GITHUB_OUTPUT"
           else
             echo nix=true >> "$GITHUB_OUTPUT"
