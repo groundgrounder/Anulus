@@ -76,8 +76,10 @@ pub fn derive_task_state(
             .filter(|job| job.workspace == workspace && job.task_id == task.id)
     };
     let has_native_events = task_events.iter().any(|event| {
-        !is_imported_host(&event.host)
-            && !(event.event == EventKind::Aborted && event.brief_version.is_none())
+        if is_imported_host(&event.host) {
+            return false;
+        }
+        event.event != EventKind::Aborted || event.brief_version.is_some()
     });
     let legacy_completed =
         !has_native_events && live().next().is_none() && task.status.as_deref() == Some("已完成");

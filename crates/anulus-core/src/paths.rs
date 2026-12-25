@@ -42,8 +42,24 @@ pub(crate) const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
 #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
 pub(crate) const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o200;
 
-#[cfg(all(target_os = "linux", any(target_arch = "sparc", target_arch = "sparc64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
 pub(crate) const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0x4000;
+
+#[cfg(unix)]
+pub(crate) fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "linux")]
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Some(meta.uid());
+    }
+    tempfile::tempfile()
+        .ok()
+        .and_then(|file| file.metadata().ok())
+        .map(|meta| meta.uid())
+}
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)

@@ -336,6 +336,9 @@ impl AnulusHost {
     ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         state
+            .validate_active_engines(&engines)
+            .map_err(|error| HostError::invalid(error.to_string()))?;
+        state
             .config
             .validate_engine_update(&engines)
             .map_err(HostError::operation)?;
@@ -369,6 +372,8 @@ impl AnulusHost {
         }
         state.config.apply_runtime_settings(settings);
         state.output_filter.remember_config(&state.config);
+        let timeouts = build_timeouts(&state.config);
+        state.agent_runtime = Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts));
         Ok(())
     }
 
@@ -380,6 +385,9 @@ impl AnulusHost {
         path: Option<&Path>,
     ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        state
+            .validate_active_engines(&engines)
+            .map_err(|error| HostError::invalid(error.to_string()))?;
         if let Some(path) = path {
             let saved = state
                 .config
@@ -397,6 +405,8 @@ impl AnulusHost {
             state.config.apply_runtime_settings(settings);
         }
         state.output_filter.remember_config(&state.config);
+        let timeouts = build_timeouts(&state.config);
+        state.agent_runtime = Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts));
         Ok(())
     }
 
@@ -480,8 +490,7 @@ impl AnulusHost {
                 ConfigError::Workspace(message) => HostError::invalid(message),
                 error => HostError::operation(error),
             })?;
-        state.config = saved;
-        state.output_filter.remember_config(&state.config);
+        state.apply_validated_config(saved);
         Ok(())
     }
 
@@ -491,11 +500,7 @@ impl AnulusHost {
         state
             .validate_workspace_changes(&loaded)
             .map_err(|error| HostError::invalid(error.to_string()))?;
-        state.config = loaded;
-        state.output_filter.remember_config(&state.config);
-        state.plan_cache.lock().unwrap().clear();
-        let timeouts = build_timeouts(&state.config);
-        state.agent_runtime = Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts));
+        state.apply_validated_config(loaded);
         Ok(())
     }
 
@@ -553,7 +558,44 @@ impl AnulusHost {
 }
 
 impl State {
+    fn apply_validated_config(&mut self, config: Config) {
+        self.config = config;
+        self.output_filter.remember_config(&self.config);
+        self.plan_cache.lock().unwrap().clear();
+        self.ledger_cache.lock().unwrap().clear();
+        let timeouts = build_timeouts(&self.config);
+        self.agent_runtime = Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts));
+    }
+
+    fn is_live_job(&self, job: &Job) -> bool {
+        job.phase != Phase::Complete
+            || self.pending_auto_verify.contains_key(&job.id)
+            || self.pending_completions.contains_key(&job.id)
+    }
+
+    fn validate_active_engines(
+        &self,
+        engines: &BTreeMap<String, crate::config::EngineConfig>,
+    ) -> std::result::Result<(), ConfigError> {
+        for job in self.jobs.values().filter(|job| self.is_live_job(job)) {
+            if !engines.contains_key(&job.stack.engine) {
+                return Err(ConfigError::Workspace(format!(
+                    "engine {} is referenced by an active or pending job and cannot be removed",
+                    job.stack.engine
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_workspace_changes(&self, saved: &Config) -> std::result::Result<(), ConfigError> {
+        validate_data_dir_isolation(self.data_dir.as_deref(), saved)?;
+        self.validate_active_engines(&saved.engines)?;
+        let live_jobs: Vec<&Job> = self
+            .jobs
+            .values()
+            .filter(|job| self.is_live_job(job))
+            .collect();
         let locks = self.locks.snapshot();
         let before = self.config.configured_workspaces();
         let after = saved.configured_workspaces();
@@ -575,24 +617,53 @@ impl State {
                         .get(session_id)
                         .is_some_and(|protocol| protocol.exit().is_none())
             });
-            let active_job = self.jobs.values().any(|job| {
-                job.phase != Phase::Complete
-                    && (job.workspace == *id
-                        || job.target == *id
-                        || job
-                            .handoff
-                            .as_ref()
-                            .is_some_and(|handoff| handoff.origin == *id))
+            let active_job = live_jobs.iter().any(|job| {
+                job.workspace == *id
+                    || job.target == *id
+                    || job
+                        .handoff
+                        .as_ref()
+                        .is_some_and(|handoff| handoff.origin == *id)
             });
             let locked = old_path.is_some_and(|path| {
-                locks
-                    .iter()
-                    .any(|lock| lock.path.starts_with(path) || path.starts_with(&lock.path))
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                locks.iter().any(|lock| {
+                    lock.path.starts_with(path)
+                        || path.starts_with(&lock.path)
+                        || lock.path.starts_with(&canonical)
+                        || canonical.starts_with(&lock.path)
+                })
             });
             if active_session || active_job || locked {
                 return Err(ConfigError::Workspace(format!(
                     "workspace {id} has an active session, job, or directory lock and cannot be changed"
                 )));
+            }
+        }
+        if !live_jobs.is_empty() {
+            if self.config.paths != saved.paths {
+                return Err(ConfigError::Workspace(
+                    "workspace artifact paths cannot be changed while jobs are active or pending"
+                        .into(),
+                ));
+            }
+            if self.config.evidence_dir_template != saved.evidence_dir_template {
+                return Err(ConfigError::Workspace(
+                    "evidence directory template cannot be changed while jobs are active or pending"
+                        .into(),
+                ));
+            }
+            for job in &live_jobs {
+                if job.role != Role::L2Handoff
+                    && saved
+                        .validate_evidence_path(&job.workspace, &job.paths.evidence)
+                        .is_err()
+                {
+                    return Err(ConfigError::Workspace(format!(
+                        "evidence path for active or pending job {} is invalidated by the new configuration",
+                        job.id
+                    )));
+                }
             }
         }
         Ok(())

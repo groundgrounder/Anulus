@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     config::{HomeMode, ProtocolKind, ProtocolPermissionMode, proxy::launch_program},
     ledger::Usage,
+    paths::{OPEN_NOFOLLOW_NONBLOCK, current_uid},
     session_history::HistoryStore,
 };
 use anulus_agent::{
@@ -14,7 +15,7 @@ use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
 };
 
@@ -25,6 +26,9 @@ const MAX_PROMPT_BYTES: usize = 128 * 1024;
 const WORKER_POLL: Duration = Duration::from_millis(5);
 
 pub(super) fn sweep_orphan_job_temp_dirs(root: &Path) {
+    let Some(uid) = current_uid() else {
+        return;
+    };
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -34,22 +38,44 @@ pub(super) fn sweep_orphan_job_temp_dirs(root: &Path) {
             .file_name()
             .to_string_lossy()
             .starts_with("anulus-job-")
-            || !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir())
         {
             continue;
         }
+        let Ok(dir_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !dir_meta.file_type().is_dir() || dir_meta.uid() != uid {
+            continue;
+        }
         let lock_path = path.join(".anulus-job.lock");
-        match fs::OpenOptions::new().write(true).open(&lock_path) {
-            Ok(lock) => match lock.try_lock() {
-                Ok(()) => {
+        match fs::symlink_metadata(&lock_path) {
+            Ok(lock_meta) => {
+                if !lock_meta.file_type().is_file() || lock_meta.uid() != uid {
+                    continue;
+                }
+                let Ok(lock) = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+                    .open(&lock_path)
+                else {
+                    continue;
+                };
+                let Ok(opened_meta) = lock.metadata() else {
+                    continue;
+                };
+                if !opened_meta.file_type().is_file()
+                    || opened_meta.uid() != uid
+                    || (opened_meta.dev(), opened_meta.ino()) != (lock_meta.dev(), lock_meta.ino())
+                {
+                    continue;
+                }
+                if lock.try_lock().is_ok() {
                     let _ = fs::remove_dir_all(&path);
                 }
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(_) => {}
-            },
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let old_enough = fs::symlink_metadata(&path)
-                    .and_then(|metadata| metadata.modified())
+                let old_enough = dir_meta
+                    .modified()
                     .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
                     .is_ok_and(|age| age > Duration::from_secs(60));
                 if old_enough {
@@ -797,13 +823,22 @@ impl SessionView {
                     scrub(&mut model.0);
                 }
             }
+            HostSessionEvent::Agent(AgentEvent::ControlsUpdated(controls)) => {
+                Self::redact_controls(&self.output_filter, controls);
+            }
             HostSessionEvent::Agent(AgentEvent::TurnFinished {
                 resolved_model: Some(model),
                 ..
             }) => scrub(&mut model.0),
             HostSessionEvent::Agent(AgentEvent::ToolUpdated(update)) => {
+                if let Some(kind) = &mut update.kind {
+                    scrub(kind);
+                }
                 if let Some(title) = &mut update.title {
                     scrub(title);
+                }
+                if let Some(status) = &mut update.status {
+                    scrub(status);
                 }
                 for text in &mut update.content {
                     scrub(text);
@@ -843,6 +878,9 @@ impl SessionView {
                 if let Some(title) = &mut request.title {
                     scrub(title);
                 }
+                for option in &mut request.options {
+                    scrub(&mut option.label);
+                }
             }
             HostSessionEvent::Agent(AgentEvent::UserInputRequested(request)) => {
                 self.redact_user_input(request);
@@ -850,6 +888,45 @@ impl SessionView {
             _ => {}
         }
         event
+    }
+
+    fn redact_controls(filter: &RuntimeOutputFilter, controls: &mut SessionControls) {
+        let scrub = |text: &mut String| *text = filter.text(std::mem::take(text));
+        for field in [
+            &mut controls.current_model_id,
+            &mut controls.current_thought_level_id,
+            &mut controls.model_config_id,
+            &mut controls.thought_level_config_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            scrub(field);
+        }
+        for model in &mut controls.models {
+            scrub(&mut model.id);
+            scrub(&mut model.name);
+            if let Some(description) = &mut model.description {
+                scrub(description);
+            }
+            if let Some(default_level) = &mut model.default_thought_level_id {
+                scrub(default_level);
+            }
+            for level in &mut model.thought_levels {
+                scrub(&mut level.id);
+                scrub(&mut level.name);
+                if let Some(description) = &mut level.description {
+                    scrub(description);
+                }
+            }
+        }
+        for level in &mut controls.thought_levels {
+            scrub(&mut level.id);
+            scrub(&mut level.name);
+            if let Some(description) = &mut level.description {
+                scrub(description);
+            }
+        }
     }
 
     fn publish(&mut self, event: HostSessionEvent) {
@@ -1314,11 +1391,7 @@ impl ProtocolSession {
         self.enqueue_after(text, origin, None, || Ok(()))
     }
 
-    pub fn enqueue_receipts(
-        &self,
-        text: String,
-        receipts: Vec<UndeliveredReceipt>,
-    ) -> Result<()> {
+    pub fn enqueue_receipts(&self, text: String, receipts: Vec<UndeliveredReceipt>) -> Result<()> {
         self.enqueue_with_receipts(text, TurnOrigin::Receipt, None, receipts, || Ok(()))
     }
 
@@ -1558,6 +1631,13 @@ impl ProtocolSession {
 
     pub fn overview(&self) -> ProtocolSessionOverview {
         let view = self.view.lock().unwrap();
+        let mut controls = view.controls.clone();
+        SessionView::redact_controls(&view.output_filter, &mut controls);
+        let engine_session_id = view
+            .observed
+            .engine_session_id
+            .as_ref()
+            .map(|id| view.output_filter.text(id.clone()));
         ProtocolSessionOverview {
             protocol: self.kind,
             state: view.state,
@@ -1568,10 +1648,10 @@ impl ProtocolSession {
             access_mode: view.access_mode,
             permission_locked: false,
             can_switch_permission_live: view.can_switch_permission_live,
-            controls: view.controls.clone(),
+            controls,
             active_turn: view.active_turn.map(|id| id.0),
             capabilities: view.capabilities.clone(),
-            engine_session_id: view.observed.engine_session_id.clone(),
+            engine_session_id,
             exit: view.exit.clone(),
         }
     }
@@ -1595,7 +1675,11 @@ impl ProtocolSession {
 
     pub fn join_with_final_state(
         self,
-    ) -> (Vec<HostSessionEvent>, Observability, Vec<UndeliveredReceipt>) {
+    ) -> (
+        Vec<HostSessionEvent>,
+        Observability,
+        Vec<UndeliveredReceipt>,
+    ) {
         let _ = self.worker.join();
         let mut view = self.view.lock().unwrap();
         let history = view.history.iter().cloned().collect();
@@ -2656,6 +2740,76 @@ mod tests {
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert!(unrelated.is_dir());
         assert!(pasted.is_dir());
+    }
+
+    #[test]
+    fn orphan_job_temp_sweep_skips_fifo_and_symlink_lock_files() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let root = tempfile::tempdir().unwrap();
+        let fifo_dir = root.path().join("anulus-job-fifo");
+        fs::create_dir(&fifo_dir).unwrap();
+        let fifo_lock = fifo_dir.join(".anulus-job.lock");
+        let status = Command::new("mkfifo").arg(&fifo_lock).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let external = root.path().join("keep-external.txt");
+        fs::write(&external, "untouched").unwrap();
+        let symlink_dir = root.path().join("anulus-job-symlink-lock");
+        fs::create_dir(&symlink_dir).unwrap();
+        symlink(&external, symlink_dir.join(".anulus-job.lock")).unwrap();
+
+        sweep_orphan_job_temp_dirs(root.path());
+
+        assert!(
+            fifo_dir.is_dir(),
+            "FIFO lock dir must be skipped without blocking"
+        );
+        assert!(symlink_dir.is_dir(), "symlink lock dir must not be removed");
+        assert_eq!(fs::read_to_string(&external).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn session_view_redact_scrubs_controls_updated() {
+        use anulus_agent::{ModelOption, ThoughtLevelOption};
+
+        let secret = "controls-secret-987654";
+        let filter = Arc::new(RuntimeOutputFilter::default());
+        filter.remember_user_input(secret);
+        let view = SessionView {
+            output_filter: filter,
+            ..SessionView::default()
+        };
+        let event = HostSessionEvent::Agent(AgentEvent::ControlsUpdated(SessionControls {
+            current_model_id: Some(format!("model-{secret}")),
+            current_thought_level_id: Some(format!("level-{secret}")),
+            model_config_id: Some(format!("mcfg-{secret}")),
+            thought_level_config_id: Some(format!("tcfg-{secret}")),
+            models: vec![ModelOption {
+                id: format!("id-{secret}"),
+                name: format!("Name {secret}"),
+                description: Some(format!("Desc {secret}")),
+                default_thought_level_id: Some(format!("def-{secret}")),
+                thought_levels: vec![ThoughtLevelOption {
+                    id: format!("tl-id-{secret}"),
+                    name: format!("tl-name-{secret}"),
+                    description: Some(format!("tl-desc-{secret}")),
+                }],
+            }],
+            thought_levels: vec![ThoughtLevelOption {
+                id: format!("top-id-{secret}"),
+                name: format!("top-name-{secret}"),
+                description: Some(format!("top-desc-{secret}")),
+            }],
+        }));
+        let HostSessionEvent::Agent(AgentEvent::ControlsUpdated(redacted)) = view.redact(event)
+        else {
+            panic!("expected ControlsUpdated");
+        };
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains(secret), "secret leaked: {serialized}");
+        assert!(serialized.contains("[redacted]"));
     }
 
     #[test]

@@ -172,7 +172,9 @@ pub struct RuntimeOutputFilter {
 
 impl RuntimeOutputFilter {
     fn remember_user_input(&self, value: &str) {
-        remember_secret(&mut self.secrets.write().unwrap(), value);
+        if rememberable_user_secret(value) {
+            remember_secret(&mut self.secrets.write().unwrap(), value);
+        }
     }
 
     fn remember_config(&self, config: &Config) {
@@ -242,6 +244,30 @@ impl RuntimeOutputFilter {
         {
             self.scrub(field);
         }
+    }
+
+    pub(super) fn scrub_receipt(&self, receipt: &mut UndeliveredReceipt) {
+        for text in [
+            &mut receipt.batch_id,
+            &mut receipt.model,
+            &mut receipt.artifact_version,
+        ]
+        .into_iter()
+        .flatten()
+        .chain([
+            &mut receipt.task_id,
+            &mut receipt.engine,
+            &mut receipt.summary,
+            &mut receipt.envelope,
+        ]) {
+            self.scrub(text);
+        }
+        if let Some(report) = &receipt.report_path {
+            receipt.report_path = Some(self.text(report.to_string_lossy().into()).into());
+        }
+        receipt.execution_cwd = self
+            .text(receipt.execution_cwd.to_string_lossy().into())
+            .into();
     }
 
     fn scrub_ledger_event(&self, event: &mut Event) {
@@ -373,6 +399,70 @@ fn specific_secret(value: &str) -> bool {
         )
 }
 
+fn rememberable_user_secret(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.chars().take(6).count() < 6 {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "true"
+            | "false"
+            | "default"
+            | "enabled"
+            | "disabled"
+            | "none"
+            | "null"
+            | "status"
+            | "passed"
+            | "failed"
+            | "rework"
+            | "delivered"
+            | "aborted"
+            | "running"
+            | "pending"
+            | "complete"
+            | "completed"
+            | "standard"
+            | "strict"
+            | "general"
+            | "verify"
+            | "verify_passed"
+            | "verify_rework"
+            | "needs_human"
+            | "gap_blocked"
+            | "external_blocked"
+            | "escalated"
+            | "read_only"
+            | "workspace"
+            | "session"
+            | "receipt"
+            | "summary"
+            | "message"
+            | "unknown"
+            | "protocol"
+            | "engine"
+            | "events"
+            | "projects"
+            | "batches"
+            | "diagnostics"
+            | "caller"
+            | "redacted"
+            | "[redacted]"
+            | "reason_code"
+            | "job_id"
+            | "task_id"
+            | "batch_id"
+            | "session_id"
+            | "receipt_id"
+            | "report_path"
+            | "artifact_version"
+            | "brief_version"
+            | "execution_cwd"
+            | "envelope"
+    )
+}
+
 fn url_authority(value: &str) -> Option<&str> {
     let (scheme, location) = value.trim().split_once("://")?;
     if !scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
@@ -456,6 +546,31 @@ fn build_timeouts(config: &Config) -> anulus_agent::Timeouts {
     timeouts
 }
 
+pub(super) fn validate_data_dir_isolation(
+    data_dir: Option<&Path>,
+    config: &Config,
+) -> std::result::Result<(), crate::config::ConfigError> {
+    let Some(path) = data_dir else {
+        return Ok(());
+    };
+    let canonical_data = resolve_absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let workspaces = std::iter::once(&config.level1)
+        .chain(&config.level2)
+        .chain(config.level3.iter().map(|entry| &entry.workspace));
+    if canonical_data.ancestors().any(|ancestor| {
+        let marker = ancestor.join(".git");
+        marker.is_file() || marker.join("HEAD").is_file()
+    }) || workspaces.into_iter().any(|workspace| {
+        let ws = resolve_absolute(&workspace.path).unwrap_or_else(|_| workspace.path.clone());
+        canonical_data.starts_with(&ws) || ws.starts_with(&canonical_data)
+    }) {
+        return Err(crate::config::ConfigError::Workspace(
+            "data directory must be outside repositories and configured workspaces".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub struct AnulusHost {
     bus: Option<Bus>,
     state: Arc<Mutex<State>>,
@@ -485,21 +600,9 @@ impl AnulusHost {
             .map(|path| {
                 let path = resolve_absolute(path)
                     .map_err(|error| HostError::invalid(format!("data directory: {error}")))?;
-                let sessions = path.join("sessions");
-                let workspaces = std::iter::once(&config.level1)
-                    .chain(&config.level2)
-                    .chain(config.level3.iter().map(|entry| &entry.workspace));
-                if path.ancestors().any(|ancestor| {
-                    let marker = ancestor.join(".git");
-                    marker.is_file() || marker.join("HEAD").is_file()
-                }) || workspaces.into_iter().any(|workspace| {
-                    path.starts_with(&workspace.path) || workspace.path.starts_with(&sessions)
-                }) {
-                    return Err(HostError::invalid(
-                        "data directory must be outside repositories and configured workspaces",
-                    ));
-                }
-                Ok(path)
+                validate_data_dir_isolation(Some(&path), &config)
+                    .map_err(|error| HostError::invalid(error.to_string()))?;
+                Ok::<_, HostError>(path)
             })
             .transpose()?;
         let history = data_dir
@@ -524,6 +627,7 @@ impl AnulusHost {
         let supervisor_thread = Arc::new(Mutex::new(None));
         let state = Arc::new(Mutex::new(State {
             config,
+            data_dir,
             output_filter,
             options,
             registry: registry.clone(),
@@ -1149,6 +1253,7 @@ type ExitedSession = (SessionOverview, Vec<HostSessionEvent>);
 
 struct State {
     config: Config,
+    data_dir: Option<PathBuf>,
     output_filter: Arc<RuntimeOutputFilter>,
     options: HostOptions,
     registry: Arc<Registry>,
@@ -1541,9 +1646,7 @@ impl State {
                     .is_some_and(|job| job.session_id == id)
                     && self.pending_outcomes.contains_key(job_id)
             });
-        if !has_pending_outcome
-            && let Err(error) = self.on_exit(id, exit.clone())
-        {
+        if !has_pending_outcome && let Err(error) = self.on_exit(id, exit.clone()) {
             let attempts = attempts + 1;
             if attempts < EXIT_ATTEMPTS {
                 let deadline = Instant::now() + Duration::from_millis(100 << (attempts - 1));
@@ -1582,8 +1685,7 @@ impl State {
                 let mut closing_overview = overview.clone();
                 closing_overview.protocol.state = anulus_agent::SessionState::Closing;
                 closing_overview.protocol.exit = None;
-                self.closing_rollbacks
-                    .insert(id.into(), closing_overview);
+                self.closing_rollbacks.insert(id.into(), closing_overview);
                 self.final_observed.insert(id.into(), observed);
                 self.checkout_rollbacks.push(PendingRollback {
                     job_id,

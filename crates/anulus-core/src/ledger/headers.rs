@@ -105,7 +105,11 @@ pub fn ensure_light_header(path: &Path, header: LightHeader<'_>) -> io::Result<b
             return Err(invalid("light header document exceeds 4 MiB limit"));
         }
         let text = std::str::from_utf8(&body).map_err(|_| invalid("document is not UTF-8"))?;
-        if text.lines().next().is_some_and(|first| has_header(first, header.kind)) {
+        if text
+            .lines()
+            .next()
+            .is_some_and(|first| has_header(first, header.kind))
+        {
             return Ok(false);
         }
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
@@ -160,7 +164,10 @@ mod tests {
             artifact_version: "artifact",
             status: "待验收",
         };
-        assert!(has_header("\u{feff}> TASK-1 · v2 · 严格 · 2026-05-12", brief));
+        assert!(has_header(
+            "\u{feff}> TASK-1 · v2 · 严格 · 2026-05-12",
+            brief
+        ));
         assert!(!has_header(
             "> TASK-1 · v2 · artifact · 2026-05-12 · 待验收",
             brief
@@ -175,6 +182,9 @@ mod tests {
             "> TASK-1 · v2 · artifact · 2026-02-30 · 待验收",
             report
         ));
-        assert!(!has_header("> A quotation · with · several · separators", brief));
+        assert!(!has_header(
+            "> A quotation · with · several · separators",
+            brief
+        ));
     }
 }

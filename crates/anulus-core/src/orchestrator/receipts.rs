@@ -199,7 +199,7 @@ impl State {
             .get(&job.caller_session)
             .map(|caller| caller.workspace.clone())
             .unwrap_or_else(|| job.workspace.clone());
-        let mut receipt = json!(UndeliveredReceipt {
+        let mut receipt = UndeliveredReceipt {
             receipt_id: new_id("receipt")?,
             workspace,
             caller_session_id: job.caller_session.clone(),
@@ -218,9 +218,9 @@ impl State {
             summary: result.summary.clone(),
             envelope,
             created_at: DateTime::<Utc>::from(SystemTime::now()).fixed_offset(),
-        });
-        self.output_filter.scrub_value(&mut receipt);
-        serde_json::from_value(receipt).map_err(HostError::operation)
+        };
+        self.output_filter.scrub_receipt(&mut receipt);
+        Ok(receipt)
     }
 
     pub(super) fn opening_context(&self, session_id: &str) -> Result<Option<String>> {

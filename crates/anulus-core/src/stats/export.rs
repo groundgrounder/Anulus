@@ -1,7 +1,7 @@
 use super::{Metrics, StatsReport};
 use std::fmt::Write as _;
 
-const METRIC_COLUMNS: [&str; 21] = [
+const METRIC_COLUMNS: [&str; 22] = [
     "total_runs",
     "deliveries",
     "verify_passed",
@@ -17,6 +17,7 @@ const METRIC_COLUMNS: [&str; 21] = [
     "input_tokens",
     "output_tokens",
     "cache_read_tokens",
+    "cache_write_tokens",
     "reasoning_tokens",
     "actual_usd",
     "estimated_usd",
@@ -58,15 +59,15 @@ pub fn export_csv(report: &StatsReport) -> Result<String, csv::Error> {
     for row in metric_rows(report) {
         writer.write_record(
             [
-                row.view,
-                row.group,
-                row.family,
+                row.view.to_owned(),
+                csv_safe_cell(row.group),
+                csv_safe_cell(row.family),
                 row.trial
-                    .map_or("", |trial| if trial { "true" } else { "false" }),
+                    .map_or("", |trial| if trial { "true" } else { "false" })
+                    .to_owned(),
             ]
             .into_iter()
-            .map(str::to_owned)
-            .chain(metric_values(row.metrics))
+            .chain(metric_values(row.metrics).map(|value| csv_safe_cell(&value)))
             .chain(DETAILS_COLUMNS.map(|_| String::new())),
         )?;
     }
@@ -75,26 +76,25 @@ pub fn export_csv(report: &StatsReport) -> Result<String, csv::Error> {
         let event = event.as_str().expect("event kind serializes to a string");
         writer.write_record(
             [
-                "run",
-                run.event_id.as_str(),
-                run.model_family.as_deref().unwrap_or(""),
-                "",
+                "run".to_owned(),
+                csv_safe_cell(&run.event_id),
+                csv_safe_cell(run.model_family.as_deref().unwrap_or("")),
+                String::new(),
             ]
             .into_iter()
-            .map(str::to_owned)
             .chain(METRIC_COLUMNS.map(|_| String::new()))
             .chain([
-                run.workspace.clone(),
-                run.host.clone(),
-                run.task_id.clone(),
-                run.job_id.clone().unwrap_or_default(),
+                csv_safe_cell(&run.workspace),
+                csv_safe_cell(&run.host),
+                csv_safe_cell(&run.task_id),
+                csv_safe_cell(run.job_id.as_deref().unwrap_or("")),
                 run.ts.to_rfc3339(),
                 event.to_owned(),
                 run.role.as_str().to_owned(),
-                run.engine.clone().unwrap_or_default(),
-                run.model.clone().unwrap_or_default(),
-                run.profile.clone().unwrap_or_default(),
-                run.summary.clone().unwrap_or_default(),
+                csv_safe_cell(run.engine.as_deref().unwrap_or("")),
+                csv_safe_cell(run.model.as_deref().unwrap_or("")),
+                csv_safe_cell(run.profile.as_deref().unwrap_or("")),
+                csv_safe_cell(run.summary.as_deref().unwrap_or("")),
             ]),
         )?;
     }
@@ -258,6 +258,20 @@ fn metric_rows(report: &StatsReport) -> Vec<MetricRow<'_>> {
     rows
 }
 
+fn csv_safe_cell(value: &str) -> String {
+    if matches!(
+        value.as_bytes().first(),
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+    ) {
+        let mut safe = String::with_capacity(value.len() + 1);
+        safe.push('\'');
+        safe.push_str(value);
+        safe
+    } else {
+        value.to_owned()
+    }
+}
+
 fn metric_values(metrics: &Metrics) -> [String; METRIC_COLUMNS.len()] {
     let reasons = metrics
         .reason_codes
@@ -284,6 +298,7 @@ fn metric_values(metrics: &Metrics) -> [String; METRIC_COLUMNS.len()] {
         metrics.tokens.input.to_string(),
         metrics.tokens.output.to_string(),
         metrics.tokens.cache_read.to_string(),
+        metrics.tokens.cache_write.to_string(),
         metrics.tokens.reasoning.to_string(),
         metrics.cost.actual_usd.to_string(),
         metrics.cost.estimated_usd.to_string(),

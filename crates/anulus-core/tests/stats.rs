@@ -658,3 +658,148 @@ fn counts_needs_human_as_passed_in_overall_and_attributed_quality() {
     assert_eq!(single.overall.tech_bug_rework_rate, Some(0.0));
     assert_eq!(single.overall.reason_codes[&Reason::HumanGate], 1);
 }
+
+#[test]
+fn exports_include_cache_write_tokens_neutralize_csv_formulas_and_dedup_attributed_quality() {
+    use EventKind::*;
+    use ReasonCode as Reason;
+
+    // 1. Duplicate event_ids in conflicting order must yield identical attributed quality regardless of order.
+    let mut d1 = event("dup-delivery", "2026-05-12T10:00:00Z", Delivered);
+    d1.job_id = Some("l3-dup".into());
+    d1.host = "host-a".into();
+    d1.role = Role::L3;
+    d1.reason_code = Some(Reason::Ok);
+    d1.model = Some("=SUM(1,2)".into());
+    d1.model_family = Some("+family".into());
+    d1.brief_version = Some("v1".parse().unwrap());
+    d1.usage = Some(Usage {
+        input_tokens: Some(100),
+        output_tokens: Some(20),
+        cache_read_tokens: Some(30),
+        cache_write_tokens: Some(45),
+        reasoning_tokens: Some(10),
+        ..Usage::default()
+    });
+    d1.summary = Some("=cmd|' /C calc'!A0".into());
+
+    // Conflicting duplicate of `dup-delivery` from another host with a different model.
+    let mut d1_dup = d1.clone();
+    d1_dup.host = "host-z".into();
+    d1_dup.model = Some("other-model".into());
+    d1_dup.model_family = Some("other-family".into());
+
+    let mut v1 = event("v-pass", "2026-05-12T10:00:05Z", VerifyPassed);
+    v1.job_id = Some("verify-1".into());
+    v1.parent_job_id = Some("l3-dup".into());
+    v1.role = Role::Verify;
+    v1.reason_code = Some(Reason::Ok);
+    v1.brief_version = Some("v1".parse().unwrap());
+    v1.usage = Some(Usage {
+        input_tokens: Some(50),
+        cache_write_tokens: Some(15),
+        ..Usage::default()
+    });
+
+    // Additional runs testing all 6 CSV formula prefix bytes: =, +, -, @, \t, \r
+    let mut formula_rows = Vec::new();
+    for (idx, summary) in [
+        "=HYPERLINK(\"http://evil\")",
+        "+1+1",
+        "-2+3",
+        "@SUM(A1:A2)",
+        "\tleading-tab",
+        "\rleading-cr",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = event(
+            &format!("f-{idx}"),
+            &format!("2026-05-12T10:01:0{idx}Z"),
+            Delivered,
+        );
+        row.job_id = Some(format!("job-f-{idx}"));
+        row.task_id = format!("-TASK-{idx}");
+        row.summary = Some(summary.into());
+        formula_rows.push(ScopedEvent {
+            workspace: "app".into(),
+            event: row,
+        });
+    }
+
+    let mut rows = vec![
+        ScopedEvent {
+            workspace: "app".into(),
+            event: d1,
+        },
+        ScopedEvent {
+            workspace: "app".into(),
+            event: d1_dup,
+        },
+        ScopedEvent {
+            workspace: "app".into(),
+            event: v1,
+        },
+    ];
+    rows.extend(formula_rows);
+
+    let forward = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    rows.reverse();
+    let reversed = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    assert_eq!(
+        forward.l3_attributed_quality, reversed.l3_attributed_quality,
+        "attributed_quality must be order-independent on duplicate event_ids"
+    );
+    assert_eq!(forward.l3_attributed_quality.len(), 1);
+    assert_eq!(forward.l3_attributed_quality[0].model_family, "+family");
+    assert_eq!(
+        forward.l3_attributed_quality[0].model.as_deref(),
+        Some("=SUM(1,2)")
+    );
+    assert_eq!(forward.overall.tokens.cache_write, 60);
+
+    // 2. Both CSV and Markdown exports include `cache_write_tokens` with value 60.
+    let csv = export_csv(&forward).unwrap();
+    let markdown = export_markdown(&forward);
+    assert!(markdown.contains("| cache_write_tokens |"));
+    assert!(markdown.contains("| 150 | 20 | 30 | 60 | 10 |"));
+
+    let mut reader = csv::Reader::from_reader(csv.as_bytes());
+    let headers = reader.headers().unwrap().clone();
+    let cw_col = headers
+        .iter()
+        .position(|col| col == "cache_write_tokens")
+        .expect("CSV missing cache_write_tokens column");
+    let group_col = headers.iter().position(|col| col == "group").unwrap();
+    let task_col = headers.iter().position(|col| col == "task_id").unwrap();
+    let summary_col = headers.iter().position(|col| col == "summary").unwrap();
+    let records = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(&records[0][cw_col], "60");
+
+    // 3. Every CSV formula leading char (=, +, -, @, \t, \r) is neutralized with leading `'`.
+    let by_model_row = records
+        .iter()
+        .find(|r| &r[0] == "by_model" && r[group_col].contains("SUM"))
+        .expect("by_model row present");
+    assert_eq!(&by_model_row[group_col], "'=SUM(1,2)");
+
+    for (idx, expected_summary) in [
+        "'=HYPERLINK(\"http://evil\")",
+        "'+1+1",
+        "'-2+3",
+        "'@SUM(A1:A2)",
+        "'\tleading-tab",
+        "'\rleading-cr",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run_row = records
+            .iter()
+            .find(|r| &r[0] == "run" && r[1] == format!("f-{idx}"))
+            .unwrap();
+        assert_eq!(&run_row[task_col], &format!("'-TASK-{idx}"));
+        assert_eq!(&run_row[summary_col], expected_summary);
+    }
+}

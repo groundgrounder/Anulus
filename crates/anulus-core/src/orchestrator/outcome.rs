@@ -10,10 +10,23 @@ use crate::{
 use anulus_agent::{SessionState, TurnStatus};
 
 const MAX_STARTUP_RETRIES: u8 = 1;
+const MAX_OUTCOME_SUMMARY_BYTES: usize = 16 * 1024;
+const MAX_OUTCOME_DETAILS_BYTES: usize = 16 * 1024;
+const MAX_ARTIFACT_VERSION_BYTES: usize = 256;
 
 impl State {
     pub(super) fn outcome(&mut self, identity: &Identity, request: Outcome) -> Result<Value> {
         validate_outcome(identity.role, request.status, Some(request.reason_code))?;
+        if request.summary.len() > MAX_OUTCOME_SUMMARY_BYTES {
+            return Err(HostError::invalid("outcome summary exceeds 16 KiB limit"));
+        }
+        if serde_json::to_vec(&request.details)
+            .map_err(HostError::operation)?
+            .len()
+            > MAX_OUTCOME_DETAILS_BYTES
+        {
+            return Err(HostError::invalid("outcome details exceed 16 KiB limit"));
+        }
         let job = self
             .jobs
             .get(&request.job_id)
@@ -26,6 +39,17 @@ impl State {
             .ok_or_else(|| denied("outcome must belong to the calling session"))?;
         if job.phase != Phase::Running || self.pending_outcomes.contains_key(&job.id) {
             return Err(HostError::invalid("job is not currently running"));
+        }
+        if let Some(artifact) = &request.artifact_version {
+            if artifact.len() > MAX_ARTIFACT_VERSION_BYTES {
+                return Err(HostError::invalid(
+                    "artifact_version exceeds 256 byte limit",
+                ));
+            }
+            if job.role != Role::L2Handoff || !artifact.is_empty() {
+                crate::ledger::validate_report_artifact(artifact)
+                    .map_err(|error| HostError::invalid(error.to_string()))?;
+            }
         }
         self.verify_job_snapshot(&job)?;
         let report = if job.role == Role::L2Handoff {

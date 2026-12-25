@@ -801,13 +801,17 @@ mod tests {
         let reopened = HistoryStore::open(root.path().into());
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let reopened = reopened.expect("single unwritable session must not fail HistoryStore::open");
+        let reopened =
+            reopened.expect("single unwritable session must not fail HistoryStore::open");
         let ids: Vec<_> = reopened
             .list(None)
             .into_iter()
             .map(|item| (item.session_id, item.status))
             .collect();
-        assert_eq!(ids, vec![("healthy".into(), HistorySessionStatus::Interrupted)]);
+        assert_eq!(
+            ids,
+            vec![("healthy".into(), HistorySessionStatus::Interrupted)]
+        );
         let diags = reopened.take_startup_diagnostics();
         assert!(
             diags.contains_key("history:readonly"),

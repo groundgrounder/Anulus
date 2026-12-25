@@ -3163,7 +3163,10 @@ fn same_git_repo_sibling_subdirs_share_worktree_root_lock_and_reject_dot_git() {
 
     for task in ["GIT-A", "GIT-B", "GIT-RO1", "GIT-RO2", "GIT-META"] {
         fs::write(
-            fixture.root.path().join(format!("area/prompts/{task}-v1.md")),
+            fixture
+                .root
+                .path()
+                .join(format!("area/prompts/{task}-v1.md")),
             "# Brief\n\nScope: repo.\nA1: verify.\n",
         )
         .unwrap();
@@ -3295,7 +3298,11 @@ fn same_git_repo_sibling_subdirs_share_worktree_root_lock_and_reject_dot_git() {
         .unwrap();
     let locks = host.overview_status().unwrap().locks;
     assert_eq!(locks.len(), 2);
-    assert!(locks.iter().all(|lock| lock.path == repo_canonical && lock.access_mode == AccessMode::ReadOnly));
+    assert!(
+        locks
+            .iter()
+            .all(|lock| lock.path == repo_canonical && lock.access_mode == AccessMode::ReadOnly)
+    );
 }
 
 #[test]
@@ -3306,7 +3313,10 @@ fn orphan_gap_blocked_l3_can_be_taken_over_by_new_l2_and_handoff_survives_child_
     // 1. Original L2 dispatches L3 jobs J1 & J2, both enter GapBlocked, then original L2 exits.
     for task in ["ORPHAN-1", "ORPHAN-2"] {
         fs::write(
-            fixture.root.path().join(format!("area/prompts/{task}-v1.md")),
+            fixture
+                .root
+                .path()
+                .join(format!("area/prompts/{task}-v1.md")),
             "# Brief\n\nScope: checkout.\nA1: verify.\n",
         )
         .unwrap();
@@ -3423,8 +3433,8 @@ fn orphan_gap_blocked_l3_can_be_taken_over_by_new_l2_and_handoff_survives_child_
             .config
             .resolve_task_paths("area", "HO-GAP", BriefVersion::FIRST)
             .unwrap();
-        let stack = crate::routing::select_l3_candidate(&state.config, "general", None, None)
-            .unwrap();
+        let stack =
+            crate::routing::select_l3_candidate(&state.config, "general", None, None).unwrap();
         state.jobs.insert(
             "job_ho".into(),
             Job {
@@ -3678,12 +3688,7 @@ fn busy_session_close_full_inbox_and_host_drop_preserve_receipts_and_pending_out
     let job3 = d3["job_id"].as_str().unwrap().to_owned();
     let sess3 = d3["session_id"].as_str().unwrap().to_owned();
     host.confirm_dispatch(&job3, true).unwrap();
-    wait(|| {
-        host.session_protocol(&sess3)
-            .unwrap()
-            .active_turn
-            .is_some()
-    });
+    wait(|| host.session_protocol(&sess3).unwrap().active_turn.is_some());
     let report3 = fixture.root.path().join("area/reports/REC3-v1.md");
     fs::write(&report3, "# Report\n\nA1: ok.\n").unwrap();
     // Submit outcome while sess3's turn is still active -> enters pending_outcomes.
@@ -3704,7 +3709,13 @@ fn busy_session_close_full_inbox_and_host_drop_preserve_receipts_and_pending_out
         }),
     );
     assert_eq!(out3["ok"], true, "{out3}");
-    assert!(host.state.lock().unwrap().pending_outcomes.contains_key(&job3));
+    assert!(
+        host.state
+            .lock()
+            .unwrap()
+            .pending_outcomes
+            .contains_key(&job3)
+    );
     let root_path = fixture.root.path().to_path_buf();
     let _keep_dir = fixture.root;
     drop(fixture.host);
@@ -3753,14 +3764,24 @@ fn read_only_unexpected_exit_after_mutation_records_scope_conflict() {
     let job_id = dispatched["job_id"].as_str().unwrap().to_owned();
     let sess_id = dispatched["session_id"].as_str().unwrap().to_owned();
     host.confirm_dispatch(&job_id, true).unwrap();
-    wait(|| host.session_protocol(&sess_id).unwrap().active_turn.is_some());
+    wait(|| {
+        host.session_protocol(&sess_id)
+            .unwrap()
+            .active_turn
+            .is_some()
+    });
 
     // Mutate tracked file inside the read-only Git repo, then terminate the session without an outcome.
     fs::write(repo.join("README.md"), "mutated by read-only session\n").unwrap();
     host.kill_session(&sess_id).unwrap();
     wait(|| host.session_protocol(&sess_id).unwrap().state == SessionState::Exited);
 
-    let events = host.state.lock().unwrap().read_events(Some("area")).unwrap();
+    let events = host
+        .state
+        .lock()
+        .unwrap()
+        .read_events(Some("area"))
+        .unwrap();
     let failed = events
         .iter()
         .find(|row| {
@@ -3776,5 +3797,220 @@ fn read_only_unexpected_exit_after_mutation_records_scope_conflict() {
             .as_deref()
             .unwrap_or("")
             .contains("read-only Git worktree changed")
+    );
+}
+
+#[test]
+fn short_secret_user_inputs_do_not_break_receipt_persistence_and_outcome_bounds_hold() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let filter = host.runtime_output_filter();
+
+    // Short / reserved `is_secret` inputs must not corrupt JSON keys, receipts, or anulus_status.
+    filter.remember_user_input("ok");
+    filter.remember_user_input("id");
+    filter.remember_user_input("status");
+    // A real long secret IS remembered and redacted in receipt text fields without corrupting keys.
+    let real_secret = "super-secret-receipt-token-42";
+    filter.remember_user_input(real_secret);
+
+    let (job_id, sess_id) = fixture.dispatch("one");
+    host.confirm_dispatch(&job_id, true).unwrap();
+    wait(|| {
+        host.session_protocol(&sess_id)
+            .unwrap()
+            .active_turn
+            .is_some()
+    });
+
+    let l3_caller = Identity {
+        session_id: sess_id.clone(),
+        role: Role::L3,
+        workspace: "area/code".into(),
+    };
+
+    // 1. Oversized Outcome.summary (> 16 KiB) must be rejected.
+    let too_big = State::call(
+        &host.state,
+        &l3_caller,
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job_id,
+            "status": "failed",
+            "reason_code": "tech_bug",
+            "summary": "x".repeat(16 * 1024 + 1),
+        }),
+    );
+    assert_eq!(too_big["ok"], false, "{too_big}");
+    assert_eq!(too_big["error_code"], "ERR_INVALID_ARGUMENT");
+
+    // 2. Invalid or oversized artifact_version must be rejected even when report_path is None.
+    for bad_artifact in [
+        "bad\nartifact".to_owned(),
+        "a · b".to_owned(),
+        "v".repeat(257),
+    ] {
+        let rejected = State::call(
+            &host.state,
+            &l3_caller,
+            Tool::AnulusReportOutcome,
+            json!({
+                "job_id": job_id,
+                "status": "failed",
+                "reason_code": "tech_bug",
+                "artifact_version": bad_artifact,
+                "summary": "bad artifact check",
+            }),
+        );
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert_eq!(rejected["error_code"], "ERR_INVALID_ARGUMENT");
+    }
+
+    // 3. Close the parent L2 first so the outcome persists to ReceiptStore via make_receipt.
+    host.kill_session(&fixture.parent).unwrap();
+    wait(|| host.session_protocol(&fixture.parent).unwrap().state == SessionState::Exited);
+
+    let report_path = fixture.root.path().join("area/reports/TASK-one.md");
+    fs::write(&report_path, "# Report\n\nA1: ok.\n").unwrap();
+    let delivered = State::call(
+        &host.state,
+        &l3_caller,
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job_id,
+            "status": "delivered",
+            "reason_code": "ok",
+            "artifact_version": "art-ok-1",
+            "summary": format!("ok id done with {real_secret}"),
+        }),
+    );
+    assert_eq!(delivered["ok"], true, "{delivered}");
+    host.cancel_turn(&sess_id).unwrap();
+    wait(|| host.session_protocol(&sess_id).unwrap().state == SessionState::Exited);
+
+    // Receipt must be persisted cleanly with intact keys/enums AND redacted real_secret.
+    let receipts = host.state.lock().unwrap().receipts.list().unwrap();
+    let receipt = receipts
+        .iter()
+        .find(|item| item.job_id == job_id)
+        .expect("receipt persisted despite short secrets");
+    assert_eq!(receipt.reason_code, ReasonCode::Ok);
+    assert_eq!(receipt.status, "delivered");
+    assert!(!receipt.summary.contains(real_secret));
+    assert!(receipt.summary.contains("[redacted]"));
+    assert!(receipt.summary.contains("ok id"));
+
+    // anulus_status must also remain valid with intact `"ok": true` and `"job_id"` keys!
+    let new_l2 = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait(|| host.session_protocol(&new_l2).unwrap().state == SessionState::Ready);
+    let status = State::call(
+        &host.state,
+        &Identity {
+            session_id: new_l2,
+            role: Role::L2Interactive,
+            workspace: "area".into(),
+        },
+        Tool::AnulusStatus,
+        json!({}),
+    );
+    assert_eq!(status["ok"], true, "{status}");
+    assert!(
+        status["undelivered_receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["job_id"] == job_id)
+    );
+}
+
+#[test]
+fn hot_reload_blocks_data_dir_overlap_active_job_engine_and_path_changes_and_refreshes_caches() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let config_path = fixture.root.path().join("config.toml");
+
+    // 1. Hot reload must reject a workspace overlapping data_dir (`root/history`).
+    let mut bad_ws = host.configured_workspaces();
+    bad_ws.level2.push(crate::config::WorkspaceConfigEntry {
+        id: "overlap".into(),
+        path: "history".into(),
+    });
+    let overlap_err = host
+        .update_all_settings(
+            host.runtime_settings(),
+            bad_ws,
+            host.configured_engines(),
+            &config_path,
+        )
+        .unwrap_err();
+    assert!(
+        overlap_err
+            .to_string()
+            .contains("data directory must be outside"),
+        "{overlap_err}"
+    );
+
+    // 2. While a job is awaiting approval / running, removing its engine or mutating paths/evidence fails.
+    let (job_id, _sess_id) = fixture.dispatch("one");
+
+    let mut engines_without_mock = host.configured_engines();
+    assert!(engines_without_mock.remove("mock").is_some());
+    let eng_err = host.update_engines(engines_without_mock, None).unwrap_err();
+    assert!(
+        eng_err
+            .to_string()
+            .contains("referenced by an active or pending job"),
+        "{eng_err}"
+    );
+
+    let mut altered_paths = Config::load(&config_path, fixture.root.path()).unwrap();
+    altered_paths.paths.report = "alt_reports/{task_id}-{brief_version}.md".into();
+    let path_err = host.apply_config(altered_paths).unwrap_err();
+    assert!(
+        path_err
+            .to_string()
+            .contains("workspace artifact paths cannot be changed"),
+        "{path_err}"
+    );
+
+    let mut altered_evidence = Config::load(&config_path, fixture.root.path()).unwrap();
+    altered_evidence.evidence_dir_template = "alt_evidence/{task_id}-{brief_version}".into();
+    let ev_err = host.apply_config(altered_evidence).unwrap_err();
+    assert!(
+        ev_err
+            .to_string()
+            .contains("evidence directory template cannot be changed"),
+        "{ev_err}"
+    );
+
+    // Decline the pending dispatch so no live jobs remain.
+    host.confirm_dispatch(&job_id, false).unwrap();
+
+    // 3. update_all_settings refreshes plan_cache, ledger_cache, AND agent_runtime timeouts.
+    let _ = host.overview_status().unwrap();
+    let updated_toml = format!(
+        "first_response_timeout_sec = 515\n{}",
+        fs::read_to_string(&config_path).unwrap()
+    );
+    fs::write(&config_path, updated_toml).unwrap();
+    let mut new_settings = host.runtime_settings();
+    new_settings.confirm_before_dispatch = false;
+    host.update_all_settings(
+        new_settings,
+        host.configured_workspaces(),
+        host.configured_engines(),
+        &config_path,
+    )
+    .unwrap();
+    assert_eq!(
+        host.state
+            .lock()
+            .unwrap()
+            .agent_runtime
+            .timeouts()
+            .first_response,
+        Duration::from_secs(515)
     );
 }

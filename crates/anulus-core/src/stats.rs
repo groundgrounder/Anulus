@@ -151,7 +151,8 @@ pub fn aggregate(
         return Err(StatsError::InvalidInterval);
     }
 
-    let runs = collect_runs(events, filter);
+    let deduped = dedup_sorted_events(events, filter.workspace);
+    let runs = collect_runs(&deduped, filter);
     let overall = summarize(runs.iter().collect())?;
     let by_model = models(&runs.iter().collect::<Vec<_>>(), trial_min_samples)?;
     let by_engine = groups(&runs, |run| run.engine.as_deref())?;
@@ -178,7 +179,7 @@ pub fn aggregate(
             })
         })
         .collect::<Result<_, StatsError>>()?;
-    let l3_attributed_quality = attributed_quality(events, &runs);
+    let l3_attributed_quality = attributed_quality(&deduped, &runs);
     Ok(StatsReport {
         overall,
         by_model_family,
@@ -191,7 +192,28 @@ pub fn aggregate(
     })
 }
 
-fn attributed_quality(events: &[ScopedEvent], runs: &[Run]) -> Vec<AttributedQuality> {
+fn dedup_sorted_events<'a>(
+    events: &'a [ScopedEvent],
+    workspace: Option<&str>,
+) -> Vec<&'a ScopedEvent> {
+    let mut sorted: Vec<_> = events
+        .iter()
+        .filter(|row| workspace.is_none_or(|ws| row.workspace == ws))
+        .collect();
+    sorted.sort_by(|a, b| {
+        event_order(&a.event, &b.event)
+            .then_with(|| a.workspace.cmp(&b.workspace))
+            .then_with(|| a.event.host.cmp(&b.event.host))
+            .then_with(|| a.event.model.cmp(&b.event.model))
+            .then_with(|| a.event.model_family.cmp(&b.event.model_family))
+            .then_with(|| a.event.engine.cmp(&b.event.engine))
+    });
+    let mut seen = BTreeSet::new();
+    sorted.retain(|row| seen.insert(row.event.event_id.as_str()));
+    sorted
+}
+
+fn attributed_quality(events: &[&ScopedEvent], runs: &[Run]) -> Vec<AttributedQuality> {
     let by_event: BTreeMap<_, _> = events
         .iter()
         .map(|row| (row.event.event_id.as_str(), &row.event))
@@ -263,23 +285,11 @@ fn attributed_quality(events: &[ScopedEvent], runs: &[Run]) -> Vec<AttributedQua
         .collect()
 }
 
-fn collect_runs(events: &[ScopedEvent], filter: StatsFilter<'_>) -> Vec<Run> {
-    let mut events: Vec<_> = events
-        .iter()
-        .filter(|row| {
-            filter
-                .workspace
-                .is_none_or(|workspace| row.workspace == workspace)
-        })
-        .collect();
-    events.sort_by(|a, b| {
-        event_order(&a.event, &b.event).then_with(|| a.workspace.cmp(&b.workspace))
-    });
-    let mut seen = BTreeSet::new();
+fn collect_runs(events: &[&ScopedEvent], filter: StatsFilter<'_>) -> Vec<Run> {
     let mut runs = BTreeMap::<(&str, Option<&str>, &str), Run>::new();
     for row in events {
         let event = &row.event;
-        if !is_run_event(event.event) || !seen.insert(&event.event_id) {
+        if !is_run_event(event.event) {
             continue;
         }
         // A missing job ID cannot be used to link separate events. Count

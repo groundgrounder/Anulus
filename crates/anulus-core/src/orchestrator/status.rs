@@ -23,6 +23,10 @@ pub(super) struct LedgerCache {
 }
 
 impl LedgerCache {
+    pub(super) fn clear(&mut self) {
+        self.files.clear();
+    }
+
     pub(super) fn invalidate(&mut self, path: &Path) {
         self.files.remove(path);
     }
@@ -683,6 +687,7 @@ impl State {
 }
 
 const STATUS_BUDGET: usize = crate::bus::LIMIT as usize - 124 * 1024;
+const STATUS_FIELD_PREVIEW_BYTES: usize = 256;
 
 fn fit_status_frame(response: &mut Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(response)
@@ -699,11 +704,7 @@ fn fit_status_frame(response: &mut Value) -> Result<()> {
     {
         response["stats_runs_truncated"] = json!(true);
     }
-    if serde_json::to_vec(response)
-        .map_err(HostError::operation)?
-        .len()
-        <= STATUS_BUDGET
-    {
+    if frame_within_budget(response)? {
         return Ok(());
     }
     response["response_truncated"] = json!(true);
@@ -724,17 +725,211 @@ fn fit_status_frame(response: &mut Value) -> Result<()> {
                 Value::Null
             };
         }
-        if serde_json::to_vec(response)
-            .map_err(HostError::operation)?
-            .len()
-            <= STATUS_BUDGET
-        {
+        if frame_within_budget(response)? {
             return Ok(());
         }
     }
+
+    // Strip bulky nested protocol details (queued turns, controls, capabilities) from sessions & jobs.
+    let mut stripped_sessions = strip_protocol_details(response.get_mut("sessions"));
+    let stripped_job_protocols = strip_protocol_details(response.get_mut("jobs"));
+    if stripped_sessions {
+        response["sessions_truncated"] = json!(true);
+    }
+    if stripped_job_protocols {
+        response["jobs_truncated"] = json!(true);
+    }
+    if (stripped_sessions || stripped_job_protocols) && frame_within_budget(response)? {
+        return Ok(());
+    }
+
+    // Progressively shrink undelivered_receipts: truncate bulky strings first, then drop oldest rows.
+    if truncate_receipt_strings(response.get_mut("undelivered_receipts")) {
+        response["undelivered_receipts_truncated"] = json!(true);
+        if frame_within_budget(response)? {
+            return Ok(());
+        }
+    }
+    bytes = frame_len(response)?;
+    if trim_rows(&mut response["undelivered_receipts"], &mut bytes)? {
+        response["undelivered_receipts_truncated"] = json!(true);
+        if frame_within_budget(response)? {
+            return Ok(());
+        }
+    }
+
+    // Progressively shrink jobs: truncate outcome/diagnostic strings, drop completed jobs oldest-first,
+    // then drop non-caller jobs if still over budget.
+    if truncate_job_strings(response.get_mut("jobs")) {
+        response["jobs_truncated"] = json!(true);
+        if frame_within_budget(response)? {
+            return Ok(());
+        }
+    }
+    let caller_job = response
+        .pointer("/caller/job_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if drop_jobs_until_fit(response, true, caller_job.as_deref())? {
+        response["jobs_truncated"] = json!(true);
+        if frame_within_budget(response)? {
+            return Ok(());
+        }
+    }
+    if drop_jobs_until_fit(response, false, caller_job.as_deref())? {
+        response["jobs_truncated"] = json!(true);
+        if frame_within_budget(response)? {
+            return Ok(());
+        }
+    }
+
+    // Final fallback on sessions: drop non-caller sessions and clear protocol payload.
+    let caller_session = response
+        .pointer("/caller/session_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(sessions) = response.get_mut("sessions").and_then(Value::as_array_mut) {
+        let before = sessions.len();
+        sessions.retain(|item| {
+            caller_session
+                .as_deref()
+                .is_some_and(|id| item.get("session_id").and_then(Value::as_str) == Some(id))
+        });
+        for item in sessions.iter_mut() {
+            if let Some(obj) = item.as_object_mut()
+                && obj.get("protocol").is_some_and(|value| !value.is_null())
+            {
+                obj.insert("protocol".into(), Value::Null);
+                stripped_sessions = true;
+            }
+        }
+        if sessions.len() < before || stripped_sessions {
+            response["sessions_truncated"] = json!(true);
+        }
+        if frame_within_budget(response)? {
+            return Ok(());
+        }
+    }
+
     Err(HostError::operation(
         "status response metadata exceeds the frame budget",
     ))
+}
+
+fn frame_len(response: &Value) -> Result<usize> {
+    Ok(serde_json::to_vec(response)
+        .map_err(HostError::operation)?
+        .len())
+}
+
+fn frame_within_budget(response: &Value) -> Result<bool> {
+    Ok(frame_len(response)? <= STATUS_BUDGET)
+}
+
+fn truncate_utf8_preview(text: &mut String, max_bytes: usize) -> bool {
+    if text.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("...");
+    true
+}
+
+fn truncate_json_string(value: Option<&mut Value>, max_bytes: usize) -> bool {
+    let Some(Value::String(text)) = value else {
+        return false;
+    };
+    truncate_utf8_preview(text, max_bytes)
+}
+
+fn strip_protocol_details(items: Option<&mut Value>) -> bool {
+    let Some(rows) = items.and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for row in rows {
+        let Some(protocol) = row.get_mut("protocol").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (field, empty) in [
+            ("queued_user_turns", json!([])),
+            ("controls", Value::Null),
+            ("capabilities", Value::Null),
+        ] {
+            if protocol.get(field).is_some_and(|value| *value != empty) {
+                protocol.insert(field.into(), empty);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn truncate_receipt_strings(items: Option<&mut Value>) -> bool {
+    let Some(rows) = items.and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for row in rows {
+        changed |= truncate_json_string(row.get_mut("envelope"), STATUS_FIELD_PREVIEW_BYTES);
+        changed |= truncate_json_string(row.get_mut("summary"), STATUS_FIELD_PREVIEW_BYTES);
+    }
+    changed
+}
+
+fn truncate_job_strings(items: Option<&mut Value>) -> bool {
+    let Some(rows) = items.and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for row in rows {
+        if row.get("status").and_then(Value::as_str) == Some("complete")
+            && row.get("protocol").is_some_and(|value| !value.is_null())
+        {
+            row["protocol"] = Value::Null;
+            changed = true;
+        }
+        changed |= truncate_json_string(
+            row.pointer_mut("/outcome/summary"),
+            STATUS_FIELD_PREVIEW_BYTES,
+        );
+        changed |= truncate_json_string(row.get_mut("diagnostic"), STATUS_FIELD_PREVIEW_BYTES);
+    }
+    changed
+}
+
+fn drop_jobs_until_fit(
+    response: &mut Value,
+    completed_only: bool,
+    caller_job: Option<&str>,
+) -> Result<bool> {
+    let mut bytes = frame_len(response)?;
+    let Some(rows) = response.get_mut("jobs").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let mut dropped = false;
+    let mut keep = Vec::with_capacity(rows.len());
+    for row in std::mem::take(rows) {
+        let is_caller =
+            caller_job.is_some_and(|id| row.get("job_id").and_then(Value::as_str) == Some(id));
+        let is_completed = row.get("status").and_then(Value::as_str) == Some("complete");
+        let eligible = !is_caller && (!completed_only || is_completed);
+        if bytes > STATUS_BUDGET - 128 && eligible {
+            let row_len = serde_json::to_vec(&row)
+                .map_err(HostError::operation)?
+                .len();
+            bytes = bytes.saturating_sub(row_len + 1);
+            dropped = true;
+        } else {
+            keep.push(row);
+        }
+    }
+    *rows = keep;
+    Ok(dropped)
 }
 
 fn trim_rows(value: &mut Value, bytes: &mut usize) -> Result<bool> {
@@ -914,5 +1109,94 @@ orphan_custom = "Should not leak when profile is absent"
         assert_eq!(oversized["response_truncated"], json!(true));
         assert!(oversized["profile_descriptions"].is_null());
         assert!(serde_json::to_vec(&oversized).unwrap().len() <= STATUS_BUDGET);
+    }
+
+    #[test]
+    fn fit_status_frame_progressively_trims_oversized_jobs_receipts_and_sessions() {
+        let huge = "x".repeat(400 * 1024);
+        let mut response = json!({
+            "ok": true,
+            "events": [],
+            "caller": {
+                "session_id": "sess-caller",
+                "job_id": "job-active",
+            },
+            "sessions": [
+                {
+                    "session_id": "sess-caller",
+                    "protocol": {
+                        "state": "ready",
+                        "queued_user_turns": [{"id": 1, "text": huge}],
+                        "controls": {"current_model_id": huge},
+                        "capabilities": {"load_session": true},
+                    },
+                },
+                {
+                    "session_id": "sess-other",
+                    "protocol": {"state": "ready", "controls": {"current_model_id": huge}},
+                },
+            ],
+            "undelivered_receipts": [
+                {"receipt_id": "rec-1", "summary": huge, "envelope": huge},
+                {"receipt_id": "rec-2", "summary": huge, "envelope": huge},
+            ],
+            "jobs": [
+                {
+                    "job_id": "job-done-1",
+                    "status": "complete",
+                    "outcome": {"summary": huge},
+                    "diagnostic": huge,
+                    "protocol": {"state": "exited", "controls": {"current_model_id": huge}},
+                },
+                {
+                    "job_id": "job-done-2",
+                    "status": "complete",
+                    "outcome": {"summary": huge},
+                    "diagnostic": huge,
+                    "protocol": {"state": "exited"},
+                },
+                {
+                    "job_id": "job-active",
+                    "status": "running",
+                    "outcome": null,
+                    "protocol": {"state": "running"},
+                },
+            ],
+        });
+        fit_status_frame(&mut response).unwrap();
+        assert_eq!(response["response_truncated"], json!(true));
+        assert!(
+            serde_json::to_vec(&response).unwrap().len() <= STATUS_BUDGET,
+            "trimmed frame still exceeded budget"
+        );
+        // Active caller job must survive progressive truncation.
+        assert!(
+            response["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|job| job["job_id"] == "job-active")
+        );
+
+        // Even thousands of completed jobs + receipts must never brick fit_status_frame.
+        let many_receipts: Vec<_> = (0..1200)
+            .map(|i| json!({"receipt_id": format!("rec-{i:04}"), "summary": "ok", "envelope": "e".repeat(1024)}))
+            .collect();
+        let many_jobs: Vec<_> = (0..1200)
+            .map(|i| json!({"job_id": format!("job-{i:04}"), "status": "complete", "outcome": {"summary": "s".repeat(1024)}}))
+            .collect();
+        let mut flood = json!({
+            "ok": true,
+            "events": [],
+            "caller": {"session_id": "sess-caller", "job_id": null},
+            "sessions": [{"session_id": "sess-caller", "protocol": {"state": "ready"}}],
+            "undelivered_receipts": many_receipts,
+            "jobs": many_jobs,
+        });
+        fit_status_frame(&mut flood).unwrap();
+        assert_eq!(flood["response_truncated"], json!(true));
+        assert_eq!(flood["undelivered_receipts_truncated"], json!(true));
+        assert_eq!(flood["jobs_truncated"], json!(true));
+        assert!(serde_json::to_vec(&flood).unwrap().len() <= STATUS_BUDGET);
     }
 }

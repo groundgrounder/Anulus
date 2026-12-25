@@ -983,7 +983,14 @@ mod tests {
             run_git(
                 None,
                 &ws_repo,
-                &["worktree", "add", "-b", "wt-1", ws_wt.to_str().unwrap(), "HEAD"],
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "wt-1",
+                    ws_wt.to_str().unwrap(),
+                    "HEAD",
+                ],
             )
             .unwrap(),
         )
@@ -1046,7 +1053,14 @@ mod tests {
             run_git(
                 None,
                 &repo,
-                &["worktree", "add", "-b", "orphan-wt", wt.to_str().unwrap(), "HEAD"],
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "orphan-wt",
+                    wt.to_str().unwrap(),
+                    "HEAD",
+                ],
             )
             .unwrap(),
         )
@@ -1071,7 +1085,9 @@ mod tests {
 
         // `<repo>/.git` must be rejected everywhere.
         assert_dirty_err(worktree_toplevel(None, &dot_git));
-        assert_dirty_err(capture_read_only_snapshot(None, &dot_git, &report, &evidence));
+        assert_dirty_err(capture_read_only_snapshot(
+            None, &dot_git, &report, &evidence,
+        ));
         assert_dirty_err(ensure_clean_if_git(None, &dot_git));
         assert_dirty_err(plan_handoff_write(None, &dot_git, &repo));
 
@@ -1089,6 +1105,8 @@ mod tests {
         fs::write(corrupt.join(".git"), "not a valid gitdir pointer\n").unwrap();
         assert_dirty_err(worktree_toplevel(None, &corrupt));
         assert_dirty_err(ensure_clean_if_git(None, &corrupt));
-        assert_dirty_err(capture_read_only_snapshot(None, &corrupt, &report, &evidence));
+        assert_dirty_err(capture_read_only_snapshot(
+            None, &corrupt, &report, &evidence,
+        ));
     }
 }
