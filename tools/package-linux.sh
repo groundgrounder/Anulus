@@ -9,9 +9,9 @@ name=anulus-linux
 version=''
 nix=0 tarball=0 deb=0 rpm=0 validate_only=0 smoke_installed=0
 deb_depends='libgtk-4-1 (>= 4.16), libadwaita-1-0 (>= 1.6), librsvg2-common, gsettings-desktop-schemas, adwaita-icon-theme, hicolor-icon-theme, git'
-deb_recommends='webp-pixbuf-loader'
+deb_recommends='webp-pixbuf-loader, fonts-noto-core'
 rpm_requires='gtk4 >= 4.16, libadwaita >= 1.6, librsvg2, gsettings-desktop-schemas, adwaita-icon-theme, hicolor-icon-theme, git'
-rpm_recommends='webp-pixbuf-loader'
+rpm_recommends='webp-pixbuf-loader, google-noto-sans-fonts'
 
 usage() {
   cat <<'HELP'
@@ -34,7 +34,8 @@ smoke() (
   for file in /usr/bin/anulus /usr/bin/anulus-gtk; do
     test -x "$file"
   done
-  for file in /usr/share/anulus/skills/level2-core/SKILL.md /usr/share/anulus/protocol.md \
+  for file in /usr/share/anulus/skills/level2-core/SKILL.md /usr/share/anulus/manifest.yaml \
+    /usr/share/anulus/roles/level1.md /usr/share/anulus/protocol.md \
     "/usr/share/licenses/$name/LICENSE" "/usr/share/applications/$app_id.desktop" \
     "/usr/share/icons/hicolor/scalable/apps/$app_id.svg"; do
     test -s "$file"
@@ -47,7 +48,7 @@ smoke() (
       printf 'Unexpected shared library for %s\n' "$binary" >&2
       return 1
     fi
-    if grep -aEq '/home/''runner|/Users/' "$binary"; then
+    if grep -aEq '/home/|/Users/|/root/|/github/' "$binary"; then
       printf 'Local path found in %s\n' "$binary" >&2
       return 1
     fi
@@ -156,6 +157,8 @@ for binary in anulus anulus-gtk; do
   install -Dm755 "$root/build/linux/bin/$binary" "$gui/bin/$binary"
 done
 cp -R "$root/workflow/skills" "$gui/share/anulus/skills"
+cp -R "$root/workflow/roles" "$gui/share/anulus/roles"
+install -m644 "$root/workflow/manifest.yaml" "$gui/share/anulus/manifest.yaml"
 install -m644 "$root/workflow/protocol.md" "$gui/share/anulus/protocol.md"
 install -Dm644 "$root/LICENSE" "$gui/share/licenses/$name/LICENSE"
 install -Dm644 "$root/data/$app_id.desktop" "$gui/share/applications/$app_id.desktop"

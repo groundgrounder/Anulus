@@ -37,7 +37,7 @@
     in {
       devShells.${system}.default = pkgs.mkShell {
         nativeBuildInputs = with pkgs; [
-          rustc cargo clippy rustfmt pkg-config python3 git
+          rustc cargo clippy rustfmt pkg-config python3 ruby zsh git
           xvfb xvfb-run xdotool imagemagick dbus
         ];
         buildInputs = desktop;
@@ -53,7 +53,8 @@
           nativeCheckInputs = with pkgs; [ python3 git ];
           postInstall = ''
             mkdir -p "$out/share/anulus"
-            cp -r workflow/skills "$out/share/anulus/"
+            cp -r workflow/skills workflow/roles "$out/share/anulus/"
+            install -Dm644 workflow/manifest.yaml "$out/share/anulus/manifest.yaml"
             install -Dm644 workflow/protocol.md "$out/share/anulus/protocol.md"
           '';
         };
@@ -83,7 +84,8 @@
           '';
           postInstall = ''
             mkdir -p "$out/share/anulus"
-            cp -r workflow/skills "$out/share/anulus/"
+            cp -r workflow/skills workflow/roles "$out/share/anulus/"
+            install -Dm644 workflow/manifest.yaml "$out/share/anulus/manifest.yaml"
             install -Dm644 workflow/protocol.md "$out/share/anulus/protocol.md"
             install -Dm644 data/icons/hicolor/scalable/apps/io.github.groundgrounder.Anulus.svg \
               "$out/share/icons/hicolor/scalable/apps/io.github.groundgrounder.Anulus.svg"

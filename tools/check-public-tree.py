@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Inspect tracked paths and the staged and working copies of their contents."""
 
 import os

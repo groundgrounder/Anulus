@@ -85,9 +85,13 @@ if strings -a "$packaged_cli" | grep -F '/Users/' >/dev/null; then
   exit 1
 fi
 cp -R "$root/workflow/skills" "$payload/share/anulus/skills"
+cp -R "$root/workflow/roles" "$payload/share/anulus/roles"
+cp "$root/workflow/manifest.yaml" "$payload/share/anulus/manifest.yaml"
 cp "$root/workflow/protocol.md" "$payload/share/anulus/protocol.md"
 cp "$root/LICENSE" "$payload/LICENSE"
 test -s "$payload/share/anulus/skills/level2-core/SKILL.md"
+test -s "$payload/share/anulus/roles/level1.md"
+test -s "$payload/share/anulus/manifest.yaml"
 test -s "$payload/share/anulus/protocol.md"
 test -s "$payload/LICENSE"
 
