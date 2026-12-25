@@ -154,11 +154,6 @@ macro_rules! resources {
         pub fn text(key: Key) -> &'static str {
             text_for(current_locale(), key)
         }
-
-        #[cfg(test)]
-        pub const RESOURCES: &[(Key, &str, &str, &str)] = &[
-            $((Key::$key, stringify!($key), $zh, $en)),*
-        ];
     }
 }
 
@@ -261,8 +256,8 @@ resources! {
     OpenError => ("无法打开文件。请检查外部编辑器命令。", "Could not open file. Check external editor settings."),
     LargeFile => ("仅支持 2 MB 以内的文本文件", "Only text files up to 2 MB are supported"),
     FileBinaryMessage => ("此文件包含无法作为文本显示的数据。", "This file contains data that cannot be displayed as text."),
-    FileLargeMessage => ("文件过大，无法预览", "This file exceeds the preview size limit."),
-    FileImageErrorMessage => ("无法解码此图片", "This image could not be decoded."),
+    FileLargeMessage => ("文件过大，无法预览", "This file exceeds the preview size limit"),
+    FileImageErrorMessage => ("无法解码此图片", "This image could not be decoded"),
     FileTypeLabel => ("文件", "File"),
     StartError => ("无法创建会话。请检查所选工具、模型或代理。", "Could not start session. Check the selected tool, model, or proxy."),
     SettingsError => ("设置无效或无法写入。请检查输入和文件权限。", "Invalid settings or unable to save. Check inputs and file permissions."),
@@ -453,7 +448,7 @@ resources! {
     ChatInputPlaceholder => ("输入消息，Shift+Enter 换行", "Type a message, Shift+Enter for newline"),
     ChatSendBtn => ("发送", "Send"),
     ChatStopBtn => ("停止", "Stop"),
-    ChatStopShortcutTooltip => ("停止 (Esc)", "Stop (Esc)"),
+    ChatStopShortcutTooltip => ("停止", "Stop"),
     ChatWelcomeHint => ("输入消息开始对话", "Type a message to start"),
     ChatQueuedLabel => ("已排队", "Queued"),
     ChatQueueWithdrawBtn => ("撤回", "Withdraw"),
@@ -519,11 +514,11 @@ resources! {
     ChatUserInputErrOtherRequired => ("请填写自定义内容", "Please enter a custom value"),
     ChatUserInputErrMinPrefix => ("至少选择", "Select at least"),
     ChatUserInputErrMaxPrefix => ("最多选择", "Select at most"),
-    ChatUserInputErrInvalidSelection => ("所选内容无效，请重试", "Invalid selection. Please try again."),
+    ChatUserInputErrInvalidSelection => ("所选内容无效，请重试。", "Invalid selection. Please try again."),
     ChatUserInputErrInvalidInteger => ("请输入有效的整数", "Enter a valid integer"),
     ChatUserInputErrInvalidNumber => ("请输入有效的数字", "Enter a valid number"),
     ChatUserInputErrTextTooLong => ("输入内容不能超过 4096 字节", "Input must not exceed 4096 bytes"),
-    ChatUserInputErrFormTooLarge => ("表单总内容超过 128 KB，请精简后重试", "Total form input exceeds 128 KB. Shorten your answers and try again."),
+    ChatUserInputErrFormTooLarge => ("表单总内容超过 128 KB，请精简后重试。", "Total form input exceeds 128 KB. Shorten your answers and try again."),
     ChatUserInputAwaitingLabel => ("待输入", "Input Needed"),
     ChatCopyReplyBtn => ("复制回复", "Copy Reply"),
     ChatTurnCancelledLabel => ("已停止", "Stopped"),
@@ -559,7 +554,7 @@ resources! {
     ConfigReloadedToast => ("已重新加载配置", "Configuration reloaded"),
     ChatErrNetwork => ("无法连接服务。请检查网络或代理设置后重试。", "Could not reach the service. Check your network or proxy settings and retry."),
     ChatErrWorkspaceLocked => ("目标工作区目录正被其他活跃会话占用，请稍后重试。", "The target workspace directory is currently locked by another active session."),
-    ChatErrDirtyWorktree => ("目标目录存在未提交改动，请清理或提交后重试。", "The target Git worktree has uncommitted changes. Commit or clean it before retrying."),
+    ChatErrDirtyWorktree => ("目标目录存在未提交改动，请清理或提交后重试。", "The target directory has uncommitted changes. Commit or clean it before retrying."),
     ChatErrRoleForbidden => ("当前会话角色无权执行该操作，请切换至对应工作区会话。", "This role is not permitted to perform that action. Switch to an authorized workspace session."),
     ChatErrHumanGateRequired => ("该派发正在等待人工确认，请先放行或拒绝。", "This dispatch is waiting for confirmation. Allow or deny it to continue."),
     ChatErrUnauthorized => ("当前会话凭据无效或已过期，请新建会话后重试。", "Session credentials are invalid or expired. Start a new session and try again."),

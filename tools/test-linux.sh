@@ -47,7 +47,8 @@ elif [[ ${1:-} == -- && $# -gt 1 ]]; then
   run_isolated cargo test -p anulus-gtk --features automation --locked -- "$@"
 elif [[ ${1:-} == --all-gates && $# -eq 1 ]]; then
   cd "$root"
-  printf '==> Gate 1/3: production clippy & --no-default-features compile check\n'
+  printf '==> Gate 1/3: Linux copy lint, production clippy & --no-default-features compile check\n'
+  python3 -B "$root/tools/check-linux-copy.py"
   cargo clippy -p anulus-gtk --no-default-features --locked --all-targets -- -D warnings
   cargo test -p anulus-gtk --no-default-features --no-run --locked
 
