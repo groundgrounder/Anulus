@@ -859,6 +859,7 @@ private struct UserInputFieldSectionView: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
     }
 
@@ -977,6 +978,7 @@ private struct UserInputOptionRowView: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .onHover { hovered = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var backgroundColor: Color {

@@ -392,6 +392,8 @@ private struct WorkspaceSectionView: View {
                         loading: store.loadingHistory,
                         onSelect: { entry in store.resumeHistoryEntry(entry) }
                     )
+                    .environment(\.anulusIncreasedContrastOverride, increasedContrast)
+                    .environment(\.anulusReduceTransparencyOverride, reduceTransparency)
                 }
 
                 WorkspaceMiniIconButton(
@@ -738,6 +740,9 @@ private struct SidebarBatchDisclosureView: View {
 public struct WorkspaceHistoryPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
 
     let workspaceId: String
     let entries: [SessionHistoryEntryInfo]
@@ -745,7 +750,22 @@ public struct WorkspaceHistoryPopoverView: View {
     let onSelect: (SessionHistoryEntryInfo) -> Void
 
     private var dark: Bool { colorScheme == .dark }
-    private var increasedContrast: Bool { contrast == .increased }
+    private var increasedContrast: Bool { contrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
+    private var prefersOpaqueSurface: Bool { increasedContrast || reduceTransparency }
+
+    public nonisolated static func resolvedSurfaceFill(
+        dark: Bool,
+        increasedContrast: Bool,
+        reduceTransparency: Bool
+    ) -> Color? {
+        guard increasedContrast || reduceTransparency else { return nil }
+        return ChromePalette.glassFallbackFill(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
+    }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -776,6 +796,7 @@ public struct WorkspaceHistoryPopoverView: View {
                                 entry: entry,
                                 dark: dark,
                                 increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency,
                                 onSelect: { onSelect(entry) }
                             )
                         }
@@ -786,6 +807,15 @@ public struct WorkspaceHistoryPopoverView: View {
         }
         .padding(8)
         .frame(width: 282)
+        .background {
+            if let fill = Self.resolvedSurfaceFill(
+                dark: dark,
+                increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency
+            ) {
+                fill.ignoresSafeArea()
+            }
+        }
     }
 }
 
@@ -793,6 +823,7 @@ private struct HistoryPopoverRow: View {
     let entry: SessionHistoryEntryInfo
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let onSelect: () -> Void
     @State private var hovered = false
 
@@ -823,14 +854,22 @@ private struct HistoryPopoverRow: View {
                     .padding(.vertical, 1.5)
                     .background(
                         RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(ChromePalette.badgeFill(dark: dark, increasedContrast: increasedContrast))
+                            .fill(ChromePalette.badgeFill(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ))
                     )
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .background(
                 RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                    .fill(hovered ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+                    .fill(hovered ? ChromePalette.rowHover(
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency
+                    ) : .clear)
             )
             .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
         }

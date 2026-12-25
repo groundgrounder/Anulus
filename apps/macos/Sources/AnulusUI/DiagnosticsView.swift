@@ -25,6 +25,9 @@ public enum DiagnosticsFormatter {
 public struct DiagnosticsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
     @Bindable var store: AppStore
     let onClose: () -> Void
 
@@ -37,8 +40,24 @@ public struct DiagnosticsView: View {
     }
 
     private var dark: Bool { colorScheme == .dark }
-    private var increasedContrast: Bool { contrast == .increased }
-    private var hairline: CGFloat { ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast) }
+    private var increasedContrast: Bool { contrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
+    private var hairline: CGFloat {
+        ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast, reduceTransparency: reduceTransparency)
+    }
+
+    public nonisolated static func resolvedSurfaceFill(
+        dark: Bool,
+        increasedContrast: Bool,
+        reduceTransparency: Bool
+    ) -> Color? {
+        guard increasedContrast || reduceTransparency else { return nil }
+        return ChromePalette.glassFallbackFill(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
+    }
 
     public var body: some View {
         let diagnostics = store.overview.diagnostics
@@ -96,7 +115,11 @@ public struct DiagnosticsView: View {
             .frame(height: 50)
 
             Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                .fill(ChromePalette.subtleDivider(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                ))
                 .frame(height: hairline)
 
             if diagnostics.isEmpty {
@@ -122,7 +145,11 @@ public struct DiagnosticsView: View {
                             ForEach(Array(keys.enumerated()), id: \.element) { idx, key in
                                 if idx > 0 {
                                     Rectangle()
-                                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                                        .fill(ChromePalette.subtleDivider(
+                                            dark: dark,
+                                            increasedContrast: increasedContrast,
+                                            reduceTransparency: reduceTransparency
+                                        ))
                                         .frame(height: hairline)
                                 }
                                 HStack(alignment: .top, spacing: 10) {
@@ -145,12 +172,20 @@ public struct DiagnosticsView: View {
                         }
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast))
+                                .fill(ChromePalette.codeSurface(
+                                    dark: dark,
+                                    increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency
+                                ))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(
-                                    ChromePalette.codeBorder(dark: dark, increasedContrast: increasedContrast),
+                                    ChromePalette.codeBorder(
+                                        dark: dark,
+                                        increasedContrast: increasedContrast,
+                                        reduceTransparency: reduceTransparency
+                                    ),
                                     lineWidth: hairline
                                 )
                         )
@@ -160,5 +195,14 @@ public struct DiagnosticsView: View {
             }
         }
         .frame(width: 560, height: 420)
+        .background {
+            if let fill = Self.resolvedSurfaceFill(
+                dark: dark,
+                increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency
+            ) {
+                fill.ignoresSafeArea()
+            }
+        }
     }
 }

@@ -5,6 +5,9 @@ import SwiftUI
 public struct ModelThoughtPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.anulusIncreasedContrastOverride) private var contrastOverride
+    @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
 
     let controls: SessionControlsInfo
     let onSelectModel: (String) -> Void
@@ -24,11 +27,29 @@ public struct ModelThoughtPopoverView: View {
     }
 
     private var dark: Bool { colorScheme == .dark }
-    private var increasedContrast: Bool { contrast == .increased }
+    private var increasedContrast: Bool { contrast == .increased || contrastOverride }
+    private var reduceTransparency: Bool { systemReduceTransparency || reduceTransparencyOverride }
+
+    public nonisolated static func resolvedSurfaceFill(
+        dark: Bool,
+        increasedContrast: Bool,
+        reduceTransparency: Bool
+    ) -> Color? {
+        guard increasedContrast || reduceTransparency else { return nil }
+        return ChromePalette.glassFallbackFill(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
+    }
 
     public var body: some View {
         let filteredModels = ModelPickerLogic.buildItems(controls: controls, query: searchQuery)
         let showSearch = controls.models.count >= 2
+        let hairline = ChromeMetrics.hairlineWidth(
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
 
         VStack(alignment: .leading, spacing: 6) {
             if showSearch {
@@ -58,13 +79,21 @@ public struct ModelThoughtPopoverView: View {
                 .frame(height: 28)
                 .background(
                     RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                        .fill(ChromePalette.inputSlot(dark: dark, increasedContrast: increasedContrast))
+                        .fill(ChromePalette.inputSlot(
+                            dark: dark,
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
+                        ))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
                         .strokeBorder(
-                            ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast),
-                            lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                            ChromePalette.hairline(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ),
+                            lineWidth: hairline
                         )
                 )
             }
@@ -88,7 +117,8 @@ public struct ModelThoughtPopoverView: View {
                                     selected: item.isSelected,
                                     tooltip: item.id,
                                     dark: dark,
-                                    increasedContrast: increasedContrast
+                                    increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency
                                 ) {
                                     onSelectModel(item.id)
                                 }
@@ -102,8 +132,12 @@ public struct ModelThoughtPopoverView: View {
             if !controls.thoughtLevels.isEmpty {
                 if !controls.models.isEmpty {
                     Rectangle()
-                        .fill(ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast))
-                        .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+                        .fill(ChromePalette.hairline(
+                            dark: dark,
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
+                        ))
+                        .frame(height: hairline)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 2)
                 }
@@ -120,7 +154,8 @@ public struct ModelThoughtPopoverView: View {
                             selected: selected,
                             tooltip: level.description ?? display,
                             dark: dark,
-                            increasedContrast: increasedContrast
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
                         ) {
                             onSelectThoughtLevel(level.id)
                         }
@@ -130,6 +165,15 @@ public struct ModelThoughtPopoverView: View {
         }
         .padding(8)
         .frame(width: 282)
+        .background {
+            if let fill = Self.resolvedSurfaceFill(
+                dark: dark,
+                increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency
+            ) {
+                fill.ignoresSafeArea()
+            }
+        }
         .onAppear {
             if controls.models.count >= 10 {
                 searchFocused = true
@@ -154,6 +198,7 @@ private struct PopoverCheckRow: View {
     var disabled: Bool = false
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let action: () -> Void
 
     @State private var hovered = false
@@ -183,7 +228,11 @@ private struct PopoverCheckRow: View {
                         .padding(.vertical, 1.5)
                         .background(
                             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(ChromePalette.badgeFill(dark: dark, increasedContrast: increasedContrast))
+                                .fill(ChromePalette.badgeFill(
+                                    dark: dark,
+                                    increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency
+                                ))
                         )
                         .fixedSize()
                 }
@@ -192,7 +241,11 @@ private struct PopoverCheckRow: View {
             .frame(minHeight: 28)
             .background(
                 RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
-                    .fill(hovered && !disabled ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast) : .clear)
+                    .fill(hovered && !disabled ? ChromePalette.rowHover(
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency
+                    ) : .clear)
             )
             .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous))
         }

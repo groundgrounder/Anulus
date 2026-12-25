@@ -360,12 +360,27 @@ public enum ChromePalette {
         increasedContrast: Bool,
         reduceTransparency: Bool = false
     ) -> Color {
-        let reinforced = increasedContrast || reduceTransparency
+        if reduceTransparency {
+            if dark {
+                return Color(nsColor: NSColor(
+                    srgbRed: increasedContrast ? 0.19 : 0.17,
+                    green: increasedContrast ? 0.196 : 0.175,
+                    blue: increasedContrast ? 0.215 : 0.19,
+                    alpha: 1.0
+                ))
+            }
+            return Color(nsColor: NSColor(
+                srgbRed: increasedContrast ? 0.92 : 0.945,
+                green: increasedContrast ? 0.928 : 0.951,
+                blue: increasedContrast ? 0.944 : 0.962,
+                alpha: 1.0
+            ))
+        }
         if dark {
-            return Color.white.opacity(reinforced ? 0.09 : 0.042)
+            return Color.white.opacity(increasedContrast ? 0.09 : 0.042)
         }
         return Color(red: 0.059, green: 0.090, blue: 0.165)
-            .opacity(reinforced ? 0.07 : 0.032)
+            .opacity(increasedContrast ? 0.07 : 0.032)
     }
 
     public nonisolated static func codeBorder(
@@ -386,12 +401,27 @@ public enum ChromePalette {
         increasedContrast: Bool,
         reduceTransparency: Bool = false
     ) -> Color {
-        let reinforced = increasedContrast || reduceTransparency
+        if reduceTransparency {
+            if dark {
+                return Color(nsColor: NSColor(
+                    srgbRed: increasedContrast ? 0.22 : 0.195,
+                    green: increasedContrast ? 0.226 : 0.20,
+                    blue: increasedContrast ? 0.246 : 0.218,
+                    alpha: 1.0
+                ))
+            }
+            return Color(nsColor: NSColor(
+                srgbRed: increasedContrast ? 0.905 : 0.935,
+                green: increasedContrast ? 0.914 : 0.942,
+                blue: increasedContrast ? 0.932 : 0.954,
+                alpha: 1.0
+            ))
+        }
         if dark {
-            return Color.white.opacity(reinforced ? 0.13 : 0.075)
+            return Color.white.opacity(increasedContrast ? 0.13 : 0.075)
         }
         return Color(red: 0.059, green: 0.090, blue: 0.165)
-            .opacity(reinforced ? 0.09 : 0.045)
+            .opacity(increasedContrast ? 0.09 : 0.045)
     }
 
     public nonisolated static func amber(dark: Bool) -> Color {
@@ -469,9 +499,19 @@ public enum ChromePalette {
         increasedContrast: Bool,
         reduceTransparency: Bool = false
     ) -> Color {
-        let reinforced = increasedContrast || reduceTransparency
+        if reduceTransparency {
+            if dark {
+                return Color(nsColor: NSColor(
+                    srgbRed: increasedContrast ? 0.195 : 0.175,
+                    green: increasedContrast ? 0.202 : 0.180,
+                    blue: increasedContrast ? 0.222 : 0.196,
+                    alpha: 1.0
+                ))
+            }
+            return Color(nsColor: .controlBackgroundColor)
+        }
         if dark {
-            return Color.white.opacity(reinforced ? 0.095 : 0.055)
+            return Color.white.opacity(increasedContrast ? 0.095 : 0.055)
         }
         return Color(nsColor: .controlBackgroundColor)
     }
