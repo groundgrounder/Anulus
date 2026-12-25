@@ -3,6 +3,7 @@
 """Check the workflow contract and run the packagers' no-build checks."""
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,6 +17,13 @@ EVENTS = {
 }
 PUBLISH_IF = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
 PACKAGE_VERSION = "1.2.3"
+SHELLS = {
+    "build-linux.sh": "bash",
+    "package-linux.sh": "bash",
+    "build-macos-app.sh": "zsh",
+    "package-cli.sh": "zsh",
+    "package-dmg.sh": "zsh",
+}
 
 
 def require(condition, message):
@@ -134,21 +142,19 @@ def check_workflow(name, doc):
     return external
 
 
+def run_script(script, *args, expected=0):
+    return run(SHELLS[script], f"tools/{script}", *args, expected=expected)
+
+
 def dry_run(script, *args):
-    return run(f"tools/{script}", *args).splitlines()
+    return run_script(script, *args).splitlines()
 
 
 def check_packagers(publish):
-    shells = {
-        "build-linux.sh": "bash",
-        "package-linux.sh": "bash",
-        "build-macos-app.sh": "zsh",
-        "package-cli.sh": "zsh",
-        "package-dmg.sh": "zsh",
-    }
-    for script, shell in shells.items():
+    for script, shell in SHELLS.items():
+        require(os.access(ROOT / f"tools/{script}", os.X_OK), f"tools/{script} must be executable")
         run(shell, "-n", f"tools/{script}")
-        run(f"tools/{script}", "--help")
+        run_script(script, "--help")
     run("bash", "-n", "tools/test-linux.sh")
 
     linux, dmg, cli = "package-linux.sh", "package-dmg.sh", "package-cli.sh"
@@ -158,7 +164,7 @@ def check_packagers(publish):
             ("--unknown",), ("--version",), ("--version", "--validate-only"),
             ("--version", "../1.2.3"),
         ):
-            run(f"tools/{script}", "--validate-only", *args, expected=2)
+            run_script(script, "--validate-only", *args, expected=2)
 
     for script, args in (
         (linux, ("--smoke-installed", "--all")),
@@ -168,7 +174,7 @@ def check_packagers(publish):
         (cli, ("--binary", "anulus")),
         (cli, ("--output", "Anulus.zip")),
     ):
-        run(f"tools/{script}", "--validate-only", *args, expected=2)
+        run_script(script, "--validate-only", *args, expected=2)
 
     version = ("--version", PACKAGE_VERSION)
     linux_names = dry_run(linux, "--validate-only", "--nix", "--all", *version)
