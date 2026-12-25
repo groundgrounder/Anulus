@@ -50,16 +50,20 @@ pub struct RuntimeSettingsInfo {
     pub external_editor: Option<Vec<String>>,
 }
 
-impl fmt::Debug for RuntimeSettingsInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RuntimeSettingsInfo")
-            .field("confirm_before_dispatch", &self.confirm_before_dispatch)
-            .field("skip_auto_verify", &self.skip_auto_verify)
-            .field("strict_direct", &self.strict_direct)
-            .field("proxy_toml", &"[redacted]")
-            .field("external_editor", &self.external_editor)
-            .finish()
-    }
+macro_rules! redact_settings_debug {
+    ($($ty:ident),+) => {$(
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($ty))
+                    .field("confirm_before_dispatch", &self.confirm_before_dispatch)
+                    .field("skip_auto_verify", &self.skip_auto_verify)
+                    .field("strict_direct", &self.strict_direct)
+                    .field("proxy_toml", &"[redacted]")
+                    .field("external_editor", &self.external_editor)
+                    .finish()
+            }
+        }
+    )+};
 }
 
 #[derive(Clone, Eq, PartialEq, uniffi::Record)]
@@ -71,17 +75,7 @@ pub struct RuntimeSettingsUpdateInput {
     pub external_editor: Option<Vec<String>>,
 }
 
-impl fmt::Debug for RuntimeSettingsUpdateInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RuntimeSettingsUpdateInput")
-            .field("confirm_before_dispatch", &self.confirm_before_dispatch)
-            .field("skip_auto_verify", &self.skip_auto_verify)
-            .field("strict_direct", &self.strict_direct)
-            .field("proxy_toml", &"[redacted]")
-            .field("external_editor", &self.external_editor)
-            .finish()
-    }
-}
+redact_settings_debug!(RuntimeSettingsInfo, RuntimeSettingsUpdateInput);
 
 impl TryFrom<RuntimeSettings> for RuntimeSettingsInfo {
     type Error = AnulusFfiError;

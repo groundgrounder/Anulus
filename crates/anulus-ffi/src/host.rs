@@ -176,7 +176,7 @@ pub struct ProtocolProbeInfo {
 
 #[derive(uniffi::Object)]
 pub struct AnulusHostHandle {
-    inner: RwLock<Option<OpenHost>>,
+    inner: RwLock<Option<Arc<OpenHost>>>,
     streams: Mutex<Vec<Weak<SessionEventStream>>>,
 }
 
@@ -211,25 +211,20 @@ impl AnulusHostHandle {
         })?;
         let filter = host.runtime_output_filter();
         Ok(Arc::new(Self {
-            inner: RwLock::new(Some(OpenHost {
+            inner: RwLock::new(Some(Arc::new(OpenHost {
                 host,
                 config_path,
                 home_dir,
                 filter,
-            })),
+            }))),
             streams: Mutex::new(Vec::new()),
         }))
     }
 
     pub fn close_host(&self) {
-        {
-            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(open) = inner.as_ref() {
-                open.host.request_session_shutdown();
-            }
-        }
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(open) = inner.take() {
+        let open = self.inner.write().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(open) = open {
+            open.host.request_session_shutdown();
             for stream in self
                 .streams
                 .lock()
@@ -498,8 +493,7 @@ impl AnulusHostHandle {
         &self,
         session_id: String,
     ) -> Result<Arc<SessionEventStream>, AnulusFfiError> {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let open = inner.as_ref().ok_or(AnulusFfiError::Closed)?;
+        let open = self.open_handle()?;
         let (initial, receiver) = open
             .host
             .subscribe_session_events(&session_id)
@@ -509,9 +503,20 @@ impl AnulusHostHandle {
             receiver,
             open.filter.clone(),
         ));
-        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        streams.retain(|stream| stream.strong_count() != 0);
-        streams.push(Arc::downgrade(&stream));
+        {
+            let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            streams.retain(|stream| stream.strong_count() != 0);
+            streams.push(Arc::downgrade(&stream));
+        }
+        if self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            stream.close_stream();
+            return Err(AnulusFfiError::Closed);
+        }
         Ok(stream)
     }
 
@@ -778,12 +783,20 @@ impl AnulusHostHandle {
 }
 
 impl AnulusHostHandle {
+    fn open_handle(&self) -> Result<Arc<OpenHost>, AnulusFfiError> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(AnulusFfiError::Closed)
+    }
+
     fn with_open<T>(
         &self,
         run: impl FnOnce(&OpenHost) -> Result<T, AnulusFfiError>,
     ) -> Result<T, AnulusFfiError> {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        run(guard.as_ref().ok_or(AnulusFfiError::Closed)?)
+        let open = self.open_handle()?;
+        run(&open)
     }
 
     fn with_host<T>(

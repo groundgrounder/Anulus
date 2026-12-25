@@ -20,7 +20,7 @@ use std::{
 
 const BATCH_WINDOW: Duration = Duration::from_millis(32);
 const CLOSE_INTERVAL: Duration = Duration::from_millis(4);
-const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_BATCH_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SessionAdapterInfo {
@@ -329,6 +329,65 @@ impl HostSessionEventInfo {
             _ => None,
         }
     }
+
+    fn approx_bytes(&self) -> usize {
+        let opt = |v: &Option<String>| v.as_ref().map_or(0, String::len);
+        match self {
+            Self::TextDelta { text, .. } | Self::ThoughtDelta { text, .. } => text.len(),
+            Self::QueueUpdated { items } => items.iter().map(|i| i.text.len() + 16).sum(),
+            Self::TurnSubmitted { text, .. } => text.len() + 16,
+            Self::ToolUpdated { update } => {
+                opt(&update.title)
+                    + update
+                        .content
+                        .iter()
+                        .chain(&update.structured_content)
+                        .map(String::len)
+                        .sum::<usize>()
+                    + update
+                        .subagent
+                        .as_ref()
+                        .and_then(|s| s.prompt.as_ref())
+                        .map_or(0, String::len)
+                    + 64
+            }
+            Self::PlanUpdated {
+                explanation,
+                entries,
+                ..
+            } => opt(explanation) + entries.iter().map(|e| e.content.len() + 8).sum::<usize>() + 16,
+            Self::ApprovalRequested { request } => {
+                opt(&request.title)
+                    + request
+                        .options
+                        .iter()
+                        .map(|o| o.label.len() + 8)
+                        .sum::<usize>()
+                    + 32
+            }
+            Self::UserInputRequested { request } => {
+                opt(&request.title)
+                    + request
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            f.id.len() + f.label.len() + opt(&f.description) + f.options.len() * 32
+                        })
+                        .sum::<usize>()
+                    + 32
+            }
+            Self::ControlsUpdated { controls } => {
+                (controls.models.len() + controls.thought_levels.len()) * 96 + 64
+            }
+            Self::Error {
+                code,
+                stage,
+                detail,
+                ..
+            } => code.len() + stage.len() + opt(detail) + 24,
+            _ => 64,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,13 +450,13 @@ impl EventBuffer {
         }
     }
 
-    fn take_batch(&mut self, batch: &mut Vec<HostSessionEventInfo>, text_bytes: &mut usize) {
-        while *text_bytes < MAX_TEXT_BYTES {
+    fn take_batch(&mut self, batch: &mut Vec<HostSessionEventInfo>, batch_bytes: &mut usize) {
+        while *batch_bytes < MAX_BATCH_BYTES {
             let Some(mut event) = self.ready.pop_front() else {
                 break;
             };
             if let Some((key, text)) = event.delta() {
-                let remaining = MAX_TEXT_BYTES - *text_bytes;
+                let remaining = MAX_BATCH_BYTES - *batch_bytes;
                 let mut end = text.len().min(remaining);
                 while !text.is_char_boundary(end) {
                     end -= 1;
@@ -405,13 +464,13 @@ impl EventBuffer {
                 if end == 0 {
                     self.ready.push_front(event);
                     // The next scalar belongs in a fresh batch.
-                    *text_bytes = MAX_TEXT_BYTES;
+                    *batch_bytes = MAX_BATCH_BYTES;
                     break;
                 }
                 if end < text.len() {
                     self.ready.push_front(key.event(text.split_off(end)));
                 }
-                *text_bytes += end;
+                *batch_bytes += end;
                 if let Some((previous_key, previous)) =
                     batch.last_mut().and_then(HostSessionEventInfo::delta)
                     && key == previous_key
@@ -419,6 +478,14 @@ impl EventBuffer {
                     previous.push_str(text);
                     continue;
                 }
+            } else {
+                let size = event.approx_bytes();
+                if !batch.is_empty() && *batch_bytes + size > MAX_BATCH_BYTES {
+                    self.ready.push_front(event);
+                    *batch_bytes = MAX_BATCH_BYTES;
+                    break;
+                }
+                *batch_bytes = (*batch_bytes + size).min(MAX_BATCH_BYTES);
             }
             batch.push(event);
         }
@@ -474,7 +541,7 @@ impl SessionEventStream {
     pub fn initial_events(&self) -> Vec<HostSessionEventInfo> {
         self.subscription
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_mut()
             .map(|state| std::mem::take(&mut state.initial))
             .unwrap_or_default()
@@ -488,20 +555,20 @@ impl SessionEventStream {
         if self.closed.load(Ordering::Acquire) {
             return disconnected();
         }
-        let mut subscription = self.subscription.lock().unwrap();
+        let mut subscription = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = subscription.as_mut() else {
             return disconnected();
         };
         let mut events = Vec::new();
-        let mut text_bytes = 0;
+        let mut batch_bytes = 0;
         let initial_deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
         let mut batch_deadline = None;
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return disconnected();
             }
-            state.buffer.take_batch(&mut events, &mut text_bytes);
-            if text_bytes == MAX_TEXT_BYTES || state.disconnected {
+            state.buffer.take_batch(&mut events, &mut batch_bytes);
+            if batch_bytes >= MAX_BATCH_BYTES || state.disconnected {
                 break;
             }
             if !events.is_empty() && batch_deadline.is_none() {
@@ -532,7 +599,10 @@ impl SessionEventStream {
 
     pub fn close_stream(&self) {
         self.closed.store(true, Ordering::Release);
-        self.subscription.lock().unwrap().take();
+        self.subscription
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -563,7 +633,7 @@ mod tests {
         sender.send(delta(1, 3, "C")).unwrap();
         sender.send(delta(1, 2, "D")).unwrap();
         sender
-            .send(delta(2, 3, "é".repeat(MAX_TEXT_BYTES / 2)))
+            .send(delta(2, 3, "é".repeat(MAX_BATCH_BYTES / 2)))
             .unwrap();
         drop(sender);
 
@@ -574,9 +644,50 @@ mod tests {
             HostSessionEventInfo::TextDelta { turn_id: 1, item_id: 3, text: c },
             HostSessionEventInfo::TextDelta { turn_id: 1, item_id: 2, text: d },
             HostSessionEventInfo::TextDelta { turn_id: 2, item_id: 3, text: wide },
-        ] if ab == "AB" && c == "C" && d == "D" && wide.len() == MAX_TEXT_BYTES - 4));
+        ] if ab == "AB" && c == "C" && d == "D" && wide.len() == MAX_BATCH_BYTES - 4));
         let last = stream.poll_events(100);
         assert_eq!(last.events, [DeltaKey::Text(2, 3).event("éé".into())]);
         assert!(last.disconnected);
+    }
+
+    #[test]
+    fn bounds_non_delta_event_batches_and_recovers_from_poisoned_lock() {
+        let (sender, receiver) = mpsc::channel();
+        let stream = Arc::new(SessionEventStream::new(
+            Vec::new(),
+            receiver,
+            Arc::new(RuntimeOutputFilter::default()),
+        ));
+        for idx in 0..3 {
+            sender
+                .send(HostSessionEvent::TurnSubmitted {
+                    turn: TurnId(idx),
+                    text: "x".repeat(40 * 1024),
+                    origin: anulus_core::TurnOrigin::User,
+                })
+                .unwrap();
+        }
+        drop(sender);
+
+        // Two 40 KiB non-delta events exceed MAX_BATCH_BYTES (64 KiB), so each arrives in its own batch.
+        let b1 = stream.poll_events(100);
+        assert_eq!(b1.events.len(), 1);
+        assert!(!b1.disconnected);
+        let b2 = stream.poll_events(100);
+        assert_eq!(b2.events.len(), 1);
+        let b3 = stream.poll_events(100);
+        assert_eq!(b3.events.len(), 1);
+        assert!(b3.disconnected);
+
+        // Simulate a poisoned mutex and ensure stream methods recover instead of panicking.
+        let poisoned = stream.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.subscription.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(stream.initial_events().is_empty());
+        assert!(stream.poll_events(10).disconnected);
+        stream.close_stream();
     }
 }

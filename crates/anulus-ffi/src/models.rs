@@ -131,57 +131,38 @@ pub struct UserInputRequestInfo {
 }
 
 impl UserInputRequestInfo {
-    pub(crate) fn from_core(request: UserInputRequest, filter: &RuntimeOutputFilter) -> Self {
+    pub(crate) fn from_core(mut request: UserInputRequest, filter: &RuntimeOutputFilter) -> Self {
+        filter.scrub_user_input_request(&mut request);
         Self {
             id: request.id.0,
             turn_id: request.turn.0,
             item_id: request.item.map(|item| item.0),
-            title: request.title.map(|item| filter.text(item)),
+            title: request.title,
             fields: request
                 .fields
                 .into_iter()
-                .map(|field| {
-                    let default_values = if field.is_secret {
-                        Vec::new()
-                    } else {
-                        let scrubbed: Vec<String> = field
-                            .default_values
-                            .iter()
-                            .map(|value| filter.text(value.clone()))
-                            .collect();
-                        if scrubbed == field.default_values {
-                            scrubbed
-                        } else {
-                            Vec::new()
-                        }
-                    };
-                    UserInputFieldInfo {
-                        id: filter.text(field.id),
-                        header: field.header.map(|item| filter.text(item)),
-                        label: filter.text(field.label),
-                        description: field.description.map(|item| filter.text(item)),
-                        kind: field.kind.into(),
-                        required: field.required,
-                        allow_other: field.allow_other,
-                        is_secret: field.is_secret,
-                        options: field
-                            .options
-                            .into_iter()
-                            .map(|option| UserInputOptionInfo {
-                                value: filter.text(option.value),
-                                label: filter.text(option.label),
-                                description: option.description.map(|item| filter.text(item)),
-                            })
-                            .collect(),
-                        default_values,
-                        default_bool: if field.is_secret {
-                            None
-                        } else {
-                            field.default_bool
-                        },
-                        min_items: field.min_items.map(|value| value as u64),
-                        max_items: field.max_items.map(|value| value as u64),
-                    }
+                .map(|field| UserInputFieldInfo {
+                    id: field.id,
+                    header: field.header,
+                    label: field.label,
+                    description: field.description,
+                    kind: field.kind.into(),
+                    required: field.required,
+                    allow_other: field.allow_other,
+                    is_secret: field.is_secret,
+                    options: field
+                        .options
+                        .into_iter()
+                        .map(|o| UserInputOptionInfo {
+                            value: o.value,
+                            label: o.label,
+                            description: o.description,
+                        })
+                        .collect(),
+                    default_values: field.default_values,
+                    default_bool: field.default_bool,
+                    min_items: field.min_items.map(|v| v as u64),
+                    max_items: field.max_items.map(|v| v as u64),
                 })
                 .collect(),
         }
@@ -253,8 +234,8 @@ pub struct ProtocolSessionOverviewInfo {
     pub exit: Option<SessionExitInfo>,
 }
 
-impl ProtocolSessionOverviewInfo {
-    pub(crate) fn from_core(value: ProtocolSessionOverview, filter: &RuntimeOutputFilter) -> Self {
+impl From<ProtocolSessionOverview> for ProtocolSessionOverviewInfo {
+    fn from(value: ProtocolSessionOverview) -> Self {
         Self {
             protocol: value.protocol.into(),
             state: value.state.into(),
@@ -263,18 +244,35 @@ impl ProtocolSessionOverviewInfo {
             queued_user_turns: value
                 .queued_user_turns
                 .into_iter()
-                .map(|item| QueuedUserTurnInfo::from_core(item, filter))
+                .map(|item| QueuedUserTurnInfo {
+                    id: item.id,
+                    text: item.text,
+                })
                 .collect(),
             permission_mode: permission_mode(value.permission_mode),
             access_mode: value.access_mode.into(),
             permission_locked: value.permission_locked,
             can_switch_permission_live: value.can_switch_permission_live,
-            controls: SessionControlsInfo::from_core(value.controls, filter),
+            controls: value.controls.into(),
             active_turn: value.active_turn,
-            capabilities: value.capabilities.map(|item| item.into()),
-            engine_session_id: value.engine_session_id.map(|item| filter.text(item)),
-            exit: value.exit.map(|item| item.into()),
+            capabilities: value.capabilities.map(Into::into),
+            engine_session_id: value.engine_session_id,
+            exit: value.exit.map(Into::into),
         }
+    }
+}
+
+impl ProtocolSessionOverviewInfo {
+    pub(crate) fn from_core(
+        mut value: ProtocolSessionOverview,
+        filter: &RuntimeOutputFilter,
+    ) -> Self {
+        for item in &mut value.queued_user_turns {
+            item.text = filter.text(std::mem::take(&mut item.text));
+        }
+        filter.scrub_controls(&mut value.controls);
+        value.engine_session_id = value.engine_session_id.map(|item| filter.text(item));
+        value.into()
     }
 }
 
@@ -323,29 +321,28 @@ pub struct UndeliveredReceiptInfo {
     pub created_at: String,
 }
 
-impl UndeliveredReceiptInfo {
-    fn from_core(receipt: UndeliveredReceipt, filter: &RuntimeOutputFilter) -> Self {
-        let scrub = |value| filter.text(value);
+impl From<UndeliveredReceipt> for UndeliveredReceiptInfo {
+    fn from(receipt: UndeliveredReceipt) -> Self {
         Self {
-            receipt_id: scrub(receipt.receipt_id),
-            workspace: scrub(receipt.workspace),
-            caller_session_id: scrub(receipt.caller_session_id),
-            job_id: scrub(receipt.job_id),
-            batch_id: receipt.batch_id.map(scrub),
+            receipt_id: receipt.receipt_id,
+            workspace: receipt.workspace,
+            caller_session_id: receipt.caller_session_id,
+            job_id: receipt.job_id,
+            batch_id: receipt.batch_id,
             role: receipt.role.into(),
-            task_id: scrub(receipt.task_id),
+            task_id: receipt.task_id,
             brief_version: receipt.brief_version.map(|version| version.to_string()),
-            status: scrub(receipt.status),
+            status: receipt.status,
             reason_code: receipt.reason_code.as_str().into(),
-            engine: scrub(receipt.engine),
-            model: receipt.model.map(scrub),
+            engine: receipt.engine,
+            model: receipt.model,
             report_path: receipt
                 .report_path
-                .map(|path| scrub(path.to_string_lossy().into_owned())),
-            artifact_version: receipt.artifact_version.map(scrub),
-            execution_cwd: scrub(receipt.execution_cwd.to_string_lossy().into_owned()),
-            summary: scrub(receipt.summary),
-            envelope: scrub(receipt.envelope),
+                .map(|path| path.to_string_lossy().into_owned()),
+            artifact_version: receipt.artifact_version,
+            execution_cwd: receipt.execution_cwd.to_string_lossy().into_owned(),
+            summary: receipt.summary,
+            envelope: receipt.envelope,
             created_at: receipt.created_at.to_rfc3339(),
         }
     }
@@ -364,19 +361,12 @@ pub struct HostOverviewInfo {
 }
 
 impl HostOverviewInfo {
-    pub(crate) fn from_core(value: HostOverview, filter: &RuntimeOutputFilter) -> Self {
+    pub(crate) fn from_core(mut value: HostOverview, filter: &RuntimeOutputFilter) -> Self {
+        filter.scrub_overview(&mut value);
         Self {
             workspaces: value.workspaces.into_iter().map(Into::into).collect(),
-            tasks: value
-                .tasks
-                .into_iter()
-                .map(|item| TaskOverviewInfo::from_core(item, filter))
-                .collect(),
-            sessions: value
-                .sessions
-                .into_iter()
-                .map(|item| SessionOverviewInfo::from_core(item, filter))
-                .collect(),
+            tasks: value.tasks.into_iter().map(Into::into).collect(),
+            sessions: value.sessions.into_iter().map(Into::into).collect(),
             pending_dispatches: value
                 .pending_dispatches
                 .into_iter()
@@ -387,13 +377,9 @@ impl HostOverviewInfo {
             undelivered_receipts: value
                 .undelivered_receipts
                 .into_iter()
-                .map(|receipt| UndeliveredReceiptInfo::from_core(receipt, filter))
+                .map(Into::into)
                 .collect(),
-            diagnostics: value
-                .diagnostics
-                .into_iter()
-                .map(|(key, value)| (filter.text(key), filter.text(value)))
-                .collect(),
+            diagnostics: value.diagnostics.into_iter().collect(),
         }
     }
 }
@@ -442,19 +428,19 @@ pub struct SessionOverviewInfo {
     pub protocol: ProtocolSessionOverviewInfo,
 }
 
-impl SessionOverviewInfo {
-    pub(crate) fn from_core(value: SessionOverview, filter: &RuntimeOutputFilter) -> Self {
+impl From<SessionOverview> for SessionOverviewInfo {
+    fn from(value: SessionOverview) -> Self {
         Self {
             session_id: value.session_id,
-            label: value.label.map(|item| filter.text(item)),
-            title: value.title.map(|item| filter.text(item)),
-            brief_version: value.brief_version.map(|item| filter.text(item)),
+            label: value.label,
+            title: value.title,
+            brief_version: value.brief_version,
             role: value.role.into(),
             workspace: value.workspace,
             cwd: value.cwd.to_string_lossy().into_owned(),
             engine: value.engine,
-            model: value.model.map(|item| filter.text(item)),
-            requested_model: value.requested_model.map(|item| filter.text(item)),
+            model: value.model,
+            requested_model: value.requested_model,
             job_id: value.job_id,
             task_id: value.task_id,
             governance_workspace: value.governance_workspace,
@@ -463,7 +449,7 @@ impl SessionOverviewInfo {
             handoff_origin: value.handoff_origin,
             batch_id: value.batch_id,
             waiting_reply: value.waiting_reply,
-            protocol: ProtocolSessionOverviewInfo::from_core(value.protocol, filter),
+            protocol: value.protocol.into(),
         }
     }
 }
@@ -479,15 +465,15 @@ pub struct TaskOverviewInfo {
     pub plan_line: Option<u32>,
 }
 
-impl TaskOverviewInfo {
-    pub(crate) fn from_core(value: TaskOverview, filter: &RuntimeOutputFilter) -> Self {
+impl From<TaskOverview> for TaskOverviewInfo {
+    fn from(value: TaskOverview) -> Self {
         Self {
             workspace: value.workspace,
             task_id: value.task_id,
-            title: filter.text(value.title),
+            title: value.title,
             derived: value.derived.into(),
-            project: value.project.map(|item| filter.text(item)),
-            plan_path: value.plan_path.map(|item| filter.text(item)),
+            project: value.project,
+            plan_path: value.plan_path,
             plan_line: value.plan_line,
         }
     }
@@ -628,24 +614,23 @@ pub struct SessionControlsInfo {
     pub thought_level_config_id: Option<String>,
 }
 
-impl SessionControlsInfo {
-    pub(crate) fn from_core(value: SessionControls, filter: &RuntimeOutputFilter) -> Self {
+impl From<SessionControls> for SessionControlsInfo {
+    fn from(value: SessionControls) -> Self {
         Self {
-            models: value
-                .models
-                .into_iter()
-                .map(|item| ModelOptionInfo::from_core(item, filter))
-                .collect(),
-            thought_levels: value
-                .thought_levels
-                .into_iter()
-                .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
-                .collect(),
-            current_model_id: value.current_model_id.map(|item| filter.text(item)),
-            current_thought_level_id: value.current_thought_level_id.map(|item| filter.text(item)),
-            model_config_id: value.model_config_id.map(|item| filter.text(item)),
-            thought_level_config_id: value.thought_level_config_id.map(|item| filter.text(item)),
+            models: value.models.into_iter().map(Into::into).collect(),
+            thought_levels: value.thought_levels.into_iter().map(Into::into).collect(),
+            current_model_id: value.current_model_id,
+            current_thought_level_id: value.current_thought_level_id,
+            model_config_id: value.model_config_id,
+            thought_level_config_id: value.thought_level_config_id,
         }
+    }
+}
+
+impl SessionControlsInfo {
+    pub(crate) fn from_core(mut value: SessionControls, filter: &RuntimeOutputFilter) -> Self {
+        filter.scrub_controls(&mut value);
+        value.into()
     }
 }
 
@@ -658,18 +643,14 @@ pub struct ModelOptionInfo {
     pub default_thought_level_id: Option<String>,
 }
 
-impl ModelOptionInfo {
-    pub(crate) fn from_core(value: ModelOption, filter: &RuntimeOutputFilter) -> Self {
+impl From<ModelOption> for ModelOptionInfo {
+    fn from(value: ModelOption) -> Self {
         Self {
-            id: filter.text(value.id),
-            name: filter.text(value.name),
-            description: value.description.map(|item| filter.text(item)),
-            thought_levels: value
-                .thought_levels
-                .into_iter()
-                .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
-                .collect(),
-            default_thought_level_id: value.default_thought_level_id.map(|item| filter.text(item)),
+            id: value.id,
+            name: value.name,
+            description: value.description,
+            thought_levels: value.thought_levels.into_iter().map(Into::into).collect(),
+            default_thought_level_id: value.default_thought_level_id,
         }
     }
 }
@@ -681,12 +662,12 @@ pub struct ThoughtLevelOptionInfo {
     pub description: Option<String>,
 }
 
-impl ThoughtLevelOptionInfo {
-    pub(crate) fn from_core(value: ThoughtLevelOption, filter: &RuntimeOutputFilter) -> Self {
+impl From<ThoughtLevelOption> for ThoughtLevelOptionInfo {
+    fn from(value: ThoughtLevelOption) -> Self {
         Self {
-            id: filter.text(value.id),
-            name: filter.text(value.name),
-            description: value.description.map(|item| filter.text(item)),
+            id: value.id,
+            name: value.name,
+            description: value.description,
         }
     }
 }
@@ -701,17 +682,19 @@ pub struct EngineCatalogEntryInfo {
 
 impl EngineCatalogEntryInfo {
     pub(crate) fn from_core(value: EngineCatalogEntry, filter: &RuntimeOutputFilter) -> Self {
+        let mut controls = SessionControls {
+            models: value.models,
+            thought_levels: value.thought_levels,
+            ..SessionControls::default()
+        };
+        filter.scrub_controls(&mut controls);
         Self {
             engine: filter.text(value.engine),
-            models: value
-                .models
-                .into_iter()
-                .map(|item| ModelOptionInfo::from_core(item, filter))
-                .collect(),
-            thought_levels: value
+            models: controls.models.into_iter().map(Into::into).collect(),
+            thought_levels: controls
                 .thought_levels
                 .into_iter()
-                .map(|item| ThoughtLevelOptionInfo::from_core(item, filter))
+                .map(Into::into)
                 .collect(),
             updated_at_ms: value.updated_at_ms,
         }

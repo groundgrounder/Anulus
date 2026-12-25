@@ -233,7 +233,10 @@ fn ffi_answers_acp_and_codex_questions_in_auto_approve_without_echoing_secrets()
     );
     fs::write(&config, content).unwrap();
     let host = fixture.host();
-    for (engine, secret) in [("example", "unit-passphrase"), ("review", "xY")] {
+    for (engine, secret) in [
+        ("example", "unit-passphrase"),
+        ("review", "codex-passphrase"),
+    ] {
         let mut request = Fixture::request();
         request.stack_override.push(StackCandidateInput {
             engine: engine.into(),
@@ -786,12 +789,12 @@ fn settings_are_atomic_and_runtime_interfaces_scrub_secrets() {
             .any(|workspace| workspace.id == WORKSPACE)
     );
     let controls = host.session_controls(session.clone()).unwrap().unwrap();
-    assert_eq!(controls.current_model_id.as_deref(), Some("sample-v2"));
+    assert_eq!(controls.current_model_id.as_deref(), Some("[redacted]"));
     assert!(
         controls
             .models
             .iter()
-            .any(|model| model.id == "sample-v2" && model.name == "[redacted]")
+            .any(|model| model.id == "[redacted]" && model.name == "[redacted]")
     );
     let overview = format!(
         "{:?}{:?}{:?}{:?}",
@@ -1811,4 +1814,101 @@ codex_approval_policy = "on-request"
 
     host.close_host();
     assert!(matches!(host.reload_config(), Err(AnulusFfiError::Closed)));
+}
+
+#[test]
+fn close_host_returns_immediately_during_slow_protocol_probe_and_cancels_it() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let marker = fixture.root.join("slow-probe-started");
+    let mut draft = host.configured_engines().unwrap().remove(0);
+    draft.id = "slow-probe".into();
+    draft.program = "/bin/sh".into();
+    draft.protocol_args = vec![
+        "-c".into(),
+        r#"
+IFS= read -r request || exit 2
+touch "$1"
+exec sleep 120
+"#
+        .into(),
+        "probe".into(),
+        marker.to_str().unwrap().into(),
+    ];
+
+    let probe_host = host.clone();
+    let probe_thread = thread::spawn(move || {
+        probe_host.probe_protocol_engine(draft, None, None, Some(30_000), None)
+    });
+    eventually(|| marker.exists());
+
+    // Closing the host must NOT block for 30s on the probe's RwLock read guard.
+    let started = Instant::now();
+    host.close_host();
+    let close_elapsed = started.elapsed();
+    assert!(
+        close_elapsed < Duration::from_secs(1),
+        "close_host blocked for {close_elapsed:?} during slow probe"
+    );
+
+    // Concurrent FFI calls immediately observe Closed after close_host().
+    assert!(matches!(host.overview(), Err(AnulusFfiError::Closed)));
+    assert!(matches!(host.choices(), Err(AnulusFfiError::Closed)));
+
+    // The in-flight probe must cancel promptly via host shutdown signal.
+    let probe_err = probe_thread.join().unwrap().unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "in-flight probe did not cancel promptly after close_host"
+    );
+    assert!(
+        format!("{probe_err:?}").contains("cancelled"),
+        "{probe_err:?}"
+    );
+}
+
+#[test]
+fn ffi_probe_error_scrubs_host_secrets_and_runtime_settings_debug_hides_proxy_toml() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+
+    let settings = host.runtime_settings().unwrap();
+    let info_debug = format!("{settings:?}");
+    assert!(!info_debug.contains("offline-proxy-secret"), "{info_debug}");
+    assert!(info_debug.contains("[redacted]"), "{info_debug}");
+
+    let update = RuntimeSettingsUpdateInput {
+        confirm_before_dispatch: settings.confirm_before_dispatch,
+        skip_auto_verify: settings.skip_auto_verify,
+        strict_direct: settings.strict_direct,
+        proxy_toml: settings.proxy_toml.clone(),
+        external_editor: settings.external_editor.clone(),
+    };
+    let update_debug = format!("{update:?}");
+    assert!(
+        !update_debug.contains("offline-proxy-secret"),
+        "{update_debug}"
+    );
+    assert!(update_debug.contains("[redacted]"), "{update_debug}");
+
+    // Even when a draft probe triggers a HostError containing a host secret, FFI redacts it.
+    let mut bad_draft = host.configured_engines().unwrap().remove(0);
+    bad_draft.id = format!("draft-{ENGINE_VALUE}");
+    bad_draft.program = "/bin/sh".into();
+    bad_draft.protocol_args = vec![
+        "-c".into(),
+        format!(
+            r#"
+IFS= read -r request || exit 2
+printf '{{"jsonrpc":"2.0","id":1,"error":{{"code":-32603,"message":"leaked {ENGINE_VALUE}"}}}}\n'
+"#
+        ),
+    ];
+    let err = host
+        .probe_protocol_engine(bad_draft, None, None, Some(3_000), None)
+        .unwrap_err();
+    let rendered = format!("{err:?}");
+    assert!(!rendered.contains(ENGINE_VALUE), "{rendered}");
+    assert!(rendered.contains("[redacted]"), "{rendered}");
+    host.close_host();
 }

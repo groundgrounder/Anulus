@@ -208,48 +208,53 @@ impl RuntimeOutputFilter {
         }
     }
 
+    fn scrub_all(&self, fields: &mut [&mut String]) {
+        for field in fields {
+            self.scrub(field);
+        }
+    }
+
+    fn scrub_opts(&self, fields: &mut [&mut Option<String>]) {
+        for field in fields {
+            self.scrub_opt(field);
+        }
+    }
+
     fn scrub_value(&self, value: &mut Value) -> bool {
         match value {
             Value::String(text) => {
-                let scrubbed = self.text(text.clone());
-                if scrubbed != *text {
-                    *text = scrubbed;
-                    true
-                } else {
-                    false
-                }
-            }
-            Value::Array(items) => {
-                let mut changed = false;
-                for item in items {
-                    changed |= self.scrub_value(item);
+                let next = self.text(text.clone());
+                let changed = next != *text;
+                if changed {
+                    *text = next;
                 }
                 changed
             }
+            Value::Array(items) => items
+                .iter_mut()
+                .fold(false, |acc, item| acc | self.scrub_value(item)),
             Value::Object(fields) => {
-                let mut changed = false;
-                for (key, mut value) in std::mem::take(fields) {
-                    changed |= self.scrub_value(&mut value);
-                    let scrubbed_key = self.text(key.clone());
-                    if scrubbed_key != key {
-                        changed = true;
-                    }
-                    fields.insert(scrubbed_key, value);
-                }
-                changed
+                std::mem::take(fields)
+                    .into_iter()
+                    .fold(false, |mut acc, (k, mut v)| {
+                        acc |= self.scrub_value(&mut v);
+                        let sk = self.text(k.clone());
+                        acc |= sk != k;
+                        fields.insert(sk, v);
+                        acc
+                    })
             }
             _ => false,
         }
     }
 
     pub(crate) fn scrub_json(&self, text: &str) -> Result<String> {
+        let invalid = |error| HostError::invalid(format!("invalid transcript JSON: {error}"));
         if self.secrets.read().unwrap().is_empty() {
-            serde_json::from_str::<serde::de::IgnoredAny>(text)
-                .map_err(|error| HostError::invalid(format!("invalid transcript JSON: {error}")))?;
+            serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(invalid)?;
             return Ok(text.into());
         }
-        let mut value: Value = serde_json::from_str(text)
-            .map_err(|error| HostError::invalid(format!("invalid transcript JSON: {error}")))?;
+        let mut value: Value = serde_json::from_str(text).map_err(invalid)?;
         Ok(if self.scrub_value(&mut value) {
             value.to_string()
         } else {
@@ -261,96 +266,110 @@ impl RuntimeOutputFilter {
         if self.secrets.read().unwrap().is_empty() {
             return text;
         }
-        if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
-            if self.scrub_value(&mut value) {
-                value.to_string()
-            } else {
-                text
+        match serde_json::from_str::<Value>(&text) {
+            Ok(mut value) => {
+                if self.scrub_value(&mut value) {
+                    value.to_string()
+                } else {
+                    text
+                }
             }
-        } else {
-            self.text(text)
+            Err(_) => self.text(text),
         }
     }
 
     pub fn scrub_controls(&self, controls: &mut anulus_agent::SessionControls) {
-        for field in [
+        let scrub_level = |level: &mut anulus_agent::ThoughtLevelOption| {
+            self.scrub_all(&mut [&mut level.id, &mut level.name]);
+            self.scrub_opt(&mut level.description);
+        };
+        self.scrub_opts(&mut [
             &mut controls.current_model_id,
             &mut controls.current_thought_level_id,
             &mut controls.model_config_id,
             &mut controls.thought_level_config_id,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self.scrub(field);
-        }
+        ]);
         for model in &mut controls.models {
-            self.scrub(&mut model.id);
-            self.scrub(&mut model.name);
-            self.scrub_opt(&mut model.description);
-            self.scrub_opt(&mut model.default_thought_level_id);
-            for level in &mut model.thought_levels {
-                self.scrub(&mut level.id);
-                self.scrub(&mut level.name);
-                self.scrub_opt(&mut level.description);
-            }
+            self.scrub_all(&mut [&mut model.id, &mut model.name]);
+            self.scrub_opts(&mut [&mut model.description, &mut model.default_thought_level_id]);
+            model.thought_levels.iter_mut().for_each(scrub_level);
         }
-        for level in &mut controls.thought_levels {
-            self.scrub(&mut level.id);
-            self.scrub(&mut level.name);
-            self.scrub_opt(&mut level.description);
+        controls.thought_levels.iter_mut().for_each(scrub_level);
+    }
+
+    pub fn scrub_user_input_request(&self, request: &mut anulus_agent::UserInputRequest) {
+        self.scrub_opt(&mut request.title);
+        for field in &mut request.fields {
+            self.scrub_all(&mut [&mut field.id, &mut field.label]);
+            self.scrub_opts(&mut [&mut field.header, &mut field.description]);
+            if field.is_secret {
+                field.default_values.clear();
+                field.default_bool = None;
+            } else if field
+                .default_values
+                .iter()
+                .any(|v| self.text(v.clone()) != *v)
+            {
+                field.default_values.clear();
+            }
+            for option in &mut field.options {
+                self.scrub_all(&mut [&mut option.value, &mut option.label]);
+                self.scrub_opt(&mut option.description);
+            }
         }
     }
 
     pub fn scrub_overview(&self, overview: &mut HostOverview) {
-        for session in &mut overview.sessions {
-            for field in [
-                &mut session.label,
-                &mut session.title,
-                &mut session.brief_version,
-                &mut session.model,
-                &mut session.requested_model,
-                &mut session.protocol.engine_session_id,
-            ] {
-                self.scrub_opt(field);
-            }
-            for turn in &mut session.protocol.queued_user_turns {
-                self.scrub(&mut turn.text);
-            }
-            self.scrub_controls(&mut session.protocol.controls);
+        for s in &mut overview.sessions {
+            self.scrub_opts(&mut [
+                &mut s.label,
+                &mut s.title,
+                &mut s.brief_version,
+                &mut s.model,
+                &mut s.requested_model,
+                &mut s.protocol.engine_session_id,
+            ]);
+            s.protocol
+                .queued_user_turns
+                .iter_mut()
+                .for_each(|t| self.scrub(&mut t.text));
+            self.scrub_controls(&mut s.protocol.controls);
         }
-        for task in &mut overview.tasks {
-            self.scrub(&mut task.title);
-            self.scrub_opt(&mut task.project);
-            self.scrub_opt(&mut task.plan_path);
+        for t in &mut overview.tasks {
+            self.scrub(&mut t.title);
+            self.scrub_opts(&mut [&mut t.project, &mut t.plan_path]);
         }
         overview.diagnostics = std::mem::take(&mut overview.diagnostics)
             .into_iter()
-            .map(|(key, value)| (self.text(key), self.text(value)))
+            .map(|(k, v)| (self.text(k), self.text(v)))
             .collect();
-        for receipt in &mut overview.undelivered_receipts {
-            self.scrub_receipt(receipt);
-            self.scrub(&mut receipt.receipt_id);
-            self.scrub(&mut receipt.workspace);
-            self.scrub(&mut receipt.caller_session_id);
-            self.scrub(&mut receipt.job_id);
-            self.scrub(&mut receipt.status);
-            receipt.brief_version = receipt
+        for r in &mut overview.undelivered_receipts {
+            self.scrub_receipt(r);
+            self.scrub_all(&mut [
+                &mut r.receipt_id,
+                &mut r.workspace,
+                &mut r.caller_session_id,
+                &mut r.job_id,
+                &mut r.status,
+            ]);
+            r.brief_version = r
                 .brief_version
-                .and_then(|version| self.text(version.to_string()).parse().ok());
+                .and_then(|v| self.text(v.to_string()).parse().ok());
         }
     }
 
     pub fn scrub_stats_report(&self, report: &mut crate::StatsReport) {
         for family in &mut report.by_model_family {
             self.scrub(&mut family.name);
-            for model in &mut family.models {
-                self.scrub_opt(&mut model.name);
-            }
+            family
+                .models
+                .iter_mut()
+                .for_each(|m| self.scrub_opt(&mut m.name));
         }
-        for model in &mut report.by_model {
-            self.scrub_opt(&mut model.name);
-        }
+        report
+            .by_model
+            .iter_mut()
+            .for_each(|m| self.scrub_opt(&mut m.name));
         for group in report
             .by_engine
             .iter_mut()
@@ -359,33 +378,28 @@ impl RuntimeOutputFilter {
         {
             self.scrub_opt(&mut group.name);
         }
-        for record in &mut report.l3_attributed_quality {
-            self.scrub(&mut record.model_family);
-            self.scrub_opt(&mut record.model);
+        for rec in &mut report.l3_attributed_quality {
+            self.scrub(&mut rec.model_family);
+            self.scrub_opt(&mut rec.model);
         }
         for run in &mut report.runs {
-            // A redacted version no longer satisfies the ledger's canonical version type.
             run.brief_version = run
                 .brief_version
-                .and_then(|version| self.text(version.into()).parse().ok());
-            for field in [
+                .and_then(|v| self.text(v.into()).parse().ok());
+            self.scrub_all(&mut [
                 &mut run.workspace,
                 &mut run.host,
                 &mut run.task_id,
                 &mut run.event_id,
-            ] {
-                self.scrub(field);
-            }
-            for field in [
+            ]);
+            self.scrub_opts(&mut [
                 &mut run.job_id,
                 &mut run.engine,
                 &mut run.model,
                 &mut run.model_family,
                 &mut run.profile,
                 &mut run.summary,
-            ] {
-                self.scrub_opt(field);
-            }
+            ]);
         }
     }
 
